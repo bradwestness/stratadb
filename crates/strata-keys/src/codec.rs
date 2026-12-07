@@ -338,14 +338,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_device_fleet_tuple() {
-        let device_id = Uuid::from_u128(0x0192_4f80_7c21_7000_8000_0000_0000_9042);
+    fn roundtrip_order_detail_tuple() {
+        let order_id = Uuid::from_u128(0x0192_4f80_7c21_7000_8000_0000_0000_1042);
         let tuple = KeyTuple::new([
             KeyElement::str("us-west"),
-            KeyElement::str("dc-01"),
-            KeyElement::str("rack-04"),
-            KeyElement::str("sensor"),
-            KeyElement::Uuid(device_id),
+            KeyElement::str("cust-alfki"),
+            KeyElement::Uuid(order_id),
+            KeyElement::str("line-001"),
         ]);
         let encoded = tuple.encode().expect("encode tuple");
         let decoded = decode_tuple(&encoded).expect("decode tuple");
@@ -378,7 +377,7 @@ mod tests {
             KeyTuple::new([KeyElement::str("")]),
             KeyTuple::new([KeyElement::str("eu-central")]),
             KeyTuple::new([KeyElement::str("us-west")]),
-            KeyTuple::new([KeyElement::str("us-west\0dc-01")]),
+            KeyTuple::new([KeyElement::str("us-west\0cust-alfki")]),
             KeyTuple::new([KeyElement::str("us-west-2")]),
             KeyTuple::new([KeyElement::Bytes(Bytes::from_static(&[0x00]))]),
             KeyTuple::new([KeyElement::Bytes(Bytes::from_static(&[0x00, 0x00]))]),
@@ -400,30 +399,30 @@ mod tests {
 
     #[test]
     fn prefix_end_bounds_descendants_without_capturing_siblings() {
-        let prefix = [KeyElement::str("us-west"), KeyElement::str("dc-01")];
+        let prefix = [KeyElement::str("us-west"), KeyElement::str("cust-alfki")];
         let start = encode_tuple(&prefix).expect("encode prefix");
         let end = exclusive_prefix_end(&prefix).expect("prefix end");
 
         let child = KeyTuple::new([
             KeyElement::str("us-west"),
-            KeyElement::str("dc-01"),
-            KeyElement::str("rack-99"),
+            KeyElement::str("cust-alfki"),
+            KeyElement::str("order-1099"),
         ])
         .encode()
         .expect("encode child");
 
         let nul_sibling = KeyTuple::new([
             KeyElement::str("us-west"),
-            KeyElement::str("dc-01\0"),
-            KeyElement::str("rack-01"),
+            KeyElement::str("cust-alfki\0"),
+            KeyElement::str("order-1001"),
         ])
         .encode()
         .expect("encode nul sibling");
 
         let next_sibling = KeyTuple::new([
             KeyElement::str("us-west"),
-            KeyElement::str("dc-02"),
-            KeyElement::str("rack-01"),
+            KeyElement::str("cust-anatr"),
+            KeyElement::str("order-1001"),
         ])
         .encode()
         .expect("encode next sibling");

@@ -12,15 +12,15 @@ Core architecture and protocol specification for StrataDB — a cloud-agnostic, 
 
 ## Keys, Keyspaces & Documents
 
-- **Namespaces & keyspaces.** A cluster hosts one or more namespaces (`default` out of the box), each containing named keyspaces (e.g. `default/devices`, `telemetry/alerts`).
+- **Namespaces & keyspaces.** A cluster hosts one or more namespaces (`default` out of the box), each containing named keyspaces (e.g. `storefront/orders`, `storefront/products`, `storefront/carts`).
 - **Hierarchical tuple keys.** Each keyspace declares an ordered list of key levels and their types (`string`, `int64`, `uint64`, `float64`, `bool`, `bytes`, `uuid`, `timestamp`), for example:
   ```text
-  keyspace: devices
-  levels:   (region: string, site: string, zone: string, kind: string, device_id: uuid)
-  group:    depth 2  -> (region, site)
+  keyspace: orders
+  levels:   (region: string, customer_id: string, order_id: uuid, detail_id: string)
+  group:    depth 3  -> (region, customer_id, order_id)
   ```
-- **Order-preserving binary encoding (`strata-keys`).** Tuples encode to lexicographically comparable byte strings so tuple order equals unsigned byte order. A prefix (`us-west:dc-01:*`) maps directly to one contiguous byte range `[enc(prefix), exclusive_end(prefix))`.
-- **Transaction groups.** A keyspace sets a `group_depth` prefix (e.g. `region:site`). Splits never cut across a transaction group, allowing atomic multi-key `Batch` operations and synchronous local secondary indexes inside a group without distributed 2PC.
+- **Order-preserving binary encoding (`strata-keys`).** Tuples encode to lexicographically comparable byte strings so tuple order equals unsigned byte order. A prefix (`us-west:cust-alfki:*`) maps directly to one contiguous byte range `[enc(prefix), exclusive_end(prefix))`.
+- **Transaction groups.** A keyspace sets a `group_depth` prefix (e.g. `region:customer_id:order_id`). Splits never cut across a transaction group, so an order header and all of its order details (`line-001`, `line-002`, …) live together and support atomic multi-key `Batch` operations and synchronous local secondary indexes without distributed 2PC.
 - **Documents.** UTF-8 JSON bytes carried end to end as `Bytes` without unnecessary transcoding. Maximum document size defaults to 2 MiB; key tuple max 1 KiB.
 
 ## Partitions, Liveness & Epochs

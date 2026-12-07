@@ -169,37 +169,34 @@ mod tests {
 
     #[test]
     fn plans_exact_prefix_and_skip_scan_queries() {
-        let dev = Uuid::nil();
+        let order_id = Uuid::nil();
         let exact = KeyPattern::new()
             .eq(KeyElement::str("us-west"))
-            .eq(KeyElement::str("dc-01"))
-            .eq(KeyElement::str("rack-04"))
-            .eq(KeyElement::str("sensor"))
-            .eq(KeyElement::Uuid(dev));
+            .eq(KeyElement::str("cust-alfki"))
+            .eq(KeyElement::Uuid(order_id))
+            .eq(KeyElement::str("line-001"));
         assert!(matches!(
-            plan_pattern(&exact, 5).expect("plan"),
+            plan_pattern(&exact, 4).expect("plan"),
             RangePlan::Exact { .. }
         ));
 
         let prefix = KeyPattern::new()
             .eq(KeyElement::str("us-west"))
-            .eq(KeyElement::str("dc-01"))
-            .any()
+            .eq(KeyElement::str("cust-alfki"))
             .any()
             .any();
         assert!(matches!(
-            plan_pattern(&prefix, 5).expect("plan"),
+            plan_pattern(&prefix, 4).expect("plan"),
             RangePlan::Prefix { end: Some(_), .. }
         ));
 
         let skip = KeyPattern::new()
             .eq(KeyElement::str("us-west"))
             .any()
-            .eq(KeyElement::str("rack-04"))
-            .eq(KeyElement::str("sensor"))
-            .any();
-        match plan_pattern(&skip, 5).expect("plan") {
-            RangePlan::SkipScan { skip_levels, .. } => assert_eq!(skip_levels, vec![1]),
+            .any()
+            .eq(KeyElement::str("header"));
+        match plan_pattern(&skip, 4).expect("plan") {
+            RangePlan::SkipScan { skip_levels, .. } => assert_eq!(skip_levels, vec![1, 2]),
             other => panic!("expected SkipScan, got {other:?}"),
         }
     }
@@ -209,45 +206,45 @@ mod tests {
         let keys = [
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-01"),
-                KeyElement::str("rack-01"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-alfki"),
+                KeyElement::str("order-1001"),
+                KeyElement::str("header"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-01"),
-                KeyElement::str("rack-04"),
-                KeyElement::str("fan"),
+                KeyElement::str("cust-alfki"),
+                KeyElement::str("order-1001"),
+                KeyElement::str("line-001"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-01"),
-                KeyElement::str("rack-04"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-alfki"),
+                KeyElement::str("order-1001"),
+                KeyElement::str("line-002"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-01"),
-                KeyElement::str("rack-09"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-alfki"),
+                KeyElement::str("order-1002"),
+                KeyElement::str("header"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-02"),
-                KeyElement::str("rack-02"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-anatr"),
+                KeyElement::str("order-2001"),
+                KeyElement::str("header"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-02"),
-                KeyElement::str("rack-04"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-anatr"),
+                KeyElement::str("order-2001"),
+                KeyElement::str("line-001"),
             ]),
             KeyTuple::new([
                 KeyElement::str("us-west"),
-                KeyElement::str("dc-03"),
-                KeyElement::str("rack-05"),
-                KeyElement::str("sensor"),
+                KeyElement::str("cust-anton"),
+                KeyElement::str("order-3001"),
+                KeyElement::str("line-001"),
             ]),
         ];
         let encoded: Vec<(Bytes, KeyTuple)> = keys
@@ -258,8 +255,8 @@ mod tests {
         let pattern = KeyPattern::new()
             .eq(KeyElement::str("us-west"))
             .any()
-            .eq(KeyElement::str("rack-04"))
-            .eq(KeyElement::str("sensor"));
+            .any()
+            .eq(KeyElement::str("header"));
 
         let expected: Vec<KeyTuple> = keys
             .iter()
@@ -285,6 +282,6 @@ mod tests {
         }
 
         assert_eq!(results, expected);
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
     }
 }

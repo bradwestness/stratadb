@@ -1,6 +1,6 @@
 //! Order-preserving hierarchical tuple key encoding and skip-scan range planning.
 //!
-//! Tuples such as `("us-west", "dc-01", "rack-04", "sensor", uuid)` encode to
+//! Tuples such as `("us-west", "cust-alfki", order_uuid, "line-001")` encode to
 //! lexicographically comparable byte strings so unsigned byte comparison equals
 //! tuple order across every supported element type.
 

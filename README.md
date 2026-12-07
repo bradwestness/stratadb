@@ -6,7 +6,7 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 
 ## Highlights
 
-- **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Region:Site:Zone:Kind:DeviceId` (`us-west:dc-01:rack-04:sensor:<uuid>`). A prefix (`us-west:dc-01:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`us-west:*:rack-04:sensor:*`) use skip-scan instead of full table scans.
+- **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Region:Customer:Order:Detail` (`us-west:cust-alfki:<order-uuid>:line-001`) or `Category:Supplier:Product` (`beverages:exotic-liquids:chai`). A prefix (`us-west:cust-alfki:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`us-west:*:*:header` or `*:exotic-liquids:*`) use skip-scan instead of full table scans.
 - **Pluggable PaaS object storage across every major cloud.** All storage sits behind four minimal traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`) with an executable conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `TR1`–`TR3`, `CK1`–`CK3`). Plug in AWS S3 / S3 Express One Zone, Azure Blob Storage (Hot/Premium ZRS), Google Cloud Storage, Cloudflare R2, MinIO / Ceph RGW / VersityGW, or zero-container local `filesystem` storage.
 - **Composable tier profiles (`object`, `memory-object`, `full`).** Choose the latency/cost tradeoff per keyspace:
   - `object` — stateless compute over object storage only (no local disks, tens-of-ms commits, RPO 0).
