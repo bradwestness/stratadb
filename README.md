@@ -1,6 +1,14 @@
+[![StrataDB Logo](https://raw.githubusercontent.com/bradwestness/stratadb/main/assets/icon.png)](https://stratadb.westness.cc)
+
 # StrataDB
 
+[![CI](https://github.com/bradwestness/stratadb/actions/workflows/ci.yml/badge.svg)](https://github.com/bradwestness/stratadb/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-2024-DEA584)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/bradwestness/stratadb/blob/main/LICENSE)
+
 **A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed.**
+
+[Website](https://stratadb.westness.cc) · [Rust API Docs](https://stratadb.westness.cc/api/) · [Wiki](https://github.com/bradwestness/stratadb/wiki) · [Deployment Guide](https://github.com/bradwestness/stratadb/wiki/deployment) · [Roadmap](https://github.com/bradwestness/stratadb/blob/main/ROADMAP.md) · [Changelog](https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md)
 
 StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: you do not need to maintain Raft or a monolithic cluster controller to get horizontal writes, millisecond commits, RPO 0 failover, and a Cosmos-style pull change feed. Instead, single-writer partitions replicate a fenced append-only log across two availability zones (or write directly to object storage in stateless profiles), while **any cloud's PaaS object storage** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory) acts as the configuration master, cold tier, and durable archive.
 

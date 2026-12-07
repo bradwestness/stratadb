@@ -15,3 +15,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `strata-cli check-substrate` and `strata-cli init` commands with `--store` / `STRATA_STORE_URL` URI support (`file://`, `memory://`, `s3://`, `gs://`, `az://`) to certify object stores against `OS1`–`OS11`, initialize cluster generation markers, and emit `strata.toml`.
 - Zero-config `strata-node dev` mode and `STRATA_STORE_URL` startup support in `strata-server`.
 - Core architecture, design, deployment, multi-cloud substrate, simulation, and querying documentation.
+- Project site (`site/`), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.

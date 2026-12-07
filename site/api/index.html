@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>StrataDB Rust API Reference</title>
+  <meta name="description" content="Rustdoc API reference for StrataDB workspace crates." />
+  <link rel="canonical" href="https://stratadb.westness.cc/api/" />
+  <link rel="icon" href="../assets/icon.png" type="image/png" />
+  <link rel="stylesheet" href="../styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="../">
+        <img src="../assets/icon.png" alt="StrataDB" width="28" height="28" />
+        <span>StrataDB</span>
+      </a>
+      <nav class="nav">
+        <a href="../">Home</a>
+        <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+        <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="section">
+      <div class="container">
+        <h2>Rust API Reference</h2>
+        <p class="section-lead">
+          Generated from the StrataDB workspace library crates with <code>cargo doc --no-deps --workspace --lib</code>.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <h3><a href="strata_substrate/index.html">strata_substrate</a></h3>
+            <p>Four minimal storage/runtime traits (<code>ObjectStore</code>, <code>LogDevice</code>, <code>Transport</code>, <code>Clock</code>), <code>Env</code>, in-memory adapters, and the <code>testkit</code> conformance suite.</p>
+          </article>
+          <article class="card">
+            <h3><a href="strata_keys/index.html">strata_keys</a></h3>
+            <p>Order-preserving hierarchical tuple key encoder, range/exclusive-end helpers, transaction-group prefixes, and wildcard skip-scan planner.</p>
+          </article>
+          <article class="card">
+            <h3><a href="strata_node/index.html">strata_node</a></h3>
+            <p>Cloud-agnostic, deterministic database engine library generic over <code>E: Env</code>.</p>
+          </article>
+          <article class="card">
+            <h3><a href="strata_host/index.html">strata_host</a></h3>
+            <p>Host-local adapters: atomic <code>FilesystemObjectStore</code> and <code>SystemClock</code>.</p>
+          </article>
+          <article class="card">
+            <h3><a href="strata_cloud/index.html">strata_cloud</a></h3>
+            <p>Multi-cloud PaaS object-store adapters over <code>object_store</code> (AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO).</p>
+          </article>
+          <article class="card">
+            <h3><a href="strata_sim/index.html">strata_sim</a></h3>
+            <p>Deterministic simulation harness, virtual seams, seeded fault injector, and invariant checkers.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>MIT Licensed &middot; StrataDB Rust API Docs</span>
+      <span><a href="../">Back to stratadb.westness.cc</a></span>
+    </div>
+  </footer>
+</body>
+</html>

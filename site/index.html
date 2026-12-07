@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>StrataDB — Cloud-Agnostic Hierarchical-Key Document Database in Rust</title>
+  <meta name="description" content="A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed." />
+  <meta name="author" content="Brad Westness" />
+  <link rel="canonical" href="https://stratadb.westness.cc/" />
+  <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="StrataDB" />
+  <meta property="og:locale" content="en_US" />
+  <meta property="og:title" content="StrataDB — Cloud-Agnostic Hierarchical-Key Document Database" />
+  <meta property="og:description" content="Horizontally scaling hierarchical-key document database built on pluggable cloud object storage (S3, Azure Blob, GCS, R2, MinIO, local FS) — whose commit log is also its change feed." />
+  <meta property="og:url" content="https://stratadb.westness.cc/" />
+  <meta property="og:image" content="https://stratadb.westness.cc/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="StrataDB — Cloud-agnostic hierarchical-key document database built in Rust on pluggable object storage." />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="StrataDB — Cloud-Agnostic Hierarchical-Key Document Database" />
+  <meta name="twitter:description" content="Horizontally scaling hierarchical-key document database built on pluggable cloud object storage — whose commit log is also its change feed." />
+  <meta name="twitter:image" content="https://stratadb.westness.cc/og-image.png" />
+  <meta name="twitter:image:alt" content="StrataDB — Cloud-agnostic hierarchical-key document database built in Rust on pluggable object storage." />
+
+  <link rel="icon" href="assets/icon.png" type="image/png" />
+  <link rel="apple-touch-icon" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "StrataDB",
+    "url": "https://stratadb.westness.cc/",
+    "image": "https://stratadb.westness.cc/og-image.png",
+    "codeRepository": "https://github.com/bradwestness/stratadb",
+    "programmingLanguage": "Rust",
+    "license": "https://opensource.org/licenses/MIT",
+    "description": "Cloud-agnostic, horizontally scaling hierarchical-key document database built on pluggable object storage whose per-partition commit log is also its change feed.",
+    "author": {
+      "@type": "Person",
+      "name": "Brad Westness",
+      "url": "https://brad.westness.cc/about/"
+    }
+  }
+  </script>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="./">
+        <img src="assets/icon.png" alt="StrataDB" width="28" height="28" />
+        <span>StrataDB</span>
+      </a>
+      <nav class="nav">
+        <a href="api/">API Docs</a>
+        <a href="#tiers">Tier Profiles</a>
+        <a href="#how-it-differs">Comparison</a>
+        <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+        <a href="https://github.com/bradwestness/stratadb/blob/main/ROADMAP.md">Roadmap</a>
+        <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+          <svg class="icon-sun" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="icon-moon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-inner">
+        <img class="hero-logo" src="assets/logo.png" alt="StrataDB Logo" width="112" height="112" />
+        <h1>Hierarchical-key document database on any object store</h1>
+        <p class="subtitle">
+          Horizontal writes, millisecond commits, <strong>RPO 0</strong> failover, and a Cosmos-style pull change feed
+          without Raft or a cluster controller. Single-writer partitions replicate a fenced log across availability zones,
+          while <strong>any PaaS object store</strong> serves as configuration master, cold tier, and durable archive.
+        </p>
+
+        <div class="install-box">
+          <code>cargo run -p strata-server -- dev</code>
+        </div>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="api/"><span>Browse Rust API Docs</span><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+          <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb/wiki/deployment">Deployment Guide</a>
+          <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb">View on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <h2>Core Pillars</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+              <span>Hierarchical Tuple Keys</span>
+            </h3>
+            <p>
+              Typed ordered tuples like <code>Department:Category:Brand:Model:Sku</code> range-partition naturally.
+              Prefix queries scan one contiguous range, hot prefixes split deeper automatically, and wildcard queries
+              use <strong>skip-scan</strong> instead of full table scans.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+              <span>Pluggable PaaS Object Storage</span>
+            </h3>
+            <p>
+              Engine crates depend only on four minimal traits (<code>ObjectStore</code>, <code>LogDevice</code>,
+              <code>Transport</code>, <code>Clock</code>) certified by an executable conformance suite (<code>OS1</code>&ndash;<code>OS11</code>).
+              Run on AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, or local disk.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+              <span>Commit Log = Change Feed</span>
+            </h3>
+            <p>
+              Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead.
+              Partition splits remain transparent via log lineage, and every delete emits a tombstone with the
+              previous document.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span>RPO 0 Failover, No Raft</span>
+            </h3>
+            <p>
+              Single-writer partitions replicate a fenced log across two zones. If a replica or zone fails, the surviving
+              owner shrinks to RF 1 with one conditional object-store CAS write and switches to upload-before-ack so
+              no acknowledged write is ever lost.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>
+              <span>Atomic JSON Patch &amp; TTL</span>
+            </h3>
+            <p>
+              Partial updates (<code>set</code>, <code>add</code>, <code>remove</code>, <code>increment</code>) with
+              optional CEL preconditions apply in log order without read-modify-write loops. Per-keyspace and per-write
+              TTLs hide expired docs immediately and sweep them into the change feed.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>
+              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>Deterministic Simulation</span>
+            </h3>
+            <p>
+              Every engine crate is generic over <code>Env</code> with zero ambient clocks, OS randomness, or direct I/O.
+              <code>strata-sim</code> drives thousands of seeded crash, partition, torn-write, and outage schedules with
+              exact bit-for-bit replay.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt">
+      <div class="container">
+        <h2>Zero-Config Local Dev to Any Cloud Bucket</h2>
+        <p class="section-lead">
+          No Docker Compose stack, no etcd quorum, and no cloud account required to get started. Certify any local
+          directory or PaaS bucket against <code>OS1</code>&ndash;<code>OS11</code> and boot directly from a single URL.
+        </p>
+        <pre class="code-block"><code><span class="tok-cm"># 1. Start a zero-config local dev node (persists to .strata-local/store)</span>
+cargo run -p strata-server -- dev
+
+<span class="tok-cm"># 2. Certify any directory or cloud bucket against OS1–OS11 and generate strata.toml</span>
+cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
+cargo run -p strata-server -- start --config /tmp/strata.toml
+
+<span class="tok-cm"># 3. Or boot directly against S3, Cloudflare R2, GCS, or Azure Blob via STRATA_STORE_URL</span>
+<span class="tok-ty">STRATA_STORE_URL</span>=<span class="tok-str">"s3://my-bucket?region=us-west-2"</span> \
+  cargo run -p strata-server --features all-clouds -- start</code></pre>
+      </div>
+    </section>
+
+    <section id="tiers" class="section">
+      <div class="container">
+        <h2>Composable Tier Profiles</h2>
+        <p class="section-lead">
+          Choose the latency, durability, and infrastructure footprint per keyspace&mdash;from completely stateless
+          containers over object storage to sub-3 ms two-zone NVMe replication.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <span class="tier-badge">object</span>
+            <h3>Stateless Object-Only</h3>
+            <p>
+              Compute nodes hold no local disks at all. Every commit writes straight to your PaaS object store with
+              conditional CAS fencing.
+            </p>
+            <ul class="card-list">
+              <li>Zero local volumes or stateful node management</li>
+              <li>Tens-of-ms commit latency, RPO 0 durability</li>
+              <li>Ideal for serverless, bursty, or archive-heavy keyspaces</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="tier-badge">memory-object</span>
+            <h3>Stateless + Warm Memory Cache</h3>
+            <p>
+              Adds in-memory read caches, warm followers, and low-latency change-feed tailing while keeping compute
+              nodes completely stateless.
+            </p>
+            <ul class="card-list">
+              <li>Sub-millisecond cached point &amp; prefix reads</li>
+              <li>Fast cold starts and effortless autoscaling</li>
+              <li>Great fit for read-heavy catalogs, carts, and configs</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="tier-badge tier-badge-accent">full</span>
+            <h3>Two-Zone Replicated Log (RF 2)</h3>
+            <p>
+              Replicates a fenced append-only log across two availability zones on NVMe or block volumes, batching
+              segments to object storage in the background.
+            </p>
+            <ul class="card-list">
+              <li>~1&ndash;3 ms commit latency with automatic group commit</li>
+              <li>Single-CAS shrink to RF 1 + upload-before-ack on zone loss</li>
+              <li>RPO 0 across both normal operation and degraded failover</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt">
+      <div class="container">
+        <h2>Hierarchical Keys &amp; Schema as Code</h2>
+        <p class="section-lead">
+          Model natural hierarchies like a storefront catalog (<code>department:category:brand:model:sku</code>) or
+          co-located order aggregates (<code>region:customer_id:order_id:line_id</code>) with declarative
+          <code>strata/schema.yaml</code> files.
+        </p>
+        <div class="code-stack">
+          <pre class="code-block"><code><span class="tok-kw">namespace</span>: <span class="tok-str">storefront</span>
+
+<span class="tok-kw">keyspaces</span>:
+  <span class="tok-ty">products</span>:
+    <span class="tok-kw">tier_profile</span>: <span class="tok-str">full</span>
+    <span class="tok-kw">key_levels</span>:
+      - { <span class="tok-kw">name</span>: <span class="tok-str">department</span>, <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
+      - { <span class="tok-kw">name</span>: <span class="tok-str">category</span>,   <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
+      - { <span class="tok-kw">name</span>: <span class="tok-str">brand</span>,      <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
+      - { <span class="tok-kw">name</span>: <span class="tok-str">model</span>,      <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
+      - { <span class="tok-kw">name</span>: <span class="tok-str">sku</span>,        <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
+    <span class="tok-kw">group_depth</span>: <span class="tok-num">2</span> <span class="tok-cm"># atomic batches &amp; synchronous local indexes within (department, category)</span>
+    <span class="tok-kw">feed_images</span>: <span class="tok-str">new_and_old</span></code></pre>
+
+          <div class="compare-table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Key Pattern</th>
+                  <th scope="col">Execution Strategy</th>
+                  <th scope="col">Partitions Touched</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>("electronics", "audio", "acoustix", "pro-5", "sku-4821")</code></td>
+                  <td>Point <code>Get</code></td>
+                  <td>1</td>
+                </tr>
+                <tr>
+                  <td><code>("electronics", "audio", *, *, *)</code></td>
+                  <td>Contiguous prefix <code>Scan</code></td>
+                  <td>Only partitions overlapping <code>electronics:audio</code></td>
+                </tr>
+                <tr>
+                  <td><code>("electronics", *, "acoustix", *, *)</code></td>
+                  <td><strong>Skip-scan</strong> (seeks directly to next distinct <code>category</code>)</td>
+                  <td>Partitions overlapping <code>electronics</code></td>
+                </tr>
+                <tr>
+                  <td><code>("us-west", "cust-42", order_id, *)</code></td>
+                  <td>Single-group order + line-item range read</td>
+                  <td>1 (atomic transaction group)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p>
+          <a class="inline-link" href="https://github.com/bradwestness/stratadb/wiki/querying"><span>Explore querying, JSON Patch, and change feed docs</span><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+        </p>
+      </div>
+    </section>
+
+    <section id="how-it-differs" class="section">
+      <div class="container">
+        <h2>How StrataDB Differs</h2>
+        <p class="section-lead">
+          Designed for workloads that want horizontal range-partitioned document storage, deep hierarchical keys,
+          and an unlimited pull change feed without vendor lock-in or Raft operational overhead.
+        </p>
+
+        <div class="compare-table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col">PostgreSQL</th>
+                <th scope="col">Cosmos DB / DynamoDB</th>
+                <th scope="col">CockroachDB / YugabyteDB</th>
+                <th scope="col" class="col-strata">StrataDB</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Horizontal write scale</th>
+                <td>Single primary writer</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td class="col-strata">Yes (range-partitioned single-writer partitions)</td>
+              </tr>
+              <tr>
+                <th scope="row">Key model</th>
+                <td>Flat relational tables &amp; B-trees</td>
+                <td>Hashed partition key (+ 1 sort key / 3-level hash)</td>
+                <td>Relational SQL / range-sharded KV</td>
+                <td class="col-strata">Arbitrary-depth ordered tuple keys with skip-scan</td>
+              </tr>
+              <tr>
+                <th scope="row">Change feed</th>
+                <td>Replication slots (server state per consumer)</td>
+                <td>Pull cursors (Cosmos) / 24 h shard streams (DynamoDB)</td>
+                <td>Push to Kafka / sink per stream</td>
+                <td class="col-strata">Pull-model cursors directly over the commit log; zero per-consumer server state</td>
+              </tr>
+              <tr>
+                <th scope="row">Deletes in feed</th>
+                <td>Only full row with <code>REPLICA IDENTITY FULL</code></td>
+                <td>Optional / limited window</td>
+                <td>With <code>diff</code> option</td>
+                <td class="col-strata">Always includes previous document + tombstone</td>
+              </tr>
+              <tr>
+                <th scope="row">Partial updates</th>
+                <td>SQL <code>UPDATE</code></td>
+                <td>JSON Patch / UpdateExpression</td>
+                <td>SQL <code>UPDATE</code></td>
+                <td class="col-strata">Atomic JSON Patch with CEL preconditions in log order</td>
+              </tr>
+              <tr>
+                <th scope="row">Replication &amp; ops</th>
+                <td>Streaming / Patroni</td>
+                <td>Managed cloud-only</td>
+                <td>Raft consensus (3+ nodes)</td>
+                <td class="col-strata">Object-store-coordinated RF-2 log (no Raft/controller), or stateless <code>object</code> profile</td>
+              </tr>
+              <tr>
+                <th scope="row">Cloud portability</th>
+                <td>Self-host anywhere</td>
+                <td>Locked to Azure / AWS</td>
+                <td>Multi-cloud</td>
+                <td class="col-strata">Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://brad.westness.cc">Brad Westness</a></span>
+      <span>
+        <a href="api/">API Docs</a> &middot;
+        <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a> &middot;
+        <a href="https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md">Changelog</a> &middot;
+        <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var THEME_KEY = "theme";
+      var root = document.documentElement;
+      var btn = document.getElementById("theme-toggle");
+      var mq = window.matchMedia("(prefers-color-scheme: light)");
+      var getSystem = function () { return mq.matches ? "light" : "dark"; };
+      var getEffective = function () { return root.getAttribute("data-theme") || getSystem(); };
+      var save = function (v) {
+        try {
+          if (v) localStorage.setItem(THEME_KEY, v);
+          else localStorage.removeItem(THEME_KEY);
+        } catch (e) {}
+      };
+      if (btn) {
+        btn.addEventListener("click", function () {
+          var target = getEffective() === "dark" ? "light" : "dark";
+          if (target === getSystem()) {
+            root.removeAttribute("data-theme");
+            save(null);
+          } else {
+            root.setAttribute("data-theme", target);
+            save(target);
+          }
+        });
+      }
+      if (mq.addEventListener) {
+        mq.addEventListener("change", function () {
+          if (!root.getAttribute("data-theme")) return;
+          if (root.getAttribute("data-theme") === getSystem()) {
+            root.removeAttribute("data-theme");
+            save(null);
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
