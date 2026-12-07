@@ -32,6 +32,7 @@ tokio = { version = "1.44", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 
 strata-substrate = { path = "crates/strata-substrate" }

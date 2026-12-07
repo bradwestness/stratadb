@@ -47,19 +47,27 @@ flowchart LR
 ## Quick start
 
 ```bash
-# Run formatting, strict clippy lints, file-size check, and all tests
+# 1. Start a zero-config local dev node (no Docker or cloud account needed)
+cargo run -p strata-server -- dev
+
+# 2. Certify any local directory or cloud bucket against OS1–OS11 and generate strata.toml
+cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
+cargo run -p strata-server -- start --config /tmp/strata.toml
+
+# 3. Or point directly at any cloud object store via URL (build with --features all-clouds)
+STRATA_STORE_URL="s3://my-bucket?region=us-west-2" cargo run -p strata-server --features all-clouds -- start
+
+# 4. Run full local verification gates
 ./scripts/check-file-sizes.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-
-# Certify a local directory (or any configured cloud bucket) against OS1–OS11
-cargo run -p strata-cli -- check-substrate --adapter filesystem --path /tmp/strata-check
 ```
 
 ## Documentation
 
 - [ROADMAP.md](ROADMAP.md) — Forward-looking build phases (**Now / Next / Later**)
+- [docs/deployment.md](docs/deployment.md) — Zero-config dev, `STRATA_STORE_URL` setup, `strata-cli init`, VMs, serverless & Kubernetes deployment
 - [docs/architecture.md](docs/architecture.md) — System diagrams, storage tiers, write/read/failover/split flows
 - [docs/design.md](docs/design.md) — Detailed protocol, storage, tier profiles, indexing, and security design
 - [docs/substrates.md](docs/substrates.md) — Pluggable PaaS object-store guide (AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, local FS) and `OS1`–`OS12` contract

@@ -1,0 +1,99 @@
+# Installation & Deployment Guide
+
+StrataDB is designed to run anywhere — from a single binary on a laptop to a two-VM homelab cluster over Tailscale, serverless containers, or multi-zone Kubernetes on AWS, GCP, Azure, or Cloudflare R2. Because there is **no cluster controller, no etcd, and no 3-node Raft bootstrap quorum**, setup stays minimal at every tier.
+
+## 1. Zero-Config Local Development (`strata-node dev`)
+
+Start a local node in seconds with zero configuration files, zero Docker containers, and zero cloud accounts:
+
+```bash
+# Persists data to .strata-local/store using the local filesystem adapter
+cargo run -p strata-server -- dev
+
+# Ephemeral in-memory instance (disappears on exit)
+cargo run -p strata-server -- dev --in-memory
+```
+
+## 2. Single-URL Configuration (`STRATA_STORE_URL`)
+
+Instead of writing a TOML file, you can point `strata-node` or `strata-cli` at any supported storage URL via `--store-url` or the `STRATA_STORE_URL` environment variable. Cloud adapters automatically use each provider's standard credential chain (AWS IRSA / Pod Identity / `~/.aws`, GCP ADC / Workload Identity, Azure Workload Identity / env vars).
+
+| Provider | Example `STRATA_STORE_URL` |
+|---|---|
+| Local directory | `file:///var/lib/strata/store` |
+| In-memory (tests) | `memory://local` |
+| AWS S3 | `s3://my-strata-prod?region=us-west-2` |
+| Cloudflare R2 | `s3://strata-prod?endpoint=https://<acct>.r2.cloudflarestorage.com&region=auto` |
+| MinIO / VersityGW (local) | `s3://strata-dev?endpoint=http://127.0.0.1:9000&region=us-east-1&allow_http=true` |
+| Google Cloud Storage | `gs://my-strata-prod` |
+| Azure Blob Storage | `az://mystrataprod/strata` |
+| Azurite (local) | `az://devstoreaccount1/strata?endpoint=http://127.0.0.1:10000/devstoreaccount1` |
+
+Query parameters supported across cloud URLs:
+- `redundancy=multi-zone|single-zone` (defaults to `multi-zone` for cloud stores and `single-zone` for `file://`)
+- `region=<region>` (required for `s3://`, defaults to `us-east-1` when `endpoint` is set)
+- `endpoint=<url>` and `allow_http=true|false` (for S3-compatible stores or local emulators)
+
+## 3. Guided Cluster Bootstrap (`strata-cli init`)
+
+Before trusting a new bucket or directory, run `strata-cli init`. It certifies the backend against `OS1`–`OS11`, creates the cluster generation marker (`cluster/generation.json`) via an atomic create-only write, and generates a ready-to-run `strata.toml`:
+
+```bash
+# Local directory
+cargo run -p strata-cli -- init \
+  --store file:///tmp/my-strata-store \
+  --output /tmp/strata.toml
+
+# S3 / Cloudflare R2 / MinIO (build with `--features all-clouds` or `--features s3-compatible`)
+cargo run -p strata-cli --features all-clouds -- init \
+  --store "s3://my-bucket?region=us-west-2" \
+  --profile full \
+  --multi-zone \
+  --output strata.toml
+```
+
+Then boot a node from that config:
+
+```bash
+cargo run -p strata-server -- start --config /tmp/strata.toml
+```
+
+## 4. Zero-Seed Peer Discovery (VMs, Tailscale, Containers, Kubernetes)
+
+Every StrataDB node publishes its reachable `advertise_addr` and `zone` inside its object-store liveness record (`cluster/nodes/{node_id}`). Nodes discover peers directly from object storage — no static seed lists and no Kubernetes-specific headless DNS required.
+
+### Two-VM / Homelab Cluster (systemd + Any Object Store)
+
+Run two equal Linux VMs (even on a private Tailscale tailnet) pointing at the same S3, R2, GCS, or Azure Blob bucket:
+
+```toml
+[node]
+node_id = "node-a"
+zone = "zone-1"
+multi_zone = true
+default_profile = "full"
+
+[substrate.primary]
+adapter = "s3-compatible"
+bucket = "strata-homelab"
+endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+region = "auto"
+redundancy = "multi-zone"
+```
+
+### Serverless & Stateless Containers (`object` / `memory-object` Profiles)
+
+Because `object` and `memory-object` keyspaces require **no local disk**, nodes can run as plain stateless containers on Fly.io, Google Cloud Run, AWS ECS Fargate, Nomad, or a Kubernetes `Deployment` — scaling horizontally or to zero with `RPO 0`.
+
+### Kubernetes (`full` Profile)
+
+For millisecond commits (`full` profile), run a cloud-agnostic `StatefulSet` with:
+- One PVC per pod using whichever `storageClassName` your cluster already provides (AWS `gp3`/`io2`, GCP `hyperdisk-balanced`, Azure `managed-csi-premium-v2`, or `local-path` on bare metal)
+- Pod anti-affinity across `topology.kubernetes.io/zone`
+- Standard cloud workload identity attached to the pod's ServiceAccount
+
+## 5. Distribution Targets (Planned)
+
+- **Static binaries:** Prebuilt GitHub Release archives (`x86_64` / `aarch64` Linux & macOS) with all cloud adapters compiled in (`all-clouds`), plus `cargo install`.
+- **Single distroless OCI image:** `ghcr.io/bradwestness/stratadb` with all cloud adapters compiled in.
+- **Embedded Rust mode:** Because `strata-node` is a pure library generic over `Env`, Rust applications will be able to embed a stateless `object`-profile node directly in-process over any `ObjectStore`.

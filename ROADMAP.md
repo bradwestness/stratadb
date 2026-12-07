@@ -43,11 +43,15 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
   - Implement opt-in `QueryMetrics` and keyspace-level `GetIndexAdvice` recommendations.
   - Implement declarative schema-as-code (`ApplySchema` dry-run plan/apply) and live tier-profile migrations (`object` ↔ `memory-object` ↔ `full`).
   - Explore live queries (`Watch` with `ENTERED`/`UPDATED`/`LEFT` transitions), time-travel reads, and aggregate pushdown.
+- **Local & developer ergonomics**
+  - Add one-command local multi-node cluster orchestration (`strata-cli local up --nodes 2`) over a shared local directory for testing failover, shrink, regrow, and splits without Docker.
+  - Expose an embedded Rust library mode for running a single-node `object`-profile instance in-process over any `ObjectStore`.
 - **Multi-cloud operations & security (Phase 6)**
+  - Implement zero-seed peer discovery via `advertise_addr` in object-store liveness records (works identically on VMs, Tailscale, Fly.io, ECS, Nomad, and Kubernetes).
   - Implement decentralized rebalancing, automated replica repair, and RF 3 three-zone option.
   - Implement pluggable OIDC/JWT namespace authorization, mTLS peer transport, and engine envelope encryption (plus opt-in client-side field encryption).
   - Implement opt-in cross-region / cross-cloud dual upload (e.g., AWS S3 primary + GCS or R2 secondary) and cold restore.
-  - Ship OCI container image, generic Kubernetes StatefulSet/Deployment Helm chart, OpenTelemetry + Prometheus dashboards, and TLA+ protocol specs.
+  - Ship prebuilt static binaries (GitHub Releases with `all-clouds` compiled in), a distroless OCI image, Docker Compose (`deploy/compose/`), a generic `systemd` unit, a cloud-agnostic Kubernetes Helm chart, OpenTelemetry + Prometheus dashboards, and TLA+ protocol specs.
 - **SDKs & developer tooling (Phase 7)**
   - Build ergonomic Rust, Python, and C# SDKs verified against a cross-language conformance harness.
   - Expand `strata-cli` with JSON-lines output, cluster inspector, and interactive query/feed-tail commands.

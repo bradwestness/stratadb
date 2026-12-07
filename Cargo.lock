@@ -1649,11 +1649,16 @@ name = "strata-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "serde",
  "strata-cloud",
  "strata-host",
  "strata-substrate",
+ "tempfile",
  "tokio",
+ "toml",
+ "url",
  "uuid",
 ]
 
@@ -1667,6 +1672,7 @@ dependencies = [
  "serde",
  "strata-substrate",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1713,10 +1719,12 @@ dependencies = [
  "strata-host",
  "strata-node",
  "strata-substrate",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

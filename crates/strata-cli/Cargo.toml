@@ -16,12 +16,19 @@ all-clouds = ["strata-cloud/all-clouds"]
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+serde.workspace = true
 strata-cloud.workspace = true
 strata-host.workspace = true
 strata-substrate.workspace = true
 tokio.workspace = true
+toml.workspace = true
+url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

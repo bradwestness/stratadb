@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+mod url;
+
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::path::Path as OsPath;
