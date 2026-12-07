@@ -1,0 +1,17 @@
+//! Core storage, transport, and clock seams for StrataDB.
+//!
+//! Engine crates depend exclusively on this crate so they remain completely
+//! decoupled from cloud SDKs, local filesystems, and ambient OS clocks/entropy.
+
+pub mod memory;
+#[cfg(feature = "testkit")]
+pub mod testkit;
+pub mod traits;
+pub mod types;
+
+pub use traits::{Clock, Env, LogDevice, ObjectStore, Transport};
+pub use types::{
+    ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
+    ObjectMeta, ObjectPath, PathError, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+    TransportError, VersionToken, WallTime,
+};

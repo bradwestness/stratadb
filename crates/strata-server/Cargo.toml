@@ -1,0 +1,38 @@
+[package]
+name = "strata-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "strata-node"
+path = "src/main.rs"
+
+[features]
+default = []
+s3 = ["strata-cloud/s3"]
+s3-compatible = ["strata-cloud/s3-compatible"]
+azure = ["strata-cloud/azure"]
+gcs = ["strata-cloud/gcs"]
+all-clouds = ["strata-cloud/all-clouds"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde.workspace = true
+strata-cloud.workspace = true
+strata-host.workspace = true
+strata-node.workspace = true
+strata-substrate.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

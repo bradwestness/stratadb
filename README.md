@@ -1,0 +1,72 @@
+# StrataDB
+
+**A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed.**
+
+StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: you do not need to maintain Raft or a monolithic cluster controller to get horizontal writes, millisecond commits, RPO 0 failover, and a Cosmos-style pull change feed. Instead, single-writer partitions replicate a fenced append-only log across two availability zones (or write directly to object storage in stateless profiles), while **any cloud's PaaS object storage** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory) acts as the configuration master, cold tier, and durable archive.
+
+## Highlights
+
+- **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Region:Site:Zone:Kind:DeviceId` (`us-west:dc-01:rack-04:sensor:<uuid>`). A prefix (`us-west:dc-01:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`us-west:*:rack-04:sensor:*`) use skip-scan instead of full table scans.
+- **Pluggable PaaS object storage across every major cloud.** All storage sits behind four minimal traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`) with an executable conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `TR1`–`TR3`, `CK1`–`CK3`). Plug in AWS S3 / S3 Express One Zone, Azure Blob Storage (Hot/Premium ZRS), Google Cloud Storage, Cloudflare R2, MinIO / Ceph RGW / VersityGW, or zero-container local `filesystem` storage.
+- **Composable tier profiles (`object`, `memory-object`, `full`).** Choose the latency/cost tradeoff per keyspace:
+  - `object` — stateless compute over object storage only (no local disks, tens-of-ms commits, RPO 0).
+  - `memory-object` — adds in-memory read caches, warm followers, and low-latency feed tailing while keeping nodes stateless.
+  - `full` — adds a two-zone replicated log (RF 2 on NVMe or persistent block volumes) for ~1–3 ms commits; if one replica or zone fails, the surviving owner shrinks to RF 1 via one conditional object-store write and switches to upload-before-acknowledge so **RPO stays 0**.
+- **The commit log *is* the change feed.** Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead. Partition splits are transparent to consumers via log lineage, and **every delete of an existing document emits a tombstone with the previous document**.
+- **Atomic JSON Patch & TTL.** Partial updates (`set`, `add`, `remove`, `replace`, `increment`, `move`) with optional CEL preconditions apply in log order on the partition owner without read-modify-write contention. Per-keyspace and per-write TTL hides expired docs immediately and sweeps them into the change feed (`reason = EXPIRED`).
+- **Engine-maintained secondary indexes & query advice.** Synchronous local indexes inside a transaction group, async feed-driven global indexes with online backfill, CEL filter pushdown, and opt-in query metrics that surface concrete index advice without creating indexes behind your back.
+- **Deterministic simulation from day one.** Every engine crate is generic over `Env` with zero ambient clocks, OS randomness, or direct I/O, allowing `strata-sim` to run thousands of seeded fault-injection schedules (crashes, asymmetric partitions, torn writes, slow disks, object-store outages, clock skew) with exact bit-for-bit replay.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Apps["Applications<br/>(Rust, Python, C# SDKs & CLI)"] -->|gRPC| Cluster
+    subgraph Cluster["StrataDB Cluster (Equal Nodes, No Controller)"]
+        direction TB
+        L1["L1 Memory<br/>group commit, pending view, memtable"] --> L2["L2 Durable Log<br/>RF-2 local NVMe / block volume<br/>(or object-store log in stateless profiles)"]
+    end
+    L2 -->|"batched segments (1 s / 4 MiB)<br/>or upload-before-ack while degraded"| L3[("L3 Primary Object Store<br/>AWS S3 · Azure Blob · GCS · R2 · MinIO · Local FS<br/>heads, segments, SSTs, manifests, routing")]
+    L3 -.->|"opt-in dual upload"| DR[("Secondary Object Store<br/>paired region or second cloud")]
+    Cluster -->|"pull change feed<br/>(per-consumer cursors)"| Consumers["Alerting · Search · Analytics · Warehouses"]
+```
+
+## Workspace layout
+
+| Crate | Role |
+|---|---|
+| `crates/strata-substrate` | Four seam traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`), `Env`, `VersionToken`, `PutMode`, in-memory adapters, and the `testkit` capability conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `CK1`–`CK3`) |
+| `crates/strata-keys` | Order-preserving hierarchical tuple encoding, range/exclusive-end helpers, transaction-group prefixes, and wildcard skip-scan range planner |
+| `crates/strata-host` | Host-local adapters: `FilesystemObjectStore` (atomic create-only & CAS updates on local disk), `SystemClock`, and (Phase 1) `FormattedJournal` + gRPC peer transport |
+| `crates/strata-cloud` | Multi-cloud PaaS object-store adapters over `object_store` behind cargo features (`s3`, `azure`, `gcs`, `s3-compatible`) — strictly isolated from engine crates |
+| `crates/strata-node` | Cloud-agnostic, deterministic database engine library generic over `E: Env` |
+| `crates/strata-sim` | Deterministic simulation harness, virtual seams, fault injector, and invariant checkers (never links `strata-host` or `strata-cloud`) |
+| `crates/strata-server` | Thin composition-root binary (`strata-node`) wiring TOML-selected adapters into `strata-node` |
+| `crates/strata-cli` | Engineering & operator CLI (`strata-cli check-substrate` certifies any configured object store against `OS1`–`OS11`) |
+
+## Quick start
+
+```bash
+# Run formatting, strict clippy lints, file-size check, and all tests
+./scripts/check-file-sizes.sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Certify a local directory (or any configured cloud bucket) against OS1–OS11
+cargo run -p strata-cli -- check-substrate --adapter filesystem --path /tmp/strata-check
+```
+
+## Documentation
+
+- [ROADMAP.md](ROADMAP.md) — Forward-looking build phases (**Now / Next / Later**)
+- [docs/architecture.md](docs/architecture.md) — System diagrams, storage tiers, write/read/failover/split flows
+- [docs/design.md](docs/design.md) — Detailed protocol, storage, tier profiles, indexing, and security design
+- [docs/substrates.md](docs/substrates.md) — Pluggable PaaS object-store guide (AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, local FS) and `OS1`–`OS12` contract
+- [docs/simulation.md](docs/simulation.md) — Deterministic simulation architecture, fault model, and named invariants
+- [docs/querying.md](docs/querying.md) — Hierarchical key queries, skip-scan, CEL filters, patch, change feed, TTL, and schema as code
+- [AGENTS.md](AGENTS.md) — Engineering invariants and verification commands
+
+## License
+
+MIT — see [LICENSE](LICENSE).

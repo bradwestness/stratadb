@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/strata-substrate",
+    "crates/strata-keys",
+    "crates/strata-host",
+    "crates/strata-cloud",
+    "crates/strata-node",
+    "crates/strata-sim",
+    "crates/strata-server",
+    "crates/strata-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Brad Westness <brad@westness.cc>"]
+repository = "https://github.com/bradwestness/stratadb"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytes = { version = "1.10", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
+object_store = { version = "0.14", default-features = false }
+rand = { version = "0.9", default-features = false, features = ["small_rng"] }
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+
+strata-substrate = { path = "crates/strata-substrate" }
+strata-host = { path = "crates/strata-host" }
+strata-cloud = { path = "crates/strata-cloud" }
+strata-node = { path = "crates/strata-node" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

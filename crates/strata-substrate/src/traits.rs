@@ -1,0 +1,132 @@
+//! The four pluggable substrate seam traits and the deterministic [`Env`] bundle.
+
+use std::future::Future;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rand::RngCore;
+
+use crate::types::{
+    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
+    ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
+    WallTime,
+};
+
+/// Cold tier, archive, coordination records, and stateless object-store log (`OS1`–`OS12`).
+pub trait ObjectStore: Send + Sync {
+    /// Declared availability-zone redundancy (`OS12`).
+    fn redundancy(&self) -> Redundancy;
+
+    /// Fetches an object or byte range (`OS4`, `OS5`).
+    fn get(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> impl Future<Output = Result<Object, StoreError>> + Send;
+
+    /// Fetches object metadata without reading the body (`OS7`).
+    fn head(
+        &self,
+        path: &ObjectPath,
+    ) -> impl Future<Output = Result<ObjectMeta, StoreError>> + Send;
+
+    /// Conditionally writes an object (`OS1`, `OS2`, `OS3`, `OS11`).
+    fn put(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> impl Future<Output = Result<Stored, StoreError>> + Send;
+
+    /// Lists objects under `prefix` in ascending lexicographical order (`OS6`).
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send;
+
+    /// Idempotently removes an object (`OS8`). Deleting a missing path succeeds.
+    fn delete(&self, path: &ObjectPath) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// Hot-tier durable local log device for a partition (`LD1`–`LD5`).
+pub trait LogDevice: Send + Sync {
+    /// Declared durability class (`LD5`).
+    fn durability(&self) -> DurabilityClass;
+
+    /// Durably appends entries, optionally truncating entries strictly after `truncate_after` (`LD1`, `LD4`).
+    fn append(
+        &self,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> impl Future<Output = Result<(), LogError>> + Send;
+
+    /// Durably resets the log to empty at the given base point (`LD4`).
+    fn reset(&self, base: LogPoint) -> impl Future<Output = Result<(), LogError>> + Send;
+
+    /// Reads up to `max` entries starting at or after `from` in ascending position order (`LD2`).
+    fn read(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> impl Future<Output = Result<Vec<LogEntry>, LogError>> + Send;
+
+    /// Advises the device that entries strictly before `position` are archived and may be reclaimed.
+    fn trim_before(
+        &self,
+        position: LogPosition,
+    ) -> impl Future<Output = Result<(), LogError>> + Send;
+
+    /// Durably persists replica metadata such as `promised_epoch` (`LD4`).
+    fn save_meta(&self, meta: &ReplicaMeta) -> impl Future<Output = Result<(), LogError>> + Send;
+
+    /// Loads durable replica metadata if previously saved.
+    fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
+}
+
+/// Node-to-node RPC transport seam (`TR1`–`TR4`).
+pub trait Transport: Send + Sync {
+    /// Sends an opaque framed peer message to `peer_id` and awaits a reply (`TR2`, `TR3`).
+    fn call(
+        &self,
+        peer_id: &str,
+        method: &str,
+        payload: Bytes,
+    ) -> impl Future<Output = Result<Bytes, TransportError>> + Send;
+}
+
+/// Monotonic and wall-clock time seam (`CK1`–`CK3`).
+pub trait Clock: Send + Sync {
+    /// Monotonic nanoseconds since an arbitrary epoch; never decreases (`CK1`).
+    fn now(&self) -> MonoTime;
+
+    /// Wall-clock microseconds since Unix epoch (`CK2`). Used only for HLC timestamps.
+    fn wall(&self) -> WallTime;
+
+    /// Suspends until at least `now() + duration` (`CK3`).
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+}
+
+/// Static-dispatch environment bundle injected into every engine component.
+pub trait Env: Send + Sync + 'static {
+    type PrimaryStore: ObjectStore;
+    type Log: LogDevice;
+    type PeerTransport: Transport;
+    type EnvClock: Clock;
+    type Rng: RngCore + Send;
+
+    /// Primary object store (`primary` role).
+    fn primary_store(&self) -> &Self::PrimaryStore;
+
+    /// Optional local log device (`None` on stateless `object` / `memory-object` nodes).
+    fn log_device(&self) -> Option<&Self::Log>;
+
+    /// Node-to-node peer transport.
+    fn transport(&self) -> &Self::PeerTransport;
+
+    /// Clock implementation.
+    fn clock(&self) -> &Self::EnvClock;
+
+    /// Runs a closure with a deterministic or seeded PRNG.
+    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T;
+}

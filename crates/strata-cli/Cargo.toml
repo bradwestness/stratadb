@@ -1,0 +1,27 @@
+[package]
+name = "strata-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+s3 = ["strata-cloud/s3"]
+s3-compatible = ["strata-cloud/s3-compatible"]
+azure = ["strata-cloud/azure"]
+gcs = ["strata-cloud/gcs"]
+all-clouds = ["strata-cloud/all-clouds"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+strata-cloud.workspace = true
+strata-host.workspace = true
+strata-substrate.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

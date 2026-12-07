@@ -1,0 +1,245 @@
+//! Shared domain types for all substrate seams.
+
+use std::fmt;
+use std::ops::Range;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Validated, portable, relative object path (`segment/segment/...`).
+///
+/// Paths avoid leading/trailing slashes, empty segments, and path traversal (`..`)
+/// so every object store (`s3`, `azure-blob`, `gcs`, `filesystem`, `memory`) sees
+/// identical lexicographical ordering.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ObjectPath(String);
+
+/// Error returned when constructing an invalid [`ObjectPath`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PathError {
+    #[error("object path must not be empty")]
+    Empty,
+    #[error("object path must not start or end with '/' or contain empty segments: {0:?}")]
+    InvalidSlash(String),
+    #[error("object path must not contain '.' or '..' segments: {0:?}")]
+    Traversal(String),
+    #[error("object path contains disallowed character {ch:?} in {path:?}")]
+    InvalidChar { ch: char, path: String },
+}
+
+impl ObjectPath {
+    /// Parses and validates a relative object path.
+    pub fn parse(raw: impl Into<String>) -> Result<Self, PathError> {
+        let path = raw.into();
+        if path.is_empty() {
+            return Err(PathError::Empty);
+        }
+        if path.starts_with('/') || path.ends_with('/') {
+            return Err(PathError::InvalidSlash(path));
+        }
+        for segment in path.split('/') {
+            if segment.is_empty() {
+                return Err(PathError::InvalidSlash(path));
+            }
+            if segment == "." || segment == ".." {
+                return Err(PathError::Traversal(path));
+            }
+            for ch in segment.chars() {
+                if !matches!(ch, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.') {
+                    return Err(PathError::InvalidChar { ch, path });
+                }
+            }
+        }
+        Ok(Self(path))
+    }
+
+    /// Returns the raw slash-delimited path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Joins a child path segment onto this path.
+    pub fn child(&self, segment: &str) -> Result<Self, PathError> {
+        Self::parse(format!("{}/{segment}", self.0))
+    }
+}
+
+impl fmt::Display for ObjectPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Opaque object version token (e.g. S3/Azure ETag, GCS generation, or FS CAS counter).
+///
+/// Compared strictly for equality; engine code never parses provider-specific syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VersionToken(String);
+
+impl VersionToken {
+    /// Creates an opaque version token.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// Returns the opaque string value.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VersionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Conditional write mode for [`crate::ObjectStore::put`].
+///
+/// StrataDB never performs blind overwrites on protocol paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutMode {
+    /// Succeed only if no object currently exists at the path (`OS1`).
+    Create,
+    /// Succeed only if the object exists and its current version token matches (`OS2`).
+    Update(VersionToken),
+}
+
+/// Declared zone redundancy of an object store (`OS12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Redundancy {
+    /// Survives loss of a single availability zone (e.g., S3 Standard, Azure ZRS, GCS Multi/Dual/Regional).
+    MultiZone,
+    /// Single availability zone or single host (e.g., S3 Express One Zone, Azure LRS, local `filesystem`).
+    SingleZone,
+}
+
+/// Declared durability class of a [`crate::LogDevice`] (`LD5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DurabilityClass {
+    /// In-process memory only (tests/simulation).
+    Process,
+    /// Survives process restart, lost with host replacement (local NVMe).
+    Node,
+    /// Survives host replacement and reattaches in the same zone (network block volume).
+    Volume,
+}
+
+/// Monotonic timestamp in nanoseconds (`CK1`). Never goes backward.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct MonoTime(pub u64);
+
+/// Wall-clock timestamp in microseconds since Unix epoch (`CK2`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct WallTime(pub u64);
+
+/// Object metadata returned by `head` and `list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub path: ObjectPath,
+    pub size: u64,
+    pub token: VersionToken,
+    pub server_time: Option<WallTime>,
+}
+
+/// Object payload and metadata returned by `get`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub bytes: Bytes,
+    pub token: VersionToken,
+    pub server_time: Option<WallTime>,
+}
+
+/// Result of a successful conditional `put`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub token: VersionToken,
+    pub server_time: Option<WallTime>,
+}
+
+/// Semantic error classes across all `ObjectStore` implementations (`OS10`).
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("object already exists at {0}")]
+    AlreadyExists(ObjectPath),
+    #[error("precondition failed for {0}")]
+    Precondition(ObjectPath),
+    #[error("object not found at {0}")]
+    NotFound(ObjectPath),
+    #[error("object store temporarily unavailable: {0}")]
+    Unavailable(String),
+    #[error("object store write outcome indeterminate: {0}")]
+    Indeterminate(String),
+    #[error("invalid path or request: {0}")]
+    Invalid(String),
+}
+
+/// Optional byte range for ranged reads (`OS5`).
+pub type ByteRange = Range<u64>;
+
+/// Strictly monotonic partition epoch fencing token.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Epoch(pub u64);
+
+/// Strictly monotonic log sequence position within a partition.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct LogPosition(pub u64);
+
+/// Pair identifying a specific point in a partition log.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct LogPoint {
+    pub position: LogPosition,
+    pub epoch: Epoch,
+}
+
+/// One framed entry persisted in a [`crate::LogDevice`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub position: LogPosition,
+    pub epoch: Epoch,
+    pub payload: Bytes,
+}
+
+/// Durable replica metadata (`LD4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaMeta {
+    pub promised_epoch: Epoch,
+}
+
+/// Errors returned by [`crate::LogDevice`] implementations.
+#[derive(Debug, Error)]
+pub enum LogError {
+    #[error("log corruption detected: {0}")]
+    Corrupt(String),
+    #[error("log sequence out of order: expected {expected}, got {actual}")]
+    OutOfOrder { expected: u64, actual: u64 },
+    #[error("log I/O failure: {0}")]
+    Io(String),
+}
+
+/// Errors returned by [`crate::Transport`] implementations.
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("peer unreachable: {0}")]
+    Unreachable(String),
+    #[error("request timed out")]
+    Timeout,
+    #[error("peer protocol error: {0}")]
+    Protocol(String),
+}
