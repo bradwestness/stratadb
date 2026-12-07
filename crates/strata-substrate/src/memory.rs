@@ -226,6 +226,7 @@ pub fn slice_bytes(bytes: &Bytes, range: Option<ByteRange>) -> Bytes {
 #[derive(Default)]
 struct LogState {
     base: LogPoint,
+    last_position: LogPosition,
     entries: BTreeMap<LogPosition, LogEntry>,
     meta: Option<ReplicaMeta>,
 }
@@ -256,14 +257,11 @@ impl LogDevice for MemoryLogDevice {
     ) -> impl Future<Output = Result<(), LogError>> + Send {
         let res = (|| {
             let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            if let Some(after) = truncate_after {
-                guard.entries.retain(|pos, _| *pos <= after);
-            }
-            let start = guard
-                .entries
-                .keys()
-                .next_back()
-                .map_or(guard.base.position.0 + 1, |p| p.0 + 1);
+            let effective_last = match truncate_after {
+                Some(after) => guard.last_position.min(after).max(guard.base.position),
+                None => guard.last_position.max(guard.base.position),
+            };
+            let start = effective_last.0 + 1;
             for (expected, entry) in (start..).zip(entries.iter()) {
                 if entry.position.0 != expected {
                     return Err(LogError::OutOfOrder {
@@ -271,7 +269,14 @@ impl LogDevice for MemoryLogDevice {
                         actual: entry.position.0,
                     });
                 }
+            }
+            if let Some(after) = truncate_after {
+                guard.entries.retain(|pos, _| *pos <= after);
+                guard.last_position = effective_last;
+            }
+            for entry in entries {
                 guard.entries.insert(entry.position, entry.clone());
+                guard.last_position = entry.position;
             }
             Ok(())
         })();
@@ -282,6 +287,7 @@ impl LogDevice for MemoryLogDevice {
         let res = (|| {
             let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
             guard.base = base;
+            guard.last_position = base.position;
             guard.entries.clear();
             Ok(())
         })();
@@ -389,6 +395,8 @@ impl Clock for ManualClock {
         let target = self.now().0.saturating_add(delta_ns);
         while self.now().0 < target {
             let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.now().0 >= target {
                 break;
             }
@@ -451,5 +459,28 @@ mod tests {
             .await
             .expect("manual clock must pass CK1-CK3");
         handle.await.expect("clock driver task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_clock_sleep_does_not_lose_concurrent_wakeup() {
+        for _ in 0..200 {
+            let clock = Arc::new(ManualClock::default());
+            let driver = Arc::clone(&clock);
+            let sleeper = tokio::spawn({
+                let clock = Arc::clone(&clock);
+                async move {
+                    clock.sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let waker = tokio::spawn(async move {
+                driver.advance(Duration::from_millis(5));
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                sleeper.await.expect("sleeper task");
+                waker.await.expect("waker task");
+            })
+            .await
+            .expect("ManualClock::sleep must not deadlock on concurrent advance()");
+        }
     }
 }

@@ -13,9 +13,9 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
-use strata_host::SystemClock;
+use strata_host::{FormattedJournal, SystemClock};
 use strata_node::{NodeConfig, StrataNode, TierProfile};
-use strata_substrate::memory::{MemoryLogDevice, NoopTransport};
+use strata_substrate::memory::NoopTransport;
 use strata_substrate::{
     ByteRange, Env, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
     Stored,
@@ -24,8 +24,8 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::config::{
-    CliTierProfile, ConfiguredObjectStore, ServerConfig, SubstrateSection, dev_config,
-    parse_store_url,
+    CliLogAdapter, CliTierProfile, ConfiguredObjectStore, LogAdapterKind, LogDeviceConfig,
+    ServerConfig, SubstrateSection, dev_config, parse_store_url,
 };
 
 #[derive(Debug, Parser)]
@@ -87,6 +87,14 @@ struct StartArgs {
     /// Default tier profile when starting from `--store-url` without a TOML file.
     #[arg(long, value_enum, default_value = "object")]
     profile: CliTierProfile,
+
+    /// Optional local directory for the `FormattedJournal` log device (`full` profile).
+    #[arg(long, env = "STRATA_LOG_DIR")]
+    log_dir: Option<PathBuf>,
+
+    /// Durability adapter for `--log-dir` (`local-file` or `volume-file`).
+    #[arg(long, value_enum, default_value = "local-file")]
+    log_adapter: CliLogAdapter,
 }
 
 impl ObjectStore for ConfiguredObjectStore {
@@ -150,6 +158,7 @@ impl ObjectStore for ConfiguredObjectStore {
 
 struct ServerEnv {
     primary: ConfiguredObjectStore,
+    log: Option<FormattedJournal>,
     clock: SystemClock,
     transport: NoopTransport,
     rng: Mutex<SmallRng>,
@@ -157,7 +166,7 @@ struct ServerEnv {
 
 impl Env for ServerEnv {
     type PrimaryStore = ConfiguredObjectStore;
-    type Log = MemoryLogDevice;
+    type Log = FormattedJournal;
     type PeerTransport = NoopTransport;
     type EnvClock = SystemClock;
     type Rng = SmallRng;
@@ -167,7 +176,7 @@ impl Env for ServerEnv {
     }
 
     fn log_device(&self) -> Option<&Self::Log> {
-        None
+        self.log.as_ref()
     }
 
     fn transport(&self) -> &Self::PeerTransport {
@@ -201,6 +210,12 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
         if args.multi_zone {
             cfg.node.multi_zone = true;
         }
+        if let Some(log_dir) = args.log_dir {
+            cfg.substrate.log = Some(LogDeviceConfig {
+                adapter: LogAdapterKind::from(args.log_adapter),
+                path: log_dir,
+            });
+        }
         return Ok(cfg);
     }
 
@@ -209,6 +224,10 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
     };
 
     let primary = parse_store_url(&store_url)?;
+    let log = args.log_dir.map(|path| LogDeviceConfig {
+        adapter: LogAdapterKind::from(args.log_adapter),
+        path,
+    });
     let node_id = args
         .node_id
         .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().simple().to_string()[..8]));
@@ -222,17 +241,24 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
             allow_volatile_log: false,
             default_profile: TierProfile::from(args.profile),
         },
-        substrate: SubstrateSection { primary },
+        substrate: SubstrateSection { primary, log },
     })
 }
 
 fn boot_server(cfg: ServerConfig) -> Result<StrataNode<ServerEnv>> {
     let primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
+    let log = cfg
+        .substrate
+        .log
+        .as_ref()
+        .map(LogDeviceConfig::open)
+        .transpose()?;
     let mut seed = [0_u8; 32];
     seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     let env = ServerEnv {
         primary,
+        log,
         clock: SystemClock::new(),
         transport: NoopTransport,
         rng: Mutex::new(SmallRng::from_seed(seed)),
@@ -288,9 +314,49 @@ mod tests {
             zone: Some("z1".to_owned()),
             multi_zone: false,
             profile: CliTierProfile::Object,
+            log_dir: None,
+            log_adapter: CliLogAdapter::LocalFile,
         })
         .expect("resolve config");
         let node = boot_server(cfg).expect("node boots from URL");
         assert_eq!(node.config().node_id, "url-node");
+    }
+
+    #[test]
+    fn full_profile_boots_with_formatted_journal_and_rejects_missing_log() {
+        use strata_substrate::{DurabilityClass, LogDevice};
+
+        let dir = TempDir::new().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let journal_dir = dir.path().join("journal");
+
+        let cfg = resolve_start_config(StartArgs {
+            config: None,
+            store_url: Some(format!("file://{}", store_dir.display())),
+            node_id: Some("full-node".to_owned()),
+            zone: Some("z1".to_owned()),
+            multi_zone: false,
+            profile: CliTierProfile::Full,
+            log_dir: Some(journal_dir),
+            log_adapter: CliLogAdapter::VolumeFile,
+        })
+        .expect("resolve config");
+        let node = boot_server(cfg).expect("full profile boots with volume journal");
+        let log = node.env().log_device().expect("log device attached");
+        assert_eq!(log.durability(), DurabilityClass::Volume);
+
+        // Without --log-dir, full profile must fail startup cleanly.
+        let missing_cfg = resolve_start_config(StartArgs {
+            config: None,
+            store_url: Some(format!("file://{}", store_dir.display())),
+            node_id: Some("full-node-no-log".to_owned()),
+            zone: Some("z1".to_owned()),
+            multi_zone: false,
+            profile: CliTierProfile::Full,
+            log_dir: None,
+            log_adapter: CliLogAdapter::LocalFile,
+        })
+        .expect("resolve config");
+        assert!(boot_server(missing_cfg).is_err());
     }
 }

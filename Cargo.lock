@@ -1680,6 +1680,7 @@ name = "strata-host"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures",
  "strata-substrate",
  "tempfile",
  "tokio",
