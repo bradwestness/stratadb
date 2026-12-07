@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use strata_cloud::{CloudObjectStore, CloudStoreConfig};
-use strata_host::FilesystemObjectStore;
+use strata_host::{FilesystemObjectStore, FormattedJournal};
 use strata_node::{NodeConfig, TierProfile};
 use strata_substrate::Redundancy;
 use strata_substrate::memory::MemoryObjectStore;
@@ -30,6 +30,22 @@ impl From<CliTierProfile> for TierProfile {
     }
 }
 
+/// CLI-selectable local log-device adapter (`local-file` or `volume-file`).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliLogAdapter {
+    LocalFile,
+    VolumeFile,
+}
+
+impl From<CliLogAdapter> for LogAdapterKind {
+    fn from(value: CliLogAdapter) -> Self {
+        match value {
+            CliLogAdapter::LocalFile => Self::LocalFile,
+            CliLogAdapter::VolumeFile => Self::VolumeFile,
+        }
+    }
+}
+
 /// Top-level TOML configuration file for `strata-node`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ServerConfig {
@@ -40,6 +56,34 @@ pub struct ServerConfig {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SubstrateSection {
     pub primary: PrimaryStoreConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogDeviceConfig>,
+}
+
+/// Optional durable host log device configuration (`[substrate.log]`).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LogDeviceConfig {
+    pub adapter: LogAdapterKind,
+    pub path: PathBuf,
+}
+
+/// Supported durable host log device adapters (`LD5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogAdapterKind {
+    LocalFile,
+    VolumeFile,
+}
+
+impl LogDeviceConfig {
+    /// Opens the configured durable [`FormattedJournal`].
+    pub fn open(&self) -> Result<FormattedJournal> {
+        let journal = match self.adapter {
+            LogAdapterKind::LocalFile => FormattedJournal::open_local(&self.path)?,
+            LogAdapterKind::VolumeFile => FormattedJournal::open_volume(&self.path)?,
+        };
+        Ok(journal)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -160,7 +204,7 @@ pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: boo
             allow_volatile_log: true,
             default_profile: TierProfile::Object,
         },
-        substrate: SubstrateSection { primary },
+        substrate: SubstrateSection { primary, log: None },
     }
 }
 
@@ -194,5 +238,28 @@ mod tests {
             }
             other => panic!("expected Cloud S3, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_toml_with_substrate_log_section() {
+        let raw = r#"
+[node]
+node_id = "node-1"
+zone = "zone-a"
+default_profile = "full"
+
+[substrate.primary]
+adapter = "filesystem"
+path = "/tmp/strata-store"
+
+[substrate.log]
+adapter = "local-file"
+path = "/tmp/strata-journal"
+"#;
+        let cfg: ServerConfig = toml::from_str(raw).expect("parse toml");
+        assert_eq!(cfg.node.default_profile, TierProfile::Full);
+        let log = cfg.substrate.log.expect("log section present");
+        assert_eq!(log.adapter, LogAdapterKind::LocalFile);
+        assert_eq!(log.path, PathBuf::from("/tmp/strata-journal"));
     }
 }
