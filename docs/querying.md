@@ -1,6 +1,9 @@
 # Querying, Patching, Change Feed & Schema as Code
 
-Examples illustrating StrataDB's hierarchical key model using a familiar Northwind-style **commerce** domain: `orders` (colocating each order header with its order details), `products` (catalog by category and supplier), and ephemeral `carts` (TTL-backed).
+Examples illustrating StrataDB's hierarchical key model using a familiar **storefront** domain:
+- **`products`** — a deep hierarchical catalog (`department:category:brand:model:sku`) showing natural prefix scans, skip-scans, hot-prefix splits, and concurrent field patches (pricing, warehouse stock, ratings)
+- **`orders`** — customer orders and line items (`region:customer_id:order_id:line_id`) showing transaction groups for atomic multi-key writes and pull-model change feeds
+- **`carts`** — ephemeral shopping carts showing automatic TTL expiry into the change feed
 
 ## Schema as Code (`strata/schema.yaml`)
 
@@ -10,14 +13,35 @@ Keyspaces, key hierarchies, tier profiles, TTLs, and secondary indexes are decla
 namespace: storefront
 
 keyspaces:
+  products:
+    tier_profile: full
+    key_levels:
+      - { name: department, type: string }
+      - { name: category, type: string }
+      - { name: brand, type: string }
+      - { name: model, type: string }
+      - { name: sku, type: string }
+    group_depth: 2 # atomic batches & local indexes within (department, category)
+    feed_images: new_and_old
+    indexes:
+      by_sku:
+        scope: global
+        key_levels:
+          - { name: sku, type: string, from: "$key.sku" }
+      by_status:
+        scope: local # synchronous inside (department, category)
+        key_levels:
+          - { name: status, type: string, from: "$.status" }
+          - { name: sku, type: string, from: "$key.sku" }
+
   orders:
     tier_profile: full
     key_levels:
       - { name: region, type: string }
       - { name: customer_id, type: string }
       - { name: order_id, type: uuid }
-      - { name: detail_id, type: string } # "header", "line-001", "line-002", ...
-    group_depth: 3 # atomic batches & local indexes within (region, customer_id, order_id)
+      - { name: line_id, type: string } # "summary", "item-001", "item-002", ...
+    group_depth: 3 # order summary + line items stay atomic in one partition
     feed_images: new_and_old
     indexes:
       by_status:
@@ -25,20 +49,6 @@ keyspaces:
         key_levels:
           - { name: status, type: string, from: "$.status" }
           - { name: order_id, type: uuid, from: "$key.order_id" }
-      by_product:
-        scope: global
-        key_levels:
-          - { name: product_id, type: string, from: "$.product_id" }
-          - { name: order_id, type: uuid, from: "$key.order_id" }
-
-  products:
-    tier_profile: memory-object
-    key_levels:
-      - { name: category, type: string }
-      - { name: supplier, type: string }
-      - { name: product_id, type: string }
-    group_depth: 1 # per category
-    feed_images: new_and_old
 
   carts:
     tier_profile: memory-object
@@ -53,44 +63,41 @@ keyspaces:
 
 ## Key Patterns & Skip-Scan
 
-With `orders` keyed by `(region, customer_id, order_id, detail_id)`:
+With `products` keyed by `(department, category, brand, model, sku)`:
 
 | Pattern | Execution Strategy | Partitions Touched |
 |---|---|---|
-| `("us-west", "cust-alfki", order_id, "header")` | Point `Get` (single order header) | 1 |
-| `("us-west", "cust-alfki", order_id, *)` | Contiguous prefix `Scan` (order header + all order details) | 1 (same transaction group) |
-| `("us-west", "cust-alfki", *, *)` | Contiguous prefix `Scan` (all orders & details for one customer) | Only partitions overlapping `us-west:cust-alfki` |
-| `("us-west", *, *, "header")` | **Skip-scan** (jumps past `line-*` details via `enc(prefix) \|\| 0xFF`) | Partitions overlapping `us-west` |
-| `(*, "exotic-liquids", *)` on `products` | **Skip-scan** (all products for one supplier across every category) | All partitions |
+| `("electronics", "audio", "acoustix", "pro-5", "sku-4821")` | Point `Get` | 1 |
+| `("electronics", "audio", *, *, *)` | Contiguous prefix `Scan` (all audio products) | Only partitions overlapping `electronics:audio` |
+| `("electronics", *, "acoustix", *, *)` | **Skip-scan** (jumps to next distinct `category` via `enc(prefix) \|\| 0xFF`) | Partitions overlapping `electronics` |
+| `(*, *, "acoustix", *, *)` | Fan-out skip-scan (with optional `QueryMetrics` index advice) | All partitions |
+
+And with `orders` keyed by `(region, customer_id, order_id, line_id)`:
+- `("us-west", "cust-42", order_id, *)` fetches an entire order and all of its line items in a single partition scan (one transaction group).
+- `("us-west", "cust-42", *, *)` fetches a customer's complete order history in one contiguous range.
 
 ## Rust Client Examples (Target Phase 7 Ergonomics)
 
-### Point Read, Atomic Order-Detail Batch & Guarded Inventory Patch
+### Concurrent Guarded JSON Patch (No Read-Modify-Write Loops)
+
+Different services can patch independent fields of the same product document concurrently without overwriting each other:
 
 ```rust
-// Order header and its line items share transaction group (region, customer_id, order_id),
-// so updating both is atomic in a single partition with zero distributed 2PC.
-let header_key = Key::tuple(["us-west", "cust-alfki"])
-    .push_uuid(order_id)
-    .push_str("header");
-let line_key = Key::tuple(["us-west", "cust-alfki"])
-    .push_uuid(order_id)
-    .push_str("line-001");
+let product_key = Key::tuple(["electronics", "audio", "acoustix", "pro-5", "sku-4821"]);
 
-// Atomic server-side JSON Patch with CEL precondition (no read-modify-write loop)
-let product_key = Key::tuple(["beverages", "exotic-liquids", "chai"]);
+// Warehouse service reserves stock atomically with a CEL precondition
 products
     .patch(&product_key)
-    .increment("/units_in_stock", -2)
-    .when("doc.units_in_stock >= 2 && !doc.discontinued")
+    .increment("/inventory/us_west", -2)
+    .when("doc.inventory.us_west >= 2 && doc.status == 'active'")
     .send()
     .await?;
 
-orders
-    .patch(&header_key)
-    .set("/status", "shipped")
-    .set("/shipped_via", "speedy-express")
-    .when("doc.status == 'paid'")
+// Pricing service updates price independently without contending with inventory updates
+products
+    .patch(&product_key)
+    .set("/price_cents", 29900)
+    .set("/promo_badge", "spring-sale")
     .send()
     .await?;
 ```
@@ -98,16 +105,17 @@ orders
 ### Skip-Scan with CEL Filter Pushdown and Query Metrics
 
 ```rust
-// Fetch every open order header in us-west over $250 without reading order detail lines
+// Find all in-stock Acoustix electronics under $350 across every category
 let pattern = KeyPattern::new()
-    .eq("us-west")
-    .any()            // skip-scan across customers
-    .any()            // skip-scan across orders
-    .eq("header");
+    .eq("electronics")
+    .any()            // skip-scan over categories
+    .eq("acoustix")
+    .any()
+    .any();
 
-let page = orders
+let page = products
     .scan(pattern)
-    .filter("doc.status == 'open' && doc.total_cents >= 25000")
+    .filter("doc.price_cents < 35000 && doc.inventory.us_west > 0")
     .with_metrics(true)
     .limit(100)
     .send()
@@ -125,15 +133,16 @@ if let Some(metrics) = &page.metrics {
 ### Pull Change Feed with Consumer Groups
 
 ```rust
-let mut stream = orders
-    .subscribe("invoicing-service")
+// Search indexer, cache invalidator, and analytics warehouse each read at their own pace
+let mut stream = products
+    .subscribe("search-indexer")
     .from_beginning()
     .start()
     .await?;
 
 while let Some(event) = stream.next().await? {
     match event.kind {
-        ChangeKind::Upsert { old, new } => { /* emit invoice when status transitions to paid */ }
+        ChangeKind::Upsert { old, new } => { /* update search document */ }
         ChangeKind::Delete { old, reason } => {
             // `old` is always present; `reason` distinguishes Explicit vs Expired (TTL)
         }

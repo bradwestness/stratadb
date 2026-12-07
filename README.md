@@ -6,7 +6,7 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 
 ## Highlights
 
-- **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Region:Customer:Order:Detail` (`us-west:cust-alfki:<order-uuid>:line-001`) or `Category:Supplier:Product` (`beverages:exotic-liquids:chai`). A prefix (`us-west:cust-alfki:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`us-west:*:*:header` or `*:exotic-liquids:*`) use skip-scan instead of full table scans.
+- **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Department:Category:Brand:Model:Sku` (`electronics:audio:acoustix:pro-5:sku-4821`). A prefix (`electronics:audio:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`electronics:*:acoustix:*:*`) use skip-scan instead of full table scans.
 - **Pluggable PaaS object storage across every major cloud.** All storage sits behind four minimal traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`) with an executable conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `TR1`–`TR3`, `CK1`–`CK3`). Plug in AWS S3 / S3 Express One Zone, Azure Blob Storage (Hot/Premium ZRS), Google Cloud Storage, Cloudflare R2, MinIO / Ceph RGW / VersityGW, or zero-container local `filesystem` storage.
 - **Composable tier profiles (`object`, `memory-object`, `full`).** Choose the latency/cost tradeoff per keyspace:
   - `object` — stateless compute over object storage only (no local disks, tens-of-ms commits, RPO 0).
@@ -16,6 +16,18 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 - **Atomic JSON Patch & TTL.** Partial updates (`set`, `add`, `remove`, `replace`, `increment`, `move`) with optional CEL preconditions apply in log order on the partition owner without read-modify-write contention. Per-keyspace and per-write TTL hides expired docs immediately and sweeps them into the change feed (`reason = EXPIRED`).
 - **Engine-maintained secondary indexes & query advice.** Synchronous local indexes inside a transaction group, async feed-driven global indexes with online backfill, CEL filter pushdown, and opt-in query metrics that surface concrete index advice without creating indexes behind your back.
 - **Deterministic simulation from day one.** Every engine crate is generic over `Env` with zero ambient clocks, OS randomness, or direct I/O, allowing `strata-sim` to run thousands of seeded fault-injection schedules (crashes, asymmetric partitions, torn writes, slow disks, object-store outages, clock skew) with exact bit-for-bit replay.
+
+## How StrataDB Differs
+
+| | PostgreSQL | Cosmos DB / DynamoDB | CockroachDB / YugabyteDB | StrataDB |
+|---|---|---|---|---|
+| **Horizontal write scale** | Single primary writer | Yes | Yes | Yes (range-partitioned single-writer partitions) |
+| **Key model** | Flat relational tables & B-trees | Hashed partition key (+ 1 sort key / 3-level hash) | Relational SQL / range-sharded KV | Arbitrary-depth ordered tuple keys (`Dept:Cat:Brand:Model:Sku`) with skip-scan |
+| **Change feed** | Replication slots (server state per consumer) | Pull cursors (Cosmos) / 24 h shard streams (DynamoDB) | Push to Kafka / sink per stream | Pull-model cursors directly over the commit log; zero per-consumer server state |
+| **Deletes in feed** | Only full row with `REPLICA IDENTITY FULL` | Optional / limited window | With `diff` option | Always includes the previous document + tombstone |
+| **Partial updates** | SQL `UPDATE` | JSON Patch / UpdateExpression | SQL `UPDATE` | Atomic JSON Patch with CEL preconditions in log order |
+| **Replication & ops** | Streaming / Patroni | Managed cloud-only | Raft consensus (3+ nodes) | Object-store-coordinated RF-2 log (no Raft/controller), or stateless `object` profile |
+| **Cloud portability** | Self-host anywhere | Locked to Azure / AWS | Multi-cloud | Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS) |
 
 ## Architecture
 
