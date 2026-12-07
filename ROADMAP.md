@@ -53,6 +53,7 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
   - Implement opt-in cross-region / cross-cloud dual upload (e.g., AWS S3 primary + GCS or R2 secondary) and cold restore.
   - Ship prebuilt static binaries (GitHub Releases with `all-clouds` compiled in), a distroless OCI image, Docker Compose (`deploy/compose/`), a generic `systemd` unit, a cloud-agnostic Kubernetes Helm chart, OpenTelemetry + Prometheus dashboards, and TLA+ protocol specs.
 - **SDKs & developer tooling (Phase 7)**
-  - Build ergonomic Rust, Python, and C# SDKs verified against a cross-language conformance harness.
+  - Expose Connect / gRPC-Web (and an HTTP/JSON + SSE gateway) alongside HTTP/2 gRPC on `strata-server` for edge, browser, and polyglot access without native addons.
+  - Build first-class **Rust**, **TypeScript** (Node, Deno, Bun, and edge runtimes), **Go**, **Python**, **C# (.NET)**, and **Java / Kotlin (JVM)** SDKs verified against a cross-language conformance harness (tuple key encoding, routing-table caching & redirects, idempotency retries, and transparent split-lineage change feeds).
   - Expand `strata-cli` with JSON-lines output, cluster inspector, and interactive query/feed-tail commands.
   - Build a lightweight web inspector or editor extension backed by `strata-cli` for browsing keyspaces, running queries with metrics, and previewing schema diffs.

@@ -41,7 +41,7 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 
 ```mermaid
 flowchart LR
-    Apps["Applications<br/>(Rust, Python, C# SDKs & CLI)"] -->|gRPC| Cluster
+    Apps["Applications<br/>(Rust, TypeScript, Go, Python, C#, JVM SDKs & CLI)"] -->|gRPC / Connect| Cluster
     subgraph Cluster["StrataDB Cluster (Equal Nodes, No Controller)"]
         direction TB
         L1["L1 Memory<br/>group commit, pending view, memtable"] --> L2["L2 Durable Log<br/>RF-2 local NVMe / block volume<br/>(or object-store log in stateless profiles)"]

@@ -7,7 +7,7 @@ Visual overview of StrataDB's components, storage tiers, replication and failove
 ```mermaid
 flowchart LR
     Rust["Rust services<br/>strata-client"] -->|gRPC| Cluster
-    Py["Python / C# services<br/>typed SDKs"] -->|gRPC| Cluster
+    SDKs["TypeScript · Go · Python · C# · JVM<br/>typed SDKs"] -->|gRPC / Connect| Cluster
     CLI["strata-cli<br/>admin, inspect, check-substrate"] -->|gRPC / Direct Store| Cluster
 
     subgraph Cluster["StrataDB Cluster (Equal Nodes across 2+ AZs, No Controller)"]
