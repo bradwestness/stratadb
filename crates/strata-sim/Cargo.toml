@@ -9,9 +9,12 @@ repository.workspace = true
 [dependencies]
 bytes.workspace = true
 rand.workspace = true
+serde.workspace = true
 strata-node.workspace = true
 strata-substrate.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

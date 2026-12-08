@@ -1737,9 +1737,12 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rand 0.9.5",
+ "serde",
  "strata-node",
  "strata-substrate",
+ "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]

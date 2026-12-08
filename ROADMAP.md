@@ -6,9 +6,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 - **Substrate certification across real PaaS emulators**
   - Add CI / local integration runs of `OS1`–`OS11` against MinIO / VersityGW (`s3-compatible`), Azurite (`azure-blob`), and `fake-gcs-server` (`gcs`), including 64 MiB multipart create-only puts (`OS11`).
-- **Deterministic simulation runtime (`strata-sim`)**
-  - Expand `SimObjectStore`, `SimFile`, `SimTransport`, and `SimClock` with full fault scheduling (process crashes, symmetric/asymmetric network partitions, zone cuts, slow disks, torn unsynced tails, object-store throttling/outages, ambiguous writes, and clock drift).
-  - Implement core online/offline invariant checkers (`A1`–`A6`, `I1`–`I6`, `I13`–`I14`, `L1`–`L2`) with seeded failure replay artifacts.
 - **Single-partition replicated log (RF 2) & failover**
   - Define gRPC peer (`strata.peer.v1`) and client (`strata.v1`) protobuf contracts.
   - Implement liveness records, head records with epochs, fenced takeover, and the storm guard in `strata-node`.
