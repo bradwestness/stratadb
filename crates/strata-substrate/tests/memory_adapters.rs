@@ -116,6 +116,7 @@ async fn unpolled_memory_futures_do_not_mutate_state() {
     assert_eq!(log.read(LogPosition(1), 10).await.expect("read"), []);
     drop(log.save_meta(&ReplicaMeta {
         promised_epoch: Epoch(9),
+        ..ReplicaMeta::default()
     }));
     assert!(log.load_meta().await.expect("meta").is_none());
 }

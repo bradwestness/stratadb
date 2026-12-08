@@ -1,0 +1,43 @@
+//! Error types for single-partition log replication, recovery, and read-index linearizability.
+
+use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, StoreError, TransportError};
+use thiserror::Error;
+
+use crate::coord::CoordError;
+
+/// Errors returned by [`super::ReplicaState`] and [`super::PartitionOwner`].
+#[derive(Debug, Error)]
+pub enum ReplError {
+    #[error("owner fenced by higher promised epoch {}", promised_epoch.0)]
+    Fenced { promised_epoch: Epoch },
+    #[error("node {node_id:?} is not the active owner (owner is {owner:?})")]
+    NotOwner { node_id: String, owner: String },
+    #[error("epoch {} has not committed its activation barrier yet", epoch.0)]
+    EpochNotActivated { epoch: Epoch },
+    #[error("owner has already stepped down")]
+    SteppedDown,
+    #[error("replica log mismatch at prev ({}, {})", prev.position.0, prev.epoch.0)]
+    LogMismatch {
+        prev: LogPoint,
+        replica_last: LogPoint,
+    },
+    #[error("failed to reach replication quorum for position {}: {reason}", position.0)]
+    QuorumFailed {
+        position: LogPosition,
+        reason: String,
+    },
+    #[error("missing local log device for full-profile partition owner")]
+    MissingLogDevice,
+    #[error("coordination error: {0}")]
+    Coord(#[from] CoordError),
+    #[error("local log device error: {0}")]
+    Log(#[from] LogError),
+    #[error("object store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("peer transport error: {0}")]
+    Transport(#[from] TransportError),
+    #[error("replication codec error: {0}")]
+    Codec(String),
+    #[error("invalid replication request: {0}")]
+    InvalidRequest(String),
+}

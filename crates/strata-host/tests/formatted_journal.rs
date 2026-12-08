@@ -85,6 +85,7 @@ async fn persists_entries_truncation_trim_meta_and_reset_across_reopens() {
         journal
             .save_meta(&ReplicaMeta {
                 promised_epoch: Epoch(12),
+                ..ReplicaMeta::default()
             })
             .await
             .expect("save meta");
@@ -97,7 +98,8 @@ async fn persists_entries_truncation_trim_meta_and_reset_across_reopens() {
         assert_eq!(
             journal.load_meta().await.expect("meta"),
             Some(ReplicaMeta {
-                promised_epoch: Epoch(12)
+                promised_epoch: Epoch(12),
+                ..ReplicaMeta::default()
             })
         );
         assert_eq!(
@@ -129,7 +131,8 @@ async fn persists_entries_truncation_trim_meta_and_reset_across_reopens() {
         assert_eq!(
             journal.load_meta().await.expect("meta"),
             Some(ReplicaMeta {
-                promised_epoch: Epoch(12)
+                promised_epoch: Epoch(12),
+                ..ReplicaMeta::default()
             })
         );
         assert_eq!(
@@ -409,6 +412,7 @@ async fn detects_missing_intermediate_segment_and_handles_coalesced_reset_batch(
         let journal = FormattedJournal::open(dir_reset.path(), reset_cfg).expect("open");
         let meta = ReplicaMeta {
             promised_epoch: Epoch(42),
+            ..ReplicaMeta::default()
         };
         let post_entry = [make_entry(101, 42, "post-reset-entry")];
         let (r1, r2, r3) = tokio::join!(
@@ -428,6 +432,7 @@ async fn detects_missing_intermediate_segment_and_handles_coalesced_reset_batch(
         reopened.load_meta().await.expect("meta"),
         Some(ReplicaMeta {
             promised_epoch: Epoch(42),
+            ..ReplicaMeta::default()
         })
     );
     assert_eq!(
@@ -908,19 +913,22 @@ async fn save_meta_is_monotonic_and_never_regresses_promised_epoch() {
         journal
             .save_meta(&ReplicaMeta {
                 promised_epoch: Epoch(7),
+                ..ReplicaMeta::default()
             })
             .await
             .expect("save 7");
         journal
             .save_meta(&ReplicaMeta {
                 promised_epoch: Epoch(3),
+                ..ReplicaMeta::default()
             })
             .await
             .expect("lower epoch must be monotonic no-op");
         assert_eq!(
             journal.load_meta().await.expect("load"),
             Some(ReplicaMeta {
-                promised_epoch: Epoch(7)
+                promised_epoch: Epoch(7),
+                ..ReplicaMeta::default()
             })
         );
     }
@@ -928,7 +936,68 @@ async fn save_meta_is_monotonic_and_never_regresses_promised_epoch() {
     assert_eq!(
         reopened.load_meta().await.expect("load reopened"),
         Some(ReplicaMeta {
-            promised_epoch: Epoch(7)
+            promised_epoch: Epoch(7),
+            ..ReplicaMeta::default()
         })
+    );
+}
+
+#[tokio::test]
+async fn save_meta_merges_min_witness_point_monotonically_across_reopen_and_reset() {
+    let dir = TempDir::new().expect("tempdir");
+    let expected = ReplicaMeta {
+        promised_epoch: Epoch(9),
+        min_witness_point: LogPoint {
+            position: LogPosition(5001),
+            epoch: Epoch(8),
+        },
+    };
+    {
+        let journal = FormattedJournal::open_local(dir.path()).expect("open");
+        journal
+            .save_meta(&ReplicaMeta {
+                promised_epoch: Epoch(8),
+                min_witness_point: LogPoint {
+                    position: LogPosition(5001),
+                    epoch: Epoch(8),
+                },
+            })
+            .await
+            .expect("save witness floor");
+        // Advancing promised_epoch with default min_witness_point must preserve witness floor.
+        journal
+            .save_meta(&ReplicaMeta {
+                promised_epoch: Epoch(9),
+                min_witness_point: LogPoint::default(),
+            })
+            .await
+            .expect("save higher epoch");
+        // Lower witness point in same epoch must never regress min_witness_point.
+        journal
+            .save_meta(&ReplicaMeta {
+                promised_epoch: Epoch(7),
+                min_witness_point: LogPoint {
+                    position: LogPosition(100),
+                    epoch: Epoch(8),
+                },
+            })
+            .await
+            .expect("lower witness no-op");
+        assert_eq!(
+            journal.load_meta().await.expect("load"),
+            Some(expected.clone())
+        );
+        journal
+            .reset(LogPoint {
+                position: LogPosition(10),
+                epoch: Epoch(9),
+            })
+            .await
+            .expect("reset preserves merged meta");
+    }
+    let reopened = FormattedJournal::open_local(dir.path()).expect("reopen");
+    assert_eq!(
+        reopened.load_meta().await.expect("load reopened"),
+        Some(expected)
     );
 }

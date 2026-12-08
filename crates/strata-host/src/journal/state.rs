@@ -131,14 +131,10 @@ impl JournalState {
                 Ok(self.entries.len() != prev_len || self.trimmed_before != prev_trimmed)
             }
             JournalOp::SaveMeta(meta) => {
-                if self
-                    .meta
-                    .as_ref()
-                    .is_some_and(|cur| cur.promised_epoch >= meta.promised_epoch)
-                {
+                let Some(merged) = ReplicaMeta::merge_monotonic(self.meta.as_ref(), meta) else {
                     return Ok(false);
-                }
-                self.meta = Some(meta.clone());
+                };
+                self.meta = Some(merged);
                 Ok(true)
             }
         }
@@ -262,14 +258,10 @@ impl StagedCursor {
                 Ok(true)
             }
             JournalOp::SaveMeta(meta) => {
-                if self
-                    .meta
-                    .as_ref()
-                    .is_some_and(|cur| cur.promised_epoch >= meta.promised_epoch)
-                {
+                let Some(merged) = ReplicaMeta::merge_monotonic(self.meta.as_ref(), meta) else {
                     return Ok(false);
-                }
-                self.meta = Some(meta.clone());
+                };
+                self.meta = Some(merged);
                 Ok(true)
             }
         }
@@ -289,11 +281,9 @@ pub(crate) fn build_post_reset_state(
     let mut meta = current.meta.clone();
     for op in &ops[..last_reset_idx] {
         if let JournalOp::SaveMeta(m) = op
-            && meta
-                .as_ref()
-                .is_none_or(|cur| m.promised_epoch > cur.promised_epoch)
+            && let Some(merged) = ReplicaMeta::merge_monotonic(meta.as_ref(), m)
         {
-            meta = Some(m.clone());
+            meta = Some(merged);
         }
     }
 

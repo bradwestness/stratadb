@@ -131,10 +131,8 @@ pub async fn fence_local_promised_epoch<E: Env>(
     let Some(log) = env.log_device() else {
         return Ok(());
     };
-    let current = log
-        .load_meta()
-        .await?
-        .map_or(Epoch(0), |m| m.promised_epoch);
+    let current_meta = log.load_meta().await?.unwrap_or_default();
+    let current = current_meta.promised_epoch;
     if current > target_epoch {
         return Err(CoordError::InvalidTransition(format!(
             "cannot fence target_epoch {} below local promised_epoch {}",
@@ -144,6 +142,7 @@ pub async fn fence_local_promised_epoch<E: Env>(
     if target_epoch > current {
         log.save_meta(&ReplicaMeta {
             promised_epoch: target_epoch,
+            min_witness_point: current_meta.min_witness_point,
         })
         .await?;
         let after = log

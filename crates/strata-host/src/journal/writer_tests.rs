@@ -58,6 +58,7 @@ fn write_and_rollback_failure_faults_writer_and_blocks_subsequent_batches() {
     writer.process_batch(vec![WriteRequest {
         op: JournalOp::SaveMeta(ReplicaMeta {
             promised_epoch: Epoch(7),
+            ..ReplicaMeta::default()
         }),
         approx_bytes: 16,
         reply: tx1,
@@ -89,6 +90,7 @@ fn write_and_rollback_failure_faults_writer_and_blocks_subsequent_batches() {
     writer.process_batch(vec![WriteRequest {
         op: JournalOp::SaveMeta(ReplicaMeta {
             promised_epoch: Epoch(8),
+            ..ReplicaMeta::default()
         }),
         approx_bytes: 16,
         reply: tx2,
@@ -101,6 +103,13 @@ fn write_and_rollback_failure_faults_writer_and_blocks_subsequent_batches() {
         err.to_string().contains("faulted"),
         "expected faulted error, got {err}"
     );
+}
+
+fn meta(epoch: u64) -> ReplicaMeta {
+    ReplicaMeta {
+        promised_epoch: Epoch(epoch),
+        ..ReplicaMeta::default()
+    }
 }
 
 #[test]
@@ -121,12 +130,7 @@ fn failed_batch_commit_rejects_dependent_noops_and_dependent_errors_but_acks_ind
     );
 
     // Seed durable meta = Epoch(1).
-    let (req_seed, rx_seed) = make_req(
-        JournalOp::SaveMeta(ReplicaMeta {
-            promised_epoch: Epoch(1),
-        }),
-        16,
-    );
+    let (req_seed, rx_seed) = make_req(JournalOp::SaveMeta(meta(1)), 16);
     writer.process_batch(vec![req_seed]);
     rx_seed
         .blocking_recv()
@@ -142,24 +146,9 @@ fn failed_batch_commit_rejects_dependent_noops_and_dependent_errors_but_acks_ind
         epoch: Epoch(5),
         payload: Bytes::from_static(b"entry-1"),
     };
-    let (req_indep, rx_indep_noop) = make_req(
-        JournalOp::SaveMeta(ReplicaMeta {
-            promised_epoch: Epoch(1),
-        }),
-        16,
-    );
-    let (req_meta5, rx_meta5) = make_req(
-        JournalOp::SaveMeta(ReplicaMeta {
-            promised_epoch: Epoch(5),
-        }),
-        16,
-    );
-    let (req_dep_noop, rx_dep_noop) = make_req(
-        JournalOp::SaveMeta(ReplicaMeta {
-            promised_epoch: Epoch(5),
-        }),
-        16,
-    );
+    let (req_indep, rx_indep_noop) = make_req(JournalOp::SaveMeta(meta(1)), 16);
+    let (req_meta5, rx_meta5) = make_req(JournalOp::SaveMeta(meta(5)), 16);
+    let (req_dep_noop, rx_dep_noop) = make_req(JournalOp::SaveMeta(meta(5)), 16);
     let (req_append1, rx_append1) = make_req(
         JournalOp::Append {
             truncate_after: None,
@@ -207,7 +196,8 @@ fn failed_batch_commit_rejects_dependent_noops_and_dependent_errors_but_acks_ind
     assert_eq!(
         guard.state.meta,
         Some(ReplicaMeta {
-            promised_epoch: Epoch(1)
+            promised_epoch: Epoch(1),
+            ..ReplicaMeta::default()
         })
     );
     assert!(guard.state.entries.is_empty());
@@ -220,6 +210,7 @@ async fn faulted_formatted_journal_fails_closed_on_read_and_load_meta() {
     journal
         .save_meta(&ReplicaMeta {
             promised_epoch: Epoch(5),
+            ..ReplicaMeta::default()
         })
         .await
         .expect("save meta");
@@ -330,6 +321,7 @@ fn segment_id_u64_max_does_not_wrap_or_panic_and_group_commit_delay_max_is_safe(
         .submit(WriteRequest {
             op: JournalOp::SaveMeta(ReplicaMeta {
                 promised_epoch: Epoch(1),
+                ..ReplicaMeta::default()
             }),
             approx_bytes: 16,
             reply: tx_q,
@@ -349,6 +341,7 @@ fn writer_exit_guard_drains_queue_and_faults_shared_state_on_panic() {
         .submit(WriteRequest {
             op: JournalOp::SaveMeta(ReplicaMeta {
                 promised_epoch: Epoch(3),
+                ..ReplicaMeta::default()
             }),
             approx_bytes: 16,
             reply: tx1,
@@ -379,6 +372,7 @@ fn writer_exit_guard_drains_queue_and_faults_shared_state_on_panic() {
         .submit(WriteRequest {
             op: JournalOp::SaveMeta(ReplicaMeta {
                 promised_epoch: Epoch(4),
+                ..ReplicaMeta::default()
             }),
             approx_bytes: 16,
             reply: tx2,

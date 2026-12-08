@@ -153,9 +153,21 @@ async fn verify_truncating_append_and_trim<L: LogDevice>(
 async fn verify_meta_and_reset<L: LogDevice>(device: &L) -> Result<(), ConformanceError> {
     let meta = ReplicaMeta {
         promised_epoch: Epoch(7),
+        min_witness_point: LogPoint {
+            position: LogPosition(12),
+            epoch: Epoch(6),
+        },
     };
     device
         .save_meta(&meta)
+        .await
+        .map_err(|e| ConformanceError::fail("LD4", e.to_string()))?;
+    // Stale lower-field updates must never regress durable ReplicaMeta fields.
+    device
+        .save_meta(&ReplicaMeta {
+            promised_epoch: Epoch(5),
+            min_witness_point: LogPoint::default(),
+        })
         .await
         .map_err(|e| ConformanceError::fail("LD4", e.to_string()))?;
     let loaded = device

@@ -517,18 +517,21 @@ async fn memory_log_device_save_meta_is_monotonic() {
     let log = MemoryLogDevice::new();
     log.save_meta(&ReplicaMeta {
         promised_epoch: Epoch(5),
+        ..ReplicaMeta::default()
     })
     .await
     .expect("save 5");
     log.save_meta(&ReplicaMeta {
         promised_epoch: Epoch(3),
+        ..ReplicaMeta::default()
     })
     .await
     .expect("save 3 is no-op");
     assert_eq!(
         log.load_meta().await.expect("load"),
         Some(ReplicaMeta {
-            promised_epoch: Epoch(5)
+            promised_epoch: Epoch(5),
+            ..ReplicaMeta::default()
         })
     );
 }
