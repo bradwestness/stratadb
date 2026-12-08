@@ -1,19 +1,24 @@
 //! StrataDB operator CLI (`check-substrate` and `init`).
 
+mod target;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::Serialize;
-use strata_cloud::{CloudObjectStore, CloudStoreConfig};
+use strata_cloud::CloudObjectStore;
 use strata_host::FilesystemObjectStore;
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::testkit::{ObjectStoreSuiteConfig, SuiteReport, run_object_store_suite};
 use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy, StoreError};
-use url::Url;
 use uuid::Uuid;
+
+use crate::target::{
+    StoreTarget, render_init_config, resolve_check_target, validate_output_path,
+    write_config_atomically,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "strata-cli", about = "StrataDB operator and substrate tool")]
@@ -31,7 +36,7 @@ enum Command {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum AdapterKind {
+pub(crate) enum AdapterKind {
     Memory,
     Filesystem,
     S3,
@@ -41,14 +46,14 @@ enum AdapterKind {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum ProfileArg {
+pub(crate) enum ProfileArg {
     Object,
     MemoryObject,
     Full,
 }
 
 impl ProfileArg {
-    const fn as_toml_str(self) -> &'static str {
+    pub(crate) const fn as_toml_str(self) -> &'static str {
         match self {
             Self::Object => "object",
             Self::MemoryObject => "memory-object",
@@ -58,151 +63,89 @@ impl ProfileArg {
 }
 
 #[derive(Debug, clap::Args)]
-struct CheckSubstrateArgs {
+pub(crate) struct CheckSubstrateArgs {
     /// Storage URL (`file://`, `memory://`, `s3://`, `gs://`, `az://`).
-    #[arg(long, env = "STRATA_STORE_URL")]
-    store: Option<String>,
+    /// Falls back to `STRATA_STORE_URL` when neither `--store` nor `--adapter` is given.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "adapter",
+            "path",
+            "bucket",
+            "region",
+            "endpoint",
+            "account",
+            "allow_http"
+        ]
+    )]
+    pub(crate) store: Option<String>,
 
-    /// Explicit adapter name (alternative to `--store`).
+    /// Explicit adapter name (alternative to `--store`; takes precedence over `STRATA_STORE_URL`).
     #[arg(long, value_enum)]
-    adapter: Option<AdapterKind>,
+    pub(crate) adapter: Option<AdapterKind>,
 
     /// Root directory (for `--adapter filesystem`).
     #[arg(long)]
-    path: Option<PathBuf>,
+    pub(crate) path: Option<PathBuf>,
 
     /// Bucket or container name (for explicit cloud adapter flags).
     #[arg(long)]
-    bucket: Option<String>,
+    pub(crate) bucket: Option<String>,
 
     /// Region name (for `s3` and `s3-compatible`).
     #[arg(long)]
-    region: Option<String>,
+    pub(crate) region: Option<String>,
 
     /// Custom endpoint URL (for `s3-compatible` or local emulators).
     #[arg(long)]
-    endpoint: Option<String>,
+    pub(crate) endpoint: Option<String>,
 
     /// Storage account name (for `azure-blob`).
     #[arg(long)]
-    account: Option<String>,
+    pub(crate) account: Option<String>,
 
     /// Allow plaintext HTTP for local emulators such as MinIO or Azurite.
     #[arg(long, default_value_t = false)]
-    allow_http: bool,
+    pub(crate) allow_http: bool,
 
     /// Run the full 64 MiB `OS11` SST-sized put check instead of the 1 MiB quick check.
     #[arg(long, default_value_t = false)]
-    full_size: bool,
+    pub(crate) full_size: bool,
 }
 
 #[derive(Debug, clap::Args)]
-struct InitArgs {
+pub(crate) struct InitArgs {
     /// Storage URL (`file://`, `memory://`, `s3://`, `gs://`, `az://`).
     #[arg(long, env = "STRATA_STORE_URL")]
-    store: String,
+    pub(crate) store: String,
 
     /// Output path for the generated `strata.toml`.
     #[arg(long, default_value = "strata.toml")]
-    output: PathBuf,
+    pub(crate) output: PathBuf,
 
     /// Initial node identifier placed in the generated config.
     #[arg(long, default_value = "node-1")]
-    node_id: String,
+    pub(crate) node_id: String,
 
     /// Initial availability zone label.
     #[arg(long, default_value = "zone-1")]
-    zone: String,
+    pub(crate) zone: String,
 
     /// Mark the generated config as a multi-zone cluster (`OS12`).
     #[arg(long, default_value_t = false)]
-    multi_zone: bool,
+    pub(crate) multi_zone: bool,
 
     /// Default storage tier profile.
     #[arg(long, value_enum, default_value = "object")]
-    profile: ProfileArg,
+    pub(crate) profile: ProfileArg,
 
     /// Run the full 64 MiB `OS11` SST-sized put check during certification.
     #[arg(long, default_value_t = false)]
-    full_size: bool,
-}
+    pub(crate) full_size: bool,
 
-enum StoreTarget {
-    Memory(Redundancy),
-    Filesystem(PathBuf),
-    Cloud(CloudStoreConfig),
-}
-
-impl StoreTarget {
-    fn from_url(raw: &str) -> Result<Self> {
-        let parsed = Url::parse(raw).with_context(|| format!("invalid store URL {raw:?}"))?;
-        match parsed.scheme() {
-            "file" => {
-                let path = parsed
-                    .to_file_path()
-                    .map_err(|()| anyhow::anyhow!("invalid file:// URL {raw:?}"))?;
-                Ok(Self::Filesystem(path))
-            }
-            "memory" => {
-                let redundancy = parsed
-                    .query_pairs()
-                    .find(|(k, _)| k == "redundancy")
-                    .map(|(_, v)| match v.as_ref() {
-                        "multi-zone" => Ok(Redundancy::MultiZone),
-                        "single-zone" => Ok(Redundancy::SingleZone),
-                        other => bail!("invalid redundancy {other:?}"),
-                    })
-                    .transpose()?
-                    .unwrap_or(Redundancy::SingleZone);
-                Ok(Self::Memory(redundancy))
-            }
-            _ => Ok(Self::Cloud(CloudStoreConfig::from_url(raw)?)),
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Memory(_) => "memory",
-            Self::Filesystem(_) => "filesystem",
-            Self::Cloud(CloudStoreConfig::S3 { .. }) => "s3",
-            Self::Cloud(CloudStoreConfig::S3Compatible { .. }) => "s3-compatible",
-            Self::Cloud(CloudStoreConfig::AzureBlob { .. }) => "azure-blob",
-            Self::Cloud(CloudStoreConfig::Gcs { .. }) => "gcs",
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct GeneratedConfig<'a> {
-    node: GeneratedNode<'a>,
-    substrate: GeneratedSubstrate<'a>,
-}
-
-#[derive(Serialize)]
-struct GeneratedNode<'a> {
-    node_id: &'a str,
-    zone: &'a str,
-    multi_zone: bool,
-    default_profile: &'a str,
-}
-
-#[derive(Serialize)]
-struct GeneratedSubstrate<'a> {
-    primary: GeneratedPrimary<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum GeneratedPrimary<'a> {
-    Filesystem {
-        adapter: &'static str,
-        path: &'a PathBuf,
-    },
-    Memory {
-        adapter: &'static str,
-        redundancy: Redundancy,
-    },
-    Cloud(&'a CloudStoreConfig),
+    /// Overwrite an existing output config file instead of failing.
+    #[arg(long, default_value_t = false)]
+    pub(crate) force: bool,
 }
 
 #[tokio::main]
@@ -276,58 +219,24 @@ async fn write_generation_marker(target: &StoreTarget) -> Result<bool> {
 }
 
 async fn run_check_substrate(args: CheckSubstrateArgs) -> Result<()> {
-    let target = resolve_check_target(&args)?;
+    let env_store = std::env::var("STRATA_STORE_URL").ok();
+    let target = resolve_check_target(&args, env_store.as_deref())?;
     let report = certify_target(&target, args.full_size).await?;
     println!("Substrate certified ({}): {report}", target.label());
     Ok(())
 }
 
-fn resolve_check_target(args: &CheckSubstrateArgs) -> Result<StoreTarget> {
-    if let Some(url) = args.store.as_deref() {
-        return StoreTarget::from_url(url);
-    }
-    let Some(kind) = args.adapter else {
-        bail!("provide either --store <URL> (or STRATA_STORE_URL) or --adapter <name>");
-    };
-    match kind {
-        AdapterKind::Memory => Ok(StoreTarget::Memory(Redundancy::MultiZone)),
-        AdapterKind::Filesystem => {
-            let path = args
-                .path
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--path is required for --adapter filesystem"))?;
-            Ok(StoreTarget::Filesystem(path))
-        }
-        AdapterKind::S3 => Ok(StoreTarget::Cloud(CloudStoreConfig::S3 {
-            bucket: req_arg(args.bucket.clone(), "--bucket")?,
-            region: req_arg(args.region.clone(), "--region")?,
-            redundancy: Redundancy::MultiZone,
-        })),
-        AdapterKind::S3Compatible => Ok(StoreTarget::Cloud(CloudStoreConfig::S3Compatible {
-            bucket: req_arg(args.bucket.clone(), "--bucket")?,
-            endpoint: req_arg(args.endpoint.clone(), "--endpoint")?,
-            region: args
-                .region
-                .clone()
-                .unwrap_or_else(|| "us-east-1".to_owned()),
-            allow_http: args.allow_http,
-            redundancy: Redundancy::MultiZone,
-        })),
-        AdapterKind::AzureBlob => Ok(StoreTarget::Cloud(CloudStoreConfig::AzureBlob {
-            account: req_arg(args.account.clone(), "--account")?,
-            container: req_arg(args.bucket.clone(), "--bucket")?,
-            endpoint: args.endpoint.clone(),
-            redundancy: Redundancy::MultiZone,
-        })),
-        AdapterKind::Gcs => Ok(StoreTarget::Cloud(CloudStoreConfig::Gcs {
-            bucket: req_arg(args.bucket.clone(), "--bucket")?,
-            redundancy: Redundancy::MultiZone,
-        })),
-    }
-}
-
 async fn run_init(args: InitArgs) -> Result<()> {
     let target = StoreTarget::from_url(&args.store)?;
+    if args.multi_zone && target.redundancy() != Redundancy::MultiZone {
+        bail!(
+            "OS12 violation: --multi-zone requires a multi-zone primary object store, got single-zone ({})",
+            target.label()
+        );
+    }
+    validate_output_path(&args.output, args.force)?;
+    let rendered = render_init_config(&args, &target)?;
+
     let report = certify_target(&target, args.full_size).await?;
     println!("1. Substrate certified ({}): {report}", target.label());
 
@@ -338,29 +247,7 @@ async fn run_init(args: InitArgs) -> Result<()> {
         println!("2. Existing cluster generation marker found; keeping existing generation.");
     }
 
-    let primary = match &target {
-        StoreTarget::Filesystem(path) => GeneratedPrimary::Filesystem {
-            adapter: "filesystem",
-            path,
-        },
-        StoreTarget::Memory(redundancy) => GeneratedPrimary::Memory {
-            adapter: "memory",
-            redundancy: *redundancy,
-        },
-        StoreTarget::Cloud(cloud_cfg) => GeneratedPrimary::Cloud(cloud_cfg),
-    };
-    let generated = GeneratedConfig {
-        node: GeneratedNode {
-            node_id: &args.node_id,
-            zone: &args.zone,
-            multi_zone: args.multi_zone,
-            default_profile: args.profile.as_toml_str(),
-        },
-        substrate: GeneratedSubstrate { primary },
-    };
-    let rendered = toml::to_string_pretty(&generated).context("render strata.toml")?;
-    std::fs::write(&args.output, rendered)
-        .with_context(|| format!("write {}", args.output.display()))?;
+    write_config_atomically(&args.output, &rendered, args.force)?;
     println!(
         "3. Wrote config to {}. Start node with: strata-node start --config {}",
         args.output.display(),
@@ -369,15 +256,20 @@ async fn run_init(args: InitArgs) -> Result<()> {
     Ok(())
 }
 
-fn req_arg(val: Option<String>, flag: &str) -> Result<String> {
-    val.ok_or_else(|| anyhow::anyhow!("{flag} is required for this adapter"))
-}
-
 #[cfg(test)]
 mod tests {
+    use strata_cloud::CloudStoreConfig;
     use tempfile::TempDir;
 
     use super::*;
+
+    fn parse_check_args(tokens: &[&str]) -> Result<CheckSubstrateArgs, clap::Error> {
+        let cli = Cli::try_parse_from(tokens)?;
+        match cli.command {
+            Command::CheckSubstrate(parsed) => Ok(parsed),
+            Command::Init(_) => panic!("expected CheckSubstrate"),
+        }
+    }
 
     #[tokio::test]
     async fn init_certifies_store_creates_generation_and_writes_valid_toml() {
@@ -394,6 +286,7 @@ mod tests {
             multi_zone: false,
             profile: ProfileArg::Object,
             full_size: false,
+            force: false,
         };
         run_init(args).await.expect("first init succeeds");
 
@@ -401,11 +294,174 @@ mod tests {
         assert!(rendered.contains("adapter = \"filesystem\""));
         assert!(rendered.contains("node_id = \"node-a\""));
 
-        // Running init a second time should preserve the existing generation cleanly.
+        // Re-running init without --force must refuse to clobber existing strata.toml.
+        std::fs::write(&cfg_path, "# operator custom config\n").expect("edit config");
+        let re_init = InitArgs {
+            store: store_url.clone(),
+            output: cfg_path.clone(),
+            node_id: "node-b".to_owned(),
+            zone: "zone-1".to_owned(),
+            multi_zone: false,
+            profile: ProfileArg::Object,
+            full_size: false,
+            force: false,
+        };
+        assert!(run_init(re_init).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("config preserved"),
+            "# operator custom config\n"
+        );
+
+        // Passing --force overwrites atomically and leaves no temp files behind.
+        let force_init = InitArgs {
+            store: store_url.clone(),
+            output: cfg_path.clone(),
+            node_id: "node-b".to_owned(),
+            zone: "zone-1".to_owned(),
+            multi_zone: false,
+            profile: ProfileArg::Object,
+            full_size: false,
+            force: true,
+        };
+        run_init(force_init).await.expect("force init succeeds");
+        let overwritten = std::fs::read_to_string(&cfg_path).expect("read overwritten");
+        assert!(overwritten.contains("node_id = \"node-b\""));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
+
+        // Running generation marker check a second time preserves the existing generation cleanly.
         let created_again =
             write_generation_marker(&StoreTarget::from_url(&store_url).expect("url"))
                 .await
                 .expect("second marker check");
         assert!(!created_again);
+    }
+
+    #[tokio::test]
+    async fn init_rejects_os12_violation_before_mutating_store() {
+        let dir = TempDir::new().expect("tempdir");
+        let store_dir = dir.path().join("store");
+        let cfg_path = dir.path().join("strata.toml");
+        let store_url = format!("file://{}", store_dir.display());
+
+        let args = InitArgs {
+            store: store_url,
+            output: cfg_path.clone(),
+            node_id: "node-a".to_owned(),
+            zone: "zone-1".to_owned(),
+            multi_zone: true,
+            profile: ProfileArg::Object,
+            full_size: false,
+            force: false,
+        };
+        let err = run_init(args)
+            .await
+            .expect_err("multi-zone on single-zone filesystem store must fail");
+        assert!(err.to_string().contains("OS12"), "unexpected error: {err}");
+        assert!(
+            !store_dir.exists(),
+            "store must not be mutated before OS12 check"
+        );
+        assert!(
+            !cfg_path.exists(),
+            "config must not be written on OS12 failure"
+        );
+
+        // Single-zone cloud store with --multi-zone also fails upfront before any network I/O.
+        let cloud_args = InitArgs {
+            store: "s3://onezone-bucket?region=us-east-1&redundancy=single-zone".to_owned(),
+            output: cfg_path.clone(),
+            node_id: "node-a".to_owned(),
+            zone: "zone-1".to_owned(),
+            multi_zone: true,
+            profile: ProfileArg::Object,
+            full_size: false,
+            force: false,
+        };
+        let err = run_init(cloud_args)
+            .await
+            .expect_err("multi-zone on single-zone cloud store must fail");
+        assert!(err.to_string().contains("OS12"), "unexpected error: {err}");
+        assert!(!cfg_path.exists());
+    }
+
+    #[test]
+    fn check_substrate_explicit_adapter_overrides_env_and_rejects_conflicts() {
+        // Explicit --adapter takes precedence over ambient STRATA_STORE_URL.
+        let args = parse_check_args(&[
+            "strata-cli",
+            "check-substrate",
+            "--adapter",
+            "filesystem",
+            "--path",
+            "/tmp/local-test",
+        ])
+        .expect("parse adapter flags");
+        let target = resolve_check_target(&args, Some("s3://prod-bucket?region=us-west-2"))
+            .expect("resolve adapter");
+        assert_eq!(
+            target,
+            StoreTarget::Filesystem(PathBuf::from("/tmp/local-test"))
+        );
+
+        // Ambient STRATA_STORE_URL is used only when neither --store nor --adapter is passed.
+        let env_only = parse_check_args(&["strata-cli", "check-substrate"]).expect("parse empty");
+        let target = resolve_check_target(&env_only, Some("s3://prod-bucket?region=us-west-2"))
+            .expect("resolve env");
+        assert_eq!(
+            target,
+            StoreTarget::Cloud(CloudStoreConfig::S3 {
+                bucket: "prod-bucket".to_owned(),
+                region: "us-west-2".to_owned(),
+                redundancy: Redundancy::MultiZone,
+            })
+        );
+
+        // Adapter-only flags without --adapter must not silently fall back to STRATA_STORE_URL.
+        let stray_flag =
+            parse_check_args(&["strata-cli", "check-substrate", "--path", "/tmp/local-test"])
+                .expect("parse stray path");
+        assert!(
+            resolve_check_target(&stray_flag, Some("s3://prod-bucket?region=us-west-2")).is_err()
+        );
+
+        // Explicit --store + --adapter is rejected by clap.
+        assert!(
+            parse_check_args(&[
+                "strata-cli",
+                "check-substrate",
+                "--store",
+                "memory://local",
+                "--adapter",
+                "filesystem",
+                "--path",
+                "/tmp/local-test",
+            ])
+            .is_err()
+        );
+
+        // Unsupported flags per adapter (e.g. --endpoint/--allow-http on --adapter s3) are rejected.
+        let bad_s3 = parse_check_args(&[
+            "strata-cli",
+            "check-substrate",
+            "--adapter",
+            "s3",
+            "--bucket",
+            "b",
+            "--region",
+            "us-east-1",
+            "--endpoint",
+            "http://127.0.0.1:9000",
+            "--allow-http",
+        ])
+        .expect("parse s3 with endpoint");
+        assert!(resolve_check_target(&bad_s3, None).is_err());
     }
 }

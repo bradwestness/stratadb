@@ -23,6 +23,7 @@ pub enum TierProfile {
 
 /// Core configuration for a [`StrataNode`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     pub node_id: String,
     pub zone: String,
@@ -30,7 +31,7 @@ pub struct NodeConfig {
     #[serde(default)]
     pub multi_zone: bool,
     /// Allow `DurabilityClass::Process` log devices (tests/simulation only; `LD5`).
-    #[serde(default)]
+    #[serde(skip)]
     pub allow_volatile_log: bool,
     #[serde(default)]
     pub default_profile: TierProfile,
@@ -176,5 +177,40 @@ mod tests {
             StrataNode::start(cfg, env).err(),
             Some(NodeError::VolatileLogDeviceRefused)
         );
+    }
+
+    #[test]
+    fn node_config_rejects_unknown_fields_and_volatile_log_override_in_toml() {
+        // Kebab-case typo for `multi_zone` must fail instead of silently disabling OS12.
+        let typo_toml = r#"
+node_id = "node-a"
+zone = "zone-1"
+multi-zone = true
+"#;
+        assert!(toml::from_str::<NodeConfig>(typo_toml).is_err());
+
+        // Test-only `allow_volatile_log` must not be deserializable from config files (LD5).
+        let volatile_toml = r#"
+node_id = "node-a"
+zone = "zone-1"
+allow_volatile_log = true
+"#;
+        assert!(toml::from_str::<NodeConfig>(volatile_toml).is_err());
+
+        // Valid config parses cleanly with `allow_volatile_log` always false.
+        let valid_toml = r#"
+node_id = "node-a"
+zone = "zone-1"
+multi_zone = true
+default_profile = "memory-object"
+"#;
+        let parsed: NodeConfig = toml::from_str(valid_toml).expect("valid NodeConfig toml");
+        assert!(parsed.multi_zone);
+        assert!(!parsed.allow_volatile_log);
+        assert_eq!(parsed.default_profile, TierProfile::MemoryObject);
+
+        // Serialization never emits `allow_volatile_log`.
+        let serialized = toml::to_string(&parsed).expect("serialize NodeConfig");
+        assert!(!serialized.contains("allow_volatile_log"));
     }
 }

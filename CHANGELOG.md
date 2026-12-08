@@ -17,3 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Zero-config `strata-node dev` mode and `STRATA_STORE_URL` startup support in `strata-server`.
 - Core architecture, design, deployment, multi-cloud substrate, simulation, and querying documentation.
 - Project site (`site/`), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
+
+### Fixed
+- Hardened `FilesystemObjectStore` with single-file atomic object+token CAS storage, cross-process locking, and directory `fsync`s.
+- Hardened `CloudObjectStore` to isolate conditional `PUT`s on a zero-retry client (preventing false `AlreadyExists`/`Precondition` on retried ambiguous 5xx writes), use length-prefixed `VersionToken` framing for arbitrary RFC 7232 ETags, and enforce `#[serde(deny_unknown_fields)]` plus strict URL/config validation.
+- Hardened `ObjectPath` serde deserialization and `strata-keys` tuple decoding/skip-scan planning (rejecting `NaN`/non-canonical `-0.0`, bounding allocations by `MAX_ENCODED_KEY_BYTES`, handling shorter prefix tuples and oversized synthetic seeks cleanly).
+- Hardened `NodeConfig` (`deny_unknown_fields` + skipping `allow_volatile_log` in TOML) and `strata-cli` (`OS12` pre-flight check before `init` mutation, atomic `strata.toml` write with `--force` guard, credential redaction, and explicit `--adapter` precedence over `STRATA_STORE_URL`).
