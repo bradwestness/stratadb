@@ -1,0 +1,201 @@
+syntax = "proto3";
+
+package strata.v1;
+
+import "strata/v1/types.proto";
+
+// Point read request for a single document by full tuple key.
+message GetRequest {
+  KeyspaceRef keyspace = 1;
+  TupleKey key = 2;
+  ReadConsistency consistency = 3;
+}
+
+// Point read response (document is absent when not found or expired).
+message GetResponse {
+  optional Document document = 1;
+}
+
+// Upsert or conditional insert request for a single UTF-8 JSON document.
+message PutRequest {
+  KeyspaceRef keyspace = 1;
+  TupleKey key = 2;
+  // Raw UTF-8 JSON document bytes.
+  bytes json = 3;
+  // Optimistic concurrency guard: succeed only if current document matches if_version.
+  optional DocumentVersion if_version = 4;
+  // Conditional create guard: succeed only if no live document currently exists at key.
+  bool if_not_exists = 5;
+  // Client-supplied UUID idempotency key for at-most-once commit deduplication (I6).
+  string idempotency_key = 6;
+  // Optional per-document TTL override in seconds (0 clears override / uses keyspace default).
+  optional uint64 ttl_seconds = 7;
+  bool return_previous = 8;
+}
+
+// Result of a committed Put mutation.
+message PutResponse {
+  DocumentVersion version = 1;
+  optional Document previous = 2;
+  // True when the mutation was satisfied from the idempotency cache without re-applying (I6).
+  bool deduplicated = 3;
+}
+
+// Sets a field at RFC 6901 JSON pointer path, creating intermediate objects as needed.
+message PatchSetOp {
+  string path = 1;
+  bytes json_value = 2;
+}
+
+// Adds a value at RFC 6901 JSON pointer path (appends to arrays or inserts object member).
+message PatchAddOp {
+  string path = 1;
+  bytes json_value = 2;
+}
+
+// Removes the field or array element at RFC 6901 JSON pointer path.
+message PatchRemoveOp {
+  string path = 1;
+}
+
+// Replaces an existing field at RFC 6901 JSON pointer path (fails if path does not exist).
+message PatchReplaceOp {
+  string path = 1;
+  bytes json_value = 2;
+}
+
+// Atomically increments a numeric field at RFC 6901 JSON pointer path.
+message PatchIncrementOp {
+  string path = 1;
+  oneof delta {
+    int64 int_delta = 2;
+    double float_delta = 3;
+  }
+}
+
+// Moves a value from from_path to to_path (both RFC 6901 JSON pointers).
+message PatchMoveOp {
+  string from_path = 1;
+  string to_path = 2;
+}
+
+// One atomic JSON-path patch operation applied via lazy UTF-8 JSON splicing (I13).
+message PatchOp {
+  oneof op {
+    PatchSetOp set = 1;
+    PatchAddOp add = 2;
+    PatchRemoveOp remove = 3;
+    PatchReplaceOp replace = 4;
+    PatchIncrementOp increment = 5;
+    PatchMoveOp move = 6;
+  }
+}
+
+// Guarded atomic JSON-path patch request evaluated in log order on the partition owner.
+message PatchRequest {
+  KeyspaceRef keyspace = 1;
+  TupleKey key = 2;
+  repeated PatchOp ops = 3;
+  // Optional CEL precondition expression evaluated against the current document.
+  optional string precondition_cel = 4;
+  optional DocumentVersion if_version = 5;
+  string idempotency_key = 6;
+  optional uint64 ttl_seconds = 7;
+  bool return_document = 8;
+}
+
+// Result of a committed Patch mutation.
+message PatchResponse {
+  DocumentVersion version = 1;
+  optional Document document = 2;
+  bool deduplicated = 3;
+}
+
+// Delete request returning the exact previous document image when one existed (I14).
+message DeleteRequest {
+  KeyspaceRef keyspace = 1;
+  TupleKey key = 2;
+  optional DocumentVersion if_version = 3;
+  string idempotency_key = 4;
+}
+
+// Result of a committed Delete mutation.
+message DeleteResponse {
+  bool deleted = 1;
+  optional DocumentVersion version = 2;
+  optional Document previous = 3;
+  bool deduplicated = 4;
+}
+
+// One mutation inside an atomic transaction-group BatchRequest.
+message BatchOp {
+  oneof op {
+    PutRequest put = 1;
+    PatchRequest patch = 2;
+    DeleteRequest delete = 3;
+  }
+}
+
+// Per-operation result returned in the same order as BatchRequest.ops.
+message BatchOpResult {
+  oneof result {
+    PutResponse put = 1;
+    PatchResponse patch = 2;
+    DeleteResponse delete = 3;
+  }
+}
+
+// Atomic multi-key write request targeting keys within a single transaction group.
+message BatchRequest {
+  KeyspaceRef keyspace = 1;
+  repeated BatchOp ops = 2;
+  string idempotency_key = 3;
+}
+
+// Result of a committed atomic Batch mutation.
+message BatchResponse {
+  DocumentVersion version = 1;
+  repeated BatchOpResult results = 2;
+  bool deduplicated = 3;
+}
+
+// Prefix or wildcard skip-scan query with optional CEL filter pushdown and metrics.
+message ScanRequest {
+  KeyspaceRef keyspace = 1;
+  KeyPattern pattern = 2;
+  optional string filter_cel = 3;
+  uint32 limit = 4;
+  bytes page_token = 5;
+  ReadConsistency consistency = 6;
+  bool include_metrics = 7;
+  optional string index_hint = 8;
+  bool reverse = 9;
+}
+
+// Paginated Scan result page.
+message ScanResponse {
+  repeated Document documents = 1;
+  bytes next_page_token = 2;
+  optional QueryMetrics metrics = 3;
+}
+
+// Client data-plane service for documents, guarded patches, atomic batches, and scans.
+service StrataData {
+  // Reads one document by full tuple key.
+  rpc Get(GetRequest) returns (GetResponse);
+
+  // Inserts or replaces one UTF-8 JSON document with optional optimistic concurrency.
+  rpc Put(PutRequest) returns (PutResponse);
+
+  // Applies atomic JSON-path patch operations with optional CEL precondition (I13).
+  rpc Patch(PatchRequest) returns (PatchResponse);
+
+  // Deletes a document and returns its previous image when present (I14).
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Atomically executes multiple mutations within one transaction group.
+  rpc Batch(BatchRequest) returns (BatchResponse);
+
+  // Executes a prefix or wildcard skip-scan with optional CEL pushdown and QueryMetrics.
+  rpc Scan(ScanRequest) returns (ScanResponse);
+}

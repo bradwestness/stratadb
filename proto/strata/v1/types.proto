@@ -1,0 +1,157 @@
+syntax = "proto3";
+
+package strata.v1;
+
+// Qualified reference to a keyspace within a namespace (empty namespace defaults to "default").
+message KeyspaceRef {
+  string namespace = 1;
+  string keyspace = 2;
+}
+
+// Declared type of one level in a keyspace's hierarchical tuple key.
+enum KeyLevelType {
+  KEY_LEVEL_TYPE_UNSPECIFIED = 0;
+  KEY_LEVEL_TYPE_STRING = 1;
+  KEY_LEVEL_TYPE_INT64 = 2;
+  KEY_LEVEL_TYPE_UINT64 = 3;
+  KEY_LEVEL_TYPE_FLOAT64 = 4;
+  KEY_LEVEL_TYPE_BOOL = 5;
+  KEY_LEVEL_TYPE_BYTES = 6;
+  KEY_LEVEL_TYPE_UUID = 7;
+  KEY_LEVEL_TYPE_TIMESTAMP = 8;
+}
+
+// One typed component of a hierarchical tuple key (order-preserving via strata-keys).
+message KeyValue {
+  oneof value {
+    string string_value = 1;
+    int64 int64_value = 2;
+    uint64 uint64_value = 3;
+    double float64_value = 4;
+    bool bool_value = 5;
+    bytes bytes_value = 6;
+    // 16-byte raw RFC 4122 UUID bytes.
+    bytes uuid_value = 7;
+    // Signed microseconds since Unix epoch.
+    int64 timestamp_micros = 8;
+  }
+}
+
+// Complete ordered hierarchical tuple key identifying one document in a keyspace.
+message TupleKey {
+  repeated KeyValue components = 1;
+}
+
+// Inclusive or exclusive component range matcher for Scan queries.
+message KeyRange {
+  optional KeyValue start = 1;
+  bool start_inclusive = 2;
+  optional KeyValue end = 3;
+  bool end_inclusive = 4;
+}
+
+// Single-level matcher in a KeyPattern: exact value, wildcard (skip-scan), or range.
+message KeyComponentMatcher {
+  oneof matcher {
+    KeyValue exact = 1;
+    bool any = 2;
+    KeyRange range = 3;
+  }
+}
+
+// Hierarchical key pattern supporting prefix scans and wildcard skip-scans.
+message KeyPattern {
+  repeated KeyComponentMatcher components = 1;
+}
+
+// Monotonic (epoch, position) commit version used for optimistic concurrency (if_version).
+message DocumentVersion {
+  uint64 epoch = 1;
+  uint64 position = 2;
+}
+
+// Stored JSON document with its tuple key, order-preserving binary key, and metadata.
+message Document {
+  TupleKey key = 1;
+  bytes encoded_key = 2;
+  // Raw UTF-8 JSON document bytes (max 2 MiB by default).
+  bytes json = 3;
+  DocumentVersion version = 4;
+  int64 updated_at_micros = 5;
+  optional int64 expires_at_micros = 6;
+}
+
+// Consistency level requested for point Get and Scan reads.
+enum ReadConsistency {
+  READ_CONSISTENCY_UNSPECIFIED = 0;
+  // Linearizable owner read confirmed via read-index quorum (I5).
+  READ_CONSISTENCY_LINEARIZABLE = 1;
+  // Low-latency eventual read served from local replica, warm follower, or SST cache.
+  READ_CONSISTENCY_EVENTUAL = 2;
+}
+
+// Storage tier profile selected per keyspace.
+enum TierProfile {
+  TIER_PROFILE_UNSPECIFIED = 0;
+  // Stateless compute over object storage only.
+  TIER_PROFILE_OBJECT = 1;
+  // Stateless compute with in-memory read cache and warm followers.
+  TIER_PROFILE_MEMORY_OBJECT = 2;
+  // L1 RAM + L2 replicated local/volume log + L3 object storage.
+  TIER_PROFILE_FULL = 3;
+}
+
+// Image payload policy emitted on a keyspace's change feed.
+enum FeedImageMode {
+  FEED_IMAGE_MODE_UNSPECIFIED = 0;
+  FEED_IMAGE_MODE_NEW_ONLY = 1;
+  FEED_IMAGE_MODE_NEW_AND_OLD = 2;
+}
+
+// Scope of a secondary index (synchronous local within transaction group or async global).
+enum IndexScope {
+  INDEX_SCOPE_UNSPECIFIED = 0;
+  INDEX_SCOPE_LOCAL = 1;
+  INDEX_SCOPE_GLOBAL = 2;
+}
+
+// Online lifecycle state of a secondary index.
+enum IndexState {
+  INDEX_STATE_UNSPECIFIED = 0;
+  INDEX_STATE_BUILDING = 1;
+  INDEX_STATE_ACTIVE = 2;
+  INDEX_STATE_DROPPING = 3;
+}
+
+// Authoritative partition routing descriptor returned by GetRouting and redirect hints.
+message PartitionRoute {
+  string partition_id = 1;
+  // Inclusive lower key bound (empty denotes unbounded start).
+  bytes start_key = 2;
+  // Exclusive upper key bound (empty denotes unbounded end).
+  bytes end_key = 3;
+  uint64 epoch = 4;
+  string owner_node_id = 5;
+  string owner_addr = 6;
+  repeated string replica_addrs = 7;
+  bool sealed = 8;
+  repeated string child_partition_ids = 9;
+}
+
+// Structured redirection detail returned when a client contacts a non-owner or stale route.
+message RoutingRedirect {
+  uint64 routing_version = 1;
+  PartitionRoute target = 2;
+}
+
+// Opt-in execution telemetry returned by Scan for tuning selectivity and secondary indexes.
+message QueryMetrics {
+  uint64 keys_examined = 1;
+  uint64 docs_returned = 2;
+  uint64 seeks = 3;
+  uint64 sst_blocks_read = 4;
+  uint64 cache_hits = 5;
+  uint64 execution_micros = 6;
+  bool used_index = 7;
+  string index_name = 8;
+}

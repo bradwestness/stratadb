@@ -59,7 +59,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|scripts/*|.github/workflows/ci.yml)
+              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|proto/*|scripts/*|.github/workflows/ci.yml)
                 RUST="true"
                 ;;
             esac
