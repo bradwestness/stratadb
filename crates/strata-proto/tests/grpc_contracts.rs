@@ -136,7 +136,34 @@ fn file_descriptor_set_contains_peer_and_client_services() {
             "ReadIndex".to_owned(),
             "FetchLog".to_owned(),
             "Heartbeat".to_owned(),
+            "HeadChanged".to_owned(),
         ])
+    );
+
+    // Every public enum in `strata.v1` MUST reserve discriminant 0 as `*_UNSPECIFIED` (specs/proto.md §1.2).
+    let mut checked_enums = 0usize;
+    for file in &fds.file {
+        if file.package() != "strata.v1" {
+            continue;
+        }
+        for en in &file.enum_type {
+            let zero = en
+                .value
+                .iter()
+                .find(|v| v.number() == 0)
+                .unwrap_or_else(|| panic!("enum {} missing 0 discriminant", en.name()));
+            assert!(
+                zero.name().ends_with("_UNSPECIFIED"),
+                "strata.v1 enum {} zero value {:?} must end with _UNSPECIFIED",
+                en.name(),
+                zero.name()
+            );
+            checked_enums += 1;
+        }
+    }
+    assert!(
+        checked_enums >= 8,
+        "expected >= 8 strata.v1 enums verified, got {checked_enums}"
     );
     assert_eq!(
         services.get("strata.v1.StrataData"),
@@ -319,6 +346,7 @@ fn peer_probe_read_index_fetch_and_heartbeat_validation() {
         min_epoch: 1,
         from_position: 1,
         max_entries: 64,
+        mode: peer_v1::FetchMode::Committed as i32,
     })
     .expect("valid fetch_log");
     validate_heartbeat_request(&peer_v1::HeartbeatRequest {
@@ -329,6 +357,7 @@ fn peer_probe_read_index_fetch_and_heartbeat_validation() {
             position: 10,
             epoch: 2,
         }),
+        wall_clock_us: 1_700_000_000_000,
     })
     .expect("valid heartbeat");
 }
@@ -719,6 +748,7 @@ mod grpc_loopback {
                     position: req.from_position,
                     epoch: req.min_epoch.max(1),
                     payload: Bytes::from_static(b"\x02entry"),
+                    stle_frame: Bytes::new(),
                 }],
                 reached_tip: true,
             };
@@ -738,9 +768,17 @@ mod grpc_loopback {
                     peer_v1::HeartbeatAck {
                         promised_epoch: req.epoch,
                         durable_position,
+                        wall_clock_us: req.wall_clock_us,
                     },
                 )),
             }))
+        }
+
+        async fn head_changed(
+            &self,
+            _request: Request<peer_v1::HeadChangedRequest>,
+        ) -> Result<Response<peer_v1::HeadChangedResponse>, Status> {
+            Ok(Response::new(peer_v1::HeadChangedResponse {}))
         }
     }
 
@@ -995,6 +1033,7 @@ mod grpc_loopback {
                 position: 1,
                 epoch: 2,
                 payload: Bytes::from_static(b"\x02payload"),
+                stle_frame: Bytes::new(),
             }],
             leader_commit: 0,
             catchup_target: None,
@@ -1028,6 +1067,7 @@ mod grpc_loopback {
                 min_epoch: 2,
                 from_position: 1,
                 max_entries: 16,
+                mode: peer_v1::FetchMode::Committed as i32,
             })
             .await
             .expect("fetch_log")

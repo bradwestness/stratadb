@@ -1674,7 +1674,10 @@ async fn sync_applied_log_rejects_non_contiguous_log_gaps() {
     head2.write_nonce = 42;
     head2.activated = false;
     head2.degraded = false;
-    head2.owner_history.insert(2, "n1".to_owned());
+    head2.owner_history.insert(
+        2,
+        strata_node::coord::OwnerHistoryEntry::new(Epoch(2), "n1"),
+    );
     let _ = cas_update_head(n1.env().primary_store(), &tok1, &head2)
         .await
         .expect("cas head2");
@@ -2577,4 +2580,319 @@ fn json_single_pass_duplicate_key_shadowing_and_move_edge_cases() {
     .expect("move with duplicates, array shift, and root self-move");
     let parsed7: Value = serde_json::from_slice(&res7).expect("valid JSON");
     assert_eq!(parsed7, json!({ "y": 2, "arr": [20, 30, 10] }));
+}
+
+#[tokio::test]
+async fn bounded_hlc_clamps_60s_wall_skew_h1() {
+    use strata_substrate::Clock;
+
+    let mut cluster = SimCluster::new(909, Redundancy::MultiZone);
+    let (n1, r1) = wire_node_replica(&mut cluster, "n1", "az-a").await;
+    let (n2, _r2) = wire_node_replica(&mut cluster, "n2", "az-b").await;
+
+    let head = PartitionHead::initial(
+        "p0",
+        "n1",
+        BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),
+        1,
+    )
+    .expect("head");
+    let tok = create_head(n1.env().primary_store(), &head)
+        .await
+        .expect("create head");
+    let owner = PartitionOwner::new("n1", head, tok, Arc::clone(&r1)).expect("owner");
+    let mut store =
+        PartitionDocumentStore::open_and_activate(owner, n1.env(), DocStoreConfig::default())
+            .await
+            .expect("open store");
+
+    let k1 = encode_tuple(&[KeyElement::str("electronics"), KeyElement::str("sku-1")]).expect("k1");
+    let peer_wall = n2.env().clock().wall().0;
+    store.observe_external_wall(n1.env(), peer_wall);
+    cluster.apply_fault(&FaultEvent::SetWallSkew {
+        node_id: "n1".to_owned(),
+        offset_us: 60_000_000,
+    });
+
+    let put1 = store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: k1.clone(),
+                json: Bytes::from_static(br#"{"price":100}"#),
+                if_version: None,
+                if_not_exists: true,
+                idempotency_key: Some("h1-1".to_owned()),
+            },
+        )
+        .await
+        .expect("put1 under +60s skew");
+    let doc1 = store.get(n1.env(), &k1).await.expect("get1").expect("doc1");
+    let expected_ceiling =
+        i64::try_from(peer_wall + strata_node::DEFAULT_HLC_DRIFT_BOUND_US).unwrap();
+    assert_eq!(doc1.updated_at_micros, expected_ceiling);
+    assert_eq!(store.hlc().skew_clamps(), 1);
+
+    cluster.apply_fault(&FaultEvent::SetWallSkew {
+        node_id: "n1".to_owned(),
+        offset_us: -60_000_000,
+    });
+    let _put2 = store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: k1.clone(),
+                json: Bytes::from_static(br#"{"price":120}"#),
+                if_version: Some(put1.version),
+                if_not_exists: false,
+                idempotency_key: Some("h1-2".to_owned()),
+            },
+        )
+        .await
+        .expect("put2 under -60s skew");
+    let doc2 = store.get(n1.env(), &k1).await.expect("get2").expect("doc2");
+    assert_eq!(doc2.updated_at_micros, doc1.updated_at_micros + 1);
+}
+
+#[tokio::test]
+async fn bounded_hlc_advances_across_sample_gaps_and_failed_batch_does_not_tick() {
+    use strata_substrate::Clock;
+
+    let (mut cluster, n1, n2, mut store) = boot_rf2_doc_store(911, DocStoreConfig::default()).await;
+    let k1 = encode_tuple(&[KeyElement::str("electronics"), KeyElement::str("sku-1")]).expect("k1");
+    let peer_wall = n2.env().clock().wall().0;
+    store.observe_external_wall(n1.env(), peer_wall);
+
+    // Advance virtual monotonic + wall clock by 5 s with no new peer samples (degraded RF 1 /
+    // heartbeat gap). Healthy wall clock must advance smoothly without false clamping.
+    cluster.world_clock().advance(Duration::from_secs(5));
+    let healthy_wall = i64::try_from(n1.env().clock().wall().0).unwrap();
+    let put1 = store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: k1.clone(),
+                json: Bytes::from_static(br#"{"price":130}"#),
+                if_version: None,
+                if_not_exists: true,
+                idempotency_key: Some("h1-gap-1".to_owned()),
+            },
+        )
+        .await
+        .expect("put after 5s gap with healthy clock");
+    let doc1 = store.get(n1.env(), &k1).await.expect("get1").expect("doc1");
+    assert_eq!(doc1.updated_at_micros, healthy_wall);
+    assert_eq!(store.hlc().skew_clamps(), 0);
+
+    // A rejected Batch must not advance HLC state or increment skew_clamps.
+    cluster.apply_fault(&FaultEvent::SetWallSkew {
+        node_id: "n1".to_owned(),
+        offset_us: 60_000_000,
+    });
+    let hlc_before = store.hlc().last_hlc_us();
+    let clamps_before = store.hlc().skew_clamps();
+    let stale_ver = DocumentVersion {
+        epoch: put1.version.epoch,
+        position: LogPosition(put1.version.position.0 + 99),
+    };
+    let err = store
+        .batch(
+            n1.env(),
+            BatchRequest {
+                ops: vec![BatchMutation::Put(PutRequest {
+                    key: k1,
+                    json: Bytes::from_static(br#"{"price":999}"#),
+                    if_version: Some(stale_ver),
+                    if_not_exists: false,
+                    idempotency_key: None,
+                })],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("stale if_version batch must fail");
+    assert!(matches!(err, DocError::VersionMismatch { .. }));
+    assert_eq!(store.hlc().last_hlc_us(), hlc_before);
+    assert_eq!(store.hlc().skew_clamps(), clamps_before);
+}
+
+#[tokio::test]
+async fn strict_json_ingress_rejects_non_object_and_duplicate_keys() {
+    let mut cluster = SimCluster::new(910, Redundancy::MultiZone);
+    let (n1, r1) = wire_node_replica(&mut cluster, "n1", "az-a").await;
+    let (_n2, _r2) = wire_node_replica(&mut cluster, "n2", "az-b").await;
+
+    let head = PartitionHead::initial(
+        "p0",
+        "n1",
+        BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),
+        1,
+    )
+    .expect("head");
+    let tok = create_head(n1.env().primary_store(), &head)
+        .await
+        .expect("create head");
+    let owner = PartitionOwner::new("n1", head, tok, Arc::clone(&r1)).expect("owner");
+    let mut store =
+        PartitionDocumentStore::open_and_activate(owner, n1.env(), DocStoreConfig::default())
+            .await
+            .expect("open store");
+    let k1 = encode_tuple(&[KeyElement::str("electronics"), KeyElement::str("sku-1")]).expect("k1");
+
+    store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: k1.clone(),
+                json: Bytes::from_static(br#"{"price":100}"#),
+                if_version: None,
+                if_not_exists: true,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("valid object put");
+
+    for bad_doc in [
+        &b"[1,2,3]"[..],
+        &b"42"[..],
+        &br#"{"a":1,"a":2}"#[..],
+        &br#"{"a":1,"\u0061":2}"#[..],
+        &br#"{"nested":{"x":1,"x":2}}"#[..],
+    ] {
+        let err = store
+            .put(
+                n1.env(),
+                PutRequest {
+                    key: k1.clone(),
+                    json: Bytes::copy_from_slice(bad_doc),
+                    if_version: None,
+                    if_not_exists: false,
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .expect_err("must reject invalid JSON document");
+        assert!(matches!(err, DocError::InvalidDocument(_)));
+    }
+
+    for op in [
+        PatchOp::Set {
+            path: String::new(),
+            value: Bytes::from_static(b"[1,2]"),
+        },
+        PatchOp::Set {
+            path: "/meta".to_owned(),
+            value: Bytes::from_static(br#"{"k":1,"k":2}"#),
+        },
+        PatchOp::Move {
+            from_path: "/price".to_owned(),
+            to_path: String::new(),
+        },
+    ] {
+        let err = store
+            .patch(
+                n1.env(),
+                PatchRequest {
+                    key: k1.clone(),
+                    ops: vec![op],
+                    if_version: None,
+                    idempotency_key: None,
+                    return_document: false,
+                },
+            )
+            .await
+            .expect_err("invalid patch value must fail");
+        assert!(matches!(err, DocError::Patch(_)));
+    }
+}
+
+#[tokio::test]
+async fn patch_move_to_root_preserves_root_object_invariant() {
+    let (_cluster, n1, _n2, mut store) = boot_rf2_doc_store(912, DocStoreConfig::default()).await;
+    let k1 = encode_tuple(&[KeyElement::str("electronics"), KeyElement::str("sku-1")]).expect("k1");
+    store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: k1.clone(),
+                json: Bytes::from_static(br#"{"price":100,"arr":[1,2]}"#),
+                if_version: None,
+                if_not_exists: true,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("put");
+
+    // Moving scalar or array to root "" must be rejected in both Patch and Batch.
+    for from_path in ["/price", "/arr"] {
+        let err = store
+            .patch(
+                n1.env(),
+                PatchRequest {
+                    key: k1.clone(),
+                    ops: vec![PatchOp::Move {
+                        from_path: from_path.to_owned(),
+                        to_path: String::new(),
+                    }],
+                    if_version: None,
+                    idempotency_key: None,
+                    return_document: false,
+                },
+            )
+            .await
+            .expect_err("move non-object to root must fail");
+        assert!(matches!(err, DocError::Patch(PatchError::InvalidJson(_))));
+    }
+
+    let batch_err = store
+        .batch(
+            n1.env(),
+            BatchRequest {
+                ops: vec![BatchMutation::Patch(PatchRequest {
+                    key: k1.clone(),
+                    ops: vec![PatchOp::Move {
+                        from_path: "/price".to_owned(),
+                        to_path: String::new(),
+                    }],
+                    if_version: None,
+                    idempotency_key: None,
+                    return_document: false,
+                })],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("batch move of scalar to root must fail");
+    assert!(matches!(
+        batch_err,
+        DocError::Patch(PatchError::InvalidJson(_))
+    ));
+
+    // Moving an object member to root "" is allowed and keeps the root-object invariant.
+    store
+        .patch(
+            n1.env(),
+            PatchRequest {
+                key: k1.clone(),
+                ops: vec![
+                    PatchOp::Set {
+                        path: "/nested".to_owned(),
+                        value: Bytes::from_static(br#"{"ok":true}"#),
+                    },
+                    PatchOp::Move {
+                        from_path: "/nested".to_owned(),
+                        to_path: String::new(),
+                    },
+                ],
+                if_version: None,
+                idempotency_key: None,
+                return_document: true,
+            },
+        )
+        .await
+        .expect("moving object to root should succeed");
+    let doc = store.get(n1.env(), &k1).await.expect("get").expect("doc");
+    assert_eq!(doc.json.as_ref(), br#"{"ok":true}"#);
 }

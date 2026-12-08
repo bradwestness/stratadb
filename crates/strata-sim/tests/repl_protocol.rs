@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use strata_node::coord::{
-    ArchiveFenceRef, CoordError, LivenessTracker, PartitionHead, PrevQuorumRef, StormGuard,
-    TakeoverOutcome, attempt_takeover, cas_update_head, create_head, fence_local_promised_epoch,
-    place_archive_fence,
+    ArchiveFenceRef, CoordError, LivenessTracker, OwnerHistoryEntry, PartitionHead, PrevQuorumRef,
+    StormGuard, TakeoverOutcome, attempt_takeover, cas_update_head, create_head,
+    fence_local_promised_epoch, place_archive_fence,
 };
 use strata_node::repl::{
     AppendRequest, AppendResponse, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC,
@@ -276,7 +276,10 @@ async fn epoch_recovery_truncates_divergent_follower_tail_and_is_idempotent_unde
     let epoch2_head = PartitionHead {
         epoch: Epoch(2),
         revision: 2,
-        owner_history: BTreeMap::from([(1, "n1".to_owned()), (2, "n1".to_owned())]),
+        owner_history: BTreeMap::from([
+            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+        ]),
         ..head
     };
     let token2 =
@@ -524,7 +527,10 @@ async fn append_response_reports_max_verified_and_truncates_divergent_tail_acros
         epoch: Epoch(2),
         revision: 2,
         activated: true,
-        owner_history: BTreeMap::from([(1, "n1".to_owned()), (2, "n1".to_owned())]),
+        owner_history: BTreeMap::from([
+            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+        ]),
         ..head
     };
     let token2 = match cas_update_head(n1.env().primary_store(), &token, &epoch2_head)
@@ -583,7 +589,10 @@ async fn probe_peer_paginates_logs_exceeding_max_entries_per_rpc_during_recovery
     let epoch2_head = PartitionHead {
         epoch: Epoch(2),
         revision: 2,
-        owner_history: BTreeMap::from([(1, "n1".to_owned()), (2, "n1".to_owned())]),
+        owner_history: BTreeMap::from([
+            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+        ]),
         ..head
     };
     let token2 = match cas_update_head(n1.env().primary_store(), &token, &epoch2_head)
@@ -1014,7 +1023,10 @@ async fn large_documents_replicate_and_probe_within_rpc_budget_and_oversized_rej
         epoch: Epoch(2),
         revision: owner.head().revision + 1,
         activated: false,
-        owner_history: BTreeMap::from([(1, "n1".to_owned()), (2, "n1".to_owned())]),
+        owner_history: BTreeMap::from([
+            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+        ]),
         ..owner.head().clone()
     };
     let e2_tok = match cas_update_head(n1.env().primary_store(), owner.head_token(), &e2_head)
@@ -2408,7 +2420,7 @@ async fn rf3_recovery_adopts_higher_epoch_peer_over_uncommitted_intermediate_epo
     let rf3_head = PartitionHead {
         epoch: Epoch(5),
         revision: 5,
-        owner_history: BTreeMap::from([(5, "n1".to_owned())]),
+        owner_history: BTreeMap::from([(5, OwnerHistoryEntry::new(Epoch(5), "n1"))]),
         ..PartitionHead::initial(
             "p0",
             "n1",
@@ -2467,7 +2479,7 @@ async fn a6_degraded_recovery_handles_delayed_lower_epoch_segment_racing_higher_
         epoch: Epoch(3),
         revision: 3,
         activated: true,
-        owner_history: BTreeMap::from([(3, "n1".to_owned())]),
+        owner_history: BTreeMap::from([(3, OwnerHistoryEntry::new(Epoch(3), "n1"))]),
         ..PartitionHead::initial("p0", "n1", BTreeSet::from(["n1".to_owned()]), 1).expect("h3")
     };
     create_head(store.as_ref(), &head3).await.expect("create");
@@ -2524,7 +2536,7 @@ async fn a6_degraded_recovery_handles_delayed_lower_epoch_segment_racing_higher_
     let bad_head = PartitionHead {
         epoch: Epoch(3),
         revision: 3,
-        owner_history: BTreeMap::from([(3, "n3".to_owned())]),
+        owner_history: BTreeMap::from([(3, OwnerHistoryEntry::new(Epoch(3), "n3"))]),
         ..PartitionHead::initial("p0", "n3", BTreeSet::from(["n3".to_owned()]), 1).expect("bh")
     };
     let bad_tok = create_head(bad_store.as_ref(), &bad_head)
@@ -2643,7 +2655,10 @@ async fn degraded_recovery_handles_delayed_prior_segment_and_fresh_disk_retry() 
     let head_b = PartitionHead {
         epoch: Epoch(2),
         revision: 2,
-        owner_history: BTreeMap::from([(1, "n1".to_owned()), (2, "n2".to_owned())]),
+        owner_history: BTreeMap::from([
+            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (2, OwnerHistoryEntry::new(Epoch(2), "n2")),
+        ]),
         ..PartitionHead::initial("p0", "n2", BTreeSet::from(["n2".to_owned()]), 1).expect("hb")
     };
     let tok_b = create_head(sb.as_ref(), &head_b).await.expect("create hb");
@@ -2693,7 +2708,7 @@ async fn degraded_recovery_rejects_partial_target_upload_on_wiped_disk_and_fence
     let head_c = PartitionHead {
         epoch: Epoch(2),
         revision: 2,
-        owner_history: BTreeMap::from([(2, "n2".to_owned())]),
+        owner_history: BTreeMap::from([(2, OwnerHistoryEntry::new(Epoch(2), "n2"))]),
         ..PartitionHead::initial("p0", "n2", BTreeSet::from(["n2".to_owned()]), 1).expect("hc")
     };
     let tok_c = create_head(c_c.store().as_ref(), &head_c)
@@ -3075,7 +3090,10 @@ async fn prev_quorum_fallback_skips_stale_member_despite_lagging_learner_barrier
         replicas: BTreeSet::from(["n3".to_owned()]),
         degraded: true,
         activated: false,
-        owner_history: BTreeMap::from([(2, "n1".to_owned()), (3, "n3".to_owned())]),
+        owner_history: BTreeMap::from([
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+            (3, OwnerHistoryEntry::new(Epoch(3), "n3")),
+        ]),
         prev_quorum: Some(PrevQuorumRef {
             epoch: Epoch(2),
             replicas: BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),
@@ -3252,7 +3270,10 @@ async fn prev_quorum_fast_path_rejects_stale_prev_member_in_head_replicas() {
         replicas: BTreeSet::from(["n3".to_owned(), "n2".to_owned()]),
         degraded: false,
         activated: false,
-        owner_history: BTreeMap::from([(2, "n1".to_owned()), (3, "n3".to_owned())]),
+        owner_history: BTreeMap::from([
+            (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
+            (3, OwnerHistoryEntry::new(Epoch(3), "n3")),
+        ]),
         prev_quorum: Some(PrevQuorumRef {
             epoch: Epoch(2),
             replicas: BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),

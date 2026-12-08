@@ -1,0 +1,118 @@
+syntax = "proto3";
+
+package strata.v1;
+
+import "strata/v1/types.proto";
+
+// Standard machine-readable error metadata attached to every strata.v1 error status.
+message ErrorInfo {
+  // Stable UPPER_SNAKE_CASE reason code (e.g. "VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT").
+  string reason = 1;
+  // Error domain (always "stratadb.io").
+  string domain = 2;
+  // Structured key/value context (e.g. "namespace", "required_level", "purge_after").
+  map<string, string> metadata = 3;
+}
+
+// Returned with FAILED_PRECONDITION (MOVED) when a client's routing cache is stale.
+message Moved {
+  uint64 routing_version = 1;
+  repeated PartitionRoute partitions = 2;
+}
+
+// Returned with FAILED_PRECONDITION (NOT_OWNER) when a node does not own the target partition.
+message NotOwner {
+  string owner_node = 1;
+  repeated string replica_hints = 2;
+}
+
+// Returned with ABORTED (VERSION_CONFLICT) on optimistic concurrency guard failure.
+message VersionConflict {
+  bytes key = 1;
+  optional DocumentVersion expected = 2;
+  optional DocumentVersion actual = 3;
+  bool exists = 4;
+  uint32 op_index = 5;
+}
+
+// Returned with ABORTED (CONDITION_FAILED) when a CEL precondition evaluates to false.
+message ConditionFailed {
+  uint32 op_index = 1;
+  string expression = 2;
+}
+
+// Returned with FAILED_PRECONDITION (PATCH_FAILED) when a JSON Patch operation cannot apply.
+message PatchFailed {
+  uint32 op_index = 1;
+  string path = 2;
+  string reason = 3;
+}
+
+// Categorized transient unavailability reason for retryable UNAVAILABLE errors.
+enum UnavailableReason {
+  UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  UNAVAILABLE_REASON_NO_QUORUM = 1;
+  UNAVAILABLE_REASON_FENCED = 2;
+  UNAVAILABLE_REASON_ACTIVATING = 3;
+  UNAVAILABLE_REASON_SPLIT_IN_PROGRESS = 4;
+  UNAVAILABLE_REASON_PROFILE_CHANGE = 5;
+  UNAVAILABLE_REASON_HANDOFF = 6;
+  UNAVAILABLE_REASON_OVERLOADED = 7;
+}
+
+// Returned with UNAVAILABLE for transient partition or node conditions.
+message Unavailable {
+  UnavailableReason reason = 1;
+  uint64 retry_after_ms = 2;
+}
+
+// Backpressure signal that triggered graduated admission throttling (I12).
+enum BackpressureSignal {
+  BACKPRESSURE_SIGNAL_UNSPECIFIED = 0;
+  BACKPRESSURE_SIGNAL_UPLOAD_LAG = 1;
+  BACKPRESSURE_SIGNAL_FOLD_LAG = 2;
+  BACKPRESSURE_SIGNAL_REPLICA_LAG = 3;
+  BACKPRESSURE_SIGNAL_MEMTABLE_MEMORY = 4;
+  BACKPRESSURE_SIGNAL_LOCAL_DISK = 5;
+}
+
+// Returned with RESOURCE_EXHAUSTED (BACKPRESSURE) telling SDKs when to retry.
+message RetryAfter {
+  uint64 delay_ms = 1;
+  BackpressureSignal signal = 2;
+}
+
+// Returned with INVALID_ARGUMENT (LIMIT_EXCEEDED) when a hard request or document bound is exceeded.
+message LimitExceeded {
+  string limit = 1;
+  uint64 max = 2;
+  uint64 actual = 3;
+}
+
+// Returned with OUT_OF_RANGE (POSITION_EXPIRED) when a feed cursor predates log retention.
+message PositionExpired {
+  uint64 earliest_available = 1;
+}
+
+// Returned with UNAVAILABLE (SPLIT_IN_PROGRESS) when a partition split pauses writes past 1 s.
+message SplitInProgress {
+  string partition_id = 1;
+  uint64 retry_after_ms = 2;
+}
+
+// Envelope serialized into tonic::Status::with_details for every strata.v1 gRPC error.
+message ErrorDetail {
+  ErrorInfo info = 1;
+  oneof detail {
+    Moved moved = 2;
+    NotOwner not_owner = 3;
+    VersionConflict version_conflict = 4;
+    ConditionFailed condition_failed = 5;
+    PatchFailed patch_failed = 6;
+    Unavailable unavailable = 7;
+    RetryAfter retry_after = 8;
+    LimitExceeded limit_exceeded = 9;
+    PositionExpired position_expired = 10;
+    SplitInProgress split_in_progress = 11;
+  }
+}

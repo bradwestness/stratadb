@@ -72,6 +72,11 @@ fn validate_patch_value(value: &Bytes, target_depth: usize) -> Result<Span, Patc
         });
     }
     let (span, val_depth) = validate_json_bytes_with_depth(value)?;
+    if target_depth == 0 && value.get(span.start) != Some(&b'{') {
+        return Err(PatchError::InvalidJson(
+            "document root must remain a JSON object".to_owned(),
+        ));
+    }
     if target_depth.saturating_add(val_depth) > MAX_JSON_DEPTH {
         return Err(PatchError::InvalidJson(format!(
             "JSON nesting exceeds max depth {MAX_JSON_DEPTH}"

@@ -17,7 +17,7 @@ use super::degraded_recovery::recover_degraded_segments;
 use super::error::ReplError;
 use super::quorum_recovery::{
     PeerProbeOutcome, activate_head_record, ensure_epoch_barrier, probe_current_peers,
-    reconcile_prev_quorum_if_needed,
+    reconcile_prev_quorum_if_needed, validate_owner_head,
 };
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
@@ -55,20 +55,7 @@ impl PartitionOwner {
         local_replica: Arc<ReplicaState>,
     ) -> Result<Self, ReplError> {
         let node_id = node_id.into();
-        head.validate()?;
-        if head.owner != node_id {
-            return Err(ReplError::NotOwner {
-                node_id,
-                owner: head.owner,
-            });
-        }
-        if head.partition_id != local_replica.partition_id() {
-            return Err(ReplError::InvalidRequest(format!(
-                "partition mismatch: head {:?}, local replica {:?}",
-                head.partition_id,
-                local_replica.partition_id()
-            )));
-        }
+        validate_owner_head(&node_id, &head, local_replica.partition_id())?;
         let mut peer_next_pos = BTreeMap::new();
         for replica in &head.replicas {
             if replica != &node_id {

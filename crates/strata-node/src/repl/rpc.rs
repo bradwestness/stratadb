@@ -61,7 +61,7 @@ pub fn estimated_entry_wire_bytes(entry: &LogEntry) -> usize {
 
 /// Typed logical payload carried inside each [`LogEntry::payload`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum LogRecord {
     /// Epoch-start activation barrier committed before any normal write in `epoch` (`A4`).
     Barrier { epoch: Epoch },
@@ -159,7 +159,6 @@ pub(crate) fn validate_log_entry_record(entry: &LogEntry) -> Result<LogRecord, R
 
 /// Wire envelope for a degraded RF-1 segment object stored at [`degraded_segment_path`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DegradedSegment {
     pub partition_id: String,
     pub epoch: Epoch,
@@ -170,7 +169,6 @@ pub struct DegradedSegment {
 /// Request from partition owner to a replica to match `prev`, optionally truncate a divergent
 /// tail, durably append `entries`, and advance `leader_commit`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AppendRequest {
     pub partition_id: String,
     pub epoch: Epoch,
@@ -185,7 +183,7 @@ pub struct AppendRequest {
 
 /// Reply from a replica to an [`AppendRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "kebab-case")]
 pub enum AppendResponse {
     /// Request was accepted and durably synced through `durable_position` (the highest position
     /// verified by this request).
@@ -207,7 +205,6 @@ pub enum AppendResponse {
 /// Request sent by a new owner during epoch recovery to fence replicas (`A1`) and inspect
 /// their durable log tail (`A2`, `A4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProbeRequest {
     pub partition_id: String,
     pub epoch: Epoch,
@@ -218,7 +215,7 @@ pub struct ProbeRequest {
 
 /// Reply from a replica to a [`ProbeRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ProbeResponse {
     /// Replica fenced `promised_epoch >= req.epoch` and reports its durable log state.
     Ok {
@@ -237,7 +234,6 @@ pub enum ProbeResponse {
 
 /// Quorum liveness/authority check for linearizable owner reads (`I5`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReadIndexRequest {
     pub partition_id: String,
     pub epoch: Epoch,
@@ -246,7 +242,7 @@ pub struct ReadIndexRequest {
 
 /// Reply from a replica to a [`ReadIndexRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ReadIndexResponse {
     /// Replica confirms `promised_epoch == req.epoch` (owner is not fenced).
     Confirmed { promised_epoch: Epoch },

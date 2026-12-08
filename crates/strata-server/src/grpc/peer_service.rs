@@ -14,9 +14,9 @@ use strata_proto::peer::v1;
 use strata_proto::peer::v1::peer_replication_server::PeerReplication;
 use strata_proto::peer_codec::{
     log_entry_to_proto, log_point_from_proto, validate_fetch_log_chunk, validate_fetch_log_request,
-    validate_heartbeat_request, validate_heartbeat_response,
+    validate_head_changed_request, validate_heartbeat_request, validate_heartbeat_response,
 };
-use strata_substrate::{Env, Epoch, LogPosition};
+use strata_substrate::{Clock, Env, Epoch, LogPosition};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -139,6 +139,11 @@ impl PeerReplication for PeerReplicationService {
         }
         let req = request.into_inner();
         validate_fetch_log_request(&req).map_err(|e| map_proto_error(&e))?;
+        if req.mode == v1::FetchMode::All as i32 {
+            return Err(Status::unimplemented(
+                "FETCH_MODE_ALL is reserved for recovery; use FETCH_MODE_COMMITTED",
+            ));
+        }
         let max_total = usize::try_from(req.max_entries).unwrap_or(usize::MAX);
         let first_chunk = {
             let (replica, log) = replica_and_log(&tracked.ctx)?;
@@ -193,6 +198,12 @@ impl PeerReplication for PeerReplicationService {
             .handle_heartbeat(log, &req.partition_id, Epoch(req.epoch), commit_point)
             .await
             .map_err(|e| map_repl_error(&e))?;
+        if matches!(outcome, HeartbeatOutcome::Ack { .. }) && req.wall_clock_us > 0 {
+            tracked
+                .ctx
+                .record_external_wall(req.wall_clock_us, tracked.ctx.env.clock().now());
+        }
+        let local_wall_us = tracked.ctx.env.clock().wall().0;
         let result = match outcome {
             HeartbeatOutcome::Ack {
                 promised_epoch,
@@ -200,6 +211,7 @@ impl PeerReplication for PeerReplicationService {
             } => v1::heartbeat_response::Result::Ack(v1::HeartbeatAck {
                 promised_epoch: promised_epoch.0,
                 durable_position: durable_position.0,
+                wall_clock_us: local_wall_us,
             }),
             HeartbeatOutcome::Fenced { promised_epoch } => {
                 v1::heartbeat_response::Result::Fenced(v1::PeerFenced {
@@ -213,6 +225,16 @@ impl PeerReplication for PeerReplicationService {
         validate_heartbeat_response(&resp)
             .map_err(|e| Status::internal(format!("encode heartbeat response: {e}")))?;
         Ok(Response::new(resp))
+    }
+
+    async fn head_changed(
+        &self,
+        request: Request<v1::HeadChangedRequest>,
+    ) -> Result<Response<v1::HeadChangedResponse>, Status> {
+        let _tracked = upgrade_active_ctx(&self.ctx)?;
+        let req = request.into_inner();
+        validate_head_changed_request(&req).map_err(|e| map_proto_error(&e))?;
+        Ok(Response::new(v1::HeadChangedResponse {}))
     }
 }
 

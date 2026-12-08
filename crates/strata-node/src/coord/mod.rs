@@ -4,18 +4,27 @@
 pub mod error;
 pub mod head;
 mod head_store;
+mod head_transitions;
 pub mod liveness;
+mod liveness_tracker;
+pub mod metadata;
 pub mod storm_guard;
 pub mod takeover;
 
 pub use error::CoordError;
 pub use head::{
-    ArchiveFenceRef, HeadCasOutcome, MAX_LEARNERS, MAX_OWNER_HISTORY, MAX_REPLICAS, PartitionHead,
-    PrevQuorumRef, archive_fence_path, cas_update_head, create_head, head_path, load_head,
+    ArchiveFenceRef, HeadCasOutcome, MAX_FRESH_MEMBERS, MAX_LEARNERS, MAX_OWNER_HISTORY,
+    MAX_REPLICAS, MAX_STANDBY, PartitionHead, PrevQuorumRef, archive_fence_path, cas_update_head,
+    create_head, head_path, load_head,
 };
 pub use liveness::{
     DEFAULT_LIVENESS_EXPIRY, LivenessRecord, LivenessRenewer, LivenessTracker, ObservedPeer,
-    liveness_path,
+    liveness_path, read_previous_liveness_incarnation,
+};
+pub use metadata::{
+    FreshMember, KeyRangeHex, MAX_FOLLOWERS, MAX_OWNED_LIST_LEN, NodeCapabilities,
+    OwnerHistoryEntry, PartitionState, RetentionClass, TierProfile, cap_owned_partition_list,
+    monotonic_timestamp_ms,
 };
 pub use storm_guard::{StormGuard, StormGuardConfig};
 pub use takeover::{

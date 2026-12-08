@@ -90,6 +90,22 @@ enum ReadConsistency {
   READ_CONSISTENCY_EVENTUAL = 2;
 }
 
+// Write durability level requested for Put, Patch, Delete, and Batch mutations.
+enum Durability {
+  DURABILITY_UNSPECIFIED = 0;
+  // Acknowledged once replicated to a write quorum W (default).
+  DURABILITY_REPLICATED = 1;
+  // Acknowledged once durably uploaded to an activated-epoch archive segment.
+  DURABILITY_ARCHIVED = 2;
+}
+
+// Reason a change record was emitted on a keyspace's change feed.
+enum ChangeReason {
+  CHANGE_REASON_UNSPECIFIED = 0;
+  CHANGE_REASON_WRITE = 1;
+  CHANGE_REASON_EXPIRED = 2;
+}
+
 // Storage tier profile selected per keyspace.
 enum TierProfile {
   TIER_PROFILE_UNSPECIFIED = 0;

@@ -2,27 +2,7 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Pre-Phase-2 Engine & Wire Harmonization
-
-Align the completed Phase 1 core (`strata-keys`, `strata-node`, `strata-proto`, `strata-host`, `strata-server`) with the full specifications before building Phase 2's tiered storage and multi-partition layers:
-
-1. **Coordination JSON forward-compatibility & rich head/liveness metadata** ([specs/formats.md](specs/formats.md#5-coordination-records--object-store-path-map), [specs/protocol.md](specs/protocol.md#12-configuration-rules))
-   - Remove `#[serde(deny_unknown_fields)]` from coordination JSON records (`PartitionHead`, `NodeLiveness`, manifests, catalogs) so mixed-version rolling upgrades stay forward-compatible (keeping strict `deny_unknown_fields` on TOML config files).
-   - Align `PartitionHead` with `head_version`, `joint_replicas`, `standby`, `fresh_members` (stamped with `node_epoch`), `followers`, `tier_profile`, `retention_class`, `state` (`active`/`split`/`dropped`), `range`, and structured `owner_history` (`partition_epoch`, `node_id`, `node_epoch`, `first_position`, `last_position`).
-   - Extend `NodeLiveness` with `capabilities` (`log_device`, `memory_bytes`, `profiles`), `degraded_owned` / `oblog_owned` (capped at 1,000 + truncation flag), and monotonic `updated_at_ms = max(prev + 1, wall_clock_ms)` so CAS writes always change bytes.
-2. **Bounded HLC & zero-re-encode binary `STLE` peer replication framing** ([specs/formats.md](specs/formats.md#31-log-entry-frame-stle), [specs/protocol.md](specs/protocol.md#3-bounded-hlc--clock-safety))
-   - Implement `500 ms` peer/store-bounded HLC (`peer_max_wall_us` from heartbeats, liveness, and object-store responses) and verify under `strata-sim` clock-skew tests (`H1`).
-   - Carry canonical binary `STLE` frames end-to-end across `FormattedJournal`, `strata.peer.v1.PeerReplication` (`Append`/`AppendStream`/`FetchLog`), and archive uploads without re-encoding, adding `HeadChanged` hints and `FetchMode` (`FETCH_MODE_COMMITTED = 0`).
-3. **Key encoding (`keyspace_id` prefix, canonical FDB tags & `0xFE` reserved namespace)** ([specs/formats.md](specs/formats.md#2-order-preserving-key-encoding-strata-keys))
-   - Prepend the 4-byte big-endian `keyspace_id` to stored keys and align tuple element tags to canonical FDB tags (`0x00` null, `0x01` bytes, `0x02` string, `0x0C..0x1C` int64, `0x21` float64, `0x26`/`0x27` bool, `0x30` RFC 9562 UUID).
-   - Reserve `0xFE` (`group_prefix || 0xFE 0x01 || idempotency_key` and `0xFE 0x10` index checkpoints) for durable group-local idempotency and internal metadata that moves cleanly across splits.
-4. **`strata.v1` proto alignment & strict JSON document validation** ([specs/proto.md](specs/proto.md#22-documents--json-validation), [specs/proto.md](specs/proto.md#6-status-codes-errorinfo--retry-contract))
-   - Add `proto/strata/v1/errors.proto` with typed `google.rpc.Status` + `ErrorInfo` details (`Moved`, `NotOwner`, `VersionConflict`, `ConditionFailed`, `PatchFailed`, `Unavailable`, `RetryAfter`, `LimitExceeded`, `PositionExpired`, `SplitInProgress`) and verify `*_UNSPECIFIED = 0` on every `strata.v1` enum.
-   - Enforce root-object-only and **no duplicate JSON member names** at any nesting level on `Put` / `Patch` / `Batch` ingress; preserve `request_fingerprint` `IDEMPOTENCY_CONFLICT` protection across retries.
-
----
-
-## Next — Substrate Certification & Phase 2: Tiered Storage & Base Store
+## Now — Substrate Certification & Phase 2: Tiered Storage & Base Store
 
 - **Substrate certification across real PaaS emulators** ([docs/substrates.md](docs/substrates.md))
   - Add CI / local integration runs of `OS1`–`OS11` against MinIO / VersityGW (`s3-compatible`), Azurite (`azure-blob`), and `fake-gcs-server` (`gcs`), including 64 MiB multipart create-only puts (`OS11`).
@@ -42,7 +22,7 @@ Align the completed Phase 1 core (`strata-keys`, `strata-node`, `strata-proto`, 
 
 ---
 
-## Later — Phases 3–7: Multi-Partition Splits, Feeds, Indexes, Operations & SDKs
+## Next — Phases 3 & 4: Multi-Partition Splits & Pull Change Feed
 
 - **Phase 3 — Keyspaces, routing, scans & metadata-only splits** ([specs/protocol.md](specs/protocol.md#7-partition-splits-metadata-only-zero-data-copy), [specs/proto.md](specs/proto.md#3-stratadata-service))
   - Implement keyspace ID claims, schema records, versioned routing tables (`GetRouting` with `min_version` / `version`), `Moved`/`NotOwner` redirects, and per-group size caps.
@@ -52,6 +32,10 @@ Align the completed Phase 1 core (`strata-keys`, `strata-node`, `strata-proto`, 
   - Implement `StrataFeed.Subscribe` from live logs and archived segments (`1 s` heartbeats, `PositionExpired`, delete before-images, `LineageEvent` transitions `I8`).
   - Implement `StrataData.Snapshot` for gap-free `Snapshot → Subscribe` handoff (`CursorSet.handoff`).
   - Implement `EnsureConsumer`, `ListConsumers`, `DropConsumer`, `{ks}.leases.{consumer}` checkpoint/balancing processor, `OnPositionExpired` opt-in restart policies, and automatic idle consumer-group cleanup (`consumer_group_ttl`).
+
+---
+
+## Later — Phases 5–7: Secondary Indexes, Multi-Cloud Operations & SDKs
 - **Phase 5 — Secondary indexes, CEL pushdown, metrics, schema-as-code & live profile switches** ([specs/proto.md](specs/proto.md#5-strataadmin-service), [specs/protocol.md](specs/protocol.md#82-live-tier-profile-change-object--memory-object--full))
   - Implement `GetMany` streaming RPC, CEL filter pushdown (`doc`, `key`, `filter_errors`, `S2`), and query planner.
   - Implement synchronous local indexes inside transaction groups and asynchronous global indexes (`building` → backfill → `active`, `sourceVersion` verification, dead markers, `I11`/`X1`).

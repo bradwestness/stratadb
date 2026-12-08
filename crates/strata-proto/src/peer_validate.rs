@@ -1,5 +1,6 @@
 //! Boundary validators for `strata.peer.v1` replication RPC requests and responses.
 
+use prost::Message;
 use strata_substrate::{Epoch, LogPoint, LogPosition, ReplicaMeta};
 
 use crate::error::ProtoError;
@@ -8,6 +9,9 @@ use crate::peer_codec::{
     MAX_ENTRIES_PER_PEER_RPC, MAX_LOG_ENTRY_PAYLOAD_BYTES, MAX_PEER_MESSAGE_BYTES,
     log_point_from_proto, validate_identifier,
 };
+
+/// Maximum byte length of a single canonical `STLE` frame (`MAX_LOG_ENTRY_PAYLOAD_BYTES` + 60 B framing + 4 B margin).
+const MAX_STLE_FRAME_BYTES: usize = MAX_LOG_ENTRY_PAYLOAD_BYTES + 64;
 
 /// Validates a `strata.peer.v1.AppendRequest` at the gRPC boundary.
 pub fn validate_append_request(req: &v1::AppendRequest) -> Result<(), ProtoError> {
@@ -53,6 +57,14 @@ pub fn validate_append_request(req: &v1::AppendRequest) -> Result<(), ProtoError
                 ),
             });
         }
+    }
+    let encoded_len = req.encoded_len();
+    if encoded_len > MAX_PEER_MESSAGE_BYTES {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "append_request",
+            size: encoded_len,
+            limit: MAX_PEER_MESSAGE_BYTES,
+        });
     }
     Ok(())
 }
@@ -192,6 +204,12 @@ pub fn validate_fetch_log_request(req: &v1::FetchLogRequest) -> Result<(), Proto
             limit: MAX_ENTRIES_PER_PEER_RPC,
         });
     }
+    if v1::FetchMode::try_from(req.mode).is_err() {
+        return Err(ProtoError::InvalidField {
+            field: "mode",
+            reason: format!("unknown FetchMode {}", req.mode),
+        });
+    }
     Ok(())
 }
 
@@ -224,6 +242,19 @@ pub fn validate_heartbeat_request(req: &v1::HeartbeatRequest) -> Result<(), Prot
         });
     }
     Ok(())
+}
+
+/// Validates a `strata.peer.v1.HeadChangedRequest` at the gRPC boundary.
+pub fn validate_head_changed_request(req: &v1::HeadChangedRequest) -> Result<(), ProtoError> {
+    validate_identifier("partition_id", &req.partition_id)?;
+    require_nonzero_epoch("epoch", req.epoch)?;
+    match v1::HeadChangeReason::try_from(req.reason) {
+        Ok(v1::HeadChangeReason::Unspecified) | Err(_) => Err(ProtoError::InvalidField {
+            field: "reason",
+            reason: format!("head change reason must be specified (got {})", req.reason),
+        }),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Validates a `strata.peer.v1.HeartbeatResponse` at the gRPC boundary.
@@ -283,7 +314,7 @@ fn validate_contiguous_entries(
                 ),
             });
         }
-        validate_entry_payload(&entry.payload, &mut total_payload)?;
+        validate_append_entry_bytes(&entry.payload, &entry.stle_frame, &mut total_payload)?;
         min_epoch = entry.epoch;
     }
     Ok(())
@@ -301,7 +332,7 @@ fn validate_page_entries(
     for entry in entries {
         validate_page_entry_position(entry.position, prev_pos, max_position)?;
         validate_page_entry_epoch(entry, prev_epoch, max_epoch, exact_tail)?;
-        validate_entry_payload(&entry.payload, &mut total_payload)?;
+        validate_page_entry_bytes(&entry.payload, &entry.stle_frame, &mut total_payload)?;
         prev_pos = Some(entry.position);
         prev_epoch = entry.epoch;
     }
@@ -368,13 +399,39 @@ fn validate_page_entry_epoch(
     Ok(())
 }
 
-fn validate_entry_payload(payload: &[u8], total_payload: &mut usize) -> Result<(), ProtoError> {
+fn validate_append_entry_bytes(
+    payload: &[u8],
+    stle_frame: &[u8],
+    total_payload: &mut usize,
+) -> Result<(), ProtoError> {
+    if payload.is_empty() && stle_frame.is_empty() {
+        return Err(ProtoError::InvalidField {
+            field: "entries.payload",
+            reason: "entry payload must not be empty".to_owned(),
+        });
+    }
+    validate_bounded_entry_bytes(payload, stle_frame, total_payload)
+}
+
+fn validate_page_entry_bytes(
+    payload: &[u8],
+    stle_frame: &[u8],
+    total_payload: &mut usize,
+) -> Result<(), ProtoError> {
     if payload.is_empty() {
         return Err(ProtoError::InvalidField {
             field: "entries.payload",
             reason: "entry payload must not be empty".to_owned(),
         });
     }
+    validate_bounded_entry_bytes(payload, stle_frame, total_payload)
+}
+
+fn validate_bounded_entry_bytes(
+    payload: &[u8],
+    stle_frame: &[u8],
+    total_payload: &mut usize,
+) -> Result<(), ProtoError> {
     if payload.len() > MAX_LOG_ENTRY_PAYLOAD_BYTES {
         return Err(ProtoError::PayloadTooLarge {
             field: "entries.payload",
@@ -382,7 +439,16 @@ fn validate_entry_payload(payload: &[u8], total_payload: &mut usize) -> Result<(
             limit: MAX_LOG_ENTRY_PAYLOAD_BYTES,
         });
     }
-    *total_payload = total_payload.saturating_add(payload.len());
+    if stle_frame.len() > MAX_STLE_FRAME_BYTES {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "entries.stle_frame",
+            size: stle_frame.len(),
+            limit: MAX_STLE_FRAME_BYTES,
+        });
+    }
+    *total_payload = total_payload
+        .saturating_add(payload.len())
+        .saturating_add(stle_frame.len());
     if *total_payload > MAX_PEER_MESSAGE_BYTES {
         return Err(ProtoError::PayloadTooLarge {
             field: "entries",

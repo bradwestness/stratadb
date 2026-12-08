@@ -180,7 +180,6 @@ struct WireLogEntryRef<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireLogEntryOwned {
     position: LogPosition,
     epoch: Epoch,

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use rand::RngCore;
 use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPosition, VersionToken};
 
-use crate::coord::{HeadCasOutcome, PartitionHead, PrevQuorumRef, cas_update_head};
+use crate::coord::{
+    CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
+    cas_update_head,
+};
 
 use super::error::ReplError;
 use super::probe::{ProbeSummary, probe_peer_and_reconcile};
@@ -15,6 +18,55 @@ use super::transport::ReplicationContext;
 
 /// Maximum same-epoch head CAS retries during epoch activation (e.g. racing `next_add_learner`).
 const MAX_ACTIVATE_CAS_ATTEMPTS: usize = 4;
+
+/// Returns `true` when `current` still represents the same active [`TierProfile::Full`] epoch
+/// owned by `node_id` (safe to adopt on a same-epoch head CAS conflict or authority check).
+pub(crate) fn is_active_full_same_epoch_owner(
+    current: &PartitionHead,
+    expected_epoch: Epoch,
+    node_id: &str,
+) -> bool {
+    current.epoch == expected_epoch
+        && current.owner == node_id
+        && current.state == PartitionState::Active
+        && current.tier_profile == TierProfile::Full
+}
+
+/// Validates that `head` is eligible to be owned by `node_id` on `local_replica`
+/// (valid schema, [`PartitionState::Active`], supported [`TierProfile::Full`], matching owner
+/// and partition ID).
+pub(crate) fn validate_owner_head(
+    node_id: &str,
+    head: &PartitionHead,
+    replica_partition_id: &str,
+) -> Result<(), ReplError> {
+    head.validate()?;
+    if head.state != PartitionState::Active {
+        return Err(ReplError::Coord(CoordError::InvalidTransition(format!(
+            "cannot instantiate PartitionOwner for partition {:?} in terminal state {:?}",
+            head.partition_id, head.state
+        ))));
+    }
+    if head.tier_profile != TierProfile::Full {
+        return Err(ReplError::InvalidRequest(format!(
+            "PartitionOwner does not yet support {:?} tier profile (requires oblog upload-before-ack)",
+            head.tier_profile
+        )));
+    }
+    if head.owner != node_id {
+        return Err(ReplError::NotOwner {
+            node_id: node_id.to_owned(),
+            owner: head.owner.clone(),
+        });
+    }
+    if head.partition_id != replica_partition_id {
+        return Err(ReplError::InvalidRequest(format!(
+            "partition mismatch: head {:?}, local replica {:?}",
+            head.partition_id, replica_partition_id
+        )));
+    }
+    Ok(())
+}
 
 /// Outcome of probing all active peers in the current epoch's replica set.
 pub(crate) struct PeerProbeOutcome {
@@ -240,7 +292,7 @@ pub(crate) async fn activate_head_record<E: Env>(
 ) -> Result<(), ReplError> {
     for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
         let nonce = env.with_rng(RngCore::next_u64);
-        let activated_head = head.next_activate(nonce)?;
+        let activated_head = head.next_activate_at(nonce, Some(barrier_pos))?;
         match cas_update_head(env.primary_store(), head_token, &activated_head).await? {
             HeadCasOutcome::Committed {
                 head: next_head,
@@ -251,7 +303,7 @@ pub(crate) async fn activate_head_record<E: Env>(
                 return Ok(());
             }
             HeadCasOutcome::Conflict { current, token } => {
-                if current.epoch == head.epoch && current.owner == node_id {
+                if is_active_full_same_epoch_owner(&current, head.epoch, node_id) {
                     *head = current;
                     *head_token = token;
                     if head.activated {
@@ -260,7 +312,7 @@ pub(crate) async fn activate_head_record<E: Env>(
                     continue;
                 }
                 return Err(ReplError::Fenced {
-                    promised_epoch: current.epoch,
+                    promised_epoch: current.epoch.max(head.epoch),
                 });
             }
         }

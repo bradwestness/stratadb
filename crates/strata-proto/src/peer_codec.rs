@@ -9,9 +9,9 @@ use crate::peer::v1;
 
 pub use crate::peer_validate::{
     validate_append_request, validate_append_response, validate_fetch_log_chunk,
-    validate_fetch_log_request, validate_heartbeat_request, validate_heartbeat_response,
-    validate_probe_request, validate_probe_response, validate_read_index_request,
-    validate_read_index_response,
+    validate_fetch_log_request, validate_head_changed_request, validate_heartbeat_request,
+    validate_heartbeat_response, validate_probe_request, validate_probe_response,
+    validate_read_index_request, validate_read_index_response,
 };
 
 /// Maximum serialized peer RPC message size accepted on the wire (16 MiB).
@@ -150,6 +150,7 @@ pub fn log_entry_to_proto(entry: &LogEntry) -> Result<v1::LogEntry, ProtoError> 
         position: entry.position.0,
         epoch: entry.epoch.0,
         payload: entry.payload.clone(),
+        stle_frame: Bytes::new(),
     })
 }
 

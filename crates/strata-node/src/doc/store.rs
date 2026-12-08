@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use strata_keys::{KeyTuple, encode_tuple};
-use strata_substrate::{Clock, Env, LogPosition};
+use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 
-use crate::repl::{CommitOutcome, LogRecord, PartitionOwner};
+use crate::hlc::BoundedHlc;
+use crate::repl::{CommitOutcome, PartitionOwner};
 
 use super::error::DocError;
 use super::idempotency::{CachedIdempotency, IdempotencyTable};
@@ -23,19 +24,18 @@ use super::validate::{
     validate_delete_request, validate_encoded_key, validate_patch_request, validate_put_request,
 };
 
-const REPLAY_PAGE_SIZE: usize = 512;
-
 /// Owner-side document state machine backed by a replicated [`PartitionOwner`] log.
 ///
 /// Both live mutations and failover recovery apply committed [`DocLogRecord`] entries through
 /// the exact same deterministic log-replay path, ensuring memtable state, delete before-images
 /// (`I14`), and durable idempotency keys (`I6`) stay identical across restarts and failovers.
 pub struct PartitionDocumentStore {
-    owner: PartitionOwner,
+    pub(super) owner: PartitionOwner,
     config: DocStoreConfig,
-    memtable: BTreeMap<Bytes, StoredDocument>,
-    applied_position: LogPosition,
-    idempotency: IdempotencyTable,
+    pub(super) memtable: BTreeMap<Bytes, StoredDocument>,
+    pub(super) applied_position: LogPosition,
+    pub(super) idempotency: IdempotencyTable,
+    pub(super) hlc: BoundedHlc,
 }
 
 impl PartitionDocumentStore {
@@ -59,6 +59,7 @@ impl PartitionDocumentStore {
             config,
             memtable: BTreeMap::new(),
             applied_position: LogPosition(0),
+            hlc: BoundedHlc::default(),
         };
         store.sync_applied_log().await?;
         Ok(store)
@@ -99,6 +100,22 @@ impl PartitionDocumentStore {
     #[must_use]
     pub fn idempotency_count(&self) -> usize {
         self.idempotency.len()
+    }
+
+    /// Returns the partition's peer-bounded Hybrid Logical Clock (`H1`).
+    #[must_use]
+    pub const fn hlc(&self) -> &BoundedHlc {
+        &self.hlc
+    }
+
+    /// Feeds an external peer/object-store wall-clock sample into the bounded HLC (`H1`).
+    pub fn observe_external_wall<E: Env>(&mut self, env: &E, wall_us: u64) {
+        self.observe_external_wall_at(wall_us, env.clock().now());
+    }
+
+    /// Feeds an external wall-clock sample captured at explicit monotonic instant `now` (`H1`).
+    pub fn observe_external_wall_at(&mut self, wall_us: u64, now: MonoTime) {
+        self.hlc.observe_external_wall(wall_us, now);
     }
 
     /// Returns the estimated RAM bytes currently retained by the durable idempotency table.
@@ -151,7 +168,7 @@ impl PartitionDocumentStore {
             .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Put,
-            updated_at_micros: wall_micros(env),
+            updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
@@ -186,7 +203,7 @@ impl PartitionDocumentStore {
             .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Patch,
-            updated_at_micros: wall_micros(env),
+            updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
@@ -237,7 +254,7 @@ impl PartitionDocumentStore {
 
         let record = DocLogRecord {
             kind: DocRecordKind::Delete,
-            updated_at_micros: wall_micros(env),
+            updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
@@ -276,16 +293,25 @@ impl PartitionDocumentStore {
             return cached.to_batch_result(&return_patch_docs, true);
         }
 
-        let updated_at_micros = wall_micros(env);
-        let mutations = self
+        let (mutations, wall_us, mono_now) = self
             .evaluate_with_authority(env, |s| {
+                let wall_us = env.clock().wall().0;
+                let mono_now = env.clock().now();
+                let updated_at_micros = s.peek_hlc_micros(wall_us, mono_now);
                 let provisional_version = DocumentVersion {
                     epoch: s.owner.head().epoch,
                     position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
                 };
-                stage_batch_mutations(&s.memtable, &req, provisional_version, updated_at_micros)
+                let staged = stage_batch_mutations(
+                    &s.memtable,
+                    &req,
+                    provisional_version,
+                    updated_at_micros,
+                )?;
+                Ok((staged, wall_us, mono_now))
             })
             .await?;
+        let updated_at_micros = self.tick_hlc_micros(wall_us, mono_now);
         let record = DocLogRecord {
             kind: DocRecordKind::Batch,
             updated_at_micros,
@@ -295,64 +321,6 @@ impl PartitionDocumentStore {
         };
         let committed = self.commit_and_apply_record(env, record).await?;
         committed.to_batch_result(&return_patch_docs, false)
-    }
-
-    /// Replays any newly committed log entries from `owner.local_replica()` into `memtable` and
-    /// `idempotency` up through `owner.commit_index()`.
-    pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
-        let target = self.owner.commit_index();
-        while self.applied_position < target {
-            let mut expected_pos = LogPosition(
-                self.applied_position
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
-            );
-            let entries = self
-                .owner
-                .local_replica()
-                .entries_from(expected_pos, REPLAY_PAGE_SIZE)
-                .await;
-            if entries.is_empty() {
-                return Err(DocError::Codec(format!(
-                    "missing committed log entries starting at pos {} (commit_index={})",
-                    expected_pos.0, target.0
-                )));
-            }
-            for entry in entries {
-                if expected_pos > target {
-                    break;
-                }
-                if entry.position != expected_pos {
-                    return Err(DocError::Codec(format!(
-                        "non-contiguous committed log entry: expected pos {}, found {} (commit_index={})",
-                        expected_pos.0, entry.position.0, target.0
-                    )));
-                }
-                match LogRecord::decode(&entry.payload)? {
-                    LogRecord::Barrier { .. } => {}
-                    LogRecord::Data { payload } => {
-                        let rec = DocLogRecord::decode(&payload)?;
-                        let version = DocumentVersion {
-                            epoch: entry.epoch,
-                            position: entry.position,
-                        };
-                        self.apply_committed_record(version, &rec);
-                    }
-                }
-                self.applied_position = entry.position;
-                if self.applied_position == target {
-                    return Ok(());
-                }
-                expected_pos = LogPosition(
-                    expected_pos
-                        .0
-                        .checked_add(1)
-                        .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
-                );
-            }
-        }
-        Ok(())
     }
 
     async fn prepare_and_check_idempotency<E: Env>(
@@ -456,28 +424,16 @@ impl PartitionDocumentStore {
         Ok(CachedIdempotency::from_record(version, &record))
     }
 
-    fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
-        for mutation in &rec.mutations {
-            match mutation {
-                CommittedMutation::Put { key, new_json, .. }
-                | CommittedMutation::Patch { key, new_json, .. } => {
-                    self.memtable.insert(
-                        key.clone(),
-                        StoredDocument {
-                            key: key.clone(),
-                            json: new_json.clone(),
-                            version,
-                            updated_at_micros: rec.updated_at_micros,
-                        },
-                    );
-                }
-                CommittedMutation::Delete { key, .. } => {
-                    self.memtable.remove(key);
-                }
-                CommittedMutation::NoopDelete { .. } => {}
-            }
-        }
-        self.idempotency.record_from_log(version, rec);
+    fn next_hlc_micros<E: Env>(&mut self, env: &E) -> i64 {
+        self.tick_hlc_micros(env.clock().wall().0, env.clock().now())
+    }
+
+    fn peek_hlc_micros(&self, wall_us: u64, now: MonoTime) -> i64 {
+        i64::try_from(self.hlc.peek(wall_us, now)).unwrap_or(i64::MAX)
+    }
+
+    fn tick_hlc_micros(&mut self, wall_us: u64, now: MonoTime) -> i64 {
+        i64::try_from(self.hlc.tick(wall_us, now)).unwrap_or(i64::MAX)
     }
 }
 
@@ -489,8 +445,4 @@ const fn is_state_dependent_error(err: &DocError) -> bool {
             | DocError::Patch(_)
             | DocError::InvalidRequest(_)
     )
-}
-
-fn wall_micros<E: Env>(env: &E) -> i64 {
-    i64::try_from(env.clock().wall().0).unwrap_or(i64::MAX)
 }

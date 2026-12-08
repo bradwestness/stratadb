@@ -1,5 +1,5 @@
 //! Partition head records (`partitions/{pid}/head`) with monotonic epochs,
-//! bounded owner history, and conditional CAS updates (`OS1`/`OS2`/`OS3`/`OS10`).
+//! structured owner history, tier/retention metadata, and conditional CAS updates (`OS1`–`OS3`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,10 +7,18 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, ObjectPath};
 
-use super::error::{CoordError, MAX_COORD_JSON_BYTES, parse_coord_path, validate_segment_id};
+use super::error::{
+    CoordError, MAX_COORD_JSON_BYTES, map_decode_validation_err, parse_coord_path,
+    validate_segment_id,
+};
 pub use super::head_store::{HeadCasOutcome, cas_update_head, create_head, load_head};
+pub(crate) use super::head_transitions::validate_takeover_fence;
+use super::metadata::{
+    FreshMember, KeyRangeHex, MAX_FOLLOWERS, OwnerHistoryEntry, PartitionState, RetentionClass,
+    TierProfile,
+};
 
-/// Maximum number of `(epoch -> owner)` entries retained in [`PartitionHead::owner_history`].
+/// Maximum number of entries retained in [`PartitionHead::owner_history`].
 pub const MAX_OWNER_HISTORY: usize = 64;
 
 /// Maximum number of active replicas permitted in [`PartitionHead::replicas`].
@@ -18,6 +26,16 @@ pub const MAX_REPLICAS: usize = 64;
 
 /// Maximum number of learners permitted in [`PartitionHead::learners`].
 pub const MAX_LEARNERS: usize = 64;
+
+/// Maximum number of former replicas retained in [`PartitionHead::standby`].
+pub const MAX_STANDBY: usize = MAX_REPLICAS;
+
+/// Maximum number of newly placed members retained in [`PartitionHead::fresh_members`].
+pub const MAX_FRESH_MEMBERS: usize = MAX_REPLICAS + MAX_LEARNERS;
+
+const fn default_target_rf() -> u8 {
+    2
+}
 
 /// Object-store path for a partition's authoritative head record (`partitions/{pid}/head`).
 pub fn head_path(partition_id: &str) -> Result<ObjectPath, CoordError> {
@@ -47,7 +65,6 @@ pub fn archive_fence_path(
 
 /// Reference to a create-only archive takeover fence placed before activating a takeover epoch (`A6`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ArchiveFenceRef {
     pub survivor_node: String,
     pub next_seq: u64,
@@ -55,36 +72,63 @@ pub struct ArchiveFenceRef {
 
 /// Reference to the last activated non-degraded epoch and its active replica set (`A1`, `I1`, `I3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PrevQuorumRef {
     pub epoch: Epoch,
     pub replicas: BTreeSet<String>,
 }
 
 /// Authoritative partition state stored as JSON at `partitions/{pid}/head`.
+///
+/// Forward-compatible on deserialize: unknown JSON fields are ignored so rolling upgrades
+/// survive mixed node versions (`specs/formats.md` §1, §5.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PartitionHead {
     pub partition_id: String,
     pub epoch: Epoch,
-    /// Strictly monotonic per-CAS write revision so bytes always change (`OS3`).
+    /// Strictly monotonic per-CAS write revision (`head_version`) so bytes always change (`OS3`).
+    #[serde(alias = "head_version")]
     pub revision: u64,
     /// Deterministic write nonce used to resolve `StoreError::Indeterminate` CAS outcomes.
     pub write_nonce: u64,
     pub owner: String,
+    #[serde(default)]
+    pub owner_node_epoch: u64,
     pub replicas: BTreeSet<String>,
     pub learners: BTreeSet<String>,
+    #[serde(default = "default_target_rf")]
+    pub target_rf: u8,
     pub degraded: bool,
     pub activated: bool,
-    /// Bounded map of recent `epoch -> owner` assignments for archive/restore verification.
-    pub owner_history: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub tier_profile: TierProfile,
+    #[serde(default)]
+    pub retention_class: RetentionClass,
+    #[serde(default)]
+    pub state: PartitionState,
+    /// Former replicas removed during an RF shrink, prioritized for takeover and regrow.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub standby: BTreeSet<String>,
+    /// Newly placed members/learners stamped with their `node_epoch` at placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fresh_members: Vec<FreshMember>,
+    /// Warm non-quorum followers (`memory-object` profile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followers: Vec<String>,
+    /// Partition key range `[min_key_hex, max_key_hex)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<KeyRangeHex>,
+    /// Bounded map of recent `epoch -> OwnerHistoryEntry` for archive/restore verification.
+    pub owner_history: BTreeMap<u64, OwnerHistoryEntry>,
     /// Present when this epoch was established via archive takeover (`A6`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_fence: Option<ArchiveFenceRef>,
-    /// Last activated non-degraded quorum whose N-of-N replica set must be fenced and
-    /// recovered before activating a successor epoch (`A1`, `I1`, `I3`).
+    /// Last activated non-degraded quorum whose replica set must be fenced and recovered
+    /// before activating a successor epoch (`A1`, `I1`, `I3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_quorum: Option<PrevQuorumRef>,
+    /// Monotonic millisecond update timestamp.
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 impl PartitionHead {
@@ -98,21 +142,32 @@ impl PartitionHead {
         let partition_id = partition_id.into();
         let owner = owner.into();
         let degraded = replicas.len() == 1;
+        let target_rf = u8::try_from(replicas.len().clamp(1, 3)).unwrap_or(2);
         let mut owner_history = BTreeMap::new();
-        owner_history.insert(1, owner.clone());
+        owner_history.insert(1, OwnerHistoryEntry::new(Epoch(1), owner.clone()));
         let head = Self {
             partition_id,
             epoch: Epoch(1),
             revision: 1,
             write_nonce,
             owner,
+            owner_node_epoch: 0,
             replicas,
             learners: BTreeSet::new(),
+            target_rf,
             degraded,
             activated: false,
+            tier_profile: TierProfile::Full,
+            retention_class: RetentionClass::Standard,
+            state: PartitionState::Active,
+            standby: BTreeSet::new(),
+            fresh_members: Vec::new(),
+            followers: Vec::new(),
+            range: None,
             owner_history,
             archive_fence: None,
             prev_quorum: None,
+            updated_at_ms: 0,
         };
         head.validate()?;
         Ok(head)
@@ -128,14 +183,21 @@ impl PartitionHead {
         if self.revision == 0 {
             return Err(CoordError::Codec("head revision must be >= 1".to_owned()));
         }
-        if self.replicas.is_empty() {
-            return Err(CoordError::Codec(
-                "head replicas must not be empty".to_owned(),
-            ));
-        }
-        if self.replicas.len() > MAX_REPLICAS {
+        if !(1..=3).contains(&self.target_rf) {
             return Err(CoordError::Codec(format!(
-                "head replicas exceeds bound {MAX_REPLICAS}"
+                "head target_rf {} out of valid range 1..=3",
+                self.target_rf
+            )));
+        }
+        self.validate_membership()?;
+        self.validate_history_and_refs()
+    }
+
+    fn validate_membership(&self) -> Result<(), CoordError> {
+        if self.replicas.is_empty() || self.replicas.len() > MAX_REPLICAS {
+            return Err(CoordError::Codec(format!(
+                "head replicas count {} out of valid range 1..={MAX_REPLICAS}",
+                self.replicas.len()
             )));
         }
         if self.learners.len() > MAX_LEARNERS {
@@ -159,28 +221,90 @@ impl PartitionHead {
                 )));
             }
         }
-        if self.degraded != (self.replicas.len() == 1) {
-            return Err(CoordError::Codec(
-                "head degraded flag must be true iff replicas.len() == 1".to_owned(),
-            ));
+        if matches!(
+            self.tier_profile,
+            TierProfile::Object | TierProfile::MemoryObject
+        ) && self.replicas.len() != 1
+        {
+            return Err(CoordError::Codec(format!(
+                "tier_profile {:?} requires exactly 1 replica, got {}",
+                self.tier_profile,
+                self.replicas.len()
+            )));
         }
+        let expected_degraded = match self.tier_profile {
+            TierProfile::Full => self.replicas.len() == 1,
+            TierProfile::Object | TierProfile::MemoryObject => false,
+        };
+        if self.degraded != expected_degraded {
+            return Err(CoordError::Codec(format!(
+                "head degraded flag ({}) inconsistent with tier_profile {:?} and {} replica(s)",
+                self.degraded,
+                self.tier_profile,
+                self.replicas.len()
+            )));
+        }
+        if self.standby.len() > MAX_STANDBY {
+            return Err(CoordError::Codec(format!(
+                "head standby exceeds bound {MAX_STANDBY}"
+            )));
+        }
+        if self.fresh_members.len() > MAX_FRESH_MEMBERS {
+            return Err(CoordError::Codec(format!(
+                "head fresh_members exceeds bound {MAX_FRESH_MEMBERS}"
+            )));
+        }
+        if self.followers.len() > MAX_FOLLOWERS {
+            return Err(CoordError::Codec(format!(
+                "head followers exceeds bound {MAX_FOLLOWERS}"
+            )));
+        }
+        for node in &self.standby {
+            validate_segment_id(node)?;
+            if self.replicas.contains(node) {
+                return Err(CoordError::Codec(format!(
+                    "node {node:?} cannot be both active replica and standby"
+                )));
+            }
+        }
+        let mut seen_fresh = BTreeSet::new();
+        for member in &self.fresh_members {
+            member.validate()?;
+            if !seen_fresh.insert(member.node_id.as_str()) {
+                return Err(CoordError::Codec(format!(
+                    "duplicate fresh_members entry for node {:?}",
+                    member.node_id
+                )));
+            }
+        }
+        for follower in &self.followers {
+            validate_segment_id(follower)?;
+        }
+        Ok(())
+    }
+
+    fn validate_history_and_refs(&self) -> Result<(), CoordError> {
         if self.owner_history.len() > MAX_OWNER_HISTORY {
             return Err(CoordError::Codec(format!(
                 "owner_history exceeds bound {MAX_OWNER_HISTORY}"
             )));
         }
-        for (&ep, hist_owner) in &self.owner_history {
+        for (&ep, entry) in &self.owner_history {
             if ep == 0 || ep > self.epoch.0 {
                 return Err(CoordError::Codec(format!(
                     "owner_history epoch {ep} out of valid range 1..={}",
                     self.epoch.0
                 )));
             }
-            validate_segment_id(hist_owner)?;
+            entry.validate(ep)?;
         }
-        if self.owner_history.get(&self.epoch.0) != Some(&self.owner) {
+        if self
+            .owner_history
+            .get(&self.epoch.0)
+            .is_none_or(|e| e.node_id != self.owner || e.node_epoch != self.owner_node_epoch)
+        {
             return Err(CoordError::Codec(
-                "owner_history must record current epoch owner".to_owned(),
+                "owner_history must record current epoch owner and owner_node_epoch".to_owned(),
             ));
         }
         if let Some(fence) = &self.archive_fence {
@@ -189,164 +313,10 @@ impl PartitionHead {
         if let Some(prev) = &self.prev_quorum {
             validate_prev_quorum(prev, self.epoch)?;
         }
+        if let Some(range) = &self.range {
+            range.validate()?;
+        }
         Ok(())
-    }
-
-    /// Returns a transition marking the current epoch activated after barrier commit (`A4`).
-    pub fn next_activate(&self, write_nonce: u64) -> Result<Self, CoordError> {
-        if self.activated {
-            return Err(CoordError::InvalidTransition(format!(
-                "epoch {} is already activated",
-                self.epoch.0
-            )));
-        }
-        let mut next = self.clone();
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.activated = true;
-        next.prev_quorum = None;
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Returns a transition shrinking the partition to degraded RF 1 at `epoch + 1`.
-    pub fn next_shrink_degraded(
-        &self,
-        survivor: impl Into<String>,
-        write_nonce: u64,
-    ) -> Result<Self, CoordError> {
-        let survivor = survivor.into();
-        if !self.replicas.contains(&survivor) {
-            return Err(CoordError::InvalidTransition(format!(
-                "shrink survivor {survivor:?} is not an active replica"
-            )));
-        }
-        let next_epoch = next_epoch(self.epoch)?;
-        let mut next = self.clone();
-        next.epoch = next_epoch;
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.owner.clone_from(&survivor);
-        next.replicas = BTreeSet::from([survivor]);
-        next.learners.clear();
-        next.degraded = true;
-        next.activated = false;
-        next.archive_fence = None;
-        next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Returns a takeover transition claiming `epoch + 1` as degraded RF 1 for `new_owner`.
-    ///
-    /// Enforces `A6`: taking over a degraded RF-1 partition requires an [`ArchiveFenceRef`]
-    /// targeting the current `owner`, and any provided fence must target `self.owner`.
-    pub fn next_takeover(
-        &self,
-        new_owner: impl Into<String>,
-        write_nonce: u64,
-        archive_fence: Option<ArchiveFenceRef>,
-    ) -> Result<Self, CoordError> {
-        let new_owner = new_owner.into();
-        validate_segment_id(&new_owner)?;
-        validate_takeover_fence(self, archive_fence.as_ref())?;
-        let next_epoch = next_epoch(self.epoch)?;
-        let mut next = self.clone();
-        next.epoch = next_epoch;
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.owner.clone_from(&new_owner);
-        next.replicas = BTreeSet::from([new_owner]);
-        next.learners.clear();
-        next.degraded = true;
-        next.activated = false;
-        next.archive_fence = archive_fence;
-        next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Returns a same-epoch transition registering `learner` for catch-up before promotion.
-    pub fn next_add_learner(
-        &self,
-        learner: impl Into<String>,
-        write_nonce: u64,
-    ) -> Result<Self, CoordError> {
-        let learner = learner.into();
-        validate_segment_id(&learner)?;
-        if self.replicas.contains(&learner) {
-            return Err(CoordError::InvalidTransition(format!(
-                "node {learner:?} is already an active replica"
-            )));
-        }
-        if self.learners.contains(&learner) {
-            return Err(CoordError::InvalidTransition(format!(
-                "node {learner:?} is already a registered learner"
-            )));
-        }
-        if let Some(prev) = &self.prev_quorum
-            && prev.replicas.contains(&learner)
-        {
-            return Err(CoordError::InvalidTransition(format!(
-                "cannot add prior-quorum replica {learner:?} as learner while prev_quorum epoch {} is pending activation",
-                prev.epoch.0
-            )));
-        }
-        let mut next = self.clone();
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.learners.insert(learner);
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Returns a same-epoch transition removing an unresponsive or superseded `learner`.
-    pub fn next_remove_learner(&self, learner: &str, write_nonce: u64) -> Result<Self, CoordError> {
-        validate_segment_id(learner)?;
-        if !self.learners.contains(learner) {
-            return Err(CoordError::InvalidTransition(format!(
-                "cannot remove {learner:?}: not in learners"
-            )));
-        }
-        let mut next = self.clone();
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.learners.remove(learner);
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Returns a promotion regrow transition moving `learner` into `replicas` at `epoch + 1`.
-    pub fn next_promote_regrow(&self, learner: &str, write_nonce: u64) -> Result<Self, CoordError> {
-        if !self.learners.contains(learner) {
-            return Err(CoordError::InvalidTransition(format!(
-                "cannot promote {learner:?}: not in learners"
-            )));
-        }
-        if let Some(prev) = &self.prev_quorum
-            && prev.replicas.contains(learner)
-        {
-            return Err(CoordError::InvalidTransition(format!(
-                "cannot promote prior-quorum replica {learner:?} while prev_quorum epoch {} is pending activation",
-                prev.epoch.0
-            )));
-        }
-        let next_epoch = next_epoch(self.epoch)?;
-        let mut next = self.clone();
-        next.epoch = next_epoch;
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.learners.remove(learner);
-        next.replicas.insert(learner.to_owned());
-        next.degraded = next.replicas.len() < 2;
-        next.activated = false;
-        next.archive_fence = None;
-        next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
-        next.validate()?;
-        Ok(next)
     }
 
     /// Serializes this head record to JSON bytes after validating invariants and size bounds.
@@ -371,58 +341,8 @@ impl PartitionHead {
         }
         let head: Self = serde_json::from_slice(bytes)
             .map_err(|e| CoordError::Codec(format!("decode partition head: {e}")))?;
-        head.validate()?;
+        head.validate().map_err(map_decode_validation_err)?;
         Ok(head)
-    }
-}
-
-/// Enforces `A6` archive-fence requirements for taking over `head`.
-pub(crate) fn validate_takeover_fence(
-    head: &PartitionHead,
-    archive_fence: Option<&ArchiveFenceRef>,
-) -> Result<(), CoordError> {
-    if head.degraded && archive_fence.is_none() {
-        return Err(CoordError::InvalidTransition(format!(
-            "taking over degraded RF-1 partition {:?} requires an A6 archive fence for owner {:?}",
-            head.partition_id, head.owner
-        )));
-    }
-    if let Some(fence) = archive_fence {
-        validate_segment_id(&fence.survivor_node)?;
-        if fence.survivor_node != head.owner {
-            return Err(CoordError::InvalidTransition(format!(
-                "archive fence survivor_node {:?} does not match current owner {:?}",
-                fence.survivor_node, head.owner
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn next_epoch(cur: Epoch) -> Result<Epoch, CoordError> {
-    cur.0
-        .checked_add(1)
-        .map(Epoch)
-        .ok_or_else(|| CoordError::InvalidTransition("epoch overflow".to_owned()))
-}
-
-fn next_revision(cur: u64) -> Result<u64, CoordError> {
-    cur.checked_add(1)
-        .ok_or_else(|| CoordError::InvalidTransition("revision overflow".to_owned()))
-}
-
-fn carry_prev_quorum(head: &PartitionHead) -> Option<PrevQuorumRef> {
-    if head.activated {
-        if head.degraded {
-            None
-        } else {
-            Some(PrevQuorumRef {
-                epoch: head.epoch,
-                replicas: head.replicas.clone(),
-            })
-        }
-    } else {
-        head.prev_quorum.clone()
     }
 }
 
@@ -443,14 +363,4 @@ fn validate_prev_quorum(prev: &PrevQuorumRef, head_epoch: Epoch) -> Result<(), C
         validate_segment_id(replica)?;
     }
     Ok(())
-}
-
-fn record_owner_history(history: &mut BTreeMap<u64, String>, epoch: Epoch, owner: &str) {
-    history.insert(epoch.0, owner.to_owned());
-    while history.len() > MAX_OWNER_HISTORY {
-        let Some(&oldest) = history.keys().next() else {
-            break;
-        };
-        history.remove(&oldest);
-    }
 }
