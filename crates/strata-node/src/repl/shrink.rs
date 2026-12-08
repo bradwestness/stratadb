@@ -130,6 +130,65 @@ impl PartitionOwner {
         }
     }
 
+    /// Replicates or uploads any locally durable uncommitted tail entries (`commit_index + 1 ..= local_tip`)
+    /// so subsequent owner mutations see an exact, gap-free committed prefix before appending.
+    ///
+    /// When `policy` is `Some`, automatically shrinks to degraded RF 1 if an active peer stalls
+    /// past `policy.peer_ack_timeout`.
+    pub async fn commit_pending<E: Env>(
+        &mut self,
+        env: &E,
+        policy: Option<&ReconfigPolicy>,
+    ) -> Result<LogPosition, ReplError> {
+        if let Some(p) = policy {
+            p.validate()?;
+        }
+        self.require_ready_not_fenced(env).await?;
+        let local_tip = self.local_replica.last_point().await.position;
+        if local_tip <= self.commit_index {
+            return Ok(self.commit_index);
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+
+        if self.head.degraded {
+            let pre = verify_degraded_authority(env, &self.head, &self.node_id, local_tip).await;
+            self.map_fenced(pre)?;
+            self.upload_and_verify_degraded(env, local_tip).await?;
+            self.commit_index = self.commit_index.max(local_tip);
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+            self.local_replica
+                .advance_commit_index(self.commit_index)
+                .await;
+            return Ok(self.commit_index);
+        }
+
+        let peers = self.peer_ids();
+        if let Some(p) = policy {
+            match self
+                .replicate_peers_until_ack_or_timeout(env, log, &peers, local_tip, p)
+                .await?
+            {
+                PeerAckStatus::AllAcked => {
+                    self.commit_index = self.commit_index.max(local_tip);
+                    self.local_replica
+                        .advance_commit_index(self.commit_index)
+                        .await;
+                    Ok(self.commit_index)
+                }
+                PeerAckStatus::TimedOut => self.shrink_to_degraded(env).await,
+            }
+        } else {
+            self.replicate_all_peers(env, &peers, local_tip).await?;
+            self.commit_index = self.commit_index.max(local_tip);
+            self.local_replica
+                .advance_commit_index(self.commit_index)
+                .await;
+            Ok(self.commit_index)
+        }
+    }
+
     /// Confirms linearizable read-index authority (`I5`), automatically shrinking to degraded RF 1
     /// if an active peer fails to respond within `policy.peer_ack_timeout`.
     pub async fn read_index_with_shrink<E: Env>(

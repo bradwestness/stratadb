@@ -1,0 +1,26 @@
+//! Owner document write path (`Get`, `Put`, `Patch`, `Delete`, `Batch`), lazy UTF-8 JSON
+//! splicing (`I13`), delete before-images (`I14`), optimistic concurrency (`if_version`),
+//! and in-flight/durable idempotency (`I6`).
+
+pub mod error;
+mod idempotency;
+mod json_lexer;
+mod json_pointer;
+pub mod json_scan;
+pub mod json_splice;
+pub mod record;
+pub mod store;
+pub mod types;
+mod validate;
+
+pub use error::{DocError, PatchError};
+pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
+pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
+pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
+pub use store::PartitionDocumentStore;
+pub use types::{
+    BatchMutation, BatchOpOutcome, BatchRequest, BatchResult, DEFAULT_MAX_IDEMPOTENCY_BYTES,
+    DEFAULT_MAX_IDEMPOTENCY_ENTRIES, DeleteRequest, DeleteResult, DocStoreConfig, DocumentVersion,
+    MAX_BATCH_OPS, MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    MAX_PATCH_OPS, PatchRequest, PatchResult, PutRequest, PutResult, StoredDocument,
+};

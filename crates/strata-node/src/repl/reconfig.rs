@@ -1,5 +1,6 @@
 //! Shared partition reconfiguration policy, outcomes, and CAS transition helpers (`A4`, `A5`, `L2`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngCore;
@@ -9,6 +10,7 @@ use crate::coord::{CoordError, HeadCasOutcome, PartitionHead, cas_update_head, l
 
 use super::error::ReplError;
 use super::owner::PartitionOwner;
+use super::replica::ReplicaState;
 
 /// Default peer acknowledgement timeout before automatic shrink to degraded RF 1 (`docs/design.md`).
 pub const DEFAULT_PEER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,6 +29,15 @@ pub const DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK: usize = 64;
 
 /// Maximum same-epoch CAS retries when racing concurrent head updates.
 const MAX_RECONFIG_CAS_ATTEMPTS: usize = 4;
+
+/// Tracks an ambiguous epoch-reconfiguration head CAS (`StoreError::Indeterminate`) until
+/// object storage is reconciled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingReconfig {
+    pub epoch: Epoch,
+    pub write_nonce: u64,
+    pub was_ready: bool,
+}
 
 /// Policy governing automatic shrink to degraded RF 1, learner catch-up, and regrow to RF 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +139,55 @@ pub enum ReconfigAction {
 }
 
 impl PartitionOwner {
+    /// Returns a shared reference to the owner's local [`ReplicaState`].
+    #[must_use]
+    pub fn local_replica(&self) -> &Arc<ReplicaState> {
+        &self.local_replica
+    }
+
+    /// Returns `true` when this owner is activated and ready to serve reads and writes.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        !self.stepped_down && self.head.activated && self.ready
+    }
+
+    /// Resumes an interrupted reconfiguration or activation so a previously active owner
+    /// (such as [`crate::doc::PartitionDocumentStore`]) recovers cleanly after a transient
+    /// object-store fault instead of remaining stuck in [`ReplError::EpochNotActivated`].
+    pub async fn resume_reconfig_if_needed<E: Env>(
+        &mut self,
+        env: &E,
+        policy: Option<&ReconfigPolicy>,
+    ) -> Result<(), ReplError> {
+        if self.stepped_down || (self.head.activated && self.ready) {
+            return Ok(());
+        }
+        if let Some(p) = policy {
+            p.validate()?;
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        self.check_local_not_fenced(log).await?;
+        if self.pending_reconfig.is_some() {
+            self.reconcile_head_from_store(env).await?;
+            if self.head.activated && self.ready {
+                return Ok(());
+            }
+        }
+        match self.recover_and_activate(env).await {
+            Ok(_) => Ok(()),
+            Err(ReplError::QuorumFailed { .. })
+                if policy.is_some()
+                    && self.pending_reconfig.is_none()
+                    && !self.head.degraded
+                    && !self.stepped_down =>
+            {
+                let _ = self.shrink_to_degraded(env).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) async fn require_ready_not_fenced<E: Env>(
         &mut self,
         env: &E,
@@ -214,7 +274,10 @@ impl PartitionOwner {
             });
         }
         if current.epoch > self.head.epoch {
-            if self.pending_reconfig == Some((current.epoch, current.write_nonce)) {
+            if self
+                .pending_reconfig
+                .is_some_and(|p| p.epoch == current.epoch && p.write_nonce == current.write_nonce)
+            {
                 self.transition_to_reconfig_head(current, token);
                 return Ok(());
             }
@@ -224,9 +287,15 @@ impl PartitionOwner {
                 promised_epoch: current.epoch,
             });
         }
+        let restore_ready = self
+            .pending_reconfig
+            .take()
+            .is_some_and(|p| p.was_ready && current.activated);
         self.head = current;
         self.head_token = token;
-        self.pending_reconfig = None;
+        if restore_ready {
+            self.ready = true;
+        }
         Ok(())
     }
 
@@ -250,7 +319,11 @@ impl PartitionOwner {
                     return Err(ReplError::Coord(err));
                 }
             };
-            self.pending_reconfig = Some((proposed.epoch, proposed.write_nonce));
+            self.pending_reconfig = Some(PendingReconfig {
+                epoch: proposed.epoch,
+                write_nonce: proposed.write_nonce,
+                was_ready,
+            });
             match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
                     self.transition_to_reconfig_head(head, token);
