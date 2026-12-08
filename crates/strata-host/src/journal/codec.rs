@@ -161,6 +161,8 @@ fn encode_op(op: &JournalOp, out: &mut Vec<u8>) -> Result<(), LogError> {
         JournalOp::SaveMeta(meta) => {
             out.push(OP_TAG_SAVE_META);
             out.extend_from_slice(&meta.promised_epoch.0.to_le_bytes());
+            out.extend_from_slice(&meta.min_witness_point.position.0.to_le_bytes());
+            out.extend_from_slice(&meta.min_witness_point.epoch.0.to_le_bytes());
         }
     }
     Ok(())
@@ -318,6 +320,10 @@ fn decode_op(cursor: &mut Cursor<'_>) -> Result<JournalOp, String> {
         OP_TAG_TRIM_BEFORE => Ok(JournalOp::TrimBefore(LogPosition(cursor.read_u64()?))),
         OP_TAG_SAVE_META => Ok(JournalOp::SaveMeta(ReplicaMeta {
             promised_epoch: Epoch(cursor.read_u64()?),
+            min_witness_point: LogPoint {
+                position: LogPosition(cursor.read_u64()?),
+                epoch: Epoch(cursor.read_u64()?),
+            },
         })),
         other => Err(format!("unknown journal op tag {other}")),
     }
@@ -384,6 +390,10 @@ mod tests {
             },
             JournalOp::SaveMeta(ReplicaMeta {
                 promised_epoch: Epoch(4),
+                min_witness_point: LogPoint {
+                    position: LogPosition(3),
+                    epoch: Epoch(4),
+                },
             }),
             JournalOp::TrimBefore(LogPosition(2)),
             JournalOp::Reset(LogPoint {

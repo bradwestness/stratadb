@@ -5,11 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
+use strata_substrate::{Epoch, ObjectPath};
 
-use super::error::{
-    CoordError, MAX_COORD_JSON_BYTES, coord_read_range, parse_coord_path, validate_segment_id,
-};
+use super::error::{CoordError, MAX_COORD_JSON_BYTES, parse_coord_path, validate_segment_id};
+pub use super::head_store::{HeadCasOutcome, cas_update_head, create_head, load_head};
 
 /// Maximum number of `(epoch -> owner)` entries retained in [`PartitionHead::owner_history`].
 pub const MAX_OWNER_HISTORY: usize = 64;
@@ -47,6 +46,14 @@ pub struct ArchiveFenceRef {
     pub next_seq: u64,
 }
 
+/// Reference to the last activated non-degraded epoch and its active replica set (`A1`, `I1`, `I3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrevQuorumRef {
+    pub epoch: Epoch,
+    pub replicas: BTreeSet<String>,
+}
+
 /// Authoritative partition state stored as JSON at `partitions/{pid}/head`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +74,10 @@ pub struct PartitionHead {
     /// Present when this epoch was established via archive takeover (`A6`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_fence: Option<ArchiveFenceRef>,
+    /// Last activated non-degraded quorum whose N-of-N replica set must be fenced and
+    /// recovered before activating a successor epoch (`A1`, `I1`, `I3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_quorum: Option<PrevQuorumRef>,
 }
 
 impl PartitionHead {
@@ -94,6 +105,7 @@ impl PartitionHead {
             activated: false,
             owner_history,
             archive_fence: None,
+            prev_quorum: None,
         };
         head.validate()?;
         Ok(head)
@@ -167,6 +179,9 @@ impl PartitionHead {
         if let Some(fence) = &self.archive_fence {
             validate_segment_id(&fence.survivor_node)?;
         }
+        if let Some(prev) = &self.prev_quorum {
+            validate_prev_quorum(prev, self.epoch)?;
+        }
         Ok(())
     }
 
@@ -182,6 +197,7 @@ impl PartitionHead {
         next.revision = next_revision(self.revision)?;
         next.write_nonce = write_nonce;
         next.activated = true;
+        next.prev_quorum = None;
         next.validate()?;
         Ok(next)
     }
@@ -209,6 +225,7 @@ impl PartitionHead {
         next.degraded = true;
         next.activated = false;
         next.archive_fence = None;
+        next.prev_quorum = carry_prev_quorum(self);
         record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
         next.validate()?;
         Ok(next)
@@ -238,6 +255,7 @@ impl PartitionHead {
         next.degraded = true;
         next.activated = false;
         next.archive_fence = archive_fence;
+        next.prev_quorum = carry_prev_quorum(self);
         record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
         next.validate()?;
         Ok(next)
@@ -261,6 +279,14 @@ impl PartitionHead {
                 "node {learner:?} is already a registered learner"
             )));
         }
+        if let Some(prev) = &self.prev_quorum
+            && prev.replicas.contains(&learner)
+        {
+            return Err(CoordError::InvalidTransition(format!(
+                "cannot add prior-quorum replica {learner:?} as learner while prev_quorum epoch {} is pending activation",
+                prev.epoch.0
+            )));
+        }
         let mut next = self.clone();
         next.revision = next_revision(self.revision)?;
         next.write_nonce = write_nonce;
@@ -276,6 +302,14 @@ impl PartitionHead {
                 "cannot promote {learner:?}: not in learners"
             )));
         }
+        if let Some(prev) = &self.prev_quorum
+            && prev.replicas.contains(learner)
+        {
+            return Err(CoordError::InvalidTransition(format!(
+                "cannot promote prior-quorum replica {learner:?} while prev_quorum epoch {} is pending activation",
+                prev.epoch.0
+            )));
+        }
         let next_epoch = next_epoch(self.epoch)?;
         let mut next = self.clone();
         next.epoch = next_epoch;
@@ -286,6 +320,7 @@ impl PartitionHead {
         next.degraded = next.replicas.len() < 2;
         next.activated = false;
         next.archive_fence = None;
+        next.prev_quorum = carry_prev_quorum(self);
         record_owner_history(&mut next.owner_history, next_epoch, &next.owner);
         next.validate()?;
         Ok(next)
@@ -353,6 +388,40 @@ fn next_revision(cur: u64) -> Result<u64, CoordError> {
         .ok_or_else(|| CoordError::InvalidTransition("revision overflow".to_owned()))
 }
 
+fn carry_prev_quorum(head: &PartitionHead) -> Option<PrevQuorumRef> {
+    if head.activated {
+        if head.degraded {
+            None
+        } else {
+            Some(PrevQuorumRef {
+                epoch: head.epoch,
+                replicas: head.replicas.clone(),
+            })
+        }
+    } else {
+        head.prev_quorum.clone()
+    }
+}
+
+fn validate_prev_quorum(prev: &PrevQuorumRef, head_epoch: Epoch) -> Result<(), CoordError> {
+    if prev.epoch.0 == 0 || prev.epoch >= head_epoch {
+        return Err(CoordError::Codec(format!(
+            "prev_quorum epoch {} out of valid range 1..{}",
+            prev.epoch.0, head_epoch.0
+        )));
+    }
+    if prev.replicas.len() < 2 || prev.replicas.len() > MAX_REPLICAS {
+        return Err(CoordError::Codec(format!(
+            "prev_quorum replicas count {} out of valid range 2..={MAX_REPLICAS}",
+            prev.replicas.len()
+        )));
+    }
+    for replica in &prev.replicas {
+        validate_segment_id(replica)?;
+    }
+    Ok(())
+}
+
 fn record_owner_history(history: &mut BTreeMap<u64, String>, epoch: Epoch, owner: &str) {
     history.insert(epoch.0, owner.to_owned());
     while history.len() > MAX_OWNER_HISTORY {
@@ -360,111 +429,5 @@ fn record_owner_history(history: &mut BTreeMap<u64, String>, epoch: Epoch, owner
             break;
         };
         history.remove(&oldest);
-    }
-}
-
-/// Result of a conditional CAS update on a partition head record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeadCasOutcome {
-    /// Our proposed head record was durably committed with the returned token.
-    Committed {
-        head: PartitionHead,
-        token: VersionToken,
-    },
-    /// Another writer updated the head record concurrently; returns the latest authoritative state.
-    Conflict {
-        current: PartitionHead,
-        token: VersionToken,
-    },
-}
-
-/// Creates a brand-new partition head record via create-only put (`OS1`), resolving
-/// `StoreError::Indeterminate` by verifying whether our exact `write_nonce` landed.
-pub async fn create_head<S: ObjectStore>(
-    store: &S,
-    head: &PartitionHead,
-) -> Result<VersionToken, CoordError> {
-    let path = head_path(&head.partition_id)?;
-    let body = head.to_json_bytes()?;
-    match store.put(&path, body, PutMode::Create).await {
-        Ok(stored) => Ok(stored.token),
-        Err(StoreError::AlreadyExists(_)) => {
-            Err(CoordError::HeadAlreadyExists(head.partition_id.clone()))
-        }
-        Err(StoreError::Indeterminate(msg)) => match load_head(store, &head.partition_id).await {
-            Ok((current, token)) => {
-                if current == *head {
-                    return Ok(token);
-                }
-                Err(CoordError::HeadAlreadyExists(head.partition_id.clone()))
-            }
-            Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-            Err(_) => Err(CoordError::AmbiguousWrite(msg)),
-        },
-        Err(err) => Err(CoordError::Store(err)),
-    }
-}
-
-/// Loads and validates the current partition head record and its [`VersionToken`].
-pub async fn load_head<S: ObjectStore>(
-    store: &S,
-    partition_id: &str,
-) -> Result<(PartitionHead, VersionToken), CoordError> {
-    let path = head_path(partition_id)?;
-    let obj = store
-        .get(&path, Some(coord_read_range()))
-        .await
-        .map_err(|err| match err {
-            StoreError::NotFound(_) => CoordError::HeadNotFound(partition_id.to_owned()),
-            other => CoordError::Store(other),
-        })?;
-    let head = PartitionHead::from_json_bytes(&obj.bytes)?;
-    if head.partition_id != partition_id {
-        return Err(CoordError::Codec(format!(
-            "head partition_id {:?} does not match path {partition_id:?}",
-            head.partition_id
-        )));
-    }
-    Ok((head, obj.token))
-}
-
-/// Conditionally updates a partition head record (`OS2`/`OS3`), resolving `Precondition`
-/// conflicts and `Indeterminate` writes deterministically via `write_nonce`.
-pub async fn cas_update_head<S: ObjectStore>(
-    store: &S,
-    expected_token: &VersionToken,
-    next: &PartitionHead,
-) -> Result<HeadCasOutcome, CoordError> {
-    let path = head_path(&next.partition_id)?;
-    let body = next.to_json_bytes()?;
-    match store
-        .put(&path, body, PutMode::Update(expected_token.clone()))
-        .await
-    {
-        Ok(stored) => Ok(HeadCasOutcome::Committed {
-            head: next.clone(),
-            token: stored.token,
-        }),
-        Err(StoreError::Precondition(_)) => {
-            let (current, token) = load_head(store, &next.partition_id).await?;
-            Ok(HeadCasOutcome::Conflict { current, token })
-        }
-        Err(StoreError::Indeterminate(msg)) => match load_head(store, &next.partition_id).await {
-            Ok((current, token)) => {
-                if current == *next {
-                    return Ok(HeadCasOutcome::Committed {
-                        head: current,
-                        token,
-                    });
-                }
-                if token != *expected_token {
-                    return Ok(HeadCasOutcome::Conflict { current, token });
-                }
-                Err(CoordError::AmbiguousWrite(msg))
-            }
-            Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-            Err(_) => Err(CoordError::AmbiguousWrite(msg)),
-        },
-        Err(err) => Err(CoordError::Store(err)),
     }
 }

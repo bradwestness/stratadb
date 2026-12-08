@@ -147,6 +147,7 @@ async fn sim_log_device_models_torn_unsynced_tails_crashes_and_disk_wipes() {
         .expect("durable append");
     log.save_meta(&ReplicaMeta {
         promised_epoch: Epoch(4),
+        ..ReplicaMeta::default()
     })
     .await
     .expect("save meta");
@@ -179,7 +180,8 @@ async fn sim_log_device_models_torn_unsynced_tails_crashes_and_disk_wipes() {
     assert_eq!(
         log.load_meta().await.expect("meta"),
         Some(ReplicaMeta {
-            promised_epoch: Epoch(4)
+            promised_epoch: Epoch(4),
+            ..ReplicaMeta::default()
         })
     );
 
@@ -795,6 +797,7 @@ async fn sim_log_device_reset_clears_corrupt_drop_cancels_inflight_and_process_c
     // Persist metadata + entry, then corrupt log.
     log.save_meta(&ReplicaMeta {
         promised_epoch: Epoch(7),
+        ..ReplicaMeta::default()
     })
     .await
     .expect("save meta");
@@ -822,6 +825,7 @@ async fn sim_log_device_reset_clears_corrupt_drop_cancels_inflight_and_process_c
         log.load_meta().await.expect("meta preserved"),
         Some(ReplicaMeta {
             promised_epoch: Epoch(7),
+            ..ReplicaMeta::default()
         })
     );
     log.append(None, &[entry(2, 7, b"after-reset")])
@@ -853,6 +857,7 @@ async fn sim_log_device_reset_clears_corrupt_drop_cancels_inflight_and_process_c
     volatile_log
         .save_meta(&ReplicaMeta {
             promised_epoch: Epoch(3),
+            ..ReplicaMeta::default()
         })
         .await
         .expect("volatile meta");
@@ -1168,6 +1173,7 @@ async fn crash_node_atomically_accounts_torn_tails_and_fences_write_gate_waiters
     let meta_task = tokio::spawn(async move {
         l2.save_meta(&ReplicaMeta {
             promised_epoch: Epoch(9),
+            ..ReplicaMeta::default()
         })
         .await
     });

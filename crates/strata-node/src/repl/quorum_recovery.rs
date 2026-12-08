@@ -1,0 +1,272 @@
+//! Prior-epoch quorum fencing and peer recovery helpers (`A1`, `A4`, `I1`, `I3`).
+
+use std::collections::BTreeMap;
+
+use rand::RngCore;
+use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPosition, VersionToken};
+
+use crate::coord::{HeadCasOutcome, PartitionHead, PrevQuorumRef, cas_update_head};
+
+use super::error::ReplError;
+use super::probe::{ProbeSummary, probe_peer_and_reconcile};
+use super::replica::ReplicaState;
+use super::rpc::LogRecord;
+use super::transport::ReplicationContext;
+
+/// Maximum same-epoch head CAS retries during epoch activation (e.g. racing `next_add_learner`).
+const MAX_ACTIVATE_CAS_ATTEMPTS: usize = 4;
+
+/// Outcome of probing all active peers in the current epoch's replica set.
+pub(crate) struct PeerProbeOutcome {
+    pub commit_index: LogPosition,
+    pub peer_summaries: BTreeMap<String, ProbeSummary>,
+    pub local_had_prev_barrier: bool,
+}
+
+/// Probes every active peer in `peers`, fencing each at `ctx.epoch` and adopting any newer log
+/// suffix into `local_replica` (deferring non-`prev_quorum` peers with `epoch <= prev_quorum.epoch`
+/// so a lagging learner cannot poison a wiped `prev_quorum` replica's disk before `prev_quorum`
+/// recovery completes).
+pub(crate) async fn probe_current_peers<E: Env>(
+    env: &E,
+    log: &E::Log,
+    ctx: ReplicationContext<'_>,
+    local_replica: &ReplicaState,
+    peers: &[String],
+    prev_quorum: Option<&PrevQuorumRef>,
+    peer_next_pos: &mut BTreeMap<String, LogPosition>,
+) -> Result<PeerProbeOutcome, ReplError> {
+    let local_had_prev_barrier = match prev_quorum {
+        Some(prev) => local_replica.has_intact_barrier_for_epoch(prev.epoch).await,
+        None => false,
+    };
+    let mut commit_index = local_replica.commit_index().await;
+    let mut peer_summaries = BTreeMap::new();
+    for peer in peers {
+        let min_adopt_epoch = prev_quorum.and_then(|prev| {
+            if prev.replicas.contains(peer) {
+                None
+            } else {
+                prev.epoch.0.checked_add(1).map(Epoch)
+            }
+        });
+        let summary = probe_peer_and_reconcile(
+            env,
+            log,
+            ctx,
+            local_replica,
+            peer,
+            min_adopt_epoch,
+            peer_next_pos,
+        )
+        .await?;
+        commit_index = commit_index.max(summary.commit_index);
+        peer_summaries.insert(peer.clone(), summary);
+    }
+    Ok(PeerProbeOutcome {
+        commit_index,
+        peer_summaries,
+        local_had_prev_barrier,
+    })
+}
+
+async fn peer_satisfies_prev_quorum(
+    summary: ProbeSummary,
+    prev_epoch: Epoch,
+    local_replica: &ReplicaState,
+) -> bool {
+    let peer_last = summary.last_point;
+    if peer_last.position.0 == 0 || peer_last.epoch < prev_epoch {
+        return false;
+    }
+    if peer_last.epoch > prev_epoch {
+        return match prev_epoch.0.checked_add(1).map(Epoch) {
+            Some(after_prev) => local_replica.contains_barrier_at_or_after(after_prev).await,
+            None => false,
+        };
+    }
+    if !summary.witness_complete {
+        return false;
+    }
+    local_replica
+        .barrier_position_for_epoch(prev_epoch)
+        .await
+        .is_some_and(|barrier_pos| peer_last.position >= barrier_pos)
+}
+
+/// Ensures that any activated prior non-degraded quorum (`head.prev_quorum`) has been fenced at
+/// `head.epoch` and its committed prefix reconciled into `local_replica` before activating
+/// `head.epoch` (`A1`, `I1`, `I3`).
+pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
+    env: &E,
+    log: &E::Log,
+    node_id: &str,
+    head: &PartitionHead,
+    local_replica: &ReplicaState,
+    probed: &PeerProbeOutcome,
+) -> Result<LogPosition, ReplError> {
+    let Some(prev_quorum) = &head.prev_quorum else {
+        return Ok(LogPosition(0));
+    };
+
+    // If a barrier from strictly after `prev_quorum.epoch` is already durable locally
+    // (either from a prior attempt of `head.epoch`, a peer, or an intermediate degraded epoch
+    // that already fenced `prev_quorum` and uploaded its barrier), `prev_quorum` is already
+    // superseded.
+    if let Some(after_prev) = prev_quorum.epoch.0.checked_add(1).map(Epoch)
+        && local_replica.contains_barrier_at_or_after(after_prev).await
+    {
+        return Ok(LogPosition(0));
+    }
+
+    // Fast path: either this owner itself belonged to `prev_quorum` and already held
+    // `Barrier(prev_quorum.epoch)` on its own durable disk before probing, OR an already-probed
+    // peer in `prev_quorum.replicas` reached `prev_quorum.epoch` (at or past its barrier).
+    if prev_quorum.replicas.contains(node_id)
+        && probed.local_had_prev_barrier
+        && local_replica
+            .has_intact_barrier_for_epoch(prev_quorum.epoch)
+            .await
+    {
+        return Ok(LogPosition(0));
+    }
+    for (peer, &summary) in &probed.peer_summaries {
+        if prev_quorum.replicas.contains(peer)
+            && peer_satisfies_prev_quorum(summary, prev_quorum.epoch, local_replica).await
+        {
+            return Ok(LogPosition(0));
+        }
+    }
+
+    let ctx = ReplicationContext {
+        partition_id: &head.partition_id,
+        epoch: head.epoch,
+        commit_index: probed.commit_index,
+    };
+    let mut scratch_next_pos = BTreeMap::new();
+    let mut recovered_commit = LogPosition(0);
+    let mut last_reason = String::from("no reachable prior-epoch replica");
+
+    for candidate in &prev_quorum.replicas {
+        // Skip self and any peer already probed as part of `head.replicas`.
+        if candidate == node_id || head.replicas.contains(candidate) {
+            continue;
+        }
+        match probe_peer_and_reconcile(
+            env,
+            log,
+            ctx,
+            local_replica,
+            candidate,
+            None,
+            &mut scratch_next_pos,
+        )
+        .await
+        {
+            Ok(summary) => {
+                recovered_commit = recovered_commit.max(summary.commit_index);
+                if peer_satisfies_prev_quorum(summary, prev_quorum.epoch, local_replica).await {
+                    return Ok(recovered_commit);
+                }
+                last_reason = format!(
+                    "prior replica {candidate} at ({}, {}, witness_complete={}) missing intact barrier for epoch {}",
+                    summary.last_point.position.0,
+                    summary.last_point.epoch.0,
+                    summary.witness_complete,
+                    prev_quorum.epoch.0
+                );
+            }
+            Err(ReplError::QuorumFailed { reason, .. }) => {
+                last_reason = reason;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(ReplError::QuorumFailed {
+        position: probed.commit_index,
+        reason: format!(
+            "failed to fence and recover prior quorum epoch {} ({last_reason})",
+            prev_quorum.epoch.0
+        ),
+    })
+}
+
+/// Appends (or reuses on idempotent retry) the epoch-start activation `Barrier` entry (`A4`).
+pub(crate) async fn ensure_epoch_barrier<L: LogDevice>(
+    log: &L,
+    head: &PartitionHead,
+    local_replica: &ReplicaState,
+) -> Result<LogPosition, ReplError> {
+    if let Some(last) = local_replica.last_entry().await
+        && last.epoch == head.epoch
+        && LogRecord::decode(&last.payload)
+            .is_ok_and(|rec| rec == LogRecord::Barrier { epoch: head.epoch })
+    {
+        return Ok(last.position);
+    }
+    let prev = local_replica.last_point().await;
+    let barrier_pos = LogPosition(
+        prev.position
+            .0
+            .checked_add(1)
+            .ok_or_else(|| ReplError::InvalidRequest("log position overflow".to_owned()))?,
+    );
+    let barrier_entry = LogEntry {
+        position: barrier_pos,
+        epoch: head.epoch,
+        payload: LogRecord::Barrier { epoch: head.epoch }.encode()?,
+    };
+    local_replica
+        .append_as_owner(
+            log,
+            &head.partition_id,
+            head.epoch,
+            prev,
+            std::slice::from_ref(&barrier_entry),
+        )
+        .await?;
+    Ok(barrier_pos)
+}
+
+/// CAS-activates `head` (`head.activated = true`) with bounded retries for concurrent same-epoch
+/// updates (e.g. `next_add_learner` or retrying after an `Indeterminate` CAS) (`A4`).
+pub(crate) async fn activate_head_record<E: Env>(
+    env: &E,
+    node_id: &str,
+    head: &mut PartitionHead,
+    head_token: &mut VersionToken,
+    barrier_pos: LogPosition,
+) -> Result<(), ReplError> {
+    for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
+        let nonce = env.with_rng(RngCore::next_u64);
+        let activated_head = head.next_activate(nonce)?;
+        match cas_update_head(env.primary_store(), head_token, &activated_head).await? {
+            HeadCasOutcome::Committed {
+                head: next_head,
+                token,
+            } => {
+                *head = next_head;
+                *head_token = token;
+                return Ok(());
+            }
+            HeadCasOutcome::Conflict { current, token } => {
+                if current.epoch == head.epoch && current.owner == node_id {
+                    *head = current;
+                    *head_token = token;
+                    if head.activated {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                return Err(ReplError::Fenced {
+                    promised_epoch: current.epoch,
+                });
+            }
+        }
+    }
+    Err(ReplError::QuorumFailed {
+        position: barrier_pos,
+        reason: "exceeded activation head CAS retry limit".to_owned(),
+    })
+}

@@ -325,7 +325,8 @@ async fn preference_staggered_takeover_elects_secondary_replica_and_fences_epoch
     assert_eq!(
         meta,
         Some(ReplicaMeta {
-            promised_epoch: Epoch(2)
+            promised_epoch: Epoch(2),
+            ..ReplicaMeta::default()
         })
     );
 
@@ -783,7 +784,8 @@ async fn concurrent_fence_local_promised_epoch_is_monotonic_and_blocks_lower_tak
     assert_eq!(
         meta,
         Some(ReplicaMeta {
-            promised_epoch: Epoch(5)
+            promised_epoch: Epoch(5),
+            ..ReplicaMeta::default()
         })
     );
 

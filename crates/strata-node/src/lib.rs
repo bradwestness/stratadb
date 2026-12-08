@@ -5,6 +5,7 @@
 //! `strata-sim`.
 
 pub mod coord;
+pub mod repl;
 
 use serde::{Deserialize, Serialize};
 use strata_substrate::{DurabilityClass, Env, LogDevice, ObjectStore, Redundancy};

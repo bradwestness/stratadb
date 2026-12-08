@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod head;
+mod head_store;
 pub mod liveness;
 pub mod storm_guard;
 pub mod takeover;
@@ -10,7 +11,7 @@ pub mod takeover;
 pub use error::CoordError;
 pub use head::{
     ArchiveFenceRef, HeadCasOutcome, MAX_LEARNERS, MAX_OWNER_HISTORY, MAX_REPLICAS, PartitionHead,
-    archive_fence_path, cas_update_head, create_head, head_path, load_head,
+    PrevQuorumRef, archive_fence_path, cas_update_head, create_head, head_path, load_head,
 };
 pub use liveness::{
     DEFAULT_LIVENESS_EXPIRY, LivenessRecord, LivenessRenewer, LivenessTracker, ObservedPeer,

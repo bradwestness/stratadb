@@ -72,6 +72,7 @@ fn dual_crc_verified_unknown_op_frame_is_fatal_at_tail_and_after_corrupt_header(
     let mut unknown_op_frame = encode_batch_frame(
         &[JournalOp::SaveMeta(ReplicaMeta {
             promised_epoch: Epoch(1),
+            ..ReplicaMeta::default()
         })],
         cfg.max_frame_bytes,
     )

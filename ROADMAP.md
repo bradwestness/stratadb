@@ -8,7 +8,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
   - Add CI / local integration runs of `OS1`–`OS11` against MinIO / VersityGW (`s3-compatible`), Azurite (`azure-blob`), and `fake-gcs-server` (`gcs`), including 64 MiB multipart create-only puts (`OS11`).
 - **Single-partition replicated log (RF 2) & failover**
   - Define gRPC peer (`strata.peer.v1`) and client (`strata.v1`) protobuf contracts.
-  - Implement replica append/log-matching/truncation, owner group commit, read-index owner reads, and epoch recovery with barrier entries.
   - Implement automatic shrink to RF 1 with upload-before-acknowledge (`RPO 0`), learner catch-up, promotion regrow back to RF 2, and archive takeover after survivor loss.
 - **Document writes, Patch, Deletes & Idempotency**
   - Implement owner write path (`Get`, `Put`, `Delete` returning previous document, `Batch` within a transaction group, `if_version` optimistic concurrency).

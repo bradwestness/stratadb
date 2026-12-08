@@ -229,6 +229,40 @@ pub struct LogEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaMeta {
     pub promised_epoch: Epoch,
+    /// Minimum durable `(epoch, position)` tip this replica must reach before acting as an intact
+    /// prior-quorum witness (`A1`, `I1`, `I3`).
+    #[serde(default)]
+    pub min_witness_point: LogPoint,
+}
+
+impl ReplicaMeta {
+    /// Returns `true` if `point` is at or past `other` in `(epoch, position)` order.
+    #[must_use]
+    pub const fn point_ge(point: LogPoint, other: LogPoint) -> bool {
+        point.epoch.0 > other.epoch.0
+            || (point.epoch.0 == other.epoch.0 && point.position.0 >= other.position.0)
+    }
+
+    /// Monotonically merges `incoming` into `current`, returning `Some(merged)` iff durable state
+    /// advanced in `promised_epoch` or `min_witness_point`.
+    #[must_use]
+    pub fn merge_monotonic(current: Option<&Self>, incoming: &Self) -> Option<Self> {
+        let Some(cur) = current else {
+            return Some(incoming.clone());
+        };
+        let promised_epoch = cur.promised_epoch.max(incoming.promised_epoch);
+        let min_witness_point = if Self::point_ge(incoming.min_witness_point, cur.min_witness_point)
+        {
+            incoming.min_witness_point
+        } else {
+            cur.min_witness_point
+        };
+        let merged = Self {
+            promised_epoch,
+            min_witness_point,
+        };
+        (merged != *cur).then_some(merged)
+    }
 }
 
 /// Errors returned by [`crate::LogDevice`] implementations.
