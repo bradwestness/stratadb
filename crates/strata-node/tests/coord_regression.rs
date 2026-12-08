@@ -29,6 +29,7 @@ struct FaultyRangeStore {
     inner: MemoryObjectStore,
     fail_put_indeterminate_without_apply: AtomicBool,
     fail_put_unavailable: AtomicBool,
+    fail_get_unavailable: AtomicBool,
     fail_nodes_unavailable: AtomicBool,
     fail_all_unavailable: AtomicBool,
     observed_get_ranges: Mutex<Vec<Option<ByteRange>>>,
@@ -40,6 +41,7 @@ impl FaultyRangeStore {
             inner: MemoryObjectStore::new(Redundancy::MultiZone),
             fail_put_indeterminate_without_apply: AtomicBool::new(false),
             fail_put_unavailable: AtomicBool::new(false),
+            fail_get_unavailable: AtomicBool::new(false),
             fail_nodes_unavailable: AtomicBool::new(false),
             fail_all_unavailable: AtomicBool::new(false),
             observed_get_ranges: Mutex::new(Vec::new()),
@@ -53,6 +55,10 @@ impl FaultyRangeStore {
 
     fn set_put_unavailable(&self, enabled: bool) {
         self.fail_put_unavailable.store(enabled, Ordering::SeqCst);
+    }
+
+    fn set_get_unavailable(&self, enabled: bool) {
+        self.fail_get_unavailable.store(enabled, Ordering::SeqCst);
     }
 
     fn set_nodes_unavailable(&self, enabled: bool) {
@@ -80,6 +86,7 @@ impl ObjectStore for FaultyRangeStore {
             .expect("ranges mutex")
             .push(range.clone());
         if self.fail_all_unavailable.load(Ordering::SeqCst)
+            || self.fail_get_unavailable.load(Ordering::SeqCst)
             || (self.fail_nodes_unavailable.load(Ordering::SeqCst)
                 && path.as_str().starts_with("cluster/nodes/"))
         {
@@ -389,7 +396,7 @@ async fn place_archive_fence_and_attempt_takeover_validate_before_mutating_state
         place_archive_fence(env.primary_store(), "p0", &fence, "n2", Epoch(0)).await,
         Err(CoordError::InvalidTransition(_))
     ));
-    let fpath = archive_fence_path("p0", "n1", 42).expect("fpath");
+    let fpath = archive_fence_path("p0", "n1", Epoch(2), 42).expect("fpath");
     assert!(env.primary_store().head(&fpath).await.is_err());
 
     // attempt_takeover rejects invalid self_node_id BEFORE touching log_device or placing fence.
@@ -787,4 +794,76 @@ async fn storm_guard_half_open_probe_retrips_when_reads_recover_but_writes_still
     assert!(matches!(out, TakeoverOutcome::Won { head, .. } if head.epoch == Epoch(2)));
     assert_eq!(guard.consecutive_failures(), 0);
     assert!(!guard.is_open(env.clock().now()));
+}
+
+#[tokio::test]
+async fn cas_update_head_precondition_with_unavailable_reload_returns_ambiguous_write() {
+    let env = LocalEnv::new(105);
+    let head = PartitionHead::initial(
+        "p0",
+        "n1",
+        BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),
+        1,
+    )
+    .expect("initial");
+    let stale_tok = create_head(env.primary_store(), &head)
+        .await
+        .expect("create");
+
+    // Another writer advances the head, invalidating `stale_tok`.
+    let head2 = head.next_takeover("n2", 2, None).expect("e2");
+    cas_update_head(env.primary_store(), &stale_tok, &head2)
+        .await
+        .expect("e2 cas");
+
+    // Inject transient GET outage so the follow-up load_head after Precondition fails.
+    env.store.set_get_unavailable(true);
+    let stale_proposal = head.next_shrink_degraded("n1", 3).expect("shrink");
+    assert!(matches!(
+        cas_update_head(env.primary_store(), &stale_tok, &stale_proposal).await,
+        Err(CoordError::AmbiguousWrite(_))
+    ));
+}
+
+#[tokio::test]
+async fn place_archive_fence_separates_epochs_and_verifies_existing_content() {
+    let env = LocalEnv::new(106);
+    let fence = ArchiveFenceRef {
+        survivor_node: "n1".to_owned(),
+        next_seq: 6,
+    };
+
+    // Distinct epochs at identical (survivor_node, next_seq) write distinct fence objects.
+    place_archive_fence(env.primary_store(), "p0", &fence, "n3", Epoch(3))
+        .await
+        .expect("epoch 3 fence");
+    place_archive_fence(env.primary_store(), "p0", &fence, "n4", Epoch(5))
+        .await
+        .expect("epoch 5 fence");
+
+    let path3 = archive_fence_path("p0", "n1", Epoch(3), 6).expect("path3");
+    let path5 = archive_fence_path("p0", "n1", Epoch(5), 6).expect("path5");
+    assert_ne!(path3, path5);
+    let obj5 = env.primary_store().get(&path5, None).await.expect("get5");
+    let parsed5: serde_json::Value = serde_json::from_slice(&obj5.bytes).expect("json5");
+    assert_eq!(parsed5["epoch"], 5);
+    assert_eq!(parsed5["fenced_by"], "n4");
+
+    // Re-placing the exact same epoch+seq fence succeeds via AlreadyExists verification.
+    place_archive_fence(env.primary_store(), "p0", &fence, "n5", Epoch(5))
+        .await
+        .expect("idempotent same-epoch fence");
+
+    // Corrupt/lower-epoch content at the target path MUST fail verification instead of silently succeeding.
+    let path7 = archive_fence_path("p0", "n1", Epoch(7), 6).expect("path7");
+    let bogus =
+        Bytes::from_static(br#"{"survivor_node":"n1","next_seq":6,"fenced_by":"n3","epoch":3}"#);
+    env.primary_store()
+        .put(&path7, bogus, PutMode::Create)
+        .await
+        .expect("seed bogus lower-epoch fence");
+    assert!(matches!(
+        place_archive_fence(env.primary_store(), "p0", &fence, "n4", Epoch(7)).await,
+        Err(CoordError::Codec(_))
+    ));
 }

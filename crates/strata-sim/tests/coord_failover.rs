@@ -620,7 +620,7 @@ async fn archive_takeover_places_create_only_fence_before_head_cas() {
     assert_eq!(won_head.archive_fence, Some(fence.clone()));
 
     // Verify the create-only fence object exists in object storage (A6).
-    let fpath = archive_fence_path("p0", "n1", 42).expect("fence path");
+    let fpath = archive_fence_path("p0", "n1", Epoch(2), 42).expect("fence path");
     cluster
         .store()
         .head(&fpath)
@@ -704,7 +704,7 @@ async fn degraded_takeover_rejects_missing_or_wrong_survivor_archive_fence() {
         .await,
         Err(CoordError::InvalidTransition(_))
     ));
-    let wrong_path = archive_fence_path("p0", "n0", 9).expect("wrong path");
+    let wrong_path = archive_fence_path("p0", "n0", Epoch(2), 9).expect("wrong path");
     assert!(cluster.store().head(&wrong_path).await.is_err());
     assert_eq!(
         n3.env()

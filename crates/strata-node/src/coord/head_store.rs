@@ -87,9 +87,14 @@ pub async fn cas_update_head<S: ObjectStore>(
             head: next.clone(),
             token: stored.token,
         }),
-        Err(StoreError::Precondition(_)) => {
-            let (current, token) = load_head(store, &next.partition_id).await?;
-            Ok(HeadCasOutcome::Conflict { current, token })
+        Err(StoreError::Precondition(conflict_path)) => {
+            match load_head(store, &next.partition_id).await {
+                Ok((current, token)) => Ok(HeadCasOutcome::Conflict { current, token }),
+                Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+                Err(err) => Err(CoordError::AmbiguousWrite(format!(
+                    "precondition conflict on {conflict_path} could not be resolved: {err}"
+                ))),
+            }
         }
         Err(StoreError::Indeterminate(msg)) => match load_head(store, &next.partition_id).await {
             Ok((current, token)) => {

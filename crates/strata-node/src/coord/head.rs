@@ -29,12 +29,19 @@ pub fn head_path(partition_id: &str) -> Result<ObjectPath, CoordError> {
 pub fn archive_fence_path(
     partition_id: &str,
     survivor_node: &str,
+    epoch: Epoch,
     next_seq: u64,
 ) -> Result<ObjectPath, CoordError> {
     validate_segment_id(partition_id)?;
     validate_segment_id(survivor_node)?;
+    if epoch.0 == 0 {
+        return Err(CoordError::InvalidTransition(
+            "archive fence epoch must be >= 1".to_owned(),
+        ));
+    }
     parse_coord_path(format!(
-        "partitions/{partition_id}/fences/{survivor_node}-{next_seq:020}"
+        "partitions/{partition_id}/fences/{survivor_node}-e{:020}-s{next_seq:020}",
+        epoch.0
     ))
 }
 
@@ -291,6 +298,22 @@ impl PartitionHead {
         next.revision = next_revision(self.revision)?;
         next.write_nonce = write_nonce;
         next.learners.insert(learner);
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Returns a same-epoch transition removing an unresponsive or superseded `learner`.
+    pub fn next_remove_learner(&self, learner: &str, write_nonce: u64) -> Result<Self, CoordError> {
+        validate_segment_id(learner)?;
+        if !self.learners.contains(learner) {
+            return Err(CoordError::InvalidTransition(format!(
+                "cannot remove {learner:?}: not in learners"
+            )));
+        }
+        let mut next = self.clone();
+        next.revision = next_revision(self.revision)?;
+        next.write_nonce = write_nonce;
+        next.learners.remove(learner);
         next.validate()?;
         Ok(next)
     }
