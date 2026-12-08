@@ -6,14 +6,17 @@
 
 pub mod coord;
 pub mod doc;
+pub mod hlc;
 pub mod repl;
+
+pub use hlc::{BoundedHlc, DEFAULT_HLC_DRIFT_BOUND_US};
 
 use serde::{Deserialize, Serialize};
 use strata_substrate::{DurabilityClass, Env, LogDevice, ObjectStore, Redundancy};
 use thiserror::Error;
 
 /// Storage tier profile selected per keyspace.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TierProfile {
     /// Stateless compute over object storage only.

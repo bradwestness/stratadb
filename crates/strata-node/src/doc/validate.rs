@@ -7,10 +7,10 @@ use strata_keys::codec::MAX_ENCODED_KEY_BYTES;
 use strata_keys::{decode_tuple, group_prefix_bytes};
 
 use super::error::{DocError, PatchError};
-use super::json_scan::{
-    MAX_JSON_DEPTH, parse_json_pointer, validate_json_bytes, validate_json_bytes_with_depth,
-};
+use super::json_lexer::skip_ws;
+use super::json_scan::{MAX_JSON_DEPTH, parse_json_pointer};
 use super::json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
+use super::json_validate::{validate_json_document_bytes, validate_json_value_no_dups_with_depth};
 use super::record::{
     CommittedMutation, DOC_RECORD_HEADER_BYTES, PreviousDocSnapshot, mutation_encoded_len,
 };
@@ -62,6 +62,12 @@ fn evaluate_patch_with_limit(
         let _ = check_batch_encoded_len(running, min_patch_len)?;
     }
     let patched_json = apply_patch_ops(&existing.json, &req.ops)?;
+    let root_start = skip_ws(&patched_json, 0);
+    if patched_json.get(root_start) != Some(&b'{') {
+        return Err(
+            PatchError::InvalidJson("document root must remain a JSON object".to_owned()).into(),
+        );
+    }
     Ok(CommittedMutation::Patch {
         key: req.key.clone(),
         new_json: patched_json,
@@ -208,7 +214,8 @@ pub(crate) fn validate_put_request(req: &PutRequest) -> Result<(), DocError> {
             req.json.len()
         )));
     }
-    let _ = validate_json_bytes(&req.json).map_err(|e| DocError::InvalidDocument(e.to_string()))?;
+    let _ = validate_json_document_bytes(&req.json)
+        .map_err(|e| DocError::InvalidDocument(e.to_string()))?;
     if req.if_not_exists && req.if_version.is_some() {
         return Err(DocError::InvalidRequest(
             "if_not_exists and if_version are mutually exclusive".to_owned(),
@@ -244,7 +251,12 @@ fn validate_patch_op(op: &PatchOp) -> Result<(), PatchError> {
                     limit: MAX_DOCUMENT_BYTES,
                 });
             }
-            let (_, val_depth) = validate_json_bytes_with_depth(value)?;
+            let (span, val_depth) = validate_json_value_no_dups_with_depth(value)?;
+            if segs.is_empty() && value.get(span.start) != Some(&b'{') {
+                return Err(PatchError::InvalidJson(
+                    "document root must remain a JSON object".to_owned(),
+                ));
+            }
             if segs.len().saturating_add(val_depth) > MAX_JSON_DEPTH {
                 return Err(PatchError::InvalidJson(format!(
                     "JSON nesting exceeds max depth {MAX_JSON_DEPTH}"

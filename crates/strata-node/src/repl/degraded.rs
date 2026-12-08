@@ -11,6 +11,7 @@ use crate::coord::error::MAX_COORD_JSON_BYTES;
 use crate::coord::{CoordError, PartitionHead, load_head};
 
 use super::error::ReplError;
+use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::replica::ReplicaState;
 use super::rpc::{
     DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
@@ -59,7 +60,7 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
         }
         Err(err) => return Err(ReplError::Coord(err)),
     };
-    if current.epoch != head.epoch || current.owner != node_id {
+    if !is_active_full_same_epoch_owner(&current, head.epoch, node_id) {
         return Err(ReplError::Fenced {
             promised_epoch: current.epoch.max(head.epoch),
         });

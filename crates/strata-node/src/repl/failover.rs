@@ -8,6 +8,7 @@ use strata_substrate::{Env, LogPosition, ObjectPath, ObjectStore, VersionToken};
 use crate::coord::takeover::{ComputedArchiveFence, attempt_takeover_with_fence};
 use crate::coord::{
     ArchiveFenceRef, CoordError, LivenessTracker, PartitionHead, StormGuard, TakeoverOutcome,
+    TierProfile,
 };
 
 use super::degraded::parse_degraded_segment_path;
@@ -41,15 +42,24 @@ pub enum FailoverOutcome {
     },
 }
 
-/// Computes the create-only `A6` [`ArchiveFenceRef`] needed to take over a degraded RF-1 partition
-/// by scanning `partitions/{pid}/degraded/` for the dead survivor's highest uploaded position.
+/// Computes the create-only `A6` [`ArchiveFenceRef`] needed to take over a degraded RF-1
+/// [`TierProfile::Full`] partition by scanning `partitions/{pid}/degraded/` for the dead
+/// survivor's highest uploaded position.
 ///
-/// Returns `Ok(None)` when `head.degraded` is `false`.
+/// Returns `Ok(None)` for multi-replica [`TierProfile::Full`] heads (`!head.degraded`), and
+/// fails closed on non-`Full` (`Object` / `MemoryObject`) profiles until `oblog` `STFN` fencing
+/// is implemented.
 pub async fn compute_archive_fence<S: ObjectStore>(
     store: &S,
     head: &PartitionHead,
 ) -> Result<Option<ArchiveFenceRef>, ReplError> {
     head.validate()?;
+    if head.tier_profile != TierProfile::Full {
+        return Err(ReplError::Coord(CoordError::InvalidTransition(format!(
+            "archive takeover fencing for {:?} tier profile is not yet supported (requires oblog STFN fencing)",
+            head.tier_profile
+        ))));
+    }
     if !head.degraded {
         return Ok(None);
     }

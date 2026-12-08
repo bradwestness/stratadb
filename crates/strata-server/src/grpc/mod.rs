@@ -5,24 +5,27 @@ pub mod admin_service;
 pub mod convert;
 pub mod data_service;
 pub mod peer_service;
+pub mod status;
 
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use strata_node::coord::CoordError;
-use strata_node::doc::{DocError, PartitionDocumentStore, PatchError};
-use strata_node::repl::{ReplError, ReplicaState};
-use strata_proto::ProtoError;
+use strata_node::doc::PartitionDocumentStore;
+use strata_node::repl::ReplicaState;
 use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
 use strata_proto::v1::strata_admin_server::StrataAdminServer;
 use strata_proto::v1::strata_data_server::StrataDataServer;
-use strata_substrate::StoreError;
+use strata_substrate::MonoTime;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tonic::Status;
 use tonic::transport::server::Router;
+
+pub use self::status::{
+    ERROR_DOMAIN, map_coord_error, map_doc_error, map_proto_error, map_repl_error,
+};
 
 use crate::env::ServerEnv;
 
@@ -91,6 +94,7 @@ pub struct ServerContext {
     pub env: Arc<ServerEnv>,
     pub replica: Option<Arc<ReplicaState>>,
     pub store: RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>,
+    pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     force_cancel_tx: watch::Sender<bool>,
@@ -125,6 +129,7 @@ impl ServerContext {
             env,
             replica,
             store: RwLock::new(None),
+            pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,
             force_cancel_tx,
@@ -226,14 +231,74 @@ impl ServerContext {
     }
 
     /// Installs the activated owner [`PartitionDocumentStore`] for serving `StrataData` requests.
-    pub async fn set_owner_store(&self, store: PartitionDocumentStore) {
-        let mut guard = self.store.write().await;
-        *guard = Some(Arc::new(Mutex::new(store)));
+    pub async fn set_owner_store(&self, mut store: PartitionDocumentStore) {
+        self.flush_pending_external_wall(&mut store);
+        let handle = Arc::new(Mutex::new(store));
+        {
+            let mut guard = self.store.write().await;
+            *guard = Some(Arc::clone(&handle));
+        }
+        if let Ok(mut locked) = handle.try_lock() {
+            self.flush_pending_external_wall(&mut locked);
+        }
     }
 
     /// Returns a cloned handle to the active owner [`PartitionDocumentStore`], if this node owns it.
     pub async fn owner_store(&self) -> Option<Arc<Mutex<PartitionDocumentStore>>> {
         self.store.read().await.clone()
+    }
+
+    /// Records a validated external peer wall-clock sample for `H1` drift bounding without
+    /// ever blocking on the data-plane `owner_store` mutex or shutdown.
+    pub(crate) fn record_external_wall(&self, wall_us: u64, now: MonoTime) {
+        if wall_us == 0 {
+            return;
+        }
+        {
+            let mut pending = self
+                .pending_external_wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *pending = Some(match *pending {
+                None => (wall_us, now),
+                Some((prev_wall, prev_now)) if now.0 >= prev_now.0 => {
+                    let current = prev_wall.saturating_add((now.0 - prev_now.0) / 1_000);
+                    if wall_us >= current {
+                        (wall_us, now)
+                    } else {
+                        (prev_wall, prev_now)
+                    }
+                }
+                Some((prev_wall, prev_now)) => {
+                    let projected = wall_us.saturating_add((prev_now.0 - now.0) / 1_000);
+                    if projected >= prev_wall {
+                        (projected, prev_now)
+                    } else {
+                        (prev_wall, prev_now)
+                    }
+                }
+            });
+        }
+        if let Ok(store_guard) = self.store.try_read()
+            && let Some(owner_store) = store_guard.as_ref()
+            && let Ok(mut store) = owner_store.try_lock()
+        {
+            self.flush_pending_external_wall(&mut store);
+        }
+    }
+
+    /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).
+    pub(crate) fn flush_pending_external_wall(&self, store: &mut PartitionDocumentStore) {
+        let sample = {
+            let mut pending = self
+                .pending_external_wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.take()
+        };
+        if let Some((wall_us, now)) = sample {
+            store.observe_external_wall_at(wall_us, now);
+        }
     }
 }
 
@@ -263,104 +328,4 @@ pub fn build_grpc_router(ctx: &Arc<ServerContext>) -> Router {
         .add_service(peer_svc)
         .add_service(data_svc)
         .add_service(admin_svc)
-}
-
-/// Maps wire validation [`ProtoError`]s into canonical gRPC statuses.
-#[must_use]
-pub fn map_proto_error(err: &ProtoError) -> Status {
-    match err {
-        ProtoError::PayloadTooLarge { .. } => Status::resource_exhausted(err.to_string()),
-        ProtoError::MissingField { .. }
-        | ProtoError::InvalidField { .. }
-        | ProtoError::CountOutOfBounds { .. }
-        | ProtoError::Decode(_) => Status::invalid_argument(err.to_string()),
-    }
-}
-
-/// Maps object-store coordination [`CoordError`]s into canonical gRPC statuses.
-#[must_use]
-pub fn map_coord_error(err: &CoordError) -> Status {
-    match err {
-        CoordError::InvalidId { .. } | CoordError::Codec(_) => {
-            Status::invalid_argument(err.to_string())
-        }
-        CoordError::HeadNotFound(_) => Status::not_found(err.to_string()),
-        CoordError::HeadAlreadyExists(_) => Status::already_exists(err.to_string()),
-        CoordError::EpochConflict { .. }
-        | CoordError::InvalidTransition(_)
-        | CoordError::OwnerStillLive { .. } => Status::failed_precondition(err.to_string()),
-        CoordError::StormGuardOpen { .. } | CoordError::AmbiguousWrite(_) => {
-            Status::unavailable(err.to_string())
-        }
-        CoordError::Store(store_err) => map_store_error(store_err),
-        CoordError::Log(log_err) => Status::internal(log_err.to_string()),
-    }
-}
-
-/// Maps replication [`ReplError`]s into canonical gRPC statuses.
-#[must_use]
-pub fn map_repl_error(err: &ReplError) -> Status {
-    match err {
-        ReplError::InvalidRequest(_) => Status::invalid_argument(err.to_string()),
-        ReplError::Fenced { .. }
-        | ReplError::NotOwner { .. }
-        | ReplError::SteppedDown
-        | ReplError::EpochNotActivated { .. } => Status::failed_precondition(err.to_string()),
-        ReplError::QuorumFailed { .. } | ReplError::Transport(_) => {
-            Status::unavailable(err.to_string())
-        }
-        ReplError::Coord(coord_err) => map_coord_error(coord_err),
-        ReplError::Store(store_err) => map_store_error(store_err),
-        ReplError::LogMismatch { .. }
-        | ReplError::MissingLogDevice
-        | ReplError::Log(_)
-        | ReplError::Codec(_) => Status::internal(err.to_string()),
-    }
-}
-
-/// Maps owner document engine [`DocError`]s into canonical gRPC statuses.
-#[must_use]
-pub fn map_doc_error(err: &DocError) -> Status {
-    match err {
-        DocError::InvalidDocument(_)
-        | DocError::InvalidKey(_)
-        | DocError::InvalidKeyBytes(_)
-        | DocError::InvalidRequest(_)
-        | DocError::CrossGroupBatch { .. } => Status::invalid_argument(err.to_string()),
-        DocError::NotFound => Status::not_found(err.to_string()),
-        DocError::VersionMismatch {
-            expected: None,
-            actual: Some(_),
-        }
-        | DocError::IdempotencyConflict { .. } => Status::already_exists(err.to_string()),
-        DocError::VersionMismatch { .. } => Status::failed_precondition(err.to_string()),
-        DocError::Patch(patch_err) => map_patch_error(patch_err),
-        DocError::Repl(repl_err) => map_repl_error(repl_err),
-        DocError::Codec(_) => Status::internal(err.to_string()),
-    }
-}
-
-fn map_patch_error(err: &PatchError) -> Status {
-    match err {
-        PatchError::InvalidPointer(_) | PatchError::InvalidJson(_) => {
-            Status::invalid_argument(err.to_string())
-        }
-        PatchError::PathNotFound(_)
-        | PatchError::ParentNotFound(_)
-        | PatchError::TypeMismatch(_)
-        | PatchError::IndexOutOfBounds { .. } => Status::failed_precondition(err.to_string()),
-        PatchError::DocumentTooLarge { .. } => Status::resource_exhausted(err.to_string()),
-    }
-}
-
-fn map_store_error(err: &StoreError) -> Status {
-    match err {
-        StoreError::NotFound(_) => Status::not_found(err.to_string()),
-        StoreError::AlreadyExists(_) => Status::already_exists(err.to_string()),
-        StoreError::Precondition(_) => Status::failed_precondition(err.to_string()),
-        StoreError::Unavailable(_) | StoreError::Indeterminate(_) => {
-            Status::unavailable(err.to_string())
-        }
-        StoreError::Invalid(_) => Status::invalid_argument(err.to_string()),
-    }
 }

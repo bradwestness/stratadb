@@ -9,6 +9,7 @@ use prost::Message;
 const PROTO_FILES: &[&str] = &[
     "strata/peer/v1/peer.proto",
     "strata/v1/types.proto",
+    "strata/v1/errors.proto",
     "strata/v1/document.proto",
     "strata/v1/feed.proto",
     "strata/v1/admin.proto",

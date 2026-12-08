@@ -54,7 +54,7 @@ async fn lock_owner_store_or_shutdown(
     let store_handle = require_owner_store(ctx).await?;
     let lock_fut = store_handle.lock_owned();
     tokio::pin!(lock_fut);
-    let guard = tokio::select! {
+    let mut guard = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
@@ -64,6 +64,7 @@ async fn lock_owner_store_or_shutdown(
     if ctx.is_shutting_down() {
         return Err(Status::unavailable("server shutting down"));
     }
+    ctx.flush_pending_external_wall(&mut guard);
     Ok(guard)
 }
 

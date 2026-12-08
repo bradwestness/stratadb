@@ -101,6 +101,7 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
             position: 0,
             epoch: 0,
         }),
+        wall_clock_us: 0,
     })
     .expect("zero commit_point valid before first commit");
 
@@ -110,6 +111,7 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
             epoch: 2,
             owner_node_id: "node-a".to_owned(),
             commit_point: None,
+            wall_clock_us: 0,
         }),
         Err(ProtoError::MissingField {
             field: "commit_point"
@@ -124,6 +126,7 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
                 position: 5,
                 epoch: 0,
             }),
+            wall_clock_us: 0,
         }),
         Err(ProtoError::InvalidField {
             field: "commit_point",
@@ -139,6 +142,7 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
                 position: 5,
                 epoch: 3,
             }),
+            wall_clock_us: 0,
         }),
         Err(ProtoError::InvalidField {
             field: "commit_point.epoch",
@@ -151,6 +155,7 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
             peer_v1::HeartbeatAck {
                 promised_epoch: 2,
                 durable_position: 5,
+                wall_clock_us: 0,
             },
         )),
     })
@@ -172,6 +177,15 @@ fn heartbeat_request_and_response_require_valid_commit_point() {
     ));
 }
 
+fn peer_entry(position: u64, epoch: u64, payload: &'static [u8]) -> peer_v1::LogEntry {
+    peer_v1::LogEntry {
+        position,
+        epoch,
+        payload: Bytes::from_static(payload),
+        stle_frame: Bytes::new(),
+    }
+}
+
 #[test]
 fn probe_response_enforces_commit_witness_contiguity_and_tail_invariants() {
     let valid_ok = peer_v1::ProbeOk {
@@ -186,18 +200,7 @@ fn probe_response_enforces_commit_witness_contiguity_and_tail_invariants() {
             position: 10,
             epoch: 4,
         }),
-        entries: vec![
-            peer_v1::LogEntry {
-                position: 2,
-                epoch: 2,
-                payload: Bytes::from_static(b"\x02a"),
-            },
-            peer_v1::LogEntry {
-                position: 3,
-                epoch: 3,
-                payload: Bytes::from_static(b"\x02b"),
-            },
-        ],
+        entries: vec![peer_entry(2, 2, b"\x02a"), peer_entry(3, 3, b"\x02b")],
     };
     validate_probe_response(&peer_v1::ProbeResponse {
         result: Some(peer_v1::probe_response::Result::Ok(valid_ok.clone())),
@@ -264,6 +267,7 @@ fn probe_response_enforces_commit_witness_contiguity_and_tail_invariants() {
         position: 4,
         epoch: 3,
         payload: Bytes::from_static(b"\x02c"),
+        stle_frame: Bytes::new(),
     });
     assert!(matches!(
         validate_probe_response(&peer_v1::ProbeResponse {
@@ -302,6 +306,7 @@ fn append_catchup_target_and_conflict_position_validation() {
             position: 6,
             epoch: 3,
             payload: Bytes::from_static(b"\x02x"),
+            stle_frame: Bytes::new(),
         }],
         leader_commit: 5,
         catchup_target: Some(peer_v1::LogPoint {
@@ -336,6 +341,60 @@ fn append_catchup_target_and_conflict_position_validation() {
             ..
         })
     ));
+
+    // STLE-only AppendRequest entry (empty `payload`, populated `stle_frame`) is valid.
+    let stle_only = peer_v1::AppendRequest {
+        partition_id: "p0".to_owned(),
+        epoch: 3,
+        prev: Some(peer_v1::LogPoint {
+            position: 0,
+            epoch: 0,
+        }),
+        entries: vec![peer_v1::LogEntry {
+            position: 1,
+            epoch: 3,
+            payload: Bytes::new(),
+            stle_frame: Bytes::from(vec![b'x'; 64]),
+        }],
+        leader_commit: 0,
+        catchup_target: None,
+    };
+    validate_append_request(&stle_only).expect("STLE-only append entry must validate");
+
+    // Entry with both `payload` and `stle_frame` empty must fail.
+    let mut both_empty = stle_only.clone();
+    both_empty.entries[0].stle_frame = Bytes::new();
+    assert!(matches!(
+        validate_append_request(&both_empty),
+        Err(ProtoError::InvalidField {
+            field: "entries.payload",
+            ..
+        })
+    ));
+
+    // Combined dual `payload + stle_frame` exceeding MAX_PEER_MESSAGE_BYTES must fail.
+    let mut dual_oversized = stle_only;
+    dual_oversized.entries = vec![
+        peer_v1::LogEntry {
+            position: 1,
+            epoch: 3,
+            payload: Bytes::from(vec![b'a'; 5 * 1024 * 1024]),
+            stle_frame: Bytes::from(vec![b'b'; 5 * 1024 * 1024]),
+        },
+        peer_v1::LogEntry {
+            position: 2,
+            epoch: 3,
+            payload: Bytes::from(vec![b'a'; 5 * 1024 * 1024]),
+            stle_frame: Bytes::from(vec![b'b'; 5 * 1024 * 1024]),
+        },
+    ];
+    assert!(matches!(
+        validate_append_request(&dual_oversized),
+        Err(ProtoError::PayloadTooLarge {
+            field: "entries",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -348,11 +407,13 @@ fn fetch_log_chunk_validation() {
                 position: 1,
                 epoch: 1,
                 payload: Bytes::from_static(b"\x02a"),
+                stle_frame: Bytes::new(),
             },
             peer_v1::LogEntry {
                 position: 2,
                 epoch: 2,
                 payload: Bytes::from_static(b"\x02b"),
+                stle_frame: Bytes::new(),
             },
         ],
         reached_tip: true,
@@ -378,11 +439,13 @@ fn fetch_log_chunk_validation() {
                     position: 1,
                     epoch: 2,
                     payload: Bytes::from_static(b"\x02a"),
+                    stle_frame: Bytes::new(),
                 },
                 peer_v1::LogEntry {
                     position: 2,
                     epoch: 2,
                     payload: Bytes::from_static(b"\x02b"),
+                    stle_frame: Bytes::new(),
                 },
             ],
             reached_tip: false,
@@ -402,6 +465,7 @@ fn fetch_log_chunk_validation() {
                 position: 1,
                 epoch: 3,
                 payload: Bytes::from_static(b"\x02a"),
+                stle_frame: Bytes::new(),
             }],
             reached_tip: false,
         }),

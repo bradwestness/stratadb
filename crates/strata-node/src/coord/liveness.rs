@@ -1,19 +1,19 @@
-//! Object-store node liveness records (`cluster/nodes/{node_id}`), conditional renewal,
-//! peer discovery, and monotonic-clock expiry tracking.
+//! Object-store node liveness records (`cluster/nodes/{node_id}`) and conditional renewal.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bytes::Bytes;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{
-    Clock, Env, MonoTime, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken,
-};
+use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
 use super::error::{
-    CoordError, MAX_COORD_JSON_BYTES, coord_read_range, parse_coord_path, validate_advertise_addr,
-    validate_segment_id,
+    CoordError, MAX_COORD_JSON_BYTES, coord_read_range, map_decode_validation_err,
+    parse_coord_path, validate_advertise_addr, validate_segment_id,
+};
+pub use super::liveness_tracker::{LivenessTracker, ObservedPeer};
+use super::metadata::{
+    MAX_OWNED_LIST_LEN, NodeCapabilities, cap_owned_partition_list, monotonic_timestamp_ms,
 };
 
 /// Default owner liveness expiry window observed by peers (`docs/design.md`: 15 s).
@@ -25,6 +25,54 @@ pub fn liveness_path(node_id: &str) -> Result<ObjectPath, CoordError> {
     parse_coord_path(format!("cluster/nodes/{node_id}"))
 }
 
+/// Reads the previous boot incarnation from `cluster/nodes/{node_id}`, returning `0` when
+/// absent and falling back to best-effort JSON inspection of `incarnation`/`node_epoch` when
+/// the stored object is corrupted so restart incarnation allocation stays strictly monotonic.
+pub async fn read_previous_liveness_incarnation<S: ObjectStore>(
+    store: &S,
+    node_id: &str,
+) -> Result<u64, CoordError> {
+    let path = liveness_path(node_id)?;
+    match store.get(&path, Some(coord_read_range())).await {
+        Ok(obj) => match LivenessRecord::from_json_bytes(&obj.bytes) {
+            Ok(record) => Ok(record.incarnation),
+            Err(CoordError::Codec(_)) => Ok(inspect_corrupt_liveness_hints(&obj.bytes)
+                .incarnation
+                .unwrap_or(0)),
+            Err(err) => Err(err),
+        },
+        Err(StoreError::NotFound(_)) => Ok(0),
+        Err(err) => Err(CoordError::Store(err)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CorruptLivenessHints {
+    incarnation: Option<u64>,
+    renewed_at_ms: Option<u64>,
+}
+
+fn inspect_corrupt_liveness_hints(bytes: &[u8]) -> CorruptLivenessHints {
+    if bytes.len() > MAX_COORD_JSON_BYTES {
+        return CorruptLivenessHints::default();
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return CorruptLivenessHints::default();
+    };
+    let incarnation = map
+        .get("incarnation")
+        .and_then(serde_json::Value::as_u64)
+        .into_iter()
+        .chain(map.get("node_epoch").and_then(serde_json::Value::as_u64))
+        .max();
+    let renewed_at_ms = map.get("renewed_at_ms").and_then(serde_json::Value::as_u64);
+    CorruptLivenessHints {
+        incarnation,
+        renewed_at_ms,
+    }
+}
+
 /// Prefix listing all node liveness records (`cluster/nodes`).
 pub(crate) fn liveness_prefix() -> Result<ObjectPath, CoordError> {
     parse_coord_path("cluster/nodes".to_owned())
@@ -32,20 +80,37 @@ pub(crate) fn liveness_prefix() -> Result<ObjectPath, CoordError> {
 
 /// Node heartbeat record stored at `cluster/nodes/{node_id}`.
 ///
-/// `heartbeat_seq` strictly increments on every renewal so every conditional CAS write
-/// produces distinct bytes and a fresh [`VersionToken`] (`OS3`).
+/// `heartbeat_seq` and `renewed_at_ms` strictly increment on every renewal so every conditional
+/// CAS write produces distinct bytes and a fresh [`VersionToken`] (`OS3`). Unknown JSON fields
+/// are ignored on deserialize for rolling-upgrade forward compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LivenessRecord {
     pub node_id: String,
     pub zone: String,
     pub advertise_addr: String,
+    #[serde(alias = "node_epoch")]
     pub incarnation: u64,
     pub heartbeat_seq: u64,
     /// Per-attempt deterministic nonce to disambiguate `StoreError::Indeterminate` writes.
     pub write_nonce: u64,
     /// Informational wall-clock timestamp only (never used for expiry decisions).
     pub wall_us: u64,
+    /// Monotonic millisecond renewal timestamp (`max(prev + 1, wall_ms)`).
+    #[serde(default)]
+    pub renewed_at_ms: u64,
+    /// Node storage & tier-profile capabilities for placement decisions.
+    #[serde(default)]
+    pub capabilities: NodeCapabilities,
+    /// Degraded RF-1 partitions owned by this node (capped at [`MAX_OWNED_LIST_LEN`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_owned: Vec<String>,
+    #[serde(default)]
+    pub degraded_owned_truncated: bool,
+    /// `object` / `memory-object` partitions owned by this node (capped at [`MAX_OWNED_LIST_LEN`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oblog_owned: Vec<String>,
+    #[serde(default)]
+    pub oblog_owned_truncated: bool,
 }
 
 impl LivenessRecord {
@@ -71,11 +136,11 @@ impl LivenessRecord {
         }
         let rec: Self = serde_json::from_slice(bytes)
             .map_err(|e| CoordError::Codec(format!("decode liveness record: {e}")))?;
-        rec.validate()?;
+        rec.validate().map_err(map_decode_validation_err)?;
         Ok(rec)
     }
 
-    /// Validates identifier, endpoint address, and sequence invariants.
+    /// Validates identifier, endpoint address, capabilities, owned-list bounds, and sequence invariants.
     pub fn validate(&self) -> Result<(), CoordError> {
         validate_segment_id(&self.node_id)?;
         validate_segment_id(&self.zone)?;
@@ -84,6 +149,20 @@ impl LivenessRecord {
             return Err(CoordError::Codec(
                 "liveness heartbeat_seq must be >= 1".to_owned(),
             ));
+        }
+        self.capabilities.validate()?;
+        if self.degraded_owned.len() > MAX_OWNED_LIST_LEN {
+            return Err(CoordError::Codec(format!(
+                "degraded_owned exceeds bound {MAX_OWNED_LIST_LEN}"
+            )));
+        }
+        if self.oblog_owned.len() > MAX_OWNED_LIST_LEN {
+            return Err(CoordError::Codec(format!(
+                "oblog_owned exceeds bound {MAX_OWNED_LIST_LEN}"
+            )));
+        }
+        for pid in self.degraded_owned.iter().chain(&self.oblog_owned) {
+            validate_segment_id(pid)?;
         }
         Ok(())
     }
@@ -97,6 +176,12 @@ pub struct LivenessRenewer {
     advertise_addr: String,
     incarnation: u64,
     heartbeat_seq: u64,
+    last_renewed_at_ms: u64,
+    capabilities: NodeCapabilities,
+    degraded_owned: Vec<String>,
+    degraded_owned_truncated: bool,
+    oblog_owned: Vec<String>,
+    oblog_owned_truncated: bool,
     last_token: Option<VersionToken>,
 }
 
@@ -120,8 +205,35 @@ impl LivenessRenewer {
             advertise_addr,
             incarnation,
             heartbeat_seq: 0,
+            last_renewed_at_ms: 0,
+            capabilities: NodeCapabilities::default(),
+            degraded_owned: Vec::new(),
+            degraded_owned_truncated: false,
+            oblog_owned: Vec::new(),
+            oblog_owned_truncated: false,
             last_token: None,
         })
+    }
+
+    /// Updates advertised node capabilities included in subsequent liveness renewals.
+    pub fn set_capabilities(&mut self, capabilities: NodeCapabilities) -> Result<(), CoordError> {
+        capabilities.validate()?;
+        self.capabilities = capabilities;
+        Ok(())
+    }
+
+    /// Updates the capped list of degraded RF-1 partitions owned by this node.
+    pub fn set_degraded_owned(&mut self, ids: impl IntoIterator<Item = String>) {
+        let (list, truncated) = cap_owned_partition_list(ids);
+        self.degraded_owned = list;
+        self.degraded_owned_truncated = truncated;
+    }
+
+    /// Updates the capped list of `object`/`memory-object` partitions owned by this node.
+    pub fn set_oblog_owned(&mut self, ids: impl IntoIterator<Item = String>) {
+        let (list, truncated) = cap_owned_partition_list(ids);
+        self.oblog_owned = list;
+        self.oblog_owned_truncated = truncated;
     }
 
     /// Returns the last confirmed [`VersionToken`] of this node's liveness record.
@@ -149,6 +261,7 @@ impl LivenessRenewer {
                 .checked_add(1)
                 .ok_or_else(|| CoordError::Codec("heartbeat_seq overflow".to_owned()))?;
             let write_nonce = env.with_rng(RngCore::next_u64);
+            let renewed_at_ms = monotonic_timestamp_ms(self.last_renewed_at_ms, wall_us);
             let record = LivenessRecord {
                 node_id: self.node_id.clone(),
                 zone: self.zone.clone(),
@@ -157,6 +270,12 @@ impl LivenessRenewer {
                 heartbeat_seq: next_seq,
                 write_nonce,
                 wall_us,
+                renewed_at_ms,
+                capabilities: self.capabilities.clone(),
+                degraded_owned: self.degraded_owned.clone(),
+                degraded_owned_truncated: self.degraded_owned_truncated,
+                oblog_owned: self.oblog_owned.clone(),
+                oblog_owned_truncated: self.oblog_owned_truncated,
             };
             let body = record.to_json_bytes()?;
             let mode = match &self.last_token {
@@ -167,6 +286,7 @@ impl LivenessRenewer {
             match store.put(&path, body, mode).await {
                 Ok(stored) => {
                     self.heartbeat_seq = next_seq;
+                    self.last_renewed_at_ms = renewed_at_ms;
                     self.last_token = Some(stored.token.clone());
                     return Ok(stored.token);
                 }
@@ -193,13 +313,24 @@ impl LivenessRenewer {
     ) -> Result<(), CoordError> {
         match store.get(path, Some(coord_read_range())).await {
             Ok(obj) => {
-                let existing = LivenessRecord::from_json_bytes(&obj.bytes)?;
-                self.check_existing_ownership(&existing)?;
-                if existing.incarnation == self.incarnation {
-                    self.heartbeat_seq = self.heartbeat_seq.max(existing.heartbeat_seq);
+                let decoded = LivenessRecord::from_json_bytes(&obj.bytes).and_then(|existing| {
+                    self.check_existing_ownership(&existing).map(|()| existing)
+                });
+                match decoded {
+                    Ok(existing) => {
+                        if existing.incarnation == self.incarnation {
+                            self.heartbeat_seq = self.heartbeat_seq.max(existing.heartbeat_seq);
+                        }
+                        self.last_renewed_at_ms =
+                            self.last_renewed_at_ms.max(existing.renewed_at_ms);
+                        self.last_token = Some(obj.token);
+                        Ok(())
+                    }
+                    Err(CoordError::Codec(_)) if self.heartbeat_seq == 0 => {
+                        self.recover_corrupt_boot_object(&obj.bytes, obj.token)
+                    }
+                    Err(err) => Err(err),
                 }
-                self.last_token = Some(obj.token);
-                Ok(())
             }
             Err(StoreError::NotFound(_)) => {
                 self.last_token = None;
@@ -207,6 +338,27 @@ impl LivenessRenewer {
             }
             Err(err) => Err(CoordError::Store(err)),
         }
+    }
+
+    fn recover_corrupt_boot_object(
+        &mut self,
+        bytes: &[u8],
+        token: VersionToken,
+    ) -> Result<(), CoordError> {
+        let hints = inspect_corrupt_liveness_hints(bytes);
+        if let Some(existing_incarnation) = hints.incarnation
+            && existing_incarnation > self.incarnation
+        {
+            return Err(CoordError::InvalidTransition(format!(
+                "liveness incarnation {} for {:?} superseded by incarnation {}",
+                self.incarnation, self.node_id, existing_incarnation
+            )));
+        }
+        if let Some(renewed_at_ms) = hints.renewed_at_ms {
+            self.last_renewed_at_ms = self.last_renewed_at_ms.max(renewed_at_ms);
+        }
+        self.last_token = Some(token);
+        Ok(())
     }
 
     async fn resolve_indeterminate<S: ObjectStore>(
@@ -224,12 +376,14 @@ impl LivenessRenewer {
         self.check_existing_ownership(&current)?;
         if current == *attempted {
             self.heartbeat_seq = attempted.heartbeat_seq;
+            self.last_renewed_at_ms = attempted.renewed_at_ms;
             self.last_token = Some(obj.token.clone());
             return Ok(obj.token);
         }
         if current.incarnation == self.incarnation {
             self.heartbeat_seq = self.heartbeat_seq.max(current.heartbeat_seq);
         }
+        self.last_renewed_at_ms = self.last_renewed_at_ms.max(current.renewed_at_ms);
         self.last_token = Some(obj.token);
         Err(CoordError::AmbiguousWrite(msg))
     }
@@ -248,199 +402,5 @@ impl LivenessRenewer {
             )));
         }
         Ok(())
-    }
-}
-
-/// Snapshot of a peer's observed liveness state tracked purely on the observer's monotonic clock.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObservedPeer {
-    pub record: LivenessRecord,
-    pub token: VersionToken,
-    pub unchanged_since: MonoTime,
-}
-
-/// Monotonic-clock peer liveness observer immune to wall-clock jumps (`Skew` profile).
-#[derive(Clone, Debug)]
-pub struct LivenessTracker {
-    expiry_window_ns: u64,
-    peers: BTreeMap<String, ObservedPeer>,
-}
-
-impl Default for LivenessTracker {
-    fn default() -> Self {
-        Self::new(DEFAULT_LIVENESS_EXPIRY)
-    }
-}
-
-impl LivenessTracker {
-    /// Creates a tracker declaring peers expired once unchanged for at least `expiry_window`.
-    #[must_use]
-    pub fn new(expiry_window: Duration) -> Self {
-        let expiry_window_ns = u64::try_from(expiry_window.as_nanos()).unwrap_or(u64::MAX);
-        Self {
-            expiry_window_ns,
-            peers: BTreeMap::new(),
-        }
-    }
-
-    /// Records a freshly read `(record, token)` observed at monotonic time `now`.
-    ///
-    /// Ignores regressed `(incarnation, heartbeat_seq)` observations so stale or zombie
-    /// records cannot reset `unchanged_since` or clobber newer metadata.
-    pub fn observe(&mut self, record: LivenessRecord, token: VersionToken, now: MonoTime) {
-        if let Some(prev) = self.peers.get(&record.node_id) {
-            let incoming_ver = (record.incarnation, record.heartbeat_seq);
-            let prev_ver = (prev.record.incarnation, prev.record.heartbeat_seq);
-            if incoming_ver < prev_ver {
-                return;
-            }
-            let changed = incoming_ver > prev_ver || (prev.token != token && prev.record != record);
-            let unchanged_since = if changed { now } else { prev.unchanged_since };
-            self.peers.insert(
-                record.node_id.clone(),
-                ObservedPeer {
-                    record,
-                    token,
-                    unchanged_since,
-                },
-            );
-            return;
-        }
-        self.peers.insert(
-            record.node_id.clone(),
-            ObservedPeer {
-                record,
-                token,
-                unchanged_since: now,
-            },
-        );
-    }
-
-    /// Returns the last observed state for `node_id` (even if currently expired), if any.
-    #[must_use]
-    pub fn peer(&self, node_id: &str) -> Option<&ObservedPeer> {
-        self.peers.get(node_id)
-    }
-
-    /// Removes a node whose liveness object was deleted or not found.
-    pub fn mark_missing(&mut self, node_id: &str) {
-        self.peers.remove(node_id);
-    }
-
-    /// Returns `true` if `node_id` is missing or its liveness record has remained unchanged
-    /// for at least `expiry_window` on the observer's monotonic clock.
-    #[must_use]
-    pub fn is_expired(&self, node_id: &str, now: MonoTime) -> bool {
-        let Some(peer) = self.peers.get(node_id) else {
-            return true;
-        };
-        now.0.saturating_sub(peer.unchanged_since.0) >= self.expiry_window_ns
-    }
-
-    /// Returns all currently non-expired peers in deterministic `node_id` order.
-    #[must_use]
-    pub fn live_peers(&self, now: MonoTime) -> BTreeMap<String, LivenessRecord> {
-        self.peers
-            .iter()
-            .filter(|(id, _)| !self.is_expired(id, now))
-            .map(|(id, peer)| (id.clone(), peer.record.clone()))
-            .collect()
-    }
-
-    /// Polls `cluster/nodes/*` from `store` and updates monotonic observations using `clock`.
-    ///
-    /// Samples `check_time` before listing (so a VM pause during RPC cannot falsely expire
-    /// unchanged peers) and stamps each newly downloaded record with `clock.now()` after
-    /// `store.get` completes (so fresh observations are never backdated). Individual corrupt,
-    /// oversized, or mismatched peer records are skipped instead of aborting cluster discovery.
-    pub async fn poll_all<S: ObjectStore, C: Clock>(
-        &mut self,
-        store: &S,
-        clock: &C,
-    ) -> Result<BTreeMap<String, LivenessRecord>, CoordError> {
-        let prefix = liveness_prefix()?;
-        let check_time = clock.now();
-        let metas = store.list(Some(&prefix), None).await?;
-        let mut seen = BTreeSet::new();
-        for meta in metas {
-            let Some(node_id) = meta.path.as_str().strip_prefix("cluster/nodes/") else {
-                continue;
-            };
-            if validate_segment_id(node_id).is_err() {
-                continue;
-            }
-            if meta.size > MAX_COORD_JSON_BYTES as u64 {
-                self.mark_missing(node_id);
-                continue;
-            }
-            // Fast path: if token is unchanged from last poll, skip downloading the body.
-            if let Some(prev) = self.peers.get(node_id)
-                && prev.token == meta.token
-            {
-                seen.insert(node_id.to_owned());
-                continue;
-            }
-            match store.get(&meta.path, Some(coord_read_range())).await {
-                Ok(obj) => match LivenessRecord::from_json_bytes(&obj.bytes) {
-                    Ok(record) if record.node_id == node_id => {
-                        let observed_at = clock.now();
-                        seen.insert(node_id.to_owned());
-                        self.observe(record, obj.token, observed_at);
-                    }
-                    Ok(_) | Err(CoordError::Codec(_) | CoordError::InvalidId { .. }) => {
-                        self.mark_missing(node_id);
-                    }
-                    Err(err) => return Err(err),
-                },
-                Err(StoreError::NotFound(_)) => {
-                    self.mark_missing(node_id);
-                }
-                Err(err) => return Err(CoordError::Store(err)),
-            }
-        }
-        // Drop entries that disappeared from the bucket listing.
-        self.peers.retain(|id, _| seen.contains(id));
-        Ok(self.live_peers(check_time))
-    }
-
-    /// Polls a single node's liveness record directly (`head` fast-path + bounded `get` on change).
-    pub async fn poll_node<S: ObjectStore, C: Clock>(
-        &mut self,
-        store: &S,
-        node_id: &str,
-        clock: &C,
-    ) -> Result<bool, CoordError> {
-        let path = liveness_path(node_id)?;
-        let check_time = clock.now();
-        match store.head(&path).await {
-            Ok(meta) => {
-                if meta.size > MAX_COORD_JSON_BYTES as u64 {
-                    return Err(CoordError::Codec(format!(
-                        "liveness record for {node_id:?} exceeds {MAX_COORD_JSON_BYTES} bytes"
-                    )));
-                }
-                if let Some(prev) = self.peers.get(node_id)
-                    && prev.token == meta.token
-                {
-                    return Ok(!self.is_expired(node_id, check_time));
-                }
-                let obj = store.get(&path, Some(coord_read_range())).await?;
-                let record = LivenessRecord::from_json_bytes(&obj.bytes)?;
-                if record.node_id != node_id {
-                    return Err(CoordError::Codec(format!(
-                        "liveness record node_id {:?} does not match path {node_id:?}",
-                        record.node_id
-                    )));
-                }
-                let observed_at = clock.now();
-                self.observe(record, obj.token, observed_at);
-                Ok(!self.is_expired(node_id, check_time))
-            }
-            Err(StoreError::NotFound(_)) => {
-                self.mark_missing(node_id);
-                Ok(false)
-            }
-            Err(err) => Err(CoordError::Store(err)),
-        }
     }
 }

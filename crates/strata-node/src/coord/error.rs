@@ -110,3 +110,14 @@ pub(crate) fn validate_advertise_addr(addr: &str) -> Result<(), CoordError> {
 pub(crate) fn parse_coord_path(raw: String) -> Result<ObjectPath, CoordError> {
     ObjectPath::parse(raw).map_err(|e| CoordError::Codec(format!("invalid object path: {e}")))
 }
+
+/// Maps identifier validation failures inside decoded persisted JSON to [`CoordError::Codec`]
+/// so storage corruption is never misclassified as a caller-supplied [`CoordError::InvalidId`].
+pub(crate) fn map_decode_validation_err(err: CoordError) -> CoordError {
+    match err {
+        CoordError::InvalidId { value, reason } => CoordError::Codec(format!(
+            "corrupt coordination record identifier {value:?}: {reason}"
+        )),
+        other => other,
+    }
+}

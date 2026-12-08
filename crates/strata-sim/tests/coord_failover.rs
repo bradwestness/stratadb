@@ -170,7 +170,7 @@ async fn head_record_lifecycle_and_bounded_owner_history() {
     assert_eq!(loaded.epoch, Epoch(83));
     assert_eq!(loaded.owner_history.len(), MAX_OWNER_HISTORY);
     assert_eq!(
-        loaded.owner_history.get(&83).map(String::as_str),
+        loaded.owner_history.get(&83).map(|e| e.node_id.as_str()),
         Some("n3")
     );
 }

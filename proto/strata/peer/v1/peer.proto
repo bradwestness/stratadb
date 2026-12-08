@@ -8,11 +8,15 @@ message LogPoint {
   uint64 epoch = 2;
 }
 
-// One replicated partition log entry carrying compact LogRecord bytes.
+// One replicated partition log entry carrying compact LogRecord bytes in `payload`
+// or a canonical zero-re-encode binary STLE frame in `stle_frame` (specs/formats.md §3.1).
 message LogEntry {
   uint64 position = 1;
   uint64 epoch = 2;
   bytes payload = 3;
+  // Optional canonical zero-re-encode binary STLE frame (specs/formats.md §3.1).
+  // When present on AppendRequest, `payload` may be omitted to avoid duplicating entry bytes.
+  bytes stle_frame = 4;
 }
 
 // Request from partition owner to a replica to match prev, optionally truncate a
@@ -103,12 +107,19 @@ message ReadIndexResponse {
   }
 }
 
+// Read mode for FetchLog; 0 = FETCH_MODE_COMMITTED fails closed so unset serves committed only.
+enum FetchMode {
+  FETCH_MODE_COMMITTED = 0;
+  FETCH_MODE_ALL = 1;
+}
+
 // Pull-based log fetch request for learner catch-up and peer feed tailing.
 message FetchLogRequest {
   string partition_id = 1;
   uint64 min_epoch = 2;
   uint64 from_position = 3;
   uint64 max_entries = 4;
+  FetchMode mode = 5;
 }
 
 // One streamed chunk of durable committed log entries returned by FetchLog.
@@ -129,12 +140,16 @@ message HeartbeatRequest {
   string owner_node_id = 3;
   // Owner's committed (position, epoch) coordinate, or (0, 0) when nothing is committed yet.
   LogPoint commit_point = 4;
+  // Sender wall-clock timestamp in microseconds for peer-bounded HLC tracking (H1).
+  uint64 wall_clock_us = 5;
 }
 
 // Replica acknowledged the heartbeat at promised_epoch.
 message HeartbeatAck {
   uint64 promised_epoch = 1;
   uint64 durable_position = 2;
+  // Responder wall-clock timestamp in microseconds for peer-bounded HLC tracking (H1).
+  uint64 wall_clock_us = 3;
 }
 
 // Reply from a replica to a HeartbeatRequest.
@@ -144,6 +159,25 @@ message HeartbeatResponse {
     PeerFenced fenced = 2;
   }
 }
+
+// Advisory reason prompting a peer to re-read a partition's head.json immediately.
+enum HeadChangeReason {
+  HEAD_CHANGE_REASON_UNSPECIFIED = 0;
+  HEAD_CHANGE_REASON_TAKEOVER = 1;
+  HEAD_CHANGE_REASON_HANDOFF = 2;
+  HEAD_CHANGE_REASON_SPLIT = 3;
+  HEAD_CHANGE_REASON_PROFILE = 4;
+}
+
+// Advisory hint informing a peer that a partition head changed (receiver always re-reads head.json).
+message HeadChangedRequest {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  HeadChangeReason reason = 3;
+}
+
+// Acknowledgement of a HeadChanged hint.
+message HeadChangedResponse {}
 
 // Node-to-node partition replication, epoch recovery, read-index, and log-fetch service.
 service PeerReplication {
@@ -164,4 +198,7 @@ service PeerReplication {
 
   // Checks peer health and advances replica commit_index only on an exact commit_point match (I3).
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Advisory hint prompting a peer to re-read head.json without waiting for periodic refresh.
+  rpc HeadChanged(HeadChangedRequest) returns (HeadChangedResponse);
 }

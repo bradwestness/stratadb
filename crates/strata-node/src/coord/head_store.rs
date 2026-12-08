@@ -1,9 +1,12 @@
-//! Conditional object-store CAS operations for partition head records (`OS1`/`OS2`/`OS3`/`OS10`).
+//! Conditional object-store CAS operations for partition head records and `A6` archive fences
+//! (`OS1`/`OS2`/`OS3`/`OS10`).
 
-use strata_substrate::{ObjectStore, PutMode, StoreError, VersionToken};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
-use super::error::{CoordError, coord_read_range};
-use super::head::{PartitionHead, head_path};
+use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
+use super::head::{ArchiveFenceRef, PartitionHead, archive_fence_path, head_path};
 
 /// Result of a conditional CAS update on a partition head record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,4 +117,83 @@ pub async fn cas_update_head<S: ObjectStore>(
         },
         Err(err) => Err(CoordError::Store(err)),
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArchiveFenceRecord {
+    survivor_node: String,
+    next_seq: u64,
+    fenced_by: String,
+    epoch: u64,
+}
+
+/// Places a create-only archive fence object for a dead degraded RF-1 survivor (`A6`).
+pub async fn place_archive_fence<S: ObjectStore>(
+    store: &S,
+    partition_id: &str,
+    fence: &ArchiveFenceRef,
+    claimed_by: &str,
+    new_epoch: Epoch,
+) -> Result<(), CoordError> {
+    validate_segment_id(claimed_by)?;
+    let path = archive_fence_path(
+        partition_id,
+        &fence.survivor_node,
+        new_epoch,
+        fence.next_seq,
+    )?;
+    let record = ArchiveFenceRecord {
+        survivor_node: fence.survivor_node.clone(),
+        next_seq: fence.next_seq,
+        fenced_by: claimed_by.to_owned(),
+        epoch: new_epoch.0,
+    };
+    let encoded = serde_json::to_vec(&record)
+        .map_err(|e| CoordError::Codec(format!("encode archive fence: {e}")))?;
+    if encoded.len() > MAX_COORD_JSON_BYTES {
+        return Err(CoordError::Codec(format!(
+            "archive fence exceeds {MAX_COORD_JSON_BYTES} bytes"
+        )));
+    }
+    let body = Bytes::from(encoded);
+    match store.put(&path, body, PutMode::Create).await {
+        Ok(_) => Ok(()),
+        Err(StoreError::AlreadyExists(_)) => {
+            verify_existing_archive_fence(store, &path, fence, new_epoch).await
+        }
+        Err(StoreError::Indeterminate(msg)) => {
+            match verify_existing_archive_fence(store, &path, fence, new_epoch).await {
+                Ok(()) => Ok(()),
+                Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+                Err(_) => Err(CoordError::AmbiguousWrite(msg)),
+            }
+        }
+        Err(err) => Err(CoordError::Store(err)),
+    }
+}
+
+async fn verify_existing_archive_fence<S: ObjectStore>(
+    store: &S,
+    path: &ObjectPath,
+    fence: &ArchiveFenceRef,
+    new_epoch: Epoch,
+) -> Result<(), CoordError> {
+    let obj = store.get(path, Some(coord_read_range())).await?;
+    if obj.bytes.len() > MAX_COORD_JSON_BYTES {
+        return Err(CoordError::Codec(format!(
+            "archive fence {path} exceeds {MAX_COORD_JSON_BYTES} bytes"
+        )));
+    }
+    let existing: ArchiveFenceRecord = serde_json::from_slice(&obj.bytes)
+        .map_err(|e| CoordError::Codec(format!("decode archive fence {path}: {e}")))?;
+    if existing.survivor_node != fence.survivor_node
+        || existing.next_seq != fence.next_seq
+        || existing.epoch < new_epoch.0
+    {
+        return Err(CoordError::Codec(format!(
+            "existing archive fence {path} mismatches expected ({}, seq={}, epoch>={})",
+            fence.survivor_node, fence.next_seq, new_epoch.0
+        )));
+    }
+    Ok(())
 }

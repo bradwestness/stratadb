@@ -4,21 +4,20 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
-use bytes::Bytes;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    Clock, Env, Epoch, LogDevice, ObjectPath, ObjectStore, PutMode, ReplicaMeta, StoreError,
-    VersionToken,
+    Clock, Env, Epoch, LogDevice, ObjectStore, ReplicaMeta, StoreError, VersionToken,
 };
 
-use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
+use super::error::{CoordError, validate_segment_id};
 use super::head::{
-    ArchiveFenceRef, HeadCasOutcome, PartitionHead, archive_fence_path, cas_update_head, load_head,
+    ArchiveFenceRef, HeadCasOutcome, PartitionHead, cas_update_head, load_head,
     validate_takeover_fence,
 };
+pub use super::head_store::place_archive_fence;
 use super::liveness::{LivenessRecord, LivenessTracker};
 use super::storm_guard::StormGuard;
 
@@ -161,14 +160,6 @@ pub async fn fence_local_promised_epoch<E: Env>(
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct ArchiveFenceRecord {
-    survivor_node: String,
-    next_seq: u64,
-    fenced_by: String,
-    epoch: u64,
-}
-
 /// Result of computing an optional post-stagger `A6` archive fence for a reloaded partition head.
 pub(crate) enum ComputedArchiveFence {
     /// Fence computation succeeded (or no fence is needed because `!head.degraded`).
@@ -180,77 +171,6 @@ pub(crate) enum ComputedArchiveFence {
 enum PrecheckFence {
     Deferred,
     Static(Option<ArchiveFenceRef>),
-}
-
-/// Places a create-only archive fence object for a dead degraded RF-1 survivor (`A6`).
-pub async fn place_archive_fence<S: ObjectStore>(
-    store: &S,
-    partition_id: &str,
-    fence: &ArchiveFenceRef,
-    claimed_by: &str,
-    new_epoch: Epoch,
-) -> Result<(), CoordError> {
-    validate_segment_id(claimed_by)?;
-    let path = archive_fence_path(
-        partition_id,
-        &fence.survivor_node,
-        new_epoch,
-        fence.next_seq,
-    )?;
-    let record = ArchiveFenceRecord {
-        survivor_node: fence.survivor_node.clone(),
-        next_seq: fence.next_seq,
-        fenced_by: claimed_by.to_owned(),
-        epoch: new_epoch.0,
-    };
-    let encoded = serde_json::to_vec(&record)
-        .map_err(|e| CoordError::Codec(format!("encode archive fence: {e}")))?;
-    if encoded.len() > MAX_COORD_JSON_BYTES {
-        return Err(CoordError::Codec(format!(
-            "archive fence exceeds {MAX_COORD_JSON_BYTES} bytes"
-        )));
-    }
-    let body = Bytes::from(encoded);
-    match store.put(&path, body, PutMode::Create).await {
-        Ok(_) => Ok(()),
-        Err(StoreError::AlreadyExists(_)) => {
-            verify_existing_archive_fence(store, &path, fence, new_epoch).await
-        }
-        Err(StoreError::Indeterminate(msg)) => {
-            match verify_existing_archive_fence(store, &path, fence, new_epoch).await {
-                Ok(()) => Ok(()),
-                Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-                Err(_) => Err(CoordError::AmbiguousWrite(msg)),
-            }
-        }
-        Err(err) => Err(CoordError::Store(err)),
-    }
-}
-
-async fn verify_existing_archive_fence<S: ObjectStore>(
-    store: &S,
-    path: &ObjectPath,
-    fence: &ArchiveFenceRef,
-    new_epoch: Epoch,
-) -> Result<(), CoordError> {
-    let obj = store.get(path, Some(coord_read_range())).await?;
-    if obj.bytes.len() > MAX_COORD_JSON_BYTES {
-        return Err(CoordError::Codec(format!(
-            "archive fence {path} exceeds {MAX_COORD_JSON_BYTES} bytes"
-        )));
-    }
-    let existing: ArchiveFenceRecord = serde_json::from_slice(&obj.bytes)
-        .map_err(|e| CoordError::Codec(format!("decode archive fence {path}: {e}")))?;
-    if existing.survivor_node != fence.survivor_node
-        || existing.next_seq != fence.next_seq
-        || existing.epoch < new_epoch.0
-    {
-        return Err(CoordError::Codec(format!(
-            "existing archive fence {path} mismatches expected ({}, seq={}, epoch>={})",
-            fence.survivor_node, fence.next_seq, new_epoch.0
-        )));
-    }
-    Ok(())
 }
 
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`.
@@ -334,7 +254,7 @@ where
     storm_guard.check_allowed(clock.now())?;
 
     let (initial_head, initial_token) =
-        load_head_guarded(store, partition_id, storm_guard, clock).await?;
+        load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
     if initial_head.owner == self_node_id {
         storm_guard.record_store_success(clock.now());
         return Ok(TakeoverOutcome::AlreadyOwner {
@@ -364,18 +284,18 @@ where
     }
 
     storm_guard.check_allowed(clock.now())?;
-    let (head, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
-    if head.owner == self_node_id {
-        storm_guard.record_store_success(clock.now());
-        return Ok(TakeoverOutcome::AlreadyOwner { head, token });
-    }
-    if head.epoch > initial_head.epoch {
-        storm_guard.record_store_success(clock.now());
-        return Ok(TakeoverOutcome::AlreadyTakenOver {
-            current: head,
-            token,
-        });
-    }
+    let (head, token) = load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
+    let (head, token) = match check_owner_or_epoch_advanced(
+        head,
+        token,
+        self_node_id,
+        initial_head.epoch,
+        storm_guard,
+        clock,
+    ) {
+        ControlFlow::Continue(pair) => pair,
+        ControlFlow::Break(outcome) => return Ok(outcome),
+    };
     ensure_owner_expired(store, &head.owner, tracker, storm_guard, clock).await?;
 
     let archive_fence = match compute_fence(head.clone()).await {
@@ -438,33 +358,57 @@ async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> Result<TakeoverOutcome, CoordError> {
-    let (current, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
-    if current.owner == self_node_id {
+    let (current, token) =
+        load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
+    match check_owner_or_epoch_advanced(
+        current,
+        token,
+        self_node_id,
+        prior_epoch,
+        storm_guard,
+        clock,
+    ) {
+        ControlFlow::Break(outcome) => Ok(outcome),
+        ControlFlow::Continue((current, _)) => Err(CoordError::Codec(format!(
+            "higher-epoch archive evidence observed for {partition_id:?} while head remains at epoch {}",
+            current.epoch.0
+        ))),
+    }
+}
+
+fn check_owner_or_epoch_advanced<C: Clock>(
+    head: PartitionHead,
+    token: VersionToken,
+    self_node_id: &str,
+    prior_epoch: Epoch,
+    storm_guard: &mut StormGuard,
+    clock: &C,
+) -> ControlFlow<TakeoverOutcome, (PartitionHead, VersionToken)> {
+    if head.owner == self_node_id {
         storm_guard.record_store_success(clock.now());
-        return Ok(TakeoverOutcome::AlreadyOwner {
-            head: current,
+        return ControlFlow::Break(TakeoverOutcome::AlreadyOwner { head, token });
+    }
+    if head.epoch > prior_epoch {
+        storm_guard.record_store_success(clock.now());
+        return ControlFlow::Break(TakeoverOutcome::AlreadyTakenOver {
+            current: head,
             token,
         });
     }
-    if current.epoch > prior_epoch {
-        storm_guard.record_store_success(clock.now());
-        return Ok(TakeoverOutcome::AlreadyTakenOver { current, token });
-    }
-    Err(CoordError::Codec(format!(
-        "higher-epoch archive evidence observed for {partition_id:?} while head remains at epoch {}",
-        current.epoch.0
-    )))
+    ControlFlow::Continue((head, token))
 }
 
-async fn load_head_guarded<S: ObjectStore, C: Clock>(
+async fn load_active_head_guarded<S: ObjectStore, C: Clock>(
     store: &S,
     partition_id: &str,
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> Result<(PartitionHead, VersionToken), CoordError> {
-    load_head(store, partition_id).await.inspect_err(|err| {
+    let (head, token) = load_head(store, partition_id).await.inspect_err(|err| {
         record_if_store_outage(err, storm_guard, clock);
-    })
+    })?;
+    head.require_active_state()?;
+    Ok((head, token))
 }
 
 async fn ensure_owner_expired<S: ObjectStore, C: Clock>(

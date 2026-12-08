@@ -1,0 +1,100 @@
+//! Committed log replay into [`PartitionDocumentStore`]'s memtable, idempotency table,
+//! and bounded HLC floor.
+
+use strata_substrate::LogPosition;
+
+use crate::repl::LogRecord;
+
+use super::error::DocError;
+use super::record::{CommittedMutation, DocLogRecord};
+use super::store::PartitionDocumentStore;
+use super::types::{DocumentVersion, StoredDocument};
+
+const REPLAY_PAGE_SIZE: usize = 512;
+
+impl PartitionDocumentStore {
+    /// Replays any newly committed log entries from `owner.local_replica()` into `memtable`,
+    /// `idempotency`, and `hlc` up through `owner.commit_index()`.
+    pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
+        let target = self.owner.commit_index();
+        while self.applied_position < target {
+            let mut expected_pos = LogPosition(
+                self.applied_position
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
+            );
+            let entries = self
+                .owner
+                .local_replica()
+                .entries_from(expected_pos, REPLAY_PAGE_SIZE)
+                .await;
+            if entries.is_empty() {
+                return Err(DocError::Codec(format!(
+                    "missing committed log entries starting at pos {} (commit_index={})",
+                    expected_pos.0, target.0
+                )));
+            }
+            for entry in entries {
+                if expected_pos > target {
+                    break;
+                }
+                if entry.position != expected_pos {
+                    return Err(DocError::Codec(format!(
+                        "non-contiguous committed log entry: expected pos {}, found {} (commit_index={})",
+                        expected_pos.0, entry.position.0, target.0
+                    )));
+                }
+                match LogRecord::decode(&entry.payload)? {
+                    LogRecord::Barrier { .. } => {}
+                    LogRecord::Data { payload } => {
+                        let rec = DocLogRecord::decode(&payload)?;
+                        let version = DocumentVersion {
+                            epoch: entry.epoch,
+                            position: entry.position,
+                        };
+                        self.apply_committed_record(version, &rec);
+                    }
+                }
+                self.applied_position = entry.position;
+                if self.applied_position == target {
+                    return Ok(());
+                }
+                expected_pos = LogPosition(
+                    expected_pos
+                        .0
+                        .checked_add(1)
+                        .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+        if let Ok(ts) = u64::try_from(rec.updated_at_micros) {
+            self.hlc.observe_committed_hlc(ts);
+        }
+        for mutation in &rec.mutations {
+            match mutation {
+                CommittedMutation::Put { key, new_json, .. }
+                | CommittedMutation::Patch { key, new_json, .. } => {
+                    self.memtable.insert(
+                        key.clone(),
+                        StoredDocument {
+                            key: key.clone(),
+                            json: new_json.clone(),
+                            version,
+                            updated_at_micros: rec.updated_at_micros,
+                        },
+                    );
+                }
+                CommittedMutation::Delete { key, .. } => {
+                    self.memtable.remove(key);
+                }
+                CommittedMutation::NoopDelete { .. } => {}
+            }
+        }
+        self.idempotency.record_from_log(version, rec);
+    }
+}

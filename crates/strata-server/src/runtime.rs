@@ -10,7 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rand::RngCore;
 use strata_node::coord::{
-    CoordError, LivenessRenewer, LivenessTracker, PartitionHead, create_head, load_head,
+    CoordError, LivenessRenewer, PartitionHead, create_head, load_head,
+    read_previous_liveness_incarnation,
 };
 use strata_node::doc::{DocStoreConfig, PartitionDocumentStore};
 use strata_node::repl::{PartitionOwner, ReplicaState};
@@ -298,15 +299,9 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
 }
 
 async fn next_boot_incarnation(env: &ServerEnv, node_id: &str) -> Result<u64> {
-    let mut tracker = LivenessTracker::default();
-    let prev = match tracker
-        .poll_node(env.primary_store(), node_id, env.clock())
+    let prev = read_previous_liveness_incarnation(env.primary_store(), node_id)
         .await
-    {
-        Ok(_) => tracker.peer(node_id).map_or(0, |p| p.record.incarnation),
-        Err(CoordError::Codec(_)) => 0,
-        Err(err) => return Err(err).context("read previous node liveness incarnation"),
-    };
+        .context("read previous node liveness incarnation")?;
     let min_next = prev
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("liveness incarnation overflow for node {node_id:?}"))?;

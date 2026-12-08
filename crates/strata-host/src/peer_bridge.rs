@@ -5,8 +5,10 @@
 //! `PeerReplication` service (server side) so wire validation and conversion stay
 //! strictly symmetric.
 
+use bytes::Bytes;
 use strata_node::repl::{
-    AppendRequest, AppendResponse, ProbeRequest, ProbeResponse, ReadIndexRequest, ReadIndexResponse,
+    AppendRequest, AppendResponse, LogRecord, ProbeRequest, ProbeResponse, ReadIndexRequest,
+    ReadIndexResponse, StleKind, stle_from_log_entry, stle_to_log_entry,
 };
 use strata_proto::ProtoError;
 use strata_proto::peer::v1;
@@ -17,13 +19,29 @@ use strata_proto::peer_codec::{
 };
 use strata_substrate::{Epoch, LogPosition};
 
-/// Converts and validates a domain [`AppendRequest`] into a protobuf [`v1::AppendRequest`].
+/// Converts and validates a domain [`AppendRequest`] into a protobuf [`v1::AppendRequest`],
+/// encoding each entry as a single canonical zero-re-encode binary `STLE` frame
+/// (`specs/formats.md` §3.1) without duplicating raw bytes in `payload`.
 pub fn append_request_to_proto(req: &AppendRequest) -> Result<v1::AppendRequest, ProtoError> {
-    let entries = req
-        .entries
-        .iter()
-        .map(log_entry_to_proto)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut entries = Vec::with_capacity(req.entries.len());
+    let mut prev_epoch = req.prev.epoch;
+    for entry in &req.entries {
+        let mut proto_entry = log_entry_to_proto(entry)?;
+        let kind = match LogRecord::decode(&entry.payload) {
+            Ok(LogRecord::Barrier { .. }) => StleKind::Barrier,
+            _ => StleKind::Write,
+        };
+        let frame = stle_from_log_entry(0, kind, prev_epoch, 0, entry).map_err(|e| {
+            ProtoError::InvalidField {
+                field: "entries.stle_frame",
+                reason: e.to_string(),
+            }
+        })?;
+        proto_entry.payload = Bytes::new();
+        proto_entry.stle_frame = frame;
+        prev_epoch = entry.epoch;
+        entries.push(proto_entry);
+    }
     let proto = v1::AppendRequest {
         partition_id: req.partition_id.clone(),
         epoch: req.epoch.0,
@@ -36,7 +54,8 @@ pub fn append_request_to_proto(req: &AppendRequest) -> Result<v1::AppendRequest,
     Ok(proto)
 }
 
-/// Validates and converts a protobuf [`v1::AppendRequest`] into a domain [`AppendRequest`].
+/// Validates and converts a protobuf [`v1::AppendRequest`] into a domain [`AppendRequest`],
+/// verifying any attached binary `STLE` frame CRC32C and coordinate parity without re-encoding.
 pub fn append_request_from_proto(req: v1::AppendRequest) -> Result<AppendRequest, ProtoError> {
     validate_append_request(&req)?;
     let prev = log_point_from_proto(req.prev, "prev")?;
@@ -44,11 +63,31 @@ pub fn append_request_from_proto(req: v1::AppendRequest) -> Result<AppendRequest
         .catchup_target
         .map(|pt| log_point_from_proto(Some(pt), "catchup_target"))
         .transpose()?;
-    let entries = req
-        .entries
-        .into_iter()
-        .map(log_entry_from_proto)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut entries = Vec::with_capacity(req.entries.len());
+    for proto_entry in req.entries {
+        if proto_entry.stle_frame.is_empty() {
+            entries.push(log_entry_from_proto(proto_entry)?);
+        } else {
+            let (_, stle_entry) = stle_to_log_entry(&proto_entry.stle_frame)
+                .map_err(|e| ProtoError::Decode(e.to_string()))?;
+            if stle_entry.payload.is_empty() {
+                return Err(ProtoError::InvalidField {
+                    field: "entries.stle_frame",
+                    reason: "STLE frame payload must not be empty".to_owned(),
+                });
+            }
+            if stle_entry.position.0 != proto_entry.position
+                || stle_entry.epoch.0 != proto_entry.epoch
+                || (!proto_entry.payload.is_empty() && stle_entry.payload != proto_entry.payload)
+            {
+                return Err(ProtoError::InvalidField {
+                    field: "entries.stle_frame",
+                    reason: "STLE frame metadata/payload does not match LogEntry fields".to_owned(),
+                });
+            }
+            entries.push(stle_entry);
+        }
+    }
     Ok(AppendRequest {
         partition_id: req.partition_id,
         epoch: Epoch(req.epoch),
@@ -263,5 +302,180 @@ pub fn read_index_response_from_proto(
         Some(v1::read_index_response::Result::Fenced(f)) => Ok(ReadIndexResponse::Fenced {
             promised_epoch: Epoch(f.promised_epoch),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_node::repl::{MAX_LOG_RECORD_BYTES, STLE_VERSION_V1, StleHeader, encode_stle};
+    use strata_proto::peer_codec::{MAX_PEER_MESSAGE_BYTES, encode_bounded};
+    use strata_substrate::{LogEntry, LogPoint};
+
+    use super::*;
+
+    fn make_data_entry(position: u64, epoch: u64, raw_len: usize) -> LogEntry {
+        let payload = LogRecord::Data {
+            payload: Bytes::from(vec![b'a'; raw_len]),
+        }
+        .encode()
+        .expect("encode log record");
+        LogEntry {
+            position: LogPosition(position),
+            epoch: Epoch(epoch),
+            payload,
+        }
+    }
+
+    #[test]
+    fn append_request_single_8mib_and_dual_5mib_entries_fit_within_16mib_wire_limit() {
+        // 1. Single MAX_LOG_RECORD_BYTES (8 MiB) entry must not double-serialize > 16 MiB.
+        let max_entry = make_data_entry(1, 1, MAX_LOG_RECORD_BYTES - 1);
+        let single_req = AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: Epoch(1),
+            prev: LogPoint::default(),
+            entries: vec![max_entry],
+            leader_commit: LogPosition(0),
+            catchup_target: None,
+        };
+        let proto_single = append_request_to_proto(&single_req).expect("8 MiB to proto");
+        assert!(
+            proto_single.entries[0].payload.is_empty(),
+            "STLE-framed AppendRequest must omit duplicate raw payload bytes"
+        );
+        assert!(!proto_single.entries[0].stle_frame.is_empty());
+        let wire_single = encode_bounded(&proto_single, "append_request", MAX_PEER_MESSAGE_BYTES)
+            .expect("8 MiB STLE AppendRequest must fit inside 16 MiB gRPC limit");
+        assert!(wire_single.len() < 9 * 1024 * 1024);
+        assert_eq!(
+            append_request_from_proto(proto_single).expect("8 MiB roundtrip"),
+            single_req
+        );
+
+        // 2. Two 5 MiB entries (packed together by collect_bounded_range under 16 MiB base64 budget)
+        //    must stay well under the 16 MiB gRPC message limit (~10 MiB instead of >20 MiB).
+        let five_mib = 5 * 1024 * 1024;
+        let dual_req = AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: Epoch(2),
+            prev: LogPoint::default(),
+            entries: vec![
+                make_data_entry(1, 2, five_mib),
+                make_data_entry(2, 2, five_mib),
+            ],
+            leader_commit: LogPosition(0),
+            catchup_target: None,
+        };
+        let proto_dual = append_request_to_proto(&dual_req).expect("2x5 MiB to proto");
+        let wire_dual = encode_bounded(&proto_dual, "append_request", MAX_PEER_MESSAGE_BYTES)
+            .expect("2x5 MiB STLE AppendRequest must fit inside 16 MiB gRPC limit");
+        assert!(wire_dual.len() < 11 * 1024 * 1024);
+        assert_eq!(
+            append_request_from_proto(proto_dual).expect("2x5 MiB roundtrip"),
+            dual_req
+        );
+    }
+
+    #[test]
+    fn append_request_from_proto_handles_legacy_dual_mismatch_and_empty_stle_payload() {
+        let entry = make_data_entry(1, 1, 16);
+        let valid_frame =
+            stle_from_log_entry(0, StleKind::Write, Epoch(0), 0, &entry).expect("valid stle frame");
+
+        // Legacy payload-only entry (empty stle_frame) still decodes.
+        let legacy = v1::AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            prev: Some(log_point_to_proto(LogPoint::default())),
+            entries: vec![v1::LogEntry {
+                position: 1,
+                epoch: 1,
+                payload: entry.payload.clone(),
+                stle_frame: Bytes::new(),
+            }],
+            leader_commit: 0,
+            catchup_target: None,
+        };
+        let decoded_legacy = append_request_from_proto(legacy).expect("legacy decodes");
+        assert_eq!(decoded_legacy.entries, vec![entry.clone()]);
+
+        // Dual-populated entry with matching payload + stle_frame decodes.
+        let dual_ok = v1::AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            prev: Some(log_point_to_proto(LogPoint::default())),
+            entries: vec![v1::LogEntry {
+                position: 1,
+                epoch: 1,
+                payload: entry.payload.clone(),
+                stle_frame: valid_frame.clone(),
+            }],
+            leader_commit: 0,
+            catchup_target: None,
+        };
+        assert_eq!(
+            append_request_from_proto(dual_ok)
+                .expect("dual decodes")
+                .entries,
+            vec![entry]
+        );
+
+        // Dual-populated entry with mismatched payload vs stle_frame is rejected.
+        let dual_mismatch = v1::AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            prev: Some(log_point_to_proto(LogPoint::default())),
+            entries: vec![v1::LogEntry {
+                position: 1,
+                epoch: 1,
+                payload: Bytes::from_static(b"\x02different"),
+                stle_frame: valid_frame,
+            }],
+            leader_commit: 0,
+            catchup_target: None,
+        };
+        assert!(matches!(
+            append_request_from_proto(dual_mismatch),
+            Err(ProtoError::InvalidField {
+                field: "entries.stle_frame",
+                ..
+            })
+        ));
+
+        // STLE-only entry carrying a 0-byte payload is rejected.
+        let empty_stle = encode_stle(
+            &StleHeader {
+                version: STLE_VERSION_V1,
+                kind: StleKind::Write,
+                flags: 0,
+                partition_id: 0,
+                epoch: Epoch(1),
+                position: LogPosition(1),
+                hlc_us: 0,
+                prev_epoch: Epoch(0),
+            },
+            &[],
+        )
+        .expect("encode empty-payload stle");
+        let empty_stle_req = v1::AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            prev: Some(log_point_to_proto(LogPoint::default())),
+            entries: vec![v1::LogEntry {
+                position: 1,
+                epoch: 1,
+                payload: Bytes::new(),
+                stle_frame: empty_stle,
+            }],
+            leader_commit: 0,
+            catchup_target: None,
+        };
+        assert!(matches!(
+            append_request_from_proto(empty_stle_req),
+            Err(ProtoError::InvalidField {
+                field: "entries.stle_frame",
+                ..
+            })
+        ));
     }
 }

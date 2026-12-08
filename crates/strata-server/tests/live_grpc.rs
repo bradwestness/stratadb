@@ -239,7 +239,7 @@ async fn verify_put_get_and_idempotency(
         .expect_err("conflict rejected");
     assert_eq!(conflict.code(), Code::AlreadyExists);
 
-    // if_not_exists on existing key without matching idempotency key fails with AlreadyExists.
+    // if_not_exists on existing key without matching idempotency key fails with Aborted (VERSION_CONFLICT).
     let exists_err = data
         .put(v1::PutRequest {
             keyspace: Some(ks_ref("default", "default")),
@@ -253,7 +253,7 @@ async fn verify_put_get_and_idempotency(
         })
         .await
         .expect_err("if_not_exists rejected");
-    assert_eq!(exists_err.code(), Code::AlreadyExists);
+    assert_eq!(exists_err.code(), Code::Aborted);
 
     ver
 }
@@ -292,7 +292,7 @@ async fn verify_patch_and_optimistic_concurrency(
     let doc = patched.document.expect("returned patched doc");
     assert_eq!(doc.json.as_ref(), br#"{"status":"paid","qty":5}"#);
 
-    // Stale if_version fails with FailedPrecondition.
+    // Stale if_version fails with Aborted (VERSION_CONFLICT).
     let stale = data
         .patch(v1::PatchRequest {
             keyspace: Some(ks_ref("default", "default")),
@@ -311,7 +311,7 @@ async fn verify_patch_and_optimistic_concurrency(
         })
         .await
         .expect_err("stale if_version fails");
-    assert_eq!(stale.code(), Code::FailedPrecondition);
+    assert_eq!(stale.code(), Code::Aborted);
     patched.version
 }
 
@@ -613,6 +613,7 @@ async fn verify_heartbeat_and_fetch_log(
                     position: LogPosition(ver.position),
                     epoch: Epoch(ver.epoch),
                 })),
+                wall_clock_us: 1_700_000_000_000,
             },
         )
         .await
@@ -634,6 +635,7 @@ async fn verify_heartbeat_and_fetch_log(
             min_epoch: ver.epoch,
             from_position: 1,
             max_entries: 16,
+            mode: peer_v1::FetchMode::Committed as i32,
         })
         .await
         .expect("fetch_log stream")
@@ -690,6 +692,7 @@ async fn append_stream_persists_pipelined_batches_over_http2() {
                 position: 1,
                 epoch: 1,
                 payload: barrier,
+                stle_frame: Bytes::new(),
             }],
             leader_commit: 0,
             catchup_target: None,
@@ -705,6 +708,7 @@ async fn append_stream_persists_pipelined_batches_over_http2() {
                 position: 2,
                 epoch: 1,
                 payload: data,
+                stle_frame: Bytes::new(),
             }],
             leader_commit: 2,
             catchup_target: None,
@@ -764,6 +768,7 @@ async fn shutdown_completes_promptly_with_idle_open_append_stream_and_releases_j
                 position: 1,
                 epoch: 1,
                 payload: barrier,
+                stle_frame: Bytes::new(),
             }],
             leader_commit: 1,
             catchup_target: None,
@@ -893,6 +898,7 @@ async fn shutdown_completes_promptly_with_stalled_fetch_log_stream() {
             min_epoch: 1,
             from_position: 1,
             max_entries: 20,
+            mode: peer_v1::FetchMode::Committed as i32,
         })
         .await
         .expect("open fetch_log")
@@ -1293,6 +1299,13 @@ impl PeerReplication for StallingPeerService {
     ) -> Result<Response<peer_v1::HeartbeatResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+
+    async fn head_changed(
+        &self,
+        _request: Request<peer_v1::HeadChangedRequest>,
+    ) -> Result<Response<peer_v1::HeadChangedResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 async fn spawn_stalling_peer() -> (
@@ -1570,4 +1583,442 @@ async fn shutdown_cancels_stalled_data_get_and_put_and_releases_journal_lock() {
     release_peer.notify_waiters();
     stalling_task.abort();
     node2.shutdown().await.expect("shutdown node-2");
+}
+
+fn assert_error_reason(
+    status: &Status,
+    expected_code: Code,
+    expected_reason: &str,
+) -> v1::ErrorDetail {
+    assert_eq!(status.code(), expected_code);
+    let detail = strata_proto::decode_error_detail(status.details()).expect("decode detail");
+    let info = detail.info.as_ref().expect("ErrorInfo");
+    assert_eq!(info.domain, "stratadb.io");
+    assert_eq!(info.reason, expected_reason);
+    detail
+}
+
+async fn assert_oversized_put_limit_exceeded(
+    data: &mut StrataDataClient<tonic::transport::Channel>,
+) {
+    let oversized_json = Bytes::from(format!(
+        "{{\"blob\":\"{}\"}}",
+        "x".repeat(strata_proto::validate::MAX_DOCUMENT_BYTES)
+    ));
+    let limit_err = data
+        .put(v1::PutRequest {
+            keyspace: Some(ks_ref("default", "default")),
+            key: Some(str_key(&["electronics", "too-big"])),
+            json: oversized_json,
+            if_version: None,
+            if_not_exists: false,
+            idempotency_key: String::new(),
+            ttl_seconds: None,
+            return_previous: false,
+        })
+        .await
+        .expect_err("oversized document must fail with LIMIT_EXCEEDED");
+    let lim_detail = assert_error_reason(&limit_err, Code::InvalidArgument, "LIMIT_EXCEEDED");
+    assert!(matches!(
+        lim_detail.detail,
+        Some(v1::error_detail::Detail::LimitExceeded(lim)) if lim.limit == "json"
+    ));
+}
+
+#[tokio::test]
+async fn live_grpc_emits_typed_error_details_and_handles_head_changed_and_stle() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("start dev node");
+    let mut data = StrataDataClient::connect(node.endpoint_uri())
+        .await
+        .expect("connect data");
+    let mut peer = PeerReplicationClient::connect(node.endpoint_uri())
+        .await
+        .expect("connect peer");
+    let put_req =
+        |sku: &str, json: &'static [u8], if_not_exists: bool, idem: &str| v1::PutRequest {
+            keyspace: Some(ks_ref("default", "default")),
+            key: Some(str_key(&["electronics", sku])),
+            json: Bytes::from_static(json),
+            if_version: None,
+            if_not_exists,
+            idempotency_key: idem.to_owned(),
+            ttl_seconds: None,
+            return_previous: false,
+        };
+
+    // 1. Duplicate JSON keys emit structured BAD_REQUEST ErrorDetail.
+    let bad = data
+        .put(put_req("dup-1", br#"{"a":1,"\u0061":2}"#, false, ""))
+        .await
+        .expect_err("duplicate key must fail");
+    let _ = assert_error_reason(&bad, Code::InvalidArgument, "BAD_REQUEST");
+
+    // 2. Conflicting if_not_exists emits ABORTED + VERSION_CONFLICT with typed VersionConflict detail.
+    data.put(put_req("sku-err", br#"{"price":50}"#, true, "idem-err-1"))
+        .await
+        .expect("initial put");
+    let conflict = data
+        .put(put_req("sku-err", br#"{"price":60}"#, true, "idem-err-2"))
+        .await
+        .expect_err("duplicate if_not_exists must conflict");
+    let c_detail = assert_error_reason(&conflict, Code::Aborted, "VERSION_CONFLICT");
+    assert!(matches!(
+        c_detail.detail,
+        Some(v1::error_detail::Detail::VersionConflict(vc)) if vc.exists && vc.actual.is_some()
+    ));
+
+    // 2b. Oversized document payload emits INVALID_ARGUMENT + LIMIT_EXCEEDED (never RESOURCE_EXHAUSTED).
+    assert_oversized_put_limit_exceeded(&mut data).await;
+
+    // 3. Reusing an idempotency key with a different payload emits IDEMPOTENCY_CONFLICT.
+    let idem = data
+        .put(put_req("sku-err", br#"{"price":999}"#, false, "idem-err-1"))
+        .await
+        .expect_err("mismatched idempotency payload must conflict");
+    let _ = assert_error_reason(&idem, Code::AlreadyExists, "IDEMPOTENCY_CONFLICT");
+
+    // 4. HeadChanged accepts valid reason and rejects UNSPECIFIED.
+    peer.head_changed(peer_v1::HeadChangedRequest {
+        partition_id: "p0".to_owned(),
+        epoch: 1,
+        reason: peer_v1::HeadChangeReason::Takeover as i32,
+    })
+    .await
+    .expect("valid HeadChanged");
+    let bad_hc = peer
+        .head_changed(peer_v1::HeadChangedRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            reason: peer_v1::HeadChangeReason::Unspecified as i32,
+        })
+        .await
+        .expect_err("unspecified reason rejected");
+    let _ = assert_error_reason(&bad_hc, Code::InvalidArgument, "BAD_REQUEST");
+
+    // 5. Append rejects corrupted STLE frame CRC32C.
+    let bad_stle = peer
+        .append(peer_v1::AppendRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            prev: Some(peer_v1::LogPoint {
+                position: 0,
+                epoch: 0,
+            }),
+            entries: vec![peer_v1::LogEntry {
+                position: 1,
+                epoch: 1,
+                payload: Bytes::from_static(b"\x02x"),
+                stle_frame: Bytes::from_static(
+                    b"STLEcorrupted-frame-bytes-00000000000000000000000000000000000000",
+                ),
+            }],
+            leader_commit: 0,
+            catchup_target: None,
+        })
+        .await
+        .expect_err("corrupt STLE frame rejected");
+    let _ = assert_error_reason(&bad_stle, Code::InvalidArgument, "BAD_REQUEST");
+
+    node.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn heartbeat_hlc_isolation_and_nonblocking_under_owner_lock() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("start dev node");
+    let uri = node.endpoint_uri();
+
+    let mut peer = PeerReplicationClient::connect(uri.clone())
+        .await
+        .expect("connect peer");
+    let mut data = StrataDataClient::connect(uri).await.expect("connect data");
+
+    // 1. Wrong-partition heartbeat with extreme wall_clock_us must NOT poison BoundedHlc.
+    let wrong_part = peer
+        .heartbeat(peer_v1::HeartbeatRequest {
+            partition_id: "other-partition".to_owned(),
+            epoch: 99,
+            owner_node_id: "rogue-node".to_owned(),
+            commit_point: Some(log_point_to_proto(LogPoint::default())),
+            wall_clock_us: u64::MAX,
+        })
+        .await
+        .expect_err("wrong partition must fail");
+    assert_eq!(wrong_part.code(), Code::InvalidArgument);
+    let store_handle = node.context().owner_store().await.expect("owner store");
+    assert_eq!(store_handle.lock().await.hlc().peer_max_wall_us(), None);
+
+    // 2. Fence the replica to epoch 2 (wall_clock_us = 0), then send a stale epoch-1 heartbeat
+    //    carrying u64::MAX -> must be fenced and must NOT poison BoundedHlc.
+    let fence_resp = peer
+        .heartbeat(peer_v1::HeartbeatRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 2,
+            owner_node_id: "node-2".to_owned(),
+            commit_point: Some(log_point_to_proto(LogPoint::default())),
+            wall_clock_us: 0,
+        })
+        .await
+        .expect("epoch 2 heartbeat")
+        .into_inner();
+    assert!(matches!(
+        fence_resp.result,
+        Some(peer_v1::heartbeat_response::Result::Ack(ack)) if ack.promised_epoch == 2
+    ));
+
+    let stale_resp = peer
+        .heartbeat(peer_v1::HeartbeatRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 1,
+            owner_node_id: "zombie-owner".to_owned(),
+            commit_point: Some(log_point_to_proto(LogPoint::default())),
+            wall_clock_us: u64::MAX,
+        })
+        .await
+        .expect("stale heartbeat returns Fenced")
+        .into_inner();
+    assert!(matches!(
+        stale_resp.result,
+        Some(peer_v1::heartbeat_response::Result::Fenced(f)) if f.promised_epoch == 2
+    ));
+    assert_eq!(store_handle.lock().await.hlc().peer_max_wall_us(), None);
+
+    // 3. Hold `owner_store` mutex (simulating a stalled data-plane write) and prove that a valid
+    //    Heartbeat still completes immediately, fences epoch 3, and queues the wall clock sample
+    //    for the next data-plane acquisition.
+    let observed_wall = 1_700_000_000_123_456_u64;
+    {
+        let _held_store = store_handle.lock().await;
+        let ack_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            peer.heartbeat(peer_v1::HeartbeatRequest {
+                partition_id: "p0".to_owned(),
+                epoch: 3,
+                owner_node_id: "node-3".to_owned(),
+                commit_point: Some(log_point_to_proto(LogPoint::default())),
+                wall_clock_us: observed_wall,
+            }),
+        )
+        .await
+        .expect("heartbeat must not block on owner_store mutex")
+        .expect("heartbeat rpc succeeds")
+        .into_inner();
+        assert!(matches!(
+            ack_resp.result,
+            Some(peer_v1::heartbeat_response::Result::Ack(ack)) if ack.promised_epoch == 3
+        ));
+    }
+
+    // Triggering any StrataData RPC acquires `owner_store` and flushes the deferred wall sample.
+    let _ = data
+        .get(v1::GetRequest {
+            keyspace: Some(ks_ref("default", "default")),
+            key: Some(str_key(&["k"])),
+            consistency: v1::ReadConsistency::Linearizable as i32,
+        })
+        .await;
+    assert_eq!(
+        store_handle.lock().await.hlc().peer_max_wall_us(),
+        Some(observed_wall)
+    );
+
+    node.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn large_stle_append_fits_within_16mib_grpc_limit() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("start dev node");
+    let uri = node.endpoint_uri();
+
+    let mut peer = PeerReplicationClient::connect(uri)
+        .await
+        .expect("connect peer")
+        .max_encoding_message_size(strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES)
+        .max_decoding_message_size(strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES);
+
+    // 1. Single full 8 MiB MAX_LOG_RECORD_BYTES entry framed via `append_request_to_proto`.
+    let replica = node.context().replica.as_deref().expect("replica");
+    let prev = replica.last_point().await;
+    let max_payload = strata_node::repl::LogRecord::Data {
+        payload: Bytes::from(vec![b'z'; strata_node::repl::MAX_LOG_RECORD_BYTES - 1]),
+    }
+    .encode()
+    .expect("encode 8 MiB log record");
+    let req_8mib = strata_node::repl::AppendRequest {
+        partition_id: "p0".to_owned(),
+        epoch: Epoch(2),
+        prev,
+        entries: vec![strata_substrate::LogEntry {
+            position: LogPosition(prev.position.0 + 1),
+            epoch: Epoch(2),
+            payload: max_payload,
+        }],
+        leader_commit: prev.position,
+        catchup_target: None,
+    };
+    let proto_8mib = strata_host::peer_bridge::append_request_to_proto(&req_8mib)
+        .expect("encode 8 MiB STLE append");
+    assert!(proto_8mib.entries[0].payload.is_empty());
+    let resp_8mib = peer
+        .append(proto_8mib)
+        .await
+        .expect("8 MiB STLE append must succeed over 16 MiB gRPC channel")
+        .into_inner();
+    assert!(matches!(
+        resp_8mib.result,
+        Some(peer_v1::append_response::Result::Accepted(acc))
+            if acc.promised_epoch == 2 && acc.durable_position == prev.position.0 + 1
+    ));
+
+    // 2. Two 5 MiB entries (~10 MiB raw payload) in a single AppendRequest.
+    let prev2 = replica.last_point().await;
+    let payload_5mib = strata_node::repl::LogRecord::Data {
+        payload: Bytes::from(vec![b'y'; 5 * 1024 * 1024]),
+    }
+    .encode()
+    .expect("encode 5 MiB log record");
+    let req_10mib = strata_node::repl::AppendRequest {
+        partition_id: "p0".to_owned(),
+        epoch: Epoch(2),
+        prev: prev2,
+        entries: vec![
+            strata_substrate::LogEntry {
+                position: LogPosition(prev2.position.0 + 1),
+                epoch: Epoch(2),
+                payload: payload_5mib.clone(),
+            },
+            strata_substrate::LogEntry {
+                position: LogPosition(prev2.position.0 + 2),
+                epoch: Epoch(2),
+                payload: payload_5mib,
+            },
+        ],
+        leader_commit: prev2.position,
+        catchup_target: None,
+    };
+    let proto_10mib = strata_host::peer_bridge::append_request_to_proto(&req_10mib)
+        .expect("encode 2x5 MiB STLE append");
+    let resp_10mib = peer
+        .append(proto_10mib)
+        .await
+        .expect("2x5 MiB STLE append must succeed over 16 MiB gRPC channel")
+        .into_inner();
+    assert!(matches!(
+        resp_10mib.result,
+        Some(peer_v1::append_response::Result::Accepted(acc))
+            if acc.promised_epoch == 2 && acc.durable_position == prev2.position.0 + 2
+    ));
+
+    node.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn running_node_boots_and_heals_corrupted_self_liveness_object() {
+    use strata_node::coord::{LivenessRecord, liveness_path};
+    use strata_substrate::{ObjectStore, PutMode};
+
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Boot cleanly once, then shut down so the local filesystem object store and journal exist.
+    let node1 = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("initial start");
+    let lpath = liveness_path("dev-1").expect("liveness path");
+    let orig_obj = node1
+        .env()
+        .primary_store()
+        .get(&lpath, None)
+        .await
+        .expect("get initial liveness");
+    let orig_rec = LivenessRecord::from_json_bytes(&orig_obj.bytes).expect("parse initial");
+    node1.shutdown().await.expect("shutdown initial");
+
+    // 2. Corrupt `cluster/nodes/dev-1` with an invalid zone AND an incarnation higher than
+    //    current wall-clock microseconds so both incarnation monotonicity and boot healing are
+    //    verified end-to-end.
+    let high_incarnation = orig_rec.incarnation.saturating_add(1_000_000_000_000);
+    let corrupt_renewed_ms = orig_rec.renewed_at_ms.saturating_add(50_000);
+    let corrupt_zone_json = format!(
+        r#"{{"node_id":"dev-1","zone":"az/corrupt","advertise_addr":"{}","incarnation":{high_incarnation},"heartbeat_seq":7,"write_nonce":1,"wall_us":{},"renewed_at_ms":{corrupt_renewed_ms}}}"#,
+        orig_rec.advertise_addr, orig_rec.wall_us
+    );
+    let fs_store = strata_host::FilesystemObjectStore::open(dir.path().join("store"))
+        .expect("open fs object store");
+    let tok_after_corrupt = fs_store
+        .put(
+            &lpath,
+            Bytes::from(corrupt_zone_json.into_bytes()),
+            PutMode::Update(orig_obj.token),
+        )
+        .await
+        .expect("write corrupt liveness")
+        .token;
+
+    let node2 = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("restart must heal corrupt zone liveness object");
+    let healed_obj = node2
+        .env()
+        .primary_store()
+        .get(&lpath, None)
+        .await
+        .expect("get healed liveness");
+    assert_ne!(healed_obj.token, tok_after_corrupt);
+    let healed_rec = LivenessRecord::from_json_bytes(&healed_obj.bytes).expect("valid healed");
+    assert_eq!(healed_rec.zone, "local");
+    assert!(
+        healed_rec.incarnation > high_incarnation,
+        "healed incarnation {} must exceed corrupt incarnation {high_incarnation}",
+        healed_rec.incarnation
+    );
+    assert!(
+        healed_rec.renewed_at_ms > orig_rec.renewed_at_ms.saturating_add(50_000),
+        "healed renewed_at_ms {} must remain strictly monotonic",
+        healed_rec.renewed_at_ms
+    );
+    node2.shutdown().await.expect("shutdown node2");
+
+    // 3. Corrupt `cluster/nodes/dev-1` with truncated non-JSON bytes and verify restart heals it.
+    let _ = fs_store
+        .put(
+            &lpath,
+            Bytes::from_static(b"{\"node_id\":\"dev-1\",\"zone\":"),
+            PutMode::Update(healed_obj.token),
+        )
+        .await
+        .expect("write truncated liveness");
+
+    let node3 = RunningNode::start(make_dev_ephemeral_cfg(dir.path()))
+        .await
+        .expect("restart must heal truncated liveness object");
+    let healed3 = node3
+        .env()
+        .primary_store()
+        .get(&lpath, None)
+        .await
+        .expect("get healed3");
+    let recovered_rec = LivenessRecord::from_json_bytes(&healed3.bytes).expect("valid healed3");
+    assert_eq!(recovered_rec.node_id, "dev-1");
+    assert_eq!(recovered_rec.zone, "local");
+    assert_eq!(recovered_rec.heartbeat_seq, 1);
+
+    // Verify the healed node serves live gRPC requests cleanly.
+    let mut admin = StrataAdminClient::connect(node3.endpoint_uri())
+        .await
+        .expect("connect admin");
+    let health = admin
+        .health(v1::HealthRequest {})
+        .await
+        .expect("health rpc")
+        .into_inner();
+    assert!(health.ready);
+    node3.shutdown().await.expect("shutdown node3");
 }

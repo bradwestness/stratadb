@@ -161,7 +161,7 @@ pub(crate) fn skip_string(bytes: &[u8], start: usize) -> Result<usize, PatchErro
     ))
 }
 
-fn parse_json_escape(bytes: &[u8], esc_pos: usize) -> Result<(char, usize), PatchError> {
+pub(crate) fn parse_json_escape(bytes: &[u8], esc_pos: usize) -> Result<(char, usize), PatchError> {
     let Some(&esc) = bytes.get(esc_pos + 1) else {
         return Err(PatchError::InvalidJson(
             "unterminated JSON string escape".to_owned(),
@@ -316,7 +316,7 @@ fn skip_array(bytes: &[u8], start: usize, depth: usize) -> Result<(usize, usize)
     }
 }
 
-fn skip_number(bytes: &[u8], start: usize) -> Result<usize, PatchError> {
+pub(crate) fn skip_number(bytes: &[u8], start: usize) -> Result<usize, PatchError> {
     let mut i = start;
     if bytes.get(i) == Some(&b'-') {
         i += 1;

@@ -6,10 +6,14 @@ use std::time::Duration;
 use rand::RngCore;
 use strata_substrate::{Env, Epoch, LogPosition, StoreError};
 
-use crate::coord::{CoordError, HeadCasOutcome, PartitionHead, cas_update_head, load_head};
+use crate::coord::{
+    CoordError, HeadCasOutcome, PartitionHead, PartitionState, TierProfile, cas_update_head,
+    load_head,
+};
 
 use super::error::ReplError;
 use super::owner::PartitionOwner;
+use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::replica::ReplicaState;
 
 /// Default peer acknowledgement timeout before automatic shrink to degraded RF 1 (`docs/design.md`).
@@ -227,7 +231,7 @@ impl PartitionOwner {
                     return Ok(true);
                 }
                 Ok(HeadCasOutcome::Conflict { current, token }) => {
-                    if current.epoch == self.head.epoch && current.owner == self.node_id {
+                    if is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id) {
                         self.head = current;
                         self.head_token = token;
                         continue;
@@ -266,7 +270,11 @@ impl PartitionOwner {
             }
             Err(err) => return Err(ReplError::Coord(err)),
         };
-        if current.owner != self.node_id || current.epoch < self.head.epoch {
+        if current.owner != self.node_id
+            || current.epoch < self.head.epoch
+            || current.state != PartitionState::Active
+            || current.tier_profile != TierProfile::Full
+        {
             self.pending_reconfig = None;
             self.stepped_down = true;
             return Err(ReplError::Fenced {
@@ -331,7 +339,7 @@ impl PartitionOwner {
                 }
                 Ok(HeadCasOutcome::Conflict { current, token }) => {
                     self.pending_reconfig = None;
-                    if current.epoch == self.head.epoch && current.owner == self.node_id {
+                    if is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id) {
                         self.head = current;
                         self.head_token = token;
                         continue;
