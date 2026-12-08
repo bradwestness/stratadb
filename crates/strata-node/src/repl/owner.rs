@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use strata_substrate::{Env, LogDevice, LogEntry, LogPoint, LogPosition, VersionToken};
+use strata_substrate::{
+    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, MonoTime, VersionToken,
+};
 
 use crate::coord::PartitionHead;
 
@@ -23,15 +25,20 @@ use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_t
 
 /// Partition owner driving epoch recovery, replicated group commit, and read-index reads.
 pub struct PartitionOwner {
-    node_id: String,
-    head: PartitionHead,
-    head_token: VersionToken,
-    local_replica: Arc<ReplicaState>,
-    peer_next_pos: BTreeMap<String, LogPosition>,
-    commit_index: LogPosition,
-    degraded_uploaded_pos: LogPosition,
-    ready: bool,
-    stepped_down: bool,
+    pub(super) node_id: String,
+    pub(super) head: PartitionHead,
+    pub(super) head_token: VersionToken,
+    pub(super) local_replica: Arc<ReplicaState>,
+    pub(super) peer_next_pos: BTreeMap<String, LogPosition>,
+    pub(super) peer_first_failure_at: BTreeMap<String, MonoTime>,
+    pub(super) learner_next_pos: BTreeMap<String, LogPosition>,
+    pub(super) learner_durable: BTreeMap<String, (Epoch, LogPosition)>,
+    pub(super) commit_index: LogPosition,
+    pub(super) degraded_uploaded_pos: LogPosition,
+    pub(super) degraded_committed_uploaded_pos: LogPosition,
+    pub(super) pending_reconfig: Option<(Epoch, u64)>,
+    pub(super) ready: bool,
+    pub(super) stepped_down: bool,
 }
 
 impl PartitionOwner {
@@ -73,8 +80,13 @@ impl PartitionOwner {
             head_token,
             local_replica,
             peer_next_pos,
+            peer_first_failure_at: BTreeMap::new(),
+            learner_next_pos: BTreeMap::new(),
+            learner_durable: BTreeMap::new(),
             commit_index: LogPosition(0),
             degraded_uploaded_pos: LogPosition(0),
+            degraded_committed_uploaded_pos: LogPosition(0),
+            pending_reconfig: None,
             ready: false,
             stepped_down: false,
         })
@@ -124,6 +136,9 @@ impl PartitionOwner {
             return Ok(self.commit_index);
         }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        if self.pending_reconfig.is_some() || self.head.activated {
+            self.reconcile_head_from_store(env).await?;
+        }
 
         let fenced = self.local_replica.fence_epoch(log, self.head.epoch).await?;
         if fenced > self.head.epoch {
@@ -147,8 +162,11 @@ impl PartitionOwner {
             self.map_fenced(res)?;
         }
         let res = recover_degraded_segments(env, log, &self.head, &self.local_replica).await;
-        let degraded_pos = self.map_fenced(res)?;
-        recovered_commit = recovered_commit.max(degraded_pos);
+        let degraded_res = self.map_fenced(res)?;
+        recovered_commit = recovered_commit.max(degraded_res.recovered_pos);
+        self.degraded_uploaded_pos = self
+            .degraded_uploaded_pos
+            .max(degraded_res.verified_uploaded_pos);
 
         let prev_res = reconcile_prev_quorum_if_needed(
             env,
@@ -230,6 +248,11 @@ impl PartitionOwner {
         }
 
         self.commit_index = self.commit_index.max(end_pos);
+        if self.head.degraded {
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+        }
         self.local_replica
             .advance_commit_index(self.commit_index)
             .await;
@@ -308,6 +331,11 @@ impl PartitionOwner {
             .commit_index
             .max(recovered_commit.min(local_tip))
             .max(local_tip);
+        if self.head.degraded {
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+        }
         self.local_replica
             .advance_commit_index(self.commit_index)
             .await;
@@ -344,13 +372,18 @@ impl PartitionOwner {
             .commit_index
             .max(recovered_commit.min(barrier_pos))
             .max(barrier_pos);
+        if self.head.degraded {
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+        }
         self.local_replica
             .advance_commit_index(self.commit_index)
             .await;
         self.ready = true;
     }
 
-    async fn upload_and_verify_degraded<E: Env>(
+    pub(super) async fn upload_and_verify_degraded<E: Env>(
         &mut self,
         env: &E,
         target_pos: LogPosition,
@@ -369,7 +402,7 @@ impl PartitionOwner {
         self.map_fenced(post)
     }
 
-    fn peer_ids(&self) -> Vec<String> {
+    pub(super) fn peer_ids(&self) -> Vec<String> {
         self.head
             .replicas
             .iter()
@@ -378,14 +411,17 @@ impl PartitionOwner {
             .collect()
     }
 
-    fn map_fenced<T>(&mut self, res: Result<T, ReplError>) -> Result<T, ReplError> {
+    pub(super) fn map_fenced<T>(&mut self, res: Result<T, ReplError>) -> Result<T, ReplError> {
         if matches!(res, Err(ReplError::Fenced { .. })) {
             self.stepped_down = true;
         }
         res
     }
 
-    async fn check_local_not_fenced<L: LogDevice>(&mut self, log: &L) -> Result<(), ReplError> {
+    pub(super) async fn check_local_not_fenced<L: LogDevice>(
+        &mut self,
+        log: &L,
+    ) -> Result<(), ReplError> {
         let promised = self.local_replica.sync_promised_epoch(log).await?;
         if promised > self.head.epoch {
             self.stepped_down = true;
@@ -396,7 +432,7 @@ impl PartitionOwner {
         Ok(())
     }
 
-    async fn append_local_as_owner<L: LogDevice>(
+    pub(super) async fn append_local_as_owner<L: LogDevice>(
         &mut self,
         log: &L,
         prev: LogPoint,
@@ -407,6 +443,27 @@ impl PartitionOwner {
             .append_as_owner(log, &self.head.partition_id, self.head.epoch, prev, entries)
             .await;
         self.map_fenced(res)
+    }
+
+    pub(super) fn transition_to_reconfig_head(
+        &mut self,
+        next_head: PartitionHead,
+        next_token: VersionToken,
+    ) {
+        self.peer_next_pos.clear();
+        for replica in &next_head.replicas {
+            if replica != &self.node_id {
+                self.peer_next_pos.insert(replica.clone(), LogPosition(1));
+            }
+        }
+        self.peer_first_failure_at.clear();
+        self.learner_next_pos.clear();
+        self.learner_durable.clear();
+        self.degraded_uploaded_pos = self.degraded_committed_uploaded_pos;
+        self.head = next_head;
+        self.head_token = next_token;
+        self.pending_reconfig = None;
+        self.ready = false;
     }
 
     async fn replicate_all_peers<E: Env>(

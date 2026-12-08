@@ -1,0 +1,293 @@
+//! Shared partition reconfiguration policy, outcomes, and CAS transition helpers (`A4`, `A5`, `L2`).
+
+use std::time::Duration;
+
+use rand::RngCore;
+use strata_substrate::{Env, Epoch, LogPosition, StoreError};
+
+use crate::coord::{CoordError, HeadCasOutcome, PartitionHead, cas_update_head, load_head};
+
+use super::error::ReplError;
+use super::owner::PartitionOwner;
+
+/// Default peer acknowledgement timeout before automatic shrink to degraded RF 1 (`docs/design.md`).
+pub const DEFAULT_PEER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default retry backoff while waiting for a failing peer before `peer_ack_timeout` elapses.
+pub const DEFAULT_PEER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Default target replication factor when healing from degraded RF 1.
+pub const DEFAULT_TARGET_RF: usize = 2;
+
+/// Default maximum committed-entry lag permitted before promoting a catching-up learner to RF 2.
+pub const DEFAULT_LEARNER_CATCHUP_LAG: u64 = 64;
+
+/// Default maximum `Append` RPC chunks streamed per [`PartitionOwner::catch_up_learner`] step.
+pub const DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK: usize = 64;
+
+/// Maximum same-epoch CAS retries when racing concurrent head updates.
+const MAX_RECONFIG_CAS_ATTEMPTS: usize = 4;
+
+/// Policy governing automatic shrink to degraded RF 1, learner catch-up, and regrow to RF 2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconfigPolicy {
+    /// Duration an active peer may fail to acknowledge before automatic shrink to degraded RF 1.
+    pub peer_ack_timeout: Duration,
+    /// Backoff between peer retry attempts prior to `peer_ack_timeout`.
+    pub retry_backoff: Duration,
+    /// Target active replica count when healing from degraded RF 1 (typically `2`).
+    pub target_rf: usize,
+    /// Maximum entry lag (`commit_index - learner_durable`) allowed before promotion.
+    pub learner_catchup_lag: u64,
+    /// Upper bound on bounded RPC chunks streamed in a single [`PartitionOwner::catch_up_learner`] call.
+    pub max_catchup_chunks_per_tick: usize,
+    /// When `true`, automatic learner selection and promotion require a zone distinct from active replicas.
+    pub require_distinct_zone: bool,
+}
+
+impl Default for ReconfigPolicy {
+    fn default() -> Self {
+        Self {
+            peer_ack_timeout: DEFAULT_PEER_ACK_TIMEOUT,
+            retry_backoff: DEFAULT_PEER_RETRY_BACKOFF,
+            target_rf: DEFAULT_TARGET_RF,
+            learner_catchup_lag: DEFAULT_LEARNER_CATCHUP_LAG,
+            max_catchup_chunks_per_tick: DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,
+            require_distinct_zone: true,
+        }
+    }
+}
+
+impl ReconfigPolicy {
+    /// Validates all durations and bounds before use.
+    pub fn validate(&self) -> Result<(), ReplError> {
+        if self.peer_ack_timeout.is_zero() {
+            return Err(ReplError::InvalidRequest(
+                "peer_ack_timeout must be non-zero".to_owned(),
+            ));
+        }
+        if self.retry_backoff.is_zero() {
+            return Err(ReplError::InvalidRequest(
+                "retry_backoff must be non-zero".to_owned(),
+            ));
+        }
+        if self.target_rf < 2 {
+            return Err(ReplError::InvalidRequest(
+                "target_rf must be >= 2".to_owned(),
+            ));
+        }
+        if self.max_catchup_chunks_per_tick == 0 {
+            return Err(ReplError::InvalidRequest(
+                "max_catchup_chunks_per_tick must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of [`PartitionOwner::commit_batch_with_shrink`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Committed in the existing epoch (either RF 2+ quorum or already degraded RF 1).
+    Committed { positions: Vec<LogPosition> },
+    /// Peer stalled beyond `peer_ack_timeout`; shrunk to degraded RF 1 at `new_epoch`,
+    /// uploaded prefix + `Barrier(new_epoch)` to object storage (`RPO 0`), and committed `positions`.
+    ShrunkAndCommitted {
+        new_epoch: Epoch,
+        barrier_pos: LogPosition,
+        positions: Vec<LogPosition>,
+    },
+}
+
+/// Progress snapshot returned by [`PartitionOwner::catch_up_learner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnerProgress {
+    pub node_id: String,
+    pub durable_position: LogPosition,
+    pub lag: u64,
+    pub ready_to_promote: bool,
+}
+
+/// Action performed by a single [`PartitionOwner::reconcile_membership`] tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconfigAction {
+    /// Membership is already healthy or no eligible candidate is currently live.
+    NoChange,
+    /// Removed an expired/unhealthy learner from `head.learners`.
+    RemovedStaleLearner { learner: String },
+    /// Registered a new candidate node in `head.learners` for catch-up.
+    AddedLearner { learner: String },
+    /// Streamed catch-up entries to a learner that is not yet within promotion lag.
+    LearnerCatchingUp(LearnerProgress),
+    /// Promoted a caught-up learner into `head.replicas` at `new_epoch` and activated RF 2 (`L2`).
+    PromotedToRf2 {
+        learner: String,
+        new_epoch: Epoch,
+        barrier_pos: LogPosition,
+    },
+}
+
+impl PartitionOwner {
+    pub(super) async fn require_ready_not_fenced<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<(), ReplError> {
+        if self.stepped_down {
+            return Err(ReplError::SteppedDown);
+        }
+        if !self.head.activated || !self.ready {
+            return Err(ReplError::EpochNotActivated {
+                epoch: self.head.epoch,
+            });
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        self.check_local_not_fenced(log).await
+    }
+
+    pub(super) async fn cas_same_epoch_head_update<E: Env, F, B>(
+        &mut self,
+        env: &E,
+        already_satisfied: F,
+        build_next: B,
+    ) -> Result<bool, ReplError>
+    where
+        F: Fn(&PartitionHead) -> bool,
+        B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError>,
+    {
+        for _ in 0..MAX_RECONFIG_CAS_ATTEMPTS {
+            if already_satisfied(&self.head) {
+                return Ok(false);
+            }
+            let nonce = env.with_rng(RngCore::next_u64);
+            let proposed = build_next(&self.head, nonce)?;
+            match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
+                Ok(HeadCasOutcome::Committed { head, token }) => {
+                    self.head = head;
+                    self.head_token = token;
+                    return Ok(true);
+                }
+                Ok(HeadCasOutcome::Conflict { current, token }) => {
+                    if current.epoch == self.head.epoch && current.owner == self.node_id {
+                        self.head = current;
+                        self.head_token = token;
+                        continue;
+                    }
+                    self.stepped_down = true;
+                    return Err(ReplError::Fenced {
+                        promised_epoch: current.epoch.max(self.head.epoch),
+                    });
+                }
+                Err(CoordError::Store(err)) => {
+                    return Err(ReplError::QuorumFailed {
+                        position: self.commit_index,
+                        reason: format!("head update failed: {err}"),
+                    });
+                }
+                Err(err) => return Err(ReplError::Coord(err)),
+            }
+        }
+        Err(ReplError::QuorumFailed {
+            position: self.commit_index,
+            reason: "exceeded same-epoch head CAS retry limit".to_owned(),
+        })
+    }
+
+    pub(super) async fn reconcile_head_from_store<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<(), ReplError> {
+        let (current, token) = match load_head(env.primary_store(), &self.head.partition_id).await {
+            Ok(loaded) => loaded,
+            Err(CoordError::Store(err)) => {
+                return Err(ReplError::QuorumFailed {
+                    position: self.commit_index,
+                    reason: format!("head reconciliation failed: {err}"),
+                });
+            }
+            Err(err) => return Err(ReplError::Coord(err)),
+        };
+        if current.owner != self.node_id || current.epoch < self.head.epoch {
+            self.pending_reconfig = None;
+            self.stepped_down = true;
+            return Err(ReplError::Fenced {
+                promised_epoch: current.epoch.max(self.head.epoch),
+            });
+        }
+        if current.epoch > self.head.epoch {
+            if self.pending_reconfig == Some((current.epoch, current.write_nonce)) {
+                self.transition_to_reconfig_head(current, token);
+                return Ok(());
+            }
+            self.pending_reconfig = None;
+            self.stepped_down = true;
+            return Err(ReplError::Fenced {
+                promised_epoch: current.epoch,
+            });
+        }
+        self.head = current;
+        self.head_token = token;
+        self.pending_reconfig = None;
+        Ok(())
+    }
+
+    pub(super) async fn cas_epoch_reconfig_head<E: Env, B>(
+        &mut self,
+        env: &E,
+        build_next: B,
+    ) -> Result<(), ReplError>
+    where
+        B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError>,
+    {
+        let was_ready = self.ready;
+        self.ready = false;
+        for _ in 0..MAX_RECONFIG_CAS_ATTEMPTS {
+            let nonce = env.with_rng(RngCore::next_u64);
+            let proposed = match build_next(&self.head, nonce) {
+                Ok(head) => head,
+                Err(err) => {
+                    self.pending_reconfig = None;
+                    self.ready = was_ready;
+                    return Err(ReplError::Coord(err));
+                }
+            };
+            self.pending_reconfig = Some((proposed.epoch, proposed.write_nonce));
+            match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
+                Ok(HeadCasOutcome::Committed { head, token }) => {
+                    self.transition_to_reconfig_head(head, token);
+                    return Ok(());
+                }
+                Ok(HeadCasOutcome::Conflict { current, token }) => {
+                    self.pending_reconfig = None;
+                    if current.epoch == self.head.epoch && current.owner == self.node_id {
+                        self.head = current;
+                        self.head_token = token;
+                        continue;
+                    }
+                    self.stepped_down = true;
+                    return Err(ReplError::Fenced {
+                        promised_epoch: current.epoch.max(self.head.epoch),
+                    });
+                }
+                Err(CoordError::Store(err)) if !matches!(err, StoreError::Indeterminate(_)) => {
+                    self.pending_reconfig = None;
+                    self.ready = was_ready;
+                    return Err(ReplError::QuorumFailed {
+                        position: self.commit_index,
+                        reason: format!("reconfig head CAS failed: {err}"),
+                    });
+                }
+                Err(err) => {
+                    // Ambiguous write: keep `self.ready = false` and `pending_reconfig` until
+                    // `recover_and_activate` or `shrink_to_degraded` reconciles object storage.
+                    return Err(ReplError::Coord(err));
+                }
+            }
+        }
+        self.pending_reconfig = None;
+        self.ready = was_ready;
+        Err(ReplError::QuorumFailed {
+            position: self.commit_index,
+            reason: "exceeded epoch reconfiguration head CAS retry limit".to_owned(),
+        })
+    }
+}

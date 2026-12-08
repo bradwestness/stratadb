@@ -14,12 +14,29 @@ use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
     DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
-    degraded_segment_path, encode_rpc,
+    degraded_segment_path, encode_rpc, validate_log_entry_record,
 };
 
 #[derive(Deserialize)]
 struct FenceEpochProbe {
+    survivor_node: String,
     epoch: u64,
+}
+
+fn is_fence_path_for_node(prefix_slash: &str, path: &ObjectPath, node_id: &str) -> bool {
+    let Some(name) = path.as_str().strip_prefix(prefix_slash) else {
+        return false;
+    };
+    let Some(after_node) = name.strip_prefix(node_id) else {
+        return false;
+    };
+    let Some(rest) = after_node.strip_prefix("-e") else {
+        return false;
+    };
+    rest.len() == 42
+        && rest.as_bytes()[20..22] == *b"-s"
+        && rest.as_bytes()[..20].iter().all(u8::is_ascii_digit)
+        && rest.as_bytes()[22..].iter().all(u8::is_ascii_digit)
 }
 
 /// Verifies that this degraded RF-1 owner still holds authoritative ownership in
@@ -58,10 +75,10 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
             reason: format!("degraded fence list failed: {err}"),
         })?;
 
-    let node_prefix = format!("{}/{node_id}-", fences_prefix.as_str());
+    let prefix_slash = format!("{}/", fences_prefix.as_str());
     let read_limit = (MAX_COORD_JSON_BYTES as u64).saturating_add(1);
     for meta in fence_entries {
-        if !meta.path.as_str().starts_with(&node_prefix) {
+        if !is_fence_path_for_node(&prefix_slash, &meta.path, node_id) {
             continue;
         }
         let obj = store
@@ -83,6 +100,9 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
                 meta.path
             ))
         })?;
+        if probe.survivor_node != node_id {
+            continue;
+        }
         if probe.epoch > head.epoch.0 {
             return Err(ReplError::Fenced {
                 promised_epoch: Epoch(probe.epoch),
@@ -193,4 +213,101 @@ async fn verify_existing_degraded_chunk<E: Env>(
     Err(ReplError::Fenced {
         promised_epoch: observed_epoch,
     })
+}
+
+fn parse_fixed_u64(part: &str, prefix: char, path: &ObjectPath) -> Result<u64, ReplError> {
+    let digits = part
+        .strip_prefix(prefix)
+        .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            ReplError::Codec(format!("malformed degraded segment filename in {path}"))
+        })?;
+    digits
+        .parse::<u64>()
+        .map_err(|e| ReplError::Codec(format!("invalid degraded segment number in {path}: {e}")))
+}
+
+/// Parses a degraded segment object path (`partitions/{pid}/degraded/e{ep}-s{start}-e{end}`).
+pub(crate) fn parse_degraded_segment_path(
+    prefix_slash: &str,
+    path: &ObjectPath,
+) -> Result<(Epoch, LogPosition, LogPosition), ReplError> {
+    let name = path
+        .as_str()
+        .strip_prefix(prefix_slash)
+        .ok_or_else(|| ReplError::Codec(format!("unexpected degraded segment path {path}")))?;
+    let mut parts = name.split('-');
+    let (Some(ep_part), Some(start_part), Some(end_part), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ReplError::Codec(format!(
+            "malformed degraded segment path {path}"
+        )));
+    };
+    let ep = parse_fixed_u64(ep_part, 'e', path)?;
+    let start = parse_fixed_u64(start_part, 's', path)?;
+    let end = parse_fixed_u64(end_part, 'e', path)?;
+    if ep == 0 || start == 0 || start > end {
+        return Err(ReplError::Codec(format!(
+            "invalid degraded segment bounds in {path}: epoch={ep}, start={start}, end={end}"
+        )));
+    }
+    Ok((Epoch(ep), LogPosition(start), LogPosition(end)))
+}
+
+/// Validates a decoded [`DegradedSegment`] against its path metadata and entry invariants.
+pub(crate) fn validate_degraded_segment(
+    seg: &DegradedSegment,
+    partition_id: &str,
+    expected_epoch: Epoch,
+    start_pos: LogPosition,
+    end_pos: LogPosition,
+) -> Result<(), ReplError> {
+    if seg.partition_id != partition_id {
+        return Err(ReplError::Codec(format!(
+            "degraded segment partition_id {:?} mismatches {partition_id:?}",
+            seg.partition_id
+        )));
+    }
+    if seg.epoch != expected_epoch {
+        return Err(ReplError::Codec(format!(
+            "degraded segment epoch {} mismatches path epoch {}",
+            seg.epoch.0, expected_epoch.0
+        )));
+    }
+    if seg.entries.is_empty() || seg.entries.len() > MAX_ENTRIES_PER_RPC {
+        return Err(ReplError::Codec(format!(
+            "degraded segment entry count {} out of bounds 1..={MAX_ENTRIES_PER_RPC}",
+            seg.entries.len()
+        )));
+    }
+    let mut expected_pos = start_pos.0;
+    let mut min_epoch = Epoch(0);
+    for entry in &seg.entries {
+        if entry.position.0 != expected_pos {
+            return Err(ReplError::Codec(format!(
+                "non-contiguous degraded segment entry: expected pos {expected_pos}, got {}",
+                entry.position.0
+            )));
+        }
+        if entry.epoch.0 == 0 || entry.epoch < min_epoch || entry.epoch > expected_epoch {
+            return Err(ReplError::Codec(format!(
+                "invalid degraded entry epoch {} at pos {} (min {}, max {})",
+                entry.epoch.0, entry.position.0, min_epoch.0, expected_epoch.0
+            )));
+        }
+        validate_log_entry_record(entry)?;
+        min_epoch = entry.epoch;
+        expected_pos = expected_pos
+            .checked_add(1)
+            .ok_or_else(|| ReplError::Codec("degraded entry position overflow".to_owned()))?;
+    }
+    let last = seg.entries.last().expect("validated non-empty segment");
+    if last.position != end_pos {
+        return Err(ReplError::Codec(format!(
+            "degraded segment end pos {} mismatches path end pos {}",
+            last.position.0, end_pos.0
+        )));
+    }
+    Ok(())
 }

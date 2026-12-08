@@ -3,16 +3,18 @@
 //! and storm-guard protection.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    Clock, Env, Epoch, LogDevice, ObjectStore, PutMode, ReplicaMeta, StoreError, VersionToken,
+    Clock, Env, Epoch, LogDevice, ObjectPath, ObjectStore, PutMode, ReplicaMeta, StoreError,
+    VersionToken,
 };
 
-use super::error::{CoordError, MAX_COORD_JSON_BYTES, validate_segment_id};
+use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
 use super::head::{
     ArchiveFenceRef, HeadCasOutcome, PartitionHead, archive_fence_path, cas_update_head, load_head,
     validate_takeover_fence,
@@ -159,12 +161,25 @@ pub async fn fence_local_promised_epoch<E: Env>(
     Ok(())
 }
 
-#[derive(Serialize)]
-struct ArchiveFenceRecord<'a> {
-    survivor_node: &'a str,
+#[derive(Serialize, Deserialize)]
+struct ArchiveFenceRecord {
+    survivor_node: String,
     next_seq: u64,
-    fenced_by: &'a str,
+    fenced_by: String,
     epoch: u64,
+}
+
+/// Result of computing an optional post-stagger `A6` archive fence for a reloaded partition head.
+pub(crate) enum ComputedArchiveFence {
+    /// Fence computation succeeded (or no fence is needed because `!head.degraded`).
+    Fence(Option<ArchiveFenceRef>),
+    /// Object storage already contains higher-epoch evidence superseding the reloaded head.
+    Superseded,
+}
+
+enum PrecheckFence {
+    Deferred,
+    Static(Option<ArchiveFenceRef>),
 }
 
 /// Places a create-only archive fence object for a dead degraded RF-1 survivor (`A6`).
@@ -176,16 +191,16 @@ pub async fn place_archive_fence<S: ObjectStore>(
     new_epoch: Epoch,
 ) -> Result<(), CoordError> {
     validate_segment_id(claimed_by)?;
-    if new_epoch.0 == 0 {
-        return Err(CoordError::InvalidTransition(
-            "archive fence epoch must be >= 1".to_owned(),
-        ));
-    }
-    let path = archive_fence_path(partition_id, &fence.survivor_node, fence.next_seq)?;
+    let path = archive_fence_path(
+        partition_id,
+        &fence.survivor_node,
+        new_epoch,
+        fence.next_seq,
+    )?;
     let record = ArchiveFenceRecord {
-        survivor_node: &fence.survivor_node,
+        survivor_node: fence.survivor_node.clone(),
         next_seq: fence.next_seq,
-        fenced_by: claimed_by,
+        fenced_by: claimed_by.to_owned(),
         epoch: new_epoch.0,
     };
     let encoded = serde_json::to_vec(&record)
@@ -197,14 +212,45 @@ pub async fn place_archive_fence<S: ObjectStore>(
     }
     let body = Bytes::from(encoded);
     match store.put(&path, body, PutMode::Create).await {
-        Ok(_) | Err(StoreError::AlreadyExists(_)) => Ok(()),
-        Err(StoreError::Indeterminate(msg)) => store
-            .head(&path)
-            .await
-            .map(|_| ())
-            .map_err(|_| CoordError::AmbiguousWrite(msg)),
+        Ok(_) => Ok(()),
+        Err(StoreError::AlreadyExists(_)) => {
+            verify_existing_archive_fence(store, &path, fence, new_epoch).await
+        }
+        Err(StoreError::Indeterminate(msg)) => {
+            match verify_existing_archive_fence(store, &path, fence, new_epoch).await {
+                Ok(()) => Ok(()),
+                Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+                Err(_) => Err(CoordError::AmbiguousWrite(msg)),
+            }
+        }
         Err(err) => Err(CoordError::Store(err)),
     }
+}
+
+async fn verify_existing_archive_fence<S: ObjectStore>(
+    store: &S,
+    path: &ObjectPath,
+    fence: &ArchiveFenceRef,
+    new_epoch: Epoch,
+) -> Result<(), CoordError> {
+    let obj = store.get(path, Some(coord_read_range())).await?;
+    if obj.bytes.len() > MAX_COORD_JSON_BYTES {
+        return Err(CoordError::Codec(format!(
+            "archive fence {path} exceeds {MAX_COORD_JSON_BYTES} bytes"
+        )));
+    }
+    let existing: ArchiveFenceRecord = serde_json::from_slice(&obj.bytes)
+        .map_err(|e| CoordError::Codec(format!("decode archive fence {path}: {e}")))?;
+    if existing.survivor_node != fence.survivor_node
+        || existing.next_seq != fence.next_seq
+        || existing.epoch < new_epoch.0
+    {
+        return Err(CoordError::Codec(format!(
+            "existing archive fence {path} mismatches expected ({}, seq={}, epoch>={})",
+            fence.survivor_node, fence.next_seq, new_epoch.0
+        )));
+    }
+    Ok(())
 }
 
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`.
@@ -217,11 +263,71 @@ pub async fn attempt_takeover<E: Env>(
     base_stagger: Duration,
     archive_fence: Option<ArchiveFenceRef>,
 ) -> Result<TakeoverOutcome, CoordError> {
-    validate_segment_id(self_node_id)?;
-    validate_segment_id(partition_id)?;
     if let Some(ref fence_ref) = archive_fence {
         validate_segment_id(&fence_ref.survivor_node)?;
     }
+    let precheck_fence = PrecheckFence::Static(archive_fence.clone());
+    attempt_takeover_inner(
+        env,
+        self_node_id,
+        partition_id,
+        tracker,
+        storm_guard,
+        base_stagger,
+        precheck_fence,
+        move |_head| async move { Ok(ComputedArchiveFence::Fence(archive_fence)) },
+    )
+    .await
+}
+
+/// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`,
+/// computing any required `A6` archive fence from the reloaded post-stagger head immediately
+/// before placing the fence and committing the head CAS.
+pub(crate) async fn attempt_takeover_with_fence<E, F, Fut>(
+    env: &E,
+    self_node_id: &str,
+    partition_id: &str,
+    tracker: &mut LivenessTracker,
+    storm_guard: &mut StormGuard,
+    base_stagger: Duration,
+    compute_fence: F,
+) -> Result<TakeoverOutcome, CoordError>
+where
+    E: Env,
+    F: FnOnce(PartitionHead) -> Fut,
+    Fut: Future<Output = Result<ComputedArchiveFence, CoordError>>,
+{
+    attempt_takeover_inner(
+        env,
+        self_node_id,
+        partition_id,
+        tracker,
+        storm_guard,
+        base_stagger,
+        PrecheckFence::Deferred,
+        compute_fence,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_takeover_inner<E, F, Fut>(
+    env: &E,
+    self_node_id: &str,
+    partition_id: &str,
+    tracker: &mut LivenessTracker,
+    storm_guard: &mut StormGuard,
+    base_stagger: Duration,
+    precheck_fence: PrecheckFence,
+    compute_fence: F,
+) -> Result<TakeoverOutcome, CoordError>
+where
+    E: Env,
+    F: FnOnce(PartitionHead) -> Fut,
+    Fut: Future<Output = Result<ComputedArchiveFence, CoordError>>,
+{
+    validate_segment_id(self_node_id)?;
+    validate_segment_id(partition_id)?;
 
     let clock = env.clock();
     let store = env.primary_store();
@@ -236,7 +342,9 @@ pub async fn attempt_takeover<E: Env>(
             token: initial_token,
         });
     }
-    validate_takeover_fence(&initial_head, archive_fence.as_ref())?;
+    if let PrecheckFence::Static(ref static_fence) = precheck_fence {
+        validate_takeover_fence(&initial_head, static_fence.as_ref())?;
+    }
 
     ensure_owner_expired(store, &initial_head.owner, tracker, storm_guard, clock).await?;
 
@@ -268,8 +376,27 @@ pub async fn attempt_takeover<E: Env>(
             token,
         });
     }
-    validate_takeover_fence(&head, archive_fence.as_ref())?;
     ensure_owner_expired(store, &head.owner, tracker, storm_guard, clock).await?;
+
+    let archive_fence = match compute_fence(head.clone()).await {
+        Ok(ComputedArchiveFence::Fence(fence)) => fence,
+        Ok(ComputedArchiveFence::Superseded) => {
+            return resolve_superseded_head(
+                store,
+                self_node_id,
+                partition_id,
+                head.epoch,
+                storm_guard,
+                clock,
+            )
+            .await;
+        }
+        Err(err) => {
+            record_if_store_outage(&err, storm_guard, clock);
+            return Err(err);
+        }
+    };
+    validate_takeover_fence(&head, archive_fence.as_ref())?;
 
     let write_nonce = env.with_rng(RngCore::next_u64);
     let proposed = head.next_takeover(self_node_id, write_nonce, archive_fence)?;
@@ -301,6 +428,32 @@ pub async fn attempt_takeover<E: Env>(
             Err(err)
         }
     }
+}
+
+async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
+    store: &S,
+    self_node_id: &str,
+    partition_id: &str,
+    prior_epoch: Epoch,
+    storm_guard: &mut StormGuard,
+    clock: &C,
+) -> Result<TakeoverOutcome, CoordError> {
+    let (current, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
+    if current.owner == self_node_id {
+        storm_guard.record_store_success(clock.now());
+        return Ok(TakeoverOutcome::AlreadyOwner {
+            head: current,
+            token,
+        });
+    }
+    if current.epoch > prior_epoch {
+        storm_guard.record_store_success(clock.now());
+        return Ok(TakeoverOutcome::AlreadyTakenOver { current, token });
+    }
+    Err(CoordError::Codec(format!(
+        "higher-epoch archive evidence observed for {partition_id:?} while head remains at epoch {}",
+        current.epoch.0
+    )))
 }
 
 async fn load_head_guarded<S: ObjectStore, C: Clock>(

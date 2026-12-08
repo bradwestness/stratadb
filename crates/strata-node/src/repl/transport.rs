@@ -2,8 +2,9 @@
 //! and linearizable read-index quorum confirmation (`confirm_read_index_peers`).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use strata_substrate::{Env, Epoch, LogPosition, Transport};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, Transport};
 
 use super::error::ReplError;
 use super::replica::ReplicaState;
@@ -62,8 +63,35 @@ pub(crate) async fn replicate_to_peer<E: Env>(
     target_pos: LogPosition,
     peer_next_pos: &mut BTreeMap<String, LogPosition>,
 ) -> Result<(), ReplError> {
+    replicate_to_peer_bounded(
+        env,
+        ctx,
+        local_replica,
+        peer,
+        target_pos,
+        peer_next_pos,
+        MAX_REPLICATE_RPCS_PER_CALL,
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Runs up to `max_rpcs` bounded `Append` / backtrack RPCs to `peer`, returning the highest
+/// `Accepted` durable position observed in this call (if any).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replicate_to_peer_bounded<E: Env>(
+    env: &E,
+    ctx: ReplicationContext<'_>,
+    local_replica: &ReplicaState,
+    peer: &str,
+    target_pos: LogPosition,
+    peer_next_pos: &mut BTreeMap<String, LogPosition>,
+    max_rpcs: usize,
+    require_reach_target: bool,
+) -> Result<Option<LogPosition>, ReplError> {
     if target_pos.0 == 0 {
-        return Ok(());
+        return Ok(Some(LogPosition(0)));
     }
     let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
     let mut next_pos = peer_next_pos
@@ -75,7 +103,8 @@ pub(crate) async fn replicate_to_peer<E: Env>(
         next_pos = LogPosition(1);
     }
 
-    for _ in 0..MAX_REPLICATE_RPCS_PER_CALL {
+    let mut confirmed_durable = None;
+    for _ in 0..max_rpcs {
         let (prev, entries, target_point) = local_replica
             .read_append_slice(
                 log,
@@ -115,17 +144,60 @@ pub(crate) async fn replicate_to_peer<E: Env>(
         };
         let resp = decode_rpc::<AppendResponse>(&raw)?;
         match step_replicate_response(&resp, ctx.epoch, peer, attempt, peer_next_pos)? {
-            ReplicateStep::Done => return Ok(()),
-            ReplicateStep::Continue(pos) => next_pos = pos,
+            ReplicateStep::Done(durable) => return Ok(Some(durable)),
+            ReplicateStep::Continue {
+                next_pos: next,
+                durable,
+            } => {
+                confirmed_durable = durable;
+                next_pos = next;
+            }
         }
     }
 
-    Err(ReplError::QuorumFailed {
-        position: target_pos,
-        reason: format!(
-            "exceeded backtrack/chunk limit ({MAX_REPLICATE_RPCS_PER_CALL}) replicating to {peer}"
-        ),
-    })
+    if require_reach_target {
+        return Err(ReplError::QuorumFailed {
+            position: target_pos,
+            reason: format!("exceeded backtrack/chunk limit ({max_rpcs}) replicating to {peer}"),
+        });
+    }
+    Ok(confirmed_durable)
+}
+
+/// Runs [`replicate_to_peer_bounded`] bounded by a deterministic [`Clock::sleep`] timeout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replicate_to_peer_with_timeout<E: Env>(
+    env: &E,
+    ctx: ReplicationContext<'_>,
+    local_replica: &ReplicaState,
+    peer: &str,
+    target_pos: LogPosition,
+    peer_next_pos: &mut BTreeMap<String, LogPosition>,
+    max_rpcs: usize,
+    require_reach_target: bool,
+    timeout: Duration,
+) -> Result<Option<LogPosition>, ReplError> {
+    let clock = env.clock();
+    tokio::select! {
+        biased;
+        res = replicate_to_peer_bounded(
+            env,
+            ctx,
+            local_replica,
+            peer,
+            target_pos,
+            peer_next_pos,
+            max_rpcs,
+            require_reach_target,
+        ) => res,
+        () = clock.sleep(timeout) => Err(ReplError::QuorumFailed {
+            position: target_pos,
+            reason: format!(
+                "timed out replicating to peer {peer} after {}ms",
+                timeout.as_millis()
+            ),
+        }),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,8 +209,11 @@ struct AppendAttempt {
 }
 
 enum ReplicateStep {
-    Done,
-    Continue(LogPosition),
+    Done(LogPosition),
+    Continue {
+        next_pos: LogPosition,
+        durable: Option<LogPosition>,
+    },
 }
 
 fn step_replicate_response(
@@ -171,7 +246,7 @@ fn step_replicate_response(
                 LogPosition(durable_position.0.saturating_add(1)),
             );
             if durable_position >= attempt.target_pos {
-                return Ok(ReplicateStep::Done);
+                return Ok(ReplicateStep::Done(durable_position));
             }
             if attempt.sent_empty {
                 return Err(ReplError::QuorumFailed {
@@ -182,9 +257,10 @@ fn step_replicate_response(
                     ),
                 });
             }
-            Ok(ReplicateStep::Continue(LogPosition(
-                durable_position.0.saturating_add(1),
-            )))
+            Ok(ReplicateStep::Continue {
+                next_pos: LogPosition(durable_position.0.saturating_add(1)),
+                durable: Some(durable_position),
+            })
         }
         AppendResponse::Fenced { promised_epoch } => {
             Err(fenced_response_error(epoch, promised_epoch))
@@ -205,7 +281,11 @@ fn step_replicate_response(
                 .0
                 .saturating_add(1)
                 .min(attempt.next_pos.0.saturating_sub(1).max(1));
-            Ok(ReplicateStep::Continue(LogPosition(backtracked)))
+            peer_next_pos.insert(peer.to_owned(), LogPosition(backtracked));
+            Ok(ReplicateStep::Continue {
+                next_pos: LogPosition(backtracked),
+                durable: None,
+            })
         }
     }
 }
@@ -218,29 +298,64 @@ pub(crate) async fn confirm_read_index_peers<E: Env>(
     target: LogPosition,
     peers: &[String],
 ) -> Result<(), ReplError> {
+    for peer in peers {
+        confirm_read_index_peer(env, partition_id, epoch, target, peer).await?;
+    }
+    Ok(())
+}
+
+/// Confirms linearizable read-index authority with a single `peer` (`I5`).
+pub(crate) async fn confirm_read_index_peer<E: Env>(
+    env: &E,
+    partition_id: &str,
+    epoch: Epoch,
+    target: LogPosition,
+    peer: &str,
+) -> Result<(), ReplError> {
     let req = ReadIndexRequest {
         partition_id: partition_id.to_owned(),
         epoch,
         read_index: target,
     };
     let encoded = encode_rpc(&req)?;
-    for peer in peers {
-        let raw = env
-            .transport()
-            .call(peer, METHOD_READ_INDEX, encoded.clone())
-            .await
-            .map_err(|e| ReplError::QuorumFailed {
-                position: target,
-                reason: format!("read_index to {peer} failed: {e}"),
-            })?;
-        match decode_rpc::<ReadIndexResponse>(&raw)? {
-            ReadIndexResponse::Confirmed { promised_epoch } => {
-                validate_response_epoch(epoch, promised_epoch)?;
-            }
-            ReadIndexResponse::Fenced { promised_epoch } => {
-                return Err(fenced_response_error(epoch, promised_epoch));
-            }
+    let raw = env
+        .transport()
+        .call(peer, METHOD_READ_INDEX, encoded)
+        .await
+        .map_err(|e| ReplError::QuorumFailed {
+            position: target,
+            reason: format!("read_index to {peer} failed: {e}"),
+        })?;
+    match decode_rpc::<ReadIndexResponse>(&raw)? {
+        ReadIndexResponse::Confirmed { promised_epoch } => {
+            validate_response_epoch(epoch, promised_epoch)?;
+            Ok(())
+        }
+        ReadIndexResponse::Fenced { promised_epoch } => {
+            Err(fenced_response_error(epoch, promised_epoch))
         }
     }
-    Ok(())
+}
+
+/// Confirms linearizable read-index authority with `peer`, bounded by a deterministic timeout.
+pub(crate) async fn confirm_read_index_peer_with_timeout<E: Env>(
+    env: &E,
+    partition_id: &str,
+    epoch: Epoch,
+    target: LogPosition,
+    peer: &str,
+    timeout: Duration,
+) -> Result<(), ReplError> {
+    let clock = env.clock();
+    tokio::select! {
+        biased;
+        res = confirm_read_index_peer(env, partition_id, epoch, target, peer) => res,
+        () = clock.sleep(timeout) => Err(ReplError::QuorumFailed {
+            position: target,
+            reason: format!(
+                "timed out confirming read_index with peer {peer} after {}ms",
+                timeout.as_millis()
+            ),
+        }),
+    }
 }

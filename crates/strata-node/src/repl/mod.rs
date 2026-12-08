@@ -6,16 +6,27 @@ mod codec;
 mod degraded;
 mod degraded_recovery;
 pub mod error;
+pub mod failover;
 pub mod owner;
 mod probe;
 mod quorum_recovery;
+pub mod reconfig;
+pub mod regrow;
 pub mod replica;
 mod replica_log;
 pub mod rpc;
+pub mod shrink;
 mod transport;
 
 pub use error::ReplError;
+pub use failover::{FailoverOutcome, compute_archive_fence, takeover_and_activate};
 pub use owner::PartitionOwner;
+pub use reconfig::{
+    CommitOutcome, DEFAULT_LEARNER_CATCHUP_LAG, DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,
+    DEFAULT_PEER_ACK_TIMEOUT, DEFAULT_PEER_RETRY_BACKOFF, DEFAULT_TARGET_RF, LearnerProgress,
+    ReconfigAction, ReconfigPolicy,
+};
+pub use regrow::select_learner_candidate;
 pub use replica::ReplicaState;
 pub use rpc::{
     AppendRequest, AppendResponse, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC,

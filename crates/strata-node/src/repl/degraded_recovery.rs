@@ -10,12 +10,23 @@ use strata_substrate::{
 
 use crate::coord::PartitionHead;
 
+use super::degraded::{parse_degraded_segment_path, validate_degraded_segment};
 use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
     DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES,
-    MAX_RPC_ENTRIES_WIRE_BYTES, decode_rpc, estimated_entry_wire_bytes, validate_log_entry_record,
+    MAX_RPC_ENTRIES_WIRE_BYTES, decode_rpc, estimated_entry_wire_bytes,
 };
+
+/// Result of recovering degraded RF-1 segments from object storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DegradedRecoveryResult {
+    /// Highest recovered position from object storage.
+    pub recovered_pos: LogPosition,
+    /// Longest contiguous prefix `1..=verified_uploaded_pos` proven to exist in object storage
+    /// and match `local_replica` byte-for-byte when `head.prev_quorum` is `None`.
+    pub verified_uploaded_pos: LogPosition,
+}
 
 /// Recovers prior- and current-epoch degraded RF-1 segments (`partitions/{pid}/degraded/*`) from
 /// object storage and reconciles any authoritative contiguous log chain into `local_replica`
@@ -25,7 +36,7 @@ pub(crate) async fn recover_degraded_segments<E: Env>(
     log: &E::Log,
     head: &PartitionHead,
     local_replica: &ReplicaState,
-) -> Result<LogPosition, ReplError> {
+) -> Result<DegradedRecoveryResult, ReplError> {
     let partition_id = head.partition_id.as_str();
     let target_epoch = head.epoch;
     let store = env.primary_store();
@@ -83,7 +94,7 @@ pub(crate) async fn recover_degraded_segments<E: Env>(
     }
 
     let Some(recovered_last) = validate_recovered_prefix(&recovered)? else {
-        return Ok(LogPosition(0));
+        return Ok(DegradedRecoveryResult::default());
     };
 
     reconcile_recovered_state(
@@ -95,101 +106,6 @@ pub(crate) async fn recover_degraded_segments<E: Env>(
         has_same_epoch,
     )
     .await
-}
-
-fn parse_fixed_u64(part: &str, prefix: char, path: &ObjectPath) -> Result<u64, ReplError> {
-    let digits = part
-        .strip_prefix(prefix)
-        .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| {
-            ReplError::Codec(format!("malformed degraded segment filename in {path}"))
-        })?;
-    digits
-        .parse::<u64>()
-        .map_err(|e| ReplError::Codec(format!("invalid degraded segment number in {path}: {e}")))
-}
-
-fn parse_degraded_segment_path(
-    prefix_slash: &str,
-    path: &ObjectPath,
-) -> Result<(Epoch, LogPosition, LogPosition), ReplError> {
-    let name = path
-        .as_str()
-        .strip_prefix(prefix_slash)
-        .ok_or_else(|| ReplError::Codec(format!("unexpected degraded segment path {path}")))?;
-    let mut parts = name.split('-');
-    let (Some(ep_part), Some(start_part), Some(end_part), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(ReplError::Codec(format!(
-            "malformed degraded segment path {path}"
-        )));
-    };
-    let ep = parse_fixed_u64(ep_part, 'e', path)?;
-    let start = parse_fixed_u64(start_part, 's', path)?;
-    let end = parse_fixed_u64(end_part, 'e', path)?;
-    if ep == 0 || start == 0 || start > end {
-        return Err(ReplError::Codec(format!(
-            "invalid degraded segment bounds in {path}: epoch={ep}, start={start}, end={end}"
-        )));
-    }
-    Ok((Epoch(ep), LogPosition(start), LogPosition(end)))
-}
-
-fn validate_degraded_segment(
-    seg: &DegradedSegment,
-    partition_id: &str,
-    expected_epoch: Epoch,
-    start_pos: LogPosition,
-    end_pos: LogPosition,
-) -> Result<(), ReplError> {
-    if seg.partition_id != partition_id {
-        return Err(ReplError::Codec(format!(
-            "degraded segment partition_id {:?} mismatches {partition_id:?}",
-            seg.partition_id
-        )));
-    }
-    if seg.epoch != expected_epoch {
-        return Err(ReplError::Codec(format!(
-            "degraded segment epoch {} mismatches path epoch {}",
-            seg.epoch.0, expected_epoch.0
-        )));
-    }
-    if seg.entries.is_empty() || seg.entries.len() > MAX_ENTRIES_PER_RPC {
-        return Err(ReplError::Codec(format!(
-            "degraded segment entry count {} out of bounds 1..={MAX_ENTRIES_PER_RPC}",
-            seg.entries.len()
-        )));
-    }
-    let mut expected_pos = start_pos.0;
-    let mut min_epoch = Epoch(0);
-    for entry in &seg.entries {
-        if entry.position.0 != expected_pos {
-            return Err(ReplError::Codec(format!(
-                "non-contiguous degraded segment entry: expected pos {expected_pos}, got {}",
-                entry.position.0
-            )));
-        }
-        if entry.epoch.0 == 0 || entry.epoch < min_epoch || entry.epoch > expected_epoch {
-            return Err(ReplError::Codec(format!(
-                "invalid degraded entry epoch {} at pos {} (min {}, max {})",
-                entry.epoch.0, entry.position.0, min_epoch.0, expected_epoch.0
-            )));
-        }
-        validate_log_entry_record(entry)?;
-        min_epoch = entry.epoch;
-        expected_pos = expected_pos
-            .checked_add(1)
-            .ok_or_else(|| ReplError::Codec("degraded entry position overflow".to_owned()))?;
-    }
-    let last = seg.entries.last().expect("validated non-empty segment");
-    if last.position != end_pos {
-        return Err(ReplError::Codec(format!(
-            "degraded segment end pos {} mismatches path end pos {}",
-            last.position.0, end_pos.0
-        )));
-    }
-    Ok(())
 }
 
 fn merge_degraded_entries(
@@ -303,7 +219,7 @@ async fn reconcile_recovered_state<L: LogDevice>(
     recovered: &BTreeMap<LogPosition, (Epoch, LogEntry)>,
     recovered_last: LogPoint,
     has_same_epoch: bool,
-) -> Result<LogPosition, ReplError> {
+) -> Result<DegradedRecoveryResult, ReplError> {
     let partition_id = head.partition_id.as_str();
     let target_epoch = head.epoch;
     let local_last = local_replica.last_point().await;
@@ -316,7 +232,7 @@ async fn reconcile_recovered_state<L: LogDevice>(
             && let Some(after_prev) = prev_quorum.epoch.0.checked_add(1).map(Epoch)
             && !recovered_contains_barrier_at_or_after(recovered, after_prev)
         {
-            return Ok(LogPosition(0));
+            return Ok(DegradedRecoveryResult::default());
         }
         if (recovered_last.epoch, recovered_last.position) > (local_last.epoch, local_last.position)
         {
@@ -330,7 +246,15 @@ async fn reconcile_recovered_state<L: LogDevice>(
             )
             .await?;
         }
-        return Ok(recovered_last.position);
+        let verified_uploaded_pos = if head.prev_quorum.is_none() {
+            verified_uploaded_prefix(local_replica, recovered).await
+        } else {
+            LogPosition(0)
+        };
+        return Ok(DegradedRecoveryResult {
+            recovered_pos: recovered_last.position,
+            verified_uploaded_pos,
+        });
     }
 
     let recovered_has_target_barrier = recovered.values().next_back().is_some_and(|(_, entry)| {
@@ -356,7 +280,15 @@ async fn reconcile_recovered_state<L: LogDevice>(
             )
             .await?;
         }
-        return Ok(recovered_last.position);
+        let verified_uploaded_pos = if head.prev_quorum.is_none() {
+            recovered_last.position
+        } else {
+            LogPosition(0)
+        };
+        return Ok(DegradedRecoveryResult {
+            recovered_pos: recovered_last.position,
+            verified_uploaded_pos,
+        });
     }
 
     // Partial multi-chunk upload for `target_epoch` (no `Barrier(target_epoch)` uploaded yet):
@@ -379,7 +311,29 @@ async fn reconcile_recovered_state<L: LogDevice>(
             )));
         }
     }
-    Ok(recovered_last.position)
+    let verified_uploaded_pos = if head.prev_quorum.is_none() {
+        verified_uploaded_prefix(local_replica, recovered).await
+    } else {
+        LogPosition(0)
+    };
+    Ok(DegradedRecoveryResult {
+        recovered_pos: recovered_last.position,
+        verified_uploaded_pos,
+    })
+}
+
+async fn verified_uploaded_prefix(
+    local_replica: &ReplicaState,
+    recovered: &BTreeMap<LogPosition, (Epoch, LogEntry)>,
+) -> LogPosition {
+    let mut matched = LogPosition(0);
+    for (&pos, (_, entry)) in recovered {
+        if !local_replica.matches_entry(entry).await {
+            break;
+        }
+        matched = pos;
+    }
+    matched
 }
 
 async fn verify_local_matches_recovered(
