@@ -87,6 +87,12 @@ impl<E: Env> StrataNode<E> {
     pub fn env(&self) -> &E {
         &self.env
     }
+
+    /// Consumes this node and returns its validated `(NodeConfig, Env)` pair.
+    #[must_use]
+    pub fn into_parts(self) -> (NodeConfig, E) {
+        (self.config, self.env)
+    }
 }
 
 #[cfg(test)]

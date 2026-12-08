@@ -29,8 +29,8 @@ pub use reconfig::{
 pub use regrow::select_learner_candidate;
 pub use replica::ReplicaState;
 pub use rpc::{
-    AppendRequest, AppendResponse, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC,
-    MAX_LOG_RECORD_BYTES, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES, METHOD_APPEND,
-    METHOD_PROBE, METHOD_READ_INDEX, ProbeRequest, ProbeResponse, ReadIndexRequest,
+    AppendRequest, AppendResponse, CommittedLogSlice, DegradedSegment, HeartbeatOutcome, LogRecord,
+    MAX_ENTRIES_PER_RPC, MAX_LOG_RECORD_BYTES, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
+    METHOD_APPEND, METHOD_PROBE, METHOD_READ_INDEX, ProbeRequest, ProbeResponse, ReadIndexRequest,
     ReadIndexResponse, decode_rpc, degraded_segment_path, encode_rpc, estimated_entry_wire_bytes,
 };

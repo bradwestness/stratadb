@@ -1,0 +1,231 @@
+//! Concrete host [`Env`] wiring (`ConfiguredObjectStore`, `ConfiguredLogDevice`,
+//! `TonicPeerTransport`, and `SystemClock`).
+
+use std::sync::Mutex;
+
+use anyhow::Result;
+use bytes::Bytes;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+use strata_cloud::CloudObjectStore;
+use strata_host::{
+    FilesystemObjectStore, FormattedJournal, SystemClock, TonicPeerTransport, TonicTransportConfig,
+};
+use strata_node::StrataNode;
+use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
+use strata_substrate::{
+    ByteRange, DurabilityClass, Env, LogDevice, LogEntry, LogError, LogPoint, LogPosition, Object,
+    ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+};
+use uuid::Uuid;
+
+use crate::config::{LogDeviceConfig, ServerConfig};
+
+/// Static-dispatch enum over compiled-in [`ObjectStore`] adapters.
+pub enum ConfiguredObjectStore {
+    Filesystem(FilesystemObjectStore),
+    Memory(MemoryObjectStore),
+    Cloud(CloudObjectStore),
+}
+
+impl ObjectStore for ConfiguredObjectStore {
+    fn redundancy(&self) -> Redundancy {
+        match self {
+            Self::Filesystem(s) => s.redundancy(),
+            Self::Memory(s) => s.redundancy(),
+            Self::Cloud(s) => s.redundancy(),
+        }
+    }
+
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.get(path, range).await,
+            Self::Memory(s) => s.get(path, range).await,
+            Self::Cloud(s) => s.get(path, range).await,
+        }
+    }
+
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.head(path).await,
+            Self::Memory(s) => s.head(path).await,
+            Self::Cloud(s) => s.head(path).await,
+        }
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.put(path, body, mode).await,
+            Self::Memory(s) => s.put(path, body, mode).await,
+            Self::Cloud(s) => s.put(path, body, mode).await,
+        }
+    }
+
+    async fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.list(prefix, start_after).await,
+            Self::Memory(s) => s.list(prefix, start_after).await,
+            Self::Cloud(s) => s.list(prefix, start_after).await,
+        }
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        match self {
+            Self::Filesystem(s) => s.delete(path).await,
+            Self::Memory(s) => s.delete(path).await,
+            Self::Cloud(s) => s.delete(path).await,
+        }
+    }
+}
+
+/// Static-dispatch enum over durable [`FormattedJournal`] and volatile [`MemoryLogDevice`].
+pub enum ConfiguredLogDevice {
+    Formatted(FormattedJournal),
+    Memory(MemoryLogDevice),
+}
+
+impl LogDevice for ConfiguredLogDevice {
+    fn durability(&self) -> DurabilityClass {
+        match self {
+            Self::Formatted(l) => l.durability(),
+            Self::Memory(l) => l.durability(),
+        }
+    }
+
+    async fn append(
+        &self,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<(), LogError> {
+        match self {
+            Self::Formatted(l) => l.append(truncate_after, entries).await,
+            Self::Memory(l) => l.append(truncate_after, entries).await,
+        }
+    }
+
+    async fn reset(&self, base: LogPoint) -> Result<(), LogError> {
+        match self {
+            Self::Formatted(l) => l.reset(base).await,
+            Self::Memory(l) => l.reset(base).await,
+        }
+    }
+
+    async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
+        match self {
+            Self::Formatted(l) => l.read(from, max).await,
+            Self::Memory(l) => l.read(from, max).await,
+        }
+    }
+
+    async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
+        match self {
+            Self::Formatted(l) => l.trim_before(position).await,
+            Self::Memory(l) => l.trim_before(position).await,
+        }
+    }
+
+    async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
+        match self {
+            Self::Formatted(l) => l.save_meta(meta).await,
+            Self::Memory(l) => l.save_meta(meta).await,
+        }
+    }
+
+    async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
+        match self {
+            Self::Formatted(l) => l.load_meta().await,
+            Self::Memory(l) => l.load_meta().await,
+        }
+    }
+}
+
+/// Production host environment bundling object storage, journal, live gRPC transport, clock, and RNG.
+pub struct ServerEnv {
+    primary: ConfiguredObjectStore,
+    log: Option<ConfiguredLogDevice>,
+    clock: SystemClock,
+    transport: TonicPeerTransport,
+    rng: Mutex<SmallRng>,
+}
+
+impl ServerEnv {
+    /// Constructs a [`ServerEnv`] from already-opened substrate adapters.
+    #[must_use]
+    pub fn new(
+        primary: ConfiguredObjectStore,
+        log: Option<ConfiguredLogDevice>,
+        transport: TonicPeerTransport,
+    ) -> Self {
+        let mut seed = [0_u8; 32];
+        seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        Self {
+            primary,
+            log,
+            clock: SystemClock::new(),
+            transport,
+            rng: Mutex::new(SmallRng::from_seed(seed)),
+        }
+    }
+}
+
+impl Env for ServerEnv {
+    type PrimaryStore = ConfiguredObjectStore;
+    type Log = ConfiguredLogDevice;
+    type PeerTransport = TonicPeerTransport;
+    type EnvClock = SystemClock;
+    type Rng = SmallRng;
+
+    fn primary_store(&self) -> &Self::PrimaryStore {
+        &self.primary
+    }
+
+    fn log_device(&self) -> Option<&Self::Log> {
+        self.log.as_ref()
+    }
+
+    fn transport(&self) -> &Self::PeerTransport {
+        &self.transport
+    }
+
+    fn clock(&self) -> &Self::EnvClock {
+        &self.clock
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
+        let mut guard = self
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+}
+
+/// Instantiates substrate adapters and validates node startup invariants for `cfg`.
+pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
+    let primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
+    let log = cfg
+        .substrate
+        .log
+        .as_ref()
+        .map(LogDeviceConfig::open)
+        .transpose()?;
+    let transport = TonicPeerTransport::with_peers(
+        TonicTransportConfig::default(),
+        cfg.network
+            .peers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str())),
+    )?;
+    let env = ServerEnv::new(primary, log, transport);
+    Ok(StrataNode::start(cfg.node.clone(), env)?)
+}

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectPath};
+use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectPath, ReplicaMeta};
 
 use crate::coord::error::validate_segment_id;
 
@@ -254,6 +254,27 @@ pub enum ReadIndexResponse {
     Fenced { promised_epoch: Epoch },
 }
 
+/// Reply from a replica to a peer `Heartbeat` RPC (`I3`, `A2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    /// Replica accepted the heartbeat at `promised_epoch` with durable log tip `durable_position`.
+    Ack {
+        promised_epoch: Epoch,
+        durable_position: LogPosition,
+    },
+    /// Replica already promised a strictly higher epoch (`A1`).
+    Fenced { promised_epoch: Epoch },
+}
+
+/// Atomic committed log slice returned by [`super::ReplicaState::read_committed_slice`] for `FetchLog`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedLogSlice {
+    pub promised_epoch: Epoch,
+    pub commit_index: LogPosition,
+    pub entries: Vec<LogEntry>,
+    pub reached_tip: bool,
+}
+
 /// Serializes any peer RPC message to bounded JSON bytes without unbounded allocation.
 pub fn encode_rpc<T: Serialize>(msg: &T) -> Result<Bytes, ReplError> {
     serialize_json_bounded(msg, MAX_REPL_RPC_BYTES, "peer rpc payload")
@@ -267,6 +288,78 @@ pub fn decode_rpc<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ReplE
         )));
     }
     serde_json::from_slice(bytes).map_err(|e| ReplError::Codec(format!("decode peer rpc: {e}")))
+}
+
+/// Validates structural invariants of an incoming [`AppendRequest`].
+pub(crate) fn validate_append_request(req: &AppendRequest) -> Result<(), ReplError> {
+    if req.epoch.0 == 0 {
+        return Err(ReplError::InvalidRequest(
+            "append epoch must be >= 1".to_owned(),
+        ));
+    }
+    if (req.prev.position.0 == 0) != (req.prev.epoch.0 == 0) {
+        return Err(ReplError::InvalidRequest(format!(
+            "invalid prev log point ({}, {}): position and epoch must both be zero or both non-zero",
+            req.prev.position.0, req.prev.epoch.0
+        )));
+    }
+    if req.prev.epoch > req.epoch {
+        return Err(ReplError::InvalidRequest(format!(
+            "prev epoch {} exceeds request epoch {}",
+            req.prev.epoch.0, req.epoch.0
+        )));
+    }
+    if req.entries.len() > MAX_ENTRIES_PER_RPC {
+        return Err(ReplError::InvalidRequest(format!(
+            "append batch size {} exceeds max {MAX_ENTRIES_PER_RPC}",
+            req.entries.len()
+        )));
+    }
+    let mut expected_pos = req
+        .prev
+        .position
+        .0
+        .checked_add(1)
+        .ok_or_else(|| ReplError::InvalidRequest("prev position overflow".to_owned()))?;
+    let mut min_epoch = req.prev.epoch;
+    for entry in &req.entries {
+        if entry.position.0 != expected_pos {
+            return Err(ReplError::InvalidRequest(format!(
+                "non-consecutive entry position: expected {expected_pos}, got {}",
+                entry.position.0
+            )));
+        }
+        if entry.epoch.0 == 0 || entry.epoch > req.epoch || entry.epoch < min_epoch {
+            return Err(ReplError::InvalidRequest(format!(
+                "invalid entry epoch {} for request epoch {} (min {})",
+                entry.epoch.0, req.epoch.0, min_epoch.0
+            )));
+        }
+        validate_log_entry_record(entry)?;
+        min_epoch = entry.epoch;
+        expected_pos = expected_pos
+            .checked_add(1)
+            .ok_or_else(|| ReplError::InvalidRequest("entry position overflow".to_owned()))?;
+    }
+    if let Some(target) = req.catchup_target {
+        if target.position.0 == 0 || target.epoch.0 == 0 || target.epoch > req.epoch {
+            return Err(ReplError::InvalidRequest(format!(
+                "invalid catchup_target ({}, {}) for request epoch {}",
+                target.position.0, target.epoch.0, req.epoch.0
+            )));
+        }
+        let batch_end = req.entries.last().map_or(req.prev, |e| LogPoint {
+            position: e.position,
+            epoch: e.epoch,
+        });
+        if !ReplicaMeta::point_ge(target, batch_end) {
+            return Err(ReplError::InvalidRequest(format!(
+                "catchup_target ({}, {}) precedes batch end ({}, {})",
+                target.position.0, target.epoch.0, batch_end.position.0, batch_end.epoch.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Builds consecutive [`LogEntry`] records for `payloads` starting at `prev_pos + 1`,

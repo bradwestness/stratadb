@@ -1,5 +1,5 @@
 //! Host-local substrate adapters (`filesystem` object store, `local-file`/`volume-file`
-//! `FormattedJournal`, and `system` clock).
+//! `FormattedJournal`, `system` clock, and optional `tonic` HTTP/2 peer replication transport).
 //!
 //! Only `strata-server` and `strata-cli` depend on this crate; engine crates
 //! and `strata-sim` never link it.
@@ -7,9 +7,15 @@
 pub mod clock;
 pub mod filesystem;
 pub mod journal;
+#[cfg(feature = "grpc")]
+pub mod peer_bridge;
+#[cfg(feature = "grpc")]
+pub mod transport;
 
 pub use clock::SystemClock;
 pub use filesystem::FilesystemObjectStore;
 pub use journal::{
     FormattedJournal, JournalConfig, JournalDurability, JournalMetricsSnapshot, RecoveryStats,
 };
+#[cfg(feature = "grpc")]
+pub use transport::{TonicPeerTransport, TonicTransportConfig, normalize_peer_uri};
