@@ -173,6 +173,7 @@ def default_gates_instructions():
     return """   - `./scripts/check-file-sizes.sh`
    - `cargo fmt && cargo fmt --check`
    - `cargo clippy --workspace --all-targets -- -D warnings`
+   - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib`
    - `cargo test --workspace`"""
 
 

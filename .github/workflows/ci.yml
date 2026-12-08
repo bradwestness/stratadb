@@ -86,5 +86,9 @@ jobs:
         run: cargo fmt --check
       - name: Run Clippy (all, pedantic, cognitive complexity & length caps)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Rust API docs (zero warnings / broken links)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --lib
       - name: Run workspace tests
         run: cargo test --workspace
