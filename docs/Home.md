@@ -20,4 +20,6 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 - **[[Design|design]]** — Detailed protocol, fenced log replication, tier profiles, secondary indexing, and security design.
 - **[[Querying, Patch & Change Feed|querying]]** — Storefront examples (`products`, `orders`, `carts`), skip-scan, CEL filters, atomic JSON Patch, pull change feed, TTL, and schema as code.
 - **[[Pluggable Substrates|substrates]]** — AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, local filesystem, and the `OS1`–`OS12` capability contract.
+- **[[Operations Guide|operations]]** — Failure modes (RPO/RTO), graduated backpressure, rolling upgrades, live tier-profile migrations, PITR, cross-cloud DR, and observability.
 - **[[Deterministic Simulation|simulation]]** — Virtual seams, seeded fault injection, and named safety/liveness invariants.
+- **[[Glossary & Naming|glossary]]** — Canonical StrataDB vocabulary, naming conventions, and terms we avoid.

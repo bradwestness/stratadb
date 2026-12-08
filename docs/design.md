@@ -80,14 +80,19 @@ Core architecture and protocol specification for StrataDB — a cloud-agnostic, 
 
 ## Invariants
 
-Every protocol and storage change must uphold the named invariants checked by `strata-sim` (see [docs/simulation.md](simulation.md)):
+Every protocol and storage change must uphold the named invariants checked by `strata-sim` (see [docs/simulation.md](simulation.md) and the full engineering specifications in [specs/](https://github.com/bradwestness/stratadb/blob/main/specs/README.md)):
 
 - **I1 (Durability):** No acknowledged write is ever lost across single-node, single-zone, or degraded-survivor failure.
 - **I2 (Archive completeness):** Every entry below the archived horizon is readable from object storage.
 - **I3 (Epoch monotonicity & prefix matching):** Committed logs never diverge across replicas or epochs.
 - **I4 (Single active owner per epoch):** Two nodes never commit different entries at the same `(epoch, seq)`.
 - **I5 (Linearizable owner reads):** Owner reads reflect all previously acknowledged writes.
-- **I6 (Idempotency):** Replaying a write with the same idempotency key never applies twice, even across failover or split.
+- **I6 (Idempotency):** Replaying a write with the same idempotency key never applies twice, even across failover or split; mismatched payloads return `IDEMPOTENCY_CONFLICT`.
 - **I7 (Split atomicity):** Partition splits neither lose nor duplicate keys, even when crashing at any step after `Seal`.
 - **I8 (Feed completeness & order):** Consumers observe every committed mutation per key in log order across splits, including delete before-images.
 - **I9 (SST / base-store fidelity):** Reading through memtable + SST manifests equals replaying the logical log.
+- **I10 (Compaction & GC safety):** Compaction and garbage collection never drop live keys, split-child SST references, or active PITR/snapshot data.
+- **I11 (Secondary index convergence):** Active global and local secondary indexes converge to match the source keyspace.
+- **I12 (Backpressure & resource bounds):** Under sustained overload or slow storage, memory and retained journal disk stay bounded via `RetryAfter` admission control.
+- **I13 (JSON Patch fidelity):** Lazy UTF-8 JSON splicing matches a reference parsed-DOM evaluator on every patch and error case.
+- **I14 (Delete before-images):** Every delete of an existing key records the exact pre-delete document; missing-key deletes write no log entry.
