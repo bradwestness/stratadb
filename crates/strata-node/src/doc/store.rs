@@ -1,0 +1,496 @@
+//! Owner document store driving linearizable `Get`, `Put`, `Patch`, `Delete`, atomic
+//! transaction-group `Batch`, optimistic concurrency (`if_version`), and durable
+//! idempotency (`I1`–`I6`, `I13`, `I14`).
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use strata_keys::{KeyTuple, encode_tuple};
+use strata_substrate::{Clock, Env, LogPosition};
+
+use crate::repl::{CommitOutcome, LogRecord, PartitionOwner};
+
+use super::error::DocError;
+use super::idempotency::{CachedIdempotency, IdempotencyTable};
+use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
+use super::types::{
+    BatchMutation, BatchRequest, BatchResult, DeleteRequest, DeleteResult, DocStoreConfig,
+    DocumentVersion, MAX_DOC_LOG_RECORD_BYTES, PatchRequest, PatchResult, PutRequest, PutResult,
+    StoredDocument, fingerprint_batch, fingerprint_delete, fingerprint_patch, fingerprint_put,
+};
+use super::validate::{
+    evaluate_delete, evaluate_patch, evaluate_put, stage_batch_mutations, validate_batch_request,
+    validate_delete_request, validate_encoded_key, validate_patch_request, validate_put_request,
+};
+
+const REPLAY_PAGE_SIZE: usize = 512;
+
+/// Owner-side document state machine backed by a replicated [`PartitionOwner`] log.
+///
+/// Both live mutations and failover recovery apply committed [`DocLogRecord`] entries through
+/// the exact same deterministic log-replay path, ensuring memtable state, delete before-images
+/// (`I14`), and durable idempotency keys (`I6`) stay identical across restarts and failovers.
+pub struct PartitionDocumentStore {
+    owner: PartitionOwner,
+    config: DocStoreConfig,
+    memtable: BTreeMap<Bytes, StoredDocument>,
+    applied_position: LogPosition,
+    idempotency: IdempotencyTable,
+}
+
+impl PartitionDocumentStore {
+    /// Activates (or rehydrates) `owner` and replays all committed log entries into the memtable
+    /// and durable idempotency table.
+    pub async fn open_and_activate<E: Env>(
+        mut owner: PartitionOwner,
+        env: &E,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        if let Some(policy) = &config.reconfig_policy {
+            policy.validate()?;
+        }
+        owner.recover_and_activate(env).await?;
+        let mut store = Self {
+            owner,
+            idempotency: IdempotencyTable::new(
+                config.max_idempotency_entries,
+                config.max_idempotency_bytes,
+            ),
+            config,
+            memtable: BTreeMap::new(),
+            applied_position: LogPosition(0),
+        };
+        store.sync_applied_log().await?;
+        Ok(store)
+    }
+
+    /// Returns a shared reference to the underlying [`PartitionOwner`].
+    #[must_use]
+    pub const fn owner(&self) -> &PartitionOwner {
+        &self.owner
+    }
+
+    /// Returns a mutable reference to the underlying [`PartitionOwner`] (for lifecycle operations
+    /// such as membership reconciliation).
+    #[must_use]
+    pub fn owner_mut(&mut self) -> &mut PartitionOwner {
+        &mut self.owner
+    }
+
+    /// Consumes this store and returns the underlying [`PartitionOwner`].
+    #[must_use]
+    pub fn into_owner(self) -> PartitionOwner {
+        self.owner
+    }
+
+    /// Returns the highest log position applied into the local memtable.
+    #[must_use]
+    pub const fn applied_position(&self) -> LogPosition {
+        self.applied_position
+    }
+
+    /// Returns the number of live documents currently in the memtable.
+    #[must_use]
+    pub fn doc_count(&self) -> usize {
+        self.memtable.len()
+    }
+
+    /// Returns the number of cached durable idempotency entries currently retained.
+    #[must_use]
+    pub fn idempotency_count(&self) -> usize {
+        self.idempotency.len()
+    }
+
+    /// Returns the estimated RAM bytes currently retained by the durable idempotency table.
+    #[must_use]
+    pub const fn idempotency_bytes(&self) -> usize {
+        self.idempotency.retained_bytes()
+    }
+
+    /// Linearizable owner point read (`I5`): confirms read-index quorum authority before reading
+    /// the memtable at or above the confirmed commit position.
+    pub async fn get<E: Env>(
+        &mut self,
+        env: &E,
+        key: &[u8],
+    ) -> Result<Option<StoredDocument>, DocError> {
+        validate_encoded_key(key)?;
+        self.confirm_read_authority(env).await?;
+        Ok(self.memtable.get(key).cloned())
+    }
+
+    /// Convenience linearizable [`Self::get`] accepting a [`KeyTuple`].
+    pub async fn get_tuple<E: Env>(
+        &mut self,
+        env: &E,
+        tuple: &KeyTuple,
+    ) -> Result<Option<StoredDocument>, DocError> {
+        let encoded = encode_tuple(&tuple.0)?;
+        self.get(env, &encoded).await
+    }
+
+    /// Commits a single UTF-8 JSON document upsert with optional optimistic concurrency
+    /// (`if_version` / `if_not_exists`) and durable idempotency (`I1`–`I6`).
+    pub async fn put<E: Env>(&mut self, env: &E, req: PutRequest) -> Result<PutResult, DocError> {
+        validate_put_request(&req)?;
+        let fp = fingerprint_put(&req);
+        if let Some(cached) = self
+            .prepare_and_check_idempotency(
+                env,
+                req.idempotency_key.as_deref(),
+                DocRecordKind::Put,
+                fp,
+            )
+            .await?
+        {
+            return cached.to_put_result(true);
+        }
+
+        let mutation = self
+            .evaluate_with_authority(env, |s| evaluate_put(&req, s.memtable.get(&req.key)))
+            .await?;
+        let record = DocLogRecord {
+            kind: DocRecordKind::Put,
+            updated_at_micros: wall_micros(env),
+            request_fingerprint: fp,
+            idempotency_key: req.idempotency_key,
+            mutations: vec![mutation],
+        };
+        let committed = self.commit_and_apply_record(env, record).await?;
+        committed.to_put_result(false)
+    }
+
+    /// Commits an atomic lazy UTF-8 JSON `Patch` (`set`, `add`, `remove`, `replace`, `increment`,
+    /// `move`) with optional `if_version` and durable idempotency (`I6`, `I13`).
+    pub async fn patch<E: Env>(
+        &mut self,
+        env: &E,
+        req: PatchRequest,
+    ) -> Result<PatchResult, DocError> {
+        validate_patch_request(&req)?;
+        let fp = fingerprint_patch(&req);
+        if let Some(cached) = self
+            .prepare_and_check_idempotency(
+                env,
+                req.idempotency_key.as_deref(),
+                DocRecordKind::Patch,
+                fp,
+            )
+            .await?
+        {
+            return cached.to_patch_result(req.return_document, true);
+        }
+
+        let mutation = self
+            .evaluate_with_authority(env, |s| evaluate_patch(&req, s.memtable.get(&req.key)))
+            .await?;
+        let record = DocLogRecord {
+            kind: DocRecordKind::Patch,
+            updated_at_micros: wall_micros(env),
+            request_fingerprint: fp,
+            idempotency_key: req.idempotency_key,
+            mutations: vec![mutation],
+        };
+        let committed = self.commit_and_apply_record(env, record).await?;
+        committed.to_patch_result(req.return_document, false)
+    }
+
+    /// Deletes a document and durably records its exact previous document bytes (`I14`).
+    pub async fn delete<E: Env>(
+        &mut self,
+        env: &E,
+        req: DeleteRequest,
+    ) -> Result<DeleteResult, DocError> {
+        validate_delete_request(&req)?;
+        let fp = fingerprint_delete(&req);
+        if let Some(cached) = self
+            .prepare_and_check_idempotency(
+                env,
+                req.idempotency_key.as_deref(),
+                DocRecordKind::Delete,
+                fp,
+            )
+            .await?
+        {
+            return cached.to_delete_result(true);
+        }
+
+        let mutation = self
+            .evaluate_with_authority(env, |s| evaluate_delete(&req, s.memtable.get(&req.key)))
+            .await?;
+        if matches!(mutation, CommittedMutation::NoopDelete { .. }) && req.idempotency_key.is_none()
+        {
+            // Confirm linearizable authority before reporting a non-existent key delete (`I5`).
+            self.confirm_read_authority(env).await?;
+            if self.memtable.contains_key(&req.key) {
+                return Err(DocError::InvalidRequest(
+                    "concurrent state change during delete; retry".to_owned(),
+                ));
+            }
+            return Ok(DeleteResult {
+                deleted: false,
+                version: None,
+                previous: None,
+                deduplicated: false,
+            });
+        }
+
+        let record = DocLogRecord {
+            kind: DocRecordKind::Delete,
+            updated_at_micros: wall_micros(env),
+            request_fingerprint: fp,
+            idempotency_key: req.idempotency_key,
+            mutations: vec![mutation],
+        };
+        let committed = self.commit_and_apply_record(env, record).await?;
+        committed.to_delete_result(false)
+    }
+
+    /// Atomically executes multiple mutations targeting keys within a single transaction group,
+    /// committing all operations in one replicated log entry (`I1`–`I6`, `I13`, `I14`).
+    pub async fn batch<E: Env>(
+        &mut self,
+        env: &E,
+        req: BatchRequest,
+    ) -> Result<BatchResult, DocError> {
+        validate_batch_request(&req, self.config.group_depth)?;
+        let fp = fingerprint_batch(&req);
+        let return_patch_docs: Vec<bool> = req
+            .ops
+            .iter()
+            .map(|op| match op {
+                BatchMutation::Patch(p) => p.return_document,
+                BatchMutation::Put(_) | BatchMutation::Delete(_) => false,
+            })
+            .collect();
+
+        if let Some(cached) = self
+            .prepare_and_check_idempotency(
+                env,
+                req.idempotency_key.as_deref(),
+                DocRecordKind::Batch,
+                fp,
+            )
+            .await?
+        {
+            return cached.to_batch_result(&return_patch_docs, true);
+        }
+
+        let updated_at_micros = wall_micros(env);
+        let mutations = self
+            .evaluate_with_authority(env, |s| {
+                let provisional_version = DocumentVersion {
+                    epoch: s.owner.head().epoch,
+                    position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
+                };
+                stage_batch_mutations(&s.memtable, &req, provisional_version, updated_at_micros)
+            })
+            .await?;
+        let record = DocLogRecord {
+            kind: DocRecordKind::Batch,
+            updated_at_micros,
+            request_fingerprint: fp,
+            idempotency_key: req.idempotency_key,
+            mutations,
+        };
+        let committed = self.commit_and_apply_record(env, record).await?;
+        committed.to_batch_result(&return_patch_docs, false)
+    }
+
+    /// Replays any newly committed log entries from `owner.local_replica()` into `memtable` and
+    /// `idempotency` up through `owner.commit_index()`.
+    pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
+        let target = self.owner.commit_index();
+        while self.applied_position < target {
+            let mut expected_pos = LogPosition(
+                self.applied_position
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
+            );
+            let entries = self
+                .owner
+                .local_replica()
+                .entries_from(expected_pos, REPLAY_PAGE_SIZE)
+                .await;
+            if entries.is_empty() {
+                return Err(DocError::Codec(format!(
+                    "missing committed log entries starting at pos {} (commit_index={})",
+                    expected_pos.0, target.0
+                )));
+            }
+            for entry in entries {
+                if expected_pos > target {
+                    break;
+                }
+                if entry.position != expected_pos {
+                    return Err(DocError::Codec(format!(
+                        "non-contiguous committed log entry: expected pos {}, found {} (commit_index={})",
+                        expected_pos.0, entry.position.0, target.0
+                    )));
+                }
+                match LogRecord::decode(&entry.payload)? {
+                    LogRecord::Barrier { .. } => {}
+                    LogRecord::Data { payload } => {
+                        let rec = DocLogRecord::decode(&payload)?;
+                        let version = DocumentVersion {
+                            epoch: entry.epoch,
+                            position: entry.position,
+                        };
+                        self.apply_committed_record(version, &rec);
+                    }
+                }
+                self.applied_position = entry.position;
+                if self.applied_position == target {
+                    return Ok(());
+                }
+                expected_pos = LogPosition(
+                    expected_pos
+                        .0
+                        .checked_add(1)
+                        .ok_or_else(|| DocError::Codec("applied position overflow".to_owned()))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_and_check_idempotency<E: Env>(
+        &mut self,
+        env: &E,
+        key: Option<&str>,
+        kind: DocRecordKind,
+        fp: u64,
+    ) -> Result<Option<CachedIdempotency>, DocError> {
+        self.owner
+            .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
+            .await?;
+        let _ = self
+            .owner
+            .commit_pending(env, self.config.reconfig_policy.as_ref())
+            .await?;
+        self.sync_applied_log().await?;
+        let Some(k) = key else {
+            return Ok(None);
+        };
+        if matches!(self.idempotency.lookup(k, kind, fp), Ok(None)) {
+            return Ok(None);
+        }
+        // Confirm linearizable read authority (`I5`, `I6`) before serving a cached hit or
+        // returning `IdempotencyConflict`, so fenced/partitioned owners step down or report
+        // quorum failure instead of answering from stale in-memory state.
+        self.confirm_read_authority(env).await?;
+        Ok(self.idempotency.lookup(k, kind, fp)?.cloned())
+    }
+
+    async fn confirm_read_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+        self.owner
+            .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
+            .await?;
+        let _ = match &self.config.reconfig_policy {
+            Some(policy) => self.owner.read_index_with_shrink(env, policy).await?,
+            None => self.owner.read_index(env).await?,
+        };
+        self.sync_applied_log().await
+    }
+
+    async fn evaluate_with_authority<E, T, F>(&mut self, env: &E, eval: F) -> Result<T, DocError>
+    where
+        E: Env,
+        F: Fn(&Self) -> Result<T, DocError>,
+    {
+        match eval(self) {
+            Ok(val) => Ok(val),
+            Err(err) if is_state_dependent_error(&err) => {
+                let before = self.applied_position;
+                self.confirm_read_authority(env).await?;
+                if self.applied_position > before {
+                    eval(self)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn commit_and_apply_record<E: Env>(
+        &mut self,
+        env: &E,
+        record: DocLogRecord,
+    ) -> Result<CachedIdempotency, DocError> {
+        let encoded_len = record.encoded_len()?;
+        if encoded_len > MAX_DOC_LOG_RECORD_BYTES {
+            return Err(DocError::InvalidRequest(format!(
+                "encoded document mutation ({encoded_len} bytes) exceeds limit {MAX_DOC_LOG_RECORD_BYTES}"
+            )));
+        }
+        let encoded = record.encode()?;
+        let committed_pos = match &self.config.reconfig_policy {
+            Some(policy) => match self
+                .owner
+                .commit_batch_with_shrink(env, vec![encoded], policy)
+                .await?
+            {
+                CommitOutcome::Committed { positions }
+                | CommitOutcome::ShrunkAndCommitted { positions, .. } => positions[0],
+            },
+            None => self.owner.commit_batch(env, vec![encoded]).await?[0],
+        };
+        let point = self
+            .owner
+            .local_replica()
+            .point_at(committed_pos)
+            .await
+            .ok_or_else(|| {
+                DocError::Codec(format!(
+                    "committed entry at pos {} missing from local replica",
+                    committed_pos.0
+                ))
+            })?;
+        self.sync_applied_log().await?;
+        let version = DocumentVersion {
+            epoch: point.epoch,
+            position: point.position,
+        };
+        Ok(CachedIdempotency::from_record(version, &record))
+    }
+
+    fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+        for mutation in &rec.mutations {
+            match mutation {
+                CommittedMutation::Put { key, new_json, .. }
+                | CommittedMutation::Patch { key, new_json, .. } => {
+                    self.memtable.insert(
+                        key.clone(),
+                        StoredDocument {
+                            key: key.clone(),
+                            json: new_json.clone(),
+                            version,
+                            updated_at_micros: rec.updated_at_micros,
+                        },
+                    );
+                }
+                CommittedMutation::Delete { key, .. } => {
+                    self.memtable.remove(key);
+                }
+                CommittedMutation::NoopDelete { .. } => {}
+            }
+        }
+        self.idempotency.record_from_log(version, rec);
+    }
+}
+
+const fn is_state_dependent_error(err: &DocError) -> bool {
+    matches!(
+        err,
+        DocError::NotFound
+            | DocError::VersionMismatch { .. }
+            | DocError::Patch(_)
+            | DocError::InvalidRequest(_)
+    )
+}
+
+fn wall_micros<E: Env>(env: &E) -> i64 {
+    i64::try_from(env.clock().wall().0).unwrap_or(i64::MAX)
+}

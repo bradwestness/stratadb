@@ -16,5 +16,9 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+strata-keys.workspace = true
+
 [lints]
 workspace = true

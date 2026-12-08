@@ -19,6 +19,7 @@ use super::quorum_recovery::{
     PeerProbeOutcome, activate_head_record, ensure_epoch_barrier, probe_current_peers,
     reconcile_prev_quorum_if_needed,
 };
+use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
 use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
@@ -36,7 +37,7 @@ pub struct PartitionOwner {
     pub(super) commit_index: LogPosition,
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
-    pub(super) pending_reconfig: Option<(Epoch, u64)>,
+    pub(super) pending_reconfig: Option<PendingReconfig>,
     pub(super) ready: bool,
     pub(super) stepped_down: bool,
 }
@@ -466,7 +467,7 @@ impl PartitionOwner {
         self.ready = false;
     }
 
-    async fn replicate_all_peers<E: Env>(
+    pub(super) async fn replicate_all_peers<E: Env>(
         &mut self,
         env: &E,
         peers: &[String],

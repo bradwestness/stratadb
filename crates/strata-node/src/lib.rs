@@ -5,6 +5,7 @@
 //! `strata-sim`.
 
 pub mod coord;
+pub mod doc;
 pub mod repl;
 
 use serde::{Deserialize, Serialize};
