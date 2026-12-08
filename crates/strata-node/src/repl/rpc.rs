@@ -53,7 +53,7 @@ pub fn degraded_segment_path(
     .map_err(|e| ReplError::Codec(format!("invalid degraded segment path: {e}")))
 }
 
-/// Conservative upper bound on the serialized JSON wire bytes of `entry` inside [`wire_entries`].
+/// Conservative upper bound on the serialized JSON wire bytes of `entry` inside [`AppendRequest`] or [`ProbeResponse`].
 #[must_use]
 pub fn estimated_entry_wire_bytes(entry: &LogEntry) -> usize {
     WIRE_ENTRY_OVERHEAD_BYTES.saturating_add(base64_encoded_len(entry.payload.len()))

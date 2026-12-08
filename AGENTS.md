@@ -57,5 +57,6 @@ Run before committing or pushing any change:
 ./scripts/check-file-sizes.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib
 cargo test --workspace
 ```
