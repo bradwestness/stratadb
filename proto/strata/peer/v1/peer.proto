@@ -1,0 +1,167 @@
+syntax = "proto3";
+
+package strata.peer.v1;
+
+// Durable log coordinate combining log position and entry epoch.
+message LogPoint {
+  uint64 position = 1;
+  uint64 epoch = 2;
+}
+
+// One replicated partition log entry carrying compact LogRecord bytes.
+message LogEntry {
+  uint64 position = 1;
+  uint64 epoch = 2;
+  bytes payload = 3;
+}
+
+// Request from partition owner to a replica to match prev, optionally truncate a
+// divergent uncommitted tail, durably append entries, and advance leader_commit.
+message AppendRequest {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  LogPoint prev = 3;
+  repeated LogEntry entries = 4;
+  uint64 leader_commit = 5;
+  // Target point that completes an in-progress multi-chunk catch-up (A1, I1).
+  optional LogPoint catchup_target = 6;
+}
+
+// Replica accepted the append and durably synced through durable_position.
+message AppendAccepted {
+  uint64 promised_epoch = 1;
+  uint64 durable_position = 2;
+}
+
+// Replica rejected the request because it has already promised a strictly higher epoch (A1).
+message PeerFenced {
+  uint64 promised_epoch = 1;
+}
+
+// Replica log did not match prev (A2); owner should backtrack using conflict_position.
+message AppendLogMismatch {
+  uint64 promised_epoch = 1;
+  LogPoint last_point = 2;
+  uint64 conflict_position = 3;
+}
+
+// Reply from a replica to an AppendRequest.
+message AppendResponse {
+  oneof result {
+    AppendAccepted accepted = 1;
+    PeerFenced fenced = 2;
+    AppendLogMismatch log_mismatch = 3;
+  }
+}
+
+// Request sent by a new owner during epoch recovery to fence replicas (A1)
+// and inspect their durable log tail (A2, A4).
+message ProbeRequest {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  // Return entries strictly after entries_after (bounded by max_entries and RPC byte budget).
+  // Setting max_entries = 0 performs a metadata/fencing-only probe returning no entries.
+  uint64 entries_after = 3;
+  uint32 max_entries = 4;
+}
+
+// Replica fenced promised_epoch >= request.epoch and reports its durable log state.
+message ProbeOk {
+  uint64 promised_epoch = 1;
+  LogPoint last_point = 2;
+  uint64 commit_index = 3;
+  // Minimum durable tip required before acting as an intact prev_quorum witness.
+  LogPoint min_witness_point = 4;
+  repeated LogEntry entries = 5;
+}
+
+// Reply from a replica to a ProbeRequest.
+message ProbeResponse {
+  oneof result {
+    ProbeOk ok = 1;
+    PeerFenced fenced = 2;
+  }
+}
+
+// Quorum liveness and authority check for linearizable owner reads (I5).
+message ReadIndexRequest {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  uint64 read_index = 3;
+}
+
+// Replica confirms promised_epoch == request.epoch (owner is not fenced).
+message ReadIndexConfirmed {
+  uint64 promised_epoch = 1;
+}
+
+// Reply from a replica to a ReadIndexRequest.
+message ReadIndexResponse {
+  oneof result {
+    ReadIndexConfirmed confirmed = 1;
+    PeerFenced fenced = 2;
+  }
+}
+
+// Pull-based log fetch request for learner catch-up and peer feed tailing.
+message FetchLogRequest {
+  string partition_id = 1;
+  uint64 min_epoch = 2;
+  uint64 from_position = 3;
+  uint64 max_entries = 4;
+}
+
+// One streamed chunk of durable committed log entries returned by FetchLog.
+message FetchLogChunk {
+  uint64 epoch = 1;
+  uint64 commit_index = 2;
+  repeated LogEntry entries = 3;
+  bool reached_tip = 4;
+}
+
+// Lightweight owner heartbeat checking peer health and optionally advancing replica commit_index
+// without appending data. A replica may advance commit_index to commit_point.position ONLY when
+// its local durable log contains an entry matching commit_point (both position and epoch),
+// preventing commit advancement over divergent uncommitted entries (I3, A2).
+message HeartbeatRequest {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  string owner_node_id = 3;
+  // Owner's committed (position, epoch) coordinate, or (0, 0) when nothing is committed yet.
+  LogPoint commit_point = 4;
+}
+
+// Replica acknowledged the heartbeat at promised_epoch.
+message HeartbeatAck {
+  uint64 promised_epoch = 1;
+  uint64 durable_position = 2;
+}
+
+// Reply from a replica to a HeartbeatRequest.
+message HeartbeatResponse {
+  oneof result {
+    HeartbeatAck ack = 1;
+    PeerFenced fenced = 2;
+  }
+}
+
+// Node-to-node partition replication, epoch recovery, read-index, and log-fetch service.
+service PeerReplication {
+  // Appends a bounded batch of log entries with prev-point log matching (A1, A2, A3).
+  rpc Append(AppendRequest) returns (AppendResponse);
+
+  // Pipelined bidirectional streaming variant of Append for high-throughput group commit.
+  rpc AppendStream(stream AppendRequest) returns (stream AppendResponse);
+
+  // Fences a replica at a new epoch and paginates its durable tail for recovery (A1, A4).
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
+
+  // Confirms linearizable owner read authority at the requested commit index (I5).
+  rpc ReadIndex(ReadIndexRequest) returns (ReadIndexResponse);
+
+  // Streams committed log entries starting at from_position for catch-up or feed tailing.
+  rpc FetchLog(FetchLogRequest) returns (stream FetchLogChunk);
+
+  // Checks peer health and advances replica commit_index only on an exact commit_point match (I3).
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}

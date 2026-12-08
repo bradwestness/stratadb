@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package strata.v1;
+
+import "strata/v1/types.proto";
+
+// Definition of one named level in a keyspace's hierarchical tuple key.
+message KeyLevelSpec {
+  string name = 1;
+  KeyLevelType level_type = 2;
+}
+
+// Definition of one extracted key level in a local or global secondary index.
+message IndexKeyLevelSpec {
+  string name = 1;
+  KeyLevelType level_type = 2;
+  // Extraction expression such as "$key.sku" or "$.status".
+  string source_expr = 3;
+}
+
+// Declarative secondary index specification.
+message IndexSpec {
+  string name = 1;
+  IndexScope scope = 2;
+  repeated IndexKeyLevelSpec key_levels = 3;
+  IndexState state = 4;
+}
+
+// Declarative specification of a StrataDB keyspace.
+message KeyspaceSpec {
+  KeyspaceRef keyspace = 1;
+  TierProfile tier_profile = 2;
+  repeated KeyLevelSpec key_levels = 3;
+  // Prefix depth defining atomic transaction groups (splits never cut within group_depth).
+  uint32 group_depth = 4;
+  FeedImageMode feed_images = 5;
+  optional uint64 default_ttl_seconds = 6;
+  repeated IndexSpec indexes = 7;
+}
+
+// Request to fetch the current routing table for a keyspace.
+message GetRoutingRequest {
+  KeyspaceRef keyspace = 1;
+  // When set and equal to current routing_version, server may return unchanged = true.
+  optional uint64 known_version = 2;
+}
+
+// Current routing table snapshot for a keyspace.
+message GetRoutingResponse {
+  uint64 routing_version = 1;
+  bool unchanged = 2;
+  repeated PartitionRoute partitions = 3;
+}
+
+// Request to create a new keyspace.
+message CreateKeyspaceRequest {
+  KeyspaceSpec spec = 1;
+  bool if_not_exists = 2;
+}
+
+// Confirmation of keyspace creation.
+message CreateKeyspaceResponse {
+  KeyspaceSpec spec = 1;
+  uint64 routing_version = 2;
+  bool created = 3;
+}
+
+// Request to describe an existing keyspace.
+message DescribeKeyspaceRequest {
+  KeyspaceRef keyspace = 1;
+}
+
+// Description of an existing keyspace.
+message DescribeKeyspaceResponse {
+  KeyspaceSpec spec = 1;
+  uint64 routing_version = 2;
+}
+
+// Request to list keyspaces in a namespace (empty namespace lists "default").
+message ListKeyspacesRequest {
+  string namespace = 1;
+}
+
+// Keyspaces present in the requested namespace.
+message ListKeyspacesResponse {
+  repeated KeyspaceSpec keyspaces = 1;
+}
+
+// One planned or applied schema change emitted by ApplySchema.
+message SchemaChange {
+  string target = 1;
+  string action = 2;
+  string detail = 3;
+}
+
+// Declarative schema-as-code plan/apply request.
+message ApplySchemaRequest {
+  string namespace = 1;
+  repeated KeyspaceSpec keyspaces = 2;
+  // When true, computes the migration plan without mutating cluster metadata.
+  bool dry_run = 3;
+}
+
+// Result of planning or applying a declarative schema change.
+message ApplySchemaResponse {
+  bool applied = 1;
+  repeated SchemaChange changes = 2;
+}
+
+// Request for secondary index recommendations based on observed Scan telemetry.
+message GetIndexAdviceRequest {
+  KeyspaceRef keyspace = 1;
+}
+
+// One recommended secondary index candidate.
+message IndexRecommendation {
+  string suggested_name = 1;
+  IndexScope recommended_scope = 2;
+  repeated IndexKeyLevelSpec key_levels = 3;
+  string rationale = 4;
+  uint64 observed_scans = 5;
+}
+
+// Index recommendations for a keyspace.
+message GetIndexAdviceResponse {
+  repeated IndexRecommendation recommendations = 1;
+}
+
+// Lightweight node health check request.
+message HealthRequest {}
+
+// Node health and identity summary.
+message HealthResponse {
+  string node_id = 1;
+  string zone = 2;
+  bool ready = 3;
+  string version = 4;
+}
+
+// Control-plane service for routing discovery, keyspace schema management, and diagnostics.
+service StrataAdmin {
+  // Returns the authoritative partition routing table for a keyspace.
+  rpc GetRouting(GetRoutingRequest) returns (GetRoutingResponse);
+
+  // Creates a new keyspace with its hierarchical tuple schema and tier profile.
+  rpc CreateKeyspace(CreateKeyspaceRequest) returns (CreateKeyspaceResponse);
+
+  // Describes an existing keyspace and its indexes.
+  rpc DescribeKeyspace(DescribeKeyspaceRequest) returns (DescribeKeyspaceResponse);
+
+  // Lists keyspaces in a namespace.
+  rpc ListKeyspaces(ListKeyspacesRequest) returns (ListKeyspacesResponse);
+
+  // Plans (dry_run = true) or applies declarative schema-as-code changes.
+  rpc ApplySchema(ApplySchemaRequest) returns (ApplySchemaResponse);
+
+  // Returns secondary index advice derived from recent query selectivity metrics.
+  rpc GetIndexAdvice(GetIndexAdviceRequest) returns (GetIndexAdviceResponse);
+
+  // Reports node liveness and readiness status.
+  rpc Health(HealthRequest) returns (HealthResponse);
+}

@@ -57,7 +57,8 @@ flowchart LR
 |---|---|
 | `crates/strata-substrate` | Four seam traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`), `Env`, `VersionToken`, `PutMode`, in-memory adapters, and the `testkit` capability conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `CK1`–`CK3`) |
 | `crates/strata-keys` | Order-preserving hierarchical tuple encoding, range/exclusive-end helpers, transaction-group prefixes, and wildcard skip-scan range planner |
-| `crates/strata-host` | Host-local adapters: `FilesystemObjectStore` (atomic create-only & CAS updates on local disk), `SystemClock`, and (Phase 1) `FormattedJournal` + gRPC peer transport |
+| `crates/strata-proto` | Pure-Rust (`protox` + `tonic-prost`) gRPC and protobuf contracts for `strata.peer.v1` (`PeerReplication`) and `strata.v1` (`StrataData`, `StrataFeed`, `StrataAdmin`) from `proto/`, plus strict wire-boundary validators |
+| `crates/strata-host` | Host-local adapters: `FilesystemObjectStore` (atomic create-only & CAS updates on local disk), `SystemClock`, and `FormattedJournal` (CRC32C group-commit journal) |
 | `crates/strata-cloud` | Multi-cloud PaaS object-store adapters over `object_store` behind cargo features (`s3`, `azure`, `gcs`, `s3-compatible`) — strictly isolated from engine crates |
 | `crates/strata-node` | Cloud-agnostic, deterministic database engine library generic over `E: Env` |
 | `crates/strata-sim` | Deterministic simulation harness, virtual seams, fault injector, and invariant checkers (never links `strata-host` or `strata-cloud`) |

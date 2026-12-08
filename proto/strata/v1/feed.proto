@@ -1,0 +1,110 @@
+syntax = "proto3";
+
+package strata.v1;
+
+import "strata/v1/types.proto";
+
+// Reason a document tombstone was emitted on the change feed.
+enum DeleteReason {
+  DELETE_REASON_UNSPECIFIED = 0;
+  DELETE_REASON_EXPLICIT = 1;
+  DELETE_REASON_EXPIRED = 2;
+}
+
+// Durable partition-scoped position cursor for pull-model change-feed consumers.
+message FeedCursor {
+  string partition_id = 1;
+  uint64 epoch = 2;
+  uint64 position = 3;
+}
+
+// Upsert change-feed payload carrying the new document and optional previous image.
+message UpsertEvent {
+  optional bytes old_json = 1;
+  bytes new_json = 2;
+  DocumentVersion version = 3;
+}
+
+// Delete change-feed payload carrying the exact before-image and deletion reason (I14).
+message DeleteEvent {
+  bytes old_json = 1;
+  DocumentVersion version = 2;
+  DeleteReason reason = 3;
+}
+
+// One ordered committed mutation emitted on a partition's change feed (I8).
+message ChangeEvent {
+  FeedCursor cursor = 1;
+  TupleKey key = 2;
+  bytes encoded_key = 3;
+  int64 committed_at_micros = 4;
+  oneof kind {
+    UpsertEvent upsert = 5;
+    DeleteEvent delete = 6;
+  }
+}
+
+// Lineage marker emitted when a subscribed parent partition reaches Seal(split_at_position).
+message PartitionSealed {
+  string partition_id = 1;
+  uint64 split_at_position = 2;
+  repeated string child_partition_ids = 3;
+}
+
+// One streamed item returned by StrataFeed.Subscribe.
+message SubscribeItem {
+  oneof item {
+    ChangeEvent change = 1;
+    PartitionSealed sealed = 2;
+    FeedCursor heartbeat = 3;
+  }
+}
+
+// Request to tail a partition's committed change feed from a cursor or consumer checkpoint.
+message SubscribeRequest {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+  string partition_id = 3;
+  oneof start_from {
+    FeedCursor cursor = 4;
+    bool from_beginning = 5;
+    bool from_latest = 6;
+    bool from_checkpoint = 7;
+  }
+  uint32 max_batch_size = 8;
+}
+
+// Request to durably checkpoint one or more partition cursors for a consumer group.
+message CheckpointRequest {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+  repeated FeedCursor cursors = 3;
+}
+
+// Acknowledgement of persisted consumer-group checkpoints.
+message CheckpointResponse {
+  uint64 updated_count = 1;
+}
+
+// Request to inspect persisted partition cursors for a consumer group.
+message GetCheckpointsRequest {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+}
+
+// Persisted consumer-group cursors across partitions.
+message GetCheckpointsResponse {
+  repeated FeedCursor cursors = 1;
+}
+
+// Pull-model change-feed service backed directly by partition commit logs and archives (I8).
+service StrataFeed {
+  // Streams committed mutations, heartbeats, and split-lineage Seal markers for a partition.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeItem);
+
+  // Persists consumer-group checkpoints in StrataDB's internal cursor keyspace.
+  rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
+
+  // Reads currently stored checkpoints for a consumer group.
+  rpc GetCheckpoints(GetCheckpointsRequest) returns (GetCheckpointsResponse);
+}
