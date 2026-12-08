@@ -899,3 +899,36 @@ async fn corrupt_body_before_torn_or_damaged_next_frame_is_rejected_without_trun
         "contiguous corruption must not truncate Frame 1"
     );
 }
+
+#[tokio::test]
+async fn save_meta_is_monotonic_and_never_regresses_promised_epoch() {
+    let dir = TempDir::new().expect("tempdir");
+    {
+        let journal = FormattedJournal::open_local(dir.path()).expect("open");
+        journal
+            .save_meta(&ReplicaMeta {
+                promised_epoch: Epoch(7),
+            })
+            .await
+            .expect("save 7");
+        journal
+            .save_meta(&ReplicaMeta {
+                promised_epoch: Epoch(3),
+            })
+            .await
+            .expect("lower epoch must be monotonic no-op");
+        assert_eq!(
+            journal.load_meta().await.expect("load"),
+            Some(ReplicaMeta {
+                promised_epoch: Epoch(7)
+            })
+        );
+    }
+    let reopened = FormattedJournal::open_local(dir.path()).expect("reopen");
+    assert_eq!(
+        reopened.load_meta().await.expect("load reopened"),
+        Some(ReplicaMeta {
+            promised_epoch: Epoch(7)
+        })
+    );
+}

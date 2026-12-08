@@ -1702,10 +1702,13 @@ dependencies = [
 name = "strata-node"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "rand 0.9.5",
  "serde",
+ "serde_json",
  "strata-substrate",
  "thiserror",
+ "tokio",
  "toml",
 ]
 

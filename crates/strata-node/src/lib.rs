@@ -4,6 +4,8 @@
 //! or cloud SDK dependencies so the entire engine runs identically inside
 //! `strata-sim`.
 
+pub mod coord;
+
 use serde::{Deserialize, Serialize};
 use strata_substrate::{DurabilityClass, Env, LogDevice, ObjectStore, Redundancy};
 use thiserror::Error;
