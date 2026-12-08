@@ -47,6 +47,7 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 
 strata-substrate = { path = "crates/strata-substrate" }
 strata-keys = { path = "crates/strata-keys" }
+strata-proto = { path = "crates/strata-proto" }
 strata-host = { path = "crates/strata-host" }
 strata-cloud = { path = "crates/strata-cloud" }
 strata-node = { path = "crates/strata-node" }

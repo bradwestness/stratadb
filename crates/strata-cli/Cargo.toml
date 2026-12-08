@@ -20,7 +20,7 @@ bytes.workspace = true
 clap.workspace = true
 serde.workspace = true
 strata-cloud.workspace = true
-strata-host.workspace = true
+strata-host = { workspace = true, default-features = false }
 strata-substrate.workspace = true
 tokio.workspace = true
 toml.workspace = true

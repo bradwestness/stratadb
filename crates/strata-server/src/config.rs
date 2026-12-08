@@ -1,5 +1,6 @@
 //! Configuration and `STRATA_STORE_URL` parsing for `strata-node`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -9,8 +10,22 @@ use strata_cloud::{CloudObjectStore, CloudStoreConfig};
 use strata_host::{FilesystemObjectStore, FormattedJournal};
 use strata_node::{NodeConfig, TierProfile};
 use strata_substrate::Redundancy;
-use strata_substrate::memory::MemoryObjectStore;
+use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use url::Url;
+
+use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
+
+/// Default local gRPC listen address (`127.0.0.1:7000`).
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7000";
+
+/// Default partition identifier hosted in single-partition Phase 1 mode.
+pub const DEFAULT_PARTITION_ID: &str = "p0";
+
+/// Default namespace hosted in single-partition Phase 1 mode.
+pub const DEFAULT_NAMESPACE: &str = "default";
+
+/// Default keyspace hosted in single-partition Phase 1 mode.
+pub const DEFAULT_KEYSPACE: &str = "default";
 
 /// CLI-selectable storage tier profile.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -51,6 +66,73 @@ impl From<CliLogAdapter> for LogAdapterKind {
 pub struct ServerConfig {
     pub node: NodeConfig,
     pub substrate: SubstrateSection,
+    #[serde(default)]
+    pub network: NetworkConfig,
+}
+
+/// Networking, peer directory, and single-partition bootstrap settings (`[network]`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Socket address to bind the gRPC listener on (e.g. `127.0.0.1:7000` or `127.0.0.1:0`).
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: String,
+    /// Address advertised to peers and clients (defaults to bound `listen_addr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_addr: Option<String>,
+    /// Static peer endpoint directory mapping `node_id -> addr` (`host:port` or `http://...`).
+    #[serde(default)]
+    pub peers: BTreeMap<String, String>,
+    /// Partition identifier hosted by this node.
+    #[serde(default = "default_partition_id")]
+    pub partition_id: String,
+    /// Namespace served by this partition.
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    /// Keyspace served by this partition.
+    #[serde(default = "default_keyspace")]
+    pub keyspace: String,
+    /// Initial replica membership when bootstrapping a brand-new `PartitionHead` (defaults to `[node_id]`).
+    #[serde(default)]
+    pub replicas: BTreeSet<String>,
+    /// Optional initial owner `node_id` when bootstrapping a brand-new `PartitionHead` (defaults to `node.node_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_owner: Option<String>,
+    /// Optional tuple prefix depth defining atomic transaction groups for `Batch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_depth: Option<usize>,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            advertise_addr: None,
+            peers: BTreeMap::new(),
+            partition_id: default_partition_id(),
+            namespace: default_namespace(),
+            keyspace: default_keyspace(),
+            replicas: BTreeSet::new(),
+            initial_owner: None,
+            group_depth: None,
+        }
+    }
+}
+
+fn default_listen_addr() -> String {
+    DEFAULT_LISTEN_ADDR.to_owned()
+}
+
+fn default_partition_id() -> String {
+    DEFAULT_PARTITION_ID.to_owned()
+}
+
+fn default_namespace() -> String {
+    DEFAULT_NAMESPACE.to_owned()
+}
+
+fn default_keyspace() -> String {
+    DEFAULT_KEYSPACE.to_owned()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -60,29 +142,36 @@ pub struct SubstrateSection {
     pub log: Option<LogDeviceConfig>,
 }
 
-/// Optional durable host log device configuration (`[substrate.log]`).
+/// Optional host log device configuration (`[substrate.log]`).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct LogDeviceConfig {
     pub adapter: LogAdapterKind,
+    #[serde(default)]
     pub path: PathBuf,
 }
 
-/// Supported durable host log device adapters (`LD5`).
+/// Supported host log device adapters (`LD5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogAdapterKind {
     LocalFile,
     VolumeFile,
+    /// Volatile in-memory log device (permitted only when `node.allow_volatile_log` is enabled).
+    Memory,
 }
 
 impl LogDeviceConfig {
-    /// Opens the configured durable [`FormattedJournal`].
-    pub fn open(&self) -> Result<FormattedJournal> {
-        let journal = match self.adapter {
-            LogAdapterKind::LocalFile => FormattedJournal::open_local(&self.path)?,
-            LogAdapterKind::VolumeFile => FormattedJournal::open_volume(&self.path)?,
-        };
-        Ok(journal)
+    /// Opens the configured [`ConfiguredLogDevice`].
+    pub fn open(&self) -> Result<ConfiguredLogDevice> {
+        match self.adapter {
+            LogAdapterKind::LocalFile => Ok(ConfiguredLogDevice::Formatted(
+                FormattedJournal::open_local(&self.path)?,
+            )),
+            LogAdapterKind::VolumeFile => Ok(ConfiguredLogDevice::Formatted(
+                FormattedJournal::open_volume(&self.path)?,
+            )),
+            LogAdapterKind::Memory => Ok(ConfiguredLogDevice::Memory(MemoryLogDevice::new())),
+        }
     }
 }
 
@@ -123,6 +212,17 @@ const fn default_single_zone() -> Redundancy {
     Redundancy::SingleZone
 }
 
+/// Parses a `node_id=addr` CLI flag pair.
+pub fn parse_peer_arg(raw: &str) -> Result<(String, String)> {
+    let Some((id, addr)) = raw.split_once('=') else {
+        bail!("invalid --peer value {raw:?}; expected format <node_id>=<addr>");
+    };
+    if id.is_empty() || addr.is_empty() {
+        bail!("invalid --peer value {raw:?}; node_id and addr must be non-empty");
+    }
+    Ok((id.to_owned(), addr.to_owned()))
+}
+
 /// Parses any supported `STRATA_STORE_URL` (`file://`, `memory://`, `s3://`, `gs://`, `az://`).
 pub fn parse_store_url(raw: &str) -> Result<PrimaryStoreConfig> {
     let parsed = Url::parse(raw).with_context(|| format!("invalid store URL {raw:?}"))?;
@@ -156,13 +256,6 @@ pub fn parse_store_url(raw: &str) -> Result<PrimaryStoreConfig> {
     }
 }
 
-/// Static-dispatch enum over compiled-in [`strata_substrate::ObjectStore`] adapters.
-pub enum ConfiguredObjectStore {
-    Filesystem(FilesystemObjectStore),
-    Memory(MemoryObjectStore),
-    Cloud(CloudObjectStore),
-}
-
 impl ConfiguredObjectStore {
     /// Instantiates the configured primary store adapter.
     pub fn from_config(cfg: &PrimaryStoreConfig) -> Result<Self> {
@@ -185,26 +278,39 @@ impl ConfiguredObjectStore {
 /// Builds a zero-config local development [`ServerConfig`].
 #[must_use]
 pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: bool) -> ServerConfig {
-    let primary = if in_memory {
-        PrimaryStoreConfig::Memory(MemoryConfig {
-            adapter: MemoryTag::Memory,
-            redundancy: Redundancy::SingleZone,
-        })
+    let (primary, log) = if in_memory {
+        (
+            PrimaryStoreConfig::Memory(MemoryConfig {
+                adapter: MemoryTag::Memory,
+                redundancy: Redundancy::SingleZone,
+            }),
+            Some(LogDeviceConfig {
+                adapter: LogAdapterKind::Memory,
+                path: PathBuf::new(),
+            }),
+        )
     } else {
-        PrimaryStoreConfig::Filesystem(FilesystemConfig {
-            adapter: FilesystemTag::Filesystem,
-            path: data_dir.join("store"),
-        })
+        (
+            PrimaryStoreConfig::Filesystem(FilesystemConfig {
+                adapter: FilesystemTag::Filesystem,
+                path: data_dir.join("store"),
+            }),
+            Some(LogDeviceConfig {
+                adapter: LogAdapterKind::LocalFile,
+                path: data_dir.join("journal"),
+            }),
+        )
     };
     ServerConfig {
         node: NodeConfig {
             node_id,
             zone,
             multi_zone: false,
-            allow_volatile_log: true,
-            default_profile: TierProfile::Object,
+            allow_volatile_log: in_memory,
+            default_profile: TierProfile::Full,
         },
-        substrate: SubstrateSection { primary, log: None },
+        substrate: SubstrateSection { primary, log },
+        network: NetworkConfig::default(),
     }
 }
 
@@ -241,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_toml_with_substrate_log_section() {
+    fn parses_toml_with_substrate_log_and_network_sections() {
         let raw = r#"
 [node]
 node_id = "node-1"
@@ -255,11 +361,28 @@ path = "/tmp/strata-store"
 [substrate.log]
 adapter = "local-file"
 path = "/tmp/strata-journal"
+
+[network]
+listen_addr = "127.0.0.1:7101"
+partition_id = "p0"
+namespace = "prod"
+keyspace = "orders"
+replicas = ["node-1", "node-2"]
+
+[network.peers]
+node-2 = "127.0.0.1:7102"
 "#;
         let cfg: ServerConfig = toml::from_str(raw).expect("parse toml");
         assert_eq!(cfg.node.default_profile, TierProfile::Full);
         let log = cfg.substrate.log.expect("log section present");
         assert_eq!(log.adapter, LogAdapterKind::LocalFile);
         assert_eq!(log.path, PathBuf::from("/tmp/strata-journal"));
+        assert_eq!(cfg.network.listen_addr, "127.0.0.1:7101");
+        assert_eq!(cfg.network.namespace, "prod");
+        assert_eq!(cfg.network.keyspace, "orders");
+        assert_eq!(
+            cfg.network.peers.get("node-2").map(String::as_str),
+            Some("127.0.0.1:7102")
+        );
     }
 }

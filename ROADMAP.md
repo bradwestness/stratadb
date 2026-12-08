@@ -6,8 +6,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 - **Substrate certification across real PaaS emulators**
   - Add CI / local integration runs of `OS1`–`OS11` against MinIO / VersityGW (`s3-compatible`), Azurite (`azure-blob`), and `fake-gcs-server` (`gcs`), including 64 MiB multipart create-only puts (`OS11`).
-- **Live gRPC server & peer transport wiring**
-  - Wire `strata.peer.v1.PeerReplication` (`TonicPeerTransport` + server) and `strata.v1` (`StrataData` / `StrataAdmin`) into `strata-host` and `strata-server` over `PartitionDocumentStore` and `FormattedJournal`.
 
 ## Next — Phase 2, 3 & 4: Tiered Storage, Multi-Partition Splits & Change Feed
 

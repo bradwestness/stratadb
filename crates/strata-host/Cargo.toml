@@ -6,15 +6,23 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["grpc"]
+grpc = ["dep:strata-node", "dep:strata-proto", "dep:tonic"]
+
 [dependencies]
 bytes.workspace = true
+strata-node = { workspace = true, optional = true }
+strata-proto = { workspace = true, optional = true }
 strata-substrate.workspace = true
 tokio.workspace = true
+tonic = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
 tempfile.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

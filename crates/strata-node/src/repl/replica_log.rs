@@ -7,8 +7,8 @@ use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, Replic
 
 use super::error::ReplError;
 use super::rpc::{
-    AppendRequest, LogRecord, MAX_ENTRIES_PER_RPC, estimated_entry_wire_bytes,
-    validate_log_entry_record,
+    AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
+    estimated_entry_wire_bytes,
 };
 
 pub(crate) struct ReplicaInner {
@@ -166,12 +166,14 @@ pub(crate) async fn ensure_promised_epoch<L: LogDevice>(
         return Ok(Err(current));
     }
     if epoch > current {
+        guard.needs_resync = true;
         log.save_meta(&ReplicaMeta {
             promised_epoch: epoch,
             min_witness_point: guard.min_witness_point,
         })
         .await?;
         let after = sync_meta_inner(log, guard).await?;
+        guard.needs_resync = false;
         if after > epoch {
             return Ok(Err(after));
         }
@@ -218,12 +220,14 @@ pub(crate) async fn ensure_min_witness_point<L: LogDevice>(
         return Ok(Err(current));
     }
     if !ReplicaMeta::point_ge(guard.min_witness_point, required) {
+        guard.needs_resync = true;
         log.save_meta(&ReplicaMeta {
             promised_epoch: guard.promised_epoch,
             min_witness_point: required,
         })
         .await?;
         let after = sync_meta_inner(log, guard).await?;
+        guard.needs_resync = false;
         if after > req_epoch {
             return Ok(Err(after));
         }
@@ -347,73 +351,107 @@ pub(crate) fn validate_conflict_truncation(
     Ok(())
 }
 
-pub(crate) fn validate_append_request(req: &AppendRequest) -> Result<(), ReplError> {
-    if req.epoch.0 == 0 {
+pub(crate) async fn handle_heartbeat_inner<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+    epoch: Epoch,
+    commit_point: LogPoint,
+) -> Result<HeartbeatOutcome, ReplError> {
+    if epoch.0 == 0 {
         return Err(ReplError::InvalidRequest(
-            "append epoch must be >= 1".to_owned(),
+            "heartbeat epoch must be >= 1".to_owned(),
         ));
     }
-    if (req.prev.position.0 == 0) != (req.prev.epoch.0 == 0) {
+    if (commit_point.position.0 == 0) != (commit_point.epoch.0 == 0) || commit_point.epoch > epoch {
         return Err(ReplError::InvalidRequest(format!(
-            "invalid prev log point ({}, {}): position and epoch must both be zero or both non-zero",
-            req.prev.position.0, req.prev.epoch.0
+            "invalid heartbeat commit_point ({}, {}) for epoch {}",
+            commit_point.position.0, commit_point.epoch.0, epoch.0
         )));
     }
-    if req.prev.epoch > req.epoch {
-        return Err(ReplError::InvalidRequest(format!(
-            "prev epoch {} exceeds request epoch {}",
-            req.prev.epoch.0, req.epoch.0
-        )));
-    }
-    if req.entries.len() > MAX_ENTRIES_PER_RPC {
-        return Err(ReplError::InvalidRequest(format!(
-            "append batch size {} exceeds max {MAX_ENTRIES_PER_RPC}",
-            req.entries.len()
-        )));
-    }
-    let mut expected_pos = req
-        .prev
-        .position
-        .0
-        .checked_add(1)
-        .ok_or_else(|| ReplError::InvalidRequest("prev position overflow".to_owned()))?;
-    let mut min_epoch = req.prev.epoch;
-    for entry in &req.entries {
-        if entry.position.0 != expected_pos {
-            return Err(ReplError::InvalidRequest(format!(
-                "non-consecutive entry position: expected {expected_pos}, got {}",
-                entry.position.0
-            )));
+    resync_from_log_inner(log, guard).await?;
+    let promised_epoch = match ensure_promised_epoch(log, guard, epoch).await? {
+        Ok(promised) => promised,
+        Err(promised) => {
+            return Ok(HeartbeatOutcome::Fenced {
+                promised_epoch: promised,
+            });
         }
-        if entry.epoch.0 == 0 || entry.epoch > req.epoch || entry.epoch < min_epoch {
-            return Err(ReplError::InvalidRequest(format!(
-                "invalid entry epoch {} for request epoch {} (min {})",
-                entry.epoch.0, req.epoch.0, min_epoch.0
-            )));
+    };
+    if commit_point.position.0 > 0 && guard.point_at(commit_point.position) == Some(commit_point) {
+        let capped = commit_point.position.min(guard.last_point().position);
+        if capped > guard.commit_index {
+            guard.commit_index = capped;
         }
-        validate_log_entry_record(entry)?;
-        min_epoch = entry.epoch;
-        expected_pos = expected_pos
-            .checked_add(1)
-            .ok_or_else(|| ReplError::InvalidRequest("entry position overflow".to_owned()))?;
     }
-    if let Some(target) = req.catchup_target {
-        if target.position.0 == 0 || target.epoch.0 == 0 || target.epoch > req.epoch {
-            return Err(ReplError::InvalidRequest(format!(
-                "invalid catchup_target ({}, {}) for request epoch {}",
-                target.position.0, target.epoch.0, req.epoch.0
-            )));
-        }
-        let batch_end = req.entries.last().map_or(req.prev, |e| LogPoint {
-            position: e.position,
-            epoch: e.epoch,
+    Ok(HeartbeatOutcome::Ack {
+        promised_epoch,
+        durable_position: guard.last_point().position,
+    })
+}
+
+pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+    min_epoch: Epoch,
+    from_position: LogPosition,
+    max_entries: usize,
+    max_wire_bytes: usize,
+) -> Result<CommittedLogSlice, ReplError> {
+    if from_position.0 == 0 || max_entries == 0 {
+        return Err(ReplError::InvalidRequest(
+            "fetch_log requires from_position >= 1 and max_entries >= 1".to_owned(),
+        ));
+    }
+    resync_from_log_inner(log, guard).await?;
+    let promised_epoch = sync_meta_inner(log, guard).await?;
+    if promised_epoch.0 == 0 || (min_epoch.0 > 0 && promised_epoch < min_epoch) {
+        return Err(ReplError::EpochNotActivated {
+            epoch: if min_epoch.0 > 0 {
+                min_epoch
+            } else {
+                promised_epoch
+            },
         });
-        if !ReplicaMeta::point_ge(target, batch_end) {
-            return Err(ReplError::InvalidRequest(format!(
-                "catchup_target ({}, {}) precedes batch end ({}, {})",
-                target.position.0, target.epoch.0, batch_end.position.0, batch_end.epoch.0
+    }
+    let commit_index = guard.commit_index;
+    if from_position > commit_index {
+        return Ok(CommittedLogSlice {
+            promised_epoch,
+            commit_index,
+            entries: Vec::new(),
+            reached_tip: true,
+        });
+    }
+    let entries = guard.collect_bounded_range(
+        from_position,
+        Some(commit_index),
+        max_entries.min(MAX_ENTRIES_PER_RPC),
+        max_wire_bytes,
+    )?;
+    if entries
+        .first()
+        .is_none_or(|first| first.position != from_position)
+    {
+        return Err(ReplError::InvalidRequest(format!(
+            "committed entries at position {} are no longer available locally",
+            from_position.0
+        )));
+    }
+    let mut expected = Some(from_position.0);
+    for entry in &entries {
+        if expected != Some(entry.position.0) {
+            return Err(ReplError::Codec(format!(
+                "non-contiguous committed log entries starting at position {} (unexpected pos {})",
+                from_position.0, entry.position.0
             )));
         }
+        expected = entry.position.0.checked_add(1);
     }
-    Ok(())
+    let reached_tip = entries.last().is_some_and(|e| e.position >= commit_index);
+    Ok(CommittedLogSlice {
+        promised_epoch,
+        commit_index,
+        entries,
+        reached_tip,
+    })
 }

@@ -13,14 +13,15 @@ use crate::coord::error::validate_segment_id;
 
 use super::error::ReplError;
 use super::replica_log::{
-    ReplicaInner, apply_append_entries, ensure_promised_epoch, resync_from_log_inner,
-    sync_meta_inner, validate_append_request,
+    ReplicaInner, apply_append_entries, ensure_promised_epoch, handle_heartbeat_inner,
+    read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
 use super::rpc::{
-    AppendRequest, AppendResponse, LogRecord, MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES,
-    METHOD_APPEND, METHOD_PROBE, METHOD_READ_INDEX, ProbeRequest, ProbeResponse, ReadIndexRequest,
-    ReadIndexResponse, decode_rpc, encode_rpc,
+    AppendRequest, AppendResponse, CommittedLogSlice, HeartbeatOutcome, LogRecord,
+    MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ProbeRequest, ProbeResponse, ReadIndexRequest,
+    ReadIndexResponse, validate_append_request,
 };
+use super::transport::dispatch_replica_rpc;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
@@ -319,12 +320,7 @@ impl ReplicaState {
         req: &AppendRequest,
     ) -> Result<AppendResponse, ReplError> {
         validate_append_request(req)?;
-        if req.partition_id != self.partition_id {
-            return Err(ReplError::InvalidRequest(format!(
-                "partition mismatch: replica {:?}, request {:?}",
-                self.partition_id, req.partition_id
-            )));
-        }
+        self.check_partition_id(&req.partition_id)?;
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
 
@@ -385,12 +381,7 @@ impl ReplicaState {
                 "probe epoch must be >= 1".to_owned(),
             ));
         }
-        if req.partition_id != self.partition_id {
-            return Err(ReplError::InvalidRequest(format!(
-                "partition mismatch: replica {:?}, request {:?}",
-                self.partition_id, req.partition_id
-            )));
-        }
+        self.check_partition_id(&req.partition_id)?;
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
         if let Err(promised_epoch) = ensure_promised_epoch(log, &mut guard, req.epoch).await? {
@@ -421,12 +412,7 @@ impl ReplicaState {
                 "read_index epoch must be >= 1".to_owned(),
             ));
         }
-        if req.partition_id != self.partition_id {
-            return Err(ReplError::InvalidRequest(format!(
-                "partition mismatch: replica {:?}, request {:?}",
-                self.partition_id, req.partition_id
-            )));
-        }
+        self.check_partition_id(&req.partition_id)?;
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
         if let Err(promised_epoch) = ensure_promised_epoch(log, &mut guard, req.epoch).await? {
@@ -437,6 +423,52 @@ impl ReplicaState {
         })
     }
 
+    /// Processes a peer `Heartbeat`, advancing `commit_index` only on an exact `commit_point` match (`I3`).
+    pub async fn handle_heartbeat<L: LogDevice>(
+        &self,
+        log: &L,
+        partition_id: &str,
+        epoch: Epoch,
+        commit_point: LogPoint,
+    ) -> Result<HeartbeatOutcome, ReplError> {
+        self.check_partition_id(partition_id)?;
+        let mut guard = self.inner.lock().await;
+        handle_heartbeat_inner(log, &mut guard, epoch, commit_point).await
+    }
+
+    /// Atomically reads a bounded slice of committed entries for `FetchLog`.
+    pub async fn read_committed_slice<L: LogDevice>(
+        &self,
+        log: &L,
+        partition_id: &str,
+        min_epoch: Epoch,
+        from_position: LogPosition,
+        max_entries: usize,
+        max_wire_bytes: usize,
+    ) -> Result<CommittedLogSlice, ReplError> {
+        self.check_partition_id(partition_id)?;
+        let mut guard = self.inner.lock().await;
+        read_committed_slice_inner(
+            log,
+            &mut guard,
+            min_epoch,
+            from_position,
+            max_entries,
+            max_wire_bytes,
+        )
+        .await
+    }
+
+    fn check_partition_id(&self, partition_id: &str) -> Result<(), ReplError> {
+        if partition_id != self.partition_id {
+            return Err(ReplError::InvalidRequest(format!(
+                "partition mismatch: replica {:?}, request {partition_id:?}",
+                self.partition_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Dispatches a framed peer RPC (`METHOD_APPEND`, `METHOD_PROBE`, `METHOD_READ_INDEX`).
     pub async fn dispatch_rpc<L: LogDevice>(
         &self,
@@ -444,37 +476,6 @@ impl ReplicaState {
         method: &str,
         payload: &[u8],
     ) -> Result<Bytes, TransportError> {
-        match method {
-            METHOD_APPEND => {
-                let req: AppendRequest =
-                    decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
-                let resp = self
-                    .handle_append(log, &req)
-                    .await
-                    .map_err(|e| TransportError::Protocol(e.to_string()))?;
-                encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
-            }
-            METHOD_PROBE => {
-                let req: ProbeRequest =
-                    decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
-                let resp = self
-                    .handle_probe(log, &req)
-                    .await
-                    .map_err(|e| TransportError::Protocol(e.to_string()))?;
-                encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
-            }
-            METHOD_READ_INDEX => {
-                let req: ReadIndexRequest =
-                    decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
-                let resp = self
-                    .handle_read_index(log, &req)
-                    .await
-                    .map_err(|e| TransportError::Protocol(e.to_string()))?;
-                encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
-            }
-            other => Err(TransportError::Protocol(format!(
-                "unknown peer replication method {other:?}"
-            ))),
-        }
+        dispatch_replica_rpc(self, log, method, payload).await
     }
 }

@@ -4,13 +4,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use strata_substrate::{Clock, Env, Epoch, LogPosition, Transport};
+use bytes::Bytes;
+use strata_substrate::{Clock, Env, Epoch, LogDevice, LogPosition, Transport, TransportError};
 
 use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
     AppendRequest, AppendResponse, MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, METHOD_APPEND,
-    METHOD_READ_INDEX, ReadIndexRequest, ReadIndexResponse, decode_rpc, encode_rpc,
+    METHOD_PROBE, METHOD_READ_INDEX, ProbeRequest, ReadIndexRequest, ReadIndexResponse, decode_rpc,
+    encode_rpc,
 };
 
 /// Upper bound on append/backtrack RPCs during a single `replicate_to_peer` call.
@@ -357,5 +359,46 @@ pub(crate) async fn confirm_read_index_peer_with_timeout<E: Env>(
                 timeout.as_millis()
             ),
         }),
+    }
+}
+
+/// Dispatches a framed peer replication RPC (`METHOD_APPEND`, `METHOD_PROBE`, `METHOD_READ_INDEX`).
+pub(crate) async fn dispatch_replica_rpc<L: LogDevice>(
+    replica: &ReplicaState,
+    log: &L,
+    method: &str,
+    payload: &[u8],
+) -> Result<Bytes, TransportError> {
+    match method {
+        METHOD_APPEND => {
+            let req: AppendRequest =
+                decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
+            let resp = replica
+                .handle_append(log, &req)
+                .await
+                .map_err(|e| TransportError::Protocol(e.to_string()))?;
+            encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
+        }
+        METHOD_PROBE => {
+            let req: ProbeRequest =
+                decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
+            let resp = replica
+                .handle_probe(log, &req)
+                .await
+                .map_err(|e| TransportError::Protocol(e.to_string()))?;
+            encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
+        }
+        METHOD_READ_INDEX => {
+            let req: ReadIndexRequest =
+                decode_rpc(payload).map_err(|e| TransportError::Protocol(e.to_string()))?;
+            let resp = replica
+                .handle_read_index(log, &req)
+                .await
+                .map_err(|e| TransportError::Protocol(e.to_string()))?;
+            encode_rpc(&resp).map_err(|e| TransportError::Protocol(e.to_string()))
+        }
+        other => Err(TransportError::Protocol(format!(
+            "unknown peer replication method {other:?}"
+        ))),
     }
 }
