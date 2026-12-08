@@ -1,0 +1,402 @@
+# StrataDB Storage & Coordination Formats
+
+Authoritative specification of byte layouts, key encoding, journal and archive framing, SSTable files, object-store paths, and JSON coordination records.
+
+## 1. Conventions & Limits
+
+- **Byte order:** Little-endian for all framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJX`, `STSG`, `STFN`, SST). Big-endian strictly for order-preserving key encoding (`strata-keys`).
+- **Checksums:** Castagnoli CRC32C (`0x1EDC6F41`, hardware-accelerated via `crc32c`).
+- **Identifiers:**
+  - `cluster_generation`: unsigned `u64` (starts at `1`; incremented on cold restore).
+  - `keyspace_id`: unsigned `u32` (never `0`; assigned monotonically via create-only claim objects).
+  - `partition_id`: unsigned `u64` (rendered as 16 lowercase hex digits in paths and JSON, e.g. `0000000000000001`).
+  - `node_id`: ASCII `[a-z0-9][a-z0-9._-]{0,62}`. Configured explicitly (required for stateless nodes without a local data directory) or generated once into `node.json` on disk.
+  - `node_epoch`: strictly monotonic `u64` incremented on every node process start and bumped by peers during takeover.
+- **Object path grammar:** Every path segment built by the engine uses lowercase ASCII `[a-z0-9_.-]`. The `filesystem` adapter rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and path traversal (`..`). User key strings accept any valid UTF-8 and are never embedded directly into object paths.
+- **Version tokens & conditional writes:** Records use `ObjectStore` `VersionToken`s and error classes (`AlreadyExists`, `Precondition`, `Indeterminate`). Every conditional update MUST change the serialized bytes (e.g., via monotonic `updated_at_ms = max(prev + 1, wall_clock_ms)` or `head_version` / `state_version` bumps) so content-derived ETags on object stores like S3 never repeat across distinct versions.
+- **JSON forward compatibility:** Every coordination, catalog, manifest, and liveness JSON record MUST ignore unknown fields on deserialize (never `#[serde(deny_unknown_fields)]`) so rolling upgrades can introduce fields safely. Unknown enum variants in coordination records fail closed where required by [protocol.md](protocol.md).
+- **Hard size bounds:**
+  - Encoded key (including 4-byte `keyspace_id` prefix): max `1024` bytes (`1 KiB`).
+  - Single document UTF-8 JSON payload: max `2 MiB` (`2,097,152` bytes).
+  - Single `Batch` / log entry payload: max `8 MiB` (`8,388,608` bytes), max `100` operations per batch.
+  - Key levels per keyspace: `1..=16`.
+  - Keyspace qualified name `{namespace}/{keyspace}`: max `202` bytes; segments match `[a-z][a-z0-9_]{0,62}`. Internal keyspaces append `.{index}`, `.leases.{consumer}`, or `.deadletter.{consumer}`.
+
+---
+
+## 2. Order-Preserving Key Encoding (`strata-keys`)
+
+Every stored key in memtables, SSTs, log entries, and range bounds begins with the 4-byte big-endian `keyspace_id` followed by concatenated FoundationDB-style tagged tuple elements. Unsigned lexicographic byte comparison (`Ord` on `[u8]`) equals tuple ordering across all levels.
+
+### 2.1 Stored Key Wire Layout
+
+```text
+stored_key := be_u32(keyspace_id) || elem_0 || elem_1 || ... || elem_{k-1}
+```
+
+SDKs and wire requests omit `keyspace_id` from user-facing `Key` objects; the server and routing layer prepend `be_u32(keyspace_id)`.
+
+### 2.2 Element Type Tags
+
+| Type | Tag byte(s) | Encoding & Ordering |
+|---|---|---|
+| `null` | `0x00` | No payload. Sorts before all non-null values. Allowed only on `nullable` levels. |
+| `bytes` | `0x01` | Raw bytes with every `0x00` byte escaped as `0x00 0xFF`, terminated by `0x00`. |
+| `string` | `0x02` | Valid UTF-8 bytes with every `0x00` escaped as `0x00 0xFF`, terminated by `0x00`. |
+| `int64` | `0x0C`..`0x1C` | Variable-length signed big-endian integer (FDB `0x14` = zero; positive `0x15`..`0x1C` for 1..8 significant bytes; negative `0x0C`..`0x13` with bitwise-inverted payload of 1..8 bytes). Also stores UTC microsecond timestamps (`i64` since Unix epoch). |
+| `uint64` | `0x14`..`0x1C` | Non-negative `int64` encoding for values `0..=i64::MAX`, or `0x1D` + 8-byte big-endian for values `> i64::MAX` (optional StrataDB extension; `int64` is preferred for cross-language SDK portability). |
+| `float64` | `0x21` | IEEE 754 `f64` big-endian with sign-flip transform: if negative (`bit 63 == 1`), flip all 64 bits; if positive (`bit 63 == 0`), flip bit 63. `NaN` is rejected; `-0.0` is canonicalized to `+0.0`. |
+| `bool` | `0x26` / `0x27` | `0x26` = `false`, `0x27` = `true`. No payload. |
+| `uuid` | `0x30` | 16 raw bytes in RFC 9562 network (big-endian) byte order. UUIDv7 values sort chronologically. |
+
+### 2.3 Reserved Internal Key Namespaces (`0xFE` / `0xFF`)
+
+Keys whose first byte immediately after `be_u32(keyspace_id)` is `0xFE` or `0xFF` are reserved for engine-internal metadata and sort strictly after all user keys:
+
+| Prefix after `keyspace_id` | Scope | Purpose |
+|---|---|---|
+| `0xFE 0x01 || idempotency_key_bytes` | Keyspace-level (or `group_prefix \|\| 0xFE 0x01 \|\| key` for group-local durability) | Durable idempotency record stored in SSTs so retries survive restarts, splits, and flushes inside the 5-minute window. |
+| `0xFE 0x10 || be_u64(source_partition_id)` | Index keyspace | Index maintainer checkpoint record (`{"position": u64, "sourceEpoch": u64}`) stored inside the index keyspace itself. |
+| `0xFF` | Reserved | Sentinel / exclusive upper-bound ceiling. |
+
+Group-level idempotency keys (`group_prefix || 0xFE || idempotency_key`) stay colocated inside the transaction group so they move automatically with the group during partition splits without scanning or copying across siblings.
+
+### 2.4 Prefix & Skip-Scan Range Math
+
+- **Contiguous prefix `[start, end)`:** `start = encode_prefix(ks_id, e_0..e_m)`; `end = exclusive_end(start)` (increment the last non-`0xFF` byte and truncate trailing `0xFF` bytes; `None` means unbounded).
+- **Wildcard skip-scan:** For a pattern containing wildcards (`*`) before exact levels (e.g. `storefront/products` pattern `*:audio:sony:*:wh1000xm5`), the iterator seeks to the next distinct value at the wildcard level `v_i`, jumps directly to `prefix || v_i || exact_suffix`, yields matches, and advances past `exclusive_end(prefix || v_i || exact_suffix)` without scanning intervening keys.
+
+---
+
+## 3. Binary Log, Journal & Archive Formats
+
+All log entries share a single canonical binary representation (`STLE`) from sequencer to local journal, peer replication wire frames, archived segments, and object-store log objects — **never re-encoded** between tiers.
+
+### 3.1 Log Entry Frame (`STLE`)
+
+```text
+Offset  Size  Field
+0       4     magic            "STLE" (0x53 0x54 0x4C 0x45)
+4       1     version          1 (v1); 2 reserved for TTL-bearing write payloads
+5       1     kind             1=Write, 2=Barrier, 3=Seal(Split), 4=Noop, 5=ProfileSeal
+6       2     flags            bit 0: zstd compressed payload; bits 1..15: 0
+8       8     partition_id     u64 LE
+16      8     epoch            u64 LE
+24      8     position         u64 LE (1-based monotonic sequence per partition)
+32      8     hlc_us           u64 LE (commit HLC timestamp, microseconds)
+40      8     prev_epoch       u64 LE (epoch of position - 1; 0 for position 1)
+48      4     payload_len      u32 LE (<= 8 MiB)
+52      4     header_crc32c    u32 LE (CRC32C over bytes 0..52)
+56      N     payload          payload_len bytes (uncompressed or zstd)
+56+N    4     payload_crc32c   u32 LE (CRC32C over payload bytes)
+```
+
+Total header + trailer overhead: `60` bytes.
+
+#### Entry Kind Payloads
+
+1. **`Write` (kind = 1):**
+   - `payload_version: u8` (`1` = standard; `2` = adds per-op `reason`, `ttl_mode`, `ttl_s`, `expires_at_us`)
+   - `idempotency_key_len: u16` + UTF-8 bytes (0..=128 bytes; empty if none)
+   - `request_fingerprint: [u8; 32]` (BLAKE3 or SHA-256 of canonical mutation request; all zeroes if unused — enables strict `IDEMPOTENCY_CONFLICT` detection on mismatched retries)
+   - `op_count: u16` followed by `op_count` operations:
+     - `op_kind: u8` (`1=Put`, `2=Patch`, `3=Delete`)
+     - `key_len: u16` + encoded `stored_key`
+     - `new_doc_len: u32` + UTF-8 JSON bytes (`0` for `Delete`)
+     - `old_doc_len: u32` + UTF-8 JSON bytes (always present for `Delete` of existing key; present for `Put`/`Patch` when keyspace `feed_images == NEW_AND_OLD` and previous doc existed)
+     - *(v2 only)* `reason: u8` (`1=Write`, `2=Expired`, `3=Evicted`), `ttl_mode: u8` (`0=Default`, `1=Never`, `2=Duration`), `ttl_s: u32`, `expires_at_us: u64` (`0` = never).
+2. **`Barrier` (kind = 2):**
+   - `reason: u8` (`1=EpochStart`, `2=Shrink`, `3=SplitChildStart`, `4=ProfileSwitchStart`)
+   - `lineage_seal_position: u64` (parent's seal position for reason 3, or old log's `ProfileSeal` position for reason 4; `0` otherwise)
+   - `parent_partition_id: u64` (`0` unless reason 3)
+3. **`Seal` / Split Seal (kind = 3):**
+   - `split_key_len: u16` + encoded split boundary key (group boundary)
+   - `left_child_id: u64`, `right_child_id: u64`
+   - `child_epoch: u64` (`parent_epoch + 1`)
+4. **`Noop` (kind = 4):** Empty payload. Reserved; owners write no `Noop` in v1.
+5. **`ProfileSeal` (kind = 5):**
+   - `from_profile: u8` (`1=object`, `2=memory-object`, `3=full`)
+   - `to_profile: u8`
+   - `switch_epoch: u64`
+
+### 3.2 Node-Wide Local Journal (`FormattedJournal` / `NodeJournal`)
+
+A single shared append-only segmented journal per node serves all hosted partitions so one group-commit `fdatasync` persists batches across every active partition.
+
+- **Directory layout:**
+  - `journal/seg-{seq:012}.log` — active and sealed segments (target roll size `64 MiB`).
+  - `journal/bases.bin` — durable per-partition base & truncation table, replaced atomically via write → `fsync` → rename → dir-`fsync` before the trimmer deletes any old segment.
+  - `promises/{partition_id}.json` (or packed promise store) — durable `promised_epoch` per partition, fsynced before answering `Promise` / `Append`. A partition with no valid promise record has **no state**, even if journal entries exist for it (prevents a wiped node from rejoining a quorum and violating `I3`).
+  - `node.json` — persisted `node_id` (if generated) and strictly monotonic `node_epoch` bumped on every boot.
+
+#### Journal Control Record (`STJC`, 48 bytes fixed)
+
+Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:
+
+```text
+Offset  Size  Field
+0       4     magic          "STJC"
+4       1     version        1
+5       1     kind           1=Reset(new/recreated log), 2=Truncate(log matching/recovery)
+6       2     reserved       0
+8       8     partition_id   u64 LE
+16      8     epoch          u64 LE
+24      8     position       u64 LE (new base position for Reset; keep-through position for Truncate)
+32      8     prev_epoch     u64 LE (epoch of `position`)
+40      4     reserved2      0
+44      4     crc32c         u32 LE (over bytes 0..44)
+```
+
+#### Sealed Segment Index Trailer (`STJX`)
+
+When rolling a segment, the writer appends a compact per-partition extent table (`partition_id`, `min_pos`, `max_pos`, `byte_offset`, `byte_len`) followed by a 32-byte `STJX` footer (`magic`, `version`, `index_offset`, `index_len`, `entry_count`, `crc32c`). On startup, sealed segments read one index instead of scanning every record; an unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
+
+#### Trimming & Disk Headroom
+
+A background trimmer runs every `10 s` and after each segment roll. Segments are deleted **oldest first**, only after every partition with live records in that segment has a durable base in `bases.bin` strictly past the segment (i.e., archived, folded into an SST manifest, and past the 5-minute idempotency window). Retained journal bytes count toward the local-disk backpressure signal (`50%` soft / `80%` hard); local state of a removed replica is deleted after `1 h` (or immediately if it alone pins the oldest segment above the soft threshold).
+
+### 3.3 Archived Log Segments (`STSG`) & Segment Fences (`STFN`)
+
+Nodes upload committed entries in node-wide segment objects per retention class (`hot`, `standard`, `archive`) using dense per-incarnation sequence numbers (`1, 2, 3, ...`) with `PutMode::Create`:
+
+- **Replicated-log archive path:**
+  `gen-{g}/segments/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+- **Object-store log (`object` / `memory-object`) path:**
+  `gen-{g}/oblog/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+
+#### Segment Object Layout (`STSG`)
+
+```text
+Header (32 bytes):
+  magic "STSG" (4B), version=1 (1B), flags (1B), reserved (2B),
+  node_epoch (u64), seq (u64), created_at_ms (u64)
+
+Body:
+  Zero or more concatenated STLE frames (verbatim, never re-encoded)
+
+Index (64 bytes per partition-epoch run):
+  partition_id (u64), upload_epoch (u64), first_pos (u64), last_pos (u64),
+  byte_offset (u64), byte_len (u64), min_hlc_us (u64), max_hlc_us (u64)
+
+Footer (32 bytes):
+  index_offset (u64), index_entries (u32), reserved (u32),
+  footer_crc32c (u32), magic_tail "GSTZ" (4B), total_crc32c (u32), padding (4B)
+```
+
+- **`upload_epoch` trust rule:** Every index entry records the `upload_epoch` under which the owner uploaded those frames. Readers trust frames ONLY if `owner_history` in the partition head shows that `upload_epoch` **activated** (`first_position != null`). Pre-activation degraded/oblog uploads are ignored.
+- **Dense sequence fencing (`STFN`):** To fence a deposed degraded RF-1 owner or `object`-profile owner, the takeover candidate writes a create-only `STFN` fence object at the owner's next unallocated sequence number (or first gap for `oblog`):
+  ```text
+  magic "STFN" (4B), version=1 (1B), reserved (3B),
+  fenced_node_epoch (u64), seq (u64), fenced_by_epoch (u64),
+  created_at_ms (u64), crc32c (u32)
+  ```
+  Because sequence numbers are dense and `PutMode::Create` is atomic (`OS1`), once `STFN` lands at `seq`, the deposed incarnation can never land `seq` or any trusted segment beyond it.
+
+### 3.4 Node Catalog Objects
+
+Path: `gen-{g}/catalogs/{node_id}/{node_epoch}/{YYYYMMDDTHHMM}.json` (UTC minute bucket, `PutMode::Create`, skipped when idle).
+
+```json
+{
+  "schema_version": 1,
+  "node_id": "node-a",
+  "node_epoch": 4,
+  "created_at_ms": 1793664000000,
+  "segments": [
+    {
+      "retention_class": "standard",
+      "seq": 42,
+      "path": "gen-1/segments/standard/node-a/4/000000000042.stsg",
+      "partitions": [
+        { "partition_id": "0000000000000001", "upload_epoch": 7, "first_pos": 1001, "last_pos": 1450 }
+      ]
+    }
+  ],
+  "archived_hwm": {
+    "0000000000000001": 1450
+  }
+}
+```
+
+- `archived_hwm` counts **trusted (activated-epoch) frames only**; staged pre-activation uploads appear in `segments` for observability but never advance `archived_hwm`.
+
+---
+
+## 4. Base Store SSTables & Manifests
+
+### 4.1 SSTable Binary Layout (`STST`)
+
+Immutable sorted runs flushed from memtables (every `5 min` or `64 MiB`) and compacted in background.
+
+- **Path:** `gen-{g}/partitions/{partition_id}/sst/{ulid}.sst` (immutable, `PutMode::Create`).
+- **Format:**
+  - Data blocks (`64 KiB` uncompressed target, zstd compressed; no prefix compression — zstd captures shared prefixes cleanly).
+  - Record layout (v1): `key_len (u16) || key || version (u64) || timestamp_us (u64) || flags (u8: bit 0 tombstone) || value_len (u32) || value_bytes`.
+  - Record layout (v2, TTL-enabled): adds `ttl_mode (u8)`, `ttl_s (u32)`, `expires_at_us (u64)`.
+  - Per-block metadata in index block: `first_key`, `last_key`, `offset`, `compressed_len`, `uncompressed_len`, and *(v2)* `min_expires_at_us` (lets the TTL sweeper skip blocks with no expired documents).
+  - Filter block: 10 bits/key Bloom filter with 7 hash probes over full stored keys.
+  - Footer (48 bytes): magic `"STST"`, version (`1` or `2`), index block handle, filter block handle, footer CRC32C.
+
+### 4.2 Manifest & `current` Pointer
+
+- **Versioned manifest path:** `gen-{g}/partitions/{partition_id}/manifests/m-{manifest_version:012}.json` (immutable, `PutMode::Create`).
+- **Current pointer path:** `gen-{g}/partitions/{partition_id}/manifests/current` (CAS-updated JSON):
+  ```json
+  {
+    "manifest_version": 12,
+    "writer_epoch": 7,
+    "applied_position": 48200,
+    "updated_at_ms": 1793664001234
+  }
+  ```
+- **Manifest fence:** After committing its epoch-start barrier, a new owner unconditionally rewrites `current` (via CAS against the observed token) stamped with its new `writer_epoch` so any deposed owner's in-flight flush fails its CAS cleanly.
+- **Manifest contents:** `manifest_version`, `partition_id`, `writer_epoch`, `applied_position`, `applied_hlc_us`, `levels: [[SstRef]]` where each `SstRef` holds `file_id`, `path`, `size_bytes`, `min_key`, `max_key`, `key_count`, `min_expires_at_us`, and `source_partition_id` (for zero-copy split children referencing parent SSTs).
+
+---
+
+## 5. Coordination Records & Object-Store Path Map
+
+All cluster objects live beneath `gen-{cluster_generation}/`.
+
+| Path | Mode | Purpose |
+|---|---|---|
+| `cluster/generation.json` | CAS | Active `cluster_generation` pointer (`{"generation": 1, "updated_at_ms": ...}`). |
+| `gen-{g}/cluster/nodes/{node_id}.json` | CAS | Per-node liveness, `node_epoch`, `advertise_addr`, capabilities, and owned RF-1/oblog partitions. |
+| `gen-{g}/cluster/leases/{lease_name}.json` | CAS | Named cluster leases (`schema`, `consumer-cleanup`, `rebalancer`, `upgrade-gate`), `30 s` TTL, `10 s` renew, monotonic `fencing_token`. |
+| `gen-{g}/namespaces/{ns}.json` | CAS | Namespace metadata: `access` (`read`/`write`/`admin` role lists, `null` = cluster admins only) and `consumer_group_ttl_s` (default `604800`, `0` = never). |
+| `gen-{g}/keyspace_ids/{id:08}.claim` | Create | Create-only keyspace ID claim preventing duplicate IDs without a controller. |
+| `gen-{g}/keyspaces/{ns}/{ks}/schema.json` | CAS | Authoritative keyspace schema, indexes, TTL, PITR window, `tier_profile`, `state` (`active`/`dropped`), `purge_after_ms`, `schema_version`, `state_version`. |
+| `gen-{g}/keyspaces/{ns}/{ks}/routing/v-{ver:012}.json` | Create | Immutable routing table version (sorted partition ranges `[min_key, max_key)`). |
+| `gen-{g}/keyspaces/{ns}/{ks}/routing/current` | CAS | Hint pointer to latest routing version; readers probe forward `v+1` if a crash occurred between create and pointer update. |
+| `gen-{g}/partitions/{pid}/head.json` | CAS | Authoritative partition head record (epoch, owner, replicas, `joint_replicas`, `standby`, `fresh_members`, `followers`, `owner_history`, `tier_profile`, `retention_class`, `state`). |
+| `gen-{g}/consumers/{ns}/{ks}/{consumer}.json` | CAS | Consumer group registry (updated at most every `60 s`): `created_by`, `recent_principals` (newest 10), `last_active_at_ms`, `lag`, `dead_letter_count`, `dropping`. |
+| `gen-{g}/consumers/{ns}/{ks}/{consumer}.dropped` | Create | 30-day drop marker so `EnsureConsumer` reports `recreated = true` when a dropped group restarts. |
+| `gen-{g}/advice/{node_id}/{YYYYMMDDTHHMM}.json` | Create | Per-node sampled query-shape summaries emitted every `10 min`, retained `7 d`, merged by `GetIndexAdvice`. |
+| `gen-{g}/audit/{YYYYMMDD}/{ulid}.json` | Create | Immutable audit records for schema applies, drops, consumer drops, restores, and unsafe recovery. |
+| `gen-{g}/pitr/{YYYYMMDDTHH}/checkpoint.json` | Create | Hourly PITR checkpoint metadata (`7 d` default window). |
+
+### 5.1 Node Liveness Record (`cluster/nodes/{node_id}.json`)
+
+```json
+{
+  "schema_version": 1,
+  "node_id": "node-a",
+  "zone": "zone-a",
+  "node_epoch": 4,
+  "advertise_addr": "http://10.0.1.12:7400",
+  "renewed_at_ms": 1793664000000,
+  "capabilities": {
+    "log_device": "local-file",
+    "memory_bytes": 17179869184,
+    "profiles": ["object", "memory-object", "full"]
+  },
+  "degraded_owned": ["0000000000000001"],
+  "degraded_owned_truncated": false,
+  "oblog_owned": ["0000000000000009"],
+  "oblog_owned_truncated": false
+}
+```
+
+- `degraded_owned` and `oblog_owned` are each capped at `1,000` partition IDs with a truncation flag so peers can locate any one-member partition whose owner expired without scanning every partition head.
+- `capabilities.log_device` is `"none"`, `"local-file"`, or `"volume-file"`. Stateless pods (`"none"`) advertise `["object", "memory-object"]` only.
+
+### 5.2 Partition Head Record (`partitions/{pid}/head.json`)
+
+```json
+{
+  "schema_version": 1,
+  "partition_id": "0000000000000001",
+  "keyspace": "default/products",
+  "keyspace_id": 1,
+  "head_version": 14,
+  "epoch": 7,
+  "owner": "node-a",
+  "owner_node_epoch": 4,
+  "replicas": ["node-a", "node-b"],
+  "rf": 2,
+  "target_rf": 2,
+  "degraded": false,
+  "joint_replicas": null,
+  "standby": [],
+  "fresh_members": [],
+  "followers": [],
+  "tier_profile": "full",
+  "retention_class": "standard",
+  "state": "active",
+  "range": { "min_key_hex": "", "max_key_hex": "" },
+  "split_in_progress": null,
+  "split_result": null,
+  "profile_change": null,
+  "profile_history": [],
+  "owner_history": [
+    {
+      "partition_epoch": 6,
+      "node_id": "node-b",
+      "node_epoch": 3,
+      "first_position": 1,
+      "last_position": 1000
+    },
+    {
+      "partition_epoch": 7,
+      "node_id": "node-a",
+      "node_epoch": 4,
+      "first_position": 1001,
+      "last_position": null
+    }
+  ],
+  "updated_at_ms": 1793664001234
+}
+```
+
+Key invariants on the head record:
+- `head_version` increments on **every** head write (including same-epoch updates like activation, `first_position` backfill, `split_result`, or `retention_class` change) so secondary-store mirroring paths (`head/v-{head_version}`) never collide.
+- `state` is strictly `"active"`, `"split"`, or `"dropped"`. Runtime observations (`Regrowing`, `Throttled`, `FailingOver`) are never stored in the head.
+- `rf` MUST equal `replicas.len()`; `degraded` MUST equal `(tier_profile == "full" && replicas.len() < target_rf)`.
+- `joint_replicas` is non-null whenever a set change is in progress **or** whenever `replicas.len() == 1` (including `object` / `memory-object` profiles) until the epoch commits its barrier and clears `joint_replicas` via same-epoch CAS activation.
+- `owner_history` entries carry `partition_epoch`, `node_id`, `node_epoch`, `first_position` (populated on activation), and `last_position` (bounded to recent epochs, archiving older epochs only after retention expires).
+- `fresh_members` stamps each learner or newly placed member with `{ "node_id": "...", "node_epoch": 5 }` so a node that crashes and wipes its disk (bumping `node_epoch`) can never mistake its empty disk for a fresh placement.
+- `profile_change` holds advisory intent (`from_profile`, `to_profile`, `started_at_ms`); `profile_history` records every committed switch (`seal_position`, `old_log_last_position`, `from_profile`, `to_profile`, `switch_epoch`).
+
+### 5.3 Keyspace Schema Record (`keyspaces/{ns}/{ks}/schema.json`)
+
+```json
+{
+  "schema_version": 3,
+  "state_version": 5,
+  "namespace": "storefront",
+  "name": "products",
+  "keyspace_id": 1,
+  "state": "active",
+  "purge_after_ms": null,
+  "levels": [
+    { "name": "department", "type": "string", "nullable": false },
+    { "name": "category", "type": "string", "nullable": false },
+    { "name": "brand", "type": "string", "nullable": false },
+    { "name": "model", "type": "string", "nullable": false },
+    { "name": "sku", "type": "string", "nullable": false }
+  ],
+  "group_depth": 2,
+  "field_naming": "camelCase",
+  "feed_images": "NEW_AND_OLD",
+  "retention_class": "standard",
+  "tier_profile": "full",
+  "default_ttl_s": 0,
+  "pitr_window_s": 604800,
+  "indexes": [
+    {
+      "name": "by_brand",
+      "kind": "global",
+      "fields": ["/brand", "/price"],
+      "state": "active"
+    }
+  ],
+  "updated_at_ms": 1793664000000
+}
+```
+
+- `schema_version` increments ONLY on declared schema mutations (`ApplySchema`, `AlterKeyspace`).
+- `state_version` increments on engine-internal state transitions (e.g., index `building` → `active` under the `schema` lease) so background transitions never cause `SCHEMA_VERSION_CONFLICT` for concurrent `ApplySchema` runs.
+
+### 5.4 Secondary-Store Dual Upload Mirroring
+
+When opt-in cross-region / cross-cloud DR is enabled, nodes mirror immutable objects (`segments/`, `oblog/`, `sst/`, `manifests/m-*`, `routing/v-*`, `pitr/`, `audit/`) plus versioned copies of mutable records (`head/v-{head_version}.json`, `schema/v-{schema_version}-{state_version}.json`) to the secondary `ObjectStore`. Liveness records, named leases, and consumer registries are NOT mirrored (they are meaningless in a restored cluster).

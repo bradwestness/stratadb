@@ -25,6 +25,8 @@ Running the same `(seed, profile)` twice must produce the exact same execution t
 
 ## Named Invariants & Checkers
 
+See [specs/simulation.md](https://github.com/bradwestness/stratadb/blob/main/specs/simulation.md) for the complete specification and CI profile matrix.
+
 | ID | Category | Property Checked |
 |---|---|---|
 | `A1`–`A3` | Protocol safety | Replica promises monotonic; appends match previous `(epoch, seq)`; commit index never exceeds quorum |
@@ -37,10 +39,17 @@ Running the same `(seed, profile)` twice must produce the exact same execution t
 | `I7` | Splits | Splits never lose, duplicate, or misroute keys, even with crashes immediately after `Seal` |
 | `I8` | Change feed | Consumers observe all mutations per key in order across splits, with delete before-images |
 | `I9` | Base store | Memtable + SST reads match exact log replay |
-| `I11` | Indexes | Active global secondary index converges to match the source keyspace |
+| `I10` | Compaction & GC | Compaction and GC never drop live keys, split-child SSTs, or active snapshot/PITR references |
+| `I11` | Indexes | Active global and local secondary indexes converge to match the source keyspace |
+| `I12` | Backpressure | Memory and retained journal disk remain bounded under overload via `RetryAfter` admission control |
 | `I13`–`I14` | Mutations | Patch splicing matches reference JSON evaluation; deletes include accurate before-images |
 | `L1`–`L2` | Liveness | Partition recovers a writer after failover and regrows back to RF 2 after zone heal |
 | `S1`–`S2` | Queries | Scans, skip-scans, and CEL filters match a full-scan reference oracle |
+| `O1`–`O2` | Stateless log | `object`/`memory-object` parallel puts commit in contiguous `seq` prefix order; warm followers stay consistent |
+| `T1` | TTL & expiry | Expired documents hide immediately on read/scan and sweep into `EXPIRED` feed deletes |
+| `X1` | Online indexes | Live index builds lose no concurrent mutations; verified index scans drop stale entries |
+| `R1` | Profile switch | Live `object` ↔ `full` switches preserve `I1`–`I8`, monotonic versions, and crash roll-forward |
+| `H1` | Clock skew | Committed HLCs remain monotonic and clamped within `500 ms` of healthy peers under `±60 s` skew |
 
 ## Simulation Profiles (Planned)
 

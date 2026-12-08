@@ -6,7 +6,9 @@
 - [[Design|design]]
 - [[Querying, Patch & Feed|querying]]
 - [[Pluggable Substrates|substrates]]
+- [[Operations Guide|operations]]
 - [[Deterministic Simulation|simulation]]
+- [[Glossary & Naming|glossary]]
 
 ---
 

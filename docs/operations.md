@@ -1,0 +1,85 @@
+# StrataDB Operations Guide
+
+Day-2 operational runbook for running StrataDB clusters across any cloud or on-premises environment (VMs, `systemd`, Docker Compose, or Kubernetes).
+
+## 1. Failure Modes, RPO & RTO
+
+StrataDB is designed for **RPO 0** across every single-node, single-zone, and degraded-survivor failure without requiring manual intervention.
+
+| Failure Scenario | Automatic Engine Response | RPO | Expected RTO |
+|---|---|---|---|
+| **Single peer replica crashes (`full`, RF 2)** | Owner waits `2 s` (`replica_ack_timeout`), uploads committed prefix, shrinks head to degraded RF 1, switches to upload-before-acknowledge. | **0** | ~2–4 s write pause |
+| **Partition owner crashes (`full`, RF 2)** | Surviving replica detects `15 s` monotonic liveness expiry (or `15 s` isolation), takes over at `epoch + 1` as degraded RF 1, activates, and serves writes. | **0** | ~15–20 s |
+| **Entire availability zone fails (`full`, RF 2)** | Surviving zone shrinks owned partitions (`2 s`) and takes over partitions owned in the failed zone (`15 s`). After `60 s`, regrows onto relaxed same-zone peers if available. | **0** | ~2–20 s |
+| **Degraded RF-1 survivor crashes or loses disk** | Any live node discovers partition via `degraded_owned`, places create-only `STFN` archive fence, replays trusted segments, and takes over. | **0** | ~15–25 s |
+| **Owner crashes (`object` / `memory-object`)** | Warm follower (or capable peer) bumps `node_epoch`, places first-gap `STFN` fences, replays trusted `oblog` segments, and activates. | **0** | ~15–20 s |
+| **Primary object store unreachable** | RF 2/3 `full` partitions continue committing locally (~1–3 ms) while queuing archive uploads (backpressure past `2 s` soft / `10 s` hard; degraded RF-1 partitions fail fast with `NO_QUORUM` after `2 s`). Takeover storm guard suppresses expiry takeovers for `60 s` once store access resumes. | **0** (while RF ≥ 2) | Automatic on recovery |
+| **Both RF-2 disks permanently destroyed before archive upload** | Cannot be repaired automatically (entries unuploaded are lost). Operator runs audited `strata-cli unsafe-recover` from the latest archive horizon. | Bounded by upload lag (typically < 1 s) | Operator-driven |
+| **Entire region / primary cloud provider lost** | Promote secondary cross-region / cross-cloud `ObjectStore` (if dual upload enabled) via `strata-cli restore-cluster`, incrementing `cluster_generation`. | Bounded by async mirror lag (seconds) | Minutes |
+
+---
+
+## 2. Graduated Backpressure
+
+StrataDB applies smooth, per-partition graduated admission control (`RESOURCE_EXHAUSTED` with `RetryAfter(delay_ms, signal)`) instead of allowing unbounded memory or disk growth:
+
+| Signal | Soft Threshold (throttle / shed) | Hard Threshold (reject writes) |
+|---|---|---|
+| **Archive upload lag** | `2 s` | `10 s` |
+| **Fold (memtable flush) lag** | flush age (`5 min`) + `60 s` | flush age + `10 min` |
+| **Replica lag** | `1 s` | `10 s` |
+| **Memtable memory** | `50%` of node budget | `80%` of node budget |
+| **Unuploaded local journal disk** | `50%` of disk budget | `80%` of disk budget |
+
+SDKs honor `RetryAfter` automatically with `×[1.0, 1.2]` jitter. Sustained hard-threshold hits should trigger operator alerts.
+
+---
+
+## 3. Rolling Upgrades & Upgrade Gate Safety
+
+1. **Zone-by-zone rolling restarts:** Upgrade one availability zone at a time so RF-2 partitions always keep a healthy peer in the other zone.
+2. **Drain before stop:** Run `strata-cli drain <node_id>` (or graceful `SIGTERM`) so owned partitions hand off cleanly (`~100 ms–1 s` pause) instead of waiting `15 s` for liveness expiry.
+3. **Object-storage-unhealthy upgrade gate pause:** A node restarting *during* an object-storage outage leaves its owned partitions write-unavailable until the store returns (documented limitation). The cluster `upgrade-gate` lease **MUST NOT** start or continue rolling restarts while object storage is unhealthy (liveness renewals failing or `< 60 s` since `store_resumed_at`).
+4. **Forward compatibility:** Coordination JSON records ignore unknown fields, allowing mixed old/new node versions during a rolling upgrade.
+
+---
+
+## 4. Live Tier-Profile Migrations (`object` ↔ `memory-object` ↔ `full`)
+
+Keyspaces can migrate live between stateless and replicated profiles without data export or downtime:
+
+- **Upgrade (`object` / `memory-object` → `full`):**
+  1. Add nodes with local NVMe (`local-file`) or persistent block volumes (`volume-file`) across at least `target_rf` zones (stateless and volume-backed nodes run side by side in the same cluster).
+  2. Update `tier_profile: full` in the declarative schema file and run `ApplySchema` (`dry_run` shows partitions to switch, handoffs from stateless nodes, and per-partition pause estimate; fails closed if a zone lacks log-device nodes).
+  3. Partitions switch `1` at a time per node (handing off to a log-device node if needed, brief `ProfileSeal` pause, starting at RF 1, then automatically regrowing to RF 2). Monitor progress via `GetKeyspace` / `strata-cli status`.
+  4. Once no partitions remain on stateless nodes, drain and scale them down if desired.
+- **Downgrade (`full` → `object` / `memory-object`):** Reverse order — update `tier_profile` via `ApplySchema` first, wait for rollout completion, then drain and retire volume-backed nodes.
+
+---
+
+## 5. Point-in-Time Recovery (PITR) & Cross-Cloud DR
+
+- **PITR:** Hourly checkpoints (`pitr/`) plus immutable archived segments allow restoring a keyspace or partition to any past timestamp within `pitr_window_s` (default `7 d`) via `RestoreToPoint`, into a new keyspace or replacement generation.
+- **Cross-region / cross-cloud DR (opt-in):** Configure a secondary `ObjectStore` (e.g., AWS S3 primary + GCS or Cloudflare R2 secondary). Nodes asynchronously mirror immutable segments, SSTs, manifests, routing tables, and versioned head/schema snapshots. Liveness, leases, and consumer registries are intentionally omitted.
+- **Cold restore (`RestoreCluster`):** Boot a fresh cluster pointed at the secondary store with `cluster_generation + 1`, verify via `strata-cli scrub`, and redirect clients.
+
+---
+
+## 6. Access Control & Consumer Lifecycle Operations
+
+- **OIDC/JWT namespace access:** Map namespace `read`, `write`, and `admin` permissions to identity-provider `roles` or `scp` claims inside the namespace schema block (`access:`). Cluster operators hold `Strata.Cluster.Admin` (configurable). `PERMISSION_DENIED` errors name both the namespace and required level.
+- **Consumer groups:** Any principal with namespace `read` can create/run a consumer group (`EnsureConsumer`), which stores checkpoints inside `{keyspace}.leases.{consumer}` and dead letters in `{keyspace}.deadletter.{consumer}`.
+- **Automatic idle cleanup:** Groups inactive longer than the namespace's `consumer_group_ttl` (default `7 d`; `0` disables) surface `drop_pending = true` at `80%` of TTL and are cleaned up automatically every `10 min` under the `consumer-cleanup` lease (emitting an audit record and a 30-day drop marker so a recreated group logs a warning). Operators can also run `DropConsumer` (requires namespace `admin`; requires `--force` if active within `10 min` or holding dead letters).
+
+---
+
+## 7. Observability & Health Endpoints
+
+- **Health & readiness (`/healthz`, `/readyz`, `StrataAdmin.Health`):** Report node state, `node_epoch`, and hosted partition states strictly from local memory — never blocking on external network calls.
+- **Metrics & tracing:** OpenTelemetry (OTLP traces & metrics) plus Prometheus scrape endpoint (`/metrics`), paired with structured `tracing` JSON/text logs on `stderr`.
+- **Key alert signals:**
+  - **Per partition:** state (`Healthy`, `Degraded`, `Regrowing`, `Splitting`, `SwitchingProfile`, `Unavailable`), `rf` vs `target_rf`, time spent degraded (alert if > a few minutes outside an upgrade), commit latency, upload lag (live RPO exposure), fold lag, replica lag, group size vs cap.
+  - **Per node:** liveness renewal errors/latency, disk headroom, memtable utilization, clock offset from peers (`> 500 ms` HLC bound alert), object-store error rate/latency.
+  - **Per keyspace / consumer:** sampled query waste ratio, blocked profile changes (`> 10 min`), consumer lag vs retention window, `drop_pending` groups, dead-letter queue growth, `UNAUTHENTICATED` / `PERMISSION_DENIED` spikes.
+
+For low-level wire and protocol rules behind these procedures, see the repository specifications: [protocol.md](https://github.com/bradwestness/stratadb/blob/main/specs/protocol.md) and [formats.md](https://github.com/bradwestness/stratadb/blob/main/specs/formats.md).
