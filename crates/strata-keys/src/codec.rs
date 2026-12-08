@@ -41,12 +41,14 @@ pub enum KeyError {
     InvalidEscape { next: u8, offset: usize },
     #[error("invalid UTF-8 in string key element: {0}")]
     InvalidUtf8(String),
+    #[error("non-canonical -0.0 float encoding at byte offset {offset}")]
+    NonCanonicalFloat { offset: usize },
     #[error("group depth {depth} exceeds tuple length {tuple_len}")]
     InvalidGroupDepth { depth: usize, tuple_len: usize },
 }
 
 /// One typed level of a hierarchical key tuple.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum KeyElement {
     Null,
     Bool(bool),
@@ -82,6 +84,12 @@ impl KeyElement {
     }
 }
 
+impl PartialEq for KeyElement {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
 impl Eq for KeyElement {}
 
 impl PartialOrd for KeyElement {
@@ -102,7 +110,15 @@ impl Ord for KeyElement {
                 }
                 (Self::Uint64(a), Self::Uint64(b)) => a.cmp(b),
                 (Self::Float64(a), Self::Float64(b)) => {
-                    let norm = |v: f64| if v == 0.0 { 0.0_f64 } else { v };
+                    let norm = |v: f64| {
+                        if v.is_nan() {
+                            f64::NAN
+                        } else if v == 0.0 {
+                            0.0_f64
+                        } else {
+                            v
+                        }
+                    };
                     norm(*a).total_cmp(&norm(*b))
                 }
                 (Self::Uuid(a), Self::Uuid(b)) => a.as_bytes().cmp(b.as_bytes()),
@@ -144,12 +160,15 @@ impl KeyTuple {
 
 /// Encodes a slice of [`KeyElement`]s into order-preserving bytes.
 pub fn encode_tuple(elements: &[KeyElement]) -> Result<Bytes, KeyError> {
-    let mut buf = BytesMut::with_capacity(elements.len() * 16);
+    if elements.len() > MAX_ENCODED_KEY_BYTES {
+        return Err(KeyError::TooLarge {
+            len: elements.len(),
+        });
+    }
+    let cap = elements.len().saturating_mul(16).min(MAX_ENCODED_KEY_BYTES);
+    let mut buf = BytesMut::with_capacity(cap);
     for elem in elements {
         encode_element(&mut buf, elem)?;
-    }
-    if buf.len() > MAX_ENCODED_KEY_BYTES {
-        return Err(KeyError::TooLarge { len: buf.len() });
     }
     Ok(buf.freeze())
 }
@@ -180,6 +199,9 @@ pub fn group_prefix_bytes(elements: &[KeyElement], group_depth: usize) -> Result
 
 /// Decodes a binary key back into its [`KeyTuple`].
 pub fn decode_tuple(input: &[u8]) -> Result<KeyTuple, KeyError> {
+    if input.len() > MAX_ENCODED_KEY_BYTES {
+        return Err(KeyError::TooLarge { len: input.len() });
+    }
     let mut offset = 0;
     let mut elements = Vec::new();
     while offset < input.len() {
@@ -189,30 +211,63 @@ pub fn decode_tuple(input: &[u8]) -> Result<KeyTuple, KeyError> {
     Ok(KeyTuple(elements))
 }
 
-fn encode_element(buf: &mut BytesMut, elem: &KeyElement) -> Result<(), KeyError> {
-    buf.put_u8(elem.tag());
-    match elem {
-        KeyElement::Null => {}
-        KeyElement::Bool(b) => buf.put_u8(u8::from(*b)),
-        KeyElement::Int64(v) | KeyElement::Timestamp(v) => {
-            buf.put_u64(v.cast_unsigned() ^ (1_u64 << 63));
-        }
-        KeyElement::Uint64(v) => buf.put_u64(*v),
-        KeyElement::Float64(v) => {
-            if v.is_nan() {
-                return Err(KeyError::NanFloat);
-            }
-            let normalized = if *v == 0.0 { 0.0_f64 } else { *v };
-            buf.put_u64(encode_ordered_f64(normalized));
-        }
-        KeyElement::Uuid(u) => buf.put_slice(u.as_bytes()),
-        KeyElement::String(s) => encode_escaped_bytes(buf, s.as_bytes()),
-        KeyElement::Bytes(b) => encode_escaped_bytes(buf, b),
+fn ensure_within_limit(current: usize, additional: usize) -> Result<(), KeyError> {
+    let new_len = current.saturating_add(additional);
+    if new_len > MAX_ENCODED_KEY_BYTES {
+        return Err(KeyError::TooLarge { len: new_len });
     }
     Ok(())
 }
 
-fn encode_escaped_bytes(buf: &mut BytesMut, raw: &[u8]) {
+fn encode_element(buf: &mut BytesMut, elem: &KeyElement) -> Result<(), KeyError> {
+    match elem {
+        KeyElement::Null => {
+            ensure_within_limit(buf.len(), 1)?;
+            buf.put_u8(TAG_NULL);
+        }
+        KeyElement::Bool(b) => {
+            ensure_within_limit(buf.len(), 2)?;
+            buf.put_u8(TAG_BOOL);
+            buf.put_u8(u8::from(*b));
+        }
+        KeyElement::Int64(v) | KeyElement::Timestamp(v) => {
+            ensure_within_limit(buf.len(), 9)?;
+            buf.put_u8(elem.tag());
+            buf.put_u64(v.cast_unsigned() ^ (1_u64 << 63));
+        }
+        KeyElement::Uint64(v) => {
+            ensure_within_limit(buf.len(), 9)?;
+            buf.put_u8(TAG_UINT64);
+            buf.put_u64(*v);
+        }
+        KeyElement::Float64(v) => {
+            if v.is_nan() {
+                return Err(KeyError::NanFloat);
+            }
+            ensure_within_limit(buf.len(), 9)?;
+            let normalized = if *v == 0.0 { 0.0_f64 } else { *v };
+            buf.put_u8(TAG_FLOAT64);
+            buf.put_u64(encode_ordered_f64(normalized));
+        }
+        KeyElement::Uuid(u) => {
+            ensure_within_limit(buf.len(), 17)?;
+            buf.put_u8(TAG_UUID);
+            buf.put_slice(u.as_bytes());
+        }
+        KeyElement::String(s) => encode_tagged_escaped(buf, TAG_STRING, s.as_bytes())?,
+        KeyElement::Bytes(b) => encode_tagged_escaped(buf, TAG_BYTES, b)?,
+    }
+    Ok(())
+}
+
+fn encode_tagged_escaped(buf: &mut BytesMut, tag: u8, raw: &[u8]) -> Result<(), KeyError> {
+    // Fast O(1) lower-bound reject so oversized inputs are never scanned or allocated.
+    ensure_within_limit(buf.len(), raw.len().saturating_add(3))?;
+    let encoded_len = raw.iter().fold(3_usize, |acc, &b| {
+        acc + if b == ESCAPE_BYTE { 2 } else { 1 }
+    });
+    ensure_within_limit(buf.len(), encoded_len)?;
+    buf.put_u8(tag);
     for &byte in raw {
         if byte == ESCAPE_BYTE {
             buf.put_u8(ESCAPE_BYTE);
@@ -223,6 +278,7 @@ fn encode_escaped_bytes(buf: &mut BytesMut, raw: &[u8]) {
     }
     buf.put_u8(ESCAPE_BYTE);
     buf.put_u8(TERMINATOR);
+    Ok(())
 }
 
 fn encode_ordered_f64(v: f64) -> u64 {
@@ -261,9 +317,19 @@ fn decode_element(input: &[u8], offset: &mut usize) -> Result<KeyElement, KeyErr
             Ok(KeyElement::Int64((bits ^ (1_u64 << 63)).cast_signed()))
         }
         TAG_UINT64 => Ok(KeyElement::Uint64(read_u64(input, offset)?)),
-        TAG_FLOAT64 => Ok(KeyElement::Float64(decode_ordered_f64(read_u64(
-            input, offset,
-        )?))),
+        TAG_FLOAT64 => {
+            let value_offset = *offset;
+            let val = decode_ordered_f64(read_u64(input, offset)?);
+            if val.is_nan() {
+                return Err(KeyError::NanFloat);
+            }
+            if val.to_bits() == (-0.0_f64).to_bits() {
+                return Err(KeyError::NonCanonicalFloat {
+                    offset: value_offset,
+                });
+            }
+            Ok(KeyElement::Float64(val))
+        }
         TAG_TIMESTAMP => {
             let bits = read_u64(input, offset)?;
             Ok(KeyElement::Timestamp((bits ^ (1_u64 << 63)).cast_signed()))
@@ -297,7 +363,9 @@ fn read_u8(input: &[u8], offset: &mut usize) -> Result<u8, KeyError> {
 }
 
 fn read_exact<const N: usize>(input: &[u8], offset: &mut usize) -> Result<[u8; N], KeyError> {
-    let end = *offset + N;
+    let end = offset
+        .checked_add(N)
+        .ok_or(KeyError::Truncated { offset: *offset })?;
     let slice = input
         .get(*offset..end)
         .ok_or(KeyError::Truncated { offset: *offset })?;
@@ -334,114 +402,5 @@ fn decode_escaped_bytes(input: &[u8], offset: &mut usize) -> Result<Vec<u8>, Key
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_order_detail_tuple() {
-        let order_id = Uuid::from_u128(0x0192_4f80_7c21_7000_8000_0000_0000_1042);
-        let tuple = KeyTuple::new([
-            KeyElement::str("us-west"),
-            KeyElement::str("cust-alfki"),
-            KeyElement::Uuid(order_id),
-            KeyElement::str("line-001"),
-        ]);
-        let encoded = tuple.encode().expect("encode tuple");
-        let decoded = decode_tuple(&encoded).expect("decode tuple");
-        assert_eq!(decoded, tuple);
-    }
-
-    #[test]
-    fn byte_order_matches_tuple_order_across_types() {
-        let samples = [
-            KeyTuple::new([KeyElement::Null]),
-            KeyTuple::new([KeyElement::Bool(false)]),
-            KeyTuple::new([KeyElement::Bool(true)]),
-            KeyTuple::new([KeyElement::Int64(i64::MIN)]),
-            KeyTuple::new([KeyElement::Int64(-100)]),
-            KeyTuple::new([KeyElement::Int64(-1)]),
-            KeyTuple::new([KeyElement::Int64(0)]),
-            KeyTuple::new([KeyElement::Int64(1)]),
-            KeyTuple::new([KeyElement::Int64(i64::MAX)]),
-            KeyTuple::new([KeyElement::Uint64(0)]),
-            KeyTuple::new([KeyElement::Uint64(u64::MAX)]),
-            KeyTuple::new([KeyElement::Float64(f64::NEG_INFINITY)]),
-            KeyTuple::new([KeyElement::Float64(-12.5)]),
-            KeyTuple::new([KeyElement::Float64(-0.0)]),
-            KeyTuple::new([KeyElement::Float64(0.001)]),
-            KeyTuple::new([KeyElement::Float64(f64::INFINITY)]),
-            KeyTuple::new([KeyElement::Timestamp(-1_000_000)]),
-            KeyTuple::new([KeyElement::Timestamp(1_700_000_000_000_000)]),
-            KeyTuple::new([KeyElement::Uuid(Uuid::nil())]),
-            KeyTuple::new([KeyElement::Uuid(Uuid::max())]),
-            KeyTuple::new([KeyElement::str("")]),
-            KeyTuple::new([KeyElement::str("eu-central")]),
-            KeyTuple::new([KeyElement::str("us-west")]),
-            KeyTuple::new([KeyElement::str("us-west\0cust-alfki")]),
-            KeyTuple::new([KeyElement::str("us-west-2")]),
-            KeyTuple::new([KeyElement::Bytes(Bytes::from_static(&[0x00]))]),
-            KeyTuple::new([KeyElement::Bytes(Bytes::from_static(&[0x00, 0x00]))]),
-            KeyTuple::new([KeyElement::Bytes(Bytes::from_static(&[0x00, 0xFF]))]),
-        ];
-
-        for pair in samples.windows(2) {
-            let a_bytes = pair[0].encode().expect("encode a");
-            let b_bytes = pair[1].encode().expect("encode b");
-            assert!(
-                a_bytes < b_bytes,
-                "expected {:?} < {:?} in encoded form",
-                pair[0],
-                pair[1]
-            );
-            assert!(pair[0] < pair[1]);
-        }
-    }
-
-    #[test]
-    fn prefix_end_bounds_descendants_without_capturing_siblings() {
-        let prefix = [KeyElement::str("us-west"), KeyElement::str("cust-alfki")];
-        let start = encode_tuple(&prefix).expect("encode prefix");
-        let end = exclusive_prefix_end(&prefix).expect("prefix end");
-
-        let child = KeyTuple::new([
-            KeyElement::str("us-west"),
-            KeyElement::str("cust-alfki"),
-            KeyElement::str("order-1099"),
-        ])
-        .encode()
-        .expect("encode child");
-
-        let nul_sibling = KeyTuple::new([
-            KeyElement::str("us-west"),
-            KeyElement::str("cust-alfki\0"),
-            KeyElement::str("order-1001"),
-        ])
-        .encode()
-        .expect("encode nul sibling");
-
-        let next_sibling = KeyTuple::new([
-            KeyElement::str("us-west"),
-            KeyElement::str("cust-anatr"),
-            KeyElement::str("order-1001"),
-        ])
-        .encode()
-        .expect("encode next sibling");
-
-        assert!(child >= start && child < end);
-        assert!(nul_sibling >= end);
-        assert!(next_sibling >= end);
-    }
-
-    #[test]
-    fn rejects_nan_and_oversized_keys() {
-        assert_eq!(
-            encode_tuple(&[KeyElement::Float64(f64::NAN)]),
-            Err(KeyError::NanFloat)
-        );
-        let huge = KeyElement::String("a".repeat(MAX_ENCODED_KEY_BYTES + 1));
-        assert!(matches!(
-            encode_tuple(&[huge]),
-            Err(KeyError::TooLarge { .. })
-        ));
-    }
-}
+#[path = "codec_tests.rs"]
+mod tests;

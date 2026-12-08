@@ -1,0 +1,134 @@
+//! Unambiguous encoding and validation for cloud [`VersionToken`] values.
+
+use object_store::UpdateVersion;
+use strata_substrate::{StoreError, VersionToken};
+
+/// Provider-specific component required in `UpdateVersion` for `PutMode::Update`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenRequirement {
+    /// Any non-empty `e_tag` or `version` (used for arbitrary `from_inner` adapters).
+    Any,
+    /// Requires `e_tag` (S3, S3-compatible, Azure Blob).
+    #[allow(dead_code)]
+    ETag,
+    /// Requires `version` / generation (Google Cloud Storage).
+    #[allow(dead_code)]
+    Version,
+}
+
+/// Encodes `(e_tag, version)` using a length-prefixed framing (`{e_tag_bytes}:{e_tag}:{version}`)
+/// so arbitrary RFC 7232 `ETag` values (including `|` or `:`) round-trip unambiguously.
+pub(crate) fn encode_token(e_tag: Option<String>, version: Option<String>) -> VersionToken {
+    let tag = e_tag.unwrap_or_default();
+    let ver = version.unwrap_or_default();
+    VersionToken::new(format!("{}:{tag}:{ver}", tag.len()))
+}
+
+/// Decodes and validates a [`VersionToken`] before dispatching a conditional `Update`.
+pub(crate) fn decode_token(
+    token: &VersionToken,
+    req: TokenRequirement,
+) -> Result<UpdateVersion, StoreError> {
+    let raw = token.as_str();
+    let (len_str, rest) = raw
+        .split_once(':')
+        .ok_or_else(|| StoreError::Invalid("malformed version token".to_owned()))?;
+    if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StoreError::Invalid(
+            "malformed version token length".to_owned(),
+        ));
+    }
+    let tag_len: usize = len_str
+        .parse()
+        .map_err(|_| StoreError::Invalid("malformed version token length".to_owned()))?;
+    if !rest.is_char_boundary(tag_len) || rest.as_bytes().get(tag_len) != Some(&b':') {
+        return Err(StoreError::Invalid(
+            "malformed version token framing".to_owned(),
+        ));
+    }
+    let tag = &rest[..tag_len];
+    let ver = &rest[tag_len + 1..];
+    let update = UpdateVersion {
+        e_tag: (!tag.is_empty()).then(|| tag.to_owned()),
+        version: (!ver.is_empty()).then(|| ver.to_owned()),
+    };
+    match req {
+        TokenRequirement::Any if update.e_tag.is_none() && update.version.is_none() => {
+            return Err(StoreError::Invalid(
+                "version token is empty (missing both e_tag and version)".to_owned(),
+            ));
+        }
+        TokenRequirement::ETag if update.e_tag.is_none() => {
+            return Err(StoreError::Invalid(
+                "version token missing required e_tag for conditional update".to_owned(),
+            ));
+        }
+        TokenRequirement::Version if update.version.is_none() => {
+            return Err(StoreError::Invalid(
+                "version token missing required generation/version for conditional update"
+                    .to_owned(),
+            ));
+        }
+        TokenRequirement::Any | TokenRequirement::ETag | TokenRequirement::Version => {}
+    }
+    Ok(update)
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_substrate::{StoreError, VersionToken};
+
+    use super::{TokenRequirement, decode_token, encode_token};
+
+    #[test]
+    fn round_trips_etags_containing_pipes_colons_quotes_and_utf8() {
+        let cases = [
+            (Some("\"abc|def\"".to_owned()), None),
+            (Some("\"a:b|c:é\"".to_owned()), Some("gen|1:2".to_owned())),
+            (None, Some("1700000000000000".to_owned())),
+        ];
+        for (e_tag, version) in cases {
+            let tok = encode_token(e_tag.clone(), version.clone());
+            let decoded = decode_token(&tok, TokenRequirement::Any).expect("decode valid token");
+            assert_eq!(decoded.e_tag, e_tag);
+            assert_eq!(decoded.version, version);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_malformed_and_provider_incomplete_tokens() {
+        let bad_tokens = [
+            VersionToken::new(""),
+            VersionToken::new("bogus"),
+            VersionToken::new("0::"),
+            VersionToken::new("+1:a:"),
+            VersionToken::new("99:short:"),
+            VersionToken::new("2:abc"),
+            VersionToken::new("1:é:"),
+            encode_token(None, None),
+        ];
+        for tok in bad_tokens {
+            assert!(
+                matches!(
+                    decode_token(&tok, TokenRequirement::Any),
+                    Err(StoreError::Invalid(_))
+                ),
+                "expected StoreError::Invalid for {tok:?}"
+            );
+        }
+
+        let etag_only = encode_token(Some("\"e1\"".to_owned()), None);
+        assert!(decode_token(&etag_only, TokenRequirement::ETag).is_ok());
+        assert!(matches!(
+            decode_token(&etag_only, TokenRequirement::Version),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let ver_only = encode_token(None, Some("42".to_owned()));
+        assert!(decode_token(&ver_only, TokenRequirement::Version).is_ok());
+        assert!(matches!(
+            decode_token(&ver_only, TokenRequirement::ETag),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+}

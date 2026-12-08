@@ -240,6 +240,8 @@ async fn check_os4_os5_os7_os8<S: ObjectStore>(
         ));
     }
 
+    check_os5_edge_ranges(store, cfg, &path, &stored.token, payload.len() as u64).await?;
+
     let meta = store
         .head(&path)
         .await
@@ -259,6 +261,15 @@ async fn check_os4_os5_os7_os8<S: ObjectStore>(
         .delete(&path)
         .await
         .map_err(|e| ConformanceError::fail("OS8", format!("second delete must succeed: {e}")))?;
+    match store.get(&path, Some(0..0)).await {
+        Err(StoreError::NotFound(_)) => {}
+        other => {
+            return Err(ConformanceError::fail(
+                "OS5",
+                format!("empty range on missing object expected NotFound, got {other:?}"),
+            ));
+        }
+    }
     match store.head(&path).await {
         Err(StoreError::NotFound(_)) => Ok(()),
         other => Err(ConformanceError::fail(
@@ -266,6 +277,57 @@ async fn check_os4_os5_os7_os8<S: ObjectStore>(
             format!("expected NotFound after delete, got {other:?}"),
         )),
     }
+}
+
+async fn check_os5_edge_ranges<S: ObjectStore>(
+    store: &Arc<S>,
+    cfg: &ObjectStoreSuiteConfig,
+    path: &ObjectPath,
+    expected_token: &crate::types::VersionToken,
+    payload_len: u64,
+) -> Result<(), ConformanceError> {
+    let empty_ranges = [
+        4..4,
+        std::ops::Range { start: 10, end: 4 },
+        payload_len..payload_len + 16,
+        payload_len + 64..payload_len + 128,
+    ];
+    for range in empty_ranges {
+        let obj = store.get(path, Some(range.clone())).await.map_err(|e| {
+            ConformanceError::fail("OS5", format!("edge range {range:?} failed: {e}"))
+        })?;
+        if !obj.bytes.is_empty() || &obj.token != expected_token {
+            return Err(ConformanceError::fail(
+                "OS5",
+                format!(
+                    "edge range {range:?} expected empty bytes and matching token, got {} bytes",
+                    obj.bytes.len()
+                ),
+            ));
+        }
+    }
+
+    let empty_path = cfg
+        .prefix
+        .child("os5-zero-byte")
+        .map_err(|e| ConformanceError::fail("OS5", e.to_string()))?;
+    let _ = store.delete(&empty_path).await;
+    let empty_stored = store
+        .put(&empty_path, Bytes::new(), PutMode::Create)
+        .await
+        .map_err(|e| ConformanceError::fail("OS5", format!("0-byte create failed: {e}")))?;
+    let zero_range = store
+        .get(&empty_path, Some(0..16))
+        .await
+        .map_err(|e| ConformanceError::fail("OS5", format!("0-byte ranged get failed: {e}")))?;
+    if !zero_range.bytes.is_empty() || zero_range.token != empty_stored.token {
+        return Err(ConformanceError::fail(
+            "OS5",
+            "ranged read on 0-byte object must return empty bytes with matching token",
+        ));
+    }
+    let _ = store.delete(&empty_path).await;
+    Ok(())
 }
 
 async fn check_os6_ordered_list<S: ObjectStore>(
@@ -291,6 +353,27 @@ async fn check_os6_ordered_list<S: ObjectStore>(
         created.push(p);
     }
 
+    let sibling = cfg
+        .prefix
+        .child("os6-list-sibling")
+        .and_then(|p| p.child("0001"))
+        .map_err(|e| ConformanceError::fail("OS6", e.to_string()))?;
+    let _ = store.delete(&sibling).await;
+    store
+        .put(&sibling, Bytes::from_static(b"sib"), PutMode::Create)
+        .await
+        .map_err(|e| ConformanceError::fail("OS6", format!("put {sibling} failed: {e}")))?;
+
+    let exact = cfg
+        .prefix
+        .child("os6-exact")
+        .map_err(|e| ConformanceError::fail("OS6", e.to_string()))?;
+    let _ = store.delete(&exact).await;
+    store
+        .put(&exact, Bytes::from_static(b"exact"), PutMode::Create)
+        .await
+        .map_err(|e| ConformanceError::fail("OS6", format!("put {exact} failed: {e}")))?;
+
     let all = store
         .list(Some(&dir), None)
         .await
@@ -304,6 +387,19 @@ async fn check_os6_ordered_list<S: ObjectStore>(
             format!("expected sorted {expected:?}, got {got_paths:?}"),
         ));
     }
+
+    let exact_list = store
+        .list(Some(&exact), None)
+        .await
+        .map_err(|e| ConformanceError::fail("OS6", format!("list exact prefix failed: {e}")))?;
+    if !exact_list.is_empty() {
+        return Err(ConformanceError::fail(
+            "OS6",
+            format!("list on exact object path must exclude exact match, got {exact_list:?}"),
+        ));
+    }
+    let _ = store.delete(&sibling).await;
+    let _ = store.delete(&exact).await;
 
     let start_after = dir
         .child("0002")

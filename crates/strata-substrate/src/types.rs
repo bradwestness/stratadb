@@ -13,6 +13,7 @@ use thiserror::Error;
 /// so every object store (`s3`, `azure-blob`, `gcs`, `filesystem`, `memory`) sees
 /// identical lexicographical ordering.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ObjectPath(String);
 
 /// Error returned when constructing an invalid [`ObjectPath`].
@@ -63,6 +64,14 @@ impl ObjectPath {
     /// Joins a child path segment onto this path.
     pub fn child(&self, segment: &str) -> Result<Self, PathError> {
         Self::parse(format!("{}/{segment}", self.0))
+    }
+}
+
+impl TryFrom<String> for ObjectPath {
+    type Error = PathError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
     }
 }
 
@@ -242,4 +251,62 @@ pub enum TransportError {
     Timeout,
     #[error("peer protocol error: {0}")]
     Protocol(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde::de::value::{Error as DeError, StrDeserializer, StringDeserializer};
+
+    use super::*;
+
+    fn deserialize_str(raw: &str) -> Result<ObjectPath, DeError> {
+        ObjectPath::deserialize(StrDeserializer::<DeError>::new(raw))
+    }
+
+    fn deserialize_string(raw: &str) -> Result<ObjectPath, DeError> {
+        ObjectPath::deserialize(StringDeserializer::<DeError>::new(raw.to_owned()))
+    }
+
+    #[test]
+    fn object_path_deserialize_enforces_parse_validation() {
+        assert_eq!(
+            deserialize_str("cluster/generation.json")
+                .expect("valid path")
+                .as_str(),
+            "cluster/generation.json"
+        );
+        assert_eq!(
+            deserialize_string("partitions/p-01/seg_0001.bin")
+                .expect("valid owned path")
+                .as_str(),
+            "partitions/p-01/seg_0001.bin"
+        );
+
+        let invalid = [
+            "",
+            "/etc/passwd",
+            "trailing/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "../../outside",
+            "dir\\file",
+            "has space",
+            "has@at",
+            "null\0byte",
+        ];
+        for raw in invalid {
+            assert!(
+                deserialize_str(raw).is_err(),
+                "StrDeserializer must reject invalid ObjectPath {raw:?}"
+            );
+            assert!(
+                deserialize_string(raw).is_err(),
+                "StringDeserializer must reject invalid ObjectPath {raw:?}"
+            );
+        }
+    }
 }

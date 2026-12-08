@@ -1672,6 +1672,7 @@ dependencies = [
  "serde",
  "strata-substrate",
  "tokio",
+ "toml",
  "url",
 ]
 
@@ -1705,6 +1706,7 @@ dependencies = [
  "serde",
  "strata-substrate",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

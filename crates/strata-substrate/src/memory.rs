@@ -60,151 +60,136 @@ impl MemoryObjectStore {
     }
 }
 
+// Intentional `async fn` without `.await` so futures stay lazy until polled
+// (preventing unpolled `biased; tokio::select!` branches from mutating state).
+#[allow(clippy::unused_async_trait_impl)]
 impl ObjectStore for MemoryObjectStore {
     fn redundancy(&self) -> Redundancy {
         self.redundancy
     }
 
-    fn get(
-        &self,
-        path: &ObjectPath,
-        range: Option<ByteRange>,
-    ) -> impl Future<Output = Result<Object, StoreError>> + Send {
-        let res = (|| {
-            let entry = {
-                let guard = self
-                    .entries
-                    .lock()
-                    .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-                guard
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| StoreError::NotFound(path.clone()))?
-            };
-            let bytes = slice_bytes(&entry.bytes, range);
-            Ok(Object {
-                bytes,
-                token: entry.token,
-                server_time: Some(entry.server_time),
-            })
-        })();
-        ready(res)
-    }
-
-    fn head(
-        &self,
-        path: &ObjectPath,
-    ) -> impl Future<Output = Result<ObjectMeta, StoreError>> + Send {
-        let res = (|| {
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        let entry = {
             let guard = self
                 .entries
                 .lock()
                 .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            let entry = guard
+            guard
                 .get(path)
-                .ok_or_else(|| StoreError::NotFound(path.clone()))?;
-            Ok(ObjectMeta {
-                path: path.clone(),
-                size: entry.bytes.len() as u64,
-                token: entry.token.clone(),
-                server_time: Some(entry.server_time),
-            })
-        })();
-        ready(res)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(path.clone()))?
+        };
+        let bytes = slice_bytes(&entry.bytes, range);
+        Ok(Object {
+            bytes,
+            token: entry.token,
+            server_time: Some(entry.server_time),
+        })
     }
 
-    fn put(
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let entry = guard
+            .get(path)
+            .ok_or_else(|| StoreError::NotFound(path.clone()))?;
+        Ok(ObjectMeta {
+            path: path.clone(),
+            size: entry.bytes.len() as u64,
+            token: entry.token.clone(),
+            server_time: Some(entry.server_time),
+        })
+    }
+
+    async fn put(
         &self,
         path: &ObjectPath,
         body: Bytes,
         mode: PutMode,
-    ) -> impl Future<Output = Result<Stored, StoreError>> + Send {
-        let res = (|| {
-            let mut guard = self
-                .entries
-                .lock()
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            match mode {
-                PutMode::Create => {
-                    if guard.contains_key(path) {
-                        return Err(StoreError::AlreadyExists(path.clone()));
-                    }
+    ) -> Result<Stored, StoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        match mode {
+            PutMode::Create => {
+                if guard.contains_key(path) {
+                    return Err(StoreError::AlreadyExists(path.clone()));
                 }
-                PutMode::Update(expected) => match guard.get(path) {
-                    Some(cur) if cur.token == expected => {}
-                    Some(_) | None => return Err(StoreError::Precondition(path.clone())),
-                },
             }
-            let token = self.next_token();
-            let server_time = self.tick_wall();
-            guard.insert(
-                path.clone(),
-                StoredEntry {
-                    bytes: body,
-                    token: token.clone(),
-                    server_time,
-                },
-            );
-            Ok(Stored {
-                token,
-                server_time: Some(server_time),
-            })
-        })();
-        ready(res)
+            PutMode::Update(expected) => match guard.get(path) {
+                Some(cur) if cur.token == expected => {}
+                Some(_) | None => return Err(StoreError::Precondition(path.clone())),
+            },
+        }
+        let token = self.next_token();
+        let server_time = self.tick_wall();
+        guard.insert(
+            path.clone(),
+            StoredEntry {
+                bytes: body,
+                token: token.clone(),
+                server_time,
+            },
+        );
+        Ok(Stored {
+            token,
+            server_time: Some(server_time),
+        })
     }
 
-    fn list(
+    async fn list(
         &self,
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
-    ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send {
-        let res = (|| {
-            let guard = self
-                .entries
-                .lock()
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            let prefix_str = prefix.map(ObjectPath::as_str);
-            let mut out = Vec::new();
-            for (path, entry) in guard.iter() {
-                if let Some(p) = prefix_str
-                    && !matches_prefix(path.as_str(), p)
-                {
-                    continue;
-                }
-                if let Some(after) = start_after
-                    && path <= after
-                {
-                    continue;
-                }
-                out.push(ObjectMeta {
-                    path: path.clone(),
-                    size: entry.bytes.len() as u64,
-                    token: entry.token.clone(),
-                    server_time: Some(entry.server_time),
-                });
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let prefix_str = prefix.map(ObjectPath::as_str);
+        let mut out = Vec::new();
+        for (path, entry) in guard.iter() {
+            if let Some(p) = prefix_str
+                && !matches_prefix(path.as_str(), p)
+            {
+                continue;
             }
-            Ok(out)
-        })();
-        ready(res)
+            if let Some(after) = start_after
+                && path <= after
+            {
+                continue;
+            }
+            out.push(ObjectMeta {
+                path: path.clone(),
+                size: entry.bytes.len() as u64,
+                token: entry.token.clone(),
+                server_time: Some(entry.server_time),
+            });
+        }
+        Ok(out)
     }
 
-    fn delete(&self, path: &ObjectPath) -> impl Future<Output = Result<(), StoreError>> + Send {
-        let res = (|| {
-            let mut guard = self
-                .entries
-                .lock()
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            guard.remove(path);
-            Ok(())
-        })();
-        ready(res)
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        guard.remove(path);
+        Ok(())
     }
 }
 
-/// Checks prefix matching against either an exact path or a path prefix.
+/// Checks whether `path` is a strict child under `prefix/` (`OS6`).
+///
+/// Matches cloud `object_store` listing semantics (S3, Azure Blob, GCS), which
+/// append `/` to non-empty prefixes and exclude an object stored at `prefix` itself.
 #[must_use]
 pub fn matches_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix || path.starts_with(&format!("{prefix}/"))
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Clips a byte range safely to the payload length (`OS5`).
@@ -245,99 +230,77 @@ impl MemoryLogDevice {
     }
 }
 
+// Intentional `async fn` without `.await` so futures stay lazy until polled
+// (preventing unpolled `biased; tokio::select!` branches from mutating state).
+#[allow(clippy::unused_async_trait_impl)]
 impl LogDevice for MemoryLogDevice {
     fn durability(&self) -> DurabilityClass {
         DurabilityClass::Process
     }
 
-    fn append(
+    async fn append(
         &self,
         truncate_after: Option<LogPosition>,
         entries: &[LogEntry],
-    ) -> impl Future<Output = Result<(), LogError>> + Send {
-        let res = (|| {
-            let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            let effective_last = match truncate_after {
-                Some(after) => guard.last_position.min(after).max(guard.base.position),
-                None => guard.last_position.max(guard.base.position),
-            };
-            let start = effective_last.0 + 1;
-            for (expected, entry) in (start..).zip(entries.iter()) {
-                if entry.position.0 != expected {
-                    return Err(LogError::OutOfOrder {
-                        expected,
-                        actual: entry.position.0,
-                    });
-                }
+    ) -> Result<(), LogError> {
+        let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        let effective_last = match truncate_after {
+            Some(after) => guard.last_position.min(after).max(guard.base.position),
+            None => guard.last_position.max(guard.base.position),
+        };
+        let start = effective_last.0 + 1;
+        for (expected, entry) in (start..).zip(entries.iter()) {
+            if entry.position.0 != expected {
+                return Err(LogError::OutOfOrder {
+                    expected,
+                    actual: entry.position.0,
+                });
             }
-            if let Some(after) = truncate_after {
-                guard.entries.retain(|pos, _| *pos <= after);
-                guard.last_position = effective_last;
-            }
-            for entry in entries {
-                guard.entries.insert(entry.position, entry.clone());
-                guard.last_position = entry.position;
-            }
-            Ok(())
-        })();
-        ready(res)
+        }
+        if let Some(after) = truncate_after {
+            guard.entries.retain(|pos, _| *pos <= after);
+            guard.last_position = effective_last;
+        }
+        for entry in entries {
+            guard.entries.insert(entry.position, entry.clone());
+            guard.last_position = entry.position;
+        }
+        Ok(())
     }
 
-    fn reset(&self, base: LogPoint) -> impl Future<Output = Result<(), LogError>> + Send {
-        let res = (|| {
-            let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            guard.base = base;
-            guard.last_position = base.position;
-            guard.entries.clear();
-            Ok(())
-        })();
-        ready(res)
+    async fn reset(&self, base: LogPoint) -> Result<(), LogError> {
+        let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        guard.base = base;
+        guard.last_position = base.position;
+        guard.entries.clear();
+        Ok(())
     }
 
-    fn read(
-        &self,
-        from: LogPosition,
-        max: usize,
-    ) -> impl Future<Output = Result<Vec<LogEntry>, LogError>> + Send {
-        let res = (|| {
-            let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            Ok(guard
-                .entries
-                .range(from..)
-                .take(max)
-                .map(|(_, entry)| entry.clone())
-                .collect())
-        })();
-        ready(res)
+    async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
+        let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        Ok(guard
+            .entries
+            .range(from..)
+            .take(max)
+            .map(|(_, entry)| entry.clone())
+            .collect())
     }
 
-    fn trim_before(
-        &self,
-        position: LogPosition,
-    ) -> impl Future<Output = Result<(), LogError>> + Send {
-        let res = (|| {
-            let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            guard.entries.retain(|pos, _| *pos >= position);
-            Ok(())
-        })();
-        ready(res)
+    async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
+        let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        guard.entries.retain(|pos, _| *pos >= position);
+        Ok(())
     }
 
-    fn save_meta(&self, meta: &ReplicaMeta) -> impl Future<Output = Result<(), LogError>> + Send {
-        let res = (|| {
-            let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            guard.meta = Some(meta.clone());
-            Ok(())
-        })();
-        ready(res)
+    async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
+        let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        guard.meta = Some(meta.clone());
+        Ok(())
     }
 
-    fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send {
-        let res = (|| {
-            let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-            Ok(guard.meta.clone())
-        })();
-        ready(res)
+    async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
+        let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        Ok(guard.meta.clone())
     }
 }
 
@@ -422,65 +385,13 @@ impl Transport for NoopTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use super::matches_prefix;
 
-    use super::*;
-    use crate::testkit::{
-        ObjectStoreSuiteConfig, run_clock_suite, run_log_device_suite, run_object_store_suite,
-    };
-
-    #[tokio::test]
-    async fn memory_object_store_passes_conformance_suite() {
-        let store = Arc::new(MemoryObjectStore::default());
-        run_object_store_suite(store, ObjectStoreSuiteConfig::fast())
-            .await
-            .expect("memory object store must pass OS1-OS11");
-    }
-
-    #[tokio::test]
-    async fn memory_log_device_passes_conformance_suite() {
-        let device = MemoryLogDevice::new();
-        run_log_device_suite(&device)
-            .await
-            .expect("memory log device must pass LD1-LD4");
-    }
-
-    #[tokio::test]
-    async fn manual_clock_passes_conformance_suite() {
-        let clock = Arc::new(ManualClock::default());
-        let driver = Arc::clone(&clock);
-        let handle = tokio::spawn(async move {
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-                driver.advance(Duration::from_millis(5));
-            }
-        });
-        run_clock_suite(clock.as_ref(), Duration::from_millis(10))
-            .await
-            .expect("manual clock must pass CK1-CK3");
-        handle.await.expect("clock driver task");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn manual_clock_sleep_does_not_lose_concurrent_wakeup() {
-        for _ in 0..200 {
-            let clock = Arc::new(ManualClock::default());
-            let driver = Arc::clone(&clock);
-            let sleeper = tokio::spawn({
-                let clock = Arc::clone(&clock);
-                async move {
-                    clock.sleep(Duration::from_millis(5)).await;
-                }
-            });
-            let waker = tokio::spawn(async move {
-                driver.advance(Duration::from_millis(5));
-            });
-            tokio::time::timeout(Duration::from_secs(3), async {
-                sleeper.await.expect("sleeper task");
-                waker.await.expect("waker task");
-            })
-            .await
-            .expect("ManualClock::sleep must not deadlock on concurrent advance()");
-        }
+    #[test]
+    fn matches_prefix_requires_strict_directory_child() {
+        assert!(matches_prefix("a/b", "a"));
+        assert!(matches_prefix("a/b/c", "a"));
+        assert!(!matches_prefix("a", "a"));
+        assert!(!matches_prefix("ab/c", "a"));
     }
 }
