@@ -294,7 +294,13 @@ impl LogDevice for MemoryLogDevice {
 
     async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
         let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
-        guard.meta = Some(meta.clone());
+        if guard
+            .meta
+            .as_ref()
+            .is_none_or(|cur| meta.promised_epoch > cur.promised_epoch)
+        {
+            guard.meta = Some(meta.clone());
+        }
         Ok(())
     }
 

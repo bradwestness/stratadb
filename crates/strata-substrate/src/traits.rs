@@ -77,7 +77,10 @@ pub trait LogDevice: Send + Sync {
         position: LogPosition,
     ) -> impl Future<Output = Result<(), LogError>> + Send;
 
-    /// Durably persists replica metadata such as `promised_epoch` (`LD4`).
+    /// Durably persists replica metadata such as `promised_epoch` (`LD4`, `A1`).
+    ///
+    /// Implementations must enforce monotonic `promised_epoch` updates atomically so
+    /// concurrent or stale calls with a lower epoch never regress durable metadata.
     fn save_meta(&self, meta: &ReplicaMeta) -> impl Future<Output = Result<(), LogError>> + Send;
 
     /// Loads durable replica metadata if previously saved.

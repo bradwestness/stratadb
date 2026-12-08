@@ -449,7 +449,13 @@ impl LogDevice for SimLogDevice {
         let (inflight, delay) = self.begin_durable_write(entry_epoch, false, |_| Ok(()))?;
         self.wait_sync_or_crash(inflight.start_epoch, delay).await?;
         self.finish_durable_write(inflight, false, false, |durable| {
-            durable.meta = Some(meta.clone());
+            if durable
+                .meta
+                .as_ref()
+                .is_none_or(|cur| meta.promised_epoch > cur.promised_epoch)
+            {
+                durable.meta = Some(meta.clone());
+            }
             Ok(())
         })
     }

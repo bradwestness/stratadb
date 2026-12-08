@@ -131,7 +131,11 @@ impl JournalState {
                 Ok(self.entries.len() != prev_len || self.trimmed_before != prev_trimmed)
             }
             JournalOp::SaveMeta(meta) => {
-                if self.meta.as_ref() == Some(meta) {
+                if self
+                    .meta
+                    .as_ref()
+                    .is_some_and(|cur| cur.promised_epoch >= meta.promised_epoch)
+                {
                     return Ok(false);
                 }
                 self.meta = Some(meta.clone());
@@ -258,7 +262,11 @@ impl StagedCursor {
                 Ok(true)
             }
             JournalOp::SaveMeta(meta) => {
-                if self.meta.as_ref() == Some(meta) {
+                if self
+                    .meta
+                    .as_ref()
+                    .is_some_and(|cur| cur.promised_epoch >= meta.promised_epoch)
+                {
                     return Ok(false);
                 }
                 self.meta = Some(meta.clone());
@@ -280,7 +288,11 @@ pub(crate) fn build_post_reset_state(
 
     let mut meta = current.meta.clone();
     for op in &ops[..last_reset_idx] {
-        if let JournalOp::SaveMeta(m) = op {
+        if let JournalOp::SaveMeta(m) = op
+            && meta
+                .as_ref()
+                .is_none_or(|cur| m.promised_epoch > cur.promised_epoch)
+        {
             meta = Some(m.clone());
         }
     }
