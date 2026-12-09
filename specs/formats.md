@@ -64,7 +64,7 @@ Group-level idempotency keys (`group_prefix || 0xFE || idempotency_key`) stay co
 ### 2.4 Prefix & Skip-Scan Range Math
 
 - **Contiguous prefix `[start, end)`:** `start = encode_prefix(ks_id, e_0..e_m)`; `end = exclusive_end(start)` (increment the last non-`0xFF` byte and truncate trailing `0xFF` bytes; `None` means unbounded).
-- **Wildcard skip-scan:** For a pattern containing wildcards (`*`) before exact levels (e.g. `storefront/products` pattern `*:audio:sony:*:wh1000xm5`), the iterator seeks to the next distinct value at the wildcard level `v_i`, jumps directly to `prefix || v_i || exact_suffix`, yields matches, and advances past `exclusive_end(prefix || v_i || exact_suffix)` without scanning intervening keys.
+- **Wildcard skip-scan & cardinality fallback:** For a pattern containing wildcards (`*`) before exact levels (e.g. `storefront/products` pattern `*:audio:sony:*:wh1000xm5`), the iterator seeks to the next distinct value at the wildcard level `v_i`, jumps directly to `prefix || v_i || exact_suffix`, yields matches, and advances past `exclusive_end(prefix || v_i || exact_suffix)` without scanning intervening keys. If a leading wildcard has high cardinality and the skip-scan exceeds its consecutive empty-seek cutoff (default `64` empty seeks without yielding a match), the executor automatically falls back to a sequential prefix scan over the enclosing range and reports the fallback in `Explain`.
 
 ---
 
@@ -157,12 +157,14 @@ A background trimmer runs every `10 s` and after each segment roll. Segments are
 
 ### 3.3 Archived Log Segments (`STSG`) & Segment Fences (`STFN`)
 
-Nodes upload committed entries in node-wide segment objects per retention class (`hot`, `standard`, `archive`) using dense per-incarnation sequence numbers (`1, 2, 3, ...`) with `PutMode::Create`:
+All tier profiles (`full`, `object`, and `memory-object`) share one unified node-wide segment uploader per retention class (`hot`, `standard`, `archive`) using dense per-incarnation sequence numbers (`1, 2, 3, ...`) with `PutMode::Create`:
 
-- **Replicated-log archive path:**
+- **Unified segment path:**
   `gen-{g}/segments/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
-- **Object-store log (`object` / `memory-object`) path:**
-  `gen-{g}/oblog/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+
+`full` archiving and degraded RF-1 commits run this uploader with `max_in_flight = 1`; stateless `object` / `memory-object` profiles run the same uploader with `max_in_flight = 1..=4`, contiguous `seq` prefix commits, and a configurable idle-silent flush tick (see [protocol.md](protocol.md#6-stateless-object-store-log-object--memory-object-profiles)).
+
+> **Physical deletion & retention classes:** Because segments multiplex all partitions on a node within a retention class, `DropKeyspace` purges a dropped keyspace's SSTs and manifests via cluster-wide GC immediately after `purge_after_ms`, while historical archived segments age out with their retention class. Workloads requiring fast physical erasure should assign a short or dedicated `retention_class`.
 
 #### Segment Object Layout (`STSG`)
 
@@ -268,7 +270,8 @@ All cluster objects live beneath `gen-{cluster_generation}/`.
 | `gen-{g}/keyspaces/{ns}/{ks}/schema.json` | CAS | Authoritative keyspace schema, indexes, TTL, PITR window, `tier_profile`, `state` (`active`/`dropped`), `purge_after_ms`, `schema_version`, `state_version`. |
 | `gen-{g}/keyspaces/{ns}/{ks}/routing/v-{ver:012}.json` | Create | Immutable routing table version (sorted partition ranges `[min_key, max_key)`). |
 | `gen-{g}/keyspaces/{ns}/{ks}/routing/current` | CAS | Hint pointer to latest routing version; readers probe forward `v+1` if a crash occurred between create and pointer update. |
-| `gen-{g}/partitions/{pid}/head.json` | CAS | Authoritative partition head record (epoch, owner, replicas, `joint_replicas`, `standby`, `fresh_members`, `followers`, `owner_history`, `tier_profile`, `retention_class`, `state`). |
+| `gen-{g}/partitions/{pid}/head.json` | CAS | Authoritative partition head record (epoch, owner, replicas, `joint_replicas`, `standby`, `fresh_members`, `followers`, `owner_history`, `history_checkpoint`, `tier_profile`, `retention_class`, `state`). |
+| `gen-{g}/partitions/{pid}/history/e-{max_epoch:012}.json` | Create | Immutable spilled `owner_history` checkpoint preserving activated `(partition_epoch, node_id, node_epoch, first_position, last_position)` entries past `head.json`'s inline cap for cold archive and PITR reads. |
 | `gen-{g}/consumers/{ns}/{ks}/{consumer}.json` | CAS | Consumer group registry (updated at most every `60 s`): `created_by`, `recent_principals` (newest 10), `last_active_at_ms`, `lag`, `dead_letter_count`, `dropping`. |
 | `gen-{g}/consumers/{ns}/{ks}/{consumer}.dropped` | Create | 30-day drop marker so `EnsureConsumer` reports `recreated = true` when a dropped group restarts. |
 | `gen-{g}/advice/{node_id}/{YYYYMMDDTHHMM}.json` | Create | Per-node sampled query-shape summaries emitted every `10 min`, retained `7 d`, merged by `GetIndexAdvice`. |
@@ -297,7 +300,7 @@ All cluster objects live beneath `gen-{cluster_generation}/`.
 }
 ```
 
-- `degraded_owned` and `oblog_owned` are each capped at `1,000` partition IDs with a truncation flag so peers can locate any one-member partition whose owner expired without scanning every partition head.
+- `degraded_owned` and `oblog_owned` are each capped at `1,000` partition IDs with a truncation flag so peers can locate any one-member partition whose owner expired without scanning every partition head. If either `*_truncated` flag is `true` on an expired node, takeover candidates fall back to a bounded `LIST gen-{g}/partitions/` scan ([protocol.md](protocol.md#53-owner-loss--takeover)).
 - `capabilities.log_device` is `"none"`, `"local-file"`, or `"volume-file"`. Stateless pods (`"none"`) advertise `["object", "memory-object"]` only.
 
 ### 5.2 Partition Head Record (`partitions/{pid}/head.json`)
@@ -353,7 +356,7 @@ Key invariants on the head record:
 - `state` is strictly `"active"`, `"split"`, or `"dropped"`. Runtime observations (`Regrowing`, `Throttled`, `FailingOver`) are never stored in the head.
 - `rf` MUST equal `replicas.len()`; `degraded` MUST equal `(tier_profile == "full" && replicas.len() < target_rf)`.
 - `joint_replicas` is non-null whenever a set change is in progress **or** whenever `replicas.len() == 1` (including `object` / `memory-object` profiles) until the epoch commits its barrier and clears `joint_replicas` via same-epoch CAS activation.
-- `owner_history` entries carry `partition_epoch`, `node_id`, `node_epoch`, `first_position` (populated on activation), and `last_position` (bounded to recent epochs, archiving older epochs only after retention expires).
+- `owner_history` entries carry `partition_epoch`, `node_id`, `node_epoch`, `first_position` (populated on activation), and `last_position`. Inline `owner_history` in `head.json` is capped (default `64` recent entries) so CAS payloads stay small; **entries MUST NOT be dropped while any archived segment within the partition's retention or PITR window still references their `upload_epoch`**. Before trimming inline entries from `head.json`, the owner MUST write an immutable overflow checkpoint (`gen-{g}/partitions/{pid}/history/e-{max_epoch:012}.json`, `PutMode::Create`, chained to the previous checkpoint if any) and record its path in `head.history_checkpoint`. `ArchiveReader` consults `history_checkpoint` whenever a segment's `upload_epoch` predates inline `owner_history`.
 - `fresh_members` stamps each learner or newly placed member with `{ "node_id": "...", "node_epoch": 5 }` so a node that crashes and wipes its disk (bumping `node_epoch`) can never mistake its empty disk for a fresh placement.
 - `profile_change` holds advisory intent (`from_profile`, `to_profile`, `started_at_ms`); `profile_history` records every committed switch (`seal_position`, `old_log_last_position`, `from_profile`, `to_profile`, `switch_epoch`).
 
@@ -397,6 +400,6 @@ Key invariants on the head record:
 - `schema_version` increments ONLY on declared schema mutations (`ApplySchema`, `AlterKeyspace`).
 - `state_version` increments on engine-internal state transitions (e.g., index `building` → `active` under the `schema` lease) so background transitions never cause `SCHEMA_VERSION_CONFLICT` for concurrent `ApplySchema` runs.
 
-### 5.4 Secondary-Store Dual Upload Mirroring
+### 5.4 Secondary-Store Dual Upload Mirroring (Opt-In Seam)
 
-When opt-in cross-region / cross-cloud DR is enabled, nodes mirror immutable objects (`segments/`, `oblog/`, `sst/`, `manifests/m-*`, `routing/v-*`, `pitr/`, `audit/`) plus versioned copies of mutable records (`head/v-{head_version}.json`, `schema/v-{schema_version}-{state_version}.json`) to the secondary `ObjectStore`. Liveness records, named leases, and consumer registries are NOT mirrored (they are meaningless in a restored cluster).
+The `ObjectStore` role seam (`primary` + optional `secondary`) is preserved for future opt-in cross-region / cross-cloud DR. When enabled, nodes mirror immutable objects (`segments/`, `history/`, `sst/`, `manifests/m-*`, `routing/v-*`, `pitr/`, `audit/`) plus versioned copies of mutable records (`head/v-{head_version}.json`, `schema/v-{schema_version}-{state_version}.json`) to the secondary `ObjectStore`. Liveness records, named leases, and consumer registries are NOT mirrored (they are meaningless in a restored cluster).

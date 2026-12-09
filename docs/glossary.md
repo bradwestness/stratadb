@@ -20,7 +20,7 @@ Canonical vocabulary used across StrataDB code, configuration, specifications, a
 | **Learner** | A catch-up node listed in `head.fresh_members` during regrow. Streams archive + active log without participating in write quorums until promoted. |
 | **Warm follower** | A non-quorum subscriber (`head.followers`) in the `memory-object` profile that tails committed entries for low-latency `EVENTUAL` reads and fast failover. |
 | **Tier profile** | Storage and replication profile of a keyspace: **`object`** (stateless, object-store log only), **`memory-object`** (stateless + in-memory cache and warm followers), or **`full`** (replicated local/volume journal across zones + object-store cold tier). |
-| **Object-store log (`oblog`)** | Node-wide create-only log objects written directly to object storage (`gen-{g}/oblog/...`) in the `object` and `memory-object` profiles. |
+| **Object-store log (`oblog`)** | Stateless write mode in `object` and `memory-object` profiles that commits directly through the unified node-wide segment uploader (`gen-{g}/segments/...`) using configurable flush ticks and contiguous prefix commits. |
 | **Segment (`STSG`) & Fence (`STFN`)** | Immutable node-wide archived log segments uploaded with dense sequence numbers (`PutMode::Create`), and create-only fence records placed at the next sequence number (or first gap) to stop a deposed one-member owner. |
 | **Fold** | Flushing a partition's active memtable into an immutable zstd-compressed SSTable (`STST`) and advancing the partition manifest. |
 | **Consumer group** | A named pull change-feed consumer (`consumer`) whose participating instances balance partition leases and persist durable checkpoints inside `{ks}.leases.{consumer}`. |
