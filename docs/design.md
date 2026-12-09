@@ -49,14 +49,14 @@ Core architecture and protocol specification for StrataDB — a cloud-agnostic, 
 - **L1 (Memory):** Group-commit buffer, pending view (uncommitted in-flight mutations), active memtable, immutable flushing memtables, and hot block cache.
 - **L2 (Durable Log):**
   - In `full` profile: node-wide `FormattedJournal` on local NVMe (`local-file`) or persistent block volumes (`volume-file`) replicated across zones.
-  - In `object` and `memory-object` profiles: node-wide create-only log objects written every ~25 ms to the `log_objects` `ObjectStore` (e.g. AWS S3 Express One Zone, S3 Standard, Azure Premium Block Blob, GCS, or Cloudflare R2).
+  - In `object` and `memory-object` profiles: the same unified node-wide segment uploader writing create-only `STSG` segments on a configurable idle-silent flush tick (default `100 ms`, tunable `25 ms`–`1000 ms`) to object storage (AWS S3 / S3 Express One Zone, Azure Blob, GCS, Cloudflare R2, or S3-compatible).
 - **L3 (Cold Base Store & Archive):** Immutable archived log segments, catalogs, LSM SST files (zstd-compressed blocks with Bloom filters and earliest-expiry stats), and versioned manifests with a conditional `current` pointer.
 
 | Profile | Local Disk Required | Commit Latency | Read Path | Best For |
 |---|---|---|---|---|
-| `object` | None (stateless) | ~25–60 ms | Object store + small cache | Low-volume services, dev, scale-to-zero |
-| `memory-object` | None (stateless) | ~25–60 ms | In-memory memtable + warm followers | Read-heavy / feed-heavy services without stateful disks |
-| `full` | NVMe or block volume | ~1–3 ms | In-memory + local SST cache | Write-heavy, low-latency workloads |
+| `object` | None (stateless) | ~25–150 ms (configurable tick) | Object store + small cache (`Owner` reads coalesced) | Scale-to-zero, dev, cost-sensitive / batchable workloads |
+| `memory-object` | None (stateless) | ~25–150 ms (configurable tick) | Sub-ms `Eventual` from warm memtables; coalesced `Owner` reads | Read-heavy / feed-heavy services without stateful disks |
+| `full` | NVMe or block volume | ~1–3 ms | In-memory + local SST cache | Write-heavy, low-latency, or steady-trickle workloads (lowest object-store PUT cost) |
 
 ## Patch, Deletes, Idempotency & TTL
 

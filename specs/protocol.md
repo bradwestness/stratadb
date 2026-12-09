@@ -50,10 +50,10 @@ Every read quorum intersects every write quorum (`W + R > N`), and every read-in
 
 ### 2.2 Degraded RF-1 Commit Path (`full` profile, `replicas.len() == 1`)
 
-When shrunk to RF 1, the lone survivor achieves `RPO 0` by tying commit directly to object storage:
+When shrunk to RF 1, the lone survivor achieves `RPO 0` by tying commit directly to object storage through the **same unified per-retention-class segment uploader** used by `full` archiving and stateless `object` / `memory-object` profiles (§6):
 
 1. Local `fdatasync` completes on the owner's `NodeJournal`.
-2. Immediately hands the frame to the shared per-retention-class uploader (self-clocking, one upload in flight per class) tagged with `upload_epoch = owner_epoch`.
+2. Immediately hands the frame to the shared per-retention-class uploader (self-clocking, `max_in_flight = 1` by default; operators MAY isolate high-volume keyspaces into a dedicated retention class to prevent degraded head-of-line blocking) tagged with `upload_epoch = owner_epoch`.
 3. Once the segment `PutMode::Create` lands AND the epoch is activated, `position` commits and both `REPLICATED` and `ARCHIVED` callers are acknowledged together.
 4. If no upload succeeds for `2 s`, new writes fail fast with `UNAVAILABLE` (`NO_QUORUM`) rather than queueing unboundedly.
 
@@ -63,9 +63,10 @@ When shrunk to RF 1, the lone survivor achieves `RPO 0` by tying commit directly
   1. Wait for any in-flight pending writes touching the key (or snapshot `commit_position` at lookup for `read_position`).
   2. Perform a read-index confirmation:
      - **RF 2 / RF 3:** Confirm current `epoch` with `N - R + 1` replicas via `ReadIndex` (or recent `BeatStatus::Ok` within the quorum check round).
-     - **RF 1 / `object` / `memory-object`:** Perform one `GET` of the node's own liveness record confirming its `node_epoch` has not been bumped by a takeover.
+     - **RF 1 / `object` / `memory-object`:** Confirm the node's own `node_epoch` in `cluster/nodes/{node_id}.json` via a **coalesced** node-wide read-index `GET` (all concurrent `Owner` reads arriving while one liveness `GET` is in flight share the next `GET` round rather than issuing one `GET` per request, bounding object-store GET cost and tail latency).
+     - **Non-expiry ownership transfer invariant:** Because `node_epoch` checks fence expiry takeovers, every non-expiry ownership transfer (graceful handoff, rebalancer, `UnsafeRecover`) MUST either locally stop serving the partition *before* releasing `head.json` or bump `node_epoch`, guaranteeing a deposed node can never serve stale `Owner` reads.
   3. Read from memtable + SSTs at `read_position` and return `read_position` to the caller.
-- **`Consistency::Eventual`:** Served by any replica or warm follower directly from its local memtable + SSTs without a read-index round trip. Expired TTL documents are hidden using `max(applied_hlc, bounded_wall_clock)`.
+- **`Consistency::Eventual`:** Served by any replica or warm follower directly from its local memtable + SSTs without a read-index round trip (the primary sub-millisecond read path for `memory-object`). Expired TTL documents are hidden using `max(applied_hlc, bounded_wall_clock)`.
 
 ---
 
@@ -108,9 +109,9 @@ Every node maintains a Hybrid Logical Clock (`hlc_us`) bounded against external 
 - **RF 2 expiry / isolation takeover:** A replica in the data configuration observing owner liveness expired (`15 s`) — or `15 s` without owner `Heartbeat` contact while its own liveness renewals succeed — staggers by `rank * 2 s + jitter`, bumps the dead owner's `node_epoch` (on expiry only, never on isolation), and races a head CAS to `epoch + 1`, shrinking directly to `replicas = [taker]`, `joint_replicas = old_data_config`, `standby = [old_owner]`.
 - **RF 3 takeover:** Staggered candidate probes `R = 2` members of the data configuration, fetches the highest log above its own `commit_position`, writes `Barrier(EpochStart)`, replicates to `W = 2`, and activates.
 - **RF 1 / Degraded survivor-loss archive takeover (`A6`):**
-  1. Any node discovers the partition via the dead owner's liveness `degraded_owned` list. Candidate priority: restarted owner with intact state (no stagger, no fence) → `standby` members → rendezvous hash rank of live capable nodes.
+  1. Any node discovers the partition via the dead owner's liveness `degraded_owned` / `oblog_owned` list. If the dead owner's liveness record has `degraded_owned_truncated == true` or `oblog_owned_truncated == true`, takeover candidates MUST perform a bounded fallback `LIST gen-{g}/partitions/` scan (inspecting heads owned by the expired `node_id`) so partitions beyond the `1,000`-entry inline cap are never silently orphaned. Candidate priority: restarted owner with intact state (no stagger, no fence) → `standby` members → rendezvous hash rank of live capable nodes.
   2. Candidate bumps the dead owner's `node_epoch` in its liveness record (if not already bumped/restarted).
-  3. For every incarnation in `owner_history` from the configuration's activating epoch onward, places a create-only `STFN` fence object at the next unallocated sequence number in the partition's `retention_class`.
+  3. For every incarnation in `owner_history` from the configuration's activating epoch onward, places a create-only `STFN` fence object at the next unallocated sequence number (or first gap when `max_in_flight > 1`) in the partition's `retention_class`.
   4. Reads trusted (activated-epoch) frames from archived segments through the fence, takes over `head.json` at `epoch + 1` (`replicas = [taker]`, `joint_replicas = [old_owner]`), appends `Barrier(EpochStart)`, uploads it, and activates. Zero acknowledged writes are lost (`RPO 0`).
 
 ### 5.4 Stalled Owner & Ambiguous Conditional Writes
@@ -122,16 +123,18 @@ Every node maintains a Hybrid Logical Clock (`hlc_us`) bounded against external 
 
 1. Candidate selection: last-removed `standby` once live → healthy node in a missing zone → relaxed same-zone placement after `60 s` if a zone remains down.
 2. **Phase 1 (Learner):** Owner adds the candidate to `fresh_members` (stamped with its current `node_epoch`) in a same-epoch head CAS. The learner initializes at base `min(archived_hwm, applied_position)` (or reuses its local log if its tail matches the base) and streams catch-up from archive + owner. Learners count toward **nothing** (`W` unchanged), avoiding write stalls during catch-up.
-3. **Phase 2 (Promotion):** Once the learner stays within `4 MiB` of the owner for `10 s`, the owner writes a new head at `epoch + 1` with `replicas = [owner, learner]`, `rf = 2`, `degraded = false`, `joint_replicas = [owner]`, clears `fresh_members`, replicates a `Barrier`, and activates (`joint_replicas = null`). Normal millisecond commits resume.
+3. **Phase 2 (Promotion & flap hysteresis):** Once the learner stays within `4 MiB` of the owner for the promotion stability window (`10 s` default; exponentially backed off to `30 s` → `60 s` cap if the partition shrank repeatedly within the last `5 min` so transient cross-AZ jitter cannot thrash epochs), the owner writes a new head at `epoch + 1` with `replicas = [owner, learner]`, `rf = 2`, `degraded = false`, `joint_replicas = [owner]`, clears `fresh_members`, replicates a `Barrier`, and activates (`joint_replicas = null`). Normal millisecond commits resume.
 
 ---
 
 ## 6. Stateless Object-Store Log (`object` & `memory-object` Profiles)
 
-1. **Commit path:** Each node runs a shared per-retention-class `oblog` writer with a `25 ms` tick and up to `4` concurrent `16 MiB` `PutMode::Create` uploads in flight at `gen-{g}/oblog/{class}/{node_id}/{node_epoch}/{seq:012}.stsg`.
+Stateless profiles reuse the **exact same unified per-retention-class segment uploader**, `STSG` / `STFN` formats, and `gen-{g}/segments/{class}/{node_id}/{node_epoch}/{seq:012}.stsg` path layout as `full` archiving — eliminating a separate commit pipeline while parameterizing flush cadence and concurrency:
+
+1. **Commit path & cost-conscious flush tick:** Each node runs its shared per-retention-class segment uploader with a configurable flush tick (`100 ms` default economy-friendly tick, tunable from `25 ms` for low latency up to `1000 ms` for low-cost trickle workloads; **zero `PUT`s emitted when idle** for true `$0` scale-to-zero) and `max_in_flight` up to `4` concurrent `16 MiB` `PutMode::Create` uploads.
 2. **Prefix commit rule:** Entries commit ONLY once the contiguous landed `seq` prefix covers their segment AND the partition epoch is activated (`joint_replicas == null`). Parallel puts hide object-store latency while contiguous prefix commits prevent a gap from hiding an acknowledged write.
-3. **Takeover & fencing:** Every `object`/`memory-object` epoch activates before committing. On owner expiry, candidates (warm `followers` in head order, then capable nodes by rendezvous rank) bump the dead owner's `node_epoch`, place a create-only `STFN` fence at the **first gap** in every retention class for each incarnation since activation, replay trusted frames, take over, and activate.
-4. **Warm followers (`memory-object`):** `0..=2` followers (default `1`) recorded in `head.followers` tail committed frames from the owner via `Follow` stream, keeping hot memtables for low-latency `EVENTUAL` reads and near-instant failover without participating in write quorums.
+3. **Takeover & fencing:** Every `object`/`memory-object` epoch activates before committing. On owner expiry, candidates (warm `followers` in head order, then capable nodes by rendezvous rank; using the `*_truncated` fallback scan from §5.3 if needed) bump the dead owner's `node_epoch`, place a create-only `STFN` fence at the **first gap** in every retention class for each incarnation since activation, replay trusted frames, take over, and activate.
+4. **Warm followers (`memory-object`):** `0..=2` followers (default `1`) recorded in `head.followers` tail committed frames from the owner via `Follow` stream, keeping hot memtables for sub-millisecond `EVENTUAL` reads and near-instant failover without participating in write quorums.
 
 ---
 
@@ -145,6 +148,7 @@ Every node maintains a Hybrid Logical Clock (`hlc_us`) bounded against external 
    - Write child heads (`epoch = E + 1`, pre-activated, inheriting parent's `replicas`), mark parent `state = "split"` with `split_result`, and publish routing version `v + 1` (replacing parent range with `[min, split_key)` and `[split_key, max)`).
    - Each child's owner commits `Barrier(SplitChildStart, lineage_seal_position = N)` at position `N + 1` and resumes writes.
 4. **Crash recovery:** A crash before `Seal` commits aborts the split cleanly. A crash at any point *after* `Seal` commits rolls forward idempotently on takeover (`I7`).
+5. **Lineage-aware GC & compaction (`I10`):** Because split children (and grandchildren across repeated splits) reference parent SSTs via `source_partition_id`, SST garbage collection MUST execute as a **cluster-wide manifest reachability mark-and-sweep** (tracing every active partition manifest, active `Snapshot` cursor, and PITR checkpoint) — never independent per-partition SST deletion. Child compaction SHOULD prioritize rewriting inherited parent SSTs once fan-out exceeds 2 children to bound read and space amplification.
 
 ---
 
@@ -157,7 +161,7 @@ When `AlterKeyspace` changes `retention_class`, each partition owner drains pend
 ### 8.2 Live Tier-Profile Change (`object` ↔ `memory-object` ↔ `full`)
 
 - **`object` ↔ `memory-object`:** Same-epoch head update adjusting `tier_profile` and `followers` — zero pause, no seal.
-- **To or from `full` (in-place seal-and-continue, same `partition_id`):**
+- **To or from `full` (deferred operational seam, Phase 6; in-place seal-and-continue, same `partition_id`):**
   1. Concurrency limited to `1` active profile change per node; blocked changes retry every `30 s` (alert after `10 min`).
   2. If upgrading from a stateless node without a log device, first hand the partition off to a node advertising `full`.
   3. Record advisory `profile_change` on the head and list the partition in both old and target liveness lists (`degraded_owned` / `oblog_owned`) until activation.
@@ -196,10 +200,10 @@ Internal peer enums fail closed at zero (`PEER_RESULT_UNSPECIFIED = 0`, `HEAD_CH
 | Peer heartbeat interval / RF 3 isolation "in contact" | `50 ms` / `1 s` |
 | Replica-ack timeout (RF 2 shrink / RF 3 removal) | `2 s` / `15 s` |
 | Owner quorum watchdog / head periodic refresh | `15 s` / `30 s` |
-| Regrow learner promotion threshold | within `4 MiB` for `10 s` |
+| Regrow learner promotion threshold | within `4 MiB` for `10 s` (flap backoff `30 s` → `60 s`) |
 | Regrow relaxed same-zone fallback wait | `60 s` |
 | Memtable flush (fold) / idempotency window | `5 min` or `64 MiB` / `5 min` |
-| `oblog` writer tick / max puts in flight | `25 ms` / `4` (`16 MiB` each) |
+| Stateless segment flush tick / max puts in flight | `100 ms` default (tunable `25 ms`–`1000 ms`, idle-silent) / `1..=4` (`16 MiB` each) |
 | Split / handoff / profile-change write queue | `1 s`, then `UNAVAILABLE` |
 | Named lease TTL / renewal | `30 s` / `10 s` |
 | Consumer registry update cadence | at most every `60 s` |

@@ -12,7 +12,7 @@ StrataDB is designed for **RPO 0** across every single-node, single-zone, and de
 | **Partition owner crashes (`full`, RF 2)** | Surviving replica detects `15 s` monotonic liveness expiry (or `15 s` isolation), takes over at `epoch + 1` as degraded RF 1, activates, and serves writes. | **0** | ~15–20 s |
 | **Entire availability zone fails (`full`, RF 2)** | Surviving zone shrinks owned partitions (`2 s`) and takes over partitions owned in the failed zone (`15 s`). After `60 s`, regrows onto relaxed same-zone peers if available. | **0** | ~2–20 s |
 | **Degraded RF-1 survivor crashes or loses disk** | Any live node discovers partition via `degraded_owned`, places create-only `STFN` archive fence, replays trusted segments, and takes over. | **0** | ~15–25 s |
-| **Owner crashes (`object` / `memory-object`)** | Warm follower (or capable peer) bumps `node_epoch`, places first-gap `STFN` fences, replays trusted `oblog` segments, and activates. | **0** | ~15–20 s |
+| **Owner crashes (`object` / `memory-object`)** | Warm follower (or capable peer) bumps `node_epoch`, places first-gap `STFN` fences, replays trusted segments, and activates. | **0** | ~15–20 s |
 | **Primary object store unreachable** | RF 2/3 `full` partitions continue committing locally (~1–3 ms) while queuing archive uploads (backpressure past `2 s` soft / `10 s` hard; degraded RF-1 partitions fail fast with `NO_QUORUM` after `2 s`). Takeover storm guard suppresses expiry takeovers for `60 s` once store access resumes. | **0** (while RF ≥ 2) | Automatic on recovery |
 | **Both RF-2 disks permanently destroyed before archive upload** | Cannot be repaired automatically (entries unuploaded are lost). Operator runs audited `strata-cli unsafe-recover` from the latest archive horizon. | Bounded by upload lag (typically < 1 s) | Operator-driven |
 | **Entire region / primary cloud provider lost** | Promote secondary cross-region / cross-cloud `ObjectStore` (if dual upload enabled) via `strata-cli restore-cluster`, incrementing `cluster_generation`. | Bounded by async mirror lag (seconds) | Minutes |
@@ -57,15 +57,23 @@ Keyspaces can migrate live between stateless and replicated profiles without dat
 
 ---
 
-## 5. Point-in-Time Recovery (PITR) & Cross-Cloud DR
+## 5. Cost, Sizing & Physical Purge Notes
 
-- **PITR:** Hourly checkpoints (`pitr/`) plus immutable archived segments allow restoring a keyspace or partition to any past timestamp within `pitr_window_s` (default `7 d`) via `RestoreToPoint`, into a new keyspace or replacement generation.
-- **Cross-region / cross-cloud DR (opt-in):** Configure a secondary `ObjectStore` (e.g., AWS S3 primary + GCS or Cloudflare R2 secondary). Nodes asynchronously mirror immutable segments, SSTs, manifests, routing tables, and versioned head/schema snapshots. Liveness, leases, and consumer registries are intentionally omitted.
+- **Choosing `object` vs. `full` for steady trickle traffic:** Stateless `object` / `memory-object` profiles emit zero `PUT`s when idle (`$0` scale-to-zero), and default to a cost-conscious `100 ms` flush tick (tunable `25 ms`–`1000 ms`). Under continuous low-volume trickle traffic (e.g., 20 writes/s all month), a tight `25 ms` tick can generate ~50–100M object-store `PUT`s/month/node; prefer a wider flush tick (`250–1000 ms`) or the `full` profile (which batches archive uploads over seconds/MiB) to keep object-store request costs minimal.
+- **Coalesced `Owner` reads in RF-1 / `object` / `memory-object`:** Concurrent linearizable `Owner` reads on a node share a single in-flight liveness `GET` round rather than issuing one `GET` per request. For sub-millisecond read paths on stateless nodes, use `memory-object` with `Consistency::Eventual`.
+- **`DropKeyspace` physical erasure vs. retention classes:** After a dropped keyspace's grace period (`purge_after_ms`), cluster-wide lineage-aware GC deletes its SSTs and manifests immediately, while node-wide archived segments age out with their retention class. Assign workloads with strict erasure SLAs to a short or dedicated `retention_class`.
+
+---
+
+## 6. Point-in-Time Recovery (PITR) & Cross-Cloud DR (Opt-In Seam)
+
+- **PITR:** Hourly checkpoints (`pitr/`) plus immutable archived segments and `owner_history` overflow checkpoints allow restoring a keyspace or partition to any past timestamp within `pitr_window_s` (default `7 d`) via `RestoreToPoint`, into a new keyspace or replacement generation.
+- **Cross-region / cross-cloud DR (future opt-in seam):** The `ObjectStore` role seam (`primary` + optional `secondary`) is designed so nodes can asynchronously mirror immutable segments, history checkpoints, SSTs, manifests, routing tables, and versioned head/schema snapshots to a secondary cloud/region (e.g., AWS S3 primary + GCS or Cloudflare R2 secondary). Liveness, leases, and consumer registries are intentionally omitted.
 - **Cold restore (`RestoreCluster`):** Boot a fresh cluster pointed at the secondary store with `cluster_generation + 1`, verify via `strata-cli scrub`, and redirect clients.
 
 ---
 
-## 6. Access Control & Consumer Lifecycle Operations
+## 7. Access Control & Consumer Lifecycle Operations
 
 - **OIDC/JWT namespace access:** Map namespace `read`, `write`, and `admin` permissions to identity-provider `roles` or `scp` claims inside the namespace schema block (`access:`). Cluster operators hold `Strata.Cluster.Admin` (configurable). `PERMISSION_DENIED` errors name both the namespace and required level.
 - **Consumer groups:** Any principal with namespace `read` can create/run a consumer group (`EnsureConsumer`), which stores checkpoints inside `{keyspace}.leases.{consumer}` and dead letters in `{keyspace}.deadletter.{consumer}`.
@@ -73,7 +81,7 @@ Keyspaces can migrate live between stateless and replicated profiles without dat
 
 ---
 
-## 7. Observability & Health Endpoints
+## 8. Observability & Health Endpoints
 
 - **Health & readiness (`/healthz`, `/readyz`, `StrataAdmin.Health`):** Report node state, `node_epoch`, and hosted partition states strictly from local memory — never blocking on external network calls.
 - **Metrics & tracing:** OpenTelemetry (OTLP traces & metrics) plus Prometheus scrape endpoint (`/metrics`), paired with structured `tracing` JSON/text logs on `stderr`.
