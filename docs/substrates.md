@@ -119,10 +119,39 @@ redundancy = "single-zone"
 # Certify local filesystem adapter
 cargo run -p strata-cli -- check-substrate --adapter filesystem --path /tmp/strata-test
 
-# Certify an S3-compatible endpoint (e.g. MinIO or Cloudflare R2)
+# Certify an S3-compatible endpoint (e.g. VersityGW, MinIO, or Cloudflare R2)
 cargo run -p strata-cli --features s3-compatible -- check-substrate \
   --adapter s3-compatible \
   --bucket strata-test \
   --endpoint http://127.0.0.1:9000 \
-  --region us-east-1
+  --region us-east-1 \
+  --allow-http \
+  --full-size
+
+# Certify a live Google Cloud Storage bucket (full 64 MiB OS1-OS11)
+cargo run -p strata-cli --features gcs -- check-substrate \
+  --store gs://my-strata-test-bucket \
+  --full-size
 ```
+
+### Automated Local & CI Emulator Certification
+
+Run the full multi-cloud emulator suite locally with Docker or Podman (also executed by CI's `substrate-emulators` job):
+
+```bash
+# Certify all adapters (VersityGW s3-compatible, Azurite azure-blob, and GCS)
+./scripts/certify-emulators.sh
+
+# Or run a subset
+./scripts/certify-emulators.sh s3 azure
+```
+
+What `./scripts/certify-emulators.sh` certifies:
+
+| Target | Emulator / Harness | Coverage |
+|---|---|---|
+| `s3-compatible` | **VersityGW** (`ghcr.io/versity/versitygw`, digest-pinned `v1.12.0`, POSIX `flock`) | Full 64 MiB `OS1`–`OS11` via `strata-cli check-substrate --full-size`, `strata-cli init`, and `emulator_live` |
+| `azure-blob` | **Azurite** (`mcr.microsoft.com/azure-storage/azurite`, digest-pinned `3.38.0`) | Full 64 MiB `OS1`–`OS11` via `strata-cli check-substrate --full-size`, `strata-cli init`, and `emulator_live` |
+| `gcs` | **GCS XML wire emulator** + **`tustvold/fake-gcs-server`** (digest-pinned) | Full 64 MiB `OS1`–`OS11` over HTTP/1.1 GCS XML (`x-goog-if-generation-match` / `x-goog-generation` / `ETag` / `list-type=2`), plus real `fake-gcs-server` 64 MiB object I/O smoke and fail-fast `OS1` precondition-gap detection |
+
+> **Note on GCS container emulators:** Apache Arrow's `object_store` GCS client speaks the GCS XML API (`x-goog-if-generation-match` + `x-goog-generation` + `ETag` + `list-type=2`). Third-party containers such as `fake-gcs-server` do not currently enforce XML `x-goog-if-generation-match` (`fsouza/fake-gcs-server#994`), so `strata-cli check-substrate` intentionally rejects them at `OS1`. Full conditional `OS1`–`OS11` certification for `gcs` is exercised by our loopback GCS XML wire emulator in CI and against real GCS buckets via `strata-cli check-substrate --store gs://<bucket> --full-size`.

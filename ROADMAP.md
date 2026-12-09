@@ -2,10 +2,8 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Substrate Certification & Phase 2: Tiered Storage & Base Store
+## Now — Phase 2: Tiered Storage & Base Store
 
-- **Substrate certification across real PaaS emulators** ([docs/substrates.md](docs/substrates.md))
-  - Add CI / local integration runs of `OS1`–`OS11` against MinIO / VersityGW (`s3-compatible`), Azurite (`azure-blob`), and `fake-gcs-server` (`gcs`), including 64 MiB multipart create-only puts (`OS11`).
 - **Phase 2.1 — Node-wide segment archiving, catalogs & `ARCHIVED` durability** ([specs/formats.md](specs/formats.md#33-archived-log-segments-stsg--segment-fences-stfn), [specs/protocol.md](specs/protocol.md#21-owner-pipeline-full-profile-rf-2--rf-3))
   - Implement shared per-retention-class `STSG` segment uploaders with dense sequence numbers (`PutMode::Create`), `upload_epoch` activation trust rules, UTC-minute catalogs, `ArchiveReader`, and `Durability::Archived` (`10 s` bounded wait), verified by `I2`.
 - **Phase 2.2 — LSM SST base store, manifests, local caches & `EVENTUAL` reads** ([specs/formats.md](specs/formats.md#4-base-store-sstables--manifests), [specs/protocol.md](specs/protocol.md#23-linearizable-owner-reads--eventual-reads))

@@ -224,11 +224,11 @@ fn resolve_adapter_target(kind: AdapterKind, args: &CheckSubstrateArgs) -> Resul
         AdapterKind::Gcs => {
             reject_flag(args.path.is_some(), "--path", "gcs")?;
             reject_flag(args.region.is_some(), "--region", "gcs")?;
-            reject_flag(args.endpoint.is_some(), "--endpoint", "gcs")?;
             reject_flag(args.account.is_some(), "--account", "gcs")?;
-            reject_flag(args.allow_http, "--allow-http", "gcs")?;
             let cfg = CloudStoreConfig::Gcs {
                 bucket: req_arg(args.bucket.clone(), "--bucket")?,
+                endpoint: args.endpoint.clone(),
+                allow_http: args.allow_http,
                 redundancy: Redundancy::MultiZone,
             };
             cfg.validate()?;
