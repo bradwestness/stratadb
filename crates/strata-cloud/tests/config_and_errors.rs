@@ -131,7 +131,21 @@ fn from_config_validates_identifiers_endpoints_and_tls_policy() {
         },
         CloudStoreConfig::Gcs {
             bucket: " my-bucket ".to_owned(),
+            endpoint: None,
+            allow_http: false,
             redundancy: Redundancy::MultiZone,
+        },
+        CloudStoreConfig::Gcs {
+            bucket: "my-bucket".to_owned(),
+            endpoint: None,
+            allow_http: true,
+            redundancy: Redundancy::MultiZone,
+        },
+        CloudStoreConfig::Gcs {
+            bucket: "my-bucket".to_owned(),
+            endpoint: Some("http://127.0.0.1:4443".to_owned()),
+            allow_http: false,
+            redundancy: Redundancy::SingleZone,
         },
     ];
 

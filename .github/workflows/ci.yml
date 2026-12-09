@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      emulators: ${{ steps.filter.outputs.emulators }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,6 +39,7 @@ jobs:
           set -euo pipefail
           fail_safe_all() {
             echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "emulators=true" >> "$GITHUB_OUTPUT"
             exit 0
           }
 
@@ -56,6 +58,7 @@ jobs:
           fi
 
           RUST="false"
+          EMULATORS="false"
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
@@ -63,12 +66,18 @@ jobs:
                 RUST="true"
                 ;;
             esac
+            case "$file" in
+              Cargo.toml|Cargo.lock|crates/strata-substrate/*|crates/strata-cloud/*|crates/strata-cli/*|scripts/certify-emulators.sh|.github/workflows/ci.yml)
+                EMULATORS="true"
+                ;;
+            esac
           done <<< "$CHANGED"
 
           echo "Changed files:"
           echo "$CHANGED"
-          echo "Detected: rust=${RUST}"
+          echo "Detected: rust=${RUST} emulators=${EMULATORS}"
           echo "rust=${RUST}" >> "$GITHUB_OUTPUT"
+          echo "emulators=${EMULATORS}" >> "$GITHUB_OUTPUT"
 
   rust:
     runs-on: ubuntu-latest
@@ -86,9 +95,24 @@ jobs:
         run: cargo fmt --check
       - name: Run Clippy (all, pedantic, cognitive complexity & length caps)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy on cloud adapters (--features all-clouds)
+        run: cargo clippy -p strata-cloud -p strata-cli --features all-clouds --all-targets -- -D warnings
       - name: Check Rust API docs (zero warnings / broken links)
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --workspace --lib
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run cloud adapter & GCS wire tests (--features all-clouds)
+        run: cargo test -p strata-cloud -p strata-cli --features all-clouds
+
+  substrate-emulators:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.emulators == 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Certify S3-compatible (VersityGW), Azure (Azurite), and GCS adapters (64 MiB OS1-OS11)
+        run: ./scripts/certify-emulators.sh

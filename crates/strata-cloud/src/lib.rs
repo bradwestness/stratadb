@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+mod builder;
 mod error;
 mod token;
 mod url;
@@ -23,6 +24,7 @@ use strata_substrate::{
     Stored, WallTime,
 };
 
+use crate::builder::{build_azure, build_gcs, build_s3};
 use crate::error::{map_error, map_list_error, map_put_error};
 use crate::token::{TokenRequirement, decode_token, encode_token};
 
@@ -61,6 +63,10 @@ pub enum CloudStoreConfig {
     /// Google Cloud Storage (requires `gcs` feature).
     Gcs {
         bucket: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        allow_http: bool,
         #[serde(default = "default_multi_zone")]
         redundancy: Redundancy,
     },
@@ -94,7 +100,7 @@ impl CloudObjectStore {
         Self::with_token_req(Arc::clone(&inner), inner, redundancy, TokenRequirement::Any)
     }
 
-    fn with_token_req(
+    pub(crate) fn with_token_req(
         inner: Arc<dyn ArrowObjectStore>,
         put_inner: Arc<dyn ArrowObjectStore>,
         redundancy: Redundancy,
@@ -137,163 +143,14 @@ impl CloudObjectStore {
                 *allow_http,
                 *redundancy,
             ),
-            CloudStoreConfig::Gcs { bucket, redundancy } => build_gcs(bucket, *redundancy),
+            CloudStoreConfig::Gcs {
+                bucket,
+                endpoint,
+                allow_http,
+                redundancy,
+            } => build_gcs(bucket, endpoint.as_deref(), *allow_http, *redundancy),
         }
     }
-}
-
-#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
-fn no_retry_config() -> object_store::RetryConfig {
-    object_store::RetryConfig {
-        max_retries: 0,
-        ..Default::default()
-    }
-}
-
-#[cfg(feature = "s3")]
-fn build_s3_from_builder(
-    builder: object_store::aws::AmazonS3Builder,
-    redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    let put_store = builder
-        .clone()
-        .with_retry(no_retry_config())
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build s3 put store: {e}")))?;
-    let store = builder
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build s3 store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
-        redundancy,
-        TokenRequirement::ETag,
-    ))
-}
-
-#[cfg(feature = "s3")]
-fn build_s3(
-    bucket: &str,
-    region: &str,
-    endpoint: Option<&str>,
-    allow_http: bool,
-    redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
-
-    let mut builder = AmazonS3Builder::from_env()
-        .with_bucket_name(bucket)
-        .with_region(region)
-        .with_conditional_put(S3ConditionalPut::ETagMatch)
-        .with_allow_http(allow_http);
-    if let Some(ep) = endpoint {
-        builder = builder.with_endpoint(ep);
-    }
-    build_s3_from_builder(builder, redundancy)
-}
-
-#[cfg(not(feature = "s3"))]
-fn build_s3(
-    _bucket: &str,
-    _region: &str,
-    _endpoint: Option<&str>,
-    _allow_http: bool,
-    _redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    Err(StoreError::Invalid(
-        "s3 adapter not compiled in; rebuild strata-cloud with `--features s3`".to_owned(),
-    ))
-}
-
-#[cfg(feature = "azure")]
-fn build_azure_from_builder(
-    builder: object_store::azure::MicrosoftAzureBuilder,
-    redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    let put_store = builder
-        .clone()
-        .with_retry(no_retry_config())
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build azure-blob put store: {e}")))?;
-    let store = builder
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build azure-blob store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
-        redundancy,
-        TokenRequirement::ETag,
-    ))
-}
-
-#[cfg(feature = "azure")]
-fn build_azure(
-    account: &str,
-    container: &str,
-    endpoint: Option<&str>,
-    allow_http: bool,
-    redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    use object_store::azure::MicrosoftAzureBuilder;
-
-    let mut builder = MicrosoftAzureBuilder::from_env()
-        .with_account(account)
-        .with_container_name(container)
-        .with_allow_http(allow_http);
-    if let Some(ep) = endpoint {
-        builder = builder.with_endpoint(ep.to_owned());
-    }
-    build_azure_from_builder(builder, redundancy)
-}
-
-#[cfg(not(feature = "azure"))]
-fn build_azure(
-    _account: &str,
-    _container: &str,
-    _endpoint: Option<&str>,
-    _allow_http: bool,
-    _redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    Err(StoreError::Invalid(
-        "azure-blob adapter not compiled in; rebuild strata-cloud with `--features azure`"
-            .to_owned(),
-    ))
-}
-
-#[cfg(feature = "gcs")]
-fn build_gcs_from_builder(
-    builder: object_store::gcp::GoogleCloudStorageBuilder,
-    redundancy: Redundancy,
-) -> Result<CloudObjectStore, StoreError> {
-    let put_store = builder
-        .clone()
-        .with_retry(no_retry_config())
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build gcs put store: {e}")))?;
-    let store = builder
-        .build()
-        .map_err(|e| StoreError::Invalid(format!("build gcs store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
-        redundancy,
-        TokenRequirement::Version,
-    ))
-}
-
-#[cfg(feature = "gcs")]
-fn build_gcs(bucket: &str, redundancy: Redundancy) -> Result<CloudObjectStore, StoreError> {
-    use object_store::gcp::GoogleCloudStorageBuilder;
-
-    let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
-    build_gcs_from_builder(builder, redundancy)
-}
-
-#[cfg(not(feature = "gcs"))]
-fn build_gcs(_bucket: &str, _redundancy: Redundancy) -> Result<CloudObjectStore, StoreError> {
-    Err(StoreError::Invalid(
-        "gcs adapter not compiled in; rebuild strata-cloud with `--features gcs`".to_owned(),
-    ))
 }
 
 fn to_os_path(path: &ObjectPath) -> Result<OsPath, StoreError> {
@@ -440,6 +297,10 @@ impl ObjectStore for CloudObjectStore {
     }
 }
 
+#[cfg(all(test, feature = "gcs"))]
+mod gcs_emulator_tests;
+#[cfg(all(test, feature = "gcs"))]
+mod gcs_wire_server;
 #[cfg(test)]
 mod retry_tests;
 

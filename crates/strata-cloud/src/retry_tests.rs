@@ -191,7 +191,7 @@ mod s3_retry_tests {
     use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy, StoreError};
 
     use super::http_retry_harness::{ScriptedHttpServer, fast_retry_config, http_response};
-    use crate::build_s3_from_builder;
+    use crate::builder::build_s3_from_builder;
     use crate::token::encode_token;
 
     fn s3_builder(endpoint: &str) -> AmazonS3Builder {
@@ -313,7 +313,7 @@ mod azure_retry_tests {
     use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy, StoreError};
 
     use super::http_retry_harness::{ScriptedHttpServer, fast_retry_config, http_response};
-    use crate::build_azure_from_builder;
+    use crate::builder::build_azure_from_builder;
     use crate::token::encode_token;
 
     fn azure_builder(endpoint: &str) -> MicrosoftAzureBuilder {
@@ -359,7 +359,7 @@ mod gcs_retry_tests {
     use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy, StoreError};
 
     use super::http_retry_harness::{ScriptedHttpServer, fast_retry_config, http_response};
-    use crate::build_gcs_from_builder;
+    use crate::builder::build_gcs_from_builder;
     use crate::token::encode_token;
 
     fn gcs_builder(endpoint: &str) -> GoogleCloudStorageBuilder {

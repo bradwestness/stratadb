@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::testkit::object_store_large::check_os11_large_create;
 use crate::testkit::{ConformanceError, ObjectStoreSuiteConfig, SuiteReport};
 use crate::traits::ObjectStore;
 use crate::types::{ObjectPath, PutMode, StoreError};
@@ -13,29 +14,37 @@ pub async fn run_object_store_suite<S: ObjectStore + 'static>(
     store: Arc<S>,
     cfg: ObjectStoreSuiteConfig,
 ) -> Result<SuiteReport, ConformanceError> {
+    let res = run_object_store_checks(&store, &cfg).await;
+    cleanup_prefix(&store, &cfg.prefix).await;
+    res.map(|passed| SuiteReport { passed })
+}
+
+async fn run_object_store_checks<S: ObjectStore + 'static>(
+    store: &Arc<S>,
+    cfg: &ObjectStoreSuiteConfig,
+) -> Result<Vec<&'static str>, ConformanceError> {
     let mut passed = Vec::new();
 
-    check_os1_create(&store, &cfg).await?;
+    check_os1_create(store, cfg).await?;
     passed.push("OS1");
 
-    check_os2_os3_conditional_update(&store, &cfg).await?;
+    check_os2_os3_conditional_update(store, cfg).await?;
     passed.push("OS2");
     passed.push("OS3");
 
-    check_os4_os5_os7_os8(&store, &cfg).await?;
+    check_os4_os5_os7_os8(store, cfg).await?;
     passed.push("OS4");
     passed.push("OS5");
     passed.push("OS7");
     passed.push("OS8");
 
-    check_os6_ordered_list(&store, &cfg).await?;
+    check_os6_ordered_list(store, cfg).await?;
     passed.push("OS6");
 
-    check_os11_large_create(&store, &cfg).await?;
+    check_os11_large_create(store, cfg).await?;
     passed.push("OS11");
 
-    cleanup_prefix(&store, &cfg.prefix).await;
-    Ok(SuiteReport { passed })
+    Ok(passed)
 }
 
 async fn check_os1_create<S: ObjectStore + 'static>(
@@ -60,20 +69,28 @@ async fn check_os1_create<S: ObjectStore + 'static>(
 
     let mut winners = 0usize;
     let mut already_exists = 0usize;
+    let mut first_err: Option<ConformanceError> = None;
     for handle in handles {
-        let res = handle
-            .await
-            .map_err(|e| ConformanceError::fail("OS1", format!("task join error: {e}")))?;
-        match res {
-            Ok(_) => winners += 1,
-            Err(StoreError::AlreadyExists(_)) => already_exists += 1,
-            Err(other) => {
-                return Err(ConformanceError::fail(
-                    "OS1",
-                    format!("unexpected error on racing Create: {other}"),
-                ));
+        match handle.await {
+            Ok(Ok(_)) => winners += 1,
+            Ok(Err(StoreError::AlreadyExists(_))) => already_exists += 1,
+            Ok(Err(other)) => {
+                first_err.get_or_insert_with(|| {
+                    ConformanceError::fail(
+                        "OS1",
+                        format!("unexpected error on racing Create: {other}"),
+                    )
+                });
+            }
+            Err(e) => {
+                first_err.get_or_insert_with(|| {
+                    ConformanceError::fail("OS1", format!("task join error: {e}"))
+                });
             }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     if winners != 1 || already_exists + winners != cfg.concurrency {
@@ -86,6 +103,74 @@ async fn check_os1_create<S: ObjectStore + 'static>(
         ));
     }
     Ok(())
+}
+
+async fn race_conditional_updates<S: ObjectStore + 'static>(
+    store: &Arc<S>,
+    path: &ObjectPath,
+    initial_token: &crate::types::VersionToken,
+    concurrency: usize,
+) -> Result<crate::types::VersionToken, ConformanceError> {
+    let mut handles = Vec::with_capacity(concurrency);
+    for idx in 0..concurrency {
+        let s = Arc::clone(store);
+        let p = path.clone();
+        let tok = initial_token.clone();
+        handles.push(tokio::spawn(async move {
+            let body = Bytes::from(format!("v1-{idx}"));
+            s.put(&p, body, PutMode::Update(tok)).await
+        }));
+    }
+
+    let mut winner_token = None;
+    let mut preconditions = 0usize;
+    let mut first_err: Option<ConformanceError> = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(stored)) => {
+                if winner_token.is_some() {
+                    first_err.get_or_insert_with(|| {
+                        ConformanceError::fail(
+                            "OS2",
+                            "more than one concurrent conditional update succeeded",
+                        )
+                    });
+                } else {
+                    winner_token = Some(stored.token);
+                }
+            }
+            Ok(Err(StoreError::Precondition(_))) => preconditions += 1,
+            Ok(Err(other)) => {
+                first_err.get_or_insert_with(|| {
+                    ConformanceError::fail(
+                        "OS2",
+                        format!("unexpected error on racing Update: {other}"),
+                    )
+                });
+            }
+            Err(e) => {
+                first_err.get_or_insert_with(|| {
+                    ConformanceError::fail("OS2", format!("task join error: {e}"))
+                });
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    let new_token = winner_token
+        .ok_or_else(|| ConformanceError::fail("OS2", "no concurrent update succeeded"))?;
+    if preconditions + 1 != concurrency {
+        return Err(ConformanceError::fail(
+            "OS2",
+            format!(
+                "expected {} Precondition errors, got {preconditions}",
+                concurrency - 1
+            ),
+        ));
+    }
+    Ok(new_token)
 }
 
 async fn check_os2_os3_conditional_update<S: ObjectStore + 'static>(
@@ -103,54 +188,7 @@ async fn check_os2_os3_conditional_update<S: ObjectStore + 'static>(
         .await
         .map_err(|e| ConformanceError::fail("OS2", format!("initial create failed: {e}")))?;
 
-    let mut handles = Vec::with_capacity(cfg.concurrency);
-    for idx in 0..cfg.concurrency {
-        let s = Arc::clone(store);
-        let p = path.clone();
-        let tok = initial.token.clone();
-        handles.push(tokio::spawn(async move {
-            let body = Bytes::from(format!("v1-{idx}"));
-            s.put(&p, body, PutMode::Update(tok)).await
-        }));
-    }
-
-    let mut winner_token = None;
-    let mut preconditions = 0usize;
-    for handle in handles {
-        let res = handle
-            .await
-            .map_err(|e| ConformanceError::fail("OS2", format!("task join error: {e}")))?;
-        match res {
-            Ok(stored) => {
-                if winner_token.is_some() {
-                    return Err(ConformanceError::fail(
-                        "OS2",
-                        "more than one concurrent conditional update succeeded",
-                    ));
-                }
-                winner_token = Some(stored.token);
-            }
-            Err(StoreError::Precondition(_)) => preconditions += 1,
-            Err(other) => {
-                return Err(ConformanceError::fail(
-                    "OS2",
-                    format!("unexpected error on racing Update: {other}"),
-                ));
-            }
-        }
-    }
-
-    let new_token = winner_token
-        .ok_or_else(|| ConformanceError::fail("OS2", "no concurrent update succeeded"))?;
-    if preconditions + 1 != cfg.concurrency {
-        return Err(ConformanceError::fail(
-            "OS2",
-            format!(
-                "expected {} Precondition errors, got {preconditions}",
-                cfg.concurrency - 1
-            ),
-        ));
-    }
+    let new_token = race_conditional_updates(store, &path, &initial.token, cfg.concurrency).await?;
     if new_token == initial.token {
         return Err(ConformanceError::fail(
             "OS3",
@@ -421,48 +459,6 @@ async fn check_os6_ordered_list<S: ObjectStore>(
     Ok(())
 }
 
-async fn check_os11_large_create<S: ObjectStore>(
-    store: &Arc<S>,
-    cfg: &ObjectStoreSuiteConfig,
-) -> Result<(), ConformanceError> {
-    let path = cfg
-        .prefix
-        .child("os11-large")
-        .map_err(|e| ConformanceError::fail("OS11", e.to_string()))?;
-    let _ = store.delete(&path).await;
-
-    let payload = Bytes::from(vec![0x5A_u8; cfg.large_object_bytes]);
-    store
-        .put(&path, payload.clone(), PutMode::Create)
-        .await
-        .map_err(|e| ConformanceError::fail("OS11", format!("large Create failed: {e}")))?;
-
-    match store
-        .put(&path, Bytes::from_static(b"dup"), PutMode::Create)
-        .await
-    {
-        Err(StoreError::AlreadyExists(_)) => {}
-        other => {
-            return Err(ConformanceError::fail(
-                "OS11",
-                format!("duplicate Create after large put expected AlreadyExists, got {other:?}"),
-            ));
-        }
-    }
-
-    let meta = store
-        .head(&path)
-        .await
-        .map_err(|e| ConformanceError::fail("OS11", format!("head after large put failed: {e}")))?;
-    if meta.size != payload.len() as u64 {
-        return Err(ConformanceError::fail(
-            "OS11",
-            format!("expected size {}, got {}", payload.len(), meta.size),
-        ));
-    }
-    Ok(())
-}
-
 async fn cleanup_prefix<S: ObjectStore>(store: &Arc<S>, prefix: &ObjectPath) {
     if let Ok(entries) = store.list(Some(prefix), None).await {
         for meta in entries {
@@ -470,3 +466,7 @@ async fn cleanup_prefix<S: ObjectStore>(store: &Arc<S>, prefix: &ObjectPath) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "object_store_tests.rs"]
+mod tests;
