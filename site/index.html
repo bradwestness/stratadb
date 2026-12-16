@@ -8,8 +8,8 @@
   <meta name="description" content="A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed." />
   <meta name="author" content="Brad Westness" />
   <link rel="canonical" href="https://stratadb.westness.cc/" />
-  <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#101824" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#e6decb" media="(prefers-color-scheme: light)" />
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="StrataDB" />
@@ -31,6 +31,11 @@
 
   <link rel="icon" href="assets/icon.png" type="image/png" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Fraunces:ital,opsz,wght@0,9..144,600..900;1,9..144,500&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
   <link rel="stylesheet" href="styles.css" />
   <script type="application/ld+json">
   {
@@ -61,21 +66,84 @@
     })();
   </script>
 </head>
-<body>
+<body class="expedition-page">
+  <!-- Shared SVG hardware defs (gradients, rope pattern, subtle paper/rock grain) -->
+  <svg class="svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="brass-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#f7df9d" />
+        <stop offset="35%" stop-color="#d4a24c" />
+        <stop offset="70%" stop-color="#9e6d24" />
+        <stop offset="100%" stop-color="#e3bb68" />
+      </linearGradient>
+      <linearGradient id="steel-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#f1f5f9" />
+        <stop offset="38%" stop-color="#94a3b8" />
+        <stop offset="72%" stop-color="#475569" />
+        <stop offset="100%" stop-color="#cbd5e1" />
+      </linearGradient>
+      <linearGradient id="anodized-orange" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#ff9447" />
+        <stop offset="48%" stop-color="#ea580c" />
+        <stop offset="100%" stop-color="#9a3412" />
+      </linearGradient>
+      <linearGradient id="anodized-blue" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#7dd3fc" />
+        <stop offset="50%" stop-color="#0284c7" />
+        <stop offset="100%" stop-color="#075985" />
+      </linearGradient>
+      <linearGradient id="rope-sheath" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="#8c4f1a" />
+        <stop offset="28%" stop-color="#e59a4a" />
+        <stop offset="52%" stop-color="#f8d49a" />
+        <stop offset="78%" stop-color="#c46b26" />
+        <stop offset="100%" stop-color="#6b3710" />
+      </linearGradient>
+      <pattern id="braided-rope-pattern" width="14" height="22" patternUnits="userSpaceOnUse">
+        <rect width="14" height="22" fill="url(#rope-sheath)" />
+        <path d="M-2 5 L16 -4 M-2 16 L16 7 M-2 27 L16 18" stroke="#6f380e" stroke-width="2.4" opacity="0.72" />
+        <path d="M-2 0 L16 9 M-2 11 L16 20 M-2 22 L16 31" stroke="#fff2d6" stroke-width="1.35" opacity="0.58" />
+        <path d="M2 2 L12 8 M2 13 L12 19" stroke="#f97316" stroke-width="1.6" opacity="0.85" />
+        <line x1="1.5" y1="0" x2="1.5" y2="22" stroke="#000" stroke-width="1" opacity="0.22" />
+        <line x1="12.5" y1="0" x2="12.5" y2="22" stroke="#000" stroke-width="1" opacity="0.32" />
+      </pattern>
+      <linearGradient id="magma-glow" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="#fb923c" stop-opacity="0.1" />
+        <stop offset="45%" stop-color="#f97316" stop-opacity="0.85" />
+        <stop offset="70%" stop-color="#fde047" stop-opacity="0.95" />
+        <stop offset="100%" stop-color="#ea580c" stop-opacity="0.1" />
+      </linearGradient>
+    </defs>
+  </svg>
+
+  <!-- Tactile Expedition Header Bar -->
   <header class="topbar">
     <div class="container topbar-inner">
-      <a class="brand" href="./">
-        <img src="assets/icon.png" alt="StrataDB" width="28" height="28" />
-        <span>StrataDB</span>
+      <a class="brand" href="#summit">
+        <span class="brand-medallion">
+          <img src="assets/icon.png" alt="StrataDB" width="26" height="26" />
+        </span>
+        <span class="brand-lockup">
+          <span class="brand-name">StrataDB</span>
+          <span class="brand-sub">FIELD EDITION · RUST 2024</span>
+        </span>
       </a>
-      <nav class="nav">
+
+      <div class="topbar-depth-pill" aria-live="polite" title="Current geological stratum">
+        <span class="depth-led" aria-hidden="true"></span>
+        <span id="header-layer-name" class="depth-layer">SUMMIT</span>
+        <span class="depth-sep" aria-hidden="true">·</span>
+        <span id="header-depth-val" class="depth-val">+4,810 m</span>
+      </div>
+
+      <nav class="nav" aria-label="Primary">
         <a href="api/">API Docs</a>
-        <a href="#tiers">Tier Profiles</a>
-        <a href="#how-it-differs">Comparison</a>
+        <a href="#tiers">Tiers</a>
+        <a href="#schema-atlas">Atlas</a>
+        <a href="#how-it-differs">Compare</a>
         <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
-        <a href="https://github.com/bradwestness/stratadb/blob/main/ROADMAP.md">Roadmap</a>
         <a href="https://github.com/bradwestness/stratadb">GitHub</a>
-        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle daylight atlas or cavern dark mode" title="Toggle Daylight Atlas / Cavern Night">
           <svg class="icon-sun" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
           <svg class="icon-moon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
@@ -83,10 +151,234 @@
     </div>
   </header>
 
+  <!-- Fixed Rappelling Rope, Piton Waypoints & Descending Carabiner Altimeter -->
+  <aside class="rappel-rail" aria-label="Geological depth navigator">
+    <div class="rappel-anchor" aria-hidden="true" title="Summit Bolt Hanger">
+      <svg width="34" height="32" viewBox="0 0 34 32" fill="none">
+        <path d="M17 3 L28 11 C30 13 29 19 25 22 L17 28 L9 22 C5 19 4 13 6 11 Z" fill="url(#steel-grad)" stroke="#1e293b" stroke-width="1.5"/>
+        <circle cx="17" cy="11" r="4" fill="#334155" stroke="#e2e8f0" stroke-width="1.2"/>
+        <path d="M14.5 11 L19.5 11" stroke="#cbd5e1" stroke-width="1.3"/>
+        <ellipse cx="17" cy="21" rx="4.2" ry="3.2" fill="#0f172a" stroke="#94a3b8" stroke-width="1.2"/>
+      </svg>
+    </div>
+
+    <div class="rappel-track">
+      <!-- Braided dynamic rope -->
+      <svg class="rappel-rope-svg" width="14" height="100%" preserveAspectRatio="none" aria-hidden="true">
+        <rect x="0" y="0" width="14" height="100%" fill="url(#braided-rope-pattern)" rx="7" />
+      </svg>
+
+      <!-- Clickable piton waypoints -->
+      <div class="piton-stops" role="list">
+        <a class="piton-stop is-active" href="#summit" data-stop="0" aria-label="Alpine Summit (+4,810 m)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Summit <em>+4,810 m</em></span>
+        </a>
+        <a class="piton-stop" href="#crust" data-stop="1" aria-label="Continental Crust (-1.2 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Crust <em>-1.2 km</em></span>
+        </a>
+        <a class="piton-stop" href="#lithosphere" data-stop="2" aria-label="Sedimentary Lithosphere (-12 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Lithosphere <em>-12 km</em></span>
+        </a>
+        <a class="piton-stop" href="#tiers" data-stop="3" aria-label="Granite Bedrock (-35 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Bedrock <em>-35 km</em></span>
+        </a>
+        <a class="piton-stop" href="#schema-atlas" data-stop="4" aria-label="Deep Mantle (-1,400 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Mantle <em>-1,400 km</em></span>
+        </a>
+        <a class="piton-stop" href="#how-it-differs" data-stop="5" aria-label="Molten Outer Core (-3,800 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Outer Core <em>-3,800 km</em></span>
+        </a>
+        <a class="piton-stop" href="#inner-core" data-stop="6" aria-label="Inner Core (-6,371 km)">
+          <span class="piton-dot"></span>
+          <span class="piton-label">Inner Core <em>-6,371 km</em></span>
+        </a>
+      </div>
+
+      <!-- Descending Locking Carabiner + Brass Altimeter -->
+      <div id="belay-carriage" class="belay-carriage" aria-hidden="true">
+        <svg class="carabiner-icon" width="38" height="58" viewBox="0 0 38 58" fill="none">
+          <!-- D-Ring Carabiner Frame -->
+          <path d="M12 6 C12 2.8 14.8 2 19 2 C26.5 2 33 7.5 33 17 L33 41 C33 50.5 26.5 56 19 56 C12.5 56 7 50.5 7 42 L7 16 C7 10 9 6 12 6 Z" stroke="url(#anodized-orange)" stroke-width="5.5" stroke-linejoin="round" />
+          <path d="M12 6 C12 2.8 14.8 2 19 2 C26.5 2 33 7.5 33 17 L33 41 C33 50.5 26.5 56 19 56 C12.5 56 7 50.5 7 42 L7 16 C7 10 9 6 12 6 Z" stroke="#fff7ed" stroke-width="1" opacity="0.45" />
+          <!-- Knurled Brass Screwgate Barrel -->
+          <rect x="29.2" y="21" width="7.6" height="14" rx="2.5" fill="url(#brass-grad)" stroke="#451a03" stroke-width="1"/>
+          <line x1="30.2" y1="24.5" x2="35.8" y2="24.5" stroke="#78350f" stroke-width="0.9" />
+          <line x1="30.2" y1="28" x2="35.8" y2="28" stroke="#78350f" stroke-width="0.9" />
+          <line x1="30.2" y1="31.5" x2="35.8" y2="31.5" stroke="#78350f" stroke-width="0.9" />
+          <!-- Rope passing through carabiner -->
+          <rect x="15" y="13" width="8" height="32" rx="4" fill="url(#braided-rope-pattern)" opacity="0.95" />
+        </svg>
+        <div class="altimeter-dial">
+          <svg class="dial-face" width="44" height="44" viewBox="0 0 44 44">
+            <circle cx="22" cy="22" r="20" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="1.5"/>
+            <circle cx="22" cy="22" r="16.2" fill="#131c28" stroke="#8c6222" stroke-width="1"/>
+            <!-- Tick marks -->
+            <g stroke="#e2cfa0" stroke-width="1.1" opacity="0.75">
+              <line x1="22" y1="7.5" x2="22" y2="10.5"/>
+              <line x1="22" y1="33.5" x2="22" y2="36.5"/>
+              <line x1="7.5" y1="22" x2="10.5" y2="22"/>
+              <line x1="33.5" y1="22" x2="36.5" y2="22"/>
+              <line x1="11.8" y1="11.8" x2="13.8" y2="13.8"/>
+              <line x1="30.2" y1="30.2" x2="32.2" y2="32.2"/>
+              <line x1="32.2" y1="11.8" x2="30.2" y2="13.8"/>
+              <line x1="13.8" y1="30.2" x2="11.8" y2="32.2"/>
+            </g>
+            <!-- Rotating Needle -->
+            <g id="altimeter-needle" transform="rotate(-135 22 22)">
+              <polygon points="22,8.5 24,22 22,25 20,22" fill="#f97316"/>
+              <polygon points="22,33 23.5,22 20.5,22" fill="#cbd5e1" opacity="0.8"/>
+            </g>
+            <circle cx="22" cy="22" r="2.6" fill="url(#brass-grad)" stroke="#1e293b" stroke-width="0.8"/>
+          </svg>
+          <div class="altimeter-readout">
+            <span id="rail-layer" class="altimeter-zone">SUMMIT</span>
+            <span id="rail-depth" class="altimeter-num">+4,810 m</span>
+            <span id="rail-temp" class="altimeter-temp">-14°C · 0.5 atm</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
   <main>
-    <section class="hero">
+    <!-- ================================================================
+         LAYER 0 · ALPINE SUMMIT (+4,810 m) — HERO
+         ================================================================ -->
+    <section id="summit" class="stratum stratum-summit hero" data-stratum-name="ALPINE SUMMIT" data-depth="+4,810 m" data-temp="-14°C · 0.5 atm">
+      <!-- Parallax Alpine Sky, Topographic Grid & Layered Mountain Peaks -->
+      <div class="parallax-stage summit-stage" aria-hidden="true">
+        <div class="topo-grid-layer" data-parallax="-0.10"></div>
+
+        <!-- Distant snow-capped range -->
+        <svg class="ridge-layer ridge-far" data-parallax="0.10" viewBox="0 0 1440 360" preserveAspectRatio="none">
+          <path d="M0 360 L0 210 L135 128 L260 192 L415 88 L565 175 L730 62 L890 164 L1060 95 L1225 186 L1360 118 L1440 165 L1440 360 Z" fill="var(--peak-far)" />
+          <!-- Snow caps -->
+          <path d="M415 88 L372 126 L402 120 L422 134 L456 116 Z" fill="var(--peak-snow)" opacity="0.58" />
+          <path d="M730 62 L675 114 L712 104 L736 122 L768 100 L792 108 Z" fill="var(--peak-snow)" opacity="0.68" />
+          <path d="M1060 95 L1018 134 L1048 128 L1076 142 L1106 126 Z" fill="var(--peak-snow)" opacity="0.55" />
+        </svg>
+
+        <!-- Mid sedimentary alpine ridge (orange/ochre echo of logo) -->
+        <svg class="ridge-layer ridge-mid" data-parallax="0.22" viewBox="0 0 1440 300" preserveAspectRatio="none">
+          <path d="M0 300 L0 170 L180 112 L345 168 L540 94 L710 176 L885 108 L1085 166 L1275 84 L1440 148 L1440 300 Z" fill="var(--peak-mid)" />
+          <path d="M0 218 Q360 192 720 214 T1440 196 L1440 232 Q1080 248 720 232 T0 244 Z" fill="var(--peak-stratum-band)" opacity="0.32" />
+        </svg>
+
+        <!-- Foreground craggy rock shelf -->
+        <svg class="ridge-layer ridge-near" data-parallax="0.30" viewBox="0 0 1440 260" preserveAspectRatio="none">
+          <path d="M0 260 L0 105 L140 78 L280 118 L475 86 L650 124 L850 82 L1055 118 L1245 72 L1440 108 L1440 260 Z" fill="var(--crust-bg)" />
+          <path d="M0 105 L140 78 L280 118 L475 86 L650 124 L850 82 L1055 118 L1245 72 L1440 108" fill="none" stroke="var(--ridge-highlight)" stroke-width="2.5" opacity="0.7" />
+        </svg>
+      </div>
+
+      <!-- Flanking Skeuomorphic Mountaineering Gear (Desktop) -->
+      <div class="hero-gear hero-gear-left" data-parallax="0.16" aria-hidden="true">
+        <!-- Detailed Alpine Ice Axe (Climbing Pick) -->
+        <svg class="gear-ice-axe" width="188" height="310" viewBox="0 0 188 310" fill="none">
+          <g transform="rotate(-14 94 155)">
+            <!-- Drop shadow -->
+            <ellipse cx="98" cy="288" rx="22" ry="6" fill="#000" opacity="0.28"/>
+            <!-- Shaft -->
+            <rect x="86" y="64" width="16" height="196" rx="5" fill="url(#anodized-orange)" stroke="#451a03" stroke-width="2"/>
+            <rect x="90" y="68" width="4" height="186" rx="2" fill="#ffedd5" opacity="0.35"/>
+            <!-- Shaft brand engraving -->
+            <text x="94" y="160" fill="#451a03" font-family="Barlow Condensed, sans-serif" font-size="9" font-weight="700" letter-spacing="2" text-anchor="middle" transform="rotate(-90 94 160)" opacity="0.7">STRATA-ALPIN 70CM</text>
+            <!-- Rubberized Grip -->
+            <rect x="83.5" y="198" width="21" height="60" rx="5" fill="#1e293b" stroke="#0f172a" stroke-width="2"/>
+            <g stroke="#475569" stroke-width="1.6">
+              <line x1="86" y1="208" x2="102" y2="208"/>
+              <line x1="86" y1="216" x2="102" y2="216"/>
+              <line x1="86" y1="224" x2="102" y2="224"/>
+              <line x1="86" y1="232" x2="102" y2="232"/>
+              <line x1="86" y1="240" x2="102" y2="240"/>
+              <line x1="86" y1="248" x2="102" y2="248"/>
+            </g>
+            <!-- Forged Steel Bottom Spike -->
+            <polygon points="88,258 100,258 94,289" fill="url(#steel-grad)" stroke="#1e293b" stroke-width="1.8"/>
+            <circle cx="94" cy="264" r="2.6" fill="#0f172a" stroke="#cbd5e1" stroke-width="1"/>
+            <!-- Forged Steel Serrated Pick & Adze Head -->
+            <path d="M18 82 C36 62 60 52 84 52 L116 52 C132 52 146 57 160 66 L154 78 C140 72 126 70 110 71 L104 78 L84 78 L78 70 C58 72 44 82 32 95 L27 89 L23 93 L18 88 Z" fill="url(#steel-grad)" stroke="#1e293b" stroke-width="2.2" stroke-linejoin="round"/>
+            <!-- Pick Teeth -->
+            <path d="M35 89 L42 82 L45 87 L52 79 L56 83 L63 75 L67 79" stroke="#334155" stroke-width="1.8" stroke-linecap="round"/>
+            <!-- Collar Rivets & Carabiner Clip Hole -->
+            <circle cx="94" cy="63" r="5.5" fill="#0f172a" stroke="url(#brass-grad)" stroke-width="2"/>
+            <circle cx="80" cy="63" r="2.2" fill="url(#brass-grad)"/>
+            <circle cx="108" cy="63" r="2.2" fill="url(#brass-grad)"/>
+            <!-- Leather Wrist Leash Loop -->
+            <path d="M94 264 C122 254 134 226 118 205 C108 192 98 204 104 218" fill="none" stroke="url(#rope-sheath)" stroke-width="5.5" stroke-linecap="round"/>
+            <path d="M94 264 C122 254 134 226 118 205 C108 192 98 204 104 218" fill="none" stroke="#fff7ed" stroke-width="1.2" stroke-dasharray="4 5" opacity="0.65"/>
+          </g>
+        </svg>
+      </div>
+
+      <div class="hero-gear hero-gear-right" data-parallax="0.20" aria-hidden="true">
+        <!-- Folded Topographic Field Atlas + Brass Compass + Carabiner -->
+        <svg class="gear-atlas" width="210" height="270" viewBox="0 0 210 270" fill="none">
+          <g transform="rotate(9 105 135)">
+            <!-- Folded Leather-Bound Atlas Cover -->
+            <rect x="26" y="28" width="146" height="194" rx="10" fill="#3a2618" stroke="#1e130b" stroke-width="2.2"/>
+            <!-- Stitched Parchment Map Panel -->
+            <rect x="36" y="38" width="126" height="174" rx="5" fill="#e9dcc2" stroke="#926a3c" stroke-width="1.4"/>
+            <rect x="41" y="43" width="116" height="164" rx="3" fill="none" stroke="#b38850" stroke-width="1" stroke-dasharray="4 3"/>
+            <!-- Topographic Contour Lines on Atlas -->
+            <g stroke="#a07442" stroke-width="1.15" fill="none" opacity="0.72">
+              <path d="M46 150 C68 122 104 128 122 108 C134 94 146 92 154 96"/>
+              <path d="M46 168 C74 138 112 146 134 120 C142 110 148 108 154 112"/>
+              <path d="M52 184 C84 156 118 164 148 134"/>
+              <ellipse cx="96" cy="94" rx="28" ry="18"/>
+              <ellipse cx="96" cy="94" rx="17" ry="10"/>
+              <ellipse cx="96" cy="94" rx="7" ry="4"/>
+            </g>
+            <!-- Dashed Trail Route -->
+            <path d="M54 192 Q80 160 96 94 T140 58" stroke="#c2410c" stroke-width="2.1" stroke-dasharray="4 4" fill="none"/>
+            <circle cx="96" cy="94" r="3.5" fill="#ea580c" stroke="#fff7ed" stroke-width="1"/>
+            <!-- Vintage Compass Rose -->
+            <g transform="translate(132 178)">
+              <circle r="17" fill="#f5ecd8" stroke="#7c5428" stroke-width="1.2"/>
+              <polygon points="0,-14 3.5,-3 0,0 -3.5,-3" fill="#c2410c"/>
+              <polygon points="0,14 3.5,3 0,0 -3.5,3" fill="#475569"/>
+              <polygon points="14,0 3,3 0,0 3,-3" fill="#7c5428"/>
+              <polygon points="-14,0 -3,3 0,0 -3,-3" fill="#7c5428"/>
+              <circle r="2.2" fill="url(#brass-grad)"/>
+            </g>
+            <!-- Atlas Header Stamp -->
+            <text x="50" y="61" fill="#4b3219" font-family="Barlow Condensed, sans-serif" font-size="11" font-weight="700" letter-spacing="1.6">STRATA ATLAS</text>
+            <text x="50" y="72" fill="#7c5428" font-family="JetBrains Mono, monospace" font-size="7">46°52'N 121°45'W</text>
+            <!-- Brass Corner Clasps -->
+            <path d="M26 44 L26 28 L42 28 L38 35 L33 35 L33 40 Z" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="0.9"/>
+            <path d="M172 44 L172 28 L156 28 L160 35 L165 35 L165 40 Z" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="0.9"/>
+            <path d="M26 206 L26 222 L42 222 L38 215 L33 215 L33 210 Z" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="0.9"/>
+            <path d="M172 206 L172 222 L156 222 L160 215 L165 215 L165 210 Z" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="0.9"/>
+            <!-- Clipped Quickdraw Carabiner on Top Ring -->
+            <g transform="translate(82 -4) rotate(-18)">
+              <rect x="6" y="4" width="26" height="44" rx="13" fill="none" stroke="url(#anodized-blue)" stroke-width="5"/>
+              <rect x="29" y="16" width="6.5" height="13" rx="2" fill="url(#brass-grad)" stroke="#3f2306" stroke-width="0.9"/>
+            </g>
+          </g>
+        </svg>
+      </div>
+
       <div class="container hero-inner">
-        <img class="hero-logo" src="assets/logo.png" alt="StrataDB Logo" width="112" height="112" />
+        <div class="expedition-stamp">
+          <span class="stamp-rivet" aria-hidden="true"></span>
+          <span>ELEV +4,810 M &middot; ALPINE BASE CAMP &middot; RUST 2024</span>
+          <span class="stamp-rivet" aria-hidden="true"></span>
+        </div>
+
+        <div class="hero-crest">
+          <span class="screw screw-tl" aria-hidden="true"></span>
+          <span class="screw screw-tr" aria-hidden="true"></span>
+          <span class="screw screw-bl" aria-hidden="true"></span>
+          <span class="screw screw-br" aria-hidden="true"></span>
+          <img class="hero-logo" src="assets/logo.png" alt="StrataDB Logo" width="112" height="112" />
+        </div>
+
         <h1>Hierarchical-key document database on any object store</h1>
         <p class="subtitle">
           Horizontal writes, millisecond commits, <strong>RPO 0</strong> failover, and a Cosmos-style pull change feed
@@ -94,25 +386,70 @@
           while <strong>any PaaS object store</strong> serves as configuration master, cold tier, and durable archive.
         </p>
 
-        <div class="install-box">
-          <code>cargo run -p strata-server -- dev</code>
+        <!-- Tactile Brushed-Metal Field Plate Install Box -->
+        <div class="install-plate">
+          <span class="plate-screw" aria-hidden="true"></span>
+          <code id="hero-install-cmd">cargo run -p strata-server -- dev</code>
+          <button class="copy-btn" type="button" data-copy-target="hero-install-cmd" aria-label="Copy quickstart command">
+            <span class="copy-label">Copy</span>
+          </button>
+          <span class="plate-screw" aria-hidden="true"></span>
         </div>
 
         <div class="cta-row">
-          <a class="btn btn-primary" href="api/"><span>Browse Rust API Docs</span><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+          <a class="btn btn-primary" href="api/">
+            <span>Browse Rust API Docs</span>
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </a>
           <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb/wiki/deployment">Deployment Guide</a>
           <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb">View on GitHub</a>
         </div>
+
+        <a class="rappel-cue" href="#crust">
+          <span class="rappel-cue-text">Scroll to rappel through Earth's strata</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+        </a>
       </div>
     </section>
 
-    <section class="section">
+    <!-- ================================================================
+         LAYER 1 · CONTINENTAL CRUST (-1.2 km) — CORE PILLARS
+         ================================================================ -->
+    <section id="crust" class="stratum stratum-crust section" data-stratum-name="CONTINENTAL CRUST" data-depth="-1.2 km" data-temp="18°C · 32 MPa">
+      <div class="stratum-backdrop" aria-hidden="true">
+        <div class="stratum-grain"></div>
+        <div class="stratum-veins crust-pebbles" data-parallax="0.14"></div>
+        <!-- Lodged Ice Pick accent on the left crust seam -->
+        <svg class="seam-prop seam-pick" data-parallax="-0.18" width="110" height="110" viewBox="0 0 110 110" fill="none">
+          <g transform="rotate(28 55 55)">
+            <rect x="48" y="34" width="10" height="68" rx="3.5" fill="url(#anodized-orange)" stroke="#451a03" stroke-width="1.6"/>
+            <path d="M14 40 C26 26 42 22 60 23 L84 26 L80 35 C66 34 58 36 53 40 L46 39 C35 41 25 48 18 54 Z" fill="url(#steel-grad)" stroke="#1e293b" stroke-width="1.8"/>
+            <circle cx="53" cy="31" r="3.4" fill="#0f172a" stroke="url(#brass-grad)" stroke-width="1.4"/>
+          </g>
+        </svg>
+      </div>
+
       <div class="container">
+        <div class="stratum-marker">
+          <span class="marker-piton" aria-hidden="true"></span>
+          <span class="marker-zone">ZONE I &middot; CONTINENTAL CRUST</span>
+          <span class="marker-depth">DEPTH -1.2 KM &middot; LOAM &amp; ALLUVIAL SOIL</span>
+        </div>
+
         <h2>Core Pillars</h2>
+        <p class="section-lead">
+          Every layer of StrataDB is engineered for predictable cloud operations: ordered hierarchical keys at the
+          surface, a unified commit log and change feed below, and deterministic simulation anchoring the entire stack.
+        </p>
+
         <div class="grid">
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+              </span>
               <span>Hierarchical Tuple Keys</span>
             </h3>
             <p>
@@ -122,9 +459,13 @@
             </p>
           </article>
 
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+              </span>
               <span>Pluggable PaaS Object Storage</span>
             </h3>
             <p>
@@ -134,9 +475,13 @@
             </p>
           </article>
 
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+              </span>
               <span>Commit Log = Change Feed</span>
             </h3>
             <p>
@@ -146,9 +491,13 @@
             </p>
           </article>
 
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
               <span>RPO 0 Failover, No Raft</span>
             </h3>
             <p>
@@ -158,9 +507,13 @@
             </p>
           </article>
 
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>
+              </span>
               <span>Atomic JSON Patch &amp; TTL</span>
             </h3>
             <p>
@@ -170,9 +523,13 @@
             </p>
           </article>
 
-          <article class="card">
+          <article class="card survey-card">
+            <span class="rivet rivet-tl" aria-hidden="true"></span>
+            <span class="rivet rivet-tr" aria-hidden="true"></span>
             <h3>
-              <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span class="gear-medallion" aria-hidden="true">
+                <svg class="card-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              </span>
               <span>Deterministic Simulation</span>
             </h3>
             <p>
@@ -185,14 +542,80 @@
       </div>
     </section>
 
-    <section class="section section-alt">
+    <!-- Parallax Geological Cutaway: Crust -> Sedimentary Sandstone -->
+    <div class="stratum-seam seam-to-lithosphere" aria-hidden="true">
+      <svg class="seam-layer seam-back" data-parallax="0.10" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 54 L220 26 L460 64 L740 20 L1020 58 L1260 24 L1440 48 L1440 160 Z" fill="var(--litho-ridge-back)" />
+      </svg>
+      <svg class="seam-layer seam-front" data-parallax="0.22" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 68 L185 44 L410 78 L660 36 L930 74 L1190 38 L1440 66 L1440 160 Z" fill="var(--litho-bg)" />
+        <path d="M0 68 L185 44 L410 78 L660 36 L930 74 L1190 38 L1440 66" fill="none" stroke="var(--litho-highlight)" stroke-width="2.2" opacity="0.65"/>
+      </svg>
+    </div>
+
+    <!-- ================================================================
+         LAYER 2 · SEDIMENTARY LITHOSPHERE (-12 km) — QUICKSTART
+         ================================================================ -->
+    <section id="lithosphere" class="stratum stratum-lithosphere section" data-stratum-name="LITHOSPHERE" data-depth="-12 km" data-temp="260°C · 0.3 GPa">
+      <div class="stratum-backdrop" aria-hidden="true">
+        <div class="sediment-bands" data-parallax="0.12"></div>
+        <!-- Embedded Ammonite Fossil silhouette in sandstone -->
+        <svg class="seam-prop seam-fossil" data-parallax="-0.15" width="130" height="130" viewBox="0 0 130 130" fill="none">
+          <g opacity="0.22" stroke="var(--fossil-ink)" stroke-width="2.2" stroke-linecap="round">
+            <path d="M68 64 C68 58 62 55 58 58 C52 62 54 72 62 74 C74 77 83 66 80 53 C76 37 56 32 43 42 C27 54 29 79 45 92 C65 108 95 99 104 75 C114 48 96 20 67 18 C36 16 14 41 16 74" />
+            <line x1="67" y1="18" x2="66" y2="34"/>
+            <line x1="92" y1="28" x2="80" y2="41"/>
+            <line x1="104" y1="54" x2="87" y2="56"/>
+            <line x1="98" y1="84" x2="82" y2="75"/>
+            <line x1="72" y1="101" x2="66" y2="83"/>
+            <line x1="42" y1="92" x2="50" y2="78"/>
+            <line x1="25" y1="68" x2="40" y2="64"/>
+            <line x1="34" y1="38" x2="47" y2="48"/>
+          </g>
+        </svg>
+        <!-- Coiled Climbing Rope + Carabiner hanging along right sandstone shelf -->
+        <svg class="seam-prop seam-rope-coil" data-parallax="0.20" width="128" height="160" viewBox="0 0 128 160" fill="none">
+          <ellipse cx="64" cy="96" rx="44" ry="48" fill="none" stroke="url(#rope-sheath)" stroke-width="11"/>
+          <ellipse cx="64" cy="96" rx="34" ry="38" fill="none" stroke="url(#rope-sheath)" stroke-width="9"/>
+          <ellipse cx="64" cy="96" rx="44" ry="48" fill="none" stroke="#fff2d6" stroke-width="1.4" stroke-dasharray="5 7" opacity="0.55"/>
+          <ellipse cx="64" cy="96" rx="34" ry="38" fill="none" stroke="#6f380e" stroke-width="1.4" stroke-dasharray="4 6" opacity="0.5"/>
+          <!-- Leather Binding Strap -->
+          <rect x="49" y="42" width="30" height="16" rx="4" fill="#451a03" stroke="url(#brass-grad)" stroke-width="1.6"/>
+          <!-- Top Carabiner -->
+          <rect x="52" y="10" width="24" height="38" rx="12" fill="none" stroke="url(#anodized-orange)" stroke-width="5"/>
+          <rect x="73" y="21" width="6" height="12" rx="2" fill="url(#brass-grad)" stroke="#451a03" stroke-width="0.8"/>
+        </svg>
+      </div>
+
       <div class="container">
+        <div class="stratum-marker">
+          <span class="marker-piton" aria-hidden="true"></span>
+          <span class="marker-zone">ZONE II &middot; SEDIMENTARY LITHOSPHERE</span>
+          <span class="marker-depth">DEPTH -12 KM &middot; SANDSTONE &amp; OCHRE SHALE</span>
+        </div>
+
         <h2>Zero-Config Local Dev to Any Cloud Bucket</h2>
         <p class="section-lead">
           No Docker Compose stack, no etcd quorum, and no cloud account required to get started. Certify any local
           directory or PaaS bucket against <code>OS1</code>&ndash;<code>OS11</code> and boot directly from a single URL.
         </p>
-        <pre class="code-block"><code><span class="tok-cm"># 1. Start a zero-config local dev node (persists to .strata-local/store)</span>
+
+        <!-- Ruggedized Brass-Bezel Field Terminal -->
+        <div class="field-terminal">
+          <div class="terminal-bezel">
+            <div class="terminal-bolts">
+              <span class="screw" aria-hidden="true"></span>
+              <span class="terminal-title">FIELD CONSOLE &middot; OS1&ndash;OS11 CONFORMANCE</span>
+            </div>
+            <div class="terminal-actions">
+              <span class="terminal-status"><span class="status-led" aria-hidden="true"></span>READY</span>
+              <button class="copy-btn copy-btn-sm" type="button" data-copy-target="quickstart-code" aria-label="Copy quickstart shell commands">
+                <span class="copy-label">Copy</span>
+              </button>
+              <span class="screw" aria-hidden="true"></span>
+            </div>
+          </div>
+          <pre class="code-block"><code id="quickstart-code"><span class="tok-cm"># 1. Start a zero-config local dev node (persists to .strata-local/store)</span>
 cargo run -p strata-server -- dev
 
 <span class="tok-cm"># 2. Certify any directory or cloud bucket against OS1–OS11 and generate strata.toml</span>
@@ -202,18 +625,58 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
 <span class="tok-cm"># 3. Or boot directly against S3, Cloudflare R2, GCS, or Azure Blob via STRATA_STORE_URL</span>
 <span class="tok-ty">STRATA_STORE_URL</span>=<span class="tok-str">"s3://my-bucket?region=us-west-2"</span> \
   cargo run -p strata-server --features all-clouds -- start</code></pre>
+        </div>
       </div>
     </section>
 
-    <section id="tiers" class="section">
+    <!-- Parallax Geological Cutaway: Sedimentary -> Granite Bedrock -->
+    <div class="stratum-seam seam-to-bedrock" aria-hidden="true">
+      <svg class="seam-layer seam-back" data-parallax="0.10" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 48 L240 72 L520 24 L820 66 L1120 22 L1440 58 L1440 160 Z" fill="var(--bedrock-ridge-back)" />
+      </svg>
+      <svg class="seam-layer seam-front" data-parallax="0.22" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 70 L200 38 L470 76 L760 32 L1045 72 L1310 42 L1440 62 L1440 160 Z" fill="var(--bedrock-bg)" />
+        <path d="M0 70 L200 38 L470 76 L760 32 L1045 72 L1310 42 L1440 62" fill="none" stroke="var(--bedrock-highlight)" stroke-width="2.2" opacity="0.7"/>
+      </svg>
+    </div>
+
+    <!-- ================================================================
+         LAYER 3 · GRANITE & BASALT BEDROCK (-35 km) — TIER PROFILES
+         ================================================================ -->
+    <section id="tiers" class="stratum stratum-bedrock section" data-stratum-name="GRANITE BEDROCK" data-depth="-35 km" data-temp="540°C · 1.0 GPa">
+      <div class="stratum-backdrop" aria-hidden="true">
+        <div class="crystal-veins" data-parallax="0.14"></div>
+      </div>
+
       <div class="container">
+        <div class="stratum-marker">
+          <span class="marker-piton" aria-hidden="true"></span>
+          <span class="marker-zone">ZONE III &middot; FRACTURED BEDROCK (MOHO)</span>
+          <span class="marker-depth">DEPTH -35 KM &middot; GLACIER SLATE &amp; GRANITE</span>
+        </div>
+
         <h2>Composable Tier Profiles</h2>
         <p class="section-lead">
           Choose the latency, durability, and infrastructure footprint per keyspace&mdash;from completely stateless
           containers over object storage to sub-3 ms two-zone NVMe replication.
         </p>
-        <div class="grid">
-          <article class="card">
+
+        <!-- Horizontal Steel Piton Gear Rack Cable -->
+        <div class="gear-rack-cable" aria-hidden="true">
+          <span class="cable-bolt cable-bolt-l"></span>
+          <span class="cable-wire"></span>
+          <span class="cable-bolt cable-bolt-r"></span>
+        </div>
+
+        <div class="grid gear-tag-grid">
+          <article class="card gear-tag gear-tag-aluminum">
+            <div class="tag-carabiner" aria-hidden="true">
+              <svg width="34" height="44" viewBox="0 0 34 44" fill="none">
+                <rect x="7" y="4" width="20" height="34" rx="10" stroke="url(#anodized-blue)" stroke-width="4.5"/>
+                <rect x="24" y="14" width="5.5" height="10" rx="1.8" fill="url(#brass-grad)" stroke="#0f172a" stroke-width="0.8"/>
+              </svg>
+              <span class="tag-grommet"></span>
+            </div>
             <span class="tier-badge">object</span>
             <h3>Stateless Object-Only</h3>
             <p>
@@ -227,8 +690,15 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
             </ul>
           </article>
 
-          <article class="card">
-            <span class="tier-badge">memory-object</span>
+          <article class="card gear-tag gear-tag-bronze">
+            <div class="tag-carabiner" aria-hidden="true">
+              <svg width="34" height="44" viewBox="0 0 34 44" fill="none">
+                <rect x="7" y="4" width="20" height="34" rx="10" stroke="url(#brass-grad)" stroke-width="4.5"/>
+                <rect x="24" y="14" width="5.5" height="10" rx="1.8" fill="url(#steel-grad)" stroke="#0f172a" stroke-width="0.8"/>
+              </svg>
+              <span class="tag-grommet"></span>
+            </div>
+            <span class="tier-badge tier-badge-copper">memory-object</span>
             <h3>Stateless + Warm Memory Cache</h3>
             <p>
               Adds in-memory read caches, warm followers, and low-latency change-feed tailing while keeping compute
@@ -241,7 +711,14 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
             </ul>
           </article>
 
-          <article class="card">
+          <article class="card gear-tag gear-tag-forged">
+            <div class="tag-carabiner" aria-hidden="true">
+              <svg width="34" height="44" viewBox="0 0 34 44" fill="none">
+                <rect x="7" y="4" width="20" height="34" rx="10" stroke="url(#anodized-orange)" stroke-width="4.5"/>
+                <rect x="24" y="14" width="5.5" height="10" rx="1.8" fill="url(#brass-grad)" stroke="#451a03" stroke-width="0.8"/>
+              </svg>
+              <span class="tag-grommet"></span>
+            </div>
             <span class="tier-badge tier-badge-accent">full</span>
             <h3>Two-Zone Replicated Log (RF 2)</h3>
             <p>
@@ -258,16 +735,63 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
       </div>
     </section>
 
-    <section class="section section-alt">
+    <!-- Parallax Geological Cutaway: Bedrock -> Mantle -->
+    <div class="stratum-seam seam-to-mantle" aria-hidden="true">
+      <svg class="seam-layer seam-back" data-parallax="0.10" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 44 L290 74 L610 22 L920 68 L1210 26 L1440 52 L1440 160 Z" fill="var(--mantle-ridge-back)" />
+      </svg>
+      <svg class="seam-layer seam-front" data-parallax="0.22" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 64 L245 36 L540 78 L845 30 L1145 72 L1440 42 L1440 160 Z" fill="var(--mantle-bg)" />
+        <path d="M0 64 L245 36 L540 78 L845 30 L1145 72 L1440 42" fill="none" stroke="url(#magma-glow)" stroke-width="2.6" />
+      </svg>
+    </div>
+
+    <!-- ================================================================
+         LAYER 4 · DEEP MANTLE (-1,400 km) — FIELD ATLAS & SCHEMA AS CODE
+         ================================================================ -->
+    <section id="schema-atlas" class="stratum stratum-mantle section" data-stratum-name="DEEP MANTLE" data-depth="-1,400 km" data-temp="2,100°C · 58 GPa">
+      <div class="stratum-backdrop" aria-hidden="true">
+        <div class="magma-fissures" data-parallax="0.16"></div>
+      </div>
+
       <div class="container">
+        <div class="stratum-marker">
+          <span class="marker-piton" aria-hidden="true"></span>
+          <span class="marker-zone">ZONE IV &middot; LOWER MANTLE</span>
+          <span class="marker-depth">DEPTH -1,400 KM &middot; SILICATE &amp; MAGMA VEINS</span>
+        </div>
+
         <h2>Hierarchical Keys &amp; Schema as Code</h2>
         <p class="section-lead">
           Model natural hierarchies like a storefront catalog (<code>department:category:brand:model:sku</code>) or
           co-located order aggregates (<code>region:customer_id:order_id:line_id</code>) with declarative
           <code>strata/schema.yaml</code> files.
         </p>
-        <div class="code-stack">
-          <pre class="code-block"><code><span class="tok-kw">namespace</span>: <span class="tok-str">storefront</span>
+
+        <!-- Skeuomorphic Open Cartographer's Field Atlas Spread -->
+        <div class="atlas-folio">
+          <div class="atlas-corner atlas-corner-tl" aria-hidden="true"></div>
+          <div class="atlas-corner atlas-corner-tr" aria-hidden="true"></div>
+          <div class="atlas-corner atlas-corner-bl" aria-hidden="true"></div>
+          <div class="atlas-corner atlas-corner-br" aria-hidden="true"></div>
+
+          <div class="atlas-header-bar">
+            <span class="atlas-coord">SURVEY SHEET 04 &middot; KEYSPACE TOPOLOGY</span>
+            <span class="atlas-compass-badge" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.5"/>
+                <polygon points="12,3.5 14.2,11 12,12 9.8,11" fill="#ea580c"/>
+                <polygon points="12,20.5 14.2,13 12,12 9.8,13" fill="currentColor" opacity="0.55"/>
+                <circle cx="12" cy="12" r="1.6" fill="currentColor"/>
+              </svg>
+              N &middot; SKIP-SCAN CHART
+            </span>
+          </div>
+
+          <div class="atlas-spread">
+            <div class="atlas-page atlas-page-left">
+              <div class="atlas-page-label">FIG 4.1 &mdash; strata/schema.yaml</div>
+              <pre class="code-block atlas-code"><code><span class="tok-kw">namespace</span>: <span class="tok-str">storefront</span>
 
 <span class="tok-kw">keyspaces</span>:
   <span class="tok-ty">products</span>:
@@ -278,173 +802,197 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
       - { <span class="tok-kw">name</span>: <span class="tok-str">brand</span>,      <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
       - { <span class="tok-kw">name</span>: <span class="tok-str">model</span>,      <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
       - { <span class="tok-kw">name</span>: <span class="tok-str">sku</span>,        <span class="tok-kw">type</span>: <span class="tok-str">string</span> }
-    <span class="tok-kw">group_depth</span>: <span class="tok-num">2</span> <span class="tok-cm"># atomic batches &amp; synchronous local indexes within (department, category)</span>
+    <span class="tok-cm"># atomic batches &amp; sync local indexes</span>
+    <span class="tok-cm"># within (department, category)</span>
+    <span class="tok-kw">group_depth</span>: <span class="tok-num">2</span>
     <span class="tok-kw">feed_images</span>: <span class="tok-str">new_and_old</span></code></pre>
+            </div>
 
-          <div class="compare-table-wrap">
-            <table class="compare-table">
-              <thead>
-                <tr>
-                  <th scope="col">Key Pattern</th>
-                  <th scope="col">Execution Strategy</th>
-                  <th scope="col">Partitions Touched</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>("electronics", "audio", "acoustix", "pro-5", "sku-4821")</code></td>
-                  <td>Point <code>Get</code></td>
-                  <td>1</td>
-                </tr>
-                <tr>
-                  <td><code>("electronics", "audio", *, *, *)</code></td>
-                  <td>Contiguous prefix <code>Scan</code></td>
-                  <td>Only partitions overlapping <code>electronics:audio</code></td>
-                </tr>
-                <tr>
-                  <td><code>("electronics", *, "acoustix", *, *)</code></td>
-                  <td><strong>Skip-scan</strong> (seeks directly to next distinct <code>category</code>)</td>
-                  <td>Partitions overlapping <code>electronics</code></td>
-                </tr>
-                <tr>
-                  <td><code>("us-west", "cust-42", order_id, *)</code></td>
-                  <td>Single-group order + line-item range read</td>
-                  <td>1 (atomic transaction group)</td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="atlas-spine" aria-hidden="true"></div>
+
+            <div class="atlas-page atlas-page-right">
+              <div class="atlas-page-label">FIG 4.2 &mdash; ACCESS ROUTE LEDGER</div>
+              <div class="compare-table-wrap atlas-table-wrap">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Key Pattern</th>
+                      <th scope="col">Execution Strategy</th>
+                      <th scope="col">Partitions Touched</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><code>("electronics", "audio", "acoustix", "pro-5", "sku-4821")</code></td>
+                      <td>Point <code>Get</code></td>
+                      <td>1</td>
+                    </tr>
+                    <tr>
+                      <td><code>("electronics", "audio", *, *, *)</code></td>
+                      <td>Contiguous prefix <code>Scan</code></td>
+                      <td>Only partitions overlapping <code>electronics:audio</code></td>
+                    </tr>
+                    <tr>
+                      <td><code>("electronics", *, "acoustix", *, *)</code></td>
+                      <td><strong>Skip-scan</strong> (seeks directly to next distinct <code>category</code>)</td>
+                      <td>Partitions overlapping <code>electronics</code></td>
+                    </tr>
+                    <tr>
+                      <td><code>("us-west", "cust-42", order_id, *)</code></td>
+                      <td>Single-group order + line-item range read</td>
+                      <td>1 (atomic transaction group)</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="atlas-footnote">
+                <a class="inline-link" href="https://github.com/bradwestness/stratadb/wiki/querying">
+                  <span>Explore querying, JSON Patch, and change feed docs</span>
+                  <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+                </a>
+              </p>
+            </div>
           </div>
         </div>
-        <p>
-          <a class="inline-link" href="https://github.com/bradwestness/stratadb/wiki/querying"><span>Explore querying, JSON Patch, and change feed docs</span><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
-        </p>
       </div>
     </section>
 
-    <section id="how-it-differs" class="section">
+    <!-- Parallax Geological Cutaway: Mantle -> Molten Outer Core -->
+    <div class="stratum-seam seam-to-outer-core" aria-hidden="true">
+      <svg class="seam-layer seam-back" data-parallax="0.10" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 58 Q360 12 720 62 T1440 46 L1440 160 Z" fill="var(--outer-core-ridge-back)" />
+      </svg>
+      <svg class="seam-layer seam-front" data-parallax="0.24" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 160 L0 68 Q340 94 720 46 T1440 72 L1440 160 Z" fill="var(--outer-core-bg)" />
+        <path d="M0 68 Q340 94 720 46 T1440 72" fill="none" stroke="url(#magma-glow)" stroke-width="3" />
+      </svg>
+    </div>
+
+    <!-- ================================================================
+         LAYER 5 · MOLTEN OUTER CORE (-3,800 km) — COMPARISON LEDGER
+         ================================================================ -->
+    <section id="how-it-differs" class="stratum stratum-outer-core section" data-stratum-name="OUTER CORE" data-depth="-3,800 km" data-temp="4,300°C · 240 GPa">
+      <div class="stratum-backdrop" aria-hidden="true">
+        <div class="convection-glow" data-parallax="0.18"></div>
+      </div>
+
       <div class="container">
+        <div class="stratum-marker">
+          <span class="marker-piton" aria-hidden="true"></span>
+          <span class="marker-zone">ZONE V &middot; MOLTEN OUTER CORE</span>
+          <span class="marker-depth">DEPTH -3,800 KM &middot; LIQUID IRON-NICKEL</span>
+        </div>
+
         <h2>How StrataDB Differs</h2>
         <p class="section-lead">
           Designed for workloads that want horizontal range-partitioned document storage, deep hierarchical keys,
           and an unlimited pull change feed without vendor lock-in or Raft operational overhead.
         </p>
 
-        <div class="compare-table-wrap">
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th scope="col">Dimension</th>
-                <th scope="col">PostgreSQL</th>
-                <th scope="col">Cosmos DB / DynamoDB</th>
-                <th scope="col">CockroachDB / YugabyteDB</th>
-                <th scope="col" class="col-strata">StrataDB</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row">Horizontal write scale</th>
-                <td>Single primary writer</td>
-                <td>Yes</td>
-                <td>Yes</td>
-                <td class="col-strata">Yes (range-partitioned single-writer partitions)</td>
-              </tr>
-              <tr>
-                <th scope="row">Key model</th>
-                <td>Flat relational tables &amp; B-trees</td>
-                <td>Hashed partition key (+ 1 sort key / 3-level hash)</td>
-                <td>Relational SQL / range-sharded KV</td>
-                <td class="col-strata">Arbitrary-depth ordered tuple keys with skip-scan</td>
-              </tr>
-              <tr>
-                <th scope="row">Change feed</th>
-                <td>Replication slots (server state per consumer)</td>
-                <td>Pull cursors (Cosmos) / 24 h shard streams (DynamoDB)</td>
-                <td>Push to Kafka / sink per stream</td>
-                <td class="col-strata">Pull-model cursors directly over the commit log; zero per-consumer server state</td>
-              </tr>
-              <tr>
-                <th scope="row">Deletes in feed</th>
-                <td>Only full row with <code>REPLICA IDENTITY FULL</code></td>
-                <td>Optional / limited window</td>
-                <td>With <code>diff</code> option</td>
-                <td class="col-strata">Always includes previous document + tombstone</td>
-              </tr>
-              <tr>
-                <th scope="row">Partial updates</th>
-                <td>SQL <code>UPDATE</code></td>
-                <td>JSON Patch / UpdateExpression</td>
-                <td>SQL <code>UPDATE</code></td>
-                <td class="col-strata">Atomic JSON Patch with CEL preconditions in log order</td>
-              </tr>
-              <tr>
-                <th scope="row">Replication &amp; ops</th>
-                <td>Streaming / Patroni</td>
-                <td>Managed cloud-only</td>
-                <td>Raft consensus (3+ nodes)</td>
-                <td class="col-strata">Object-store-coordinated RF-2 log (no Raft/controller), or stateless <code>object</code> profile</td>
-              </tr>
-              <tr>
-                <th scope="row">Cloud portability</th>
-                <td>Self-host anywhere</td>
-                <td>Locked to Azure / AWS</td>
-                <td>Multi-cloud</td>
-                <td class="col-strata">Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS)</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="ledger-frame">
+          <span class="rivet rivet-tl" aria-hidden="true"></span>
+          <span class="rivet rivet-tr" aria-hidden="true"></span>
+          <span class="rivet rivet-bl" aria-hidden="true"></span>
+          <span class="rivet rivet-br" aria-hidden="true"></span>
+
+          <div class="compare-table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Dimension</th>
+                  <th scope="col">PostgreSQL</th>
+                  <th scope="col">Cosmos DB / DynamoDB</th>
+                  <th scope="col">CockroachDB / YugabyteDB</th>
+                  <th scope="col" class="col-strata">StrataDB</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Horizontal write scale</th>
+                  <td>Single primary writer</td>
+                  <td>Yes</td>
+                  <td>Yes</td>
+                  <td class="col-strata">Yes (range-partitioned single-writer partitions)</td>
+                </tr>
+                <tr>
+                  <th scope="row">Key model</th>
+                  <td>Flat relational tables &amp; B-trees</td>
+                  <td>Hashed partition key (+ 1 sort key / 3-level hash)</td>
+                  <td>Relational SQL / range-sharded KV</td>
+                  <td class="col-strata">Arbitrary-depth ordered tuple keys with skip-scan</td>
+                </tr>
+                <tr>
+                  <th scope="row">Change feed</th>
+                  <td>Replication slots (server state per consumer)</td>
+                  <td>Pull cursors (Cosmos) / 24 h shard streams (DynamoDB)</td>
+                  <td>Push to Kafka / sink per stream</td>
+                  <td class="col-strata">Pull-model cursors directly over the commit log; zero per-consumer server state</td>
+                </tr>
+                <tr>
+                  <th scope="row">Deletes in feed</th>
+                  <td>Only full row with <code>REPLICA IDENTITY FULL</code></td>
+                  <td>Optional / limited window</td>
+                  <td>With <code>diff</code> option</td>
+                  <td class="col-strata">Always includes previous document + tombstone</td>
+                </tr>
+                <tr>
+                  <th scope="row">Partial updates</th>
+                  <td>SQL <code>UPDATE</code></td>
+                  <td>JSON Patch / UpdateExpression</td>
+                  <td>SQL <code>UPDATE</code></td>
+                  <td class="col-strata">Atomic JSON Patch with CEL preconditions in log order</td>
+                </tr>
+                <tr>
+                  <th scope="row">Replication &amp; ops</th>
+                  <td>Streaming / Patroni</td>
+                  <td>Managed cloud-only</td>
+                  <td>Raft consensus (3+ nodes)</td>
+                  <td class="col-strata">Object-store-coordinated RF-2 log (no Raft/controller), or stateless <code>object</code> profile</td>
+                </tr>
+                <tr>
+                  <th scope="row">Cloud portability</th>
+                  <td>Self-host anywhere</td>
+                  <td>Locked to Azure / AWS</td>
+                  <td>Multi-cloud</td>
+                  <td class="col-strata">Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
-  <footer class="footer">
-    <div class="container footer-inner">
-      <span>MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://westness.cc">Brad Westness</a></span>
-      <span>
-        <a href="api/">API Docs</a> &middot;
-        <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a> &middot;
-        <a href="https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md">Changelog</a> &middot;
-        <a href="https://github.com/bradwestness/stratadb">GitHub</a>
-      </span>
+  <!-- ================================================================
+       LAYER 6 · CRYSTALLINE INNER CORE (-6,371 km) — FOOTER
+       ================================================================ -->
+  <footer id="inner-core" class="stratum stratum-inner-core footer" data-stratum-name="INNER CORE" data-depth="-6,371 km" data-temp="5,400°C · 360 GPa">
+    <div class="core-horizon" aria-hidden="true"></div>
+    <div class="container">
+      <div class="core-beacon">
+        <div class="core-medallion">
+          <span class="core-label">ZONE VI &middot; CRYSTALLINE INNER CORE REACHED</span>
+          <strong class="core-depth">-6,371 KM &middot; 5,400&deg;C &middot; SOLID IRON-NICKEL</strong>
+        </div>
+        <a class="btn btn-secondary btn-ascend" href="#summit">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+          <span>Ascend to Summit</span>
+        </a>
+      </div>
+
+      <div class="footer-inner">
+        <span>MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://westness.cc">Brad Westness</a></span>
+        <span>
+          <a href="api/">API Docs</a> &middot;
+          <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a> &middot;
+          <a href="https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md">Changelog</a> &middot;
+          <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+        </span>
+      </div>
     </div>
   </footer>
 
-  <script>
-    (function () {
-      var THEME_KEY = "theme";
-      var root = document.documentElement;
-      var btn = document.getElementById("theme-toggle");
-      var mq = window.matchMedia("(prefers-color-scheme: light)");
-      var getSystem = function () { return mq.matches ? "light" : "dark"; };
-      var getEffective = function () { return root.getAttribute("data-theme") || getSystem(); };
-      var save = function (v) {
-        try {
-          if (v) localStorage.setItem(THEME_KEY, v);
-          else localStorage.removeItem(THEME_KEY);
-        } catch (e) {}
-      };
-      if (btn) {
-        btn.addEventListener("click", function () {
-          var target = getEffective() === "dark" ? "light" : "dark";
-          if (target === getSystem()) {
-            root.removeAttribute("data-theme");
-            save(null);
-          } else {
-            root.setAttribute("data-theme", target);
-            save(target);
-          }
-        });
-      }
-      if (mq.addEventListener) {
-        mq.addEventListener("change", function () {
-          if (!root.getAttribute("data-theme")) return;
-          if (root.getAttribute("data-theme") === getSystem()) {
-            root.removeAttribute("data-theme");
-            save(null);
-          }
-        });
-      }
-    })();
-  </script>
+  <script src="expedition.js" defer></script>
 </body>
 </html>
