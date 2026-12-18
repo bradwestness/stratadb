@@ -93,6 +93,41 @@ async fn reader<S: ObjectStore>(store: &S) -> ArchiveReader<'_, S> {
 }
 
 #[tokio::test]
+async fn refreshes_activation_evidence_without_rewinding_the_stream() {
+    let store = MemoryObjectStore::default();
+    let first = head();
+    let token = create_head(&store, &first).await.unwrap();
+    let mut reader = reader(&store).await;
+    let first_barrier = [(Epoch(1), frame_with_kind(1, 1, 1, StleKind::Barrier))];
+    put(&store, 1, segment(1, NODE_EPOCH, &first_barrier)).await;
+    assert!(matches!(
+        reader.next().await.unwrap(),
+        ArchiveStep::Segment(_)
+    ));
+    let next = first.next_shrink_degraded(NODE, 2).unwrap();
+    let HeadCasOutcome::Committed { token, .. } =
+        cas_update_head(&store, &token, &next).await.unwrap()
+    else {
+        panic!("expected committed shrink");
+    };
+    assert!(!reader.confirm_epoch(Epoch(2)).await.unwrap());
+
+    let activated = next.next_activate_at(3, Some(LogPosition(2))).unwrap();
+    assert!(matches!(
+        cas_update_head(&store, &token, &activated).await.unwrap(),
+        HeadCasOutcome::Committed { .. }
+    ));
+    let second_barrier = [(Epoch(2), frame_with_kind(1, 2, 2, StleKind::Barrier))];
+    put(&store, 2, segment(2, NODE_EPOCH, &second_barrier)).await;
+    assert!(reader.confirm_epoch(Epoch(2)).await.unwrap());
+    let ArchiveStep::Segment(archived) = reader.next().await.unwrap() else {
+        panic!("expected second segment");
+    };
+    assert_eq!(archived.header.sequence, 2);
+    assert_eq!(archived.runs()[0].index().first_pos, LogPosition(2));
+}
+
+#[tokio::test]
 async fn rejects_zero_activation_position_in_head() {
     let store = MemoryObjectStore::default();
     let valid = head().to_json_bytes().unwrap();

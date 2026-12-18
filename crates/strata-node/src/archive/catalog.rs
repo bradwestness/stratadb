@@ -5,8 +5,8 @@ use strata_substrate::{Epoch, LogPosition, ObjectPath, PathError, StoreError};
 use thiserror::Error;
 
 use super::{
-    ArchiveError, ArchiveProgress, UploadedSegment, parse_partition_id, segment_path,
-    validate_stream_id,
+    ArchiveError, ArchivePartition, ArchiveProgress, ArchivedSegment, RunIndex, UploadedSegment,
+    segment_path_in,
 };
 use crate::coord::RetentionClass;
 
@@ -51,15 +51,21 @@ pub struct CatalogSpan {
 }
 
 impl CatalogSpan {
-    fn validate(&self) -> Result<(), CatalogError> {
-        if parse_partition_id(&self.partition_id).is_none()
-            || self.upload_epoch.0 == 0
-            || self.first_pos.0 == 0
-            || self.last_pos < self.first_pos
-        {
+    fn new(partition_id: String, run: &RunIndex) -> Self {
+        Self {
+            partition_id,
+            upload_epoch: run.upload_epoch,
+            first_pos: run.first_pos,
+            last_pos: run.last_pos,
+        }
+    }
+
+    fn partition(&self) -> Result<ArchivePartition, CatalogError> {
+        if self.upload_epoch.0 == 0 || self.first_pos.0 == 0 || self.last_pos < self.first_pos {
             return Err(CatalogError::Format("invalid catalog partition span"));
         }
-        Ok(())
+        ArchivePartition::parse(&self.partition_id)
+            .ok_or(CatalogError::Format("invalid catalog partition ID"))
     }
 }
 
@@ -79,8 +85,25 @@ impl CatalogSegment {
         node_id: &str,
         node_epoch: u64,
     ) -> Result<(), CatalogError> {
+        let mut namespace = None;
+        for span in &self.partitions {
+            let scoped = match span.partition()? {
+                ArchivePartition::Canonical(_) => None,
+                textual => Some(textual),
+            };
+            if namespace
+                .as_ref()
+                .is_some_and(|expected| expected != &scoped)
+            {
+                return Err(CatalogError::Format(
+                    "catalog segment mixes partition namespaces",
+                ));
+            }
+            namespace = Some(scoped);
+        }
         if self.path
-            != segment_path(
+            != segment_path_in(
+                namespace.flatten().as_ref(),
                 generation,
                 self.retention_class,
                 node_id,
@@ -92,7 +115,7 @@ impl CatalogSegment {
                 "catalog segment path does not match its identity",
             ));
         }
-        self.partitions.iter().try_for_each(CatalogSpan::validate)
+        Ok(())
     }
 }
 
@@ -124,19 +147,22 @@ impl NodeCatalog {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CatalogError::Format("unsupported catalog schema version"));
         }
-        validate_stream_id(generation, &self.node_id, self.node_epoch)?;
+        super::catalog_path(
+            generation,
+            &self.node_id,
+            self.node_epoch,
+            self.created_at_ms,
+        )?;
         let mut slots = BTreeSet::new();
         for segment in &self.segments {
             segment.validate(generation, &self.node_id, self.node_epoch)?;
-            if !slots.insert((segment.retention_class, segment.seq)) {
+            if !slots.insert(&segment.path) {
                 return Err(CatalogError::Format("duplicate catalog segment"));
             }
         }
-        if self
-            .archived_hwm
-            .iter()
-            .any(|(partition, position)| parse_partition_id(partition).is_none() || position.0 == 0)
-        {
+        if self.archived_hwm.iter().any(|(partition, position)| {
+            ArchivePartition::parse(partition).is_none() || position.0 == 0
+        }) {
             return Err(CatalogError::Format("invalid catalog watermark"));
         }
         Ok(())
@@ -149,7 +175,7 @@ pub struct CatalogBuilder {
     node_id: String,
     node_epoch: u64,
     created_at_ms: u64,
-    segments: BTreeMap<(RetentionClass, u64), CatalogSegment>,
+    segments: BTreeMap<(RetentionClass, u64, ObjectPath), CatalogSegment>,
     segment_bytes: usize,
 }
 
@@ -190,16 +216,38 @@ impl CatalogBuilder {
             partitions: receipt
                 .runs
                 .iter()
-                .map(|run| CatalogSpan {
-                    partition_id: format!("{:016x}", run.partition_id),
-                    upload_epoch: run.upload_epoch,
-                    first_pos: run.first_pos,
-                    last_pos: run.last_pos,
-                })
+                .map(|run| CatalogSpan::new(format!("{:016x}", run.partition_id), run))
                 .collect(),
         };
+        self.record_segment(segment)
+    }
+
+    /// Adds the trusted partition runs of a segment read from durable storage.
+    /// A segment with no trusted runs for this partition contributes no catalog entry.
+    pub fn record_verified(&mut self, archived: &ArchivedSegment) -> Result<(), CatalogError> {
+        if archived.generation != self.generation || archived.header.node_epoch != self.node_epoch {
+            return Err(CatalogError::Format(
+                "verified segment is from another generation or incarnation",
+            ));
+        }
+        if archived.runs().is_empty() {
+            return Ok(());
+        }
+        self.record_segment(CatalogSegment {
+            seq: archived.header.sequence,
+            retention_class: archived.retention_class,
+            path: archived.path.clone(),
+            partitions: archived
+                .runs()
+                .iter()
+                .map(|run| CatalogSpan::new(archived.partition_head_id.clone(), run.index()))
+                .collect(),
+        })
+    }
+
+    fn record_segment(&mut self, segment: CatalogSegment) -> Result<(), CatalogError> {
         segment.validate(self.generation, &self.node_id, self.node_epoch)?;
-        let key = (segment.retention_class, segment.seq);
+        let key = (segment.retention_class, segment.seq, segment.path.clone());
         if let Some(previous) = self.segments.get(&key) {
             return if *previous == segment {
                 Ok(())
@@ -228,8 +276,8 @@ impl CatalogBuilder {
             .iter()
             .flat_map(|segment| &segment.partitions)
             .filter_map(|span| {
-                let id = parse_partition_id(&span.partition_id)?;
-                let position = progress.watermark(id);
+                let id = ArchivePartition::parse(&span.partition_id)?;
+                let position = progress.partition_watermark(&id);
                 (position.0 != 0).then(|| (span.partition_id.clone(), position))
             })
             .collect();

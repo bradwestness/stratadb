@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use strata_substrate::{Epoch, LogPosition, ObjectStore, StoreError};
+use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, StoreError};
 use thiserror::Error;
 
 use super::{
@@ -30,6 +30,9 @@ pub struct ArchivedSegment {
     pub header: SegmentHeader,
     pub(super) generation: u64,
     pub(super) partition: ArchivePartition,
+    pub(super) partition_head_id: String,
+    pub(super) retention_class: RetentionClass,
+    pub(super) path: ObjectPath,
     runs: Vec<SegmentRun>,
 }
 
@@ -60,7 +63,8 @@ pub enum ArchiveStep {
 ///
 /// Each call checks one sequence and returns only runs authorized by the snapshot.
 /// The reader starts at the first slot and stays at a gap until it is filled. Once a
-/// fence is seen the reader stays fenced. Open a new reader to use a newer head snapshot.
+/// fence is seen the reader stays fenced. A caller following a live stream may refresh
+/// the head before reading the first segment uploaded under a newer epoch.
 pub struct ArchiveReader<'a, S> {
     store: &'a S,
     head: PartitionHead,
@@ -110,6 +114,38 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         })
     }
 
+    /// Returns the archive generation pinned at open.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.head.generation
+    }
+
+    /// Refreshes the activation evidence for uploads through `epoch` without moving the cursor.
+    /// Returns `false` while the latest head predates the epoch or its activation is pending.
+    pub async fn confirm_epoch(&mut self, epoch: Epoch) -> Result<bool, ArchiveReadError> {
+        if Self::includes_epoch(&self.head, epoch) {
+            return Ok(true);
+        }
+        let (head, _) = load_head(self.store, &self.head.partition_id).await?;
+        if head.generation != self.head.generation || head.revision < self.head.revision {
+            return Err(ArchiveError::Format(
+                "archive head generation or revision changed unexpectedly",
+            )
+            .into());
+        }
+        if !Self::includes_epoch(&head, epoch) {
+            return Ok(false);
+        }
+        self.history = OwnerHistoryCursor::new(&head)?;
+        self.historical_barriers.clear();
+        self.head = head;
+        Ok(true)
+    }
+
+    fn includes_epoch(head: &PartitionHead, epoch: Epoch) -> bool {
+        head.epoch > epoch || (head.epoch == epoch && head.activated)
+    }
+
     /// Reads the next slot. Invalid objects and store failures leave the sequence unchanged.
     pub async fn next(&mut self) -> Result<ArchiveStep, ArchiveReadError> {
         if let Some(fence) = self.fence {
@@ -145,13 +181,14 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
 
         let segment = Segment::decode(&bytes)?;
         self.check_slot(segment.header.node_epoch, segment.header.sequence, sequence)?;
-        let archived = self.trusted_segment(segment).await?;
+        let archived = self.trusted_segment(path, segment).await?;
         self.sequence = sequence.checked_add(1);
         Ok(ArchiveStep::Segment(archived))
     }
 
     async fn trusted_segment(
         &mut self,
+        path: ObjectPath,
         segment: Segment,
     ) -> Result<ArchivedSegment, ArchiveReadError> {
         let header = segment.header;
@@ -180,6 +217,9 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             header,
             generation: self.head.generation,
             partition: self.partition.clone(),
+            partition_head_id: self.head.partition_id.clone(),
+            retention_class: self.retention_class,
+            path,
             runs,
         })
     }

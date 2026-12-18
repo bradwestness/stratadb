@@ -20,7 +20,8 @@ pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use upload::{
-    SegmentUploader, UploadError, UploadHandle, UploadReceipt, UploadedSegment, UploaderConfig,
+    LandedPrefix, SegmentUploader, UploadError, UploadHandle, UploadReceipt, UploadedSegment,
+    UploaderConfig,
 };
 
 use std::borrow::Cow;
@@ -116,18 +117,6 @@ fn encode_path_id(id: &str) -> String {
         }));
     }
     encoded
-}
-
-fn validate_stream_id(generation: u64, node_id: &str, node_epoch: u64) -> Result<(), ArchiveError> {
-    if !legacy_node_id(node_id) {
-        return Err(ArchiveError::Format("invalid node ID"));
-    }
-    if generation == 0 || node_epoch == 0 {
-        return Err(ArchiveError::Format(
-            "zero generation, node epoch, or sequence",
-        ));
-    }
-    Ok(())
 }
 
 fn legacy_node_id(node_id: &str) -> bool {

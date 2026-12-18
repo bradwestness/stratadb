@@ -3,7 +3,7 @@ use chrono::{DateTime, Datelike};
 use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError};
 
 use super::catalog::{CatalogDraft, CatalogError, MAX_CATALOG_BYTES, NodeCatalog};
-use super::validate_stream_id;
+use super::segment_node_component;
 
 /// Returns the catalog path for the UTC minute containing `at_ms` since the Unix epoch.
 pub fn catalog_path(
@@ -12,7 +12,12 @@ pub fn catalog_path(
     node_epoch: u64,
     at_ms: u64,
 ) -> Result<ObjectPath, CatalogError> {
-    validate_stream_id(generation, node_id, node_epoch)?;
+    if generation == 0 || node_epoch == 0 {
+        return Err(CatalogError::Format(
+            "zero catalog generation or node epoch",
+        ));
+    }
+    let node = segment_node_component(node_id)?;
     let minute = i64::try_from(at_ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
@@ -22,7 +27,7 @@ pub fn catalog_path(
         ))?
         .format("%Y%m%dT%H%M");
     Ok(ObjectPath::parse(format!(
-        "gen-{generation}/catalogs/{node_id}/{node_epoch}/{minute}.json"
+        "gen-{generation}/catalogs/{node}/{node_epoch}/{minute}.json"
     ))?)
 }
 

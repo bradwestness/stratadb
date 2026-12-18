@@ -223,11 +223,13 @@ Footer (32 bytes):
   created_at_ms (u64), crc32c (u32, over the preceding 40 bytes)
   ```
   Because sequence numbers are dense and `PutMode::Create` is atomic (`OS1`), once `STFN` lands at `seq`, the deposed incarnation can never land `seq` or any trusted segment beyond it.
-- **Archive reads.** A stream reader matches the object header's node epoch and sequence to the requested slot. It walks the contiguous sequence prefix and stops at the first absent slot or a valid fence. A reader may retry an absent slot after more objects land. Run authorization uses one partition-head snapshot for the duration of that reader. The reader walks that snapshot's checkpoint chain as needed and reuses validated activation evidence across slots and retries. An unreadable or invalid required checkpoint leaves the reader at the same slot.
+- **Archive reads.** A stream reader matches the object header's node epoch and sequence to the requested slot. It walks the contiguous sequence prefix and stops at the first absent slot or a valid fence. A reader may retry an absent slot after more objects land. Run authorization uses a pinned partition-head snapshot. A live reader may refresh activation evidence within the same generation before reading a newer upload epoch, without moving the sequence cursor. The reader walks the selected snapshot's checkpoint chain as needed and reuses validated activation evidence across slots and retries. An unreadable or invalid required checkpoint leaves the reader at the same slot.
 
 ### 3.4 Node Catalog Objects
 
 Path: `gen-{g}/catalogs/{node_id}/{node_epoch}/{YYYYMMDDTHHMM}.json` (UTC minute bucket, `PutMode::Create`, skipped when idle).
+
+Catalog paths use the same portable node-ID encoding as segments. Catalog spans and watermarks identify authoritative heads by their actual IDs, including textual IDs. A textual segment's spans all belong to the head named by its segment namespace.
 
 ```json
 {
@@ -252,6 +254,7 @@ Path: `gen-{g}/catalogs/{node_id}/{node_epoch}/{YYYYMMDDTHHMM}.json` (UTC minute
 ```
 
 - A publisher groups segment receipts by the UTC minute in which it observes them. A minute with no receipts has no catalog. Catalog objects are capped at 64 MiB and use create-only writes. When a bucket is occupied or a create is ambiguous, publication succeeds on byte-for-byte readback equality. A readback with different bytes is a conflict.
+- Full-profile publishers follow landed sequence notifications and read the stored prefix to verify activation before cataloging runs. A wall clock that moves backward leaves observations in the newest opened minute. A graceful shutdown attempts to publish the last observed minute within its time budget. Catalog publication runs independently of segment uploads.
 - `archived_hwm` counts the contiguous prefix of trusted frames for each partition. Staged pre-activation uploads can appear in `segments` for observability. When a reader-verified segment crosses a gap, progress through the contiguous prefix is retained and the segment can be retried after the gap is filled. Replay checks the stored segments and activation evidence when using catalog hints.
 
 ---

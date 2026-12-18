@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Live full-profile owners publish UTC-minute catalogs from durable, activation-verified segment streams. Catalogs support textual partition IDs and keep a separate watermark for each head.
 - Full-profile owners archive their committed and applied journal prefix in replayable STLE v3 frames. Live owners rebuild the prefix in a new incarnation's archive after restart, batching across journal pages. Portable textual partition IDs use dedicated segment namespaces.
 - Immutable UTC-minute archive catalogs group segment receipts across retention classes. Catalog watermarks track contiguous archive-reader-verified positions and idle minutes emit no catalog object.
 - Archive takeover discovery checks ownership hints and reconciles shallow partition listing pages in batches of at most 64 heads, even while the owner ID has a live heartbeat. For stamped archive-backed heads, discovery and fenced takeover require a live heartbeat to match the head's owner incarnation. Discovery reports corrupt heads alongside other candidates.
@@ -42,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Project site (`site/` — skeuomorphic mountaineering gear, topographic field atlas, and multi-layer parallax descent through Earth's geological strata), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
 
 ### Fixed
+- Archive uploader shutdown publishes completed segment uploads and retries readback of canceled creates within a bounded window. Catalog publication rolls over during stalled segment reads and preserves in-flight reads and writes during bounded shutdown.
 - Filesystem stores sync the ancestry of the store root, object directory, and staging directory, including symlink targets and alias directories. Readback confirms object directory durability, and opening the adapter requires Unix directory sync support.
 - Filesystem store lock waits are cancellable, so stopping an archive uploader releases waiting segments and allows the runtime to shut down while another process holds the store lock.
 - Archive uploader shutdown resolves outstanding receipts even when producers race worker teardown and wakes producers waiting for queue slots or byte capacity. Upload retries stop with a typed error when the monotonic clock cannot represent the next deadline.
