@@ -5,13 +5,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use strata_substrate::{Clock, Env, Epoch, MonoTime, ObjectPath, StoreError};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 
 use super::run::checked_frame_header;
 use super::upload_store::create_segment;
 use super::{
-    ArchiveError, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder, SegmentHeader, segment_path,
+    ArchiveError, ArchivePartition, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder, SegmentHeader,
+    segment_path_in,
 };
 use crate::coord::RetentionClass;
 use crate::repl::{MAX_LOG_RECORD_BYTES, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader};
@@ -33,8 +34,13 @@ pub struct UploaderConfig {
 }
 
 impl UploaderConfig {
-    fn path(&self, sequence: u64) -> Result<ObjectPath, ArchiveError> {
-        segment_path(
+    fn path(
+        &self,
+        partition: Option<&ArchivePartition>,
+        sequence: u64,
+    ) -> Result<ObjectPath, ArchiveError> {
+        segment_path_in(
+            partition,
             self.generation,
             self.retention_class,
             &self.node_id,
@@ -94,6 +100,7 @@ pub struct UploadHandle {
     sender: mpsc::Sender<Request>,
     byte_budget: Arc<Semaphore>,
     stopped: Arc<Mutex<bool>>,
+    partition_id: Option<u64>,
 }
 
 impl UploadHandle {
@@ -105,24 +112,58 @@ impl UploadHandle {
         upload_epoch: Epoch,
         frame: Bytes,
     ) -> Result<UploadReceipt, UploadError> {
-        if frame.len() > MAX_LOG_RECORD_BYTES + STLE_HEADER_LEN + STLE_TRAILER_LEN {
-            return Err(ArchiveError::Format("oversized STLE frame").into());
-        }
+        let bytes = frame_size(&frame)?;
         let slot = self.sender.try_reserve().map_err(|err| match err {
             mpsc::error::TrySendError::Full(()) => UploadError::QueueFull,
             mpsc::error::TrySendError::Closed(()) => UploadError::Stopped,
         })?;
-        let bytes =
-            u32::try_from(frame.len()).map_err(|_| ArchiveError::Format("oversized STLE frame"))?;
         let budget = Arc::clone(&self.byte_budget)
             .try_acquire_many_owned(bytes)
-            .map_err(|_| UploadError::QueueFull)?;
+            .map_err(|err| match err {
+                TryAcquireError::Closed => UploadError::Stopped,
+                TryAcquireError::NoPermits => UploadError::QueueFull,
+            })?;
+        self.submit(upload_epoch, frame, slot, budget)
+    }
+
+    /// Queues an STLE frame, waiting for both a queue slot and byte capacity.
+    /// Cancelling the wait releases reserved capacity without submitting the frame.
+    pub async fn queue(
+        &self,
+        upload_epoch: Epoch,
+        frame: Bytes,
+    ) -> Result<UploadReceipt, UploadError> {
+        let bytes = frame_size(&frame)?;
+        let slot = self
+            .sender
+            .reserve()
+            .await
+            .map_err(|_| UploadError::Stopped)?;
+        let budget = Arc::clone(&self.byte_budget)
+            .acquire_many_owned(bytes)
+            .await
+            .map_err(|_| UploadError::Stopped)?;
+        self.submit(upload_epoch, frame, slot, budget)
+    }
+
+    fn submit(
+        &self,
+        upload_epoch: Epoch,
+        frame: Bytes,
+        slot: mpsc::Permit<'_, Request>,
+        budget: OwnedSemaphorePermit,
+    ) -> Result<UploadReceipt, UploadError> {
         let header = checked_frame_header(&frame, upload_epoch)?;
+        if let Some(partition_id) = self.partition_id
+            && header.partition_id != partition_id
+        {
+            return Err(ArchiveError::Format("frame belongs to another archive partition").into());
+        }
         // A frame slice can retain an entire segment. Release it before publishing the copy.
         let queued_frame = Bytes::copy_from_slice(&frame);
         drop(frame);
         let (done, receipt) = oneshot::channel();
-        // Reserved permits can send after receiver teardown. Serialize publication with Drop.
+        // Reserved permits can send after the receiver closes. Serialize publication with shutdown.
         let stopped = self.stopped.lock().map_err(|_| UploadError::Stopped)?;
         if *stopped {
             return Err(UploadError::Stopped);
@@ -136,6 +177,13 @@ impl UploadHandle {
         });
         Ok(UploadReceipt(receipt))
     }
+}
+
+fn frame_size(frame: &Bytes) -> Result<u32, ArchiveError> {
+    if frame.len() > MAX_LOG_RECORD_BYTES + STLE_HEADER_LEN + STLE_TRAILER_LEN {
+        return Err(ArchiveError::Format("oversized STLE frame"));
+    }
+    u32::try_from(frame.len()).map_err(|_| ArchiveError::Format("oversized STLE frame"))
 }
 
 type ReceiptSender = oneshot::Sender<Arc<UploadedSegment>>;
@@ -187,7 +235,9 @@ struct Landed {
 pub struct SegmentUploader<E: Env> {
     env: Arc<E>,
     config: UploaderConfig,
+    partition: Option<ArchivePartition>,
     requests: mpsc::Receiver<Request>,
+    byte_budget: Arc<Semaphore>,
     stopped: Arc<Mutex<bool>>,
     running: JoinSet<Result<Landed, UploadError>>,
     landed: BTreeMap<u64, Landed>,
@@ -201,23 +251,45 @@ pub struct SegmentUploader<E: Env> {
 impl<E: Env> SegmentUploader<E> {
     /// Constructs a producer and its worker. Drive the worker with [`Self::run`].
     pub fn new(env: Arc<E>, config: UploaderConfig) -> Result<(UploadHandle, Self), UploadError> {
+        Self::new_scoped(env, config, None)
+    }
+
+    /// Constructs a producer scoped to one partition and its worker.
+    /// Canonical partitions share a stream, so use [`Self::new`] for multiplexing.
+    pub fn new_for_partition(
+        env: Arc<E>,
+        config: UploaderConfig,
+        partition: ArchivePartition,
+    ) -> Result<(UploadHandle, Self), UploadError> {
+        Self::new_scoped(env, config, Some(partition))
+    }
+
+    fn new_scoped(
+        env: Arc<E>,
+        config: UploaderConfig,
+        partition: Option<ArchivePartition>,
+    ) -> Result<(UploadHandle, Self), UploadError> {
         if !(Duration::from_millis(25)..=Duration::from_millis(1000)).contains(&config.flush_tick)
             || !(1..=4).contains(&config.max_in_flight)
         {
             return Err(UploadError::InvalidConfig);
         }
-        config.path(1)?;
+        config.path(partition.as_ref(), 1)?;
         let (sender, requests) = mpsc::channel(QUEUE_FRAMES);
+        let byte_budget = Arc::new(Semaphore::new(MAX_SEGMENT_BYTES));
         let stopped = Arc::new(Mutex::new(false));
         let handle = UploadHandle {
             sender,
-            byte_budget: Arc::new(Semaphore::new(MAX_SEGMENT_BYTES)),
+            byte_budget: Arc::clone(&byte_budget),
             stopped: Arc::clone(&stopped),
+            partition_id: partition.as_ref().map(ArchivePartition::frame_id),
         };
         let uploader = Self {
             env,
             config,
+            partition,
             requests,
+            byte_budget,
             stopped,
             running: JoinSet::new(),
             landed: BTreeMap::new(),
@@ -235,7 +307,30 @@ impl<E: Env> SegmentUploader<E> {
     /// Dropping every producer closes the queue and flushes its remaining work. Cancelling
     /// this future drops all outstanding receipts and aborts its upload tasks. A store
     /// operation already underway may still land a segment without a receipt.
-    pub async fn run(mut self) -> Result<(), UploadError> {
+    pub async fn run(self) -> Result<(), UploadError> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Drives uploads until `stop` completes, then cancels and joins outstanding upload tasks.
+    /// A store operation already underway may still land a segment without a receipt.
+    pub async fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), UploadError> {
+        let result = tokio::select! {
+            biased;
+            () = stop => Ok(()),
+            result = self.run_loop() => result,
+        };
+        self.close_queue();
+        self.running.shutdown().await;
+        result
+    }
+
+    fn close_queue(&mut self) {
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.requests.close();
+        self.byte_budget.close();
+    }
+
+    async fn run_loop(&mut self) -> Result<(), UploadError> {
         loop {
             if self.prepare()? {
                 continue;
@@ -307,7 +402,9 @@ impl<E: Env> SegmentUploader<E> {
         let Some(batch) = self.batch.take() else {
             return Ok(());
         };
-        let path = self.config.path(batch.header.sequence)?;
+        let path = self
+            .config
+            .path(self.partition.as_ref(), batch.header.sequence)?;
         self.last_allocated = batch.header.sequence;
         let segment = Arc::new(UploadedSegment {
             header: batch.header,
@@ -343,7 +440,7 @@ impl<E: Env> SegmentUploader<E> {
 
 impl<E: Env> Drop for SegmentUploader<E> {
     fn drop(&mut self) {
-        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.close_queue();
     }
 }
 

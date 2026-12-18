@@ -4,8 +4,8 @@ use strata_substrate::{Epoch, LogPosition, ObjectStore, StoreError};
 use thiserror::Error;
 
 use super::{
-    ArchiveError, MAX_SEGMENT_BYTES, Segment, SegmentFence, SegmentHeader, SegmentRun,
-    parse_partition_id, segment_path,
+    ArchiveError, ArchivePartition, MAX_SEGMENT_BYTES, Segment, SegmentFence, SegmentHeader,
+    SegmentRun, segment_path_in,
 };
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
@@ -20,7 +20,7 @@ pub enum ArchiveReadError {
     Coordination(#[from] CoordError),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("archive partition ID must contain 16 lowercase hexadecimal digits")]
+    #[error("archive partition ID is not a portable path component")]
     PartitionId,
 }
 
@@ -29,7 +29,7 @@ pub enum ArchiveReadError {
 pub struct ArchivedSegment {
     pub header: SegmentHeader,
     pub(super) generation: u64,
-    pub(super) partition_id: u64,
+    pub(super) partition: ArchivePartition,
     runs: Vec<SegmentRun>,
 }
 
@@ -64,7 +64,7 @@ pub enum ArchiveStep {
 pub struct ArchiveReader<'a, S> {
     store: &'a S,
     head: PartitionHead,
-    partition_id: u64,
+    partition: ArchivePartition,
     retention_class: RetentionClass,
     node_id: &'a str,
     node_epoch: u64,
@@ -84,14 +84,22 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         node_id: &'a str,
         node_epoch: u64,
     ) -> Result<Self, ArchiveReadError> {
-        let numeric_id = parse_partition_id(partition_id).ok_or(ArchiveReadError::PartitionId)?;
+        let partition =
+            ArchivePartition::parse(partition_id).ok_or(ArchiveReadError::PartitionId)?;
         let (head, _) = load_head(store, partition_id).await?;
-        segment_path(head.generation, retention_class, node_id, node_epoch, 1)?;
+        segment_path_in(
+            Some(&partition),
+            head.generation,
+            retention_class,
+            node_id,
+            node_epoch,
+            1,
+        )?;
         let history = OwnerHistoryCursor::new(&head)?;
         Ok(Self {
             store,
             head,
-            partition_id: numeric_id,
+            partition,
             retention_class,
             node_id,
             node_epoch,
@@ -110,7 +118,8 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         let Some(sequence) = self.sequence else {
             return Ok(ArchiveStep::Exhausted);
         };
-        let path = segment_path(
+        let path = segment_path_in(
+            Some(&self.partition),
             self.head.generation,
             self.retention_class,
             self.node_id,
@@ -146,12 +155,13 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         segment: Segment,
     ) -> Result<ArchivedSegment, ArchiveReadError> {
         let header = segment.header;
+        let frame_id = self.partition.frame_id();
         // Checkpoints strictly descend in epoch order. Reaching the oldest
         // matching upload epoch resolves every epoch needed for this slot.
         if let Some(oldest) = segment
             .runs()
             .iter()
-            .filter(|run| run.index().partition_id == self.partition_id)
+            .filter(|run| run.index().partition_id == frame_id)
             .map(|run| run.index().upload_epoch)
             .min()
         {
@@ -160,7 +170,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
 
         let mut runs = Vec::new();
         for run in segment.into_runs() {
-            if run.index().partition_id == self.partition_id
+            if run.index().partition_id == frame_id
                 && let Some(barrier) = self.barrier(run.index().upload_epoch)
             {
                 run.append_trusted(barrier, &mut runs)?;
@@ -169,7 +179,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         Ok(ArchivedSegment {
             header,
             generation: self.head.generation,
-            partition_id: self.partition_id,
+            partition: self.partition.clone(),
             runs,
         })
     }

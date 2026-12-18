@@ -13,7 +13,36 @@ use strata_substrate::{
 };
 use tokio::sync::{Notify, watch};
 
-use crate::runtime::spawn_liveness_task_with_interval;
+use crate::archive_runtime;
+use crate::config::dev_config;
+use crate::runtime::{RunningNode, spawn_liveness_task_with_interval};
+
+#[tokio::test]
+async fn archive_launch_and_shutdown_do_not_wait_for_owner_mutex() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
+    let node = RunningNode::start(config).await.expect("start full owner");
+    let ctx = node.context();
+    let store = ctx.owner_store().await.expect("activated owner store");
+    let mutation = store.lock().await;
+    let timeout = Duration::from_secs(2);
+
+    let task = tokio::time::timeout(timeout, archive_runtime::spawn(ctx))
+        .await
+        .expect("launch archive worker while a mutation holds the store")
+        .expect("archive worker handle");
+    tokio::time::timeout(timeout, node.shutdown())
+        .await
+        .expect("node shuts down while a mutation holds the store")
+        .expect("shutdown node");
+    tokio::time::timeout(timeout, task)
+        .await
+        .expect("join archive worker while a mutation holds the store")
+        .expect("archive worker exited cleanly");
+
+    drop(mutation);
+}
 
 struct StallingPutStore {
     inner: MemoryObjectStore,
