@@ -39,6 +39,18 @@ async fn reader(node: &RunningNode) -> ArchiveReader<'_, impl ObjectStore> {
 async fn live_staged_a5_publishes_each_mutation_after_its_shared_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let node = RunningNode::start(staged_config(dir.path())).await.unwrap();
+    let mut bootstrap = reader(&node).await;
+    let ArchiveStep::Segment(first) = bootstrap.next().await.unwrap() else {
+        panic!("the first barrier must land before startup returns")
+    };
+    let [run] = first.runs() else {
+        panic!("one activation run")
+    };
+    let frame = decode_stle(&run.frames().next().unwrap()).unwrap();
+    assert_eq!(frame.header.position, LogPosition(1));
+    assert_eq!(frame.header.kind, StleKind::Barrier);
+    assert_eq!(frame.header.flags, STLE_FLAG_STAGED_A5);
+    drop(bootstrap);
     let replicated = put_document(&node, "replicated").await;
     let mut client = StrataDataClient::connect(node.endpoint_uri())
         .await

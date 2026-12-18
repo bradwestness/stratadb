@@ -28,7 +28,7 @@ pub use self::status::{
     ERROR_DOMAIN, map_coord_error, map_doc_error, map_proto_error, map_repl_error,
 };
 
-use crate::archive_runtime::{ArchiveSource, durability::ArchiveDurability};
+use crate::archive_runtime::{ArchiveSource, BootstrapArchive, durability::ArchiveDurability};
 use crate::env::ServerEnv;
 use crate::protected_takeover::ProtectedStreams;
 
@@ -101,6 +101,7 @@ pub struct ServerContext {
     pub(crate) archive_durability: ArchiveDurability,
     pub(crate) require_degraded_archive: bool,
     pub(crate) staged_a5: Option<ProtectedStreams>,
+    pub(crate) bootstrap_archive: Option<BootstrapArchive>,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -140,6 +141,7 @@ impl ServerContext {
             archive_durability: ArchiveDurability::default(),
             require_degraded_archive: false,
             staged_a5: None,
+            bootstrap_archive: None,
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,

@@ -7,13 +7,87 @@ use strata_node::doc::{
 };
 use strata_node::repl::LogRecord;
 use strata_proto::v1::{self, key_value, strata_data_server::StrataData};
-use strata_substrate::{LogEntry, LogPosition};
+use strata_substrate::{LogEntry, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError};
 use tokio::time::Instant;
 use tonic::{Code, Request};
 
 use crate::grpc::data_service::StrataDataService;
 
 use super::*;
+
+#[tokio::test]
+async fn occupied_bootstrap_slot_prevents_first_a5_activation() {
+    use strata_node::coord::RetentionClass;
+    use strata_node::repl::degraded_segment_path;
+    use strata_substrate::Epoch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
+    cfg.network.staged_a5 = true;
+    cfg.network.protected_archive = Some(crate::ProtectedArchiveConfig {
+        generation: NonZeroU64::MIN,
+        retention_classes: BTreeSet::from([RetentionClass::Standard]),
+        historical: Vec::new(),
+    });
+    let (_, mut env) = boot_node(&cfg).unwrap().into_parts();
+    env.set_local_identity("node-a".into(), NonZeroU64::new(7).unwrap());
+    let replica = Arc::new(
+        ReplicaState::open("p0", env.log_device().unwrap())
+            .await
+            .unwrap(),
+    );
+    let (head, token) = ensure_partition_head(&env, "node-a", &cfg.network, &replica)
+        .await
+        .unwrap();
+    let occupied =
+        ObjectPath::parse("gen-1/segments/p0/standard/node-a/7/000000000001.stsg").unwrap();
+    env.primary_store()
+        .put(&occupied, Bytes::from_static(b"occupied"), PutMode::Create)
+        .await
+        .unwrap();
+    let mut ctx = ServerContext::new(
+        "node-a".into(),
+        "zone-a".into(),
+        "http://127.0.0.1:9000".into(),
+        "p0".into(),
+        "default".into(),
+        "default".into(),
+        Arc::new(env),
+        Some(Arc::clone(&replica)),
+    );
+    ctx.staged_a5 = TakeoverPolicy::configured(&cfg)
+        .unwrap()
+        .map(|policy| policy.streams().clone());
+    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+        .unwrap()
+        .unwrap();
+    let ctx = Arc::new(ctx);
+    let task = archive.spawn(&ctx);
+    let failed = activate_owner_store(&ctx, "node-a", head.clone(), token, replica, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        failed.downcast_ref::<DocError>(),
+        Some(DocError::Repl(ReplError::QuorumFailed {
+            position: LogPosition(1),
+            ..
+        }))
+    ));
+    assert!(ctx.owner_store().await.is_none());
+    let (current, _) = load_head(ctx.env.primary_store(), "p0").await.unwrap();
+    assert_eq!(current, head);
+    let barrier = LogPosition(1);
+    let legacy = degraded_segment_path("p0", Epoch(1), barrier, barrier).unwrap();
+    assert!(matches!(
+        ctx.env.primary_store().get(&legacy, None).await,
+        Err(StoreError::NotFound(_))
+    ));
+    ctx.trigger_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
 
 async fn activate_without_uploader(cfg: &ServerConfig, incarnation: u64) -> Arc<ServerContext> {
     let (_, mut env) = boot_node(cfg).unwrap().into_parts();

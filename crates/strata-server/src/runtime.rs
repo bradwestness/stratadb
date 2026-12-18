@@ -41,6 +41,7 @@ pub struct RunningNode {
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
     partition_task: Option<JoinHandle<()>>,
+    bootstrap_archive_task: Option<JoinHandle<()>>,
 }
 
 impl RunningNode {
@@ -129,11 +130,16 @@ impl RunningNode {
         if cfg.network.staged_a5 {
             ctx.staged_a5 = takeover.as_ref().map(TakeoverPolicy::streams).cloned();
         }
+        let bootstrap_archive = archive_runtime::prepare_bootstrap(
+            &mut ctx,
+            partition_head.as_ref().map(|(head, _)| head),
+        )?;
         let ctx = Arc::new(ctx);
 
         let liveness_task =
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
         let server_task = spawn_grpc_server(listener, &ctx, ctx.subscribe_shutdown());
+        let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let mut running = Self {
             local_addr,
@@ -141,6 +147,7 @@ impl RunningNode {
             server_task: Some(server_task),
             liveness_task: Some(liveness_task),
             partition_task: None,
+            bootstrap_archive_task,
         };
 
         let group_depth = cfg.network.group_depth;
@@ -199,6 +206,9 @@ impl RunningNode {
         if let Some(task) = self.partition_task.take() {
             let _ = task.await;
         }
+        if let Some(task) = self.bootstrap_archive_task.take() {
+            let _ = task.await;
+        }
         let server_res = if let Some(mut task) = self.server_task.take() {
             if let Ok(join_res) =
                 tokio::time::timeout(GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT, &mut task).await
@@ -241,6 +251,9 @@ impl Drop for RunningNode {
             task.abort();
         }
         if let Some(task) = self.partition_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.bootstrap_archive_task.take() {
             task.abort();
         }
         if let Some(task) = self.server_task.take() {
@@ -336,6 +349,11 @@ pub(crate) async fn install_owner_store(
     group_depth: Option<usize>,
 ) -> Result<()> {
     archive_runtime::validate_staged_scope(ctx, owner.head())?;
+    let owner = if let Some(bootstrap) = &ctx.bootstrap_archive {
+        owner.with_staged_archive(bootstrap.queue())
+    } else {
+        owner
+    };
     let doc_cfg = DocStoreConfig {
         group_depth,
         ..DocStoreConfig::default()
@@ -343,13 +361,7 @@ pub(crate) async fn install_owner_store(
     let store = PartitionDocumentStore::open_and_activate(owner, ctx.env.as_ref(), doc_cfg)
         .await
         .context("activate owner partition document store")?;
-    let (store, source) = if ctx.staged_a5.is_some() {
-        let (store, source) = Box::pin(archive_runtime::ArchiveSource::staged(ctx, store)).await?;
-        (store, Some(source))
-    } else {
-        let source = archive_runtime::ArchiveSource::new(&store);
-        (store, source)
-    };
+    let (store, source) = Box::pin(archive_runtime::source_for_owner(ctx, store)).await?;
     if ctx.require_degraded_archive {
         ctx.archive_durability
             .record_recovered_a5(store.owner().head(), store.last_mutation_position());
