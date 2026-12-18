@@ -51,17 +51,44 @@ pub struct OwnerHistoryEntry {
     pub node_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_position: Option<LogPosition>,
+    /// For an activated A5 owner, the highest uploaded position published before acknowledgement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_position: Option<LogPosition>,
+    /// The head advanced past this epoch while it was still unactivated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
 }
 
 impl OwnerHistoryEntry {
-    pub(super) fn allows_activation(&self, proposed: &Self) -> bool {
+    /// Returns whether a successor recorded that this epoch never activated.
+    #[must_use]
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
+    }
+
+    pub(super) fn mark_abandoned(&mut self) {
+        if self.first_position.is_none() && self.last_position.is_none() {
+            self.abandoned = true;
+        }
+    }
+
+    pub(super) fn allows_activation(&self, proposed: &Self, degraded: bool) -> bool {
         self.node_id == proposed.node_id
             && self.first_position.is_none()
             && proposed.first_position.is_some()
-            && self.last_position == proposed.last_position
+            && (self.last_position == proposed.last_position
+                || (degraded && proposed.last_position == proposed.first_position))
+            && self.abandoned == proposed.abandoned
             && (self.node_epoch == proposed.node_epoch || proposed.node_epoch != 0)
+    }
+
+    pub(super) fn allows_a5_acknowledgement(&self, proposed: &Self) -> bool {
+        if self.first_position.is_none() || proposed.last_position <= self.last_position {
+            return false;
+        }
+        let mut acknowledged = self.clone();
+        acknowledged.last_position = proposed.last_position;
+        proposed == &acknowledged
     }
 
     /// Checks that this activated epoch belongs to the uploader's node incarnation.
@@ -82,6 +109,7 @@ impl OwnerHistoryEntry {
             node_epoch: 0,
             first_position: None,
             last_position: None,
+            abandoned: false,
         }
     }
 
@@ -98,6 +126,7 @@ impl OwnerHistoryEntry {
             node_epoch,
             first_position: None,
             last_position: None,
+            abandoned: false,
         }
     }
 
@@ -110,6 +139,11 @@ impl OwnerHistoryEntry {
             )));
         }
         validate_segment_id(&self.node_id)?;
+        if self.abandoned && (self.first_position.is_some() || self.last_position.is_some()) {
+            return Err(CoordError::Codec(
+                "abandoned owner history cannot record log positions".into(),
+            ));
+        }
         if self.first_position == Some(LogPosition(0)) {
             return Err(CoordError::Codec(
                 "owner_history first_position must be >= 1".to_owned(),

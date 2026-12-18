@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Fenced journal restore verifies every selected archive stream before rebuilding a replica in bounded batches. It checks the latest activation, prior quorum, durable A5 watermarks, and live degraded uploads before staging the successor's barrier. In-memory restore accepts a suffix of up to 65,536 entries and 64 MiB of estimated wire bytes. Takeover can record explicit abandonment after eligible readers and writers support it. Ordinary transitions preserve the legacy wire format.
+- Degraded owners publish their A5 watermark in the existing owner-history position field before acknowledging writes. Ownership changes preserve the pending floor until a later activation barrier. Fenced restore requires a durable watermark from the previous activation.
 - Fenced journal replay recovers entries through the original fence even when later slots lack catalog entries. Completion requires the original fence and an unchanged partition head in the store pinned for the takeover CAS. Staged entries retain only their own payloads.
 - Archive fencing places an immutable tombstone at the first physical gap of a deposed uploader's stream when the takeover caller can verify continuous protection against slot deletion and replacement. It reconciles conditional-create races and ambiguous responses at the same slot before returning a durable fence.
 - The archive recovery cursor traverses discovered catalogs across prior activated owner incarnations. It keeps an entry pending until the caller accepts it, so a rejected stream leaves the verified journal position intact. Live restart uses the cursor to compare entries against the locally committed journal.
@@ -50,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Project site (`site/` — skeuomorphic mountaineering gear, topographic field atlas, and multi-layer parallax descent through Earth's geological strata), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
 
 ### Fixed
+- Successive unactivated takeovers preserve the highest recorded A5 watermark, including when the fenced survivor changes. Fenced restore can replay separate journal ranges from the same sealed uploader stream.
 - Archive catalog publication skips corrupt occupied minutes. Discovery skips GCS objects whose transcoding prevents bounded reads, and cloud listing ignores oversized error bodies and XML-unsafe foreign keys.
 - Cloud archive catalog discovery advances past listing pages that contain unsupported object names or directory prefixes.
 - Archive uploader shutdown publishes completed segment uploads and retries readback of canceled creates within a bounded window. Catalog publication rolls over during stalled segment reads and preserves in-flight reads and writes during bounded shutdown.

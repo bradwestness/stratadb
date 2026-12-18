@@ -17,6 +17,8 @@ mod activation;
 mod fenced;
 #[path = "archive_replay/recovery.rs"]
 mod recovery;
+#[path = "archive_replay/restore.rs"]
+mod restore;
 
 const GENERATION: u64 = 3;
 const NODE: &str = "node-a";
@@ -33,7 +35,16 @@ fn initial_head() -> PartitionHead {
         1,
         OwnerHistoryEntry::with_node_epoch(Epoch(1), NODE, NODE_EPOCH),
     );
-    head.next_activate_at(2, Some(LogPosition(1))).unwrap()
+    activate_a5(&head, 2, LogPosition(1))
+}
+
+fn activate_a5(head: &PartitionHead, nonce: u64, barrier: LogPosition) -> PartitionHead {
+    let mut head = head.next_activate_at(nonce, Some(barrier)).unwrap();
+    head.owner_history
+        .get_mut(&head.epoch.0)
+        .unwrap()
+        .last_position = Some(barrier);
+    head
 }
 
 async fn store() -> MemoryObjectStore {

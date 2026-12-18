@@ -94,7 +94,7 @@ impl PartitionOwner {
             let pre = verify_degraded_authority(env, &self.head, &self.node_id, end_pos).await;
             self.map_fenced(pre)?;
             self.append_local_as_owner(log, prev, &entries).await?;
-            self.upload_and_verify_degraded(env, end_pos).await?;
+            self.upload_and_acknowledge_degraded(env, end_pos).await?;
             self.commit_index = self.commit_index.max(end_pos);
             self.degraded_committed_uploaded_pos = self
                 .degraded_committed_uploaded_pos
@@ -158,7 +158,7 @@ impl PartitionOwner {
         if self.head.degraded {
             let pre = verify_degraded_authority(env, &self.head, &self.node_id, local_tip).await;
             self.map_fenced(pre)?;
-            self.upload_and_verify_degraded(env, local_tip).await?;
+            self.upload_and_acknowledge_degraded(env, local_tip).await?;
             self.commit_index = self.commit_index.max(local_tip);
             self.degraded_committed_uploaded_pos = self
                 .degraded_committed_uploaded_pos

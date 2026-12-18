@@ -235,7 +235,7 @@ impl PartitionOwner {
         self.append_local_as_owner(log, prev, &entries).await?;
 
         if self.head.degraded {
-            self.upload_and_verify_degraded(env, end_pos).await?;
+            self.upload_and_acknowledge_degraded(env, end_pos).await?;
         } else {
             let peers = self.peer_ids();
             self.replicate_all_peers(env, &peers, end_pos).await?;
@@ -305,7 +305,16 @@ impl PartitionOwner {
 
         let local_tip = self.local_replica.last_point().await.position;
         if self.head.degraded {
-            self.upload_and_verify_degraded(env, local_tip).await?;
+            if self
+                .head
+                .acknowledged_a5_position()
+                .is_some_and(|pos| pos > local_tip)
+            {
+                return Err(ReplError::InvalidRequest(
+                    "local log ends before the acknowledged A5 watermark".into(),
+                ));
+            }
+            self.upload_and_acknowledge_degraded(env, local_tip).await?;
         } else {
             self.replicate_all_peers(env, &peers, local_tip).await?;
         }

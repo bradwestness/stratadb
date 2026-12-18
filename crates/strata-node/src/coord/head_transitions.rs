@@ -1,7 +1,7 @@
 //! Pure state-transition methods for [`PartitionHead`]: activation, RF shrink,
 //! takeover, learner registration/removal, and promotion regrow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use strata_substrate::{Epoch, LogPosition};
@@ -33,7 +33,7 @@ impl PartitionHead {
         write_nonce: u64,
         barrier_pos: Option<LogPosition>,
     ) -> Result<Self, CoordError> {
-        self.next_activate_with_node_epoch(write_nonce, barrier_pos, None)
+        self.activate(write_nonce, barrier_pos, None, false)
     }
 
     pub(crate) fn next_activate_with_node_epoch(
@@ -41,6 +41,16 @@ impl PartitionHead {
         write_nonce: u64,
         barrier_pos: Option<LogPosition>,
         node_epoch: Option<NonZeroU64>,
+    ) -> Result<Self, CoordError> {
+        self.activate(write_nonce, barrier_pos, node_epoch, self.degraded)
+    }
+
+    fn activate(
+        &self,
+        write_nonce: u64,
+        barrier_pos: Option<LogPosition>,
+        node_epoch: Option<NonZeroU64>,
+        track_a5: bool,
     ) -> Result<Self, CoordError> {
         self.require_active_state()?;
         if self.activated {
@@ -58,6 +68,9 @@ impl PartitionHead {
             && let Some(entry) = next.owner_history.get_mut(&next.epoch.0)
         {
             entry.first_position = Some(pos);
+            if track_a5 {
+                entry.last_position = Some(pos);
+            }
             if let Some(node_epoch) = node_epoch {
                 entry.node_epoch = node_epoch.get();
                 next.owner_node_epoch = node_epoch.get();
@@ -85,14 +98,9 @@ impl PartitionHead {
         next.write_nonce = write_nonce;
         next.owner_node_epoch = node_epoch.get();
         next.activated = false;
-        next.archive_fence = None;
+        next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(
-            &mut next.owner_history,
-            next.epoch,
-            &next.owner,
-            next.owner_node_epoch,
-        );
+        Self::record_successor(&mut next);
         next.validate()?;
         Ok(next)
     }
@@ -147,14 +155,9 @@ impl PartitionHead {
         next.fresh_members.clear();
         next.degraded = next.tier_profile == TierProfile::Full;
         next.activated = false;
-        next.archive_fence = None;
+        next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(
-            &mut next.owner_history,
-            next_epoch,
-            &next.owner,
-            next.owner_node_epoch,
-        );
+        Self::record_successor(&mut next);
         next.validate()?;
         Ok(next)
     }
@@ -185,12 +188,16 @@ impl PartitionHead {
         new_owner: impl Into<String>,
         owner_node_epoch: u64,
         write_nonce: u64,
-        archive_fence: Option<ArchiveFenceRef>,
+        mut archive_fence: Option<ArchiveFenceRef>,
     ) -> Result<Self, CoordError> {
         self.require_active_state()?;
         let new_owner = new_owner.into();
         validate_segment_id(&new_owner)?;
         validate_takeover_fence(self, archive_fence.as_ref())?;
+        let carried_fence = self.carry_archive_fence()?;
+        if let (Some(fence), Some(carried)) = (&mut archive_fence, &carried_fence) {
+            fence.next_seq = fence.next_seq.max(carried.next_seq);
+        }
         let next_epoch = next_epoch(self.epoch)?;
         let mut next = self.clone();
         next.epoch = next_epoch;
@@ -208,16 +215,77 @@ impl PartitionHead {
         next.fresh_members.clear();
         next.degraded = next.tier_profile == TierProfile::Full;
         next.activated = false;
-        next.archive_fence = archive_fence;
+        next.archive_fence = archive_fence.or(carried_fence);
         next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(
-            &mut next.owner_history,
-            next_epoch,
-            &next.owner,
-            next.owner_node_epoch,
-        );
+        Self::record_successor(&mut next);
         next.validate()?;
         Ok(next)
+    }
+
+    pub(crate) fn pending_archive_next_seq(&self) -> u64 {
+        // The A5 watermark is a partition log position. An unactivated claim
+        // can change the fence's survivor identity without satisfying that floor.
+        self.archive_fence
+            .as_ref()
+            .filter(|_| !self.activated && self.tier_profile == TierProfile::Full)
+            .map_or(0, |fence| fence.next_seq)
+    }
+
+    pub(crate) fn acknowledged_a5_position(&self) -> Option<LogPosition> {
+        if self.tier_profile != TierProfile::Full || !self.degraded || !self.activated {
+            return None;
+        }
+        let entry = self.owner_history.get(&self.epoch.0)?;
+        entry.first_position.and(entry.last_position)
+    }
+
+    pub(super) fn carry_archive_fence(&self) -> Result<Option<ArchiveFenceRef>, CoordError> {
+        if let Some(position) = self.acknowledged_a5_position() {
+            let next_seq = position.0.checked_add(1).ok_or_else(|| {
+                CoordError::InvalidTransition("A5 archive watermark overflow".into())
+            })?;
+            return Ok(Some(ArchiveFenceRef {
+                survivor_node: self.owner.clone(),
+                next_seq,
+            }));
+        }
+        Ok(self
+            .archive_fence
+            .as_ref()
+            .filter(|_| self.pending_archive_next_seq() > 1)
+            .cloned())
+    }
+
+    pub(crate) fn next_acknowledge_a5(
+        &self,
+        write_nonce: u64,
+        position: LogPosition,
+    ) -> Result<Self, CoordError> {
+        self.require_active_state()?;
+        if self.tier_profile != TierProfile::Full || !self.degraded || !self.activated {
+            return Err(CoordError::InvalidTransition(
+                "A5 acknowledgement requires an activated full-profile RF-1 owner".into(),
+            ));
+        }
+        let mut next = self.clone();
+        next.revision = next_revision(self.revision)?;
+        next.write_nonce = write_nonce;
+        let entry = next
+            .owner_history
+            .get_mut(&next.epoch.0)
+            .ok_or_else(|| CoordError::InvalidTransition("missing A5 owner history".into()))?;
+        entry.last_position = Some(position);
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub(crate) fn require_archive_barrier(&self, position: LogPosition) -> Result<(), CoordError> {
+        if position.0 < self.pending_archive_next_seq().max(1) {
+            return Err(CoordError::InvalidTransition(
+                "activation barrier must follow the pending A5 archive watermark".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns a same-epoch transition registering `learner` for catch-up before promotion.
@@ -312,16 +380,50 @@ impl PartitionHead {
         next.replicas.insert(learner.to_owned());
         next.degraded = next.tier_profile == TierProfile::Full && next.replicas.len() < 2;
         next.activated = false;
-        next.archive_fence = None;
+        next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        record_owner_history(
-            &mut next.owner_history,
-            next_epoch,
-            &next.owner,
-            next.owner_node_epoch,
-        );
+        Self::record_successor(&mut next);
         next.validate()?;
         Ok(next)
+    }
+
+    /// Records that this unactivated epoch was superseded. Use only after all
+    /// eligible nodes support abandonment in checkpointed owner history.
+    /// The head CAS still checks that the predecessor version remains current.
+    pub fn record_abandoned_predecessor(&self, successor: &mut Self) -> Result<(), CoordError> {
+        if self.activated
+            || successor.partition_id != self.partition_id
+            || successor.generation != self.generation
+            || successor.epoch != next_epoch(self.epoch)?
+            || successor.activated
+        {
+            return Err(CoordError::InvalidTransition(
+                "abandonment requires an unactivated predecessor and its successor".into(),
+            ));
+        }
+        let entry = successor
+            .owner_history
+            .get_mut(&self.epoch.0)
+            .ok_or_else(|| {
+                CoordError::InvalidTransition("successor is missing its predecessor history".into())
+            })?;
+        entry.mark_abandoned();
+        if !entry.is_abandoned() {
+            return Err(CoordError::InvalidTransition(
+                "abandoned predecessor has recorded log positions".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_successor(next: &mut Self) {
+        next.owner_history.insert(
+            next.epoch.0,
+            OwnerHistoryEntry::with_node_epoch(next.epoch, &next.owner, next.owner_node_epoch),
+        );
+        while next.owner_history.len() > MAX_OWNER_HISTORY {
+            next.owner_history.pop_first();
+        }
     }
 }
 
@@ -386,23 +488,5 @@ fn cap_standby(standby: &mut BTreeSet<String>, just_removed: &BTreeSet<String>, 
             break;
         };
         standby.remove(&victim);
-    }
-}
-
-fn record_owner_history(
-    history: &mut BTreeMap<u64, OwnerHistoryEntry>,
-    epoch: Epoch,
-    owner: &str,
-    node_epoch: u64,
-) {
-    history.insert(
-        epoch.0,
-        OwnerHistoryEntry::with_node_epoch(epoch, owner, node_epoch),
-    );
-    while history.len() > MAX_OWNER_HISTORY {
-        let Some(&oldest) = history.keys().next() else {
-            break;
-        };
-        history.remove(&oldest);
     }
 }

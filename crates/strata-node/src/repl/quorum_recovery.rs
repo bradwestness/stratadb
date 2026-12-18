@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rand::RngCore;
-use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPosition, VersionToken};
+use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, VersionToken};
 
 use crate::coord::{
     CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
@@ -255,15 +255,27 @@ pub(crate) async fn ensure_epoch_barrier<L: LogDevice>(
         && LogRecord::decode(&last.payload)
             .is_ok_and(|rec| rec == LogRecord::Barrier { epoch: head.epoch })
     {
+        head.require_archive_barrier(last.position)?;
         return Ok(last.position);
     }
     let prev = local_replica.last_point().await;
+    append_epoch_barrier(log, head, local_replica, prev).await
+}
+
+/// Appends the activation barrier immediately after a verified journal point.
+pub(super) async fn append_epoch_barrier<L: LogDevice>(
+    log: &L,
+    head: &PartitionHead,
+    local_replica: &ReplicaState,
+    prev: LogPoint,
+) -> Result<LogPosition, ReplError> {
     let barrier_pos = LogPosition(
         prev.position
             .0
             .checked_add(1)
             .ok_or_else(|| ReplError::InvalidRequest("log position overflow".to_owned()))?,
     );
+    head.require_archive_barrier(barrier_pos)?;
     let barrier_entry = LogEntry {
         position: barrier_pos,
         epoch: head.epoch,

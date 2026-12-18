@@ -133,6 +133,43 @@ fn validate_head_transition(
             "a successor epoch must start unactivated".into(),
         ));
     }
+    if next.epoch == current.epoch && current.activated && !next.activated {
+        return Err(CoordError::InvalidTransition(
+            "an activated epoch cannot become unactivated".into(),
+        ));
+    }
+    validate_pending_archive_watermark(current, next)
+}
+
+fn validate_pending_archive_watermark(
+    current: &PartitionHead,
+    next: &PartitionHead,
+) -> Result<(), CoordError> {
+    if !current.activated && next.activated && current.pending_archive_next_seq() > 1 {
+        let barrier = next
+            .owner_history
+            .get(&next.epoch.0)
+            .and_then(|entry| entry.first_position)
+            .ok_or_else(|| {
+                CoordError::InvalidTransition(
+                    "activation must record its barrier for the pending A5 archive watermark"
+                        .into(),
+                )
+            })?;
+        return current.require_archive_barrier(barrier);
+    }
+    let required = if next.epoch > current.epoch {
+        current
+            .carry_archive_fence()?
+            .map_or(1, |fence| fence.next_seq)
+    } else {
+        current.pending_archive_next_seq()
+    };
+    if !next.activated && next.pending_archive_next_seq().max(1) < required {
+        return Err(CoordError::InvalidTransition(
+            "an unactivated successor must preserve the pending A5 archive watermark".into(),
+        ));
+    }
     Ok(())
 }
 
