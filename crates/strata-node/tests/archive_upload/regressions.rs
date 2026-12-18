@@ -54,10 +54,47 @@ async fn malformed_journal_write_cannot_queue_or_land() {
     assert_eq!(segment.runs()[0].index().last_pos, header.position);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_publishes_a_completed_upload_before_closing_the_watch() {
+    let (env, mut events) = setup(Behavior::Normal);
+    let (handle, uploader) = SegmentUploader::new(env, config(1)).unwrap();
+    let mut landed = uploader.subscribe_landed();
+    let receipt = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    drop(handle); // Flush the batch without waiting for the clock.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let worker = uploader.run_until(async {
+        stopped.await.unwrap();
+    });
+    tokio::pin!(worker);
+    poll_fn(|cx| {
+        assert!(worker.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    // On this current-thread runtime the upload task returns after sending Land,
+    // before the test resumes. The worker is still unpolled and cannot join it.
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+    assert_eq!(next_event(&mut events).await, Event::Land(slot(1)));
+    assert_eq!(landed.borrow().sequence, 0);
+    stop.send(()).unwrap();
+    bounded(worker).await.unwrap();
+
+    bounded(landed.changed())
+        .await
+        .expect("the final landed prefix includes the completed upload");
+    let prefix = *landed.borrow_and_update();
+    assert_eq!(prefix.sequence, 1);
+    assert_eq!(prefix.upload_epoch, Epoch(7));
+    assert!(bounded(landed.changed()).await.is_err());
+    assert_eq!(bounded(receipt.wait()).await.unwrap().path, slot(1));
+}
+
 #[tokio::test]
-async fn shutdown_joins_a_blocked_upload_and_stops_its_receipt() {
-    let (env, mut events) = setup(Behavior::HoldFirst);
+async fn shutdown_reconciles_a_durable_segment_with_its_put_response_still_pending() {
+    let (env, mut events) = setup(Behavior::HoldFirstResponse);
     let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let mut landed = uploader.subscribe_landed();
     let receipt = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
     drop(handle);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -66,7 +103,96 @@ async fn shutdown_joins_a_blocked_upload_and_stops_its_receipt() {
     }));
 
     assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+    assert_eq!(next_event(&mut events).await, Event::Land(slot(1)));
+    assert_eq!(landed.borrow().sequence, 0);
     stop.send(()).unwrap();
+    bounded(worker).await.unwrap().unwrap();
+
+    bounded(landed.changed()).await.unwrap();
+    let prefix = *landed.borrow_and_update();
+    assert_eq!(prefix.sequence, 1);
+    assert_eq!(prefix.upload_epoch, Epoch(7));
+    assert!(bounded(landed.changed()).await.is_err());
+    assert_eq!(bounded(receipt.wait()).await.unwrap().path, slot(1));
+    assert_eq!(env.store.attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shutdown_retries_readback_when_canceled_create_has_yet_to_commit() {
+    let (env, mut events) = setup(Behavior::CommitAfterCancellation);
+    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let mut landed = uploader.subscribe_landed();
+    let receipt = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    drop(handle);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(uploader.run_until(async {
+        stopped.await.unwrap();
+    }));
+
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+    let Event::Accepted(path, bytes) = next_event(&mut events).await else {
+        panic!("store did not accept the create");
+    };
+    stop.send(()).unwrap();
+    assert_eq!(next_event(&mut events).await, Event::Missing(path.clone()));
+    assert_eq!(landed.borrow().sequence, 0);
+    // The accepted request commits independently after its caller was canceled.
+    env.store
+        .inner
+        .put(&path, bytes, PutMode::Create)
+        .await
+        .unwrap();
+    env.clock.clock.advance(TICK);
+
+    bounded(worker).await.unwrap().unwrap();
+    bounded(landed.changed()).await.unwrap();
+    let prefix = *landed.borrow_and_update();
+    assert_eq!(prefix.sequence, 1);
+    assert_eq!(prefix.upload_epoch, Epoch(7));
+    assert!(bounded(landed.changed()).await.is_err());
+    assert_eq!(bounded(receipt.wait()).await.unwrap().path, path);
+    assert_eq!(env.store.attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shutdown_bounds_unavailable_readback_without_publishing_a_receipt() {
+    let (env, mut events) = setup(Behavior::VisibleButUnconfirmed);
+    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let mut landed = uploader.subscribe_landed();
+    let receipt = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(uploader.run_until(async {
+        stopped.await.unwrap();
+    }));
+
+    advance_after_sleep(&env.clock, TICK).await;
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+    assert_eq!(next_event(&mut events).await, Event::Land(slot(1)));
+    bounded(env.clock.sleeping.notified()).await;
+    stop.send(()).unwrap();
+
+    advance_after_sleep(&env.clock, Duration::from_secs(1)).await;
+    bounded(worker).await.unwrap().unwrap();
+    assert!(bounded(landed.changed()).await.is_err());
+    assert_eq!(landed.borrow().sequence, 0);
+    assert!(matches!(receipt.wait().await, Err(UploadError::Stopped)));
+}
+
+#[tokio::test]
+async fn shutdown_joins_a_blocked_upload_and_stops_its_receipt() {
+    let (env, mut events) = setup(Behavior::HoldFirst);
+    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let receipt = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(uploader.run_until(async {
+        stopped.await.unwrap();
+    }));
+
+    advance_after_sleep(&env.clock, TICK).await;
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+    drop(handle);
+    stop.send(()).unwrap();
+    advance_after_sleep(&env.clock, Duration::from_millis(250)).await;
     bounded(worker).await.unwrap().unwrap();
     assert_eq!(
         Arc::strong_count(&env),
@@ -120,6 +246,54 @@ async fn saturated_clock_stops_create_and_readback_retries() {
         assert_eq!(env.store.attempts.load(Ordering::SeqCst), 1);
         assert!(matches!(receipt.wait().await, Err(UploadError::Stopped)));
     }
+}
+
+struct TrackedFrameOwner {
+    backing: Vec<u8>,
+    released: Arc<AtomicBool>,
+}
+
+impl AsRef<[u8]> for TrackedFrameOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.backing
+    }
+}
+
+impl Drop for TrackedFrameOwner {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn queued_slice_releases_large_backing_with_upload_slot_stalled() {
+    let (env, mut events) = setup(Behavior::HoldFirst);
+    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let worker = tokio::spawn(uploader.run());
+    let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    advance_after_sleep(&env.clock, TICK).await;
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+
+    let exact = frame(1, 2);
+    let released = Arc::new(AtomicBool::new(false));
+    let mut backing = vec![0; MAX_SEGMENT_BYTES];
+    backing[..exact.len()].copy_from_slice(&exact);
+    let slice = Bytes::from_owner(TrackedFrameOwner {
+        backing,
+        released: Arc::clone(&released),
+    })
+    .slice(..exact.len());
+    let second = handle.try_queue(Epoch(7), slice).unwrap();
+    assert!(released.load(Ordering::SeqCst));
+
+    env.store.first_gate.add_permits(1);
+    drop(handle);
+    assert_eq!(bounded(first.wait()).await.unwrap().path, slot(1));
+    assert_eq!(bounded(second.wait()).await.unwrap().path, slot(2));
+    let stored = env.store.get(&slot(2), None).await.unwrap();
+    let segment = Segment::decode(&stored.bytes).unwrap();
+    assert_eq!(segment.runs()[0].frames().next().unwrap(), exact);
+    bounded(worker).await.unwrap().unwrap();
 }
 
 struct PausedFrameOwner {

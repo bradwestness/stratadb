@@ -10,15 +10,30 @@ use strata_substrate::memory::{ManualClock, MemoryLogDevice, MemoryObjectStore, 
 use super::*;
 use crate::{RunningNode, dev_config};
 
-#[derive(Default)]
-struct ArchiveEnv {
-    store: MemoryObjectStore,
+pub(super) struct ArchiveEnv<S = MemoryObjectStore> {
+    store: S,
     clock: ManualClock,
     transport: NoopTransport,
 }
 
-impl Env for ArchiveEnv {
-    type PrimaryStore = MemoryObjectStore;
+impl Default for ArchiveEnv {
+    fn default() -> Self {
+        Self::with_store(MemoryObjectStore::default())
+    }
+}
+
+impl<S> ArchiveEnv<S> {
+    pub(super) fn with_store(store: S) -> Self {
+        Self {
+            store,
+            clock: ManualClock::default(),
+            transport: NoopTransport,
+        }
+    }
+}
+
+impl<S: ObjectStore + 'static> Env for ArchiveEnv<S> {
+    type PrimaryStore = S;
     type Log = MemoryLogDevice;
     type PeerTransport = NoopTransport;
     type EnvClock = ManualClock;

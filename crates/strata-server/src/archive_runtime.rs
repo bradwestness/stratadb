@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+mod catalogs;
 #[cfg(test)]
 mod tests;
 
@@ -73,6 +74,7 @@ async fn run_archive(ctx: &ServerContext, config: UploaderConfig, partition: Arc
         };
     let mut upload_stop = ctx.subscribe_shutdown();
     let mut source_stop = ctx.subscribe_shutdown();
+    let catalog_rx = uploader.subscribe_landed();
     let mut cursor = ArchiveCursor::default();
     let source = async {
         let result = tokio::select! {
@@ -81,13 +83,15 @@ async fn run_archive(ctx: &ServerContext, config: UploaderConfig, partition: Arc
             result = cursor.run(ctx, &config, frame_id, &handle) => result,
         };
         drop(handle);
+        drop(cursor);
         if let Err(err) = result {
             tracing::error!(%err, partition = %ctx.partition_id, "archive journal source stopped");
         }
     };
-    let ((), result) = tokio::join!(
+    let ((), result, ()) = tokio::join!(
         source,
-        uploader.run_until(wait_for_shutdown(&mut upload_stop))
+        uploader.run_until(wait_for_shutdown(&mut upload_stop)),
+        catalogs::run(ctx, &config, catalog_rx),
     );
     if let Err(err) = result {
         tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");

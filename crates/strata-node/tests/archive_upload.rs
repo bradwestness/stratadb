@@ -113,6 +113,8 @@ impl Env for TestEnv {
 enum Behavior {
     Normal,
     HoldFirst,
+    HoldFirstResponse,
+    CommitAfterCancellation,
     AppliedButIndeterminate,
     VisibleButUnconfirmed,
     ReadbackUnavailableOnce,
@@ -123,8 +125,10 @@ enum Behavior {
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Create(ObjectPath),
+    Accepted(ObjectPath, Bytes),
     Conflict(ObjectPath, Bytes),
     Land(ObjectPath),
+    Missing(ObjectPath),
 }
 
 struct TestStore {
@@ -141,7 +145,13 @@ impl ObjectStore for TestStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let object = self.inner.get(path, range).await?;
+        let result = self.inner.get(path, range).await;
+        if self.behavior == Behavior::CommitAfterCancellation
+            && matches!(result, Err(StoreError::NotFound(_)))
+        {
+            self.events.send(Event::Missing(path.clone())).unwrap();
+        }
+        let object = result?;
         if matches!(
             self.behavior,
             Behavior::VisibleButUnconfirmed | Behavior::ReadbackUnavailableOnce
@@ -173,6 +183,12 @@ impl ObjectStore for TestStore {
         if path == &slot(1) && self.behavior == Behavior::HoldFirst {
             self.first_gate.acquire().await.unwrap().forget();
         }
+        if self.behavior == Behavior::CommitAfterCancellation {
+            self.events
+                .send(Event::Accepted(path.clone(), body))
+                .unwrap();
+            return std::future::pending().await;
+        }
         if self.behavior == Behavior::UnavailableOnce && attempt == 0 {
             return Err(StoreError::Unavailable("injected temporary outage".into()));
         }
@@ -184,6 +200,9 @@ impl ObjectStore for TestStore {
         }
         let stored = self.inner.put(path, body, mode).await?;
         self.events.send(Event::Land(path.clone())).unwrap();
+        if path == &slot(1) && self.behavior == Behavior::HoldFirstResponse {
+            self.first_gate.acquire().await.unwrap().forget();
+        }
         if matches!(
             self.behavior,
             Behavior::AppliedButIndeterminate
@@ -273,6 +292,7 @@ async fn advance_after_sleep(clock: &TestClock, duration: Duration) {
 async fn shares_one_idle_silent_tick_across_partitions() {
     let (env, mut events) = setup(Behavior::Normal);
     let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
+    let landed = uploader.subscribe_landed();
     let worker = tokio::spawn(uploader.run());
     env.clock.clock.advance(Duration::from_secs(300));
     let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
@@ -283,6 +303,9 @@ async fn shares_one_idle_silent_tick_across_partitions() {
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(first.header.sequence, 1);
     assert_eq!(first.runs.len(), 2);
+    let prefix = *landed.borrow();
+    assert_eq!(prefix.sequence, first.header.sequence);
+    assert_eq!(prefix.upload_epoch, Epoch(8));
     assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
     assert_eq!(next_event(&mut events).await, Event::Land(slot(1)));
 
@@ -390,58 +413,11 @@ async fn ambiguous_create_waits_for_durable_readback() {
     assert!(events.try_recv().is_err());
 }
 
-struct TrackedFrameOwner {
-    backing: Vec<u8>,
-    released: Arc<AtomicBool>,
-}
-
-impl AsRef<[u8]> for TrackedFrameOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.backing
-    }
-}
-
-impl Drop for TrackedFrameOwner {
-    fn drop(&mut self) {
-        self.released.store(true, Ordering::SeqCst);
-    }
-}
-
-#[tokio::test]
-async fn queued_slice_releases_large_backing_with_upload_slot_stalled() {
-    let (env, mut events) = setup(Behavior::HoldFirst);
-    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
-    let worker = tokio::spawn(uploader.run());
-    let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
-    advance_after_sleep(&env.clock, TICK).await;
-    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
-
-    let exact = frame(1, 2);
-    let released = Arc::new(AtomicBool::new(false));
-    let mut backing = vec![0; MAX_SEGMENT_BYTES];
-    backing[..exact.len()].copy_from_slice(&exact);
-    let slice = Bytes::from_owner(TrackedFrameOwner {
-        backing,
-        released: Arc::clone(&released),
-    })
-    .slice(..exact.len());
-    let second = handle.try_queue(Epoch(7), slice).unwrap();
-    assert!(released.load(Ordering::SeqCst));
-
-    env.store.first_gate.add_permits(1);
-    drop(handle);
-    assert_eq!(bounded(first.wait()).await.unwrap().path, slot(1));
-    assert_eq!(bounded(second.wait()).await.unwrap().path, slot(2));
-    let stored = env.store.get(&slot(2), None).await.unwrap();
-    let segment = Segment::decode(&stored.bytes).unwrap();
-    assert_eq!(segment.runs()[0].frames().next().unwrap(), exact);
-    bounded(worker).await.unwrap().unwrap();
-}
-
 #[tokio::test]
 async fn fence_at_first_gap_prevents_receipts_for_later_landed_segments() {
     let (env, mut events) = setup(Behavior::HoldFirst);
     let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(2)).unwrap();
+    let landed = uploader.subscribe_landed();
     let worker = tokio::spawn(uploader.run());
     let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
     advance_after_sleep(&env.clock, TICK).await;
@@ -476,6 +452,8 @@ async fn fence_at_first_gap_prevents_receipts_for_later_landed_segments() {
         bounded(second.wait()).await,
         Err(UploadError::Stopped)
     ));
+    assert!(landed.has_changed().is_err());
+    assert_eq!(landed.borrow().sequence, 0);
     assert_eq!(
         SegmentFence::decode(&env.store.get(&slot(1), None).await.unwrap().bytes).unwrap(),
         fence

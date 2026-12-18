@@ -38,7 +38,7 @@ pub(super) async fn create_segment<E: Env>(
 }
 
 /// Resolves an uncertain create by comparing a durable read of the full immutable object.
-async fn matching_object<E: Env>(
+pub(super) async fn matching_object<E: Env>(
     env: &E,
     path: &ObjectPath,
     intended: &Bytes,
@@ -60,7 +60,7 @@ async fn matching_object<E: Env>(
     }
 }
 
-async fn retry_delay(clock: &impl Clock) -> Result<(), UploadError> {
+pub(super) async fn retry_delay(clock: &impl Clock) -> Result<(), UploadError> {
     let deadline = clock
         .now()
         .0

@@ -5,11 +5,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use strata_substrate::{Clock, Env, Epoch, MonoTime, ObjectPath, StoreError};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
-use tokio::task::{JoinError, JoinSet};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch};
+use tokio::task::JoinError;
 
+use self::tasks::{Landed, UploadTasks};
 use super::run::checked_frame_header;
-use super::upload_store::create_segment;
 use super::{
     ArchiveError, ArchivePartition, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder, SegmentHeader,
     segment_path_in,
@@ -17,8 +17,11 @@ use super::{
 use crate::coord::RetentionClass;
 use crate::repl::{MAX_LOG_RECORD_BYTES, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader};
 
+mod tasks;
+
 const QUEUE_FRAMES: usize = 32;
 const MAX_BATCH_FRAMES: usize = 4096;
+const SHUTDOWN_RECONCILE_BUDGET: Duration = Duration::from_millis(250);
 
 /// Configuration of one node incarnation's upload stream for a retention class.
 #[derive(Clone, Debug)]
@@ -81,6 +84,15 @@ pub struct UploadedSegment {
     pub retention_class: RetentionClass,
     pub path: ObjectPath,
     pub runs: Vec<RunIndex>,
+}
+
+/// The uploader's contiguous prefix of durably stored segment slots.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LandedPrefix {
+    /// Last published sequence, or zero before the first segment lands.
+    pub sequence: u64,
+    /// Highest upload epoch across all runs in the prefix.
+    pub upload_epoch: Epoch,
 }
 
 /// A queued frame's receipt. Dropping the receipt leaves the upload queued.
@@ -223,11 +235,6 @@ impl Batch {
     }
 }
 
-struct Landed {
-    segment: Arc<UploadedSegment>,
-    receipts: Vec<ReceiptSender>,
-}
-
 /// Single worker for one generation, node incarnation, and retention class.
 ///
 /// Create one worker for each active retention class. A worker starts at sequence 1 and
@@ -239,10 +246,11 @@ pub struct SegmentUploader<E: Env> {
     requests: mpsc::Receiver<Request>,
     byte_budget: Arc<Semaphore>,
     stopped: Arc<Mutex<bool>>,
-    running: JoinSet<Result<Landed, UploadError>>,
+    tasks: UploadTasks,
     landed: BTreeMap<u64, Landed>,
     last_allocated: u64,
     last_published: u64,
+    progress: watch::Sender<LandedPrefix>,
     batch: Option<Batch>,
     deferred: Option<Request>,
     closed: bool,
@@ -291,15 +299,23 @@ impl<E: Env> SegmentUploader<E> {
             requests,
             byte_budget,
             stopped,
-            running: JoinSet::new(),
+            tasks: UploadTasks::default(),
             landed: BTreeMap::new(),
             last_allocated: 0,
             last_published: 0,
+            progress: watch::Sender::new(LandedPrefix::default()),
             batch: None,
             deferred: None,
             closed: false,
         };
         Ok((handle, uploader))
+    }
+
+    /// Watches the latest contiguous prefix. The worker updates it before releasing
+    /// frame receipts and closes the watch after stopping. Slow receivers may skip updates.
+    #[must_use]
+    pub fn subscribe_landed(&self) -> watch::Receiver<LandedPrefix> {
+        self.progress.subscribe()
     }
 
     /// Drives flushes, retrying transient store failures with the original segment bytes.
@@ -312,7 +328,8 @@ impl<E: Env> SegmentUploader<E> {
     }
 
     /// Drives uploads until `stop` completes, then cancels and joins outstanding upload tasks.
-    /// A store operation already underway may still land a segment without a receipt.
+    /// Publishes completed uploads and canceled creates confirmed by bounded durable readback
+    /// in contiguous order before closing the landed watch.
     pub async fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), UploadError> {
         let result = tokio::select! {
             biased;
@@ -320,8 +337,29 @@ impl<E: Env> SegmentUploader<E> {
             result = self.run_loop() => result,
         };
         self.close_queue();
-        self.running.shutdown().await;
-        result
+        result.and(self.finish_uploads().await)
+    }
+
+    async fn finish_uploads(&mut self) -> Result<(), UploadError> {
+        self.tasks.abort_all();
+        while let Some(completion) = self.tasks.join_next().await {
+            if let Ok(upload) = completion {
+                self.publish(upload);
+            }
+        }
+        let env = Arc::clone(&self.env);
+        let mut timeout = std::pin::pin!(env.clock().sleep(SHUTDOWN_RECONCILE_BUDGET));
+        loop {
+            let upload = tokio::select! {
+                biased;
+                () = &mut timeout => None,
+                result = self.tasks.reconcile(&*env, self.last_published) => result?,
+            };
+            let Some(upload) = upload else {
+                return Ok(());
+            };
+            self.publish(upload);
+        }
     }
 
     fn close_queue(&mut self) {
@@ -335,15 +373,15 @@ impl<E: Env> SegmentUploader<E> {
             if self.prepare()? {
                 continue;
             }
-            if self.closed && self.running.is_empty() {
+            if self.closed && self.tasks.is_empty() {
                 return Ok(());
             }
-            let has_slot = self.running.len() + self.landed.len() < self.config.max_in_flight;
+            let has_slot = self.tasks.len() + self.landed.len() < self.config.max_in_flight;
             let deadline = self.batch.as_ref().map(|batch| batch.deadline);
             tokio::select! {
                 biased;
-                Some(result) = self.running.join_next(), if !self.running.is_empty() => {
-                    self.publish(result??);
+                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    self.publish(result?);
                 }
                 () = flush_deadline(self.env.clock(), deadline), if deadline.is_some() => {}
                 request = self.requests.recv(), if has_slot && !self.closed => {
@@ -357,7 +395,7 @@ impl<E: Env> SegmentUploader<E> {
     }
 
     fn prepare(&mut self) -> Result<bool, UploadError> {
-        if self.running.len() + self.landed.len() >= self.config.max_in_flight {
+        if self.tasks.len() + self.landed.len() >= self.config.max_in_flight {
             return Ok(false);
         }
         if let Some(batch) = &self.batch
@@ -413,14 +451,14 @@ impl<E: Env> SegmentUploader<E> {
             runs: batch.builder.index().to_vec(),
         });
         let bytes = batch.builder.finish();
-        let env = Arc::clone(&self.env);
-        self.running.spawn(async move {
-            create_segment(&*env, &segment.path, &bytes).await?;
-            Ok(Landed {
+        self.tasks.start(
+            Arc::clone(&self.env),
+            Landed {
                 segment,
                 receipts: batch.receipts,
-            })
-        });
+            },
+            bytes,
+        );
         Ok(())
     }
 
@@ -431,6 +469,12 @@ impl<E: Env> SegmentUploader<E> {
                 break;
             };
             self.last_published = sequence;
+            self.progress.send_modify(|prefix| {
+                prefix.sequence = sequence;
+                for run in &ready.segment.runs {
+                    prefix.upload_epoch = prefix.upload_epoch.max(run.upload_epoch);
+                }
+            });
             for receipt in ready.receipts {
                 let _ = receipt.send(Arc::clone(&ready.segment));
             }
