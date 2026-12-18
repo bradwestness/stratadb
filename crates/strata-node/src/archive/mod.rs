@@ -12,6 +12,8 @@ mod recovery;
 mod replay;
 mod run;
 mod segment;
+mod slot;
+mod stream_fence;
 mod upload;
 mod upload_store;
 
@@ -28,6 +30,7 @@ pub use recovery::{ArchiveCandidate, ArchiveRecovery, RecoveryError, RecoverySte
 pub use replay::{CatalogReplay, ReplayError, ReplayStep};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
+pub use stream_fence::{ArchiveFenceCursor, FenceError, FenceRetention, FenceStep};
 pub use upload::{
     LandedPrefix, SegmentUploader, UploadAdmission, UploadError, UploadHandle, UploadReceipt,
     UploadedSegment, UploaderConfig,
