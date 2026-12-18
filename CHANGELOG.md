@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Versioned `STSG` archive segment and `STFN` fence codecs in `strata-node::archive`, with canonical object paths, bounded checksummed indexes, and zero-copy access to the original `STLE` frames.
 - Initial cloud-agnostic Rust workspace (`strata-substrate`, `strata-keys`, `strata-host`, `strata-cloud`, `strata-node`, `strata-sim`, `strata-server`, `strata-cli`).
 - Pluggable storage seam traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`, `Env`), in-memory adapters, and executable `testkit` capability conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `CK1`–`CK3`).
 - Order-preserving hierarchical tuple key encoder, range/exclusive-end helpers, transaction-group prefixes, and wildcard skip-scan range planner in `strata-keys`.
