@@ -18,7 +18,7 @@ use super::degraded_recovery::recover_degraded_segments;
 use super::error::ReplError;
 use super::quorum_recovery::{
     PeerProbeOutcome, activate_head_record, ensure_epoch_barrier, probe_current_peers,
-    reconcile_prev_quorum_if_needed, validate_owner_head,
+    reconcile_prev_quorum_if_needed, require_activation_incarnation, validate_owner_head,
 };
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
@@ -129,13 +129,9 @@ impl PartitionOwner {
             self.reconcile_head_from_store(env).await?;
         }
 
-        self.fence_recovery_epoch(log).await?;
+        self.prepare_recovery_epoch(env, log).await?;
         if self.head.activated {
-            self.prepare_activated_restart(env).await?;
-            if self.head.activated {
-                return self.rehydrate_activated(env, log).await;
-            }
-            self.fence_recovery_epoch(log).await?;
+            return self.rehydrate_activated(env, log).await;
         }
         self.activate_unactivated(env, log).await
     }
@@ -145,6 +141,7 @@ impl PartitionOwner {
         env: &E,
         log: &E::Log,
     ) -> Result<LogPosition, ReplError> {
+        require_activation_incarnation(env, &self.node_id, &self.head)?;
         let peers = self.peer_ids();
         let probed = self.probe_and_reconcile_peers(env, log, &peers).await?;
         let mut recovered_commit = probed.commit_index;
@@ -335,15 +332,6 @@ impl PartitionOwner {
         Ok(self.commit_index)
     }
 
-    async fn fence_recovery_epoch<L: LogDevice>(&mut self, log: &L) -> Result<(), ReplError> {
-        let promised_epoch = self.local_replica.fence_epoch(log, self.head.epoch).await?;
-        if promised_epoch > self.head.epoch {
-            self.stepped_down = true;
-            return Err(ReplError::Fenced { promised_epoch });
-        }
-        Ok(())
-    }
-
     async fn probe_and_reconcile_peers<E: Env>(
         &mut self,
         env: &E,
@@ -368,7 +356,11 @@ impl PartitionOwner {
         self.map_fenced(res)
     }
 
-    async fn finish_activation(&mut self, barrier_pos: LogPosition, recovered_commit: LogPosition) {
+    pub(super) async fn finish_activation(
+        &mut self,
+        barrier_pos: LogPosition,
+        recovered_commit: LogPosition,
+    ) {
         self.commit_index = self
             .commit_index
             .max(recovered_commit.min(barrier_pos))

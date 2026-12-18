@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Boot-stamped degraded takeover can activate a replacement owner from explicitly selected sealed archives. It checks replayed entries and staged uploads against the recorded activations and A5 watermark, durably uploads the new barrier, and publishes activation against the exact verified head. Interrupted sealed claims retain their recovery requirement and can be superseded after expiry. Enable this mode after all eligible readers and writers support the new head and history fields.
 - Fenced journal restore verifies every selected archive stream before rebuilding a replica in bounded batches. It checks the latest activation, prior quorum, durable A5 watermarks, and live degraded uploads before staging the successor's barrier. In-memory restore accepts a suffix of up to 65,536 entries and 64 MiB of estimated wire bytes. Takeover can record explicit abandonment after eligible readers and writers support it. Ordinary transitions preserve the legacy wire format.
 - Degraded owners publish their A5 watermark in the existing owner-history position field before acknowledging writes. Ownership changes preserve the pending floor until a later activation barrier. Fenced restore requires a durable watermark from the previous activation.
 - Fenced journal replay recovers entries through the original fence even when later slots lack catalog entries. Completion requires the original fence and an unchanged partition head in the store pinned for the takeover CAS. Staged entries retain only their own payloads.
@@ -52,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Project site (`site/` — skeuomorphic mountaineering gear, topographic field atlas, and multi-layer parallax descent through Earth's geological strata), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
 
 ### Fixed
+- A newer boot can recover its ordinary unactivated claim at a higher epoch while preserving the pending A5 floor and replica configuration. If the previous boot's activation wins the head CAS, recovery checks the durable activation barrier before advancing the epoch. Restart CAS failures preserve the replica configuration for retry. A stale boot cannot stage a barrier for a newer incarnation's claim.
 - Successive unactivated takeovers preserve the highest recorded A5 watermark, including when the fenced survivor changes. Fenced restore can replay separate journal ranges from the same sealed uploader stream.
 - Archive catalog publication skips corrupt occupied minutes. Discovery skips GCS objects whose transcoding prevents bounded reads, and cloud listing ignores oversized error bodies and XML-unsafe foreign keys.
 - Cloud archive catalog discovery advances past listing pages that contain unsupported object names or directory prefixes.

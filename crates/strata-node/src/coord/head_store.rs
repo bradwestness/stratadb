@@ -138,7 +138,36 @@ fn validate_head_transition(
             "an activated epoch cannot become unactivated".into(),
         ));
     }
+    validate_sealed_claim_transition(current, next)?;
     validate_pending_archive_watermark(current, next)
+}
+
+fn validate_sealed_claim_transition(
+    current: &PartitionHead,
+    next: &PartitionHead,
+) -> Result<(), CoordError> {
+    if !current.sealed_recovery_required {
+        return Ok(());
+    }
+    if next.epoch == current.epoch {
+        if (next.sealed_recovery_required || next.acknowledged_a5_position().is_some())
+            && next.owner == current.owner
+            && next.owner_node_epoch == current.owner_node_epoch
+        {
+            return Ok(());
+        }
+    } else if next.sealed_recovery_required
+        && next.epoch.0 - 1 == current.epoch.0
+        && next
+            .owner_history
+            .get(&current.epoch.0)
+            .is_some_and(super::metadata::OwnerHistoryEntry::is_abandoned)
+    {
+        return Ok(());
+    }
+    Err(CoordError::SealedRecoveryRequired {
+        epoch: current.epoch,
+    })
 }
 
 fn validate_pending_archive_watermark(

@@ -109,6 +109,7 @@ pub fn map_coord_error(err: &CoordError) -> Status {
         ),
         CoordError::EpochConflict { .. }
         | CoordError::InvalidTransition(_)
+        | CoordError::SealedRecoveryRequired { .. }
         | CoordError::OwnerStillLive { .. } => status_with_detail(
             Code::Unavailable,
             err.to_string(),
@@ -156,7 +157,9 @@ pub fn map_repl_error(err: &ReplError) -> Status {
                 replica_hints: Vec::new(),
             })),
         ),
-        ReplError::Fenced { .. } | ReplError::SteppedDown => status_with_detail(
+        ReplError::Fenced { .. }
+        | ReplError::SteppedDown
+        | ReplError::ActivationIncarnation { .. } => status_with_detail(
             Code::Unavailable,
             err.to_string(),
             "FENCED",

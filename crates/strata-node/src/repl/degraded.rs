@@ -1,6 +1,8 @@
 //! Degraded RF-1 upload-before-acknowledge (`A5`) and object-store archive fence
 //! verification (`A6`).
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use serde::Deserialize;
 use strata_substrate::{
@@ -8,7 +10,7 @@ use strata_substrate::{
 };
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
-use crate::coord::{CoordError, PartitionHead, load_head};
+use crate::coord::{CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, load_head};
 
 use super::error::ReplError;
 use super::owner::PartitionOwner;
@@ -18,6 +20,76 @@ use super::rpc::{
     DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
     degraded_segment_path, encode_rpc, validate_log_entry_record,
 };
+
+/// Resolves ordinary A5 recovery bounds once per upload epoch against pinned history.
+#[derive(Default)]
+pub(super) struct DegradedHistory(BTreeMap<Epoch, RetiredUploadLimit>);
+
+#[derive(Clone, Copy, Default)]
+struct RetiredUploadLimit {
+    next_barrier: Option<LogPosition>,
+    abandoned: bool,
+}
+
+impl DegradedHistory {
+    pub(super) async fn retained_end(
+        &mut self,
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+        epoch: Epoch,
+        end: LogPosition,
+    ) -> Result<Option<LogPosition>, CoordError> {
+        let limit = if let Some(limit) = self.0.get(&epoch) {
+            *limit
+        } else {
+            let limit = RetiredUploadLimit::load(store, head, epoch).await?;
+            self.0.insert(epoch, limit);
+            limit
+        };
+        Ok((!limit.abandoned).then(|| {
+            limit
+                .next_barrier
+                .map_or(end, |barrier| end.min(LogPosition(barrier.0 - 1)))
+        }))
+    }
+}
+
+impl RetiredUploadLimit {
+    async fn load(
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+        epoch: Epoch,
+    ) -> Result<Self, CoordError> {
+        let mut cursor = OwnerHistoryCursor::new(head)?;
+        let mut limit = Self::default();
+        if !limit.visit(head.owner_history.values().rev(), epoch) {
+            while let Some(entries) = cursor.read_through(store, head, epoch).await? {
+                if limit.visit(entries.iter().rev(), epoch) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(limit)
+    }
+
+    fn visit<'a>(
+        &mut self,
+        entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
+        epoch: Epoch,
+    ) -> bool {
+        for entry in entries {
+            if entry.partition_epoch <= epoch {
+                self.abandoned = entry.partition_epoch == epoch && entry.is_abandoned();
+                return true;
+            }
+            if let Some(barrier) = entry.first_position {
+                self.next_barrier = Some(barrier);
+            }
+        }
+        false
+    }
+}
 
 impl PartitionOwner {
     /// Publishes the uploaded prefix under the same head version that a takeover

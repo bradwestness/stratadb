@@ -9,7 +9,9 @@ use strata_substrate::{
 
 use crate::coord::PartitionHead;
 
-use super::super::degraded::{parse_degraded_segment_path, validate_degraded_segment};
+use super::super::degraded::{
+    DegradedHistory, parse_degraded_segment_path, validate_degraded_segment,
+};
 use super::super::error::ReplError;
 use super::super::rpc::{DegradedSegment, MAX_REPL_RPC_BYTES, decode_rpc};
 
@@ -19,6 +21,7 @@ struct Segment {
     epoch: Epoch,
     start: LogPosition,
     end: LogPosition,
+    retained_end: LogPosition,
 }
 
 impl Segment {
@@ -88,6 +91,7 @@ impl Archive {
         listed: Vec<ObjectMeta>,
     ) -> Result<Self, ReplError> {
         let mut segments = Vec::new();
+        let mut history = DegradedHistory::default();
         for object in listed {
             let (epoch, start, end) = parse_degraded_segment_path(prefix, &object.path)?;
             if epoch > head.epoch {
@@ -95,12 +99,20 @@ impl Archive {
                     promised_epoch: epoch,
                 });
             }
+            let Some(retained_end) = history
+                .retained_end(store, head, epoch, end)
+                .await?
+                .filter(|&limit| limit >= start)
+            else {
+                continue;
+            };
             segments.push(Segment {
                 path: object.path,
                 read_token: None,
                 epoch,
                 start,
                 end,
+                retained_end,
             });
         }
         segments.sort_by_key(|s| (s.epoch, s.start, s.end));
@@ -139,12 +151,12 @@ impl Archive {
         self.segments[index].read_token = Some(token);
         let incoming = &self.segments[index];
         let first_span = self.overlapping_start(incoming.start);
-        let mut end = incoming.end;
+        let mut end = incoming.retained_end;
         if let Some(diff) = self
             .first_difference(store, partition, incoming, &entries)
             .await?
         {
-            let tail = incoming.window(&entries, diff, incoming.end)?;
+            let tail = incoming.window(&entries, diff, incoming.retained_end)?;
             self.validate_truncation(store, partition, incoming.epoch, diff, tail)
                 .await?;
             end = LogPosition(u64::MAX);
@@ -177,7 +189,7 @@ impl Archive {
             incoming.start,
             Span {
                 segment: index,
-                end: incoming.end,
+                end: incoming.retained_end,
             },
         );
         Ok(())
@@ -191,11 +203,11 @@ impl Archive {
         entries: &[LogEntry],
     ) -> Result<Option<LogPosition>, ReplError> {
         let first = self.overlapping_start(incoming.start);
-        for (&start, span) in self.spans.range(first..=incoming.end) {
+        for (&start, span) in self.spans.range(first..=incoming.retained_end) {
             let old = &self.segments[span.segment];
             let (_, previous) = old.read(store, partition).await?;
             let start = start.max(incoming.start);
-            let end = span.end.min(incoming.end);
+            let end = span.end.min(incoming.retained_end);
             let old_entries = old.window(&previous, start, end)?;
             let incoming_entries = incoming.window(entries, start, end)?;
             if let Some((entry, _)) = incoming_entries

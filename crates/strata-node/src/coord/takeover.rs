@@ -21,6 +21,10 @@ use super::head_store::prepare_head_update;
 use super::liveness::{LivenessRecord, LivenessTracker};
 use super::storm_guard::StormGuard;
 
+mod policy;
+
+pub(crate) use policy::PrecheckFence;
+
 /// Default base stagger interval separating preference tiers during owner takeover.
 pub const DEFAULT_BASE_STAGGER: Duration = Duration::from_millis(500);
 
@@ -168,11 +172,6 @@ pub(crate) enum ComputedArchiveFence {
     Superseded,
 }
 
-enum PrecheckFence {
-    Deferred,
-    Static(Option<ArchiveFenceRef>),
-}
-
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`.
 pub async fn attempt_takeover<E: Env>(
     env: &E,
@@ -195,6 +194,7 @@ pub async fn attempt_takeover<E: Env>(
         storm_guard,
         base_stagger,
         precheck_fence,
+        async |_| true,
         move |_head| async move { Ok(ComputedArchiveFence::Fence(archive_fence)) },
     )
     .await
@@ -203,35 +203,8 @@ pub async fn attempt_takeover<E: Env>(
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`,
 /// computing any required `A6` archive fence from the reloaded post-stagger head immediately
 /// before committing the successor head and placing its fence.
-pub(crate) async fn attempt_takeover_with_fence<E, F, Fut>(
-    env: &E,
-    self_node_id: &str,
-    partition_id: &str,
-    tracker: &mut LivenessTracker,
-    storm_guard: &mut StormGuard,
-    base_stagger: Duration,
-    compute_fence: F,
-) -> Result<TakeoverOutcome, CoordError>
-where
-    E: Env,
-    F: FnOnce(PartitionHead) -> Fut,
-    Fut: Future<Output = Result<ComputedArchiveFence, CoordError>>,
-{
-    attempt_takeover_inner(
-        env,
-        self_node_id,
-        partition_id,
-        tracker,
-        storm_guard,
-        base_stagger,
-        PrecheckFence::Deferred,
-        compute_fence,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn attempt_takeover_inner<E, F, Fut>(
+pub(crate) async fn attempt_takeover_inner<E, F, Fut>(
     env: &E,
     self_node_id: &str,
     partition_id: &str,
@@ -239,6 +212,7 @@ async fn attempt_takeover_inner<E, F, Fut>(
     storm_guard: &mut StormGuard,
     base_stagger: Duration,
     precheck_fence: PrecheckFence,
+    intact_barrier: impl AsyncFn(Epoch) -> bool,
     compute_fence: F,
 ) -> Result<TakeoverOutcome, CoordError>
 where
@@ -251,11 +225,20 @@ where
 
     let clock = env.clock();
     let store = env.primary_store();
+    let boot = env
+        .local_node_epoch(self_node_id)
+        .map_or(0, std::num::NonZeroU64::get);
+    let can_resume = async |head: &PartitionHead| {
+        precheck_fence
+            .can_resume(head, self_node_id, boot, &intact_barrier)
+            .await
+    };
     storm_guard.check_allowed(clock.now())?;
 
     let (initial_head, initial_token) =
         load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
-    if initial_head.owner == self_node_id {
+    precheck_fence.require_compatible_claim(&initial_head)?;
+    if can_resume(&initial_head).await {
         return resume_takeover(store, initial_head, initial_token, storm_guard, clock).await;
     }
     if let PrecheckFence::Static(ref static_fence) = precheck_fence {
@@ -264,27 +247,16 @@ where
 
     ensure_owner_expired(store, &initial_head, tracker, storm_guard, clock).await?;
 
-    let old_owner_zone = tracker
-        .peer(&initial_head.owner)
-        .map(|p| p.record.zone.as_str());
-    let live_peers = tracker.live_peers(clock.now());
-    let delay = stagger_delay_for(
-        self_node_id,
-        &initial_head,
-        old_owner_zone,
-        &live_peers,
-        base_stagger,
-    );
-    if !delay.is_zero() {
-        clock.sleep(delay).await;
-    }
+    wait_for_preference(clock, tracker, &initial_head, self_node_id, base_stagger).await;
 
     storm_guard.check_allowed(clock.now())?;
     let (head, token) = load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
+    precheck_fence.require_compatible_claim(&head)?;
+    let resumable = can_resume(&head).await;
     let (head, token) = match check_owner_or_epoch_advanced(
         head,
         token,
-        self_node_id,
+        resumable,
         initial_head.epoch,
         storm_guard,
         clock,
@@ -299,7 +271,7 @@ where
         Ok(ComputedArchiveFence::Superseded) => {
             return resolve_superseded_head(
                 store,
-                self_node_id,
+                can_resume,
                 partition_id,
                 head.epoch,
                 storm_guard,
@@ -312,14 +284,10 @@ where
             return Err(err);
         }
     };
-    validate_takeover_fence(&head, archive_fence.as_ref())?;
 
     let write_nonce = env.with_rng(RngCore::next_u64);
-    let node_epoch = env
-        .local_node_epoch(self_node_id)
-        .map_or(0, std::num::NonZeroU64::get);
     let proposed =
-        head.next_takeover_with_node_epoch(self_node_id, node_epoch, write_nonce, archive_fence)?;
+        precheck_fence.propose_successor(&head, self_node_id, boot, write_nonce, archive_fence)?;
     match Box::pin(commit_takeover(env, &token, &proposed, storm_guard)).await {
         Ok(HeadCasOutcome::Committed { head, token }) => {
             storm_guard.record_store_success(clock.now());
@@ -333,6 +301,27 @@ where
             record_if_store_outage(&err, storm_guard, clock);
             Err(err)
         }
+    }
+}
+
+async fn wait_for_preference(
+    clock: &impl Clock,
+    tracker: &LivenessTracker,
+    head: &PartitionHead,
+    self_node_id: &str,
+    base_stagger: Duration,
+) {
+    let old_owner_zone = tracker.peer(&head.owner).map(|p| p.record.zone.as_str());
+    let live_peers = tracker.live_peers(clock.now());
+    let delay = stagger_delay_for(
+        self_node_id,
+        head,
+        old_owner_zone,
+        &live_peers,
+        base_stagger,
+    );
+    if !delay.is_zero() {
+        clock.sleep(delay).await;
     }
 }
 
@@ -386,7 +375,7 @@ pub(crate) async fn confirm_takeover_fence<S: ObjectStore>(
 
 async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
     store: &S,
-    self_node_id: &str,
+    can_resume: impl AsyncFnOnce(&PartitionHead) -> bool,
     partition_id: &str,
     prior_epoch: Epoch,
     storm_guard: &mut StormGuard,
@@ -394,14 +383,9 @@ async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
 ) -> Result<TakeoverOutcome, CoordError> {
     let (current, token) =
         load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
-    match check_owner_or_epoch_advanced(
-        current,
-        token,
-        self_node_id,
-        prior_epoch,
-        storm_guard,
-        clock,
-    ) {
+    let resumable = can_resume(&current).await;
+    match check_owner_or_epoch_advanced(current, token, resumable, prior_epoch, storm_guard, clock)
+    {
         ControlFlow::Break(outcome) => Ok(outcome),
         ControlFlow::Continue((current, _)) => Err(CoordError::Codec(format!(
             "higher-epoch archive evidence observed for {partition_id:?} while head remains at epoch {}",
@@ -413,12 +397,12 @@ async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
 fn check_owner_or_epoch_advanced<C: Clock>(
     head: PartitionHead,
     token: VersionToken,
-    self_node_id: &str,
+    can_resume: bool,
     prior_epoch: Epoch,
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> ControlFlow<TakeoverOutcome, (PartitionHead, VersionToken)> {
-    if head.owner == self_node_id {
+    if can_resume {
         storm_guard.record_store_success(clock.now());
         return ControlFlow::Break(TakeoverOutcome::AlreadyOwner { head, token });
     }

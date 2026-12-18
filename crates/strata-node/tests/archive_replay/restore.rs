@@ -12,6 +12,8 @@ use strata_substrate::{LogDevice, LogEntry, ReplicaMeta, VersionToken};
 
 use super::*;
 
+#[path = "restore/activation.rs"]
+mod activation;
 #[path = "restore/interrupted.rs"]
 mod interrupted;
 #[path = "restore/preflight.rs"]

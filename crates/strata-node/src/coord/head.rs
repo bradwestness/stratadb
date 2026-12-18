@@ -111,6 +111,9 @@ pub struct PartitionHead {
     pub target_rf: u8,
     pub degraded: bool,
     pub activated: bool,
+    /// This unactivated claim must use sealed archive recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_recovery_required: bool,
     #[serde(default)]
     pub tier_profile: TierProfile,
     #[serde(default)]
@@ -202,6 +205,7 @@ impl PartitionHead {
             target_rf,
             degraded,
             activated: false,
+            sealed_recovery_required: false,
             tier_profile: TierProfile::Full,
             retention_class: RetentionClass::Standard,
             state: PartitionState::Active,
@@ -371,6 +375,17 @@ impl PartitionHead {
     }
 
     fn validate_partition_refs(&self) -> Result<(), CoordError> {
+        if self.sealed_recovery_required
+            && (self.activated
+                || !self.degraded
+                || self.owner_node_epoch == 0
+                || self.prev_quorum.is_some()
+                || self.archive_fence.is_none())
+        {
+            return Err(CoordError::Codec(
+                "sealed recovery requires a boot-stamped, unactivated A5 claim".into(),
+            ));
+        }
         if let Some(fence) = &self.archive_fence {
             validate_segment_id(&fence.survivor_node)?;
         }

@@ -42,6 +42,8 @@ pub enum CoordError {
     },
     #[error("invalid head transition: {0}")]
     InvalidTransition(String),
+    #[error("partition epoch {epoch:?} requires sealed archive recovery")]
+    SealedRecoveryRequired { epoch: Epoch },
     #[error(
         "storm guard open (consecutive_failures={consecutive_failures}, cooldown_remaining_ms={cooldown_remaining_ms})"
     )]

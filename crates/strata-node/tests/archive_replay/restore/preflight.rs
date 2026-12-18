@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use rand::{SeedableRng, rngs::SmallRng};
@@ -10,7 +11,8 @@ use super::*;
 
 #[tokio::test]
 async fn deleted_degraded_upload_still_requires_the_claimed_watermark() {
-    let env = RecoveryEnv::new();
+    let mut env = RecoveryEnv::new();
+    env.boot = NonZeroU64::new(SECOND_STAMP);
     let store = &env.store;
     let owner = initial_head();
     let token = create_head(store, &owner).await.unwrap();
@@ -126,7 +128,9 @@ async fn acknowledgement_after_the_fence_scan_invalidates_the_claim() {
 }
 
 async fn check_acknowledgement_race(auto_shrink: bool) {
-    let env = RecoveryEnv::new();
+    let mut env = RecoveryEnv::new();
+    env.node_id = NODE;
+    env.boot = NonZeroU64::new(NODE_EPOCH);
     let store = &env.store;
     let mut initial = initial_head();
     initial.activated = false;
@@ -184,20 +188,24 @@ async fn check_acknowledgement_race(auto_shrink: bool) {
     assert_missing_watermark(store, &sealed).await;
 }
 
-struct RecoveryEnv {
-    store: MemoryObjectStore,
-    log: MemoryLogDevice,
+pub(super) struct RecoveryEnv {
+    pub(super) store: MemoryObjectStore,
+    pub(super) log: MemoryLogDevice,
     clock: ManualClock,
     rng: Mutex<SmallRng>,
+    pub(super) boot: Option<NonZeroU64>,
+    pub(super) node_id: &'static str,
 }
 
 impl RecoveryEnv {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             store: MemoryObjectStore::default(),
             log: MemoryLogDevice::default(),
             clock: ManualClock::default(),
             rng: Mutex::new(SmallRng::seed_from_u64(43)),
+            boot: None,
+            node_id: SECOND,
         }
     }
 }
@@ -223,6 +231,9 @@ impl Env for RecoveryEnv {
     }
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
         f(&mut self.rng.lock().unwrap())
+    }
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        (node_id == self.node_id).then_some(self.boot).flatten()
     }
 }
 

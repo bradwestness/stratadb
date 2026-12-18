@@ -7,6 +7,7 @@ mod degraded;
 mod degraded_recovery;
 pub mod error;
 pub mod failover;
+mod fenced_activation;
 mod fenced_restore;
 pub mod owner;
 mod probe;
@@ -21,7 +22,10 @@ pub mod stle;
 mod transport;
 
 pub use error::ReplError;
-pub use failover::{FailoverOutcome, compute_archive_fence, takeover_and_activate};
+pub use failover::{
+    FailoverOutcome, FencedTakeoverPlan, compute_archive_fence, takeover_and_activate,
+    takeover_and_activate_from_archive,
+};
 pub use fenced_restore::{
     FencedRecoverySource, FencedRestoreError, FencedRestoreOutcome, restore_fenced_journal,
 };

@@ -32,6 +32,23 @@ pub(crate) fn is_active_full_same_epoch_owner(
         && current.tier_profile == TierProfile::Full
 }
 
+pub(super) fn require_activation_incarnation<E: Env>(
+    env: &E,
+    node_id: &str,
+    head: &PartitionHead,
+) -> Result<(), ReplError> {
+    if head.sealed_recovery_required {
+        return Err(CoordError::SealedRecoveryRequired { epoch: head.epoch }.into());
+    }
+    let boot = env
+        .local_node_epoch(node_id)
+        .map_or(0, std::num::NonZeroU64::get);
+    if head.owner_node_epoch != 0 && head.owner_node_epoch != boot {
+        return Err(ReplError::ActivationIncarnation { epoch: head.epoch });
+    }
+    Ok(())
+}
+
 /// Validates that `head` is eligible to be owned by `node_id` on `local_replica`
 /// (valid schema, [`PartitionState::Active`], supported [`TierProfile::Full`], matching owner
 /// and partition ID).
@@ -269,18 +286,7 @@ pub(super) async fn append_epoch_barrier<L: LogDevice>(
     local_replica: &ReplicaState,
     prev: LogPoint,
 ) -> Result<LogPosition, ReplError> {
-    let barrier_pos = LogPosition(
-        prev.position
-            .0
-            .checked_add(1)
-            .ok_or_else(|| ReplError::InvalidRequest("log position overflow".to_owned()))?,
-    );
-    head.require_archive_barrier(barrier_pos)?;
-    let barrier_entry = LogEntry {
-        position: barrier_pos,
-        epoch: head.epoch,
-        payload: LogRecord::Barrier { epoch: head.epoch }.encode()?,
-    };
+    let barrier_entry = epoch_barrier_entry(head, prev)?;
     local_replica
         .append_as_owner(
             log,
@@ -290,7 +296,25 @@ pub(super) async fn append_epoch_barrier<L: LogDevice>(
             std::slice::from_ref(&barrier_entry),
         )
         .await?;
-    Ok(barrier_pos)
+    Ok(barrier_entry.position)
+}
+
+pub(super) fn epoch_barrier_entry(
+    head: &PartitionHead,
+    prev: LogPoint,
+) -> Result<LogEntry, ReplError> {
+    let barrier_pos = LogPosition(
+        prev.position
+            .0
+            .checked_add(1)
+            .ok_or_else(|| ReplError::InvalidRequest("log position overflow".to_owned()))?,
+    );
+    head.require_archive_barrier(barrier_pos)?;
+    Ok(LogEntry {
+        position: barrier_pos,
+        epoch: head.epoch,
+        payload: LogRecord::Barrier { epoch: head.epoch }.encode()?,
+    })
 }
 
 /// CAS-activates `head` (`head.activated = true`) with bounded retries for concurrent same-epoch
@@ -303,6 +327,7 @@ pub(crate) async fn activate_head_record<E: Env>(
     barrier_pos: LogPosition,
 ) -> Result<(), ReplError> {
     for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
+        require_activation_incarnation(env, node_id, head)?;
         let nonce = env.with_rng(RngCore::next_u64);
         let activated_head = head.next_activate_with_node_epoch(
             nonce,

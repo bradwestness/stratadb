@@ -1,5 +1,6 @@
 //! Shared partition reconfiguration policy, outcomes, and CAS transition helpers (`A4`, `A5`, `L2`).
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +35,14 @@ pub const DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK: usize = 64;
 
 /// Maximum same-epoch CAS retries when racing concurrent head updates.
 const MAX_RECONFIG_CAS_ATTEMPTS: usize = 4;
+
+type MembershipTransition<'a> =
+    dyn Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError> + Sync + 'a;
+
+enum EpochHeadTransition<'a> {
+    Restart(NonZeroU64),
+    Membership(&'a MembershipTransition<'a>),
+}
 
 /// Tracks an ambiguous epoch-reconfiguration head CAS (`StoreError::Indeterminate`) until
 /// object storage is reconciled.
@@ -308,10 +317,54 @@ impl PartitionOwner {
         Ok(())
     }
 
-    pub(super) async fn prepare_activated_restart<E: Env>(
+    pub(super) async fn prepare_recovery_epoch<E: Env>(
         &mut self,
         env: &E,
+        log: &E::Log,
     ) -> Result<(), ReplError> {
+        self.fence_recovery_epoch(log).await?;
+        let restart_stamp = env.local_node_epoch(&self.node_id).filter(|epoch| {
+            if self.head.activated {
+                epoch.get() != self.head.owner_node_epoch
+            } else {
+                self.head.owner_node_epoch != 0
+                    && epoch.get() > self.head.owner_node_epoch
+                    && !self.head.sealed_recovery_required
+            }
+        });
+        let Some(node_epoch) = restart_stamp else {
+            return if self.head.activated {
+                self.require_restart_barrier().await
+            } else {
+                Ok(())
+            };
+        };
+        let committed = self
+            .try_epoch_reconfig_head(env, EpochHeadTransition::Restart(node_epoch))
+            .await?;
+        if !committed {
+            return Err(CoordError::EpochConflict {
+                current: self.head.epoch,
+                current_owner: self.head.owner.clone(),
+            }
+            .into());
+        }
+        self.fence_recovery_epoch(log).await
+    }
+
+    async fn fence_recovery_epoch(
+        &mut self,
+        log: &impl strata_substrate::LogDevice,
+    ) -> Result<(), ReplError> {
+        let promised_epoch = self.local_replica.fence_epoch(log, self.head.epoch).await?;
+        if promised_epoch > self.head.epoch {
+            self.stepped_down = true;
+            return Err(ReplError::Fenced { promised_epoch });
+        }
+        Ok(())
+    }
+
+    async fn require_restart_barrier(&self) -> Result<(), ReplError> {
         if !self
             .local_replica
             .has_intact_barrier_for_epoch(self.head.epoch)
@@ -322,21 +375,26 @@ impl PartitionOwner {
                 self.head.epoch.0
             )));
         }
-        let Some(node_epoch) = env
-            .local_node_epoch(&self.node_id)
-            .filter(|epoch| epoch.get() != self.head.owner_node_epoch)
-        else {
-            return Ok(());
-        };
-        if self.head.degraded {
-            let res =
-                verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await;
-            self.map_fenced(res)?;
+        Ok(())
+    }
+
+    async fn build_restart_head<E: Env>(
+        &self,
+        env: &E,
+        node_epoch: NonZeroU64,
+        nonce: u64,
+    ) -> Result<PartitionHead, ReplError> {
+        if !self.head.activated {
+            return Ok(self
+                .head
+                .next_restart_unactivated_owner(node_epoch, nonce)?);
         }
-        self.cas_epoch_reconfig_head(env, |head, nonce| {
-            head.next_restart_owner(node_epoch, nonce)
-        })
-        .await
+        let next = self.head.next_restart_owner(node_epoch, nonce)?;
+        self.require_restart_barrier().await?;
+        if self.head.degraded {
+            verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await?;
+        }
+        Ok(next)
     }
 
     pub(super) async fn cas_epoch_reconfig_head<E: Env, B>(
@@ -345,18 +403,53 @@ impl PartitionOwner {
         build_next: B,
     ) -> Result<(), ReplError>
     where
-        B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError>,
+        B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError> + Sync,
     {
+        match self
+            .try_epoch_reconfig_head(env, EpochHeadTransition::Membership(&build_next))
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ReplError::QuorumFailed {
+                position: self.commit_index,
+                reason: "exceeded epoch reconfiguration head CAS retry limit".to_owned(),
+            }),
+            Err(ReplError::Coord(CoordError::Store(err)))
+                if !matches!(err, StoreError::Indeterminate(_)) =>
+            {
+                Err(ReplError::QuorumFailed {
+                    position: self.commit_index,
+                    reason: format!("reconfig head CAS failed: {err}"),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns false after exhausting retries against concurrent updates by the same epoch owner.
+    async fn try_epoch_reconfig_head<E: Env>(
+        &mut self,
+        env: &E,
+        transition: EpochHeadTransition<'_>,
+    ) -> Result<bool, ReplError> {
         let was_ready = self.ready;
         self.ready = false;
         for _ in 0..MAX_RECONFIG_CAS_ATTEMPTS {
             let nonce = env.with_rng(RngCore::next_u64);
-            let proposed = match build_next(&self.head, nonce) {
+            let proposed = match transition {
+                EpochHeadTransition::Restart(stamp) => {
+                    self.build_restart_head(env, stamp, nonce).await
+                }
+                EpochHeadTransition::Membership(build_next) => {
+                    build_next(&self.head, nonce).map_err(ReplError::from)
+                }
+            };
+            let proposed = match proposed {
                 Ok(head) => head,
                 Err(err) => {
                     self.pending_reconfig = None;
                     self.ready = was_ready;
-                    return Err(ReplError::Coord(err));
+                    return self.map_fenced(Err(err));
                 }
             };
             self.pending_reconfig = Some(PendingReconfig {
@@ -367,7 +460,7 @@ impl PartitionOwner {
             match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
                     self.transition_to_reconfig_head(head, token);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Ok(HeadCasOutcome::Conflict { current, token }) => {
                     self.pending_reconfig = None;
@@ -384,10 +477,7 @@ impl PartitionOwner {
                 Err(CoordError::Store(err)) if !matches!(err, StoreError::Indeterminate(_)) => {
                     self.pending_reconfig = None;
                     self.ready = was_ready;
-                    return Err(ReplError::QuorumFailed {
-                        position: self.commit_index,
-                        reason: format!("reconfig head CAS failed: {err}"),
-                    });
+                    return Err(CoordError::Store(err).into());
                 }
                 Err(err) => {
                     // Ambiguous write: keep `self.ready = false` and `pending_reconfig` until
@@ -398,9 +488,6 @@ impl PartitionOwner {
         }
         self.pending_reconfig = None;
         self.ready = was_ready;
-        Err(ReplError::QuorumFailed {
-            position: self.commit_index,
-            reason: "exceeded epoch reconfiguration head CAS retry limit".to_owned(),
-        })
+        Ok(false)
     }
 }
