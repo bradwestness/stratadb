@@ -13,6 +13,8 @@ use strata_node::repl::{StleHeader, StleKind, encode_stle};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, PutMode};
 
+#[path = "archive_reader/fencing.rs"]
+mod fencing;
 #[path = "archive_reader/history.rs"]
 mod history;
 #[path = "archive_reader/journal.rs"]

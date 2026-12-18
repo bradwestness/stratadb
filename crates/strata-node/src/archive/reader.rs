@@ -5,9 +5,10 @@ use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, StoreError};
 use thiserror::Error;
 
 use super::history::{ActivationBounds, ActivationLookup, CheckpointHistory, HistoryBudget};
+use super::slot::{PhysicalSlot, read_slot};
 use super::{
-    ArchiveError, ArchivePartition, CatalogError, MAX_SEGMENT_BYTES, NodeCatalog, Segment,
-    SegmentFence, SegmentHeader, SegmentRun, segment_path_in,
+    ArchiveError, ArchivePartition, CatalogError, NodeCatalog, Segment, SegmentFence,
+    SegmentHeader, SegmentRun, segment_path_in,
 };
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
@@ -258,25 +259,14 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             self.node_epoch,
             sequence,
         )?;
-        let bytes = match self
-            .store
-            .get(&path, Some(0..MAX_SEGMENT_BYTES as u64 + 1))
-            .await
-        {
-            Ok(object) => object.bytes,
-            Err(StoreError::NotFound(_)) => return Ok(Some(ArchiveStep::Gap { sequence })),
-            Err(err) => return Err(err.into()),
+        let segment = match read_slot(self.store, &path, self.node_epoch, sequence).await? {
+            PhysicalSlot::Missing => return Ok(Some(ArchiveStep::Gap { sequence })),
+            PhysicalSlot::Fence(fence) => {
+                self.fence = Some(fence);
+                return Ok(Some(ArchiveStep::Fenced(fence)));
+            }
+            PhysicalSlot::Segment(segment) => segment,
         };
-
-        if bytes.starts_with(b"STFN") {
-            let fence = SegmentFence::decode(&bytes)?;
-            self.check_slot(fence.fenced_node_epoch, fence.sequence, sequence)?;
-            self.fence = Some(fence);
-            return Ok(Some(ArchiveStep::Fenced(fence)));
-        }
-
-        let segment = Segment::decode(&bytes)?;
-        self.check_slot(segment.header.node_epoch, segment.header.sequence, sequence)?;
         let frame_id = self.partition.frame_id();
         let barriers = segment
             .runs()
@@ -348,20 +338,6 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             path: pending.path,
             runs,
         })
-    }
-
-    fn check_slot(
-        &self,
-        stored_node_epoch: u64,
-        stored_sequence: u64,
-        expected_sequence: u64,
-    ) -> Result<(), ArchiveError> {
-        if stored_node_epoch != self.node_epoch || stored_sequence != expected_sequence {
-            return Err(ArchiveError::Format(
-                "archive object identity does not match its slot",
-            ));
-        }
-        Ok(())
     }
 
     pub(super) async fn activation_bounds(
