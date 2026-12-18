@@ -7,6 +7,7 @@ use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectPath, ObjectStore};
 use thiserror::Error;
 
 use crate::coord::RetentionClass;
+use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 
 use super::recovery_plan::Range;
 use super::{
@@ -66,6 +67,20 @@ pub enum ReplayDiscoveryError {
     Head(#[from] FencedReplayError),
 }
 
+impl ReplayDiscoveryError {
+    pub(super) const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Catalog(CatalogError::Store(err)) => is_store_outage(err),
+            Self::Plan(SealedPlanError::Coordination(err)) => is_coord_outage(err),
+            Self::Head(FencedReplayError::Read(err))
+            | Self::Plan(SealedPlanError::Replay(FencedReplayError::Read(err))) => {
+                err.is_store_outage()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Searches the catalogs of uploader incarnations selected from pinned owner history.
 ///
 /// Catalogs can suggest physical streams and recovered copies. They do not prove
@@ -100,7 +115,8 @@ impl<'a, S: ObjectStore> ReplayStreamDiscovery<'a, S> {
     #[must_use]
     pub fn required_uploads(
         &self,
-    ) -> Option<impl ExactSizeIterator<Item = ReplayUploadRequirement<'_>>> {
+    ) -> Option<impl ExactSizeIterator<Item = ReplayUploadRequirement<'_>> + DoubleEndedIterator>
+    {
         self.remaining.as_ref()?;
         let first_needed = LogPosition(self.anchor.position.0 + 1);
         let final_class = self.snapshot.head().retention_class;
@@ -123,6 +139,10 @@ impl<'a, S: ObjectStore> ReplayStreamDiscovery<'a, S> {
     #[must_use]
     pub fn into_planner(self) -> SealedRecoveryPlanner<'a, S> {
         self.planner
+    }
+
+    pub(super) const fn planner(&self) -> &SealedRecoveryPlanner<'a, S> {
+        &self.planner
     }
 
     /// Reads one bounded history step or catalog discovery step, or checks up to

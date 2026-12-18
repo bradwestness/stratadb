@@ -166,8 +166,26 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
         if !self.advance_history().await? {
             return Ok(SealedPlanningStep::Pending(self));
         }
-        let ranges = self.selection.ranges;
-        let bindings = bind_seals(self.snapshot, seals, &ranges)?;
+        Ok(SealedPlanningStep::Ready(
+            self.bind(seals, |epoch| {
+                historical_classes
+                    .get(&epoch)
+                    .map(|&class| BTreeSet::from([class]))
+            })
+            .await?,
+        ))
+    }
+
+    pub(super) async fn bind<'b>(
+        &self,
+        seals: &[&'b ArchiveFenceCursor<'b, S>],
+        historical_classes: impl Fn(Epoch) -> Option<BTreeSet<RetentionClass>>,
+    ) -> Result<SealedRecoveryPlan<'b, S>, SealedPlanError>
+    where
+        'a: 'b,
+    {
+        let ranges = &self.selection.ranges;
+        let bindings = bind_seals(self.snapshot, seals, ranges)?;
         let sources = select_sources(
             ranges,
             self.snapshot.head().retention_class,
@@ -175,11 +193,11 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
             &bindings,
         )?;
         self.snapshot.verify_current().await?;
-        Ok(SealedPlanningStep::Ready(SealedRecoveryPlan {
+        Ok(SealedRecoveryPlan {
             snapshot: self.snapshot,
             anchor: self.selection.after,
             sources,
-        }))
+        })
     }
 
     pub(super) async fn advance_history(&mut self) -> Result<bool, SealedPlanError> {
@@ -206,6 +224,21 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
     pub(super) fn ranges(&self) -> &[Range] {
         &self.selection.ranges
     }
+
+    pub(super) fn authorized_upload(
+        &self,
+        epoch: Epoch,
+        incarnation: &ArchiveIncarnation,
+    ) -> Option<&'a TakeoverSnapshot<'a, S>> {
+        if !matches!(self.selection_status, Ok(true)) {
+            return None;
+        }
+        let ranges = self.ranges();
+        let index = ranges
+            .binary_search_by(|range| epoch.cmp(&range.epoch))
+            .ok()?;
+        (ranges[index].incarnation == *incarnation).then_some(self.snapshot)
+    }
 }
 
 pub(super) struct Range {
@@ -216,59 +249,58 @@ pub(super) struct Range {
 }
 
 impl Range {
-    fn seal<'a, 'b, S>(
+    fn classes<S>(
         &self,
         final_class: RetentionClass,
-        historical_classes: &BTreeMap<Epoch, RetentionClass>,
-        bindings: &'b SealBindings<'a, S>,
-    ) -> Result<&'b SealBinding<'a, S>, SealedPlanError> {
-        let missing = || SealedPlanError::MissingSeal(self.incarnation.clone());
-        let candidates = bindings.get(&self.incarnation).ok_or_else(missing)?;
-        let class = if self.through.is_none() {
-            Some(final_class)
-        } else {
-            historical_classes.get(&self.epoch).copied()
-        };
-        let binding = if let Some(class) = class {
-            candidates.get(&class).ok_or_else(missing)?
-        } else if candidates.len() == 1 {
-            candidates.values().next().ok_or_else(missing)?
-        } else {
-            return Err(SealedPlanError::AmbiguousRetentionClass(self.epoch));
-        };
-        if binding.conflicting {
-            return Err(SealedPlanError::ConflictingSeals(self.incarnation.clone()));
+        historical_classes: &impl Fn(Epoch) -> Option<BTreeSet<RetentionClass>>,
+        candidates: &BTreeMap<RetentionClass, SealBinding<'_, S>>,
+    ) -> Result<BTreeSet<RetentionClass>, SealedPlanError> {
+        if self.through.is_none() {
+            return Ok(BTreeSet::from([final_class]));
         }
-        Ok(binding)
+        if let Some(classes) = historical_classes(self.epoch) {
+            return Ok(classes);
+        }
+        if candidates.len() != 1 {
+            return Err(SealedPlanError::AmbiguousRetentionClass(self.epoch));
+        }
+        Ok(candidates.keys().copied().collect())
     }
 }
 
 fn select_sources<'a, S: ObjectStore>(
-    ranges: Vec<Range>,
+    ranges: &[Range],
     final_class: RetentionClass,
-    historical_classes: &BTreeMap<Epoch, RetentionClass>,
+    historical_classes: impl Fn(Epoch) -> Option<BTreeSet<RetentionClass>>,
     bindings: &SealBindings<'a, S>,
 ) -> Result<Vec<FencedRecoverySource<'a, S>>, SealedPlanError> {
     // A shared stream can contain uploads from different activations out of
     // journal order. Replay each activation separately through its seal.
     let mut slots = 0u64;
     let mut sources = Vec::with_capacity(ranges.len());
-    for range in ranges.into_iter().rev() {
-        let binding = range.seal(final_class, historical_classes, bindings)?;
-        slots = slots.saturating_add(binding.sequence.saturating_mul(PLANNED_RESTORE_PASSES));
-        if slots > MAX_PLANNED_RESTORE_SLOTS {
-            return Err(SealedPlanError::SlotLimit {
-                required: slots,
-                limit: MAX_PLANNED_RESTORE_SLOTS,
+    for range in ranges.iter().rev() {
+        let missing = || SealedPlanError::MissingSeal(range.incarnation.clone());
+        let candidates = bindings.get(&range.incarnation).ok_or_else(missing)?;
+        for class in range.classes(final_class, &historical_classes, candidates)? {
+            let binding = candidates.get(&class).ok_or_else(missing)?;
+            if binding.conflicting {
+                return Err(SealedPlanError::ConflictingSeals(range.incarnation.clone()));
+            }
+            slots = slots.saturating_add(binding.sequence.saturating_mul(PLANNED_RESTORE_PASSES));
+            if slots > MAX_PLANNED_RESTORE_SLOTS {
+                return Err(SealedPlanError::SlotLimit {
+                    required: slots,
+                    limit: MAX_PLANNED_RESTORE_SLOTS,
+                });
+            }
+            sources.push(FencedRecoverySource {
+                cursor: binding.cursor,
+                retention_class: class,
+                incarnation: range.incarnation.clone(),
+                through: range.through,
+                upload_epoch: Some(range.epoch),
             });
         }
-        sources.push(FencedRecoverySource {
-            cursor: binding.cursor,
-            retention_class: binding.cursor.retention_class(),
-            incarnation: range.incarnation,
-            through: range.through,
-            upload_epoch: Some(range.epoch),
-        });
     }
     Ok(sources)
 }
