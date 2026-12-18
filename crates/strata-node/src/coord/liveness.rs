@@ -1,5 +1,6 @@
 //! Object-store node liveness records (`cluster/nodes/{node_id}`) and conditional renewal.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,6 +12,7 @@ use super::error::{
     CoordError, MAX_COORD_JSON_BYTES, coord_read_range, map_decode_validation_err,
     parse_coord_path, validate_advertise_addr, validate_segment_id,
 };
+use super::liveness_state::{Heartbeat, LivenessState};
 pub use super::liveness_tracker::{LivenessTracker, ObservedPeer};
 use super::metadata::{
     MAX_OWNED_LIST_LEN, NodeCapabilities, cap_owned_partition_list, monotonic_timestamp_ms,
@@ -34,11 +36,16 @@ pub async fn read_previous_liveness_incarnation<S: ObjectStore>(
 ) -> Result<u64, CoordError> {
     let path = liveness_path(node_id)?;
     match store.get(&path, Some(coord_read_range())).await {
-        Ok(obj) => match LivenessRecord::from_json_bytes(&obj.bytes) {
-            Ok(record) => Ok(record.incarnation),
-            Err(CoordError::Codec(_)) => Ok(inspect_corrupt_liveness_hints(&obj.bytes)
-                .incarnation
-                .unwrap_or(0)),
+        Ok(obj) => match LivenessState::decode(node_id, &obj.bytes) {
+            Ok(state) => Ok(state.retired_through().max(
+                state
+                    .heartbeat()
+                    .map_or(0, |heartbeat| heartbeat.record.incarnation),
+            )),
+            Err(CoordError::Codec(_)) => {
+                let hints = inspect_corrupt_liveness_hints(&obj.bytes);
+                Ok(hints.incarnation.unwrap_or(0).max(hints.retired_through))
+            }
             Err(err) => Err(err),
         },
         Err(StoreError::NotFound(_)) => Ok(0),
@@ -49,6 +56,7 @@ pub async fn read_previous_liveness_incarnation<S: ObjectStore>(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CorruptLivenessHints {
     incarnation: Option<u64>,
+    retired_through: u64,
     renewed_at_ms: Option<u64>,
 }
 
@@ -69,6 +77,10 @@ fn inspect_corrupt_liveness_hints(bytes: &[u8]) -> CorruptLivenessHints {
     let renewed_at_ms = map.get("renewed_at_ms").and_then(serde_json::Value::as_u64);
     CorruptLivenessHints {
         incarnation,
+        retired_through: map
+            .get("retired_through")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
         renewed_at_ms,
     }
 }
@@ -183,6 +195,7 @@ pub struct LivenessRenewer {
     oblog_owned: Vec<String>,
     oblog_owned_truncated: bool,
     last_token: Option<VersionToken>,
+    retired_through: u64,
 }
 
 impl LivenessRenewer {
@@ -212,6 +225,7 @@ impl LivenessRenewer {
             oblog_owned: Vec::new(),
             oblog_owned_truncated: false,
             last_token: None,
+            retired_through: 0,
         })
     }
 
@@ -277,13 +291,17 @@ impl LivenessRenewer {
                 oblog_owned: self.oblog_owned.clone(),
                 oblog_owned_truncated: self.oblog_owned_truncated,
             };
-            let body = record.to_json_bytes()?;
+            let mut state = LivenessState::Heartbeat(Box::new(Heartbeat {
+                record,
+                retired_through: NonZeroU64::new(self.retired_through),
+                fence_cancellations: None,
+            }));
             let mode = match &self.last_token {
                 Some(tok) => PutMode::Update(tok.clone()),
                 None => PutMode::Create,
             };
 
-            match store.put(&path, body, mode).await {
+            match store.put(&path, state.encode()?, mode).await {
                 Ok(stored) => {
                     self.heartbeat_seq = next_seq;
                     self.last_renewed_at_ms = renewed_at_ms;
@@ -294,7 +312,7 @@ impl LivenessRenewer {
                     self.sync_from_store(store, &path).await?;
                 }
                 Err(StoreError::Indeterminate(msg)) => {
-                    return self.resolve_indeterminate(store, &path, &record, msg).await;
+                    return self.resolve_indeterminate(store, &path, &state, msg).await;
                 }
                 Err(err) => return Err(CoordError::Store(err)),
             }
@@ -312,26 +330,13 @@ impl LivenessRenewer {
         path: &ObjectPath,
     ) -> Result<(), CoordError> {
         match store.get(path, Some(coord_read_range())).await {
-            Ok(obj) => {
-                let decoded = LivenessRecord::from_json_bytes(&obj.bytes).and_then(|existing| {
-                    self.check_existing_ownership(&existing).map(|()| existing)
-                });
-                match decoded {
-                    Ok(existing) => {
-                        if existing.incarnation == self.incarnation {
-                            self.heartbeat_seq = self.heartbeat_seq.max(existing.heartbeat_seq);
-                        }
-                        self.last_renewed_at_ms =
-                            self.last_renewed_at_ms.max(existing.renewed_at_ms);
-                        self.last_token = Some(obj.token);
-                        Ok(())
-                    }
-                    Err(CoordError::Codec(_)) if self.heartbeat_seq == 0 => {
-                        self.recover_corrupt_boot_object(&obj.bytes, obj.token)
-                    }
-                    Err(err) => Err(err),
+            Ok(obj) => match LivenessState::decode(&self.node_id, &obj.bytes) {
+                Ok(existing) => self.adopt_state(&existing, obj.token),
+                Err(CoordError::Codec(_)) if self.heartbeat_seq == 0 => {
+                    self.recover_corrupt_boot_object(&obj.bytes, obj.token)
                 }
-            }
+                Err(err) => Err(err),
+            },
             Err(StoreError::NotFound(_)) => {
                 self.last_token = None;
                 Ok(())
@@ -346,6 +351,9 @@ impl LivenessRenewer {
         token: VersionToken,
     ) -> Result<(), CoordError> {
         let hints = inspect_corrupt_liveness_hints(bytes);
+        if hints.retired_through != 0 && self.incarnation <= hints.retired_through {
+            return Err(self.superseded_error());
+        }
         if let Some(existing_incarnation) = hints.incarnation
             && existing_incarnation > self.incarnation
         {
@@ -358,6 +366,7 @@ impl LivenessRenewer {
             self.last_renewed_at_ms = self.last_renewed_at_ms.max(renewed_at_ms);
         }
         self.last_token = Some(token);
+        self.retired_through = self.retired_through.max(hints.retired_through);
         Ok(())
     }
 
@@ -365,42 +374,45 @@ impl LivenessRenewer {
         &mut self,
         store: &S,
         path: &ObjectPath,
-        attempted: &LivenessRecord,
+        attempted: &LivenessState,
         msg: String,
     ) -> Result<VersionToken, CoordError> {
         let obj = store
             .get(path, Some(coord_read_range()))
             .await
             .map_err(|_| CoordError::AmbiguousWrite(msg.clone()))?;
-        let current = LivenessRecord::from_json_bytes(&obj.bytes)?;
-        self.check_existing_ownership(&current)?;
-        if current == *attempted {
-            self.heartbeat_seq = attempted.heartbeat_seq;
-            self.last_renewed_at_ms = attempted.renewed_at_ms;
-            self.last_token = Some(obj.token.clone());
+        let current = LivenessState::decode(&self.node_id, &obj.bytes)?;
+        self.adopt_state(&current, obj.token.clone())?;
+        if current.heartbeat() == attempted.heartbeat() {
             return Ok(obj.token);
         }
-        if current.incarnation == self.incarnation {
-            self.heartbeat_seq = self.heartbeat_seq.max(current.heartbeat_seq);
-        }
-        self.last_renewed_at_ms = self.last_renewed_at_ms.max(current.renewed_at_ms);
-        self.last_token = Some(obj.token);
         Err(CoordError::AmbiguousWrite(msg))
     }
 
-    fn check_existing_ownership(&self, existing: &LivenessRecord) -> Result<(), CoordError> {
-        if existing.node_id != self.node_id {
-            return Err(CoordError::Codec(format!(
-                "liveness record node_id {:?} does not match {:?}",
-                existing.node_id, self.node_id
-            )));
+    fn adopt_state(
+        &mut self,
+        state: &LivenessState,
+        token: VersionToken,
+    ) -> Result<(), CoordError> {
+        if state.supersedes(self.incarnation) {
+            return Err(self.superseded_error());
         }
-        if existing.incarnation > self.incarnation {
-            return Err(CoordError::InvalidTransition(format!(
-                "liveness incarnation {} for {:?} superseded by incarnation {}",
-                self.incarnation, self.node_id, existing.incarnation
-            )));
+        if let Some(heartbeat) = state.heartbeat() {
+            let record = &heartbeat.record;
+            if record.incarnation == self.incarnation {
+                self.heartbeat_seq = self.heartbeat_seq.max(record.heartbeat_seq);
+            }
+            self.last_renewed_at_ms = self.last_renewed_at_ms.max(record.renewed_at_ms);
         }
+        self.retired_through = self.retired_through.max(state.retired_through());
+        self.last_token = Some(token);
         Ok(())
+    }
+
+    fn superseded_error(&self) -> CoordError {
+        CoordError::InvalidTransition(format!(
+            "liveness incarnation {} for {:?} has been superseded",
+            self.incarnation, self.node_id
+        ))
     }
 }

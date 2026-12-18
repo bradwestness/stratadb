@@ -14,6 +14,8 @@ use super::*;
 
 #[path = "restore/activation.rs"]
 mod activation;
+#[path = "restore/fence_takeover.rs"]
+mod fence_takeover;
 #[path = "restore/interrupted.rs"]
 mod interrupted;
 #[path = "restore/preflight.rs"]
@@ -90,11 +92,11 @@ fn next_claim(old: &PartitionHead, owner: &str, stamp: u64) -> PartitionHead {
     .unwrap()
 }
 
-async fn write_and_seal<'a, S: ObjectStore>(
-    store: &'a S,
+async fn write_initial_archive_slot(
+    store: &impl ObjectStore,
     owner: &PartitionHead,
     frames: &[Bytes],
-) -> ArchiveFenceCursor<'a, S> {
+) {
     let mut segment = SegmentBuilder::new(SegmentHeader {
         sequence: 1,
         node_epoch: owner.owner_node_epoch,
@@ -110,10 +112,18 @@ async fn write_and_seal<'a, S: ObjectStore>(
         .put(&slot, segment.finish(), PutMode::Create)
         .await
         .unwrap();
+}
+
+async fn write_and_seal<'a, S: ObjectStore>(
+    store: &'a S,
+    owner: &PartitionHead,
+    frames: &[Bytes],
+) -> ArchiveFenceCursor<'a, S> {
+    write_initial_archive_slot(store, owner, frames).await;
     let mut cursor = ArchiveFenceCursor::new(
         PARTITION,
         GENERATION,
-        class,
+        owner.retention_class,
         ArchiveIncarnation {
             node_id: owner.owner.clone(),
             node_epoch: owner.owner_node_epoch,

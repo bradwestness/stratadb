@@ -1,21 +1,27 @@
 //! Create-only fencing at the first physical gap in an uploader stream.
 
-use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError};
+use strata_substrate::{Clock, Epoch, ObjectPath, ObjectStore, StoreError};
 use thiserror::Error;
 
+use super::fence_slot::{StreamFenceIntent, create_or_resolve};
 use super::slot::{PhysicalSlot, read_slot};
 use super::{
-    ArchiveError, ArchiveIncarnation, ArchivePartition, ArchiveReadError, SegmentFence,
-    segment_path_in,
+    ArchiveError, ArchiveIncarnation, ArchivePartition, ArchiveReadError, FencedReplayError,
+    SegmentFence, TakeoverSnapshot, segment_path_in,
 };
-use crate::coord::RetentionClass;
+use crate::TierProfile;
+use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
+use crate::coord::{
+    BootRetirement, CoordError, LivenessTracker, PartitionState, RetentionClass, StormGuard,
+    load_owner_history_entry, reserve_stream_fence,
+};
 
 /// Outcome of processing one slot while sealing a stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FenceStep {
     /// A valid data segment occupies this slot. The cursor moves to the next slot.
     Occupied { sequence: u64 },
-    /// The conditional create outcome is unresolved. Retry this same slot.
+    /// Retirement or the conditional create is unconfirmed. Retry this same slot.
     Retry { sequence: u64 },
     /// A durable fence closes the contiguous stream at the returned slot.
     Sealed {
@@ -29,6 +35,16 @@ pub enum FenceStep {
 pub enum FenceError {
     #[error("archive stream retention protection is unverified")]
     RetentionUnverified,
+    #[error("stream identity disagrees with the pinned degraded takeover head")]
+    HeadMismatch,
+    #[error("activation epoch {0:?} does not authorize this archive uploader")]
+    ActivationMismatch(Epoch),
+    #[error("node {node_id:?} still has live incarnation {incarnation}")]
+    UploaderStillLive { node_id: String, incarnation: u64 },
+    #[error(transparent)]
+    Snapshot(#[from] FencedReplayError),
+    #[error(transparent)]
+    Coordination(#[from] CoordError),
     #[error(transparent)]
     Read(#[from] ArchiveReadError),
     #[error(transparent)]
@@ -37,6 +53,34 @@ pub enum FenceError {
     Store(#[from] StoreError),
     #[error("archive sequence exhausted before a fence could be placed")]
     Exhausted,
+}
+
+impl FenceError {
+    const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Store(err) => is_store_outage(err),
+            Self::Coordination(err) => is_coord_outage(err),
+            Self::Read(err) | Self::Snapshot(FencedReplayError::Read(err)) => err.is_store_outage(),
+            _ => false,
+        }
+    }
+}
+
+struct CheckedFence<'a, 's, S, C> {
+    snapshot: &'a TakeoverSnapshot<'s, S>,
+    upload_epoch: Epoch,
+    tracker: &'a mut LivenessTracker,
+    guard: &'a mut StormGuard,
+    clock: &'a C,
+}
+
+impl<S, C: Clock> CheckedFence<'_, '_, S, C> {
+    fn admit(&mut self) -> Result<(), CoordError> {
+        let now = self.clock.now();
+        self.guard.check_allowed(now)?;
+        self.guard.record_takeover_attempt(now);
+        Ok(())
+    }
 }
 
 /// Retention evidence supplied by the takeover caller for the exact physical stream.
@@ -119,9 +163,177 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         })
     }
 
-    /// Reads one physical slot, optionally creating a fence and resolving an
-    /// ambiguous create. Cancellation and storage failures leave the slot retryable.
+    /// Reads one physical slot and seals a gap using the caller's established
+    /// takeover authority. Cancellation and storage failures leave the slot retryable.
     pub async fn next(&mut self) -> Result<FenceStep, FenceError> {
+        self.next_at_gap(async |cursor, path, sequence| {
+            Ok(
+                create_or_resolve(cursor.store, path, cursor.fence(sequence))
+                    .await?
+                    .0,
+            )
+        })
+        .await
+    }
+
+    /// Reads one physical slot and checks the uploader's activation and liveness
+    /// before creating a fence at a gap. Pass the tracker for the snapshot's store
+    /// and the storm guard used by the ensuing takeover.
+    /// An expired uploader is durably retired before sealing. A live uploader,
+    /// a changed head, or contested retirement leaves the gap retryable.
+    pub async fn next_if_expired<C: Clock>(
+        &mut self,
+        snapshot: &TakeoverSnapshot<'_, S>,
+        upload_epoch: Epoch,
+        tracker: &mut LivenessTracker,
+        storm_guard: &mut StormGuard,
+        clock: &C,
+    ) -> Result<FenceStep, FenceError> {
+        self.check_snapshot(snapshot, upload_epoch)?;
+        let inspecting = matches!(self.position, FencePosition::Inspect(_));
+        let mut checked = CheckedFence {
+            snapshot,
+            upload_epoch,
+            tracker,
+            guard: storm_guard,
+            clock,
+        };
+        let result = self
+            .next_at_gap(async |cursor, path, sequence| {
+                cursor.seal_checked(path, sequence, &mut checked).await
+            })
+            .await;
+        match &result {
+            Err(err) if err.is_store_outage() => storm_guard.record_store_failure(clock.now()),
+            Ok(FenceStep::Occupied { .. } | FenceStep::Sealed { .. }) if inspecting => {
+                storm_guard.record_store_success(clock.now());
+            }
+            Err(FenceError::UploaderStillLive { .. }) => {
+                storm_guard.record_store_success(clock.now());
+            }
+            _ => {}
+        }
+        result
+    }
+
+    async fn seal_checked<C: Clock>(
+        &self,
+        path: &ObjectPath,
+        sequence: u64,
+        checked: &mut CheckedFence<'_, '_, S, C>,
+    ) -> Result<PhysicalSlot, FenceError> {
+        let reservation = match self.reserve_checked_slot(sequence, checked).await {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => return Ok(PhysicalSlot::Missing),
+            Err(FenceError::Coordination(CoordError::AmbiguousWrite(_))) => {
+                checked.guard.record_store_failure(checked.clock.now());
+                return Ok(PhysicalSlot::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        let (slot, unconfirmed_write) =
+            create_or_resolve(self.store, path, reservation.fence).await?;
+        if unconfirmed_write {
+            checked.guard.record_store_failure(checked.clock.now());
+        }
+        Ok(slot)
+    }
+
+    async fn reserve_checked_slot<C: Clock>(
+        &self,
+        sequence: u64,
+        checked: &mut CheckedFence<'_, '_, S, C>,
+    ) -> Result<Option<StreamFenceIntent>, FenceError> {
+        if !self.retire_uploader(checked).await? {
+            return Ok(None);
+        }
+        let snapshot = checked.snapshot;
+        let reservation = reserve_stream_fence(
+            self.store,
+            &snapshot.head().partition_id,
+            snapshot.token(),
+            StreamFenceIntent {
+                node_id: self.incarnation.node_id.clone(),
+                class: self.class,
+                fence: self.fence(sequence),
+            },
+        )
+        .await?;
+        if reservation.is_none() {
+            snapshot.verify_current().await?;
+        }
+        Ok(reservation)
+    }
+
+    fn check_snapshot(
+        &self,
+        snapshot: &TakeoverSnapshot<'_, S>,
+        upload_epoch: Epoch,
+    ) -> Result<(), FenceError> {
+        let head = snapshot.head();
+        let same_partition =
+            ArchivePartition::parse(&head.partition_id).as_ref() == Some(&self.partition);
+        if !std::ptr::eq(self.store, snapshot.store())
+            || !same_partition
+            || head.generation != self.generation
+            || head.state != PartitionState::Active
+            || head.tier_profile != TierProfile::Full
+            || !head.degraded
+            || head.prev_quorum.is_some()
+            || (head.activated && head.epoch == upload_epoch && self.class != head.retention_class)
+        {
+            return Err(FenceError::HeadMismatch);
+        }
+        Ok(())
+    }
+
+    async fn retire_uploader<C: Clock>(
+        &self,
+        checked: &mut CheckedFence<'_, '_, S, C>,
+    ) -> Result<bool, FenceError> {
+        let snapshot = checked.snapshot;
+        let upload_epoch = checked.upload_epoch;
+        let activation =
+            load_owner_history_entry(self.store, snapshot.head(), upload_epoch).await?;
+        if !activation.is_some_and(|entry| {
+            entry.authorizes_upload(&self.incarnation.node_id, self.incarnation.node_epoch)
+        }) {
+            return Err(FenceError::ActivationMismatch(upload_epoch));
+        }
+        let node_id = &self.incarnation.node_id;
+        let incarnation = self.incarnation.node_epoch;
+        let retirement = checked
+            .tracker
+            .prepare_retirement(self.store, node_id, incarnation, checked.clock)
+            .await?;
+        if matches!(retirement, BootRetirement::Live) {
+            return Err(FenceError::UploaderStillLive {
+                node_id: node_id.clone(),
+                incarnation,
+            });
+        }
+        if let BootRetirement::Pending(cas) = retirement {
+            let reserved = cas
+                .reserve(
+                    self.store,
+                    &snapshot.head().partition_id,
+                    snapshot.token(),
+                    || checked.admit(),
+                )
+                .await?;
+            let retired = reserved && cas.confirm(self.store).await?;
+            snapshot.verify_current().await?;
+            return Ok(retired);
+        }
+        snapshot.verify_current().await?;
+        checked.admit()?;
+        Ok(true)
+    }
+
+    async fn next_at_gap(
+        &mut self,
+        seal: impl AsyncFnOnce(&Self, &ObjectPath, u64) -> Result<PhysicalSlot, FenceError>,
+    ) -> Result<FenceStep, FenceError> {
         let sequence = match &self.position {
             FencePosition::Inspect(sequence) => *sequence,
             FencePosition::Sealed(path, fence) => {
@@ -142,7 +354,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         )?;
         let mut slot = read_slot(self.store, &path, self.incarnation.node_epoch, sequence).await?;
         if matches!(slot, PhysicalSlot::Missing) {
-            slot = self.create_or_resolve(&path, sequence).await?;
+            slot = seal(self, &path, sequence).await?;
         }
         match slot {
             PhysicalSlot::Segment(_) => {
@@ -178,25 +390,12 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         self.class
     }
 
-    async fn create_or_resolve(
-        &self,
-        path: &ObjectPath,
-        sequence: u64,
-    ) -> Result<PhysicalSlot, FenceError> {
-        let fence = SegmentFence {
+    const fn fence(&self, sequence: u64) -> SegmentFence {
+        SegmentFence {
             fenced_node_epoch: self.incarnation.node_epoch,
             sequence,
             fenced_by_epoch: self.target_epoch.0,
             created_at_ms: self.created_at_ms,
-        };
-        match self.store.put(path, fence.encode()?, PutMode::Create).await {
-            Ok(_) => Ok(PhysicalSlot::Fence(fence)),
-            Err(
-                StoreError::AlreadyExists(_)
-                | StoreError::Precondition(_)
-                | StoreError::Indeterminate(_),
-            ) => Ok(read_slot(self.store, path, self.incarnation.node_epoch, sequence).await?),
-            Err(err) => Err(err.into()),
         }
     }
 }

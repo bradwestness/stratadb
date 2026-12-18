@@ -239,7 +239,7 @@ async fn check_partial_upload(conflict: bool) {
     }
 }
 
-async fn put_upload(store: &MemoryObjectStore, epoch: Epoch, entries: Vec<LogEntry>) {
+pub(super) async fn put_upload(store: &MemoryObjectStore, epoch: Epoch, entries: Vec<LogEntry>) {
     let start = entries.first().unwrap().position;
     let end = entries.last().unwrap().position;
     let path = degraded_segment_path(PARTITION, epoch, start, end).unwrap();
@@ -284,40 +284,6 @@ async fn ordinary_recovery_cannot_activate_a_newer_incarnations_claim() {
         load_head(&env.store, PARTITION).await.unwrap(),
         (claimed, token)
     );
-}
-
-#[tokio::test]
-async fn sealed_takeover_rejects_a_conflicting_a5_record_with_a_matching_tip() {
-    for split_upload in [false, true] {
-        let env = stamped_env();
-        let mut head = acknowledged_head();
-        head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(3));
-        create_head(&env.store, &head).await.unwrap();
-        let frames = [
-            barrier_frame(1, 1, 0),
-            write_frame(2, 1, 1),
-            write_frame(3, 1, 1),
-        ];
-        let sealed = write_and_seal(&env.store, &head, &frames).await;
-        let mut entries = log_entries(&frames);
-        entries[1].payload = LogRecord::Data {
-            payload: Bytes::from_static(b"conflicting acknowledged mutation"),
-        }
-        .encode()
-        .unwrap();
-        if split_upload {
-            let tip = entries.pop().unwrap();
-            put_upload(&env.store, head.epoch, vec![tip]).await;
-        }
-        put_upload(&env.store, head.epoch, entries).await;
-        let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
-        assert!(matches!(
-            take_over(&env, replica, &first_source(&sealed)).await,
-            Err(FencedRestoreError::DegradedCoverage(point)) if point.position == LogPosition(2)
-        ));
-        assert_eq!(env.log.read(LogPosition(1), 1).await.unwrap(), []);
-        assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
-    }
 }
 
 #[tokio::test]
@@ -491,7 +457,7 @@ async fn ordinary_recovery_ignores_a_late_activation_upload_from_an_abandoned_cl
     );
 }
 
-fn log_entries(frames: &[Bytes]) -> Vec<LogEntry> {
+pub(super) fn log_entries(frames: &[Bytes]) -> Vec<LogEntry> {
     frames
         .iter()
         .map(|frame| stle_to_log_entry(frame).unwrap().1)

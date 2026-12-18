@@ -147,6 +147,7 @@ async fn sealed_recovery_checks_retired_uploads_committed_by_ordinary_activation
         degraded_segment_path(PARTITION, Epoch(2), LogPosition(3), LogPosition(3)).unwrap();
     assert!(env.store.get(&barrier_upload, None).await.is_ok());
     let second = write_and_seal(&env.store, owner.head(), &[barrier_frame(3, 2, 1)]).await;
+    let before = load_head(&env.store, PARTITION).await.unwrap();
 
     env.node_id = "node-c";
     env.boot = NonZeroU64::new(SECOND_STAMP + 1);
@@ -160,7 +161,7 @@ async fn sealed_recovery_checks_retired_uploads_committed_by_ordinary_activation
         }))
     ));
     assert_eq!(env.log.read(LogPosition(1), 1).await.unwrap(), []);
-    assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
+    assert_eq!(load_head(&env.store, PARTITION).await.unwrap(), before);
 }
 
 pub(super) fn conflicting_write() -> Bytes {
@@ -230,6 +231,7 @@ async fn check_stream_overlap(boundary: u64, planned: bool, copy_after_barrier: 
     env.boot = NonZeroU64::new(SECOND_STAMP + 1);
     env.log = MemoryLogDevice::default();
     let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let before = load_head(&env.store, PARTITION).await.unwrap();
     let outcome = if planned {
         let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
         let plan = plan_sealed_recovery(&snapshot, LogPoint::default(), &[&first, &second])
@@ -246,7 +248,7 @@ async fn check_stream_overlap(boundary: u64, planned: bool, copy_after_barrier: 
         )))
     ));
     assert_eq!(env.log.read(LogPosition(1), 1).await.unwrap(), []);
-    assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
+    assert_eq!(load_head(&env.store, PARTITION).await.unwrap(), before);
 }
 
 #[tokio::test]

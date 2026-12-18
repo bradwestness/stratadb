@@ -1,4 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 
 use super::ArchiveError;
 use crate::repl::crc32c;
@@ -8,7 +9,7 @@ const VERSION_WORD: u32 = 1;
 const LEN: usize = 44;
 
 /// Tombstone stored at the first unallocated sequence of a fenced node incarnation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SegmentFence {
     pub fenced_node_epoch: u64,
     pub sequence: u64,

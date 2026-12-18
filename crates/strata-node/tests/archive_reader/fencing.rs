@@ -7,6 +7,9 @@ use strata_substrate::{ByteRange, Object, ObjectMeta, Redundancy, StoreError, St
 
 use super::*;
 
+#[path = "fencing/expiry.rs"]
+mod expiry;
+
 fn fence_cursor<'a, S: ObjectStore>(
     epoch: u64,
     retention: &FenceRetention<'a, S>,

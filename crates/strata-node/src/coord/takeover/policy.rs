@@ -3,6 +3,7 @@
 use strata_substrate::{Epoch, VersionToken};
 
 use super::{ArchiveFenceRef, CoordError, PartitionHead};
+use crate::coord::head::validate_takeover_fence;
 
 pub(crate) enum PrecheckFence<'a> {
     Deferred,
@@ -11,8 +12,15 @@ pub(crate) enum PrecheckFence<'a> {
 }
 
 impl PrecheckFence<'_> {
-    fn sealed(&self) -> bool {
+    pub(super) fn sealed(&self) -> bool {
         matches!(self, Self::Sealed(_))
+    }
+
+    pub(super) fn validate_initial_fence(&self, head: &PartitionHead) -> Result<(), CoordError> {
+        if let Self::Static(fence) = self {
+            validate_takeover_fence(head, fence.as_ref())?;
+        }
+        Ok(())
     }
 
     pub(super) fn verify_token(&self, token: &VersionToken) -> Result<(), CoordError> {

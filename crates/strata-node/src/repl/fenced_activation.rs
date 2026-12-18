@@ -20,13 +20,16 @@ impl PartitionOwner {
         &mut self,
         env: &E,
         recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
+        verified_prefix: Option<VerifiedPrefix>,
     ) -> Result<LogPosition, FencedRestoreError> {
         let node_epoch = env
             .local_node_epoch(&self.node_id)
             .filter(|epoch| epoch.get() == self.head.owner_node_epoch)
             .ok_or(FencedRestoreError::BootIncarnation)?;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        let (snapshot, prefix) = self.prepare_sealed_restore(env, recovery, log).await?;
+        let (snapshot, prefix) = self
+            .prepare_sealed_restore(env, recovery, log, verified_prefix)
+            .await?;
         let outcome = write_restore(
             &snapshot,
             recovery.sources,
@@ -74,6 +77,7 @@ impl PartitionOwner {
         env: &'a E,
         recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
         log: &E::Log,
+        verified_prefix: Option<VerifiedPrefix>,
     ) -> Result<(TakeoverSnapshot<'a, E::PrimaryStore>, VerifiedPrefix), FencedRestoreError> {
         let store = env.primary_store();
         let snapshot =
@@ -93,6 +97,7 @@ impl PartitionOwner {
             &self.local_replica,
             recovery.anchor,
             true,
+            verified_prefix,
         )
         .await?;
         if !self.head.sealed_recovery_required {

@@ -5,10 +5,11 @@ use thiserror::Error;
 
 use crate::TierProfile;
 use crate::archive::{
-    ArchiveFenceCursor, ArchiveIncarnation, FencedReplay, FencedReplayError, FencedReplayStep,
-    TakeoverSnapshot,
+    ArchiveFenceCursor, ArchiveIncarnation, CatalogError, FencedReplay, FencedReplayError,
+    FencedReplayStep, ReplayError, TakeoverSnapshot,
 };
-use crate::coord::{OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
+use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
+use crate::coord::{CoordError, OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
 
 use super::quorum_recovery::{append_epoch_barrier, epoch_barrier_entry};
 use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
@@ -23,6 +24,7 @@ pub(crate) use replay_budget::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
 };
 
+use degraded_coverage::{UploadCheck, verify_replay_uploads};
 use replay_budget::ReplayBudget;
 use writer::RestoreWriter;
 
@@ -122,6 +124,35 @@ pub enum FencedRestoreError {
     Replica(#[from] ReplError),
 }
 
+impl FencedRestoreError {
+    pub(super) const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Replay(
+                FencedReplayError::Read(err) | FencedReplayError::Replay(ReplayError::Archive(err)),
+            ) => err.is_store_outage(),
+            Self::Replica(ReplError::Store(err))
+            | Self::Replay(FencedReplayError::Replay(
+                ReplayError::Frame(ReplError::Store(err))
+                | ReplayError::Catalog(CatalogError::Store(err)),
+            )) => is_store_outage(err),
+            Self::Replica(ReplError::Coord(err))
+            | Self::Replay(FencedReplayError::Replay(ReplayError::Frame(ReplError::Coord(err)))) => {
+                is_coord_outage(err)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl From<CoordError> for FencedRestoreError {
+    fn from(error: CoordError) -> Self {
+        match error {
+            CoordError::SealedPlanHeadChanged => FencedReplayError::HeadChanged.into(),
+            other => ReplError::from(other).into(),
+        }
+    }
+}
+
 /// Reconstructs a journal from the selected, sealed streams in activation order.
 /// The caller must own the claimed unactivated head and supply all required
 /// streams and a verified local anchor. The caller serializes this operation with
@@ -138,7 +169,7 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     log: &L,
     anchor: LogPoint,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
-    let prefix = preflight_restore(snapshot, sources, local, anchor, false).await?;
+    let prefix = preflight_restore(snapshot, sources, local, anchor, false, None).await?;
     write_restore(snapshot, sources, local, log, prefix).await
 }
 
@@ -146,6 +177,31 @@ pub(super) struct VerifiedPrefix {
     anchor: LogPoint,
     through: LogPoint,
     entries: Vec<LogEntry>,
+}
+
+/// Check the pinned recovery boundary before publishing a sealed-only claim.
+pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+    sources: &[FencedRecoverySource<'a, S>],
+    local: &ReplicaState,
+    anchor: LogPoint,
+    previous: &OwnerHistoryEntry,
+) -> Result<VerifiedPrefix, FencedRestoreError> {
+    let head = snapshot.head();
+    let activation = final_activation(head, sources.last(), previous)?;
+    verify_local_anchor(local, anchor).await?;
+    let prefix = verify_prefix(snapshot, sources, local, anchor).await?;
+    verify_restore_boundary(head, previous, activation, prefix.through)?;
+    verify_replay_uploads(
+        snapshot,
+        activation.epoch,
+        &prefix,
+        local,
+        UploadCheck::BeforeClaim,
+    )
+    .await?;
+    snapshot.verify_current().await?;
+    Ok(prefix)
 }
 
 impl VerifiedPrefix {
@@ -167,6 +223,7 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     local: &ReplicaState,
     anchor: LogPoint,
     activating: bool,
+    verified_prefix: Option<VerifiedPrefix>,
 ) -> Result<VerifiedPrefix, FencedRestoreError> {
     let head = snapshot.head();
     validate_takeover(head, local, sources.is_empty())?;
@@ -177,20 +234,19 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
         .map_err(ReplError::from)?
         .ok_or(FencedRestoreError::MissingPreviousStream)?;
     let activation = final_activation(head, sources.last(), &previous)?;
-    let prefix = verify_prefix(snapshot, sources, local, anchor).await?;
+    let prefix = match verified_prefix {
+        Some(prefix) => prefix,
+        None => verify_prefix(snapshot, sources, local, anchor).await?,
+    };
     verify_restore_boundary(head, &previous, activation, prefix.through)?;
     let barrier = epoch_barrier_entry(head, prefix.through)?;
-    if activating {
+    let check = if activating {
         verify_staged_activation(local, &prefix, &barrier).await?;
-    }
-    degraded_coverage::verify_replay_uploads(
-        snapshot,
-        activation.epoch,
-        &prefix,
-        local,
-        activating.then_some(&barrier),
-    )
-    .await?;
+        UploadCheck::Activate(&barrier)
+    } else {
+        UploadCheck::Restore
+    };
+    verify_replay_uploads(snapshot, activation.epoch, &prefix, local, check).await?;
     snapshot.verify_current().await?;
     Ok(prefix)
 }
@@ -319,6 +375,13 @@ async fn verify_restore_replica(
             return Err(FencedRestoreError::Witness(required));
         }
     }
+    verify_local_anchor(local, anchor).await
+}
+
+async fn verify_local_anchor(
+    local: &ReplicaState,
+    anchor: LogPoint,
+) -> Result<(), FencedRestoreError> {
     if anchor.position < local.commit_index().await
         || local.point_at(anchor.position).await != Some(anchor)
     {
