@@ -144,7 +144,9 @@ async fn run_archive(
         .prefix
         .borrow()
         .map_or(LogPosition(0), |prefix| prefix.applied);
-    let resumed = resume::find(ctx, &archive.head, applied).await;
+    let Some(resumed) = resume::find(ctx, &archive.head, applied).await else {
+        return;
+    };
     let after = resumed.point();
     if ctx.is_shutting_down() {
         return;

@@ -13,6 +13,8 @@ use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore, PutMode};
 
 #[path = "archive_replay/activation.rs"]
 mod activation;
+#[path = "archive_replay/recovery.rs"]
+mod recovery;
 
 const GENERATION: u64 = 3;
 const NODE: &str = "node-a";
