@@ -198,6 +198,10 @@ impl Segment {
     pub fn runs(&self) -> &[SegmentRun] {
         &self.runs
     }
+
+    pub(super) fn into_runs(self) -> Vec<SegmentRun> {
+        self.runs
+    }
 }
 
 fn decode_footer(raw: &[u8]) -> Result<(usize, usize), ArchiveError> {

@@ -2,7 +2,7 @@ use bytes::{Buf, BufMut, Bytes};
 use strata_substrate::{Epoch, LogPosition};
 
 use super::ArchiveError;
-use crate::repl::{STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader, decode_stle};
+use crate::repl::{STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader, StleKind, decode_stle};
 
 pub(super) const INDEX_ENTRY_LEN: usize = 64;
 
@@ -136,6 +136,53 @@ impl SegmentRun {
     pub fn frames(&self) -> impl Iterator<Item = Bytes> {
         let mut raw = self.body.clone();
         std::iter::from_fn(move || read_frame(&mut raw).ok())
+    }
+
+    /// Appends contiguous views of the frames authorized by the upload epoch's barrier.
+    pub(super) fn append_trusted(
+        self,
+        barrier: LogPosition,
+        runs: &mut Vec<Self>,
+    ) -> Result<(), ArchiveError> {
+        let mut raw = self.body.clone();
+        let mut span = None;
+        while !raw.is_empty() {
+            let start = self.body.len() - raw.len();
+            let frame = read_frame(&mut raw)?;
+            let header = checked_frame_header(&frame, self.index.upload_epoch)?;
+            let recovered = header.epoch < self.index.upload_epoch;
+            let before_barrier = header.position < barrier;
+            if recovered && !before_barrier {
+                return Err(ArchiveError::Format(
+                    "recovered STSG frame reaches or exceeds activation barrier",
+                ));
+            }
+            if header.position == barrier && header.kind != StleKind::Barrier {
+                return Err(ArchiveError::Format(
+                    "STSG frame at activation position is not a barrier",
+                ));
+            }
+            if !recovered && before_barrier {
+                self.finish_span(span.take(), start, runs);
+            } else if let Some((_, index)) = &mut span {
+                index.extend(header, frame.len());
+            } else {
+                let index = RunIndex::new(header, self.index.upload_epoch, start, frame.len());
+                span = Some((start, index));
+            }
+        }
+        self.finish_span(span, self.body.len(), runs);
+        Ok(())
+    }
+
+    fn finish_span(&self, span: Option<(usize, RunIndex)>, end: usize, runs: &mut Vec<Self>) {
+        if let Some((start, mut index)) = span {
+            index.byte_offset += self.index.byte_offset;
+            runs.push(Self {
+                index,
+                body: self.body.slice(start..end),
+            });
+        }
     }
 }
 

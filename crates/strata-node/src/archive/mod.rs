@@ -1,12 +1,14 @@
 //! Node-wide archive segment and fence formats.
 
 mod fence;
+mod reader;
 mod run;
 mod segment;
 mod upload;
 mod upload_store;
 
 pub use fence::SegmentFence;
+pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use upload::{

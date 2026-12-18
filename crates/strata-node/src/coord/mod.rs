@@ -29,6 +29,7 @@ pub use metadata::{
     OwnerHistoryEntry, PartitionState, RetentionClass, TierProfile, cap_owned_partition_list,
     monotonic_timestamp_ms,
 };
+pub(crate) use owner_history::OwnerHistoryCursor;
 pub use owner_history::load_owner_history_entry;
 pub use storm_guard::{StormGuard, StormGuardConfig};
 pub use takeover::{
