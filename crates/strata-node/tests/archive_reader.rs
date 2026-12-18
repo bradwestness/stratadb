@@ -15,6 +15,8 @@ use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, PutMode};
 
 #[path = "archive_reader/history.rs"]
 mod history;
+#[path = "archive_reader/journal.rs"]
+mod journal;
 
 const PARTITION: &str = "0000000000000001";
 const NODE: &str = "node-a";

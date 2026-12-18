@@ -4,12 +4,12 @@ Authoritative specification of byte layouts, key encoding, journal and archive f
 
 ## 1. Conventions & Limits
 
-- **Byte order:** Little-endian for all framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJX`, `STSG`, `STFN`, SST). Big-endian strictly for order-preserving key encoding (`strata-keys`).
+- **Byte order:** Little-endian for framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJX`, `STSG`, `STFN`, SST). Order-preserving keys (`strata-keys`) and the full-profile journal payload carried by STLE v3 use big-endian fields.
 - **Checksums:** Fields named `crc32c` use Castagnoli CRC32C (`0x1EDC6F41`). The STSG `total_crc32` field uses IEEE CRC-32.
 - **Identifiers:**
   - `cluster_generation`: unsigned `u64` (starts at `1`; incremented on cold restore).
   - `keyspace_id`: unsigned `u32` (never `0`; assigned monotonically via create-only claim objects).
-  - `partition_id`: unsigned `u64` (rendered as 16 lowercase hex digits in paths and JSON, e.g. `0000000000000001`).
+  - `partition_id`: unsigned `u64` (rendered as 16 lowercase hex digits in paths and JSON, e.g. `0000000000000001`). The server also accepts portable textual head IDs, including `p0`. These heads use binary ID zero in partition-specific segment namespaces.
   - `node_id`: ASCII `[a-z0-9][a-z0-9._-]{0,62}`. Configured explicitly (required for stateless nodes without a local data directory) or generated once into `node.json` on disk.
   - `node_epoch`: strictly monotonic `u64` incremented on every node process start and bumped by peers during takeover.
 - **Object path grammar:** Path segments built by the engine use lowercase ASCII `[a-z0-9_.-]`, with a literal uppercase `T` in UTC catalog buckets. The `filesystem` adapter rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and path traversal (`..`). User key strings accept any valid UTF-8 and are never embedded directly into object paths.
@@ -70,14 +70,14 @@ Group-level idempotency keys (`group_prefix || 0xFE || idempotency_key`) stay co
 
 ## 3. Binary Log, Journal & Archive Formats
 
-All log entries share a single canonical binary representation (`STLE`) from sequencer to local journal, peer replication wire frames, archived segments, and object-store log objects — **never re-encoded** between tiers.
+STLE frames carry a versioned payload. The full-profile archive wraps the stored journal payload in STLE v3 without changing its bytes. Archive segments preserve complete STLE frames verbatim.
 
 ### 3.1 Log Entry Frame (`STLE`)
 
 ```text
 Offset  Size  Field
 0       4     magic            "STLE" (0x53 0x54 0x4C 0x45)
-4       1     version          1 (v1); 2 reserved for TTL-bearing write payloads
+4       1     version          1 (v1); 2 reserved for TTL; 3 (full-profile journal)
 5       1     kind             1=Write, 2=Barrier, 3=Seal(Split), 4=Noop, 5=ProfileSeal
 6       2     flags            bit 0: zstd compressed payload; bits 1..15: 0
 8       8     partition_id     u64 LE
@@ -93,7 +93,7 @@ Offset  Size  Field
 
 Total header + trailer overhead: `60` bytes.
 
-#### Entry Kind Payloads
+#### STLE v1 Entry Kind Payloads
 
 1. **`Write` (kind = 1):**
    - `payload_version: u8` (`1` = standard; `2` = adds per-op `reason`, `ttl_mode`, `ttl_s`, `expires_at_us`)
@@ -118,6 +118,26 @@ Total header + trailer overhead: `60` bytes.
    - `from_profile: u8` (`1=object`, `2=memory-object`, `3=full`)
    - `to_profile: u8`
    - `switch_epoch: u64`
+
+#### STLE v3 Full-Profile Journal Payloads
+
+The header and checksums use the same layout as v1, with `version = 3` and `flags = 0`. The payload is the exact tagged journal `LogRecord`:
+
+- **Barrier (`kind = 2`)** carries tag `0x01` followed by the eight-byte big-endian activation epoch, equal to the frame epoch. Its frame `hlc_us` is zero.
+- **Write (`kind = 1`)** carries tag `0x02` followed by the encoded `DocLogRecord`. The frame `hlc_us` equals the record's update timestamp in microseconds.
+
+A `DocLogRecord` starts with `record_version: u8 = 1`, `request_kind: u8` (1=Put, 2=Patch, 3=Delete, 4=Batch), `updated_at_micros: i64`, `request_fingerprint: u64`, an optional idempotency key (`u16` byte length followed by UTF-8 bytes, length zero when absent), and `mutation_count: u16`. The mutations follow in request order. Each starts with the mutation kind (`u8`) and stored key (`u16` length followed by key bytes):
+
+| Kind | Fields after stored key |
+| --- | --- |
+| 1 (Put) | New JSON, `has_previous: u8` (0 or 1), and the previous snapshot if present |
+| 2 (Patch) | New JSON and previous snapshot |
+| 3 (Delete) | Previous snapshot |
+| 4 (NoopDelete) | None |
+
+JSON fields have a `u32` byte length followed by the original UTF-8 document bytes. A previous snapshot is JSON followed by `epoch: u64`, `position: u64`, and `updated_at_micros: i64`. Multi-byte fields in the journal payload are big-endian.
+
+Replay v3 in position order using the journal codec. After validating the frame, reconstruct a journal entry from its epoch, position, and complete payload. Decode the tag with `LogRecord::decode` and decode writes with `DocLogRecord::decode`. The document codec preserves before-images, operation order, and idempotency metadata.
 
 ### 3.2 Node-Wide Local Journal (`FormattedJournal` / `NodeJournal`)
 
@@ -161,6 +181,14 @@ All tier profiles (`full`, `object`, and `memory-object`) share one unified node
 
 - **Unified segment path:**
   `gen-{g}/segments/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+- **Default `p0` segment path:**
+  `gen-{g}/segments/p0/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+  Segments and fences in this namespace belong to `p0`. The hexadecimal head `0000000000000000` uses the unified path.
+- **Other textual partition segment path:**
+  `gen-{g}/segments/by-partition/{encoded_partition_id}/{retention_class}/{node_id}/{node_epoch}/{seq:012}.stsg`
+  The encoded partition ID scopes binary frame ID zero to that head. Portable IDs use 1–128 ASCII bytes from `[A-Za-z0-9._-]`, excluding `.` and `..`.
+
+The path preserves node IDs matching `[a-z0-9][a-z0-9._-]{0,62}`. Any other portable node ID is encoded with a leading underscore. For both encoded node and partition IDs, split the original bytes into chunks of at most 64 bytes, encode each chunk in lowercase hex, and join the chunks with a slash.
 
 `full` archiving and degraded RF-1 commits run this uploader with `max_in_flight = 1`; stateless `object` / `memory-object` profiles run the same uploader with `max_in_flight = 1..=4`, contiguous `seq` prefix commits, and a configurable idle-silent flush tick (see [protocol.md](protocol.md#6-stateless-object-store-log-object--memory-object-profiles)).
 

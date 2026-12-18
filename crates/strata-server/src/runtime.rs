@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 
+use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::{ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
@@ -38,6 +39,7 @@ pub struct RunningNode {
     ctx: Arc<ServerContext>,
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
+    archive_task: Option<JoinHandle<()>>,
 }
 
 impl RunningNode {
@@ -125,11 +127,12 @@ impl RunningNode {
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
         let server_task = spawn_grpc_server(listener, &ctx, ctx.subscribe_shutdown());
 
-        let running = Self {
+        let mut running = Self {
             local_addr,
             ctx,
             server_task: Some(server_task),
             liveness_task: Some(liveness_task),
+            archive_task: None,
         };
 
         if let (Some(replica_state), Some((head, token))) = (replica, partition_head)
@@ -148,6 +151,7 @@ impl RunningNode {
             return Err(err);
         }
 
+        running.archive_task = archive_runtime::spawn(&running.ctx).await;
         running.ctx.set_ready(true);
         Ok(running)
     }
@@ -183,6 +187,9 @@ impl RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         if let Some(task) = self.liveness_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.archive_task.take() {
             let _ = task.await;
         }
         let server_res = if let Some(mut task) = self.server_task.take() {
@@ -224,6 +231,9 @@ impl Drop for RunningNode {
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
         if let Some(task) = self.liveness_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.archive_task.take() {
             task.abort();
         }
         if let Some(task) = self.server_task.take() {

@@ -2,6 +2,7 @@
 //! live gRPC services (`strata.peer.v1.PeerReplication`, `strata.v1.StrataData`,
 //! `strata.v1.StrataAdmin`), and single-partition node runtime.
 
+mod archive_runtime;
 pub mod config;
 pub mod env;
 pub mod grpc;

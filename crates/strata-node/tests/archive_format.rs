@@ -41,10 +41,29 @@ fn segment_and_fence_share_the_canonical_path() {
             .as_str(),
         "gen-7/segments/archive/node-a.1/43/000000000002.stsg"
     );
-    for invalid in ["", ".", "..", "/x", "x/../y", "-node", "Node", "nöde"] {
+    for invalid in ["", ".", "..", "/x", "x/../y", "nöde", &"a".repeat(129)] {
         assert!(segment_path(7, RetentionClass::Hot, invalid, 43, 2).is_err());
     }
     assert!(segment_path(7, RetentionClass::Standard, "node", 43, 0).is_err());
+}
+
+#[test]
+fn extended_node_ids_use_reversible_portable_path_components() {
+    for (node, expected) in [
+        ("Node".to_owned(), "_4e6f6465".to_owned()),
+        ("-node".to_owned(), "_2d6e6f6465".to_owned()),
+        (
+            "a".repeat(128),
+            format!("_{}/{}", "61".repeat(64), "61".repeat(64)),
+        ),
+    ] {
+        assert_eq!(
+            segment_path(7, RetentionClass::Hot, &node, 43, 2)
+                .unwrap()
+                .as_str(),
+            format!("gen-7/segments/hot/{expected}/43/000000000002.stsg"),
+        );
+    }
 }
 
 #[test]

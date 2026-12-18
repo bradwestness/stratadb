@@ -2,7 +2,7 @@
 //!
 //! Layout (`60` bytes header + trailer overhead):
 //! - `0..4`   magic `"STLE"`
-//! - `4`      version (`1`)
+//! - `4`      version (`1` or `3`)
 //! - `5`      kind (`1=Write, 2=Barrier, 3=Seal, 4=Noop, 5=ProfileSeal`)
 //! - `6..8`   flags (`u16` LE; bit 0 = zstd compressed)
 //! - `8..16`  `partition_id` (`u64` LE)
@@ -19,13 +19,17 @@ use bytes::{BufMut, Bytes, BytesMut};
 use strata_substrate::{Epoch, LogEntry, LogPosition};
 
 use super::error::ReplError;
-use super::rpc::MAX_LOG_RECORD_BYTES;
+use super::rpc::{LogRecord, MAX_LOG_RECORD_BYTES, validate_log_entry_record};
+use crate::doc::DocLogRecord;
 
 /// 4-byte magic prefix for canonical StrataDB log entry frames.
 pub const STLE_MAGIC: [u8; 4] = *b"STLE";
 
 /// Canonical `STLE` frame format version 1.
 pub const STLE_VERSION_V1: u8 = 1;
+
+/// STLE framing for the full-profile journal record payload (format version 3).
+pub const STLE_VERSION_JOURNAL: u8 = 3;
 
 /// Fixed `STLE` header size in bytes (including `header_crc32c`).
 pub const STLE_HEADER_LEN: usize = 56;
@@ -117,7 +121,7 @@ const fn build_crc32c_table() -> [u32; 256] {
 
 /// Encodes `(header, payload)` into a canonical `STLE` binary frame with header and payload CRC32C.
 pub fn encode_stle(header: &StleHeader, payload: &[u8]) -> Result<Bytes, ReplError> {
-    if header.version != STLE_VERSION_V1 {
+    if !matches!(header.version, STLE_VERSION_V1 | STLE_VERSION_JOURNAL) {
         return Err(ReplError::Codec(format!(
             "unsupported STLE version {}",
             header.version
@@ -167,7 +171,8 @@ pub fn encode_stle(header: &StleHeader, payload: &[u8]) -> Result<Bytes, ReplErr
     Ok(buf.freeze())
 }
 
-/// Validates and decodes a canonical `STLE` binary frame without copying its payload.
+/// Validates and decodes a canonical `STLE` binary frame, returning a view of its payload.
+/// Version 3 also validates the embedded full-profile journal record against the header.
 pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
     if raw.len() < STLE_HEADER_LEN + STLE_TRAILER_LEN {
         return Err(ReplError::Codec(format!(
@@ -186,7 +191,7 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
         )));
     }
     let version = raw[4];
-    if version != STLE_VERSION_V1 {
+    if !matches!(version, STLE_VERSION_V1 | STLE_VERSION_JOURNAL) {
         return Err(ReplError::Codec(format!(
             "unsupported STLE version {version}"
         )));
@@ -236,7 +241,7 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
             "STLE payload CRC32C mismatch: expected 0x{expected_payload_crc:08x}, got 0x{actual_payload_crc:08x}"
         )));
     }
-    Ok(StleFrame {
+    let frame = StleFrame {
         header: StleHeader {
             version,
             kind,
@@ -248,7 +253,41 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
             prev_epoch,
         },
         payload,
-    })
+    };
+    if version == STLE_VERSION_JOURNAL {
+        validate_journal_frame(&frame)?;
+    }
+    Ok(frame)
+}
+
+fn validate_journal_frame(frame: &StleFrame) -> Result<(), ReplError> {
+    let header = frame.header;
+    let entry = LogEntry {
+        position: header.position,
+        epoch: header.epoch,
+        payload: frame.payload.clone(),
+    };
+    let hlc_us = match (header.kind, validate_log_entry_record(&entry)?) {
+        (StleKind::Barrier, LogRecord::Barrier { .. }) => 0,
+        (StleKind::Write, LogRecord::Data { payload }) => {
+            let record = DocLogRecord::decode(&payload)
+                .map_err(|err| ReplError::Codec(format!("invalid STLE journal document: {err}")))?;
+            u64::try_from(record.updated_at_micros).map_err(|_| {
+                ReplError::Codec("negative STLE journal document timestamp".to_owned())
+            })?
+        }
+        _ => {
+            return Err(ReplError::Codec(
+                "STLE kind disagrees with journal record".to_owned(),
+            ));
+        }
+    };
+    if header.hlc_us != hlc_us {
+        return Err(ReplError::Codec(
+            "STLE HLC disagrees with journal record".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Wraps a [`LogEntry`] as a canonical `STLE` binary frame for zero-re-encode replication/archiving.

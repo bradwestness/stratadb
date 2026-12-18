@@ -23,10 +23,13 @@ pub use upload::{
     SegmentUploader, UploadError, UploadHandle, UploadReceipt, UploadedSegment, UploaderConfig,
 };
 
+use std::borrow::Cow;
+
 use strata_substrate::{ObjectPath, PathError};
 use thiserror::Error;
 
 use crate::coord::RetentionClass;
+use crate::coord::error::validate_segment_id;
 use crate::repl::ReplError;
 
 /// Invalid archive metadata or frame data.
@@ -54,30 +57,69 @@ pub fn segment_path(
     node_epoch: u64,
     sequence: u64,
 ) -> Result<ObjectPath, ArchiveError> {
-    validate_stream_id(generation, node_id, node_epoch)?;
-    if sequence == 0 {
+    segment_path_in(None, generation, class, node_id, node_epoch, sequence)
+}
+
+fn segment_path_in(
+    partition: Option<&ArchivePartition>,
+    generation: u64,
+    class: RetentionClass,
+    node_id: &str,
+    node_epoch: u64,
+    sequence: u64,
+) -> Result<ObjectPath, ArchiveError> {
+    if generation == 0 || node_epoch == 0 || sequence == 0 {
         return Err(ArchiveError::Format(
             "zero generation, node epoch, or sequence",
         ));
     }
+    let node = segment_node_component(node_id)?;
     let class = match class {
         RetentionClass::Hot => "hot",
         RetentionClass::Standard => "standard",
         RetentionClass::Archive => "archive",
     };
+    let namespace = match partition {
+        None | Some(ArchivePartition::Canonical(_)) => Cow::Borrowed("segments"),
+        Some(ArchivePartition::P0) => Cow::Borrowed("segments/p0"),
+        Some(ArchivePartition::Named(name)) => {
+            Cow::Owned(format!("segments/by-partition/{}", encode_path_id(&name.0)))
+        }
+    };
     Ok(ObjectPath::parse(format!(
-        "gen-{generation}/segments/{class}/{node_id}/{node_epoch}/{sequence:012}.stsg"
+        "gen-{generation}/{namespace}/{class}/{node}/{node_epoch}/{sequence:012}.stsg"
     ))?)
 }
 
+fn segment_node_component(node_id: &str) -> Result<Cow<'_, str>, ArchiveError> {
+    if legacy_node_id(node_id) {
+        return Ok(Cow::Borrowed(node_id));
+    }
+    validate_segment_id(node_id).map_err(|_| ArchiveError::Format("invalid node ID"))?;
+    // Legacy node path components always start with an alphanumeric byte.
+    Ok(Cow::Owned(format!("_{}", encode_path_id(node_id))))
+}
+
+fn encode_path_id(id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(id.len() * 2 + 1);
+    // Split long identifiers so each hex component fits in a filesystem filename.
+    for chunk in id.as_bytes().chunks(64) {
+        if !encoded.is_empty() {
+            encoded.push('/');
+        }
+        encoded.extend(chunk.iter().flat_map(|byte| {
+            [
+                char::from(HEX[usize::from(byte >> 4)]),
+                char::from(HEX[usize::from(byte & 0x0f)]),
+            ]
+        }));
+    }
+    encoded
+}
+
 fn validate_stream_id(generation: u64, node_id: &str, node_epoch: u64) -> Result<(), ArchiveError> {
-    let node_bytes = node_id.as_bytes();
-    if !(1..=63).contains(&node_bytes.len())
-        || !node_bytes[0].is_ascii_alphanumeric()
-        || !node_bytes
-            .iter()
-            .all(|&byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-    {
+    if !legacy_node_id(node_id) {
         return Err(ArchiveError::Format("invalid node ID"));
     }
     if generation == 0 || node_epoch == 0 {
@@ -86,6 +128,54 @@ fn validate_stream_id(generation: u64, node_id: &str, node_epoch: u64) -> Result
         ));
     }
     Ok(())
+}
+
+fn legacy_node_id(node_id: &str) -> bool {
+    let bytes = node_id.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+/// Identity of a partition head supported by the segment archive.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArchivePartition {
+    /// A lowercase hexadecimal head in the shared namespace.
+    Canonical(u64),
+    /// The original single-partition server head in a dedicated namespace.
+    P0,
+    /// Another portable head with a dedicated namespace.
+    Named(ArchivePartitionName),
+}
+
+/// Validated name of a partition with its own archive namespace.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ArchivePartitionName(String);
+
+impl ArchivePartition {
+    /// Parses the authoritative partition head ID.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        if value == "p0" {
+            return Some(Self::P0);
+        }
+        if let Some(id) = parse_partition_id(value) {
+            return Some(Self::Canonical(id));
+        }
+        validate_segment_id(value).ok()?;
+        Some(Self::Named(ArchivePartitionName(value.to_owned())))
+    }
+
+    /// Returns the binary partition ID used in frames within this partition's namespace.
+    #[must_use]
+    pub const fn frame_id(&self) -> u64 {
+        match self {
+            Self::Canonical(id) => *id,
+            Self::P0 | Self::Named(_) => 0,
+        }
+    }
 }
 
 fn parse_partition_id(value: &str) -> Option<u64> {

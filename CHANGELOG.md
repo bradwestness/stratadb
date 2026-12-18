@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Full-profile owners archive their committed and applied journal prefix in replayable STLE v3 frames. Live owners rebuild the prefix in a new incarnation's archive after restart, batching across journal pages. Portable textual partition IDs use dedicated segment namespaces.
 - Immutable UTC-minute archive catalogs group segment receipts across retention classes. Catalog watermarks track contiguous archive-reader-verified positions and idle minutes emit no catalog object.
 - Archive takeover discovery checks ownership hints and reconciles shallow partition listing pages in batches of at most 64 heads, even while the owner ID has a live heartbeat. For stamped archive-backed heads, discovery and fenced takeover require a live heartbeat to match the head's owner incarnation. Discovery reports corrupt heads alongside other candidates.
 - A single-stream archive reader validates stored segment and fence identities, stops at the first missing slot or fence, and returns only runs authorized by the partition's activation history.
@@ -43,7 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - Filesystem stores sync the ancestry of the store root, object directory, and staging directory, including symlink targets and alias directories. Readback confirms object directory durability, and opening the adapter requires Unix directory sync support.
 - Filesystem store lock waits are cancellable, so stopping an archive uploader releases waiting segments and allows the runtime to shut down while another process holds the store lock.
-- Archive uploader shutdown resolves outstanding receipts even when producers race worker teardown. Upload retries stop with a typed error when the monotonic clock cannot represent the next deadline.
+- Archive uploader shutdown resolves outstanding receipts even when producers race worker teardown and wakes producers waiting for queue slots or byte capacity. Upload retries stop with a typed error when the monotonic clock cannot represent the next deadline.
 - The archive uploader retries S3 conditional creates after a retryable HTTP 409 when readback finds an empty key.
 - Hardened `FilesystemObjectStore` with single-file atomic object+token CAS storage, cross-process locking, and directory `fsync`s.
 - Hardened `CloudObjectStore` to isolate conditional `PUT`s on a zero-retry client (preventing false `AlreadyExists`/`Precondition` on retried ambiguous 5xx writes), use length-prefixed `VersionToken` framing for arbitrary RFC 7232 ETags, enforce `#[serde(deny_unknown_fields)]` plus strict URL/config validation, and isolate S3/Azure/GCS builders with explicit fail-closed ambient-environment allowlists pinning TLS trust/HTTPS, signing, and endpoint/routing authority.
