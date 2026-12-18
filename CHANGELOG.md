@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Durable boot incarnation reservations preserve uploader identity across liveness loss or repair and clock rollback. The first reservation scans partition heads and their retained history using shallow partition discovery.
+- Immutable, checksummed owner-history checkpoints preserve evicted epochs across partition head updates. Checkpointed heads checksum inline history together with the checkpoint reference. Degraded takeover publishes its successor before placing the resumable archive fence. Intact owners activate a successor epoch when their boot incarnation changes, validating degraded archives in bounded payload chunks. Archive callers can resolve old upload epochs and check activation and uploader incarnation. The first spill fences legacy head writers for that partition, so upgrade all eligible writers before overflow.
 - CI enforces a 500-line source file limit and a Rust cyclomatic complexity limit of 15, with a baseline that can only shrink.
 - A bounded archive uploader per node incarnation and retention class. It batches frames across partitions, stays silent when idle, reconciles ambiguous create-only PUTs, and issues receipts in contiguous sequence order.
 - Versioned `STSG` archive segment and `STFN` fence codecs in `strata-node::archive`, with canonical object paths, bounded checksummed indexes, and zero-copy access to the original `STLE` frames.

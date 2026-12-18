@@ -292,7 +292,11 @@ pub(crate) async fn activate_head_record<E: Env>(
 ) -> Result<(), ReplError> {
     for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
         let nonce = env.with_rng(RngCore::next_u64);
-        let activated_head = head.next_activate_at(nonce, Some(barrier_pos))?;
+        let activated_head = head.next_activate_with_node_epoch(
+            nonce,
+            Some(barrier_pos),
+            env.local_node_epoch(node_id),
+        )?;
         match cas_update_head(env.primary_store(), head_token, &activated_head).await? {
             HeadCasOutcome::Committed {
                 head: next_head,
@@ -307,6 +311,16 @@ pub(crate) async fn activate_head_record<E: Env>(
                     *head = current;
                     *head_token = token;
                     if head.activated {
+                        if env
+                            .local_node_epoch(node_id)
+                            .is_some_and(|epoch| epoch.get() != head.owner_node_epoch)
+                        {
+                            return Err(ReplError::QuorumFailed {
+                                position: barrier_pos,
+                                reason: "activation committed under another boot incarnation"
+                                    .to_owned(),
+                            });
+                        }
                         return Ok(());
                     }
                     continue;

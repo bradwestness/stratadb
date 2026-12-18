@@ -214,6 +214,38 @@ pub(super) fn sweep_tmp_dir(tmp_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn child_prefixes(
+    objects_root: &Path,
+    prefix: &ObjectPath,
+) -> Result<Vec<ObjectPath>, StoreError> {
+    let directory = objects_root.join(prefix.as_str());
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(StoreError::Unavailable(format!(
+                "read dir {}: {err}",
+                directory.display()
+            )));
+        }
+    };
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| StoreError::Unavailable(format!("dir entry: {err}")))?;
+        let kind = entry
+            .file_type()
+            .map_err(|err| StoreError::Unavailable(format!("entry file type: {err}")))?;
+        if kind.is_dir() {
+            let child = prefix
+                .child(&entry.file_name().to_string_lossy())
+                .map_err(|err| StoreError::Invalid(err.to_string()))?;
+            children.push(child);
+        }
+    }
+    children.sort();
+    Ok(children)
+}
+
 /// Walks `dir` (which must be `objects_root` or a subdirectory of it) collecting framed object files.
 pub(super) fn walk_objects(
     objects_root: &Path,

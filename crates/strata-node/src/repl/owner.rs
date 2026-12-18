@@ -11,6 +11,7 @@ use strata_substrate::{
 };
 
 use crate::coord::PartitionHead;
+use crate::coord::takeover::confirm_takeover_fence;
 
 use super::degraded::{upload_degraded_range, verify_degraded_authority};
 use super::degraded_recovery::recover_degraded_segments;
@@ -111,8 +112,8 @@ impl PartitionOwner {
     ///    quorum (or uploads all un-uploaded local entries to object storage when `head.degraded`).
     /// 4. CAS-activates the partition head record (`head.activated = true`).
     ///
-    /// If `head.activated` is already `true` (e.g. owner restart), safely rehydrates `commit_index`
-    /// after verifying the epoch's activation barrier, peer/object-store authority, and durability.
+    /// An already activated owner verifies its intact activation barrier before rehydrating.
+    /// A different local boot incarnation recovers and activates a successor epoch.
     pub async fn recover_and_activate<E: Env>(
         &mut self,
         env: &E,
@@ -128,18 +129,22 @@ impl PartitionOwner {
             self.reconcile_head_from_store(env).await?;
         }
 
-        let fenced = self.local_replica.fence_epoch(log, self.head.epoch).await?;
-        if fenced > self.head.epoch {
-            self.stepped_down = true;
-            return Err(ReplError::Fenced {
-                promised_epoch: fenced,
-            });
-        }
-
+        self.fence_recovery_epoch(log).await?;
         if self.head.activated {
-            return self.rehydrate_activated(env, log).await;
+            self.prepare_activated_restart(env).await?;
+            if self.head.activated {
+                return self.rehydrate_activated(env, log).await;
+            }
+            self.fence_recovery_epoch(log).await?;
         }
+        self.activate_unactivated(env, log).await
+    }
 
+    async fn activate_unactivated<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<LogPosition, ReplError> {
         let peers = self.peer_ids();
         let probed = self.probe_and_reconcile_peers(env, log, &peers).await?;
         let mut recovered_commit = probed.commit_index;
@@ -149,6 +154,7 @@ impl PartitionOwner {
                 verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await;
             self.map_fenced(res)?;
         }
+        confirm_takeover_fence(env.primary_store(), &self.head).await?;
         let res = recover_degraded_segments(env, log, &self.head, &self.local_replica).await;
         let degraded_res = self.map_fenced(res)?;
         recovered_commit = recovered_commit.max(degraded_res.recovered_pos);
@@ -285,17 +291,6 @@ impl PartitionOwner {
         env: &E,
         log: &E::Log,
     ) -> Result<LogPosition, ReplError> {
-        if !self
-            .local_replica
-            .has_intact_barrier_for_epoch(self.head.epoch)
-            .await
-        {
-            return Err(ReplError::InvalidRequest(format!(
-                "cannot resume already-activated epoch {} without activation barrier in log",
-                self.head.epoch.0
-            )));
-        }
-
         let peers = self.peer_ids();
         let recovered_commit = if self.head.degraded {
             let res =
@@ -329,6 +324,15 @@ impl PartitionOwner {
             .await;
         self.ready = true;
         Ok(self.commit_index)
+    }
+
+    async fn fence_recovery_epoch<L: LogDevice>(&mut self, log: &L) -> Result<(), ReplError> {
+        let promised_epoch = self.local_replica.fence_epoch(log, self.head.epoch).await?;
+        if promised_epoch > self.head.epoch {
+            self.stepped_down = true;
+            return Err(ReplError::Fenced { promised_epoch });
+        }
+        Ok(())
     }
 
     async fn probe_and_reconcile_peers<E: Env>(

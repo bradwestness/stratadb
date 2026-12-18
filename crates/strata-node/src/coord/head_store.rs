@@ -1,17 +1,21 @@
 //! Conditional object-store CAS operations for partition head records and `A6` archive fences
 //! (`OS1`/`OS2`/`OS3`/`OS10`).
 
+use std::ops::ControlFlow;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
 use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
 use super::head::{ArchiveFenceRef, PartitionHead, archive_fence_path, head_path};
+use super::owner_history::checkpoint_evicted_history;
 
 /// Result of a conditional CAS update on a partition head record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeadCasOutcome {
-    /// Our proposed head record was durably committed with the returned token.
+    /// The durably committed head and its token. The head can include a new checkpoint
+    /// reference, so use this head for subsequent transitions.
     Committed {
         head: PartitionHead,
         token: VersionToken,
@@ -80,42 +84,112 @@ pub async fn cas_update_head<S: ObjectStore>(
     expected_token: &VersionToken,
     next: &PartitionHead,
 ) -> Result<HeadCasOutcome, CoordError> {
-    let path = head_path(&next.partition_id)?;
-    let body = next.to_json_bytes()?;
-    match store
-        .put(&path, body, PutMode::Update(expected_token.clone()))
-        .await
-    {
-        Ok(stored) => Ok(HeadCasOutcome::Committed {
-            head: next.clone(),
-            token: stored.token,
-        }),
-        Err(StoreError::Precondition(conflict_path)) => {
-            match load_head(store, &next.partition_id).await {
-                Ok((current, token)) => Ok(HeadCasOutcome::Conflict { current, token }),
+    match prepare_head_update(store, expected_token, next).await? {
+        ControlFlow::Continue(update) => update.commit(store).await,
+        ControlFlow::Break(conflict) => Ok(conflict),
+    }
+}
+
+/// Verifies the base token and completes checkpoint I/O and head encoding before the CAS.
+pub(super) async fn prepare_head_update<S: ObjectStore>(
+    store: &S,
+    expected_token: &VersionToken,
+    next: &PartitionHead,
+) -> Result<ControlFlow<HeadCasOutcome, PreparedHeadUpdate>, CoordError> {
+    next.validate()?;
+    let (current, token) = load_head(store, &next.partition_id).await?;
+    if token != *expected_token {
+        return Ok(ControlFlow::Break(HeadCasOutcome::Conflict {
+            current,
+            token,
+        }));
+    }
+    validate_head_transition(&current, next)?;
+    let next = checkpoint_evicted_history(store, &current, next).await?;
+    Ok(ControlFlow::Continue(PreparedHeadUpdate {
+        path: head_path(&next.partition_id)?,
+        body: next.to_json_bytes()?,
+        next: next.into_owned(),
+        token,
+    }))
+}
+
+fn validate_head_transition(
+    current: &PartitionHead,
+    next: &PartitionHead,
+) -> Result<(), CoordError> {
+    if next.revision <= current.revision {
+        return Err(CoordError::InvalidTransition(
+            "head transition must advance the revision".into(),
+        ));
+    }
+    if current.generation != next.generation || next.epoch < current.epoch {
+        return Err(CoordError::InvalidTransition(
+            "head transition cannot change generation or regress epoch".into(),
+        ));
+    }
+    if next.epoch > current.epoch && next.activated {
+        return Err(CoordError::InvalidTransition(
+            "a successor epoch must start unactivated".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) struct PreparedHeadUpdate {
+    path: ObjectPath,
+    body: Bytes,
+    next: PartitionHead,
+    token: VersionToken,
+}
+
+impl PreparedHeadUpdate {
+    pub(super) async fn commit<S: ObjectStore>(
+        self,
+        store: &S,
+    ) -> Result<HeadCasOutcome, CoordError> {
+        let Self {
+            path,
+            body,
+            next,
+            token: expected_token,
+        } = self;
+        match store
+            .put(&path, body, PutMode::Update(expected_token.clone()))
+            .await
+        {
+            Ok(stored) => Ok(HeadCasOutcome::Committed {
+                head: next,
+                token: stored.token,
+            }),
+            Err(StoreError::Precondition(conflict_path)) => {
+                match load_head(store, &next.partition_id).await {
+                    Ok((current, token)) => Ok(HeadCasOutcome::Conflict { current, token }),
+                    Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+                    Err(err) => Err(CoordError::AmbiguousWrite(format!(
+                        "precondition conflict on {conflict_path} could not be resolved: {err}"
+                    ))),
+                }
+            }
+            Err(StoreError::Indeterminate(msg)) => match load_head(store, &next.partition_id).await
+            {
+                Ok((current, token)) => {
+                    if current == next {
+                        return Ok(HeadCasOutcome::Committed {
+                            head: current,
+                            token,
+                        });
+                    }
+                    if token != expected_token {
+                        return Ok(HeadCasOutcome::Conflict { current, token });
+                    }
+                    Err(CoordError::AmbiguousWrite(msg))
+                }
                 Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-                Err(err) => Err(CoordError::AmbiguousWrite(format!(
-                    "precondition conflict on {conflict_path} could not be resolved: {err}"
-                ))),
-            }
+                Err(_) => Err(CoordError::AmbiguousWrite(msg)),
+            },
+            Err(err) => Err(CoordError::Store(err)),
         }
-        Err(StoreError::Indeterminate(msg)) => match load_head(store, &next.partition_id).await {
-            Ok((current, token)) => {
-                if current == *next {
-                    return Ok(HeadCasOutcome::Committed {
-                        head: current,
-                        token,
-                    });
-                }
-                if token != *expected_token {
-                    return Ok(HeadCasOutcome::Conflict { current, token });
-                }
-                Err(CoordError::AmbiguousWrite(msg))
-            }
-            Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-            Err(_) => Err(CoordError::AmbiguousWrite(msg)),
-        },
-        Err(err) => Err(CoordError::Store(err)),
     }
 }
 

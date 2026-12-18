@@ -1,6 +1,7 @@
 //! The four pluggable substrate seam traits and the deterministic [`Env`] bundle.
 
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -47,6 +48,32 @@ pub trait ObjectStore: Send + Sync {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send;
+
+    /// Lists immediate child prefixes, without returning objects below them.
+    ///
+    /// Production adapters should discover these prefixes without walking
+    /// their contents. The default supports adapters with only recursive listing.
+    fn list_child_prefixes(
+        &self,
+        prefix: &ObjectPath,
+    ) -> impl Future<Output = Result<Vec<ObjectPath>, StoreError>> + Send {
+        async move {
+            let parent = format!("{prefix}/");
+            self.list(Some(prefix), None)
+                .await?
+                .iter()
+                .filter_map(|meta| {
+                    let (child, _) = meta.path.as_str().strip_prefix(&parent)?.split_once('/')?;
+                    Some(
+                        prefix
+                            .child(child)
+                            .map_err(|e| StoreError::Invalid(e.to_string())),
+                    )
+                })
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()
+                .map(|paths| paths.into_iter().collect())
+        }
+    }
 
     /// Idempotently removes an object (`OS8`). Deleting a missing path succeeds.
     fn delete(&self, path: &ObjectPath) -> impl Future<Output = Result<(), StoreError>> + Send;
@@ -141,6 +168,11 @@ pub trait Env: Send + Sync + 'static {
 
     /// Clock implementation.
     fn clock(&self) -> &Self::EnvClock;
+
+    /// Incarnation established by this process for its local node ID, when available.
+    fn local_node_epoch(&self, _node_id: &str) -> Option<NonZeroU64> {
+        None
+    }
 
     /// Runs a closure with a deterministic or seeded PRNG.
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T;

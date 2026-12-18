@@ -1,6 +1,7 @@
 //! Object-store coordination: node liveness, epoch-fenced partition head records,
 //! storm guard, and preference-staggered fenced takeover.
 
+mod boot_incarnation;
 pub mod error;
 pub mod head;
 mod head_store;
@@ -8,9 +9,11 @@ mod head_transitions;
 pub mod liveness;
 mod liveness_tracker;
 pub mod metadata;
+mod owner_history;
 pub mod storm_guard;
 pub mod takeover;
 
+pub use boot_incarnation::reserve_boot_incarnation;
 pub use error::CoordError;
 pub use head::{
     ArchiveFenceRef, HeadCasOutcome, MAX_FRESH_MEMBERS, MAX_LEARNERS, MAX_OWNER_HISTORY,
@@ -26,6 +29,7 @@ pub use metadata::{
     OwnerHistoryEntry, PartitionState, RetentionClass, TierProfile, cap_owned_partition_list,
     monotonic_timestamp_ms,
 };
+pub use owner_history::load_owner_history_entry;
 pub use storm_guard::{StormGuard, StormGuardConfig};
 pub use takeover::{
     DEFAULT_BASE_STAGGER, TakeoverOutcome, attempt_takeover, fence_local_promised_epoch,

@@ -1,6 +1,7 @@
 //! Concrete host [`Env`] wiring (`ConfiguredObjectStore`, `ConfiguredLogDevice`,
 //! `TonicPeerTransport`, and `SystemClock`).
 
+use std::num::NonZeroU64;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -85,6 +86,17 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Cloud(s) => s.delete(path).await,
         }
     }
+
+    async fn list_child_prefixes(
+        &self,
+        prefix: &ObjectPath,
+    ) -> Result<Vec<ObjectPath>, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.list_child_prefixes(prefix).await,
+            Self::Memory(s) => s.list_child_prefixes(prefix).await,
+            Self::Cloud(s) => s.list_child_prefixes(prefix).await,
+        }
+    }
 }
 
 /// Static-dispatch enum over durable [`FormattedJournal`] and volatile [`MemoryLogDevice`].
@@ -155,6 +167,7 @@ pub struct ServerEnv {
     clock: SystemClock,
     transport: TonicPeerTransport,
     rng: Mutex<SmallRng>,
+    local_identity: Option<(String, NonZeroU64)>,
 }
 
 impl ServerEnv {
@@ -174,7 +187,12 @@ impl ServerEnv {
             clock: SystemClock::new(),
             transport,
             rng: Mutex::new(SmallRng::from_seed(seed)),
+            local_identity: None,
         }
+    }
+
+    pub(crate) fn set_local_identity(&mut self, node_id: String, incarnation: NonZeroU64) {
+        self.local_identity = Some((node_id, incarnation));
     }
 }
 
@@ -199,6 +217,13 @@ impl Env for ServerEnv {
 
     fn clock(&self) -> &Self::EnvClock {
         &self.clock
+    }
+
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        self.local_identity
+            .as_ref()
+            .filter(|(id, _)| id == node_id)
+            .map(|(_, epoch)| *epoch)
     }
 
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
