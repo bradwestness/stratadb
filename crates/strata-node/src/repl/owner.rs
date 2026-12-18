@@ -12,20 +12,19 @@ use strata_substrate::{
 use tokio::sync::Mutex;
 
 use crate::coord::PartitionHead;
-use crate::coord::takeover::confirm_takeover_fence;
 use crate::doc::JournalUploadQueue;
 
 use super::degraded::verify_degraded_authority;
-use super::degraded_recovery::recover_degraded_segments;
 use super::error::ReplError;
-use super::quorum_recovery::{
-    PeerProbeOutcome, activate_head_record, ensure_epoch_barrier, probe_current_peers,
-    reconcile_prev_quorum_if_needed, require_activation_incarnation, validate_owner_head,
-};
+use super::quorum_recovery::{PeerProbeOutcome, probe_current_peers, validate_owner_head};
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
 use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
+
+mod activation;
+
+use self::activation::PreparedActivation;
 
 /// Partition owner driving epoch recovery, replicated group commit, and read-index reads.
 pub struct PartitionOwner {
@@ -43,6 +42,7 @@ pub struct PartitionOwner {
     pub(super) staged_archive: Option<Arc<Mutex<JournalUploadQueue>>>,
     pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
+    prepared_activation: Option<PreparedActivation>,
     pub(super) ready: bool,
     pub(super) stepped_down: bool,
 }
@@ -82,6 +82,7 @@ impl PartitionOwner {
             staged_archive: None,
             a5_attempt: None,
             pending_reconfig: None,
+            prepared_activation: None,
             ready: false,
             stepped_down: false,
         })
@@ -142,65 +143,6 @@ impl PartitionOwner {
             return Ok(barrier);
         }
         self.rehydrate_activated(env, log).await
-    }
-
-    async fn activate_unactivated<E: Env>(
-        &mut self,
-        env: &E,
-        log: &E::Log,
-    ) -> Result<Option<LogPosition>, ReplError> {
-        require_activation_incarnation(env, &self.node_id, &self.head)?;
-        let peers = self.peer_ids();
-        let probed = self.probe_and_reconcile_peers(env, log, &peers).await?;
-        let mut recovered_commit = probed.commit_index;
-
-        if self.head.degraded {
-            let res =
-                verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await;
-            self.map_fenced(res)?;
-        }
-        confirm_takeover_fence(env.primary_store(), &self.head).await?;
-        let res = recover_degraded_segments(env, log, &self.head, &self.local_replica).await;
-        let degraded_res = self.map_fenced(res)?;
-        recovered_commit = recovered_commit.max(degraded_res.recovered_pos);
-        self.degraded_uploaded_pos = self
-            .degraded_uploaded_pos
-            .max(degraded_res.verified_uploaded_pos);
-
-        let prev_res = reconcile_prev_quorum_if_needed(
-            env,
-            log,
-            &self.node_id,
-            &self.head,
-            &self.local_replica,
-            &probed,
-        )
-        .await;
-        let prev_commit = self.map_fenced(prev_res)?;
-        recovered_commit = recovered_commit.max(prev_commit);
-
-        let barrier_res =
-            ensure_epoch_barrier(env.primary_store(), log, &self.head, &self.local_replica).await;
-        let barrier_pos = self.map_fenced(barrier_res)?;
-        self.replicate_all_peers(env, &peers, barrier_pos).await?;
-        let stage_scope = self.stage_activation(env, barrier_pos).await?;
-        let cas_res = activate_head_record(
-            env,
-            &self.node_id,
-            &mut self.head,
-            &mut self.head_token,
-            barrier_pos,
-            stage_scope,
-        )
-        .await;
-        self.map_fenced(cas_res)?;
-        // An activation conflict can adopt a head whose durable A5 prefix extends
-        // past this attempt's barrier. Recovery must verify that prefix before serving.
-        if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(barrier_pos) {
-            return Ok(None);
-        }
-        self.finish_activation(barrier_pos, recovered_commit).await;
-        Ok(Some(barrier_pos))
     }
 
     /// Commits a group-commit batch of application mutation payloads (`A3`, `A4`, `A5`, `A6`).
@@ -291,8 +233,7 @@ impl PartitionOwner {
     ) -> Result<LogPosition, ReplError> {
         let peers = self.peer_ids();
         let recovered_commit = if self.head.degraded {
-            let res =
-                verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await;
+            let res = self.verify_recovery_authority(env).await;
             self.map_fenced(res)?;
             self.local_replica.commit_index().await
         } else {

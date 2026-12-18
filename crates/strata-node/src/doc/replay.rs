@@ -1,18 +1,72 @@
 //! Committed log replay into [`PartitionDocumentStore`]'s memtable, idempotency table,
 //! and bounded HLC floor.
 
-use strata_substrate::LogPosition;
+use std::collections::BTreeMap;
 
-use crate::repl::{LogRecord, ReplError};
+use strata_substrate::{Env, LogPosition};
+
+use crate::hlc::BoundedHlc;
+
+use crate::repl::{LogRecord, PartitionOwner, ReplError};
 
 use super::error::DocError;
+use super::idempotency::IdempotencyTable;
 use super::record::{CommittedMutation, DocLogRecord};
 use super::store::PartitionDocumentStore;
-use super::types::{DocumentVersion, StoredDocument};
+use super::types::{DocStoreConfig, DocumentVersion, StoredDocument};
 
 const REPLAY_PAGE_SIZE: usize = 512;
 
 impl PartitionDocumentStore {
+    /// Activates (or rehydrates) `owner` and replays all committed log entries into the memtable
+    /// and durable idempotency table.
+    pub async fn open_and_activate<E: Env>(
+        mut owner: PartitionOwner,
+        env: &E,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        validate_config(&config)?;
+        owner.recover_and_activate(env).await?;
+        Self::replay_recovered(owner, config).await
+    }
+
+    /// Opens the document store from a separately activated owner.
+    pub async fn open_recovered(
+        owner: PartitionOwner,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        validate_config(&config)?;
+        Self::replay_recovered(owner, config).await
+    }
+
+    async fn replay_recovered(
+        owner: PartitionOwner,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        if !owner.is_ready() {
+            return Err(crate::repl::ReplError::EpochNotActivated {
+                epoch: owner.head().epoch,
+            }
+            .into());
+        }
+        let mut store = Self {
+            owner,
+            idempotency: IdempotencyTable::new(
+                config.max_idempotency_entries,
+                config.max_idempotency_bytes,
+            ),
+            config,
+            memtable: BTreeMap::new(),
+            applied_position: LogPosition(0),
+            last_mutation_position: LogPosition(0),
+            hlc: BoundedHlc::default(),
+            committed_hlc_us: 0,
+            archive_prefix: tokio::sync::watch::Sender::new(None),
+        };
+        store.sync_applied_log().await?;
+        Ok(store)
+    }
+
     /// Returns the highest applied log position, including activation barriers.
     #[must_use]
     pub const fn applied_position(&self) -> LogPosition {
@@ -128,4 +182,11 @@ impl PartitionDocumentStore {
         self.idempotency
             .record_from_log(version, rec, self.committed_hlc_us);
     }
+}
+
+fn validate_config(config: &DocStoreConfig) -> Result<(), DocError> {
+    if let Some(policy) = &config.reconfig_policy {
+        policy.validate()?;
+    }
+    Ok(())
 }

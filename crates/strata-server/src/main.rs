@@ -206,13 +206,19 @@ async fn main() -> Result<()> {
         partition_id = %running.context().partition_id,
         listen_addr = %running.local_addr(),
         redundancy = ?running.env().primary_store().redundancy(),
-        "StrataDB gRPC node ready (PeerReplication + StrataData + StrataAdmin)"
+        ready = running.context().is_ready(),
+        "StrataDB gRPC listener started"
     );
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("wait for shutdown signal")?;
-    tracing::info!("shutdown signal received; draining gRPC server");
+    let mut shutdown = running.context().subscribe_shutdown();
+    tokio::select! {
+        biased;
+        result = shutdown.wait_for(|stopping| *stopping) => {
+            result.context("wait for runtime shutdown")?;
+        }
+        result = tokio::signal::ctrl_c() => result.context("wait for shutdown signal")?,
+    }
+    tracing::info!("draining gRPC server");
     running.shutdown().await?;
     Ok(())
 }

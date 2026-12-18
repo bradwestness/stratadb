@@ -32,7 +32,7 @@ use super::validate::{
 /// (`I14`), and durable idempotency keys (`I6`) stay identical across restarts and failovers.
 pub struct PartitionDocumentStore {
     pub(super) owner: PartitionOwner,
-    config: DocStoreConfig,
+    pub(super) config: DocStoreConfig,
     pub(super) memtable: BTreeMap<Bytes, StoredDocument>,
     pub(super) applied_position: LogPosition,
     pub(super) last_mutation_position: LogPosition,
@@ -43,35 +43,6 @@ pub struct PartitionDocumentStore {
 }
 
 impl PartitionDocumentStore {
-    /// Activates (or rehydrates) `owner` and replays all committed log entries into the memtable
-    /// and durable idempotency table.
-    pub async fn open_and_activate<E: Env>(
-        mut owner: PartitionOwner,
-        env: &E,
-        config: DocStoreConfig,
-    ) -> Result<Self, DocError> {
-        if let Some(policy) = &config.reconfig_policy {
-            policy.validate()?;
-        }
-        owner.recover_and_activate(env).await?;
-        let mut store = Self {
-            owner,
-            idempotency: IdempotencyTable::new(
-                config.max_idempotency_entries,
-                config.max_idempotency_bytes,
-            ),
-            config,
-            memtable: BTreeMap::new(),
-            applied_position: LogPosition(0),
-            last_mutation_position: LogPosition(0),
-            hlc: BoundedHlc::default(),
-            committed_hlc_us: 0,
-            archive_prefix: tokio::sync::watch::Sender::new(None),
-        };
-        store.sync_applied_log().await?;
-        Ok(store)
-    }
-
     /// Returns a shared reference to the underlying [`PartitionOwner`].
     #[must_use]
     pub const fn owner(&self) -> &PartitionOwner {

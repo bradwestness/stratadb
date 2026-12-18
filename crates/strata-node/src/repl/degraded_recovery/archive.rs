@@ -10,7 +10,7 @@ use strata_substrate::{
 use crate::coord::PartitionHead;
 
 use super::super::degraded::{
-    DegradedHistory, parse_degraded_segment_path, validate_degraded_segment,
+    DegradedHistory, StoreCheck, parse_degraded_segment_path, validate_degraded_segment,
 };
 use super::super::error::ReplError;
 use super::super::rpc::{DegradedSegment, LogRecord, MAX_REPL_RPC_BYTES, decode_rpc};
@@ -30,14 +30,18 @@ impl Segment {
         &self,
         store: &S,
         partition: &str,
+        check: StoreCheck,
     ) -> Result<(VersionToken, Vec<LogEntry>), ReplError> {
         let path = &self.path;
         let obj = store
             .get(path, Some(0..(MAX_REPL_RPC_BYTES as u64 + 1)))
             .await
-            .map_err(|err| ReplError::QuorumFailed {
-                position: self.end,
-                reason: format!("degraded segment read failed for {path}: {err}"),
+            .map_err(|err| {
+                check.store_error(
+                    err,
+                    self.end,
+                    &format!("degraded segment read failed for {path}"),
+                )
             })?;
         if obj.bytes.len() > MAX_REPL_RPC_BYTES {
             return Err(ReplError::Codec(format!(
@@ -81,6 +85,7 @@ pub(super) struct Span {
 /// A disjoint index of retained archive spans, with no decoded payloads.
 pub(super) struct Archive {
     segments: Vec<Segment>,
+    check: StoreCheck,
     spans: BTreeMap<LogPosition, Span>,
 }
 
@@ -90,6 +95,7 @@ impl Archive {
         head: &PartitionHead,
         prefix: &str,
         listed: Vec<ObjectMeta>,
+        check: StoreCheck,
     ) -> Result<Self, ReplError> {
         let mut segments = Vec::new();
         let mut history = DegradedHistory::default();
@@ -121,6 +127,7 @@ impl Archive {
         segments.sort_by_key(|s| (s.copied_only, s.epoch, s.start, s.end));
         let mut archive = Self {
             segments,
+            check,
             spans: BTreeMap::new(),
         };
         if archive.has_epoch(head.epoch) && !head.degraded {
@@ -169,7 +176,7 @@ impl Archive {
         if gaps.is_empty() {
             return Ok(());
         }
-        let (token, entries) = segment.read(store, &head.partition_id).await?;
+        let (token, entries) = segment.read(store, &head.partition_id, self.check).await?;
         for (start, end) in gaps {
             for run in segment
                 .window(&entries, start, end)?
@@ -251,7 +258,9 @@ impl Archive {
         index: usize,
     ) -> Result<(), ReplError> {
         let partition = &head.partition_id;
-        let (token, entries) = self.segments[index].read(store, partition).await?;
+        let (token, entries) = self.segments[index]
+            .read(store, partition, self.check)
+            .await?;
         // A provider may expose more version fields on a GET than on a LIST.
         self.segments[index].read_token = Some(token);
         let incoming = &self.segments[index];
@@ -326,7 +335,7 @@ impl Archive {
         let first = self.overlapping_start(incoming.start);
         for (&start, span) in self.spans.range(first..=incoming.retained_end) {
             let old = &self.segments[span.segment];
-            let (_, previous) = old.read(store, partition).await?;
+            let (_, previous) = old.read(store, partition, self.check).await?;
             let start = start.max(incoming.start);
             let end = span.end.min(incoming.retained_end);
             let old_entries = old.window(&previous, start, end)?;
@@ -352,7 +361,7 @@ impl Archive {
     ) -> Result<(), ReplError> {
         for (&start, span) in self.spans.range(self.overlapping_start(diff)..) {
             let old = &self.segments[span.segment];
-            let (_, previous) = old.read(store, partition).await?;
+            let (_, previous) = old.read(store, partition, self.check).await?;
             for entry in old.window(&previous, start.max(diff), span.end)? {
                 if old.epoch >= incoming_epoch
                     || entry.epoch >= incoming_epoch
@@ -389,7 +398,7 @@ impl Archive {
         span: Span,
     ) -> Result<(Epoch, Vec<LogEntry>), ReplError> {
         let seg = &self.segments[span.segment];
-        let (_, mut entries) = seg.read(store, partition).await?;
+        let (_, mut entries) = seg.read(store, partition, self.check).await?;
         entries.retain(|entry| entry.position >= start && entry.position <= span.end);
         Ok((seg.epoch, entries))
     }

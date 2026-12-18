@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "owner/races.rs"]
 mod races;
+#[path = "owner/recovery_errors.rs"]
+mod recovery_errors;
 #[path = "owner/resume.rs"]
 mod resume;
 
@@ -120,6 +122,12 @@ fn mutation() -> Bytes {
 async fn emit_flush(env: &TestEnv) {
     bounded(env.clock.upload_sleeping.notified()).await;
     env.clock.clock.advance(TICK);
+}
+
+async fn land_slot(env: &TestEnv, events: &mut mpsc::UnboundedReceiver<Event>, sequence: u64) {
+    emit_flush(env).await;
+    assert_eq!(next_event(events).await, Event::Create(slot(sequence)));
+    assert_eq!(next_event(events).await, Event::Land(slot(sequence)));
 }
 
 async fn assert_legacy_copy_absent(env: &TestEnv, position: LogPosition) {
@@ -389,9 +397,8 @@ async fn staged_timeout_leaves_a5_unpublished_and_retries_without_an_extra_appen
     let (mut owner, result) = bounded(first).await.unwrap();
     assert!(matches!(
         result,
-        Err(ReplError::QuorumFailed {
-            position: LogPosition(2),
-            ..
+        Err(ReplError::StagedArchiveTimeout {
+            position: LogPosition(2)
         })
     ));
     assert_eq!(watermark(owner.head()), Some(LogPosition(1)));

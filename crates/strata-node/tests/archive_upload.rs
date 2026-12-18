@@ -21,10 +21,14 @@ use strata_substrate::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
+#[path = "archive_upload/metadata.rs"]
+mod metadata;
 #[path = "archive_upload/regressions.rs"]
 mod regressions;
 #[path = "archive_upload/staged.rs"]
 mod staged;
+
+use metadata::MetadataPutFault;
 
 const TICK: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -161,30 +165,8 @@ struct TestStore {
     hold_next_legacy_put: AtomicBool,
     legacy_put_entered: tokio::sync::Notify,
     legacy_put_release: Semaphore,
-}
-
-impl TestStore {
-    async fn put_metadata(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-    ) -> Result<Stored, StoreError> {
-        if path.as_str().ends_with("/head")
-            && matches!(mode, PutMode::Update(_))
-            && self.hold_next_head_cas.swap(false, Ordering::SeqCst)
-        {
-            self.head_cas_entered.notify_one();
-            self.head_cas_release.acquire().await.unwrap().forget();
-        }
-        if path.as_str().contains("/degraded/")
-            && self.hold_next_legacy_put.swap(false, Ordering::SeqCst)
-        {
-            self.legacy_put_entered.notify_one();
-            self.legacy_put_release.acquire().await.unwrap().forget();
-        }
-        self.inner.put(path, body, mode).await
-    }
+    unavailable_read: std::sync::Mutex<Option<ObjectPath>>,
+    metadata_put_fault: std::sync::Mutex<Option<MetadataPutFault>>,
 }
 
 impl ObjectStore for TestStore {
@@ -193,6 +175,7 @@ impl ObjectStore for TestStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        self.check_read(path)?;
         if self.hold_resume_reads.load(Ordering::SeqCst) && *path == slot(2) {
             self.resume_read_count.fetch_add(1, Ordering::SeqCst);
             self.resume_read_entered.notify_one();
@@ -275,6 +258,9 @@ impl ObjectStore for TestStore {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> Result<Vec<ObjectMeta>, StoreError> {
+        if let Some(prefix) = prefix {
+            self.check_read(prefix)?;
+        }
         self.inner.list(prefix, start_after).await
     }
 
@@ -302,6 +288,8 @@ fn setup(behavior: Behavior) -> (Arc<TestEnv>, mpsc::UnboundedReceiver<Event>) {
             hold_next_legacy_put: AtomicBool::new(false),
             legacy_put_entered: tokio::sync::Notify::new(),
             legacy_put_release: Semaphore::new(0),
+            unavailable_read: std::sync::Mutex::default(),
+            metadata_put_fault: std::sync::Mutex::default(),
         },
         clock: TestClock::default(),
         transport: NoopTransport,

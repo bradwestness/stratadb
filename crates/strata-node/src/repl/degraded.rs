@@ -4,11 +4,10 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use bytes::Bytes;
 use serde::Deserialize;
 use strata_substrate::{
-    Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, MonoTime, ObjectPath, ObjectStore, PutMode,
-    StoreError, VersionToken,
+    Clock, Env, Epoch, LogPoint, LogPosition, MonoTime, ObjectPath, ObjectStore, StoreError,
+    VersionToken,
 };
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
@@ -17,11 +16,10 @@ use crate::coord::{CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionH
 use super::error::ReplError;
 use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
-use super::replica::ReplicaState;
-use super::rpc::{
-    DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
-    degraded_segment_path, encode_rpc, validate_log_entry_record,
-};
+use super::rpc::{DegradedSegment, MAX_ENTRIES_PER_RPC, validate_log_entry_record};
+
+mod upload;
+pub(super) use upload::upload_degraded_range;
 
 /// Resolves ordinary A5 recovery bounds once per upload epoch against pinned history.
 #[derive(Default)]
@@ -136,6 +134,26 @@ impl RetiredUploadLimit {
 }
 
 impl PartitionOwner {
+    pub(super) const fn store_check(&self) -> StoreCheck {
+        if !self.ready && self.staged_archive.is_some() {
+            StoreCheck::StagedRecovery
+        } else {
+            StoreCheck::Live
+        }
+    }
+
+    pub(super) async fn verify_recovery_authority<E: Env>(&self, env: &E) -> Result<(), ReplError> {
+        verify_authority(
+            env,
+            &self.head,
+            &self.node_id,
+            self.commit_index,
+            self.store_check(),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Returns the most recent A5 head update attempt, including
     /// an attempt whose result has yet to be reconciled after cancellation.
     #[must_use]
@@ -188,14 +206,44 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
     node_id: &str,
     target_pos: LogPosition,
 ) -> Result<(PartitionHead, VersionToken), ReplError> {
+    verify_authority(env, head, node_id, target_pos, StoreCheck::Live).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StoreCheck {
+    Live,
+    StagedRecovery,
+}
+
+impl StoreCheck {
+    pub(super) fn store_error(
+        self,
+        err: StoreError,
+        position: LogPosition,
+        action: &str,
+    ) -> ReplError {
+        match (self, err) {
+            (Self::StagedRecovery, err @ StoreError::Unavailable(_)) => err.into(),
+            (_, err) => ReplError::QuorumFailed {
+                position,
+                reason: format!("{action}: {err}"),
+            },
+        }
+    }
+}
+
+pub(super) async fn verify_authority<E: Env>(
+    env: &E,
+    head: &PartitionHead,
+    node_id: &str,
+    target_pos: LogPosition,
+    check: StoreCheck,
+) -> Result<(PartitionHead, VersionToken), ReplError> {
     let store = env.primary_store();
     let (current, token) = match load_head(store, &head.partition_id).await {
         Ok(loaded) => loaded,
         Err(CoordError::Store(err)) => {
-            return Err(ReplError::QuorumFailed {
-                position: target_pos,
-                reason: format!("degraded head verification failed: {err}"),
-            });
+            return Err(check.store_error(err, target_pos, "degraded head verification failed"));
         }
         Err(err) => return Err(ReplError::Coord(err)),
     };
@@ -210,10 +258,7 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
     let fence_entries = store
         .list(Some(&fences_prefix), None)
         .await
-        .map_err(|err| ReplError::QuorumFailed {
-            position: target_pos,
-            reason: format!("degraded fence list failed: {err}"),
-        })?;
+        .map_err(|err| check.store_error(err, target_pos, "degraded fence list failed"))?;
 
     let prefix_slash = format!("{}/", fences_prefix.as_str());
     let read_limit = (MAX_COORD_JSON_BYTES as u64).saturating_add(1);
@@ -224,9 +269,12 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
         let obj = store
             .get(&meta.path, Some(0..read_limit))
             .await
-            .map_err(|err| ReplError::QuorumFailed {
-                position: target_pos,
-                reason: format!("degraded fence read failed for {}: {err}", meta.path),
+            .map_err(|err| {
+                check.store_error(
+                    err,
+                    target_pos,
+                    &format!("degraded fence read failed for {}", meta.path),
+                )
             })?;
         if obj.bytes.len() > MAX_COORD_JSON_BYTES {
             return Err(ReplError::Codec(format!(
@@ -250,109 +298,6 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
         }
     }
     Ok((current, token))
-}
-
-/// Uploads all contiguous local entries in `(uploaded_pos + 1)..=target_pos` to object
-/// storage in bounded chunks before advancing `*uploaded_pos` (`A5`).
-pub(crate) async fn upload_degraded_range<E: Env>(
-    env: &E,
-    partition_id: &str,
-    epoch: Epoch,
-    local_replica: &ReplicaState,
-    uploaded_pos: &mut LogPosition,
-    target_pos: LogPosition,
-) -> Result<(), ReplError> {
-    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-    while *uploaded_pos < target_pos {
-        let next_pos = LogPosition(
-            uploaded_pos
-                .0
-                .checked_add(1)
-                .ok_or_else(|| ReplError::InvalidRequest("log position overflow".to_owned()))?,
-        );
-        let chunk = local_replica
-            .read_degraded_slice(
-                log,
-                epoch,
-                next_pos,
-                target_pos,
-                MAX_ENTRIES_PER_RPC,
-                MAX_RPC_ENTRIES_WIRE_BYTES,
-            )
-            .await?;
-        let Some(last_entry) = chunk.last() else {
-            return Err(ReplError::InvalidRequest(format!(
-                "missing local entries starting at pos {} through {}",
-                next_pos.0, target_pos.0
-            )));
-        };
-        let chunk_end = last_entry.position;
-        upload_degraded_chunk(env, partition_id, epoch, &chunk).await?;
-        *uploaded_pos = chunk_end;
-    }
-    Ok(())
-}
-
-async fn upload_degraded_chunk<E: Env>(
-    env: &E,
-    partition_id: &str,
-    epoch: Epoch,
-    entries: &[LogEntry],
-) -> Result<(), ReplError> {
-    let Some(first) = entries.first() else {
-        return Ok(());
-    };
-    let last = entries.last().expect("non-empty entries");
-    let path = degraded_segment_path(partition_id, epoch, first.position, last.position)?;
-    let segment = DegradedSegment {
-        partition_id: partition_id.to_owned(),
-        epoch,
-        entries: entries.to_vec(),
-    };
-    let body = encode_rpc(&segment)?;
-    match env
-        .primary_store()
-        .put(&path, body.clone(), PutMode::Create)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(StoreError::AlreadyExists(_) | StoreError::Indeterminate(_)) => {
-            verify_existing_degraded_chunk(env, partition_id, epoch, &path, &body, last.position)
-                .await
-        }
-        Err(err) => Err(ReplError::QuorumFailed {
-            position: last.position,
-            reason: format!("degraded upload failed: {err}"),
-        }),
-    }
-}
-
-async fn verify_existing_degraded_chunk<E: Env>(
-    env: &E,
-    partition_id: &str,
-    epoch: Epoch,
-    path: &ObjectPath,
-    expected_body: &Bytes,
-    last_pos: LogPosition,
-) -> Result<(), ReplError> {
-    let read_limit = (MAX_REPL_RPC_BYTES as u64).saturating_add(1);
-    let obj = env
-        .primary_store()
-        .get(path, Some(0..read_limit))
-        .await
-        .map_err(|e| ReplError::QuorumFailed {
-            position: last_pos,
-            reason: format!("degraded upload verification failed: {e}"),
-        })?;
-    if obj.bytes == *expected_body {
-        return Ok(());
-    }
-    let observed_epoch = load_head(env.primary_store(), partition_id)
-        .await
-        .map_or(epoch, |(head, _)| head.epoch.max(epoch));
-    Err(ReplError::Fenced {
-        promised_epoch: observed_epoch,
-    })
 }
 
 fn parse_fixed_u64(part: &str, prefix: char, path: &ObjectPath) -> Result<u64, ReplError> {

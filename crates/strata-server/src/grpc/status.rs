@@ -66,11 +66,18 @@ pub(crate) fn archive_timeout() -> Status {
 }
 
 pub(crate) fn degraded_archive_unavailable() -> Status {
+    no_quorum("write cannot confirm durable archive coverage", 0)
+}
+
+fn no_quorum(message: impl Into<String>, retry_after_ms: u64) -> Status {
     status_with_detail(
         Code::Unavailable,
-        "write cannot confirm durable archive coverage",
+        message,
         "NO_QUORUM",
-        Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
+        Some(unavailable_detail(
+            v1::UnavailableReason::NoQuorum,
+            retry_after_ms,
+        )),
     )
 }
 
@@ -130,21 +137,8 @@ pub fn map_coord_error(err: &CoordError) -> Status {
         CoordError::StormGuardOpen {
             cooldown_remaining_ms,
             ..
-        } => status_with_detail(
-            Code::Unavailable,
-            err.to_string(),
-            "NO_QUORUM",
-            Some(unavailable_detail(
-                v1::UnavailableReason::NoQuorum,
-                *cooldown_remaining_ms,
-            )),
-        ),
-        CoordError::AmbiguousWrite(_) => status_with_detail(
-            Code::Unavailable,
-            err.to_string(),
-            "NO_QUORUM",
-            Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
-        ),
+        } => no_quorum(err.to_string(), *cooldown_remaining_ms),
+        CoordError::AmbiguousWrite(_) => no_quorum(err.to_string(), 0),
         CoordError::Store(store_err) => map_store_error(store_err),
         CoordError::Log(log_err) => {
             status_with_detail(Code::Internal, log_err.to_string(), "INTERNAL", None)
@@ -182,12 +176,9 @@ pub fn map_repl_error(err: &ReplError) -> Status {
             "ACTIVATING",
             Some(unavailable_detail(v1::UnavailableReason::Activating, 0)),
         ),
-        ReplError::QuorumFailed { .. } | ReplError::Transport(_) => status_with_detail(
-            Code::Unavailable,
-            err.to_string(),
-            "NO_QUORUM",
-            Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
-        ),
+        ReplError::QuorumFailed { .. }
+        | ReplError::StagedArchiveTimeout { .. }
+        | ReplError::Transport(_) => no_quorum(err.to_string(), 0),
         ReplError::Coord(coord_err) => map_coord_error(coord_err),
         ReplError::Store(store_err) => map_store_error(store_err),
         ReplError::LogMismatch { .. }
@@ -297,12 +288,7 @@ fn map_store_error(err: &StoreError) -> Status {
             "FENCED",
             Some(unavailable_detail(v1::UnavailableReason::Fenced, 0)),
         ),
-        StoreError::Unavailable(_) | StoreError::Indeterminate(_) => status_with_detail(
-            Code::Unavailable,
-            err.to_string(),
-            "NO_QUORUM",
-            Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
-        ),
+        StoreError::Unavailable(_) | StoreError::Indeterminate(_) => no_quorum(err.to_string(), 0),
         StoreError::Invalid(_) | StoreError::Corrupt { .. } | StoreError::Unreadable { .. } => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }

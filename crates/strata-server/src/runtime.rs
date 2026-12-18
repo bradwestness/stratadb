@@ -12,8 +12,7 @@ use rand::RngCore;
 use strata_node::coord::{
     CoordError, LivenessRenewer, PartitionHead, create_head, load_head, reserve_boot_incarnation,
 };
-use strata_node::doc::{DocError, DocStoreConfig, PartitionDocumentStore};
-use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
+use strata_node::repl::ReplicaState;
 use strata_proto::peer_codec::validate_identifier;
 use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
@@ -25,7 +24,11 @@ use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::{ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
-use crate::protected_takeover::{self, TakeoverPolicy};
+use crate::protected_takeover::TakeoverPolicy;
+
+mod owner_startup;
+pub(crate) use owner_startup::install_owner_store;
+use owner_startup::{activate_starting_owner, spawn_partition_task};
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
 const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);
@@ -40,15 +43,15 @@ pub struct RunningNode {
     ctx: Arc<ServerContext>,
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
-    partition_task: Option<JoinHandle<()>>,
+    partition_task: Option<JoinHandle<Result<()>>>,
     bootstrap_archive_task: Option<JoinHandle<()>>,
 }
 
 impl RunningNode {
     /// Boots substrate adapters, binds the gRPC listener, publishes initial liveness,
-    /// activates the owner [`PartitionDocumentStore`] when this node owns the partition,
-    /// and marks the node ready. If startup requires protected recovery, the partition
-    /// worker activates the document store and marks it ready after replay.
+    /// activates the owner [`strata_node::doc::PartitionDocumentStore`] for its partition,
+    /// and marks the node ready. The partition worker completes protected recovery or
+    /// an outstanding startup archive receipt before marking a pending owner ready.
     pub async fn start(cfg: ServerConfig) -> Result<Self> {
         validate_network_identifiers(&cfg.network)?;
         let listener = TcpListener::bind(&cfg.network.listen_addr)
@@ -133,7 +136,8 @@ impl RunningNode {
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
             partition_head.as_ref().map(|(head, _)| head),
-        )?;
+        )
+        .await?;
         let ctx = Arc::new(ctx);
 
         let liveness_task =
@@ -141,33 +145,40 @@ impl RunningNode {
         let server_task = spawn_grpc_server(listener, &ctx, ctx.subscribe_shutdown());
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
-        let mut running = Self {
+        Self {
             local_addr,
             ctx,
             server_task: Some(server_task),
             liveness_task: Some(liveness_task),
             partition_task: None,
             bootstrap_archive_task,
-        };
-
-        let group_depth = cfg.network.group_depth;
-        let ready = match activate_starting_owner(
-            &running.ctx,
-            partition_head,
-            takeover.as_ref(),
-            group_depth,
-        )
+        }
+        .complete_startup(partition_head, takeover, cfg.network.group_depth)
         .await
-        {
-            Ok(ready) => ready,
+    }
+
+    async fn complete_startup(
+        mut self,
+        head: Option<(PartitionHead, VersionToken)>,
+        takeover: Option<TakeoverPolicy>,
+        group_depth: Option<usize>,
+    ) -> Result<Self> {
+        let result = activate_starting_owner(&self.ctx, head, takeover.as_ref(), group_depth).await;
+        let startup = match result {
+            Ok(startup) => startup,
             Err(err) => {
-                let _ = running.shutdown().await;
+                let _ = self.shutdown().await;
                 return Err(err);
             }
         };
-        running.ctx.set_ready(ready);
-        running.partition_task = Some(spawn_partition_task(&running.ctx, takeover, group_depth));
-        Ok(running)
+        self.ctx.set_ready(startup.is_ready());
+        self.partition_task = Some(spawn_partition_task(
+            &self.ctx,
+            takeover,
+            group_depth,
+            startup,
+        ));
+        Ok(self)
     }
 
     /// Returns the actual socket address bound by the gRPC server.
@@ -203,9 +214,13 @@ impl RunningNode {
         if let Some(task) = self.liveness_task.take() {
             let _ = task.await;
         }
-        if let Some(task) = self.partition_task.take() {
-            let _ = task.await;
-        }
+        let partition_result = if let Some(task) = self.partition_task.take() {
+            task.await
+                .context("join partition task")
+                .and_then(|result| result)
+        } else {
+            Ok(())
+        };
         if let Some(task) = self.bootstrap_archive_task.take() {
             let _ = task.await;
         }
@@ -235,6 +250,7 @@ impl RunningNode {
         // `FormattedJournal` lock release remain strictly bounded.
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
+        partition_result?;
         if let Some(res) = server_res {
             res?;
         }
@@ -326,108 +342,6 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
                     }
                 }
             }
-        }
-    })
-}
-
-async fn activate_owner_store(
-    ctx: &ServerContext,
-    node_id: &str,
-    head: PartitionHead,
-    token: VersionToken,
-    replica_state: Arc<ReplicaState>,
-    group_depth: Option<usize>,
-) -> Result<()> {
-    let owner = PartitionOwner::new(node_id.to_owned(), head, token, replica_state)
-        .context("construct partition owner")?;
-    install_owner_store(ctx, owner, group_depth).await
-}
-
-pub(crate) async fn install_owner_store(
-    ctx: &ServerContext,
-    owner: PartitionOwner,
-    group_depth: Option<usize>,
-) -> Result<()> {
-    archive_runtime::validate_staged_scope(ctx, owner.head())?;
-    let owner = if let Some(bootstrap) = &ctx.bootstrap_archive {
-        owner.with_staged_archive(bootstrap.queue())
-    } else {
-        owner
-    };
-    let doc_cfg = DocStoreConfig {
-        group_depth,
-        ..DocStoreConfig::default()
-    };
-    let store = PartitionDocumentStore::open_and_activate(owner, ctx.env.as_ref(), doc_cfg)
-        .await
-        .context("activate owner partition document store")?;
-    let (store, source) = Box::pin(archive_runtime::source_for_owner(ctx, store)).await?;
-    if ctx.require_degraded_archive {
-        ctx.archive_durability
-            .record_recovered_a5(store.owner().head(), store.last_mutation_position());
-    }
-    ctx.install_owner_store(store, source).await;
-    Ok(())
-}
-
-async fn activate_starting_owner(
-    ctx: &ServerContext,
-    head: Option<(PartitionHead, VersionToken)>,
-    takeover: Option<&TakeoverPolicy>,
-    group_depth: Option<usize>,
-) -> Result<bool> {
-    let (Some(replica), Some((head, token))) = (&ctx.replica, head) else {
-        return Ok(true);
-    };
-    if head.owner != ctx.node_id {
-        return Ok(true);
-    }
-    if let Some(policy) = takeover
-        && policy.recovers_on_startup(&head, replica).await
-    {
-        return Ok(false);
-    }
-    let result = activate_owner_store(
-        ctx,
-        &ctx.node_id,
-        head,
-        token,
-        Arc::clone(replica),
-        group_depth,
-    )
-    .await;
-    let Err(err) = result else {
-        return Ok(true);
-    };
-    if let (
-        Some(policy),
-        Some(DocError::Repl(
-            ReplError::A5Gap { epoch, .. }
-            | ReplError::Coord(CoordError::A5BarrierShortfall { epoch, .. }),
-        )),
-    ) = (takeover, err.downcast_ref::<DocError>())
-        && policy.admits_pending_claim(ctx, *epoch).await?
-    {
-        tracing::warn!(error = %err.root_cause(), partition = %ctx.partition_id, "ordinary A5 recovery fell short; trying protected archive recovery");
-        return Ok(false);
-    }
-    Err(err)
-}
-
-fn spawn_partition_task(
-    ctx: &Arc<ServerContext>,
-    takeover: Option<TakeoverPolicy>,
-    group_depth: Option<usize>,
-) -> JoinHandle<()> {
-    let ctx = Arc::clone(ctx);
-    tokio::spawn(async move {
-        if let Some(policy) = takeover
-            && ctx.owner_store().await.is_none()
-        {
-            protected_takeover::run_until_owner(&ctx, policy, group_depth).await;
-        }
-        if !ctx.is_shutting_down() {
-            archive_runtime::run(&ctx).await;
         }
     })
 }

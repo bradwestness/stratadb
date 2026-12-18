@@ -12,7 +12,6 @@ use crate::coord::{
     load_head,
 };
 
-use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
 use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
@@ -252,10 +251,11 @@ impl PartitionOwner {
                     });
                 }
                 Err(CoordError::Store(err)) => {
-                    return Err(ReplError::QuorumFailed {
-                        position: self.commit_index,
-                        reason: format!("head update failed: {err}"),
-                    });
+                    return Err(self.store_check().store_error(
+                        err,
+                        self.commit_index,
+                        "head update failed",
+                    ));
                 }
                 Err(err) => return Err(ReplError::Coord(err)),
             }
@@ -273,10 +273,11 @@ impl PartitionOwner {
         let (current, token) = match load_head(env.primary_store(), &self.head.partition_id).await {
             Ok(loaded) => loaded,
             Err(CoordError::Store(err)) => {
-                return Err(ReplError::QuorumFailed {
-                    position: self.commit_index,
-                    reason: format!("head reconciliation failed: {err}"),
-                });
+                return Err(self.store_check().store_error(
+                    err,
+                    self.commit_index,
+                    "head reconciliation failed",
+                ));
             }
             Err(err) => return Err(ReplError::Coord(err)),
         };
@@ -392,7 +393,7 @@ impl PartitionOwner {
         let next = self.head.next_restart_owner(node_epoch, nonce)?;
         self.require_restart_barrier().await?;
         if self.head.degraded {
-            verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await?;
+            self.verify_recovery_authority(env).await?;
         }
         Ok(next)
     }

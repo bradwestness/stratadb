@@ -28,6 +28,8 @@ pub enum ReplError {
         position: LogPosition,
         reason: String,
     },
+    #[error("shared archive did not confirm position {} within two seconds", position.0)]
+    StagedArchiveTimeout { position: LogPosition },
     #[error("missing local log device for full-profile partition owner")]
     MissingLogDevice,
     #[error("coordination error: {0}")]
