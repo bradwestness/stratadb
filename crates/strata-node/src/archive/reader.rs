@@ -4,7 +4,8 @@ use strata_substrate::{Epoch, LogPosition, ObjectStore, StoreError};
 use thiserror::Error;
 
 use super::{
-    ArchiveError, MAX_SEGMENT_BYTES, Segment, SegmentFence, SegmentHeader, SegmentRun, segment_path,
+    ArchiveError, MAX_SEGMENT_BYTES, Segment, SegmentFence, SegmentHeader, SegmentRun,
+    parse_partition_id, segment_path,
 };
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
@@ -27,6 +28,8 @@ pub enum ArchiveReadError {
 #[derive(Debug)]
 pub struct ArchivedSegment {
     pub header: SegmentHeader,
+    pub(super) generation: u64,
+    pub(super) partition_id: u64,
     runs: Vec<SegmentRun>,
 }
 
@@ -81,7 +84,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         node_id: &'a str,
         node_epoch: u64,
     ) -> Result<Self, ArchiveReadError> {
-        let numeric_id = parse_partition_id(partition_id)?;
+        let numeric_id = parse_partition_id(partition_id).ok_or(ArchiveReadError::PartitionId)?;
         let (head, _) = load_head(store, partition_id).await?;
         segment_path(head.generation, retention_class, node_id, node_epoch, 1)?;
         let history = OwnerHistoryCursor::new(&head)?;
@@ -163,7 +166,12 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
                 run.append_trusted(barrier, &mut runs)?;
             }
         }
-        Ok(ArchivedSegment { header, runs })
+        Ok(ArchivedSegment {
+            header,
+            generation: self.head.generation,
+            partition_id: self.partition_id,
+            runs,
+        })
     }
 
     fn check_slot(
@@ -208,16 +216,4 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             .first_position
             .filter(|_| entry.authorizes_upload(self.node_id, self.node_epoch))
     }
-}
-
-fn parse_partition_id(value: &str) -> Result<u64, ArchiveReadError> {
-    if value.len() != 16
-        || !value
-            .as_bytes()
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ArchiveReadError::PartitionId);
-    }
-    u64::from_str_radix(value, 16).map_err(|_| ArchiveReadError::PartitionId)
 }

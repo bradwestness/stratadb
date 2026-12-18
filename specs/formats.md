@@ -12,7 +12,7 @@ Authoritative specification of byte layouts, key encoding, journal and archive f
   - `partition_id`: unsigned `u64` (rendered as 16 lowercase hex digits in paths and JSON, e.g. `0000000000000001`).
   - `node_id`: ASCII `[a-z0-9][a-z0-9._-]{0,62}`. Configured explicitly (required for stateless nodes without a local data directory) or generated once into `node.json` on disk.
   - `node_epoch`: strictly monotonic `u64` incremented on every node process start and bumped by peers during takeover.
-- **Object path grammar:** Every path segment built by the engine uses lowercase ASCII `[a-z0-9_.-]`. The `filesystem` adapter rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and path traversal (`..`). User key strings accept any valid UTF-8 and are never embedded directly into object paths.
+- **Object path grammar:** Path segments built by the engine use lowercase ASCII `[a-z0-9_.-]`, with a literal uppercase `T` in UTC catalog buckets. The `filesystem` adapter rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and path traversal (`..`). User key strings accept any valid UTF-8 and are never embedded directly into object paths.
 - **Version tokens & conditional writes:** Records use `ObjectStore` `VersionToken`s and error classes (`AlreadyExists`, `Precondition`, `Indeterminate`). Every conditional update MUST change the serialized bytes (e.g., via monotonic `updated_at_ms = max(prev + 1, wall_clock_ms)` or `head_version` / `state_version` bumps) so content-derived ETags on object stores like S3 never repeat across distinct versions.
 - **JSON forward compatibility:** Every coordination, catalog, manifest, and liveness JSON record MUST ignore unknown fields on deserialize (never `#[serde(deny_unknown_fields)]`) so rolling upgrades can introduce fields safely. Unknown enum variants in coordination records fail closed where required by [protocol.md](protocol.md).
 - **Hard size bounds:**
@@ -223,7 +223,8 @@ Path: `gen-{g}/catalogs/{node_id}/{node_epoch}/{YYYYMMDDTHHMM}.json` (UTC minute
 }
 ```
 
-- `archived_hwm` counts **trusted (activated-epoch) frames only**; staged pre-activation uploads appear in `segments` for observability but never advance `archived_hwm`.
+- A publisher groups segment receipts by the UTC minute in which it observes them. A minute with no receipts has no catalog. Catalog objects are capped at 64 MiB and use create-only writes. When a bucket is occupied or a create is ambiguous, publication succeeds on byte-for-byte readback equality. A readback with different bytes is a conflict.
+- `archived_hwm` counts the contiguous prefix of trusted frames for each partition. Staged pre-activation uploads can appear in `segments` for observability. When a reader-verified segment crosses a gap, progress through the contiguous prefix is retained and the segment can be retried after the gap is filled. Replay checks the stored segments and activation evidence when using catalog hints.
 
 ---
 
