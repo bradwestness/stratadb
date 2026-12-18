@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strata_substrate::{Epoch, LogPosition};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 
 use crate::TierProfile;
 use crate::coord::{OwnerHistoryEntry, RetentionClass};
 
-use super::PartitionDocumentStore;
+use super::{JournalUploadQueue, PartitionDocumentStore};
 
 /// The full-profile owner state needed to source archive frames independently of mutations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +69,13 @@ impl ArchivePrefix {
 }
 
 impl PartitionDocumentStore {
+    /// Requires shared segment confirmation for subsequent degraded commits and shrinks.
+    #[must_use]
+    pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
+        self.owner = self.owner.with_staged_archive(queue);
+        self
+    }
+
     /// Subscribes to applied activation snapshots. Readers must still check the replica promise.
     #[must_use]
     pub fn subscribe_archive_prefix(&self) -> watch::Receiver<Option<ArchivePrefix>> {

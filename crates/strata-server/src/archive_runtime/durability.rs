@@ -85,6 +85,22 @@ impl Coverage {
         self.pending_degraded.drain(..covered);
     }
 
+    fn rewind_live(&mut self, after: LogPosition) {
+        if self.live.back().is_none_or(|last| last.through <= after) {
+            return;
+        }
+        let mut keep = self.live.partition_point(|slot| slot.through <= after);
+        if let Some(slot) = self
+            .live
+            .get_mut(keep)
+            .filter(|slot| slot.after.position < after)
+        {
+            slot.through = after;
+            keep += 1;
+        }
+        self.live.truncate(keep);
+    }
+
     fn record_degraded_commit(&mut self, position: LogPosition, deadline: Instant) {
         if !self.should_wait(position) {
             return;
@@ -307,6 +323,8 @@ impl Reporter {
     ) {
         self.0.send_modify(|state| {
             state.caught_up(position);
+            // A successor can upload entries again when the prior epoch never published them.
+            state.rewind_live(after.position);
             if let Some(last) = state
                 .live
                 .back_mut()

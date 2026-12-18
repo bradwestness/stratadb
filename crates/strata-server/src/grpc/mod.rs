@@ -30,6 +30,7 @@ pub use self::status::{
 
 use crate::archive_runtime::{ArchiveSource, durability::ArchiveDurability};
 use crate::env::ServerEnv;
+use crate::protected_takeover::ProtectedStreams;
 
 use self::admin_service::StrataAdminService;
 use self::data_service::StrataDataService;
@@ -99,6 +100,7 @@ pub struct ServerContext {
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
     pub(crate) require_degraded_archive: bool,
+    pub(crate) staged_a5: Option<ProtectedStreams>,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -137,6 +139,7 @@ impl ServerContext {
             archive_source: RwLock::new(None),
             archive_durability: ArchiveDurability::default(),
             require_degraded_archive: false,
+            staged_a5: None,
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,
@@ -239,9 +242,18 @@ impl ServerContext {
     }
 
     /// Installs the activated owner [`PartitionDocumentStore`] for serving `StrataData` requests.
-    pub async fn set_owner_store(&self, mut store: PartitionDocumentStore) {
+    pub async fn set_owner_store(&self, store: PartitionDocumentStore) {
+        let source = ArchiveSource::new(&store);
+        self.install_owner_store(store, source).await;
+    }
+
+    pub(crate) async fn install_owner_store(
+        &self,
+        mut store: PartitionDocumentStore,
+        source: Option<ArchiveSource>,
+    ) {
         self.flush_pending_external_wall(&mut store);
-        *self.archive_source.write().await = ArchiveSource::new(&store);
+        *self.archive_source.write().await = source;
         let handle = Arc::new(Mutex::new(store));
         {
             let mut guard = self.store.write().await;

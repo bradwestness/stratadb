@@ -4,7 +4,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use strata_node::TierProfile;
 use strata_node::archive::{ArchiveIncarnation, ArchivePartition, SegmentUploader, UploaderConfig};
 use strata_node::coord::PartitionHead;
@@ -14,7 +14,7 @@ use strata_node::doc::{
 };
 use strata_node::repl::ReplError;
 use strata_substrate::{Clock, Env, LogPosition};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
@@ -93,6 +93,7 @@ impl Env for ArchiveUploadEnv {
 pub(crate) struct ArchiveSource {
     head: Arc<PartitionHead>,
     prefix: watch::Receiver<Option<ArchivePrefix>>,
+    prepared: Option<Arc<Mutex<Option<ArchiveWorker>>>>,
 }
 
 impl ArchiveSource {
@@ -101,130 +102,169 @@ impl ArchiveSource {
         (head.tier_profile == TierProfile::Full).then(|| Self {
             head: Arc::new(head.clone()),
             prefix: store.subscribe_archive_prefix(),
+            prepared: None,
         })
+    }
+
+    pub(crate) async fn staged(
+        ctx: &ServerContext,
+        store: PartitionDocumentStore,
+    ) -> Result<(PartitionDocumentStore, Self)> {
+        let mut source = Self::new(&store).context("staged A5 requires a full-profile owner")?;
+        validate_staged_scope(ctx, &source.head)?;
+        let worker = ArchiveWorker::prepare(ctx, &source)
+            .await?
+            .context("staged A5 uploader did not start")?;
+        let store = store.with_staged_archive(Arc::clone(&worker.queue));
+        source.prepared = Some(Arc::new(Mutex::new(Some(worker))));
+        Ok((store, source))
+    }
+
+    async fn worker(&self, ctx: &ServerContext) -> Result<Option<ArchiveWorker>> {
+        if let Some(prepared) = &self.prepared {
+            return Ok(prepared.lock().await.take());
+        }
+        ArchiveWorker::prepare(ctx, self).await
     }
 }
 
+pub(crate) fn validate_staged_scope(ctx: &ServerContext, head: &PartitionHead) -> Result<()> {
+    ensure!(
+        ctx.staged_a5
+            .as_ref()
+            .is_none_or(|policy| policy.includes(head)),
+        "network.staged_a5 requires continuous protection for the head generation and retention class"
+    );
+    Ok(())
+}
+
 pub(crate) async fn run(ctx: &ServerContext) {
-    if let Some(worker) = prepare(ctx).await {
-        worker.run(ctx).await;
+    let Some(source) = ctx.archive_source.read().await.clone() else {
+        return;
+    };
+    match source.worker(ctx).await {
+        Ok(Some(worker)) => worker.run(ctx, &source).await,
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(%err, partition = %ctx.partition_id, "could not start archive uploader");
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<tokio::task::JoinHandle<()>> {
-    let worker = prepare(ctx).await?;
+    let source = ctx.archive_source.read().await.clone()?;
+    let worker = source.worker(ctx).await.ok()??;
     let ctx = Arc::clone(ctx);
-    Some(tokio::spawn(async move { worker.run(&ctx).await }))
+    Some(tokio::spawn(async move { worker.run(&ctx, &source).await }))
 }
 
 struct ArchiveWorker {
     config: UploaderConfig,
-    partition: ArchivePartition,
-    source: ArchiveSource,
+    queue: Arc<Mutex<JournalUploadQueue>>,
+    uploader: SegmentUploader<ArchiveUploadEnv>,
+    pending: JournalReceiptCollector,
     reporter: durability::Reporter,
+    after: LogPosition,
 }
 
 impl ArchiveWorker {
-    async fn run(self, ctx: &ServerContext) {
-        run_archive(ctx, self.config, self.partition, self.source, self.reporter).await;
+    async fn prepare(ctx: &ServerContext, source: &ArchiveSource) -> Result<Option<Self>> {
+        if source.head.owner != ctx.node_id || ctx.is_shutting_down() {
+            return Ok(None);
+        }
+        let node_epoch = ctx
+            .env
+            .local_node_epoch(&ctx.node_id)
+            .context("missing archive uploader incarnation")?;
+        let partition = ArchivePartition::parse(&ctx.partition_id)
+            .context("partition ID does not support segment archiving")?;
+        let applied = source
+            .prefix
+            .borrow()
+            .as_ref()
+            .map_or(LogPosition(0), |prefix| prefix.applied);
+        let Some(resumed) = resume::find(ctx, &source.head, applied).await else {
+            return Ok(None);
+        };
+        if ctx.is_shutting_down() {
+            return Ok(None);
+        }
+        let config = UploaderConfig {
+            generation: source.head.generation,
+            retention_class: source.head.retention_class,
+            node_id: ctx.node_id.clone(),
+            node_epoch: node_epoch.get(),
+            flush_tick: FLUSH_TICK,
+            max_in_flight: 1,
+        };
+        let upload_env = Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env)));
+        let (handle, uploader) =
+            SegmentUploader::new_for_partition(upload_env, config.clone(), partition.clone())?;
+        let after = resumed.point();
+        let (queue, pending) =
+            JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS)?;
+        let reporter = ctx.archive_durability.reporter();
+        reporter.start(resumed, queue.admission());
+        Ok(Some(Self {
+            config,
+            queue: Arc::new(Mutex::new(queue)),
+            uploader,
+            pending,
+            reporter,
+            after: after.position,
+        }))
     }
-}
 
-async fn prepare(ctx: &ServerContext) -> Option<ArchiveWorker> {
-    let source = ctx.archive_source.read().await.clone()?;
-    if source.head.owner != ctx.node_id {
-        return None;
-    }
-    let node_epoch = ctx.env.local_node_epoch(&ctx.node_id)?;
-    let Some(partition) = ArchivePartition::parse(&ctx.partition_id) else {
-        tracing::warn!(partition = %ctx.partition_id, "partition ID does not support segment archiving");
-        return None;
-    };
-    let config = UploaderConfig {
-        generation: source.head.generation,
-        retention_class: source.head.retention_class,
-        node_id: ctx.node_id.clone(),
-        node_epoch: node_epoch.get(),
-        flush_tick: FLUSH_TICK,
-        max_in_flight: 1,
-    };
-    Some(ArchiveWorker {
-        config,
-        partition,
-        source,
-        reporter: ctx.archive_durability.reporter(),
-    })
-}
-
-async fn run_archive(
-    ctx: &ServerContext,
-    config: UploaderConfig,
-    partition: ArchivePartition,
-    archive: ArchiveSource,
-    reporter: durability::Reporter,
-) {
-    let applied = archive
-        .prefix
-        .borrow()
-        .as_ref()
-        .map_or(LogPosition(0), |prefix| prefix.applied);
-    let Some(resumed) = resume::find(ctx, &archive.head, applied).await else {
-        return;
-    };
-    let after = resumed.point();
-    if ctx.is_shutting_down() {
-        return;
-    }
-    let upload_env = Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env)));
-    let (handle, uploader) =
-        match SegmentUploader::new_for_partition(upload_env, config.clone(), partition.clone()) {
-            Ok(worker) => worker,
-            Err(err) => {
-                tracing::warn!(%err, "could not start archive segment uploader");
-                return;
+    async fn run(self, ctx: &ServerContext, archive: &ArchiveSource) {
+        let Self {
+            config,
+            queue,
+            uploader,
+            pending,
+            reporter,
+            after,
+        } = self;
+        let mut upload_stop = ctx.subscribe_shutdown();
+        let mut source_stop = ctx.subscribe_shutdown();
+        let catalog_rx = uploader.subscribe_landed();
+        let (upload_done, upload_finished) = watch::channel(false);
+        let mut source_upload_finished = upload_finished.clone();
+        let (source_done, source_finished) = oneshot::channel();
+        let source = async {
+            let result = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut source_stop) => Ok(()),
+                () = wait_for_shutdown(&mut source_upload_finished) => Ok(()),
+                result = drive_journal(ctx, &queue, &archive.prefix) => result,
+            };
+            drop(queue);
+            let _ = source_done.send(());
+            if let Err(err) = result {
+                tracing::error!(%err, partition = %ctx.partition_id, "archive journal source stopped");
             }
         };
-    let mut upload_stop = ctx.subscribe_shutdown();
-    let mut source_stop = ctx.subscribe_shutdown();
-    let catalog_rx = uploader.subscribe_landed();
-    let (mut queue, pending) =
-        match JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS) {
-            Ok(queue) => queue,
-            Err(err) => {
-                tracing::warn!(%err, "could not start archive journal queue");
-                return;
+        let upload = async {
+            let stop = async {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut upload_stop) => {}
+                    _ = source_finished, if archive.prepared.is_some() => {}
+                }
+            };
+            let result = uploader.run_until(stop).await;
+            upload_done.send_replace(true);
+            if let Err(err) = result {
+                tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");
             }
         };
-    reporter.start(resumed, queue.admission());
-    let (upload_done, mut upload_finished) = oneshot::channel();
-    let source = async {
-        let result = tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut source_stop) => Ok(()),
-            _ = &mut upload_finished => Ok(()),
-            result = drive_journal(ctx, &mut queue, &archive.prefix) => result,
-        };
-        drop(queue);
-        if let Err(err) = result {
-            tracing::error!(%err, partition = %ctx.partition_id, "archive journal source stopped");
-        }
-    };
-    let upload = async {
-        let result = uploader
-            .run_until(wait_for_shutdown(&mut upload_stop))
-            .await;
-        let _ = upload_done.send(());
-        if let Err(err) = result {
-            tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");
-        }
-    };
-    tokio::join!(
-        source,
-        upload,
-        collect_receipts(ctx, pending, reporter, &config),
-        catalogs::run(ctx, &config, catalog_rx, after.position),
-    );
+        tokio::join!(
+            source,
+            upload,
+            collect_receipts(ctx, pending, reporter, &config, upload_finished),
+            catalogs::run(ctx, &config, catalog_rx, after),
+        );
+    }
 }
 
 async fn collect_receipts(
@@ -232,6 +272,7 @@ async fn collect_receipts(
     mut pending: JournalReceiptCollector,
     reporter: durability::Reporter,
     config: &UploaderConfig,
+    mut upload_finished: watch::Receiver<bool>,
 ) {
     let stream = Arc::new(slot::SlotStream {
         generation: config.generation,
@@ -242,35 +283,38 @@ async fn collect_receipts(
         },
     });
     let mut force = ctx.subscribe_force_cancel();
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(&mut force) => {}
-        () = async {
-            while let Ok(Some(receipt)) = pending.next().await {
-                let Some(sequence) = NonZeroU64::new(receipt.segment.header.sequence) else { break };
+    let mut closing = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut force) => return,
+            () = wait_for_shutdown(&mut upload_finished), if !closing => {
+                pending.close();
+                closing = true;
+            }
+            receipt = pending.next() => {
+                let Ok(Some(receipt)) = receipt else { return };
+                let Some(sequence) = NonZeroU64::new(receipt.segment.header.sequence) else { return };
                 reporter.land(&stream, sequence, receipt.after, receipt.point.position);
             }
-        } => {}
+        }
     }
 }
 
 async fn drive_journal(
     ctx: &ServerContext,
-    queue: &mut JournalUploadQueue,
+    queue: &Mutex<JournalUploadQueue>,
     applied: &watch::Receiver<Option<ArchivePrefix>>,
 ) -> Result<()> {
     loop {
         queue_committed(ctx, queue, applied).await?;
-        if queue.queued().position.0 == u64::MAX {
-            return Ok(());
-        }
         ctx.env.clock().sleep(POLL_INTERVAL).await;
     }
 }
 
 async fn queue_committed(
     ctx: &ServerContext,
-    queue: &mut JournalUploadQueue,
+    queue: &Mutex<JournalUploadQueue>,
     applied: &watch::Receiver<Option<ArchivePrefix>>,
 ) -> Result<()> {
     let replica = ctx
@@ -283,9 +327,13 @@ async fn queue_committed(
         .context("archive owner has no journal")?;
     loop {
         let prefix = applied.borrow().clone();
-        let Some(prefix) = prefix.filter(|prefix| prefix.applied > queue.queued().position) else {
+        let Some(prefix) = prefix else {
             return Ok(());
         };
+        let mut queue = queue.lock().await;
+        if !queue.needs_applied_prefix(&prefix) {
+            return Ok(());
+        }
         let source = ArchiveJournal::committed(&prefix);
         match queue.queue_batch(log, replica, &source).await {
             Ok(true) => {}

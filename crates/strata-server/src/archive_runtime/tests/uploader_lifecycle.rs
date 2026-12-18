@@ -200,7 +200,7 @@ async fn landed_receipts_are_delivered_while_later_upload_blocks_the_source() {
             tokio::task::yield_now().await;
         }
         assert!(poll!(&mut backlog).is_pending());
-        let collect = collect_receipts(&ctx, pending, reporter, &config);
+        let collect = collect_receipts(&ctx, pending, reporter, &config, ctx.subscribe_shutdown());
         tokio::pin!(collect);
         assert!(poll!(&mut collect).is_pending());
         assert!(ctx.archive_durability.has_slot(BARRIER.position));
@@ -225,7 +225,10 @@ async fn graceful_shutdown_drains_receipts_confirmed_by_durable_readback() {
         env.store.first_created.notified().await;
         ctx.trigger_shutdown();
         drop(queue);
-        let (result, ()) = tokio::join!(worker, collect_receipts(&ctx, pending, reporter, &config));
+        let (result, ()) = tokio::join!(
+            worker,
+            collect_receipts(&ctx, pending, reporter, &config, ctx.subscribe_shutdown())
+        );
         result.unwrap();
         assert!(ctx.archive_durability.has_slot(BARRIER.position));
     })
@@ -252,7 +255,7 @@ async fn last_source_exit_closes_admission_before_pending_receipts_drain() {
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             uploader.run(),
-            collect_receipts(&ctx, pending, reporter, &config)
+            collect_receipts(&ctx, pending, reporter, &config, ctx.subscribe_shutdown())
         )
     })
     .await
@@ -290,7 +293,7 @@ async fn uploader_collision_closes_admission_before_the_receipt_collector_exits(
     ));
 
     // Withhold the collector while the owner tries to append a fresh write.
-    let collector = collect_receipts(&ctx, pending, reporter, &config);
+    let collector = collect_receipts(&ctx, pending, reporter, &config, ctx.subscribe_shutdown());
     let dir = tempfile::tempdir().unwrap();
     let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
     "127.0.0.1:0".clone_into(&mut config.network.listen_addr);

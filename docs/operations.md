@@ -49,6 +49,8 @@ retention_classes = ["standard"]
 
 Use the authoritative head's generation and list the classes that meet that protection requirement. A unique catalog hint can select a historical class. To specify classes for a historical activation whose catalogs are missing or ambiguous, add a `[[network.protected_archive.historical]]` entry with its `epoch` and `retention_classes`. The final activation uses the head's retention class.
 
+Set `staged_a5 = true` under `[network]` to require a shared segment before a live owner publishes an A5 watermark or activates a shrink to RF 1. Upgrade archive readers to support the staged STLE flag before enabling it. The server attaches the shared uploader before it exposes the recovered document store. Startup and protected takeover still use the legacy copy for activation, and live staged writes retain a legacy copy for recovery. The shared receipt has a two-second budget. A timed-out mutation leaves its local journal entry pending so a retry with the same idempotency key can reconcile it.
+
 The standby waits for owner expiry, checks the head after the preference delay, and installs the recovered document store before serving owner traffic. It then starts the shared uploader for the successor. Protected recovery checkpoints in the formatted journal require Unix directory sync.
 
 ---

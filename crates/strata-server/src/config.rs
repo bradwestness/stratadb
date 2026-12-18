@@ -106,6 +106,9 @@ pub struct NetworkConfig {
     /// Require a verified segment before acknowledging degraded full-profile mutations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_degraded_archive: bool,
+    /// Make live degraded owners wait for a protected shared segment before publishing A5.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staged_a5: bool,
     /// Enable automatic takeover for archive streams that the operator verifies
     /// have been continuously protected against deletion and replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +146,7 @@ impl Default for NetworkConfig {
             initial_owner: None,
             group_depth: None,
             require_degraded_archive: false,
+            staged_a5: false,
             protected_archive: None,
         }
     }

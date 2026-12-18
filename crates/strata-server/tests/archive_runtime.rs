@@ -24,6 +24,8 @@ mod durability;
 mod protected_takeover;
 #[path = "archive_runtime/resume.rs"]
 mod resume;
+#[path = "archive_runtime/staged_a5.rs"]
+mod staged_a5;
 
 const DOCUMENT: &[u8] = br#"{"valid":true}"#;
 
