@@ -11,12 +11,45 @@ use crate::coord::error::MAX_COORD_JSON_BYTES;
 use crate::coord::{CoordError, PartitionHead, load_head};
 
 use super::error::ReplError;
+use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::replica::ReplicaState;
 use super::rpc::{
     DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
     degraded_segment_path, encode_rpc, validate_log_entry_record,
 };
+
+impl PartitionOwner {
+    /// Publishes the uploaded prefix under the same head version that a takeover
+    /// must supersede. A claimant using an earlier scan must lose its CAS.
+    pub(super) async fn upload_and_acknowledge_degraded<E: Env>(
+        &mut self,
+        env: &E,
+        position: LogPosition,
+    ) -> Result<(), ReplError> {
+        self.upload_and_verify_degraded(env, position).await?;
+        let generation = self.head.generation;
+        let incarnation = self.head.owner_node_epoch;
+        self.cas_same_epoch_head_update(
+            env,
+            |head| {
+                head.generation == generation
+                    && head.owner_node_epoch == incarnation
+                    && head.acknowledged_a5_position() == Some(position)
+            },
+            |head, nonce| {
+                if head.generation != generation || head.owner_node_epoch != incarnation {
+                    return Err(CoordError::InvalidTransition(
+                        "A5 acknowledgement belongs to a different owner incarnation".into(),
+                    ));
+                }
+                head.next_acknowledge_a5(nonce, position)
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 struct FenceEpochProbe {

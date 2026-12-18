@@ -134,7 +134,7 @@ pub struct PartitionHead {
     /// Newest immutable checkpoint of epochs evicted from inline history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_checkpoint: Option<ObjectPath>,
-    /// Present when this epoch was established via archive takeover (`A6`).
+    /// Archive takeover fence (`A6`) or an A5 recovery floor carried by reconfiguration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_fence: Option<ArchiveFenceRef>,
     /// Last activated non-degraded quorum whose replica set must be fenced and recovered
@@ -357,6 +357,11 @@ impl PartitionHead {
                 "owner_history must record current epoch owner and owner_node_epoch".to_owned(),
             ));
         };
+        if current.is_abandoned() {
+            return Err(CoordError::Codec(
+                "current owner history cannot be abandoned".into(),
+            ));
+        }
         if !self.activated && current.first_position.is_some() {
             return Err(CoordError::Codec(
                 "unactivated head cannot record a current epoch activation barrier".to_owned(),

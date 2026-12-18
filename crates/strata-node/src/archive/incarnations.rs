@@ -16,6 +16,53 @@ pub struct ArchiveIncarnation {
     pub node_epoch: u64,
 }
 
+pub(super) async fn previous_activation(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+) -> Result<Option<OwnerHistoryEntry>, CoordError> {
+    let mut expected = head.epoch.0 - 1;
+    let prior = head.owner_history.range(..head.epoch.0).rev();
+    if let Some(entry) = find_activation(prior.map(|(_, entry)| entry), &mut expected)? {
+        return Ok(Some(entry.clone()));
+    }
+    let mut history = OwnerHistoryCursor::new(head)?;
+    while expected > 0 {
+        let Some(entries) = history.read_through(store, head, Epoch(1)).await? else {
+            return Err(missing_activation_evidence(expected));
+        };
+        if let Some(entry) = find_activation(entries.iter().rev(), &mut expected)? {
+            return Ok(Some(entry.clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(None)
+}
+
+fn find_activation<'a>(
+    entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
+    expected: &mut u64,
+) -> Result<Option<&'a OwnerHistoryEntry>, CoordError> {
+    for entry in entries {
+        if entry.partition_epoch.0 != *expected {
+            return Err(missing_activation_evidence(*expected));
+        }
+        if entry.first_position.is_some() {
+            return Ok(Some(entry));
+        }
+        if !entry.is_abandoned() {
+            return Err(missing_activation_evidence(*expected));
+        }
+        *expected -= 1;
+    }
+    Ok(None)
+}
+
+fn missing_activation_evidence(epoch: u64) -> CoordError {
+    CoordError::InvalidTransition(format!(
+        "missing archive activation evidence for epoch {epoch}"
+    ))
+}
+
 /// Returns recent prior activated incarnations in order of observed activation.
 ///
 /// The caller may upload any unverified prefix. This advisory search examines at

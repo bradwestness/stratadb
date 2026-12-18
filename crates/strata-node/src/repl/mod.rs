@@ -7,6 +7,7 @@ mod degraded;
 mod degraded_recovery;
 pub mod error;
 pub mod failover;
+mod fenced_restore;
 pub mod owner;
 mod probe;
 mod quorum_recovery;
@@ -21,6 +22,9 @@ mod transport;
 
 pub use error::ReplError;
 pub use failover::{FailoverOutcome, compute_archive_fence, takeover_and_activate};
+pub use fenced_restore::{
+    FencedRecoverySource, FencedRestoreError, FencedRestoreOutcome, restore_fenced_journal,
+};
 pub use owner::PartitionOwner;
 pub use reconfig::{
     CommitOutcome, DEFAULT_LEARNER_CATCHUP_LAG, DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,

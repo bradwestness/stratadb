@@ -285,14 +285,14 @@ fn validate_history_transition<'a>(
     let evicted = (current.owner_history.len() == MAX_OWNER_HISTORY && next.epoch > current.epoch)
         .then(|| current.owner_history.values().next())
         .flatten();
-    let activating = current.epoch == next.epoch && !current.activated && next.activated;
     for (epoch, entry) in &current.owner_history {
         if evicted == Some(entry) && !next.owner_history.contains_key(epoch) {
             continue;
         }
         let retained = next.owner_history.get(epoch).is_some_and(|proposed| {
             proposed == entry
-                || (activating && *epoch == current.epoch.0 && entry.allows_activation(proposed))
+                || (*epoch == current.epoch.0
+                    && updates_current_entry(current, next, entry, proposed))
         });
         if !retained {
             return Err(CoordError::InvalidTransition(format!(
@@ -310,6 +310,27 @@ fn validate_history_transition<'a>(
         ));
     }
     Ok(evicted)
+}
+
+fn updates_current_entry(
+    current: &PartitionHead,
+    next: &PartitionHead,
+    entry: &OwnerHistoryEntry,
+    proposed: &OwnerHistoryEntry,
+) -> bool {
+    if current.epoch != next.epoch {
+        let mut abandoned = entry.clone();
+        abandoned.mark_abandoned();
+        return !current.activated && proposed == &abandoned;
+    }
+    if !current.activated && next.activated {
+        return entry.allows_activation(proposed, next.degraded);
+    }
+    current.degraded
+        && next.degraded
+        && current.activated
+        && next.activated
+        && entry.allows_a5_acknowledgement(proposed)
 }
 
 fn with_checkpoint(head: &PartitionHead, path: Option<ObjectPath>) -> Cow<'_, PartitionHead> {

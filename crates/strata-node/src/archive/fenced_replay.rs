@@ -1,9 +1,10 @@
 //! Reads the full trusted journal prefix of a physically sealed stream.
 
 use bytes::Bytes;
-use strata_substrate::{LogEntry, LogPoint, ObjectStore, VersionToken};
+use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken};
 use thiserror::Error;
 
+use super::incarnations::previous_activation;
 use super::slot::{PhysicalSlot, read_slot};
 use super::stream_fence::SealedStream;
 use super::{
@@ -11,7 +12,8 @@ use super::{
     ArchiveReader, CatalogReplay, ReplayError, ReplayStep, segment_path_in,
 };
 use crate::coord::{
-    CoordError, HeadCasOutcome, PartitionHead, RetentionClass, cas_update_head, load_head,
+    CoordError, HeadCasOutcome, OwnerHistoryEntry, PartitionHead, RetentionClass, cas_update_head,
+    load_head,
 };
 
 /// One step through a sealed archive stream.
@@ -70,6 +72,10 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         &self.head
     }
 
+    pub(crate) const fn store(&self) -> &'a S {
+        self.store
+    }
+
     /// Attempts the takeover CAS in the snapshot's store. Call only after every
     /// required stream has completed replay using this snapshot and the caller
     /// has established authority and durably fenced the local replica promise.
@@ -93,6 +99,20 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
             return Err(FencedReplayError::HeadChanged);
         }
         Ok(())
+    }
+
+    pub(crate) async fn verify_current(&self) -> Result<(), FencedReplayError> {
+        let (head, token) = load_head(self.store, &self.head.partition_id)
+            .await
+            .map_err(ArchiveReadError::from)?;
+        self.verify_head(head.generation, &token)
+    }
+
+    /// Finds the last prior activation and proves every intervening epoch abandoned.
+    pub(crate) async fn previous_activation(
+        &self,
+    ) -> Result<Option<OwnerHistoryEntry>, CoordError> {
+        previous_activation(self.store, &self.head).await
     }
 }
 
@@ -120,6 +140,18 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
         retention_class: RetentionClass,
         incarnation: &ArchiveIncarnation,
         after: LogPoint,
+    ) -> Result<Self, FencedReplayError> {
+        Self::open_through(cursor, snapshot, retention_class, incarnation, after, None).await
+    }
+
+    /// Limits journal entries while still inspecting every physical slot through the seal.
+    pub(crate) async fn open_through(
+        cursor: &ArchiveFenceCursor<'a, S>,
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        retention_class: RetentionClass,
+        incarnation: &ArchiveIncarnation,
+        after: LogPoint,
+        through: Option<LogPosition>,
     ) -> Result<Self, FencedReplayError> {
         let partition_id = &snapshot.head.partition_id;
         let stream = cursor.sealed_stream().ok_or(FencedReplayError::Unsealed)?;
@@ -150,7 +182,7 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
         snapshot.verify_head(archive.generation(), &head_token)?;
         // The reserved terminal slot must contain the fence, so never pass its
         // bytes through the entry decoder even if it has been replaced by data.
-        let replay = CatalogReplay::new(archive, after, stream.fence.sequence - 1)?;
+        let replay = CatalogReplay::new(archive, after, stream.fence.sequence - 1, through)?;
         Ok(Self {
             stream,
             replay,
@@ -182,7 +214,7 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
                 }
                 ReplayStep::CatalogEnd => {
                     self.verify_fence().await?;
-                    self.verify_head().await?;
+                    self.snapshot.verify_current().await?;
                 }
             }
             self.complete = true;
@@ -190,13 +222,6 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
         Ok(FencedReplayStep::Complete {
             through: self.replay.last_point(),
         })
-    }
-
-    async fn verify_head(&self) -> Result<(), FencedReplayError> {
-        let (head, token) = load_head(self.snapshot.store, &self.snapshot.head.partition_id)
-            .await
-            .map_err(ArchiveReadError::from)?;
-        self.snapshot.verify_head(head.generation, &token)
     }
 
     async fn verify_fence(&self) -> Result<(), FencedReplayError> {

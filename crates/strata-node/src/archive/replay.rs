@@ -77,6 +77,7 @@ pub struct CatalogReplay<'a, S> {
     archive: ArchiveReader<'a, S>,
     anchor: LogPoint,
     last: LogPoint,
+    through_position: Option<LogPosition>,
     upper_sequence: u64,
     sequence: u64,
     pending: Option<ReplayFrames>,
@@ -109,7 +110,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         after: LogPoint,
     ) -> Result<Self, ReplayError> {
         let upper_sequence = archive.catalog_limit(catalog, after.position)?;
-        Self::new(archive, after, upper_sequence)
+        Self::new(archive, after, upper_sequence, None)
     }
 
     /// Revalidates a previously discovered slot using the current authoritative head.
@@ -132,7 +133,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         )
         .await?;
         archive.set_starting_slot(sequence);
-        let mut replay = Self::new(archive, after, sequence.get())?;
+        let mut replay = Self::new(archive, after, sequence.get(), None)?;
         replay.sequence = sequence.get() - 1;
         Ok(replay)
     }
@@ -141,6 +142,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         archive: ArchiveReader<'a, S>,
         after: LogPoint,
         upper_sequence: u64,
+        through_position: Option<LogPosition>,
     ) -> Result<Self, ReplayError> {
         if (after.position.0 == 0) != (after.epoch.0 == 0) {
             return Err(ReplayError::Anchor);
@@ -149,6 +151,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
             archive,
             anchor: after,
             last: after,
+            through_position,
             upper_sequence,
             sequence: 0,
             pending: None,
@@ -222,7 +225,11 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
             while let Some(frame) = pending.peek() {
                 let (header, entry) = stle_to_log_entry(frame)?;
                 let at_anchor = self.last == self.anchor;
-                if at_anchor && header.position < self.anchor.position {
+                if (at_anchor && header.position < self.anchor.position)
+                    || self
+                        .through_position
+                        .is_some_and(|end| header.position > end)
+                {
                     pending.advance();
                     continue;
                 }
