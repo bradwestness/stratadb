@@ -193,10 +193,14 @@ async fn shared_slot_collision_keeps_live_staged_a5_unpublished() {
         env.primary_store().get(&legacy, None).await,
         Err(StoreError::NotFound(_))
     ));
-    tokio::time::timeout(Duration::from_secs(5), node.shutdown())
+    let failure = tokio::time::timeout(Duration::from_secs(5), node.shutdown())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(
+        failure.downcast_ref::<strata_node::archive::UploadError>(),
+        Some(strata_node::archive::UploadError::SlotOccupied(path)) if path == &occupied
+    ));
 }
 
 #[tokio::test]

@@ -12,18 +12,24 @@ use strata_substrate::{Clock, PutMode};
 
 use super::*;
 
+#[path = "protected_takeover/staged.rs"]
+mod staged;
+
 #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[test]
 fn standby_recovers_protected_archives_and_serves_the_partition() {
+    recovery_runtime().block_on(check_standby_takeover(false));
+}
+
+fn recovery_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
         .unwrap()
-        .block_on(check_standby_takeover());
 }
 
-async fn check_standby_takeover() {
+async fn check_standby_takeover(staged: bool) {
     let dir = tempfile::tempdir().unwrap();
     let owner = RunningNode::start(config("node-a", dir.path()))
         .await
@@ -39,9 +45,9 @@ async fn check_standby_takeover() {
     assert_eq!(written.achieved_durability(), Durability::Archived);
     let old_epoch = written.version.as_ref().unwrap().epoch;
 
-    let standby = RunningNode::start(protected_config("node-b", dir.path()))
-        .await
-        .unwrap();
+    let mut config = protected_config("node-b", dir.path());
+    config.network.staged_a5 = staged;
+    let standby = RunningNode::start(config).await.unwrap();
     assert!(standby.context().owner_store().await.is_none());
     owner.shutdown().await.unwrap();
 
@@ -54,6 +60,10 @@ async fn check_standby_takeover() {
     let (head, _) = load_head(primary, "p0").await.unwrap();
     assert_eq!(head.epoch, Epoch(old_epoch + 1));
     assert!(head.activated);
+    if staged {
+        let barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+        staged::assert_staged_through(&standby, &head, barrier, StleKind::Barrier).await;
+    }
 
     let mut client = StrataDataClient::connect(standby.endpoint_uri())
         .await
@@ -71,7 +81,17 @@ async fn check_standby_takeover() {
         .unwrap()
         .into_inner();
     assert_eq!(fresh.achieved_durability(), Durability::Archived);
-    assert_eq!(fresh.version.unwrap().epoch, head.epoch.0);
+    let version = fresh.version.unwrap();
+    assert_eq!(version.epoch, head.epoch.0);
+    if staged {
+        staged::assert_staged_through(
+            &standby,
+            &head,
+            LogPosition(version.position),
+            StleKind::Write,
+        )
+        .await;
+    }
     standby.shutdown().await.unwrap();
 }
 

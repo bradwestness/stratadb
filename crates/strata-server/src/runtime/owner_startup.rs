@@ -10,7 +10,7 @@ use strata_node::repl::{PartitionOwner, ReplError};
 use strata_substrate::{Env, StoreError, VersionToken};
 use tokio::task::JoinHandle;
 
-use crate::archive_runtime;
+use crate::archive_runtime::{self, BootstrapArchive};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::{self, TakeoverPolicy};
 
@@ -40,7 +40,8 @@ fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<Partit
     }
 }
 
-pub(crate) async fn install_owner_store(
+#[cfg(all(test, unix))]
+pub(super) async fn install_owner_store(
     ctx: &ServerContext,
     owner: PartitionOwner,
     group_depth: Option<usize>,
@@ -50,13 +51,14 @@ pub(crate) async fn install_owner_store(
         .recover_and_activate(ctx.env.as_ref())
         .await
         .context("activate owner partition")?;
-    install_activated_store(ctx, owner, group_depth).await
+    install_activated_store(ctx, owner, group_depth, ctx.bootstrap_archive.as_ref()).await
 }
 
-async fn install_activated_store(
+pub(crate) async fn install_activated_store(
     ctx: &ServerContext,
     owner: PartitionOwner,
     group_depth: Option<usize>,
+    archive: Option<&BootstrapArchive>,
 ) -> Result<()> {
     let doc_cfg = DocStoreConfig {
         group_depth,
@@ -65,7 +67,7 @@ async fn install_activated_store(
     let store = PartitionDocumentStore::open_recovered(owner, doc_cfg)
         .await
         .context("replay activated owner partition document store")?;
-    let (store, source) = Box::pin(archive_runtime::source_for_owner(ctx, store)).await?;
+    let (store, source) = Box::pin(archive_runtime::source_for_owner(ctx, store, archive)).await?;
     if ctx.require_degraded_archive {
         ctx.archive_durability
             .record_recovered_a5(store.owner().head(), store.last_mutation_position());
@@ -185,7 +187,8 @@ async fn finish_activation(
 ) -> Result<Startup> {
     match activation {
         Activation::Complete => {
-            install_activated_store(ctx, *owner, group_depth).await?;
+            install_activated_store(ctx, *owner, group_depth, ctx.bootstrap_archive.as_ref())
+                .await?;
             Ok(Startup::Ready)
         }
         Activation::RecoverProtected => Ok(Startup::RecoverProtected),
@@ -218,10 +221,10 @@ pub(super) fn spawn_partition_task(
         if let Some(policy) = takeover
             && ctx.owner_store().await.is_none()
         {
-            protected_takeover::run_until_owner(&ctx, policy, group_depth).await;
+            protected_takeover::run_until_owner(&ctx, policy, group_depth).await?;
         }
         if !ctx.is_shutting_down() {
-            archive_runtime::run(&ctx).await;
+            archive_runtime::run(&ctx).await?;
         }
         Ok(())
     })

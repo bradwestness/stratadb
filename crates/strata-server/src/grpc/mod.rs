@@ -154,7 +154,7 @@ impl ServerContext {
     /// Returns whether this node has completed startup activation and is ready to serve traffic.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && !self.is_shutting_down()
     }
 
     /// Updates node readiness status (published via `StrataAdmin::Health`).

@@ -9,7 +9,6 @@ use strata_host::{FilesystemObjectStore, TonicPeerTransport, TonicTransportConfi
 use tokio::time::timeout;
 
 use super::*;
-use crate::archive_runtime::ArchiveUploadEnv;
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -113,12 +112,9 @@ async fn stalled_segment_readback_allows_put_and_runtime_teardown() {
             .enable_time()
             .build()
             .unwrap();
-        let (handle, uploader) = SegmentUploader::new_for_partition(
-            Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env))),
-            config,
-            ArchivePartition::P0,
-        )
-        .unwrap();
+        let (handle, uploader) =
+            SegmentUploader::new_for_partition(Arc::clone(&ctx.env), config, ArchivePartition::P0)
+                .unwrap();
         let receipt = handle.try_queue(Epoch(1), frame(1)).unwrap();
         drop(handle);
         runtime.block_on(async {

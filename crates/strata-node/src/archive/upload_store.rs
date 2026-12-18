@@ -46,7 +46,7 @@ pub(super) async fn matching_object<E: Env>(
     loop {
         let result = env
             .primary_store()
-            .get(path, Some(0..MAX_SEGMENT_BYTES as u64 + 1))
+            .get_for_readback(path, Some(0..MAX_SEGMENT_BYTES as u64 + 1))
             .await;
         match result {
             Ok(object) if object.bytes == *intended => return Ok(true),

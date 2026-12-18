@@ -47,6 +47,17 @@ impl ObjectStore for ConfiguredObjectStore {
         }
     }
 
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        match self {
+            Self::Filesystem(store) => store.get_for_readback(path, range).await,
+            _ => self.get(path, range).await,
+        }
+    }
+
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
         match self {
             Self::Filesystem(s) => s.head(path).await,

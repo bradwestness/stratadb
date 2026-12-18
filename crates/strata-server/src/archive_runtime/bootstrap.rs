@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::grpc::ServerContext;
 
-use super::{ArchiveSource, ArchiveWorker, resume, validate_staged_scope};
+use super::{ArchiveDrive, ArchiveSource, ArchiveWorker, resume, validate_staged_scope};
 
 type AppliedPrefix = watch::Receiver<Option<ArchivePrefix>>;
 
@@ -23,6 +23,31 @@ pub(crate) struct BootstrapArchive {
 }
 
 impl BootstrapArchive {
+    pub(crate) fn for_takeover(
+        ctx: &Arc<ServerContext>,
+        head: &PartitionHead,
+    ) -> Result<(Self, JoinHandle<Result<()>>)> {
+        validate_staged_scope(ctx, head)?;
+        let (archive, worker) = Self::open(ctx, head, resume::ResumePlan::default())?;
+        Ok((archive, worker.spawn(ctx)))
+    }
+
+    fn open(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+        resumed: resume::ResumePlan,
+    ) -> Result<(Self, BootstrapWorker)> {
+        let worker = ArchiveWorker::open(ctx, head, resumed)?;
+        let (tx, applied) = oneshot::channel();
+        let archive = Self {
+            generation: head.generation,
+            retention_class: head.retention_class,
+            queue: Arc::clone(&worker.queue),
+            applied: Mutex::new(Some(tx)),
+        };
+        Ok((archive, BootstrapWorker { worker, applied }))
+    }
+
     pub(crate) fn queue(&self, head: &PartitionHead) -> Result<Arc<Mutex<JournalUploadQueue>>> {
         self.verify_scope(head)?;
         Ok(Arc::clone(&self.queue))
@@ -55,12 +80,12 @@ pub(crate) struct BootstrapWorker {
 }
 
 impl BootstrapWorker {
-    pub(crate) fn spawn(self, ctx: &Arc<ServerContext>) -> JoinHandle<()> {
+    pub(crate) fn spawn(self, ctx: &Arc<ServerContext>) -> JoinHandle<Result<()>> {
         let ctx = Arc::clone(ctx);
         tokio::spawn(async move {
             self.worker
                 .run(&ctx, true, async { self.applied.await.ok() })
-                .await;
+                .await
         })
     }
 }
@@ -91,15 +116,9 @@ pub(crate) async fn prepare_bootstrap(
     } else {
         resume::ResumePlan::default()
     };
-    let worker = ArchiveWorker::open(ctx, head, resumed)?;
-    let (tx, applied) = oneshot::channel();
-    ctx.bootstrap_archive = Some(BootstrapArchive {
-        generation: head.generation,
-        retention_class: head.retention_class,
-        queue: Arc::clone(&worker.queue),
-        applied: Mutex::new(Some(tx)),
-    });
-    Ok(Some(BootstrapWorker { worker, applied }))
+    let (archive, worker) = BootstrapArchive::open(ctx, head, resumed)?;
+    ctx.bootstrap_archive = Some(archive);
+    Ok(Some(worker))
 }
 
 fn should_stage_initial_barrier(head: &PartitionHead) -> bool {
@@ -125,12 +144,14 @@ async fn should_stage_restart(ctx: &ServerContext, head: &PartitionHead) -> bool
 pub(crate) async fn source_for_owner(
     ctx: &ServerContext,
     store: PartitionDocumentStore,
+    running: Option<&BootstrapArchive>,
 ) -> Result<(PartitionDocumentStore, Option<ArchiveSource>)> {
-    if let Some(bootstrap) = &ctx.bootstrap_archive {
+    if let Some(bootstrap) = running {
         bootstrap.verify_scope(store.owner().head())?;
-        let source = ArchiveSource::new(&store)
+        let mut source = ArchiveSource::new(&store)
             .context("bootstrap archive requires a full-profile owner")?;
         bootstrap.follow(&source).await?;
+        source.drive = ArchiveDrive::Attached;
         return Ok((store, Some(source)));
     }
     if ctx.staged_a5.is_some() {

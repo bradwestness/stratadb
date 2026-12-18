@@ -301,6 +301,14 @@ impl ObjectStore for FilesystemObjectStore {
         self.read_object(path, range).await
     }
 
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        self.with_advisory_reads().read_object(path, range).await
+    }
+
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();

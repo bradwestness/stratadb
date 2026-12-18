@@ -9,7 +9,7 @@ async fn staged_context(
 ) -> (
     Arc<ServerContext>,
     HeadRecord,
-    impl FnOnce(&Arc<ServerContext>) -> JoinHandle<()>,
+    impl FnOnce(&Arc<ServerContext>) -> JoinHandle<Result<()>>,
 ) {
     let cfg = staged_startup_config(dir);
     let (mut ctx, head, token) = startup_context(&cfg, 1).await;
@@ -170,5 +170,5 @@ async fn ambiguous_staged_cas_reloads_and_rehydrates_the_committed_head() {
     assert_eq!(installed.owner().commit_index(), LogPosition(1));
     drop(installed);
     ctx.trigger_shutdown();
-    uploader.await.unwrap();
+    uploader.await.unwrap().unwrap();
 }
