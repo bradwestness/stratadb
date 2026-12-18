@@ -1,6 +1,7 @@
 //! Object-store coordination: node liveness, epoch-fenced partition head records,
 //! storm guard, and preference-staggered fenced takeover.
 
+mod archive_discovery;
 mod boot_incarnation;
 pub mod error;
 pub mod head;
@@ -13,6 +14,9 @@ mod owner_history;
 pub mod storm_guard;
 pub mod takeover;
 
+pub use archive_discovery::{
+    ARCHIVE_DISCOVERY_BATCH_SIZE, ArchiveDiscoveryBatch, ArchiveDiscoveryIssue, ArchiveTakeoverScan,
+};
 pub use boot_incarnation::reserve_boot_incarnation;
 pub use error::CoordError;
 pub use head::{

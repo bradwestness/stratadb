@@ -262,7 +262,7 @@ where
         validate_takeover_fence(&initial_head, static_fence.as_ref())?;
     }
 
-    ensure_owner_expired(store, &initial_head.owner, tracker, storm_guard, clock).await?;
+    ensure_owner_expired(store, &initial_head, tracker, storm_guard, clock).await?;
 
     let old_owner_zone = tracker
         .peer(&initial_head.owner)
@@ -292,7 +292,7 @@ where
         ControlFlow::Continue(pair) => pair,
         ControlFlow::Break(outcome) => return Ok(outcome),
     };
-    ensure_owner_expired(store, &head.owner, tracker, storm_guard, clock).await?;
+    ensure_owner_expired(store, &head, tracker, storm_guard, clock).await?;
 
     let archive_fence = match compute_fence(head.clone()).await {
         Ok(ComputedArchiveFence::Fence(fence)) => fence,
@@ -447,19 +447,22 @@ async fn load_active_head_guarded<S: ObjectStore, C: Clock>(
 
 async fn ensure_owner_expired<S: ObjectStore, C: Clock>(
     store: &S,
-    owner: &str,
+    head: &PartitionHead,
     tracker: &mut LivenessTracker,
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> Result<(), CoordError> {
-    match tracker.poll_node(store, owner, clock).await {
-        Ok(true) => {
+    match tracker
+        .poll_live_incarnation(store, &head.owner, clock)
+        .await
+    {
+        Ok(Some(incarnation)) if head.owner_is_live(incarnation) => {
             storm_guard.record_store_success(clock.now());
             Err(CoordError::OwnerStillLive {
-                owner: owner.to_owned(),
+                owner: head.owner.clone(),
             })
         }
-        Ok(false) => Ok(()),
+        Ok(_) => Ok(()),
         Err(err) => {
             record_if_store_outage(&err, storm_guard, clock);
             Err(err)

@@ -15,8 +15,9 @@ use strata_host::{
 use strata_node::StrataNode;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
-    ByteRange, DurabilityClass, Env, LogDevice, LogEntry, LogError, LogPoint, LogPosition, Object,
-    ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+    ByteRange, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry, LogError, LogPoint,
+    LogPosition, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, ReplicaMeta,
+    StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -95,6 +96,18 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list_child_prefixes(prefix).await,
             Self::Memory(s) => s.list_child_prefixes(prefix).await,
             Self::Cloud(s) => s.list_child_prefixes(prefix).await,
+        }
+    }
+
+    async fn list_child_prefixes_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+    ) -> Result<ChildPrefixPage, StoreError> {
+        match self {
+            Self::Filesystem(s) => s.list_child_prefixes_page(prefix, continuation).await,
+            Self::Memory(s) => s.list_child_prefixes_page(prefix, continuation).await,
+            Self::Cloud(s) => s.list_child_prefixes_page(prefix, continuation).await,
         }
     }
 }

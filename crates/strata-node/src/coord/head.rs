@@ -394,6 +394,18 @@ impl PartitionHead {
         Ok(Bytes::from(bytes))
     }
 
+    /// Validated single-replica heads require archive-backed takeover.
+    pub(super) fn requires_archive_takeover(&self) -> bool {
+        self.replicas.len() == 1
+    }
+
+    /// A stamped archive-backed head is covered only by its owner's exact incarnation.
+    pub(super) fn owner_is_live(&self, live_incarnation: u64) -> bool {
+        !self.requires_archive_takeover()
+            || self.owner_node_epoch == 0
+            || live_incarnation == self.owner_node_epoch
+    }
+
     fn encode_checkpointed(&self, checkpoint: &ObjectPath) -> Result<Vec<u8>, CoordError> {
         let serde_json::Value::Object(mut fields) =
             serde_json::to_value(self).map_err(|err| encode_head_error(&err))?

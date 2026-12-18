@@ -13,6 +13,13 @@ use crate::types::{
     WallTime,
 };
 
+/// One shallow listing page and its opaque continuation, if more pages may follow.
+#[derive(Debug)]
+pub struct ChildPrefixPage {
+    pub prefixes: Vec<ObjectPath>,
+    pub continuation: Option<String>,
+}
+
 /// Cold tier, archive, coordination records, and stateless object-store log (`OS1`–`OS12`).
 pub trait ObjectStore: Send + Sync {
     /// Declared availability-zone redundancy (`OS12`).
@@ -72,6 +79,30 @@ pub trait ObjectStore: Send + Sync {
                 })
                 .collect::<Result<std::collections::BTreeSet<_>, _>>()
                 .map(|paths| paths.into_iter().collect())
+        }
+    }
+
+    /// Lists one page of immediate child prefixes in store-dependent order.
+    ///
+    /// Start with `None`, then pass the returned continuation with the same prefix.
+    /// A continuation remains usable after an error or cancellation. A page can be
+    /// empty even when it has a continuation. Adapters without native pagination
+    /// can return their entire shallow listing as a single page.
+    fn list_child_prefixes_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+    ) -> impl Future<Output = Result<ChildPrefixPage, StoreError>> + Send {
+        async move {
+            if continuation.is_some() {
+                return Err(StoreError::Invalid(
+                    "unexpected child prefix continuation".into(),
+                ));
+            }
+            Ok(ChildPrefixPage {
+                prefixes: self.list_child_prefixes(prefix).await?,
+                continuation: None,
+            })
         }
     }
 

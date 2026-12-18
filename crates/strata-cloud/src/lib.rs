@@ -13,6 +13,7 @@ mod url;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
+use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as OsPath;
 use object_store::{
     Error as OsError, GetOptions, GetRange, ObjectStore as ArrowObjectStore, ObjectStoreExt,
@@ -20,8 +21,8 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
-    Stored, WallTime,
+    ByteRange, ChildPrefixPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
+    StoreError, Stored, WallTime,
 };
 
 use crate::builder::{build_azure, build_gcs, build_s3};
@@ -76,11 +77,16 @@ const fn default_multi_zone() -> Redundancy {
     Redundancy::MultiZone
 }
 
+trait CloudListStore: PaginatedListStore + std::fmt::Debug {}
+
+impl<T: PaginatedListStore + std::fmt::Debug> CloudListStore for T {}
+
 /// Multi-cloud [`ObjectStore`] backed by any [`object_store::ObjectStore`].
 #[derive(Clone, Debug)]
 pub struct CloudObjectStore {
     /// Retry-enabled store used for safe/idempotent reads and deletes (`get`, `head`, `list`, `delete`).
     inner: Arc<dyn ArrowObjectStore>,
+    paginated: Option<Arc<dyn CloudListStore>>,
     /// Zero-retry store used for conditional `put` operations so an ambiguous 5xx/408/429
     /// response after a committed write is never retried into a false `AlreadyExists` or
     /// `Precondition` error (`OS1`, `OS2`, `OS10`).
@@ -95,7 +101,7 @@ impl CloudObjectStore {
     ///
     /// Prefer [`CloudObjectStore::from_config`] for cloud backends, which configures a
     /// dedicated zero-retry client for conditional `put` operations while retaining retries
-    /// for safe reads and deletes.
+    /// for safe reads and deletes and enabling native shallow pagination.
     #[must_use]
     pub fn from_inner(inner: Arc<dyn ArrowObjectStore>, redundancy: Redundancy) -> Self {
         Self::with_token_req(Arc::clone(&inner), inner, redundancy, TokenRequirement::Any)
@@ -109,10 +115,26 @@ impl CloudObjectStore {
     ) -> Self {
         Self {
             inner,
+            paginated: None,
             put_inner,
             redundancy,
             token_req,
             put_error: map_put_error,
+        }
+    }
+
+    #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+    fn with_paginated_inner<S: ArrowObjectStore + CloudListStore>(
+        inner: S,
+        put_inner: S,
+        redundancy: Redundancy,
+        token_req: TokenRequirement,
+    ) -> Self {
+        let inner = Arc::new(inner);
+        let store = Self::with_token_req(inner.clone(), Arc::new(put_inner), redundancy, token_req);
+        Self {
+            paginated: Some(inner),
+            ..store
         }
     }
 
@@ -315,6 +337,43 @@ impl ObjectStore for CloudObjectStore {
                 ObjectPath::parse(path.as_ref()).map_err(|e| StoreError::Invalid(e.to_string()))
             })
             .collect()
+    }
+
+    async fn list_child_prefixes_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+    ) -> Result<ChildPrefixPage, StoreError> {
+        let Some(store) = &self.paginated else {
+            return match continuation {
+                None => Ok(ChildPrefixPage {
+                    prefixes: self.list_child_prefixes(prefix).await?,
+                    continuation: None,
+                }),
+                Some(_) => Err(StoreError::Invalid(
+                    "unexpected child prefix continuation".into(),
+                )),
+            };
+        };
+        let prefix = format!("{prefix}/");
+        let options = PaginatedListOptions {
+            delimiter: Some("/".into()),
+            page_token: continuation.map(str::to_owned),
+            ..PaginatedListOptions::default()
+        };
+        let page = store
+            .list_paginated(Some(&prefix), options)
+            .await
+            .map_err(map_list_error)?;
+        Ok(ChildPrefixPage {
+            prefixes: page
+                .result
+                .common_prefixes
+                .into_iter()
+                .filter_map(|path| ObjectPath::parse(path.as_ref()).ok())
+                .collect(),
+            continuation: page.page_token,
+        })
     }
 }
 

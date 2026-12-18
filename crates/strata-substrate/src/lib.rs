@@ -9,7 +9,7 @@ pub mod testkit;
 pub mod traits;
 pub mod types;
 
-pub use traits::{Clock, Env, LogDevice, ObjectStore, Transport};
+pub use traits::{ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, Transport};
 pub use types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
     ObjectMeta, ObjectPath, PathError, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,

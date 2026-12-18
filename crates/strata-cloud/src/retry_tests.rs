@@ -83,6 +83,8 @@ mod http_retry_harness {
     pub(super) struct ScriptedHttpServer {
         pub(super) base_url: String,
         attempts: Arc<AtomicUsize>,
+        #[cfg(feature = "s3")]
+        pub(super) request_targets: Arc<Mutex<Vec<String>>>,
         handle: JoinHandle<()>,
     }
 
@@ -95,6 +97,10 @@ mod http_retry_harness {
             let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
             let attempts = Arc::new(AtomicUsize::new(0));
             let attempts_bg = Arc::clone(&attempts);
+            #[cfg(feature = "s3")]
+            let request_targets = Arc::new(Mutex::new(Vec::new()));
+            #[cfg(feature = "s3")]
+            let targets_bg = Arc::clone(&request_targets);
 
             let handle = tokio::spawn(async move {
                 loop {
@@ -123,6 +129,10 @@ mod http_retry_harness {
                         }
                     };
                     let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    #[cfg(feature = "s3")]
+                    if let Some(target) = headers.split_whitespace().nth(1) {
+                        targets_bg.lock().await.push(target.to_owned());
+                    }
                     let content_len: usize = headers
                         .lines()
                         .find_map(|line| {
@@ -149,6 +159,8 @@ mod http_retry_harness {
             Self {
                 base_url: format!("http://{addr}"),
                 attempts,
+                #[cfg(feature = "s3")]
+                request_targets,
                 handle,
             }
         }
@@ -203,6 +215,54 @@ mod s3_retry_tests {
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_skip_signature(true)
             .with_retry(fast_retry_config())
+    }
+
+    #[tokio::test]
+    async fn shallow_listing_exposes_one_provider_page_per_call() {
+        let server = ScriptedHttpServer::start(vec![
+            http_response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                concat!(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated>",
+                    "<NextContinuationToken>page-two</NextContinuationToken>",
+                    "<CommonPrefixes><Prefix>partitions/first/</Prefix></CommonPrefixes>",
+                    "</ListBucketResult>",
+                ),
+            ),
+            http_response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                concat!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>",
+                    "<CommonPrefixes><Prefix>partitions/second/</Prefix></CommonPrefixes>",
+                    "</ListBucketResult>",
+                ),
+            ),
+        ])
+        .await;
+        let store = build_s3_from_builder(s3_builder(&server.base_url), Redundancy::MultiZone)
+            .expect("build s3");
+        let prefix = ObjectPath::parse("partitions").unwrap();
+
+        let first = store.list_child_prefixes_page(&prefix, None).await.unwrap();
+        assert_eq!(server.attempts(), 1);
+        assert_eq!(first.prefixes, [prefix.child("first").unwrap()]);
+        assert_eq!(first.continuation.as_deref(), Some("page-two"));
+
+        let second = store
+            .list_child_prefixes_page(&prefix, first.continuation.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(server.attempts(), 2);
+        assert_eq!(second.prefixes, [prefix.child("second").unwrap()]);
+        assert_eq!(second.continuation, None);
+        let targets = server.request_targets.lock().await;
+        for target in targets.iter() {
+            assert!(target.contains("prefix=partitions%2F"), "{target}");
+            assert!(target.contains("delimiter=%2F"), "{target}");
+        }
+        assert!(targets[1].contains("continuation-token=page-two"));
     }
 
     #[tokio::test]
