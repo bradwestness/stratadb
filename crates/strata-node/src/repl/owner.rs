@@ -38,6 +38,7 @@ pub struct PartitionOwner {
     pub(super) commit_index: LogPosition,
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
+    pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
     pub(super) ready: bool,
     pub(super) stepped_down: bool,
@@ -75,6 +76,7 @@ impl PartitionOwner {
             commit_index: LogPosition(0),
             degraded_uploaded_pos: LogPosition(0),
             degraded_committed_uploaded_pos: LogPosition(0),
+            a5_attempt: None,
             pending_reconfig: None,
             ready: false,
             stepped_down: false,
@@ -176,6 +178,9 @@ impl PartitionOwner {
         self.replicate_all_peers(env, &peers, barrier_pos).await?;
         if self.head.degraded {
             self.upload_and_verify_degraded(env, barrier_pos).await?;
+            if barrier_pos.0 > self.commit_index.0.saturating_add(1) {
+                self.record_a5_attempt(env, barrier_pos);
+            }
         }
 
         let cas_res = activate_head_record(

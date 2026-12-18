@@ -4,6 +4,7 @@
 pub mod admin_service;
 pub mod convert;
 pub mod data_service;
+mod mutation_durability;
 pub mod peer_service;
 pub mod status;
 
@@ -97,6 +98,7 @@ pub struct ServerContext {
     pub store: RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>,
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
+    pub(crate) require_degraded_archive: bool,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -134,6 +136,7 @@ impl ServerContext {
             store: RwLock::new(None),
             archive_source: RwLock::new(None),
             archive_durability: ArchiveDurability::default(),
+            require_degraded_archive: false,
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,

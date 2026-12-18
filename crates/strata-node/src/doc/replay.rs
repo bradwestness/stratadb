@@ -13,6 +13,18 @@ use super::types::{DocumentVersion, StoredDocument};
 const REPLAY_PAGE_SIZE: usize = 512;
 
 impl PartitionDocumentStore {
+    /// Returns the highest applied log position, including activation barriers.
+    #[must_use]
+    pub const fn applied_position(&self) -> LogPosition {
+        self.applied_position
+    }
+
+    /// Returns the highest applied document mutation position, or zero for an empty store.
+    #[must_use]
+    pub const fn last_mutation_position(&self) -> LogPosition {
+        self.last_mutation_position
+    }
+
     /// Replays any newly committed log entries from `owner.local_replica()` into `memtable`,
     /// `idempotency`, and `hlc` up through `owner.commit_index()`.
     pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
@@ -88,6 +100,7 @@ impl PartitionDocumentStore {
     }
 
     pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+        self.last_mutation_position = version.position;
         self.committed_hlc_us = self.committed_hlc_us.max(rec.updated_at_micros);
         if let Ok(ts) = u64::try_from(rec.updated_at_micros) {
             self.hlc.observe_committed_hlc(ts);

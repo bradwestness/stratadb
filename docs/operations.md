@@ -33,6 +33,10 @@ StrataDB applies smooth, per-partition graduated admission control (`RESOURCE_EX
 
 SDKs honor `RetryAfter` automatically with `×[1.0, 1.2]` jitter. Sustained hard-threshold hits should trigger operator alerts.
 
+Set `require_degraded_archive = true` under `[network]` to require both the synchronous A5 archive copy and the shared segment uploader's confirmation before acknowledging degraded full-profile mutations. With this setting, the server admits up to eight in-flight full-profile mutations per partition so requests that trigger shrink or replay earlier A5 commits can wait for confirmation.
+
+A mutation can commit before its segment lands. A two-second confirmation timeout returns `UNAVAILABLE` with `NO_QUORUM`. An A5 position that stays uncovered for two seconds pauses new degraded writes until the uploader catches up. Retry an ambiguous result with the original idempotency key.
+
 ---
 
 ## 3. Rolling Upgrades & Upgrade Gate Safety

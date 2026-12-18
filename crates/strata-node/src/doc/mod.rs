@@ -2,6 +2,7 @@
 //! splicing (`I13`), delete before-images (`I14`), optimistic concurrency (`if_version`),
 //! and in-flight/durable idempotency (`I6`).
 
+mod admission;
 mod archive_prefix;
 pub mod error;
 mod idempotency;

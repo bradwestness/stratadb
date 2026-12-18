@@ -2,17 +2,15 @@
 
 use std::sync::{Arc, Weak};
 
-use strata_node::doc::{DocError, DocumentVersion, PartitionDocumentStore};
+use strata_node::doc::PartitionDocumentStore;
 use strata_proto::v1;
 use strata_proto::v1::strata_data_server::StrataData;
 use strata_proto::validate::{
     validate_batch_request, validate_delete_request, validate_get_request, validate_patch_request,
     validate_put_request,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, SemaphorePermit, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tonic::{Request, Response, Status};
-
-use crate::archive_runtime::durability::ArchiveDurability;
 
 use super::convert::{
     batch_request_from_proto, batch_result_to_proto, delete_request_from_proto,
@@ -20,6 +18,10 @@ use super::convert::{
     patch_result_to_proto, put_request_from_proto, put_result_to_proto, stored_doc_to_proto,
     tuple_key_to_encoded_bytes,
 };
+use crate::archive_runtime::durability::DEGRADED_WAIT_LIMIT;
+
+use super::mutation_durability::{MutationArchive, OwnerStore};
+use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
 /// `strata.v1.StrataData` tonic service adapter.
@@ -70,66 +72,51 @@ async fn lock_owner_store_or_shutdown(
     Ok(guard)
 }
 
-async fn run_store_op_or_cancel<T, F>(
+async fn run_store_op_or_cancel<T>(
     cancel_rx: &mut watch::Receiver<bool>,
-    op: F,
-) -> Result<T, Status>
-where
-    F: Future<Output = Result<T, DocError>>,
-{
+    op: impl Future<Output = T>,
+) -> Result<T, Status> {
     if *cancel_rx.borrow() {
         return Err(Status::unavailable("server shutting down"));
     }
     tokio::select! {
         biased;
         () = wait_for_shutdown(cancel_rx) => Err(Status::unavailable("server shutting down")),
-        res = op => res.map_err(|e| map_doc_error(&e)),
+        res = op => Ok(res),
     }
 }
 
-async fn lock_mutation_store(
+pub(super) async fn lock_mutation_store(
     ctx: &ServerContext,
     durability: v1::Durability,
-) -> Result<
-    (
-        OwnedMutexGuard<PartitionDocumentStore>,
-        Option<SemaphorePermit<'_>>,
-    ),
-    Status,
-> {
-    let admission = (durability == v1::Durability::Archived)
-        .then(|| ctx.archive_durability.admit())
-        .transpose()?;
-    let store = lock_owner_store_or_shutdown(ctx).await?;
-    if admission.is_some() {
-        ArchiveDurability::check_profile(store.owner().head().tier_profile)?;
-    }
-    Ok((store, admission))
+    may_replay: bool,
+) -> Result<(OwnerStore<'_>, MutationArchive<'_>), Status> {
+    let mut archive = MutationArchive::new(ctx, durability).await?;
+    let mut owner = OwnerStore::new(ctx, lock_owner_store_or_shutdown(ctx).await?);
+    archive.admit_owner(owner.store.owner())?;
+    archive
+        .reject_fresh_if_closed(&mut owner.store, may_replay)
+        .await?;
+    Ok((owner, archive))
 }
 
-fn new_write_admission(
+pub(super) async fn run_mutation_op<T>(
     ctx: &ServerContext,
-    durability: v1::Durability,
-) -> impl FnOnce() -> bool + '_ {
-    move || {
-        durability != v1::Durability::Archived
-            || (ctx.archive_durability.accepts_new_writes() && !ctx.is_shutting_down())
-    }
-}
-
-async fn confirm_durability(
-    ctx: &ServerContext,
-    durability: v1::Durability,
-    version: Option<DocumentVersion>,
-) -> Result<i32, Status> {
-    if durability == v1::Durability::Archived {
-        if let Some(version) = version {
-            ctx.archive_durability.wait(ctx, version).await?;
+    bound_recovery: bool,
+    op: impl Future<Output = T>,
+) -> Result<T, Status> {
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    tokio::pin!(op);
+    let operation = async {
+        if bound_recovery {
+            tokio::time::timeout(DEGRADED_WAIT_LIMIT, &mut op)
+                .await
+                .map_err(|_| degraded_archive_unavailable())
+        } else {
+            Ok(op.await)
         }
-        Ok(v1::Durability::Archived as i32)
-    } else {
-        Ok(v1::Durability::Replicated as i32)
-    }
+    };
+    run_store_op_or_cancel(&mut force_cancel, operation).await?
 }
 
 #[tonic::async_trait]
@@ -153,12 +140,17 @@ impl StrataData for StrataDataService {
         }
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let mut store = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+        let mut owner = OwnerStore::new(
+            &tracked.ctx,
+            lock_owner_store_or_shutdown(&tracked.ctx).await?,
+        );
         let doc = run_store_op_or_cancel(
             &mut shutdown_rx,
-            store.get(tracked.ctx.env.as_ref(), &encoded_key),
+            owner.store.get(tracked.ctx.env.as_ref(), &encoded_key),
         )
-        .await?;
+        .await?
+        .map_err(|err| map_doc_error(&err))?;
+        drop(owner);
         let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
         Ok(Response::new(v1::GetResponse {
             document: proto_doc,
@@ -179,21 +171,28 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
-        let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
-        let result = run_store_op_or_cancel(
-            &mut force_cancel_rx,
-            store.put_with_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                new_write_admission(&tracked.ctx, durability),
-            ),
+        let (mut mutation, mut archive) = lock_mutation_store(
+            &tracked.ctx,
+            durability,
+            domain_req.idempotency_key.is_some(),
         )
         .await?;
-        drop(store);
+        let result = run_mutation_op(
+            &tracked.ctx,
+            archive.bounds_recovery(mutation.store.owner()),
+            mutation.store.put_with_owner_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                |owner| archive.admit_write(owner),
+            ),
+        )
+        .await?
+        .map_err(|err| archive.map_write_error(&err))?;
         let version = Some(result.version);
+        archive.classify_commit(mutation.store.owner().head(), version);
+        drop(mutation);
         let mut resp = put_result_to_proto(result, return_previous)?;
-        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
+        resp.achieved_durability = archive.confirm(version).await?;
         Ok(Response::new(resp))
     }
 
@@ -211,21 +210,28 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
-        let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
-        let result = run_store_op_or_cancel(
-            &mut force_cancel_rx,
-            store.patch_with_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                new_write_admission(&tracked.ctx, durability),
-            ),
+        let (mut mutation, mut archive) = lock_mutation_store(
+            &tracked.ctx,
+            durability,
+            domain_req.idempotency_key.is_some(),
         )
         .await?;
-        drop(store);
+        let result = run_mutation_op(
+            &tracked.ctx,
+            archive.bounds_recovery(mutation.store.owner()),
+            mutation.store.patch_with_owner_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                |owner| archive.admit_write(owner),
+            ),
+        )
+        .await?
+        .map_err(|err| archive.map_write_error(&err))?;
         let version = Some(result.version);
+        archive.classify_commit(mutation.store.owner().head(), version);
+        drop(mutation);
         let mut resp = patch_result_to_proto(result)?;
-        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
+        resp.achieved_durability = archive.confirm(version).await?;
         Ok(Response::new(resp))
     }
 
@@ -243,21 +249,28 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
-        let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
-        let result = run_store_op_or_cancel(
-            &mut force_cancel_rx,
-            store.delete_with_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                new_write_admission(&tracked.ctx, durability),
-            ),
+        let (mut mutation, mut archive) = lock_mutation_store(
+            &tracked.ctx,
+            durability,
+            domain_req.idempotency_key.is_some(),
         )
         .await?;
-        drop(store);
+        let result = run_mutation_op(
+            &tracked.ctx,
+            archive.bounds_recovery(mutation.store.owner()),
+            mutation.store.delete_with_owner_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                |owner| archive.admit_write(owner),
+            ),
+        )
+        .await?
+        .map_err(|err| archive.map_write_error(&err))?;
         let version = result.commit_version;
+        archive.classify_commit(mutation.store.owner().head(), version);
+        drop(mutation);
         let mut resp = delete_result_to_proto(result)?;
-        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
+        resp.achieved_durability = archive.confirm(version).await?;
         Ok(Response::new(resp))
     }
 
@@ -275,21 +288,28 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
-        let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
-        let result = run_store_op_or_cancel(
-            &mut force_cancel_rx,
-            store.batch_with_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                new_write_admission(&tracked.ctx, durability),
-            ),
+        let (mut mutation, mut archive) = lock_mutation_store(
+            &tracked.ctx,
+            durability,
+            domain_req.idempotency_key.is_some(),
         )
         .await?;
-        drop(store);
+        let result = run_mutation_op(
+            &tracked.ctx,
+            archive.bounds_recovery(mutation.store.owner()),
+            mutation.store.batch_with_owner_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                |owner| archive.admit_write(owner),
+            ),
+        )
+        .await?
+        .map_err(|err| archive.map_write_error(&err))?;
         let version = Some(result.version);
+        archive.classify_commit(mutation.store.owner().head(), version);
+        drop(mutation);
         let mut resp = batch_result_to_proto(result, &return_previous_flags)?;
-        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
+        resp.achieved_durability = archive.confirm(version).await?;
         Ok(Response::new(resp))
     }
 
@@ -304,177 +324,4 @@ impl StrataData for StrataDataService {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use strata_host::{TonicPeerTransport, TonicTransportConfig};
-    use strata_substrate::memory::MemoryObjectStore;
-    use tokio::sync::Notify;
-    use tonic::Code;
-
-    use crate::env::{ConfiguredObjectStore, ServerEnv};
-
-    use super::*;
-
-    fn make_test_ctx() -> Arc<ServerContext> {
-        let env = Arc::new(ServerEnv::new(
-            ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
-            None,
-            TonicPeerTransport::new(TonicTransportConfig::default()),
-        ));
-        Arc::new(ServerContext::new(
-            "node-1".to_owned(),
-            "zone-a".to_owned(),
-            "http://127.0.0.1:9000".to_owned(),
-            "p0".to_owned(),
-            "default".to_owned(),
-            "default".to_owned(),
-            env,
-            None,
-        ))
-    }
-
-    #[test]
-    fn fresh_archived_write_admission_observes_graceful_shutdown() {
-        let ctx = make_test_ctx();
-        assert!(new_write_admission(&ctx, v1::Durability::Archived)());
-        let pending_admission = new_write_admission(&ctx, v1::Durability::Archived);
-        ctx.trigger_shutdown();
-        assert!(ctx.archive_durability.accepts_new_writes());
-        assert!(!pending_admission());
-        assert!(new_write_admission(&ctx, v1::Durability::Replicated)());
-    }
-
-    #[tokio::test]
-    async fn run_store_op_cancels_stalled_read_on_shutdown_and_unblocks_drain() {
-        let ctx = make_test_ctx();
-        let tracked = upgrade_active_ctx(&Arc::downgrade(&ctx)).expect("track rpc");
-        let op_entered = Arc::new(Notify::new());
-        let release_op = Arc::new(Notify::new());
-
-        let entered = op_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-
-        let entered_flag = Arc::clone(&op_entered);
-        let release_flag = Arc::clone(&release_op);
-        let rpc_task = tokio::spawn(async move {
-            let tracked = tracked;
-            let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-            run_store_op_or_cancel(&mut shutdown_rx, async move {
-                entered_flag.notify_waiters();
-                release_flag.notified().await;
-                Ok::<(), DocError>(())
-            })
-            .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("read op must start");
-        assert_eq!(ctx.in_flight_rpcs(), 1);
-
-        ctx.trigger_shutdown();
-        tokio::time::timeout(Duration::from_secs(2), ctx.drain_rpcs())
-            .await
-            .expect("drain_rpcs must not hang on stalled read");
-
-        let status = tokio::time::timeout(Duration::from_secs(2), rpc_task)
-            .await
-            .expect("rpc task completes")
-            .expect("rpc task joined")
-            .expect_err("stalled read must fail closed on shutdown");
-        assert_eq!(status.code(), Code::Unavailable);
-        assert_eq!(ctx.in_flight_rpcs(), 0);
-    }
-
-    #[tokio::test]
-    async fn run_store_op_mutation_completes_during_graceful_shutdown_window() {
-        let ctx = make_test_ctx();
-        let tracked = upgrade_active_ctx(&Arc::downgrade(&ctx)).expect("track rpc");
-        let op_entered = Arc::new(Notify::new());
-        let release_op = Arc::new(Notify::new());
-
-        let entered = op_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-
-        let entered_flag = Arc::clone(&op_entered);
-        let release_flag = Arc::clone(&release_op);
-        let healthy_task = tokio::spawn(async move {
-            let tracked = tracked;
-            let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-            run_store_op_or_cancel(&mut force_cancel_rx, async move {
-                entered_flag.notify_waiters();
-                release_flag.notified().await;
-                Ok::<u64, DocError>(42)
-            })
-            .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("healthy mutation must start");
-        ctx.trigger_shutdown();
-        tokio::task::yield_now().await;
-        assert_eq!(
-            ctx.in_flight_rpcs(),
-            1,
-            "graceful shutdown must allow in-flight mutation to finish during drain window"
-        );
-
-        release_op.notify_waiters();
-        let res = tokio::time::timeout(Duration::from_secs(2), healthy_task)
-            .await
-            .expect("healthy mutation completes")
-            .expect("healthy task joined")
-            .expect("healthy mutation succeeds during grace period");
-        assert_eq!(res, 42);
-        tokio::time::timeout(Duration::from_secs(2), ctx.drain_rpcs())
-            .await
-            .expect("drain completes");
-    }
-
-    #[tokio::test]
-    async fn run_store_op_cancels_stalled_mutation_on_force_cancel_and_unblocks_drain() {
-        let ctx = make_test_ctx();
-        let tracked = upgrade_active_ctx(&Arc::downgrade(&ctx)).expect("track rpc");
-        let op_entered = Arc::new(Notify::new());
-        let release_op = Arc::new(Notify::new());
-
-        let entered = op_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-
-        let entered_flag = Arc::clone(&op_entered);
-        let release_flag = Arc::clone(&release_op);
-        let stalled_task = tokio::spawn(async move {
-            let tracked = tracked;
-            let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-            run_store_op_or_cancel(&mut force_cancel_rx, async move {
-                entered_flag.notify_waiters();
-                release_flag.notified().await;
-                Ok::<(), DocError>(())
-            })
-            .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("stalled mutation must start");
-        ctx.trigger_force_cancel();
-        assert!(ctx.is_shutting_down());
-        tokio::time::timeout(Duration::from_secs(2), ctx.drain_rpcs())
-            .await
-            .expect("drain_rpcs must not hang after force_cancel");
-
-        let status = tokio::time::timeout(Duration::from_secs(2), stalled_task)
-            .await
-            .expect("stalled mutation task completes")
-            .expect("stalled task joined")
-            .expect_err("stalled mutation must fail closed on force_cancel");
-        assert_eq!(status.code(), Code::Unavailable);
-        assert_eq!(ctx.in_flight_rpcs(), 0);
-    }
-}
+mod tests;

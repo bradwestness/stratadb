@@ -1,3 +1,4 @@
+use strata_node::archive::SegmentFence;
 use strata_proto::v1::{self, BatchOp, BatchRequest, DeleteRequest, Durability, PatchRequest};
 use strata_substrate::PutMode;
 use tonic::Code;
@@ -15,13 +16,21 @@ async fn archived_retry_acknowledges_the_original_rf2_commit() {
         .unwrap();
     let config = || {
         let mut cfg = rf2_config("node-a", "a", dir.path());
+        cfg.network.require_degraded_archive = true;
         cfg.network
             .peers
             .insert("node-b".to_owned(), follower.endpoint_uri());
         cfg
     };
     let owner = RunningNode::start(config()).await.unwrap();
-    let version = put_document(&owner, "upgrade-durability").await;
+    let original = client(&owner)
+        .await
+        .put(put_request("upgrade-durability"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(original.achieved_durability(), Durability::Replicated);
+    let version = original.version.unwrap();
     let request = PutRequest {
         durability: ARCHIVED,
         ..put_request("upgrade-durability")
@@ -44,14 +53,158 @@ async fn assert_deduplicated(owner: &RunningNode, request: PutRequest, version: 
 }
 
 #[tokio::test]
+async fn regrown_owner_requires_shared_archive_for_a_write_committed_by_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let follower = RunningNode::start(rf2_config("node-b", "b", dir.path()))
+        .await
+        .unwrap();
+    let mut cfg = rf2_config("node-a", "a", dir.path());
+    cfg.network.require_degraded_archive = true;
+    cfg.network
+        .peers
+        .insert("node-b".into(), follower.endpoint_uri());
+    let node = RunningNode::start(cfg).await.unwrap();
+    let first = client(&node)
+        .await
+        .put(PutRequest {
+            durability: ARCHIVED,
+            ..put_request("before-shrink")
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .version
+        .unwrap();
+    fence_next_slot(&node, &first).await;
+
+    let env = node.env();
+    assert!(env.transport().remove_peer("node-b"));
+    let mut client = client(&node).await;
+    let request = put_request("shrink-tail");
+    assert_eq!(
+        client.put(request.clone()).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    let handle = node.context().owner_store().await.unwrap();
+    {
+        let mut store = handle.lock().await;
+        let owner = store.owner_mut();
+        assert_eq!(owner.commit_index(), LogPosition(first.position));
+        assert_eq!(
+            owner.local_replica().last_point().await.position,
+            LogPosition(first.position + 1)
+        );
+        owner.shrink_to_degraded(env.as_ref()).await.unwrap();
+        assert!(owner.head().degraded);
+    }
+    assert_no_archive_quorum(&client.put(request.clone()).await.unwrap_err());
+
+    {
+        env.transport()
+            .set_peer_addr("node-b".into(), &follower.endpoint_uri())
+            .unwrap();
+        let mut store = handle.lock().await;
+        let owner = store.owner_mut();
+        owner.add_learner(env.as_ref(), "node-b").await.unwrap();
+        owner.promote_learner(env.as_ref(), "node-b").await.unwrap();
+        assert!(owner.head().activated && !owner.head().degraded);
+        assert!(
+            owner.head().owner_history[&first.epoch]
+                .last_position
+                .is_none()
+        );
+    }
+    assert_no_archive_quorum(&client.put(request).await.unwrap_err());
+    drop(handle);
+    node.shutdown().await.unwrap();
+    follower.shutdown().await.unwrap();
+}
+
+fn assert_no_archive_quorum(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.message(),
+        "write cannot confirm durable archive coverage"
+    );
+    let detail = strata_proto::decode_error_detail(status.details()).unwrap();
+    assert_eq!(detail.info.unwrap().reason, "NO_QUORUM");
+}
+
+#[tokio::test]
 async fn archive_acknowledges_patch_delete_and_batch_including_a_logged_noop() {
+    check_mutation_durability(false).await;
+}
+
+#[tokio::test]
+async fn opted_in_degraded_mutations_wait_for_the_shared_archive() {
+    check_mutation_durability(true).await;
+}
+
+#[tokio::test]
+async fn fenced_shared_uploader_blocks_degraded_acknowledgement() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
     "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    cfg.network.require_degraded_archive = true;
+    let node = RunningNode::start(cfg).await.unwrap();
+    let first = put_document(&node, "before-fence").await;
+    fence_next_slot(&node, &first).await;
+
+    for key in ["interrupted", "declined"] {
+        let status = client(&node).await.put(put_request(key)).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        let detail = strata_proto::decode_error_detail(status.details()).unwrap();
+        assert_eq!(detail.info.unwrap().reason, "NO_QUORUM");
+    }
+    let (head, _) = load_head(node.env().primary_store(), &node.context().partition_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        head.owner_history[&head.epoch.0].last_position,
+        Some(LogPosition(first.position + 1))
+    );
+    node.shutdown().await.unwrap();
+}
+
+async fn fence_next_slot(node: &RunningNode, version: &DocumentVersion) {
+    let env = node.env();
+    let ctx = node.context();
+    let (head, _) = load_head(env.primary_store(), &ctx.partition_id)
+        .await
+        .unwrap();
+    let node_epoch = env.local_node_epoch(&ctx.node_id).unwrap().get();
+    let sequence = assert_archive_through(node, version).await + 1;
+    let path = ObjectPath::parse(format!(
+        "gen-{}/segments/p0/standard/{}/{node_epoch}/{sequence:012}.stsg",
+        head.generation, ctx.node_id
+    ))
+    .unwrap();
+    let fence = SegmentFence {
+        fenced_node_epoch: node_epoch,
+        sequence,
+        fenced_by_epoch: head.epoch.0 + 1,
+        created_at_ms: 0,
+    };
+    env.primary_store()
+        .put(&path, fence.encode().unwrap(), PutMode::Create)
+        .await
+        .unwrap();
+}
+
+async fn check_mutation_durability(degraded: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    cfg.network.require_degraded_archive = degraded;
+    let durability = if degraded {
+        Durability::Replicated as i32
+    } else {
+        ARCHIVED
+    };
     let node = RunningNode::start(cfg).await.unwrap();
     let mut client = client(&node).await;
     let mut put = put_request("document");
-    put.durability = ARCHIVED;
+    put.durability = durability;
     let initial = client.put(put.clone()).await.unwrap().into_inner();
     assert_eq!(initial.achieved_durability(), Durability::Archived);
     assert_archive_through(&node, &initial.version.unwrap()).await;
@@ -65,7 +218,7 @@ async fn archive_acknowledges_patch_delete_and_batch_including_a_logged_noop() {
                 json_value: Bytes::from_static(b"false"),
             })),
         }],
-        durability: ARCHIVED,
+        durability,
         ..PatchRequest::default()
     };
     let patch = client.patch(patch).await.unwrap().into_inner();
@@ -75,7 +228,7 @@ async fn archive_acknowledges_patch_delete_and_batch_including_a_logged_noop() {
     let delete = DeleteRequest {
         keyspace: put.keyspace.clone(),
         key: put.key.clone(),
-        durability: ARCHIVED,
+        durability,
         ..DeleteRequest::default()
     };
     let deleted = client.delete(delete.clone()).await.unwrap().into_inner();
@@ -107,13 +260,14 @@ async fn archive_acknowledges_patch_delete_and_batch_including_a_logged_noop() {
             .into_inner()
             .deduplicated
     );
-    assert_batch_durability(&mut client, &node).await;
+    assert_batch_durability(&mut client, &node, durability).await;
     node.shutdown().await.unwrap();
 }
 
 async fn assert_batch_durability(
     client: &mut StrataDataClient<tonic::transport::Channel>,
     node: &RunningNode,
+    durability: i32,
 ) {
     let mut put = put_request("batch-document");
     put.idempotency_key.clear();
@@ -126,7 +280,7 @@ async fn assert_batch_durability(
         ops: vec![BatchOp {
             op: Some(v1::batch_op::Op::Put(put)),
         }],
-        durability: ARCHIVED,
+        durability,
         ..BatchRequest::default()
     };
     put.durability = ARCHIVED;
@@ -146,7 +300,7 @@ async fn client(owner: &RunningNode) -> StrataDataClient<tonic::transport::Chann
 
 // I2: immediately after acknowledgement, the trusted prefix through the version
 // must already be readable verbatim, including each preceding committed entry.
-async fn assert_archive_through(node: &RunningNode, version: &DocumentVersion) {
+async fn assert_archive_through(node: &RunningNode, version: &DocumentVersion) -> u64 {
     let env = node.env();
     let store = env.primary_store();
     let ctx = node.context();
@@ -178,7 +332,7 @@ async fn assert_archive_through(node: &RunningNode, version: &DocumentVersion) {
             if header.position.0 == version.position {
                 assert_eq!(header.epoch.0, version.epoch);
                 assert_eq!(verified, journal.len());
-                return;
+                return segment.header.sequence;
             }
         }
     }
@@ -254,8 +408,13 @@ async fn segment_containing(node: &RunningNode, version: &DocumentVersion) -> Ob
 #[tokio::test]
 async fn stopped_uploader_acknowledges_a_covered_retry_and_rejects_new_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
-    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    let follower = RunningNode::start(rf2_config("node-b", "b", dir.path()))
+        .await
+        .unwrap();
+    let mut cfg = rf2_config("node-a", "a", dir.path());
+    cfg.network
+        .peers
+        .insert("node-b".into(), follower.endpoint_uri());
     let node = RunningNode::start(cfg).await.unwrap();
     let mut client = client(&node).await;
     let request = |key| PutRequest {
@@ -316,6 +475,12 @@ async fn stopped_uploader_acknowledges_a_covered_retry_and_rejects_new_writes() 
     let committed = owner.lock().await.applied_position();
     let status = client.put(request("new")).await.unwrap_err();
     assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "partition archive uploader stopped");
+    assert_eq!(status.details(), b"");
     assert_eq!(owner.lock().await.applied_position(), committed);
     node.shutdown().await.unwrap();
+    follower.shutdown().await.unwrap();
 }
+
+#[path = "durability/legacy.rs"]
+mod legacy;

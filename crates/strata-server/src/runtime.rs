@@ -112,7 +112,7 @@ impl RunningNode {
             .context("publish initial node liveness")?;
         env.set_local_identity(node_cfg.node_id.clone(), incarnation);
 
-        let ctx = Arc::new(ServerContext::new(
+        let mut ctx = ServerContext::new(
             node_cfg.node_id.clone(),
             node_cfg.zone.clone(),
             advertise_addr,
@@ -121,7 +121,9 @@ impl RunningNode {
             cfg.network.keyspace.clone(),
             Arc::new(env),
             replica.clone(),
-        ));
+        );
+        ctx.require_degraded_archive = cfg.network.require_degraded_archive;
+        let ctx = Arc::new(ctx);
 
         let liveness_task =
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
@@ -327,6 +329,10 @@ async fn activate_owner_store(
     let store = PartitionDocumentStore::open_and_activate(owner, ctx.env.as_ref(), doc_cfg)
         .await
         .context("activate owner partition document store")?;
+    if ctx.require_degraded_archive {
+        ctx.archive_durability
+            .record_recovered_a5(store.owner().head(), store.last_mutation_position());
+    }
     ctx.set_owner_store(store).await;
     Ok(())
 }
@@ -372,3 +378,6 @@ async fn ensure_partition_head(
         Err(err) => Err(err).context("load PartitionHead"),
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

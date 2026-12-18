@@ -7,23 +7,32 @@ use std::time::Duration;
 
 use strata_node::TierProfile;
 use strata_node::archive::UploadAdmission;
+use strata_node::coord::PartitionHead;
 use strata_node::doc::DocumentVersion;
-use strata_substrate::{Clock, Env, LogPoint, LogPosition};
+use strata_substrate::{LogPoint, LogPosition};
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::time::Instant;
 use tonic::Status;
 
-use crate::grpc::status::{archive_backpressure, archive_timeout};
+use crate::grpc::status::{archive_backpressure, archive_timeout, degraded_archive_unavailable};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use super::resume;
 use super::slot::{SlotStream, VerifiedSlot};
 
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const DEGRADED_WAIT_LIMIT: Duration = Duration::from_secs(2);
 // Outside this index, old live retries fail closed without an object listing.
 const MAX_LIVE_SLOTS: usize = 4096;
 const MAX_CONCURRENT_RECHECKS: usize = 4;
 // Each reply can retain document payloads from a journal record of up to 6 MiB.
 const MAX_ARCHIVED_REQUESTS: usize = 8;
+const MAX_PENDING_DEGRADED_COMMITS: usize = 4096;
+
+struct PendingCommit {
+    through: LogPosition,
+    deadline: Instant,
+}
 
 #[derive(Default)]
 struct Coverage {
@@ -31,6 +40,7 @@ struct Coverage {
     live: VecDeque<VerifiedSlot>,
     uploader: Option<UploadAdmission>,
     stopped: bool,
+    pending_degraded: VecDeque<PendingCommit>,
 }
 
 pub(crate) struct ArchiveDurability {
@@ -40,6 +50,10 @@ pub(crate) struct ArchiveDurability {
 }
 
 impl Coverage {
+    fn is_open(&self) -> bool {
+        !self.stopped && self.uploader.as_ref().is_none_or(UploadAdmission::is_open)
+    }
+
     fn slot(&self, position: LogPosition) -> Option<VerifiedSlot> {
         if let Some(plan) = self
             .resumed
@@ -56,7 +70,41 @@ impl Coverage {
     }
 
     fn should_wait(&self, position: LogPosition) -> bool {
-        !self.stopped && self.live.back().is_none_or(|slot| position > slot.through)
+        !self.stopped
+            && self
+                .resumed
+                .as_ref()
+                .is_none_or(|plan| position > plan.point().position)
+            && self.live.back().is_none_or(|slot| position > slot.through)
+    }
+
+    fn caught_up(&mut self, position: LogPosition) {
+        let covered = self
+            .pending_degraded
+            .partition_point(|commit| commit.through <= position);
+        self.pending_degraded.drain(..covered);
+    }
+
+    fn record_degraded_commit(&mut self, position: LogPosition, deadline: Instant) {
+        if !self.should_wait(position) {
+            return;
+        }
+        let at_capacity = self.pending_degraded.len() == MAX_PENDING_DEGRADED_COMMITS;
+        if let Some(last) = self.pending_degraded.back_mut() {
+            if position <= last.through {
+                return;
+            }
+            // A healthy owner can shrink even while degraded admission is closed.
+            // Keep its new target without extending the existing stall deadline.
+            if at_capacity {
+                last.through = position;
+                return;
+            }
+        }
+        self.pending_degraded.push_back(PendingCommit {
+            through: position,
+            deadline,
+        });
     }
 }
 
@@ -87,8 +135,42 @@ impl ArchiveDurability {
     }
 
     pub(crate) fn accepts_new_writes(&self) -> bool {
-        let state = self.coverage.borrow();
-        !state.stopped && state.uploader.as_ref().is_none_or(UploadAdmission::is_open)
+        self.coverage.borrow().is_open()
+    }
+
+    pub(crate) fn accepts_degraded_writes(&self) -> bool {
+        let coverage = self.coverage.borrow();
+        coverage.is_open()
+            && coverage.pending_degraded.len() < MAX_PENDING_DEGRADED_COMMITS
+            && coverage
+                .pending_degraded
+                .front()
+                .is_none_or(|commit| Instant::now() < commit.deadline)
+    }
+
+    pub(crate) fn record_degraded_commit(&self, position: LogPosition, deadline: Instant) {
+        // Admission reads this state directly. Only archive progress needs to wake waiters.
+        self.coverage.send_if_modified(|coverage| {
+            coverage.record_degraded_commit(position, deadline);
+            false
+        });
+    }
+
+    pub(crate) fn record_recovered_a5(&self, head: &PartitionHead, last_mutation: LogPosition) {
+        // Activation can commit a recovered tail under its new A5 barrier.
+        // Bound the target by the last replayed mutation to avoid waiting on barrier-only tails.
+        let through = head
+            .owner_history
+            .values()
+            .rev()
+            .find_map(|entry| entry.last_position)
+            .map(|watermark| watermark.min(last_mutation))
+            .filter(|&position| position > LogPosition(0));
+        if let Some(through) = through {
+            // The previous process's monotonic deadline is unavailable. Require
+            // verified coverage of the recovered watermark before more writes.
+            self.record_degraded_commit(through, Instant::now());
+        }
     }
 
     #[cfg(test)]
@@ -101,23 +183,32 @@ impl ArchiveDurability {
         self.coverage.borrow().slot(position)
     }
 
-    pub(super) fn reporter(&self) -> Reporter {
+    pub(crate) fn reporter(&self) -> Reporter {
         Reporter(self.coverage.clone())
     }
 
-    pub(crate) async fn wait(
+    #[cfg(test)]
+    pub(super) async fn wait(
         &self,
         ctx: &ServerContext,
         version: DocumentVersion,
     ) -> Result<(), Status> {
-        let mut cancel = ctx.subscribe_force_cancel();
-        tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut cancel) => Err(Status::unavailable(
-                "server shutting down after commit while waiting for archive",
-            )),
-            () = ctx.env.clock().sleep(WAIT_LIMIT) => Err(archive_timeout()),
-            result = self.wait_for_coverage(ctx, version) => result,
+        self.wait_from(ctx, version, Instant::now(), false).await
+    }
+
+    pub(crate) async fn wait_from(
+        &self,
+        ctx: &ServerContext,
+        version: DocumentVersion,
+        started: Instant,
+        degraded: bool,
+    ) -> Result<(), Status> {
+        let result =
+            confirm_within(ctx, started, degraded, self.wait_for_coverage(ctx, version)).await;
+        if degraded {
+            result.map_err(|_| degraded_archive_unavailable())
+        } else {
+            result
         }
     }
 
@@ -173,12 +264,35 @@ impl ArchiveDurability {
     }
 }
 
+pub(crate) async fn confirm_within<T>(
+    ctx: &ServerContext,
+    started: Instant,
+    degraded: bool,
+    operation: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let mut cancel = ctx.subscribe_force_cancel();
+    let (limit, timeout): (Duration, fn() -> Status) = if degraded {
+        (DEGRADED_WAIT_LIMIT, degraded_archive_unavailable)
+    } else {
+        (WAIT_LIMIT, archive_timeout)
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut cancel) => Err(Status::unavailable(
+            "server shutting down after commit while waiting for archive",
+        )),
+        () = tokio::time::sleep_until(started + limit) => Err(timeout()),
+        result = operation => result,
+    }
+}
+
 /// Publishes only receipts for the live uploader, keeping the startup hint separate.
-pub(super) struct Reporter(watch::Sender<Coverage>);
+pub(crate) struct Reporter(watch::Sender<Coverage>);
 
 impl Reporter {
     pub(super) fn start(&self, resumed: resume::ResumePlan, uploader: UploadAdmission) {
         self.0.send_modify(|state| {
+            state.caught_up(resumed.point().position);
             state.resumed = Some(resumed);
             state.uploader = Some(uploader);
         });
@@ -192,6 +306,7 @@ impl Reporter {
         position: LogPosition,
     ) {
         self.0.send_modify(|state| {
+            state.caught_up(position);
             if let Some(last) = state
                 .live
                 .back_mut()
@@ -247,6 +362,59 @@ mod tests {
         assert_eq!(status.code(), Code::DeadlineExceeded);
         let detail = strata_proto::decode_error_detail(status.details()).unwrap();
         assert_eq!(detail.info.unwrap().reason, "ARCHIVE_TIMEOUT");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_degraded_wait_still_stalls_admission_until_its_entry_lands() {
+        use strata_node::archive::ArchiveIncarnation;
+        use strata_node::coord::RetentionClass;
+
+        let ctx = test_context();
+        let reporter = ctx.archive_durability.reporter();
+        let started = Instant::now();
+        ctx.archive_durability
+            .record_degraded_commit(TARGET.position, Instant::now() + DEGRADED_WAIT_LIMIT);
+        let mut wait = Box::pin(
+            ctx.archive_durability
+                .wait_from(&ctx, TARGET, started, true),
+        );
+        assert!(poll!(&mut wait).is_pending());
+        drop(wait);
+
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(ctx.archive_durability.accepts_degraded_writes());
+        let newer = LogPosition(3);
+        ctx.archive_durability
+            .record_degraded_commit(newer, Instant::now() + DEGRADED_WAIT_LIMIT);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!ctx.archive_durability.accepts_degraded_writes());
+        assert!(ctx.archive_durability.accepts_new_writes());
+
+        let stream = Arc::new(SlotStream {
+            generation: 1,
+            retention_class: RetentionClass::Standard,
+            incarnation: ArchiveIncarnation {
+                node_id: "node-a".into(),
+                node_epoch: 1,
+            },
+        });
+        let first = LogPoint {
+            position: LogPosition(1),
+            epoch: Epoch(1),
+        };
+        reporter.land(
+            &stream,
+            NonZeroU64::MIN,
+            LogPoint::default(),
+            first.position,
+        );
+        assert!(!ctx.archive_durability.accepts_degraded_writes());
+        reporter.land(&stream, NonZeroU64::new(2).unwrap(), first, TARGET.position);
+        assert!(ctx.archive_durability.accepts_degraded_writes());
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(!ctx.archive_durability.accepts_degraded_writes());
+        reporter.land(&stream, NonZeroU64::new(2).unwrap(), first, newer);
+        assert!(ctx.archive_durability.accepts_degraded_writes());
     }
 
     #[tokio::test]

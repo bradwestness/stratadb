@@ -35,6 +35,7 @@ pub struct PartitionDocumentStore {
     config: DocStoreConfig,
     pub(super) memtable: BTreeMap<Bytes, StoredDocument>,
     pub(super) applied_position: LogPosition,
+    pub(super) last_mutation_position: LogPosition,
     pub(super) idempotency: IdempotencyTable,
     pub(super) hlc: BoundedHlc,
     pub(super) committed_hlc_us: i64,
@@ -62,6 +63,7 @@ impl PartitionDocumentStore {
             config,
             memtable: BTreeMap::new(),
             applied_position: LogPosition(0),
+            last_mutation_position: LogPosition(0),
             hlc: BoundedHlc::default(),
             committed_hlc_us: 0,
             archive_prefix: tokio::sync::watch::Sender::new(None),
@@ -88,12 +90,6 @@ impl PartitionDocumentStore {
     #[must_use]
     pub fn into_owner(self) -> PartitionOwner {
         self.owner
-    }
-
-    /// Returns the highest log position applied into the local memtable.
-    #[must_use]
-    pub const fn applied_position(&self) -> LogPosition {
-        self.applied_position
     }
 
     /// Returns the number of live documents currently in the memtable.
@@ -155,15 +151,15 @@ impl PartitionDocumentStore {
     /// Commits a single UTF-8 JSON document upsert with optional optimistic concurrency
     /// (`if_version` / `if_not_exists`) and durable idempotency (`I1`–`I6`).
     pub async fn put<E: Env>(&mut self, env: &E, req: PutRequest) -> Result<PutResult, DocError> {
-        self.put_with_admission(env, req, || true).await
+        self.put_with_owner_admission(env, req, |_| true).await
     }
 
     /// Checks admission before appending a new Put record. Replays can still succeed.
-    pub async fn put_with_admission<E: Env>(
+    pub async fn put_with_owner_admission<E: Env>(
         &mut self,
         env: &E,
         req: PutRequest,
-        admit: impl FnOnce() -> bool + Send,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<PutResult, DocError> {
         validate_put_request(&req)?;
         let fp = fingerprint_put(&req);
@@ -200,15 +196,15 @@ impl PartitionDocumentStore {
         env: &E,
         req: PatchRequest,
     ) -> Result<PatchResult, DocError> {
-        self.patch_with_admission(env, req, || true).await
+        self.patch_with_owner_admission(env, req, |_| true).await
     }
 
     /// Checks admission before appending a new Patch record. Replays can still succeed.
-    pub async fn patch_with_admission<E: Env>(
+    pub async fn patch_with_owner_admission<E: Env>(
         &mut self,
         env: &E,
         req: PatchRequest,
-        admit: impl FnOnce() -> bool + Send,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<PatchResult, DocError> {
         validate_patch_request(&req)?;
         let fp = fingerprint_patch(&req);
@@ -244,15 +240,15 @@ impl PartitionDocumentStore {
         env: &E,
         req: DeleteRequest,
     ) -> Result<DeleteResult, DocError> {
-        self.delete_with_admission(env, req, || true).await
+        self.delete_with_owner_admission(env, req, |_| true).await
     }
 
     /// Checks admission before appending a new Delete record. Replays can still succeed.
-    pub async fn delete_with_admission<E: Env>(
+    pub async fn delete_with_owner_admission<E: Env>(
         &mut self,
         env: &E,
         req: DeleteRequest,
-        admit: impl FnOnce() -> bool + Send,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<DeleteResult, DocError> {
         validate_delete_request(&req)?;
         let fp = fingerprint_delete(&req);
@@ -307,15 +303,15 @@ impl PartitionDocumentStore {
         env: &E,
         req: BatchRequest,
     ) -> Result<BatchResult, DocError> {
-        self.batch_with_admission(env, req, || true).await
+        self.batch_with_owner_admission(env, req, |_| true).await
     }
 
     /// Checks admission before appending a new Batch record. Replays can still succeed.
-    pub async fn batch_with_admission<E: Env>(
+    pub async fn batch_with_owner_admission<E: Env>(
         &mut self,
         env: &E,
         req: BatchRequest,
-        admit: impl FnOnce() -> bool + Send,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<BatchResult, DocError> {
         validate_batch_request(&req, self.config.group_depth)?;
         let fp = fingerprint_batch(&req);
@@ -422,7 +418,7 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         record: DocLogRecord,
-        admit: impl FnOnce() -> bool,
+        admit: impl FnOnce(&PartitionOwner) -> bool,
     ) -> Result<CachedIdempotency, DocError> {
         let encoded_len = record.encoded_len()?;
         if encoded_len > MAX_DOC_LOG_RECORD_BYTES {
@@ -431,7 +427,7 @@ impl PartitionDocumentStore {
             )));
         }
         let encoded = record.encode()?;
-        if !admit() {
+        if !admit(&self.owner) {
             return Err(DocError::WriteAdmissionClosed);
         }
         let commit = match &self.config.reconfig_policy {
