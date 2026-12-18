@@ -19,12 +19,15 @@ use tokio::sync::{Mutex, oneshot, watch};
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+mod bootstrap;
 mod catalogs;
 pub(crate) mod durability;
 mod resume;
 mod slot;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use bootstrap::{BootstrapArchive, prepare_bootstrap, source_for_owner};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
@@ -121,6 +124,9 @@ impl ArchiveSource {
     }
 
     async fn worker(&self, ctx: &ServerContext) -> Result<Option<ArchiveWorker>> {
+        if ctx.bootstrap_archive.is_some() {
+            return Ok(None);
+        }
         if let Some(prepared) = &self.prepared {
             return Ok(prepared.lock().await.take());
         }
@@ -143,7 +149,7 @@ pub(crate) async fn run(ctx: &ServerContext) {
         return;
     };
     match source.worker(ctx).await {
-        Ok(Some(worker)) => worker.run(ctx, &source).await,
+        Ok(Some(worker)) => worker.run_applied(ctx, source).await,
         Ok(None) => {}
         Err(err) => {
             tracing::warn!(%err, partition = %ctx.partition_id, "could not start archive uploader");
@@ -156,7 +162,9 @@ pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<tokio::task::JoinH
     let source = ctx.archive_source.read().await.clone()?;
     let worker = source.worker(ctx).await.ok()??;
     let ctx = Arc::clone(ctx);
-    Some(tokio::spawn(async move { worker.run(&ctx, &source).await }))
+    Some(tokio::spawn(async move {
+        worker.run_applied(&ctx, source).await;
+    }))
 }
 
 struct ArchiveWorker {
@@ -173,12 +181,6 @@ impl ArchiveWorker {
         if source.head.owner != ctx.node_id || ctx.is_shutting_down() {
             return Ok(None);
         }
-        let node_epoch = ctx
-            .env
-            .local_node_epoch(&ctx.node_id)
-            .context("missing archive uploader incarnation")?;
-        let partition = ArchivePartition::parse(&ctx.partition_id)
-            .context("partition ID does not support segment archiving")?;
         let applied = source
             .prefix
             .borrow()
@@ -190,9 +192,23 @@ impl ArchiveWorker {
         if ctx.is_shutting_down() {
             return Ok(None);
         }
+        Self::open(ctx, &source.head, resumed).map(Some)
+    }
+
+    fn open(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+        resumed: resume::ResumePlan,
+    ) -> Result<Self> {
+        let node_epoch = ctx
+            .env
+            .local_node_epoch(&ctx.node_id)
+            .context("missing archive uploader incarnation")?;
+        let partition = ArchivePartition::parse(&ctx.partition_id)
+            .context("partition ID does not support segment archiving")?;
         let config = UploaderConfig {
-            generation: source.head.generation,
-            retention_class: source.head.retention_class,
+            generation: head.generation,
+            retention_class: head.retention_class,
             node_id: ctx.node_id.clone(),
             node_epoch: node_epoch.get(),
             flush_tick: FLUSH_TICK,
@@ -206,17 +222,28 @@ impl ArchiveWorker {
             JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS)?;
         let reporter = ctx.archive_durability.reporter();
         reporter.start(resumed, queue.admission());
-        Ok(Some(Self {
+        Ok(Self {
             config,
             queue: Arc::new(Mutex::new(queue)),
             uploader,
             pending,
             reporter,
             after: after.position,
-        }))
+        })
     }
 
-    async fn run(self, ctx: &ServerContext, archive: &ArchiveSource) {
+    async fn run_applied(self, ctx: &ServerContext, source: ArchiveSource) {
+        let shared = source.prepared.is_some();
+        self.run(ctx, shared, std::future::ready(Some(source.prefix)))
+            .await;
+    }
+
+    async fn run(
+        self,
+        ctx: &ServerContext,
+        shared: bool,
+        applied: impl Future<Output = Option<watch::Receiver<Option<ArchivePrefix>>>>,
+    ) {
         let Self {
             config,
             queue,
@@ -232,11 +259,17 @@ impl ArchiveWorker {
         let mut source_upload_finished = upload_finished.clone();
         let (source_done, source_finished) = oneshot::channel();
         let source = async {
-            let result = tokio::select! {
+            let drive = async {
+                if let Some(prefix) = applied.await {
+                    drive_journal(ctx, &queue, &prefix).await?;
+                }
+                Ok(())
+            };
+            let result: Result<()> = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut source_stop) => Ok(()),
                 () = wait_for_shutdown(&mut source_upload_finished) => Ok(()),
-                result = drive_journal(ctx, &queue, &archive.prefix) => result,
+                result = drive => result,
             };
             drop(queue);
             let _ = source_done.send(());
@@ -249,7 +282,7 @@ impl ArchiveWorker {
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut upload_stop) => {}
-                    _ = source_finished, if archive.prepared.is_some() => {}
+                    _ = source_finished, if shared => {}
                 }
             };
             let result = uploader.run_until(stop).await;
