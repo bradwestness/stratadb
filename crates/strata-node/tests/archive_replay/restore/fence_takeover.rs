@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use strata_node::archive::{ReplayDiscoveryStep, ReplayStreamDiscovery, SealedPlanningStep};
+use strata_node::archive::{
+    ArchiveTakeoverPreparation, ArchiveTakeoverStep, FenceError, TakeoverPreparationError,
+};
 use strata_node::coord::{
-    CoordError, LivenessRenewer, LivenessTracker, StormGuard, StormGuardConfig, load_head,
+    CoordError, DEFAULT_LIVENESS_EXPIRY, LivenessRenewer, LivenessTracker, StormGuard,
+    StormGuardConfig, head_path, liveness_path, load_head,
 };
 use strata_node::repl::{
     FailoverOutcome, takeover_and_activate, takeover_and_activate_from_archive,
@@ -43,7 +46,7 @@ async fn checked_seal_with_matching_tip_preserves_ordinary_a5_recovery_on_confli
 
 #[tokio::test]
 async fn sealed_preflight_listing_outages_open_the_breaker_before_another_scan() {
-    let mut env = RecoveryEnv::with_store(A5ListingOutage::default());
+    let mut env = RecoveryEnv::with_store(RecoveryOutages::default());
     env.boot = NonZeroU64::new(SECOND_STAMP);
     let head = initial_head();
     let token = create_head(&env.store, &head).await.unwrap();
@@ -96,18 +99,127 @@ async fn sealed_preflight_listing_outages_open_the_breaker_before_another_scan()
     );
 }
 
-#[derive(Default)]
-struct A5ListingOutage {
-    store: MemoryObjectStore,
-    listings: AtomicU32,
+#[tokio::test]
+async fn preparation_discovery_outages_block_retirement_until_cooldown() {
+    check_discovery_cooldown(DiscoveryOutage::Catalog, 2).await;
 }
 
-impl ObjectStore for A5ListingOutage {
+#[tokio::test]
+async fn preparation_initial_head_outages_block_retirement_until_cooldown() {
+    check_discovery_cooldown(DiscoveryOutage::InitialHead, 0).await;
+}
+
+async fn check_discovery_cooldown(outage: DiscoveryOutage, steps_before_outage: usize) {
+    let env = RecoveryEnv::with_store(RecoveryOutages {
+        outage: Some(outage),
+        ..RecoveryOutages::default()
+    });
+    create_head(&env.store, &initial_head()).await.unwrap();
+    let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
+    env.store
+        .discovery_unavailable
+        .store(true, Ordering::SeqCst);
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, LogPoint::default(), BTreeMap::new(), 120_000)
+            .unwrap();
+    let mut tracker = LivenessTracker::default();
+    let mut renewer = LivenessRenewer::new(NODE, "zone-a", "127.0.0.1:1234", NODE_EPOCH).unwrap();
+    renewer.renew(&env).await.unwrap();
+    assert!(
+        tracker
+            .poll_node(&env.store, NODE, env.clock())
+            .await
+            .unwrap()
+    );
+    let heartbeat_path = liveness_path(NODE).unwrap();
+    let heartbeat = env.store.get(&heartbeat_path, None).await.unwrap();
+    let cooldown_after_expiry = Duration::from_secs(45);
+    let mut guard = StormGuard::new(StormGuardConfig {
+        failure_threshold: 2,
+        cooldown: DEFAULT_LIVENESS_EXPIRY + cooldown_after_expiry,
+        ..StormGuardConfig::default()
+    });
+    let mut next = async |guard: &mut StormGuard| {
+        preparation
+            .next(&mut tracker, guard, env.clock(), |_, _| {
+                FenceRetention::Protected(&env.store)
+            })
+            .await
+    };
+    for _ in 0..steps_before_outage {
+        next(&mut guard).await.unwrap();
+    }
+    for failures in 1..=2 {
+        assert!(matches!(
+            next(&mut guard).await,
+            Err(TakeoverPreparationError::Discovery(_))
+        ));
+        assert_eq!(guard.consecutive_failures(), failures);
+    }
+    assert!(guard.is_open(env.clock().now()));
+    env.clock().advance(DEFAULT_LIVENESS_EXPIRY);
+    env.store
+        .discovery_unavailable
+        .store(false, Ordering::SeqCst);
+    let mut blocked = None;
+    for _ in 0..16 {
+        let step = next(&mut guard).await;
+        if !matches!(step, Ok(ArchiveTakeoverStep::Continue)) {
+            blocked = Some(step);
+            break;
+        }
+    }
+    assert!(matches!(
+        blocked,
+        Some(Err(TakeoverPreparationError::Fence(
+            FenceError::Coordination(CoordError::StormGuardOpen { .. })
+        )))
+    ));
+    assert_eq!(
+        env.store.get(&heartbeat_path, None).await.unwrap().bytes,
+        heartbeat.bytes
+    );
+    let slot = segment_path(GENERATION, CLASS, NODE, NODE_EPOCH, 1).unwrap();
+    assert!(matches!(
+        env.store.head(&slot).await,
+        Err(StoreError::NotFound(_))
+    ));
+    env.clock().advance(cooldown_after_expiry);
+    assert!(matches!(
+        next(&mut guard).await.unwrap(),
+        ArchiveTakeoverStep::Fence {
+            step: FenceStep::Sealed { .. },
+            ..
+        }
+    ));
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryOutage {
+    InitialHead,
+    Catalog,
+}
+
+#[derive(Default)]
+struct RecoveryOutages {
+    store: MemoryObjectStore,
+    listings: AtomicU32,
+    outage: Option<DiscoveryOutage>,
+    discovery_unavailable: AtomicBool,
+}
+
+impl ObjectStore for RecoveryOutages {
     fn redundancy(&self) -> strata_substrate::Redundancy {
         self.store.redundancy()
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if matches!(self.outage, Some(DiscoveryOutage::InitialHead))
+            && self.discovery_unavailable.load(Ordering::SeqCst)
+            && head_path(PARTITION).is_ok_and(|head| head == *path)
+        {
+            return Err(StoreError::Unavailable("head read unavailable".into()));
+        }
         self.store.get(path, range).await
     }
 
@@ -132,6 +244,14 @@ impl ObjectStore for A5ListingOutage {
         if prefix.is_some_and(|path| path.as_str().ends_with("/degraded")) {
             self.listings.fetch_add(1, Ordering::SeqCst);
             return Err(StoreError::Unavailable("A5 listing unavailable".into()));
+        }
+        if matches!(self.outage, Some(DiscoveryOutage::Catalog))
+            && self.discovery_unavailable.load(Ordering::SeqCst)
+            && prefix.is_some_and(|path| path.as_str().contains("/catalogs/"))
+        {
+            return Err(StoreError::Unavailable(
+                "catalog listing unavailable".into(),
+            ));
         }
         self.store.list(prefix, start_after).await
     }
@@ -274,24 +394,9 @@ async fn check_fenced_takeover(live_boot: u64) {
     write_initial_archive_slot(&env.store, &head, &frames).await;
 
     let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
-    let mut discovery = ReplayStreamDiscovery::new(&snapshot, LogPoint::default())
-        .await
-        .unwrap();
-    assert!(matches!(
-        discovery.next().await.unwrap(),
-        ReplayDiscoveryStep::Continue
-    ));
-    let requirement = discovery.required_uploads().unwrap().next().unwrap();
-    let mut cursor = ArchiveFenceCursor::new(
-        PARTITION,
-        GENERATION,
-        requirement.retention_class.unwrap(),
-        requirement.incarnation.clone(),
-        Epoch(2),
-        120_000,
-        &FenceRetention::Protected(&env.store),
-    )
-    .unwrap();
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, LogPoint::default(), BTreeMap::new(), 120_000)
+            .unwrap();
     let mut tracker = LivenessTracker::default();
     let mut storm_guard = StormGuard::default();
     let mut renewer = LivenessRenewer::new(NODE, "zone-a", "127.0.0.1:1234", live_boot).unwrap();
@@ -306,34 +411,30 @@ async fn check_fenced_takeover(live_boot: u64) {
     if live_boot < NODE_EPOCH {
         renewer.renew(&env).await.unwrap();
     }
-    assert_eq!(
-        cursor
-            .next_if_expired(
-                &snapshot,
-                requirement.epoch,
-                &mut tracker,
-                &mut storm_guard,
-                env.clock()
-            )
+    let mut sealed = None;
+    for _ in 0..32 {
+        let step = preparation
+            .next(&mut tracker, &mut storm_guard, env.clock(), |_, _| {
+                FenceRetention::Protected(&env.store)
+            })
             .await
-            .unwrap(),
-        FenceStep::Occupied { sequence: 1 }
-    );
-    assert!(matches!(
-        cursor.next_if_expired(&snapshot, requirement.epoch, &mut tracker, &mut storm_guard, env.clock()).await.unwrap(),
-        FenceStep::Sealed { fence, .. } if fence.sequence == 2
-    ));
+            .unwrap();
+        match step {
+            ArchiveTakeoverStep::Fence {
+                step: FenceStep::Sealed { fence, .. },
+                ..
+            } => {
+                sealed = Some(fence.sequence);
+            }
+            ArchiveTakeoverStep::Complete => break,
+            _ => {}
+        }
+    }
+    assert_eq!(sealed, Some(2));
 
     assert_retirement(&env, live_boot, &mut renewer).await;
 
-    let SealedPlanningStep::Ready(plan) = discovery
-        .into_planner()
-        .step(&[&cursor], &BTreeMap::new())
-        .await
-        .unwrap()
-    else {
-        panic!("expected a complete recovery plan from the fenced stream");
-    };
+    let plan = preparation.plan().await.unwrap();
     let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
     let FailoverOutcome::BecameOwner {
         owner, barrier_pos, ..

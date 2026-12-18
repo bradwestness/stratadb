@@ -18,6 +18,7 @@ mod run;
 mod segment;
 mod slot;
 mod stream_fence;
+mod takeover_preparation;
 mod upload;
 mod upload_store;
 
@@ -46,6 +47,9 @@ pub use replay_discovery::{
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use stream_fence::{ArchiveFenceCursor, FenceError, FenceRetention, FenceStep};
+pub use takeover_preparation::{
+    ArchiveTakeoverPreparation, ArchiveTakeoverStep, TakeoverPreparationError,
+};
 pub use upload::{
     LandedPrefix, SegmentUploader, UploadAdmission, UploadError, UploadHandle, UploadReceipt,
     UploadedSegment, UploaderConfig,

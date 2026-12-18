@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use strata_node::archive::{
-    ReplayCatalogHint, ReplayDiscoveryError, ReplayDiscoveryStep, ReplayStreamDiscovery, RunIndex,
-    SealedPlanningStep, publish_catalog,
+    ArchiveTakeoverPreparation, ArchiveTakeoverStep, FenceError, ReplayCatalogHint,
+    ReplayDiscoveryError, ReplayDiscoveryStep, ReplayStreamDiscovery, RunIndex, SealedPlanningStep,
+    TakeoverPreparationError, publish_catalog,
 };
-use strata_node::coord::CoordError;
+use strata_node::coord::{CoordError, LivenessTracker, StormGuard, liveness_path};
 use strata_substrate::StoreError;
+use strata_substrate::memory::ManualClock;
 
 use super::*;
 
@@ -108,6 +110,15 @@ fn receipt(
     seq: u64,
     frames: &[Bytes],
 ) -> UploadedSegment {
+    catalog_slot(head, class, seq, frames).0
+}
+
+fn catalog_slot(
+    head: &PartitionHead,
+    class: RetentionClass,
+    seq: u64,
+    frames: &[Bytes],
+) -> (UploadedSegment, Bytes) {
     let header = SegmentHeader {
         sequence: seq,
         node_epoch: head.owner_node_epoch,
@@ -117,12 +128,13 @@ fn receipt(
     for frame in frames {
         segment.push(head.epoch, frame).unwrap();
     }
-    UploadedSegment {
+    let receipt = UploadedSegment {
         header,
         retention_class: class,
         runs: segment.index().to_vec(),
         path: segment_path(GENERATION, class, &head.owner, head.owner_node_epoch, seq).unwrap(),
-    }
+    };
+    (receipt, segment.finish())
 }
 
 async fn publish(store: &MemoryObjectStore, head: &PartitionHead, receipts: &[UploadedSegment]) {
@@ -148,6 +160,194 @@ async fn collect(
         }
     }
     panic!("catalog scan did not finish");
+}
+
+async fn prepare<'a>(
+    preparation: &mut ArchiveTakeoverPreparation<'a, MemoryObjectStore>,
+    protection: impl Fn(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, MemoryObjectStore>,
+) -> Result<(), TakeoverPreparationError> {
+    let clock = ManualClock::default();
+    let mut tracker = LivenessTracker::default();
+    let mut guard = StormGuard::default();
+    for _ in 0..96 {
+        let step = preparation
+            .next(&mut tracker, &mut guard, &clock, &protection)
+            .await?;
+        if matches!(step, ArchiveTakeoverStep::Complete) {
+            return Ok(());
+        }
+    }
+    panic!("preparation did not finish");
+}
+
+#[tokio::test]
+async fn prepared_replay_recovers_a_historical_entry_from_the_successor_stream() {
+    let store = MemoryObjectStore::default();
+    let (last, token, first) = two_activations(&store).await;
+    claim(&store, &last, &token, "node-c", SECOND_STAMP + 1).await;
+    let frames = [
+        barrier_frame(1, 1, 0),
+        write_frame(2, 1, 1),
+        barrier_frame(3, 2, 1),
+        write_frame(4, 2, 2),
+    ];
+    for (head, archived) in [(&first, &frames[..1]), (&last, &frames[1..])] {
+        let (upload, bytes) = catalog_slot(head, CLASS, 1, archived);
+        store
+            .put(&upload.path, bytes, PutMode::Create)
+            .await
+            .unwrap();
+        publish(&store, head, &[upload]).await;
+    }
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, LogPoint::default(), BTreeMap::new(), 120_000)
+            .unwrap();
+    assert!(matches!(
+        preparation.plan().await,
+        Err(TakeoverPreparationError::Incomplete)
+    ));
+    prepare(&mut preparation, |_, _| FenceRetention::Protected(&store))
+        .await
+        .unwrap();
+    let plan = preparation.plan().await.unwrap();
+    assert_eq!(plan.sources().len(), 2);
+    assert_planned_restore(&snapshot, plan.sources(), &frames).await;
+}
+
+#[tokio::test]
+async fn preparation_shares_protection_and_a_seal_across_upload_epochs() {
+    let store = MemoryObjectStore::default();
+    let first = initial_head();
+    let token = create_head(&store, &first).await.unwrap();
+    let (second, token) = claim(&store, &first, &token, NODE, NODE_EPOCH).await;
+    let (second, token) = activate(&store, &second, &token, 2).await;
+    claim(&store, &second, &token, SECOND, SECOND_STAMP).await;
+    let frames = [barrier_frame(1, 1, 0), barrier_frame(2, 2, 1)];
+    let (first_upload, first_slot) = catalog_slot(&first, CLASS, 1, &frames[..1]);
+    let (second_upload, second_slot) = catalog_slot(&second, CLASS, 2, &frames[1..]);
+    store
+        .put(&first_upload.path, first_slot, PutMode::Create)
+        .await
+        .unwrap();
+    store
+        .put(&second_upload.path, second_slot, PutMode::Create)
+        .await
+        .unwrap();
+    publish(&store, &first, &[first_upload, second_upload]).await;
+
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, LogPoint::default(), BTreeMap::new(), 120_000)
+            .unwrap();
+    let checks = std::cell::Cell::new(0);
+    prepare(&mut preparation, |incarnation, class| {
+        assert_eq!(incarnation.node_id, NODE);
+        assert_eq!(class, CLASS);
+        checks.set(checks.get() + 1);
+        FenceRetention::Protected(&store)
+    })
+    .await
+    .unwrap();
+    assert_eq!(checks.get(), 1);
+    let plan = preparation.plan().await.unwrap();
+    let [first, second] = plan.sources() else {
+        panic!("expected a replay range for each activation");
+    };
+    assert!(std::ptr::eq(first.cursor, second.cursor));
+    assert_planned_restore(&snapshot, plan.sources(), &frames).await;
+}
+
+#[tokio::test]
+async fn preparation_checks_all_protection_before_mutating_a_stream() {
+    let store = MemoryObjectStore::default();
+    let (_, _, first) = two_activations(&store).await;
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    let mut preparation = ArchiveTakeoverPreparation::new(
+        &snapshot,
+        LogPoint::default(),
+        BTreeMap::from([(first.epoch, BTreeSet::from([RetentionClass::Hot, CLASS]))]),
+        120_000,
+    )
+    .unwrap();
+    let result = prepare(&mut preparation, |incarnation, class| {
+        if incarnation.node_id == NODE && class == CLASS {
+            FenceRetention::Unverified
+        } else {
+            FenceRetention::Protected(&store)
+        }
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(TakeoverPreparationError::Fence(
+            FenceError::RetentionUnverified
+        ))
+    ));
+    assert_no_slots_or_retirement(&store).await;
+}
+
+#[tokio::test]
+async fn preparation_replays_a_historical_activation_split_across_classes() {
+    let store = MemoryObjectStore::default();
+    let mut first = initial_head();
+    first.replicas.insert(SECOND.into());
+    first.degraded = false;
+    first.owner_history.get_mut(&1).unwrap().last_position = None;
+    let token = create_head(&store, &first).await.unwrap();
+    let frames = [
+        barrier_frame(1, 1, 0),
+        write_frame(2, 1, 1),
+        barrier_frame(3, 2, 1),
+    ];
+    write_initial_archive_slot(&store, &first, &frames[..1]).await;
+    first.revision += 1;
+    first.write_nonce += 1;
+    first.retention_class = RetentionClass::Hot;
+    let (last, token) =
+        shrink_after_class_change(&store, &first, &token, SECOND, SECOND_STAMP).await;
+    write_initial_archive_slot(&store, &first, &frames[1..2]).await;
+    let (last, token) = activate(&store, &last, &token, 3).await;
+    claim(&store, &last, &token, "node-c", SECOND_STAMP + 1).await;
+    write_initial_archive_slot(&store, &last, &frames[2..]).await;
+    let receipts = [
+        receipt(&first, CLASS, 1, &frames[..1]),
+        receipt(&first, RetentionClass::Hot, 1, &frames[1..2]),
+    ];
+    publish(&store, &first, &receipts).await;
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    let anchor = LogPoint::default();
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, anchor, BTreeMap::new(), 120_000).unwrap();
+    assert!(matches!(
+        prepare(&mut preparation, |_, _| FenceRetention::Protected(&store)).await,
+        Err(TakeoverPreparationError::AmbiguousRetentionClass(Epoch(1)))
+    ));
+    let classes = BTreeMap::from([
+        (first.epoch, BTreeSet::from([CLASS, RetentionClass::Hot])),
+        (last.epoch, BTreeSet::from([CLASS])),
+    ]);
+    let mut preparation =
+        ArchiveTakeoverPreparation::new(&snapshot, anchor, classes, 120_000).unwrap();
+    prepare(&mut preparation, |_, _| FenceRetention::Protected(&store))
+        .await
+        .unwrap();
+    let plan = preparation.plan().await.unwrap();
+    assert_eq!(plan.sources().len(), 3);
+    assert_planned_restore(&snapshot, plan.sources(), &frames).await;
+}
+
+async fn assert_no_slots_or_retirement(store: &MemoryObjectStore) {
+    for (node, incarnation) in [(NODE, NODE_EPOCH), (SECOND, SECOND_STAMP)] {
+        let slots = [CLASS, RetentionClass::Hot]
+            .map(|class| segment_path(GENERATION, class, node, incarnation, 1).unwrap());
+        for path in slots.into_iter().chain([liveness_path(node).unwrap()]) {
+            assert!(matches!(
+                store.head(&path).await,
+                Err(StoreError::NotFound(_))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use super::fence_slot::{StreamFenceIntent, create_or_resolve};
 use super::slot::{PhysicalSlot, read_slot};
 use super::{
     ArchiveError, ArchiveIncarnation, ArchivePartition, ArchiveReadError, FencedReplayError,
-    SegmentFence, TakeoverSnapshot, segment_path_in,
+    SealedRecoveryPlanner, SegmentFence, TakeoverSnapshot, segment_path_in,
 };
 use crate::TierProfile;
 use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
@@ -69,9 +69,15 @@ impl FenceError {
 struct CheckedFence<'a, 's, S, C> {
     snapshot: &'a TakeoverSnapshot<'s, S>,
     upload_epoch: Epoch,
+    activation: ActivationCheck,
     tracker: &'a mut LivenessTracker,
     guard: &'a mut StormGuard,
     clock: &'a C,
+}
+
+enum ActivationCheck {
+    ReadHistory,
+    VerifiedPlan,
 }
 
 impl<S, C: Clock> CheckedFence<'_, '_, S, C> {
@@ -189,20 +195,52 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         storm_guard: &mut StormGuard,
         clock: &C,
     ) -> Result<FenceStep, FenceError> {
-        self.check_snapshot(snapshot, upload_epoch)?;
-        let inspecting = matches!(self.position, FencePosition::Inspect(_));
-        let mut checked = CheckedFence {
+        self.next_checked(CheckedFence {
             snapshot,
             upload_epoch,
+            activation: ActivationCheck::ReadHistory,
             tracker,
             guard: storm_guard,
             clock,
-        };
+        })
+        .await
+    }
+
+    pub(super) async fn next_for_plan<C: Clock>(
+        &mut self,
+        planner: &SealedRecoveryPlanner<'_, S>,
+        upload_epoch: Epoch,
+        tracker: &mut LivenessTracker,
+        storm_guard: &mut StormGuard,
+        clock: &C,
+    ) -> Result<FenceStep, FenceError> {
+        let snapshot = planner
+            .authorized_upload(upload_epoch, &self.incarnation)
+            .ok_or(FenceError::ActivationMismatch(upload_epoch))?;
+        self.next_checked(CheckedFence {
+            snapshot,
+            upload_epoch,
+            activation: ActivationCheck::VerifiedPlan,
+            tracker,
+            guard: storm_guard,
+            clock,
+        })
+        .await
+    }
+
+    async fn next_checked<C: Clock>(
+        &mut self,
+        mut checked: CheckedFence<'_, '_, S, C>,
+    ) -> Result<FenceStep, FenceError> {
+        self.check_snapshot(checked.snapshot, checked.upload_epoch)?;
+        let inspecting = matches!(self.position, FencePosition::Inspect(_));
         let result = self
             .next_at_gap(async |cursor, path, sequence| {
                 cursor.seal_checked(path, sequence, &mut checked).await
             })
             .await;
+        let clock = checked.clock;
+        let storm_guard = checked.guard;
         match &result {
             Err(err) if err.is_store_outage() => storm_guard.record_store_failure(clock.now()),
             Ok(FenceStep::Occupied { .. } | FenceStep::Sealed { .. }) if inspecting => {
@@ -293,12 +331,14 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
     ) -> Result<bool, FenceError> {
         let snapshot = checked.snapshot;
         let upload_epoch = checked.upload_epoch;
-        let activation =
-            load_owner_history_entry(self.store, snapshot.head(), upload_epoch).await?;
-        if !activation.is_some_and(|entry| {
-            entry.authorizes_upload(&self.incarnation.node_id, self.incarnation.node_epoch)
-        }) {
-            return Err(FenceError::ActivationMismatch(upload_epoch));
+        if matches!(checked.activation, ActivationCheck::ReadHistory) {
+            let activation =
+                load_owner_history_entry(self.store, snapshot.head(), upload_epoch).await?;
+            if !activation.is_some_and(|entry| {
+                entry.authorizes_upload(&self.incarnation.node_id, self.incarnation.node_epoch)
+            }) {
+                return Err(FenceError::ActivationMismatch(upload_epoch));
+            }
         }
         let node_id = &self.incarnation.node_id;
         let incarnation = self.incarnation.node_epoch;
