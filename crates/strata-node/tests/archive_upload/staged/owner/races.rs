@@ -1,6 +1,45 @@
 use super::*;
 
 #[tokio::test]
+async fn legacy_activation_cannot_adopt_a_staged_winner_without_an_uploader() {
+    let (env, mut events) = full_env(Behavior::Normal);
+    let legacy = initial_owner(&env).await;
+
+    env.store.hold_next_head_cas.store(true, Ordering::SeqCst);
+    let competing = start_activation(&env, legacy);
+    bounded(env.store.head_cas_entered.notified()).await;
+    // Open the winner on the durable barrier the losing attempt already appended.
+    let (head, token) = load_head(&env.store, PARTITION).await.unwrap();
+    let (staged, worker) = with_uploader(&env, open_owner(&env, head, token).await);
+    let activate = start_activation(&env, staged);
+    land_slot(&env, &mut events, 1).await;
+    let (staged, result) = bounded(activate).await.unwrap();
+    assert_eq!(result.unwrap(), LogPosition(1));
+    let write = start_write(&env, staged);
+    land_slot(&env, &mut events, 2).await;
+    let (staged, result) = bounded(write).await.unwrap();
+    assert_eq!(result.unwrap(), [LogPosition(2)]);
+
+    env.store.head_cas_release.add_permits(1);
+    let (mut legacy, rejected) = bounded(competing).await.unwrap();
+    assert!(matches!(
+        rejected,
+        Err(ReplError::StagedArchiveRequired { epoch: Epoch(1) })
+    ));
+    assert!(!legacy.is_ready());
+    assert!(matches!(
+        legacy.read_index(env.as_ref()).await,
+        Err(ReplError::EpochNotActivated { epoch: Epoch(1) })
+    ));
+    assert_eq!(
+        load_head(&env.store, PARTITION).await.unwrap().0,
+        *staged.head()
+    );
+    drop(staged);
+    bounded(worker).await.unwrap();
+}
+
+#[tokio::test]
 async fn staged_activation_preserves_transient_authority_read_errors() {
     for path in [
         format!("partitions/{PARTITION}/head"),

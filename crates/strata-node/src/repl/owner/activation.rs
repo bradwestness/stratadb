@@ -42,6 +42,7 @@ impl PartitionOwner {
         )
         .await;
         self.map_fenced(cas_res)?;
+        self.require_staged_archive_mode()?;
         self.prepared_activation = None;
         // An activation conflict can adopt a head whose durable A5 prefix extends
         // past this attempt's barrier. Recovery must verify that prefix before serving.

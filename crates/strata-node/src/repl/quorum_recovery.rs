@@ -9,7 +9,8 @@ use strata_substrate::{
 
 use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::{
-    CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
+    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef,
+    TierProfile,
 };
 
 use super::archive_commit::StagedArchiveScope;
@@ -332,6 +333,7 @@ pub(super) async fn activate_head_record<E: Env>(
             nonce,
             Some(barrier_pos),
             env.local_node_epoch(node_id),
+            StagedArchiveScope::publication_mode(stage_scope),
         )?;
         verify_staged_activation_scope(stage_scope, &activated_head, barrier_pos)?;
         match cas_update_head_checked(
@@ -408,11 +410,12 @@ fn verify_activation_conflict<E: Env>(
         });
     }
     if stage_scope.is_some()
-        && (head
-            .owner_history
-            .get(&head.epoch.0)
-            .and_then(|entry| entry.first_position)
-            != Some(barrier_pos)
+        && (head.a5_archive_mode() != A5ArchiveMode::Staged
+            || head
+                .owner_history
+                .get(&head.epoch.0)
+                .and_then(|entry| entry.first_position)
+                != Some(barrier_pos)
             || head
                 .acknowledged_a5_position()
                 .is_none_or(|position| position < barrier_pos))

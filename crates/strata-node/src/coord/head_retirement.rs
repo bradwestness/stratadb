@@ -30,6 +30,7 @@ struct RetirementFields {
     boot_retirement: Option<HeadRetirement>,
     retirement_revision: Option<u64>,
     retirement_checkpoint_revision: Option<u64>,
+    retirement_staged_a5_revision: Option<u64>,
 }
 
 pub(super) struct HeadRecord {
@@ -46,6 +47,7 @@ impl HeadRecord {
         let marked = fields
             .retirement_revision
             .or(fields.retirement_checkpoint_revision)
+            .or(fields.retirement_staged_a5_revision)
             .is_some();
         if marked != fields.boot_retirement.is_some() {
             return Err(CoordError::Codec(
@@ -170,6 +172,7 @@ impl HeadRetirement {
         for (old, new) in [
             ("revision", "retirement_revision"),
             ("checkpoint_revision", "retirement_checkpoint_revision"),
+            ("staged_a5_revision", "retirement_staged_a5_revision"),
         ] {
             if let Some(revision) = fields.remove(old) {
                 fields.insert(new.into(), revision);

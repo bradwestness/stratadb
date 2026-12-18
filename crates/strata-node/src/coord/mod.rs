@@ -33,7 +33,7 @@ pub use liveness::{
 };
 pub(crate) use liveness_tracker::BootRetirement;
 pub use metadata::{
-    FreshMember, KeyRangeHex, MAX_FOLLOWERS, MAX_OWNED_LIST_LEN, NodeCapabilities,
+    A5ArchiveMode, FreshMember, KeyRangeHex, MAX_FOLLOWERS, MAX_OWNED_LIST_LEN, NodeCapabilities,
     OwnerHistoryEntry, PartitionState, RetentionClass, TierProfile, cap_owned_partition_list,
     monotonic_timestamp_ms,
 };

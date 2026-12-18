@@ -156,12 +156,25 @@ async fn degraded_activation_and_commit_wait_for_shared_receipts_before_publishi
     assert_eq!(next_event(&mut events).await, Event::Land(slot(1)));
     let (pending, _) = load_head(&env.store, PARTITION).await.unwrap();
     assert!(!pending.activated);
+    assert_eq!(
+        pending.a5_archive_mode(),
+        strata_node::coord::A5ArchiveMode::Legacy
+    );
     assert_eq!(pending.owner_node_epoch, 0);
     assert_legacy_copy_absent(&env, LogPosition(1)).await;
     env.store.first_gate.add_permits(1);
     let mut owner = bounded(activation).await.unwrap();
     assert_eq!(owner.head().owner_node_epoch, config(1).node_epoch);
     assert_eq!(watermark(owner.head()), Some(LogPosition(1)));
+    assert_eq!(
+        owner.head().a5_archive_mode(),
+        strata_node::coord::A5ArchiveMode::Staged
+    );
+    let mut unconfigured = open_owner(&env, owner.head().clone(), owner.head_token().clone()).await;
+    assert!(matches!(
+        unconfigured.recover_and_activate(env.as_ref()).await,
+        Err(ReplError::StagedArchiveRequired { epoch: Epoch(1) })
+    ));
 
     let mutation_env = Arc::clone(&env);
     let committed = tokio::spawn(async move {

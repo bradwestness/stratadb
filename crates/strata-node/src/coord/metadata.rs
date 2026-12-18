@@ -58,6 +58,27 @@ pub struct SealedRecoveryAnchor {
     pub digest: [u8; 32],
 }
 
+/// Durability required for the A5 positions published by an activated epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum A5ArchiveMode {
+    /// A synchronous legacy A5 copy.
+    #[default]
+    Legacy,
+    /// A staged shared segment receipt and a synchronous legacy A5 copy.
+    Staged,
+}
+
+impl A5ArchiveMode {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde skip predicates borrow the field"
+    )]
+    const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+}
+
 /// Structured history record for one epoch in [`super::PartitionHead::owner_history`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerHistoryEntry {
@@ -70,6 +91,8 @@ pub struct OwnerHistoryEntry {
     /// For an activated A5 owner, the highest uploaded position published before acknowledgement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_position: Option<LogPosition>,
+    #[serde(default, skip_serializing_if = "A5ArchiveMode::is_legacy")]
+    pub a5_archive_mode: A5ArchiveMode,
     /// The head advanced past this epoch while it was still unactivated.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub abandoned: bool,
@@ -94,6 +117,7 @@ impl OwnerHistoryEntry {
             && proposed.first_position.is_some()
             && (self.last_position == proposed.last_position
                 || (degraded && proposed.last_position == proposed.first_position))
+            && (proposed.a5_archive_mode == A5ArchiveMode::Legacy || degraded)
             && self.abandoned == proposed.abandoned
             && (self.node_epoch == proposed.node_epoch || proposed.node_epoch != 0)
     }
@@ -125,6 +149,7 @@ impl OwnerHistoryEntry {
             node_epoch: 0,
             first_position: None,
             last_position: None,
+            a5_archive_mode: A5ArchiveMode::Legacy,
             abandoned: false,
         }
     }
@@ -142,6 +167,7 @@ impl OwnerHistoryEntry {
             node_epoch,
             first_position: None,
             last_position: None,
+            a5_archive_mode: A5ArchiveMode::Legacy,
             abandoned: false,
         }
     }
@@ -158,6 +184,15 @@ impl OwnerHistoryEntry {
         if self.abandoned && (self.first_position.is_some() || self.last_position.is_some()) {
             return Err(CoordError::Codec(
                 "abandoned owner history cannot record log positions".into(),
+            ));
+        }
+        if self.a5_archive_mode == A5ArchiveMode::Staged
+            && (self.node_epoch == 0
+                || self.first_position.is_none()
+                || self.last_position.is_none())
+        {
+            return Err(CoordError::Codec(
+                "staged A5 history requires a boot-stamped activation and watermark".into(),
             ));
         }
         if self.first_position == Some(LogPosition(0)) {
