@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde::Deserialize;
 use strata_substrate::{
-    Env, Epoch, LogEntry, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError,
+    Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, MonoTime, ObjectPath, ObjectStore, PutMode,
+    StoreError,
 };
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
@@ -92,6 +93,26 @@ impl RetiredUploadLimit {
 }
 
 impl PartitionOwner {
+    /// Returns the most recent A5 head update attempt, including
+    /// an attempt whose result has yet to be reconciled after cancellation.
+    #[must_use]
+    pub fn a5_attempt(&self) -> Option<(LogPosition, MonoTime)> {
+        self.a5_attempt
+            .map(|(point, started)| (point.position, started))
+    }
+
+    pub(super) fn record_a5_attempt<E: Env>(&mut self, env: &E, position: LogPosition) {
+        let point = LogPoint {
+            epoch: self.head.epoch,
+            position,
+        };
+        // A conditional write can finish after its waiter is dropped. Keep the
+        // first attempt's timestamp when recovery retries the same prefix.
+        if self.a5_attempt.is_none_or(|(attempt, _)| attempt != point) {
+            self.a5_attempt = Some((point, env.clock().now()));
+        }
+    }
+
     /// Publishes the uploaded prefix under the same head version that a takeover
     /// must supersede. A claimant using an earlier scan must lose its CAS.
     pub(super) async fn upload_and_acknowledge_degraded<E: Env>(
@@ -100,6 +121,9 @@ impl PartitionOwner {
         position: LogPosition,
     ) -> Result<(), ReplError> {
         self.upload_and_verify_degraded(env, position).await?;
+        if self.head.acknowledged_a5_position() != Some(position) {
+            self.record_a5_attempt(env, position);
+        }
         let generation = self.head.generation;
         let incarnation = self.head.owner_node_epoch;
         self.cas_same_epoch_head_update(

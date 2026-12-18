@@ -78,7 +78,6 @@ fn rf2_node_config(
         },
         network: NetworkConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
-            advertise_addr: None,
             peers,
             partition_id: "p0".to_owned(),
             namespace: "default".to_owned(),
@@ -86,6 +85,7 @@ fn rf2_node_config(
             replicas,
             initial_owner: Some(initial_owner.to_owned()),
             group_depth: Some(1),
+            ..NetworkConfig::default()
         },
     }
 }

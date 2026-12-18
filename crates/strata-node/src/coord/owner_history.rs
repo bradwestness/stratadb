@@ -4,7 +4,9 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError};
+use strata_substrate::{
+    Epoch, LogPoint, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError,
+};
 
 use crate::repl::crc32c;
 
@@ -219,6 +221,88 @@ pub async fn load_owner_history_entry<S: ObjectStore>(
     Ok(None)
 }
 
+impl PartitionHead {
+    /// Determines whether a retained mutation could have committed through A5.
+    ///
+    /// Missing provenance is treated as possible A5.
+    /// Returns `None` when the mutation predates the inline history and its
+    /// provenance may depend on checkpointed epochs.
+    #[must_use]
+    pub fn inline_a5_commit(&self, point: LogPoint) -> Option<bool> {
+        if self.history_checkpoint.is_some()
+            && self
+                .owner_history
+                .first_key_value()
+                .is_none_or(|(&epoch, _)| point.epoch.0 < epoch)
+        {
+            return None;
+        }
+        let mut evidence = A5Evidence::default();
+        evidence.visit(self, self.owner_history.values().rev(), point);
+        Some(evidence.requires_archive())
+    }
+}
+
+/// Determines whether a retained mutation could have committed through A5,
+/// including its first covering successor activation in checkpointed history.
+pub async fn load_a5_commit<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+    point: LogPoint,
+) -> Result<bool, CoordError> {
+    if let Some(covered) = head.inline_a5_commit(point) {
+        return Ok(covered);
+    }
+    let mut history = OwnerHistoryCursor::new(head)?;
+    let mut evidence = A5Evidence::default();
+    evidence.visit(head, head.owner_history.values().rev(), point);
+    while let Some(entries) = history.read_through(store, head, point.epoch).await? {
+        evidence.visit(head, entries.iter().rev(), point);
+    }
+    Ok(evidence.requires_archive())
+}
+
+#[derive(Default)]
+struct A5Evidence {
+    origin_excludes_a5: bool,
+    successor_may_use_a5: bool,
+}
+
+impl A5Evidence {
+    fn visit<'a>(
+        &mut self,
+        head: &PartitionHead,
+        newest_first: impl Iterator<Item = &'a OwnerHistoryEntry>,
+        point: LogPoint,
+    ) {
+        for entry in newest_first {
+            if entry.partition_epoch <= point.epoch {
+                // A missing watermark does not distinguish a replicated epoch
+                // from a degraded epoch written by a pre-watermark owner.
+                self.origin_excludes_a5 = entry.partition_epoch == point.epoch
+                    && (entry.is_abandoned()
+                        || entry
+                            .first_position
+                            .and(entry.last_position)
+                            .is_some_and(|end| point.position > end));
+                break;
+            }
+            if !entry.is_abandoned()
+                && entry
+                    .first_position
+                    .is_none_or(|barrier| point.position < barrier)
+            {
+                // The earliest covering activation could have committed a predecessor tail.
+                self.successor_may_use_a5 = entry.partition_epoch != head.epoch || head.degraded;
+            }
+        }
+    }
+
+    fn requires_archive(&self) -> bool {
+        !self.origin_excludes_a5 || self.successor_may_use_a5
+    }
+}
+
 /// Finds the highest retained incarnation for a node, including evicted entries.
 pub(super) async fn max_owner_incarnation<S: ObjectStore>(
     store: &S,
@@ -382,3 +466,6 @@ async fn create_checkpoint<S: ObjectStore>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

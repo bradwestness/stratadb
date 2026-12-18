@@ -101,6 +101,9 @@ pub struct NetworkConfig {
     /// Optional tuple prefix depth defining atomic transaction groups for `Batch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_depth: Option<usize>,
+    /// Require a verified segment before acknowledging degraded full-profile mutations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_degraded_archive: bool,
 }
 
 impl Default for NetworkConfig {
@@ -115,6 +118,7 @@ impl Default for NetworkConfig {
             replicas: BTreeSet::new(),
             initial_owner: None,
             group_depth: None,
+            require_degraded_archive: false,
         }
     }
 }

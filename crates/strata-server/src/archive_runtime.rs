@@ -35,7 +35,9 @@ const FLUSH_TICK: Duration = Duration::from_millis(100);
 const READ_ENTRIES: usize = 32;
 const MAX_PENDING_RECEIPTS: usize = 4096;
 
-fn advisory_filesystem_store(store: &ConfiguredObjectStore) -> Option<ConfiguredObjectStore> {
+pub(crate) fn advisory_filesystem_store(
+    store: &ConfiguredObjectStore,
+) -> Option<ConfiguredObjectStore> {
     match store {
         ConfiguredObjectStore::Filesystem(store) => Some(ConfiguredObjectStore::Filesystem(
             store.with_advisory_reads(),

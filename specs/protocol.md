@@ -57,6 +57,8 @@ When shrunk to RF 1, the lone survivor achieves `RPO 0` by tying commit directly
 3. Once the segment `PutMode::Create` lands AND the epoch is activated, `position` commits and both `REPLICATED` and `ARCHIVED` callers are acknowledged together.
 4. If no upload succeeds for `2 s`, new writes fail fast with `UNAVAILABLE` (`NO_QUORUM`) rather than queueing unboundedly.
 
+The full-profile rollout setting `network.require_degraded_archive` adds shared segment confirmation to the synchronous legacy A5 copy. The server releases the document-store lock before waiting for the verified segment. A two-second upload timeout makes the result ambiguous and pauses new degraded writes until the required position lands. Idempotent retries already covered by a segment can still complete.
+
 ### 2.3 Linearizable Owner Reads & Eventual Reads
 
 - **`Consistency::Owner` (linearizable):**

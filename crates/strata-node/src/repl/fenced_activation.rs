@@ -52,6 +52,7 @@ impl PartitionOwner {
                 Some(node_epoch),
             )
             .map_err(ReplError::from)?;
+        self.record_a5_attempt(env, outcome.barrier);
         match snapshot
             .commit_takeover(&next)
             .await

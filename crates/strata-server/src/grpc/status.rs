@@ -47,7 +47,7 @@ fn unavailable_detail(
 pub(crate) fn archive_backpressure() -> Status {
     status_with_detail(
         Code::ResourceExhausted,
-        "too many ARCHIVED mutations in flight for this partition",
+        "too many mutations awaiting archive confirmation for this partition",
         "BACKPRESSURE",
         Some(v1::error_detail::Detail::RetryAfter(v1::RetryAfter {
             delay_ms: 100,
@@ -62,6 +62,15 @@ pub(crate) fn archive_timeout() -> Status {
         "mutation committed but archive acknowledgement timed out",
         "ARCHIVE_TIMEOUT",
         None,
+    )
+}
+
+pub(crate) fn degraded_archive_unavailable() -> Status {
+    status_with_detail(
+        Code::Unavailable,
+        "write cannot confirm durable archive coverage",
+        "NO_QUORUM",
+        Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
     )
 }
 
