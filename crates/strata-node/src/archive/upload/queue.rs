@@ -8,7 +8,7 @@ use bytes::Bytes;
 use strata_substrate::Epoch;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 
-use super::{UploadError, UploadedSegment, UploaderConfig};
+use super::{ResumedUpload, UploadError, UploadedSegment, UploaderConfig};
 use crate::archive::{ArchiveError, ArchivePartition, run::checked_frame_header};
 use crate::repl::{MAX_LOG_RECORD_BYTES, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader};
 
@@ -91,6 +91,7 @@ pub struct UploadHandle {
     pub(super) state: Arc<Mutex<AdmissionState>>,
     pub(super) config: Arc<UploaderConfig>,
     pub(super) partition: Option<ArchivePartition>,
+    pub(super) resumed: Option<Arc<ResumedUpload>>,
 }
 
 impl UploadHandle {
@@ -227,7 +228,7 @@ impl UploadHandle {
 
 /// The sole producer authorized by a partition's journal claim.
 pub(crate) struct JournalUploadHandle {
-    handle: UploadHandle,
+    pub(super) handle: UploadHandle,
     partition: ArchivePartition,
 }
 
@@ -242,6 +243,10 @@ impl JournalUploadHandle {
 
     pub(crate) fn admission(&self) -> UploadAdmission {
         self.handle.admission()
+    }
+
+    pub(crate) fn resumed(&self) -> Option<&ResumedUpload> {
+        self.handle.resumed.as_deref()
     }
 
     pub(crate) async fn closed(&self) {

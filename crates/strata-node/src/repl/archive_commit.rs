@@ -1,0 +1,274 @@
+//! Synchronous staging of degraded journal entries before A5 publication.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
+use tokio::sync::Mutex;
+
+use super::degraded::{upload_degraded_range, verify_degraded_authority};
+use super::stle::journal_metadata;
+use super::{PartitionOwner, ReplError};
+use crate::coord::{CoordError, PartitionHead, RetentionClass};
+use crate::doc::{ArchiveJournal, DocError, JournalUploadError, JournalUploadQueue};
+
+const STAGED_ARCHIVE_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub(super) struct StagedArchiveScope {
+    generation: u64,
+    retention_class: RetentionClass,
+    boot: u64,
+}
+
+impl StagedArchiveScope {
+    pub(super) fn for_head<E: Env>(env: &E, head: &PartitionHead) -> Result<Self, ReplError> {
+        let boot = env
+            .local_node_epoch(&head.owner)
+            .ok_or(ReplError::ActivationIncarnation { epoch: head.epoch })?;
+        let scope = Self {
+            generation: head.generation,
+            retention_class: head.retention_class,
+            boot: boot.get(),
+        };
+        if scope.matches(head) {
+            Ok(scope)
+        } else {
+            Err(ReplError::ActivationIncarnation { epoch: head.epoch })
+        }
+    }
+
+    pub(super) fn matches(self, head: &PartitionHead) -> bool {
+        head.degraded
+            && self.generation == head.generation
+            && self.retention_class == head.retention_class
+            && (head.owner_node_epoch == self.boot || !head.activated && head.owner_node_epoch == 0)
+    }
+}
+
+impl PartitionOwner {
+    pub(super) async fn degraded_read_index<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<LogPosition, ReplError> {
+        let target = self.commit_index;
+        let result = verify_degraded_authority(env, &self.head, &self.node_id, target).await;
+        let (current, _) = self.map_fenced(result)?;
+        if self.staged_archive.is_some() && current.acknowledged_a5_position() > Some(target) {
+            self.ready = false;
+            return Err(ReplError::EpochNotActivated {
+                epoch: self.head.epoch,
+            });
+        }
+        Ok(target)
+    }
+
+    /// Requires a staged segment receipt before degraded activation and A5 commits.
+    /// Use the partition's existing journal queue in its continuously protected primary stream.
+    /// The collector and uploader must make progress independently of the partition owner.
+    /// Legacy A5 objects remain part of this commit path for restart compatibility.
+    #[must_use]
+    pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
+        self.staged_archive = Some(queue);
+        self
+    }
+
+    pub(super) fn require_staged_archive_admission(
+        &self,
+        local_tip: LogPosition,
+        entries: &[LogEntry],
+    ) -> Result<(), ReplError> {
+        if self.staged_archive.is_none() {
+            return Ok(());
+        }
+        if self.head.degraded && local_tip > self.commit_index {
+            return Err(ReplError::QuorumFailed {
+                position: local_tip,
+                reason: "staged archive prefix requires reconciliation before the next append"
+                    .into(),
+            });
+        }
+        // Check the journal metadata before persisting data, including at RF 2
+        // where a later shrink can stage these same entries.
+        for entry in entries {
+            journal_metadata(entry).map_err(|err| {
+                ReplError::InvalidRequest(format!(
+                    "mutation at position {} cannot be archived: {err}",
+                    entry.position.0
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Publishes the uploaded prefix under the same head version that a takeover
+    /// must supersede. A claimant using an earlier scan must lose its CAS.
+    pub(super) async fn upload_and_acknowledge_degraded<E: Env>(
+        &mut self,
+        env: &E,
+        position: LogPosition,
+    ) -> Result<(), ReplError> {
+        let generation = self.head.generation;
+        let incarnation = self.head.owner_node_epoch;
+        let stage_scope = {
+            let upload = self.upload_and_verify_degraded(env, position).await?;
+            if let Some(scope) = upload.stage_scope {
+                self.head = upload.head;
+                self.head_token = upload.token;
+                if !scope.matches(&self.head) {
+                    self.ready = false;
+                    return Err(CoordError::InvalidTransition(
+                        "A5 acknowledgement belongs to a different staged archive stream".into(),
+                    )
+                    .into());
+                }
+            }
+            upload.stage_scope
+        };
+        if self.head.acknowledged_a5_position() < Some(position) {
+            self.record_a5_attempt(env, position);
+        }
+        self.cas_same_epoch_head_update(
+            env,
+            |head| {
+                head.generation == generation
+                    && head.owner_node_epoch == incarnation
+                    && stage_scope.is_none_or(|scope| scope.matches(head))
+                    && head.acknowledged_a5_position() >= Some(position)
+            },
+            |head, nonce| {
+                if head.generation != generation || head.owner_node_epoch != incarnation {
+                    return Err(CoordError::InvalidTransition(
+                        "A5 acknowledgement belongs to a different owner incarnation".into(),
+                    ));
+                }
+                if stage_scope.is_some_and(|scope| !scope.matches(head)) {
+                    return Err(CoordError::InvalidTransition(
+                        "A5 acknowledgement belongs to a different staged archive stream".into(),
+                    ));
+                }
+                head.next_acknowledge_a5(nonce, position)
+            },
+        )
+        .await?;
+        if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(position) {
+            self.ready = false;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn upload_and_verify_degraded<E: Env>(
+        &mut self,
+        env: &E,
+        target_pos: LogPosition,
+    ) -> Result<VerifiedDegradedUpload, ReplError> {
+        let stage_scope = if let Some(queue) = &self.staged_archive {
+            let staged = Box::pin(self.verify_staged_archive(env, queue, target_pos)).await;
+            Some(self.map_fenced(staged)?)
+        } else {
+            None
+        };
+        let upload_res = upload_degraded_range(
+            env,
+            &self.head.partition_id,
+            self.head.epoch,
+            &self.local_replica,
+            &mut self.degraded_uploaded_pos,
+            target_pos,
+        )
+        .await;
+        self.map_fenced(upload_res)?;
+        if stage_scope.is_some() {
+            let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+            self.check_local_not_fenced(log).await?;
+        }
+        let post = verify_degraded_authority(env, &self.head, &self.node_id, target_pos).await;
+        let (head, token) = self.map_fenced(post)?;
+        Ok(VerifiedDegradedUpload {
+            stage_scope,
+            head,
+            token,
+        })
+    }
+
+    pub(super) async fn stage_activation<E: Env>(
+        &mut self,
+        env: &E,
+        barrier: LogPosition,
+    ) -> Result<Option<StagedArchiveScope>, ReplError> {
+        if !self.head.degraded {
+            return Ok(None);
+        }
+        let upload = self.upload_and_verify_degraded(env, barrier).await?;
+        if barrier.0 > self.commit_index.0.saturating_add(1) {
+            self.record_a5_attempt(env, barrier);
+        }
+        Ok(upload.stage_scope)
+    }
+
+    async fn verify_staged_archive<E: Env>(
+        &self,
+        env: &E,
+        queue: &Mutex<JournalUploadQueue>,
+        target_pos: LogPosition,
+    ) -> Result<StagedArchiveScope, ReplError> {
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let scope = StagedArchiveScope::for_head(env, &self.head)?;
+        // Activation publishes the boot stamp along with the new barrier for an initial claim.
+        let mut head = self.head.clone();
+        head.owner_node_epoch = scope.boot;
+        let barrier = if head.activated {
+            head.owner_history
+                .get(&head.epoch.0)
+                .and_then(|entry| entry.first_position)
+                .ok_or(ReplError::EpochNotActivated { epoch: head.epoch })?
+        } else {
+            target_pos
+        };
+        let target = LogPoint {
+            epoch: head.epoch,
+            position: target_pos,
+        };
+        let source = ArchiveJournal::staged(&head, barrier, target)
+            .map_err(|err| map_archive_failure(target_pos, err.into()))?;
+        let upload = async {
+            let mut queue = queue.lock().await;
+            if queue
+                .verify_resumed_staged(log, &self.local_replica, &head, barrier, &source)
+                .await?
+            {
+                return Ok(());
+            }
+            let waiter = queue
+                .queue_staged(log, &self.local_replica, &source)
+                .await?;
+            drop(queue);
+            waiter.wait().await?;
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            () = env.clock().sleep(STAGED_ARCHIVE_BUDGET) => Err(ReplError::QuorumFailed {
+                position: target_pos,
+                reason: "staged archive did not land within two seconds".into(),
+            }),
+            result = upload => result.map(|()| scope).map_err(|err| map_archive_failure(target_pos, err)),
+        }
+    }
+}
+
+pub(super) struct VerifiedDegradedUpload {
+    pub(super) stage_scope: Option<StagedArchiveScope>,
+    pub(super) head: PartitionHead,
+    pub(super) token: strata_substrate::VersionToken,
+}
+
+fn map_archive_failure(position: LogPosition, error: JournalUploadError) -> ReplError {
+    match error {
+        JournalUploadError::Journal(DocError::Repl(err)) => err,
+        err => ReplError::QuorumFailed {
+            position,
+            reason: format!("staged archive confirmation failed: {err}"),
+        },
+    }
+}

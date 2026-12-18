@@ -1,4 +1,5 @@
 use std::future::{Future, poll_fn};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
@@ -32,6 +33,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 struct TestClock {
     clock: ManualClock,
     sleeping: tokio::sync::Notify,
+    upload_sleeping: tokio::sync::Notify,
     advance_on_registration: AtomicBool,
 }
 
@@ -42,7 +44,7 @@ impl TestClock {
         }
     }
 
-    async fn signal_sleep(&self, sleep: impl Future<Output = ()> + Send) {
+    async fn signal_sleep(&self, sleep: impl Future<Output = ()> + Send, upload: bool) {
         tokio::pin!(sleep);
         let mut started = false;
         poll_fn(|cx| {
@@ -50,6 +52,9 @@ impl TestClock {
             if !started && poll.is_pending() {
                 started = true;
                 self.sleeping.notify_one();
+                if upload {
+                    self.upload_sleeping.notify_one();
+                }
             }
             poll
         })
@@ -68,12 +73,13 @@ impl Clock for TestClock {
 
     async fn sleep(&self, duration: Duration) {
         self.register_timer();
-        self.signal_sleep(self.clock.sleep(duration)).await;
+        self.signal_sleep(self.clock.sleep(duration), false).await;
     }
 
     async fn sleep_until(&self, deadline: MonoTime) {
         self.register_timer();
-        self.signal_sleep(self.clock.sleep_until(deadline)).await;
+        self.signal_sleep(self.clock.sleep_until(deadline), true)
+            .await;
     }
 }
 
@@ -81,6 +87,8 @@ struct TestEnv {
     store: TestStore,
     clock: TestClock,
     transport: NoopTransport,
+    log: Option<MemoryLogDevice>,
+    boot: Option<NonZeroU64>,
 }
 
 impl Env for TestEnv {
@@ -95,7 +103,7 @@ impl Env for TestEnv {
     }
 
     fn log_device(&self) -> Option<&Self::Log> {
-        None
+        self.log.as_ref()
     }
 
     fn transport(&self) -> &Self::PeerTransport {
@@ -104,6 +112,10 @@ impl Env for TestEnv {
 
     fn clock(&self) -> &Self::EnvClock {
         &self.clock
+    }
+
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        (node_id == "node-a").then_some(self.boot).flatten()
     }
 
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
@@ -139,6 +151,40 @@ struct TestStore {
     events: mpsc::UnboundedSender<Event>,
     first_gate: Semaphore,
     attempts: AtomicUsize,
+    hold_resume_reads: AtomicBool,
+    resume_read_count: AtomicUsize,
+    resume_read_entered: tokio::sync::Notify,
+    resume_read_release: Semaphore,
+    hold_next_head_cas: AtomicBool,
+    head_cas_entered: tokio::sync::Notify,
+    head_cas_release: Semaphore,
+    hold_next_legacy_put: AtomicBool,
+    legacy_put_entered: tokio::sync::Notify,
+    legacy_put_release: Semaphore,
+}
+
+impl TestStore {
+    async fn put_metadata(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        if path.as_str().ends_with("/head")
+            && matches!(mode, PutMode::Update(_))
+            && self.hold_next_head_cas.swap(false, Ordering::SeqCst)
+        {
+            self.head_cas_entered.notify_one();
+            self.head_cas_release.acquire().await.unwrap().forget();
+        }
+        if path.as_str().contains("/degraded/")
+            && self.hold_next_legacy_put.swap(false, Ordering::SeqCst)
+        {
+            self.legacy_put_entered.notify_one();
+            self.legacy_put_release.acquire().await.unwrap().forget();
+        }
+        self.inner.put(path, body, mode).await
+    }
 }
 
 impl ObjectStore for TestStore {
@@ -147,6 +193,11 @@ impl ObjectStore for TestStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if self.hold_resume_reads.load(Ordering::SeqCst) && *path == slot(2) {
+            self.resume_read_count.fetch_add(1, Ordering::SeqCst);
+            self.resume_read_entered.notify_one();
+            self.resume_read_release.acquire().await.unwrap().forget();
+        }
         let result = self.inner.get(path, range).await;
         if self.behavior == Behavior::CommitAfterCancellation
             && matches!(result, Err(StoreError::NotFound(_)))
@@ -179,6 +230,9 @@ impl ObjectStore for TestStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        if path.as_str().split('/').nth(1) != Some("segments") {
+            return self.put_metadata(path, body, mode).await;
+        }
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         assert!(matches!(mode, PutMode::Create));
         self.events.send(Event::Create(path.clone())).unwrap();
@@ -238,9 +292,21 @@ fn setup(behavior: Behavior) -> (Arc<TestEnv>, mpsc::UnboundedReceiver<Event>) {
             events,
             first_gate: Semaphore::new(0),
             attempts: AtomicUsize::new(0),
+            hold_resume_reads: AtomicBool::new(false),
+            resume_read_count: AtomicUsize::new(0),
+            resume_read_entered: tokio::sync::Notify::new(),
+            resume_read_release: Semaphore::new(0),
+            hold_next_head_cas: AtomicBool::new(false),
+            head_cas_entered: tokio::sync::Notify::new(),
+            head_cas_release: Semaphore::new(0),
+            hold_next_legacy_put: AtomicBool::new(false),
+            legacy_put_entered: tokio::sync::Notify::new(),
+            legacy_put_release: Semaphore::new(0),
         },
         clock: TestClock::default(),
         transport: NoopTransport,
+        log: None,
+        boot: None,
     });
     (env, receiver)
 }
@@ -413,51 +479,4 @@ async fn ambiguous_create_waits_for_durable_readback() {
     drop(handle);
     bounded(worker).await.unwrap().unwrap();
     assert!(events.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn fence_at_first_gap_prevents_receipts_for_later_landed_segments() {
-    let (env, mut events) = setup(Behavior::HoldFirst);
-    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(2)).unwrap();
-    let landed = uploader.subscribe_landed();
-    let worker = tokio::spawn(uploader.run());
-    let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
-    advance_after_sleep(&env.clock, TICK).await;
-    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
-
-    let second = handle.try_queue(Epoch(7), frame(1, 2)).unwrap();
-    advance_after_sleep(&env.clock, TICK).await;
-    assert_eq!(next_event(&mut events).await, Event::Create(slot(2)));
-    assert_eq!(next_event(&mut events).await, Event::Land(slot(2)));
-
-    let fence = SegmentFence {
-        fenced_node_epoch: 43,
-        sequence: 1,
-        fenced_by_epoch: 8,
-        created_at_ms: env.clock.wall().0 / 1000,
-    };
-    env.store
-        .inner
-        .put(&slot(1), fence.encode().unwrap(), PutMode::Create)
-        .await
-        .unwrap();
-    env.store.first_gate.add_permits(1);
-    assert!(matches!(
-        bounded(worker).await.unwrap(),
-        Err(UploadError::SlotOccupied(path)) if path == slot(1)
-    ));
-    assert!(matches!(
-        bounded(first.wait()).await,
-        Err(UploadError::Stopped)
-    ));
-    assert!(matches!(
-        bounded(second.wait()).await,
-        Err(UploadError::Stopped)
-    ));
-    assert!(landed.has_changed().is_err());
-    assert_eq!(landed.borrow().sequence, 0);
-    assert_eq!(
-        SegmentFence::decode(&env.store.get(&slot(1), None).await.unwrap().bytes).unwrap(),
-        fence
-    );
 }

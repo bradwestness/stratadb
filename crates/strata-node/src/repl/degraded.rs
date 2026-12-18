@@ -8,7 +8,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use strata_substrate::{
     Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, MonoTime, ObjectPath, ObjectStore, PutMode,
-    StoreError,
+    StoreError, VersionToken,
 };
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
@@ -155,39 +155,6 @@ impl PartitionOwner {
             self.a5_attempt = Some((point, env.clock().now()));
         }
     }
-
-    /// Publishes the uploaded prefix under the same head version that a takeover
-    /// must supersede. A claimant using an earlier scan must lose its CAS.
-    pub(super) async fn upload_and_acknowledge_degraded<E: Env>(
-        &mut self,
-        env: &E,
-        position: LogPosition,
-    ) -> Result<(), ReplError> {
-        self.upload_and_verify_degraded(env, position).await?;
-        if self.head.acknowledged_a5_position() != Some(position) {
-            self.record_a5_attempt(env, position);
-        }
-        let generation = self.head.generation;
-        let incarnation = self.head.owner_node_epoch;
-        self.cas_same_epoch_head_update(
-            env,
-            |head| {
-                head.generation == generation
-                    && head.owner_node_epoch == incarnation
-                    && head.acknowledged_a5_position() == Some(position)
-            },
-            |head, nonce| {
-                if head.generation != generation || head.owner_node_epoch != incarnation {
-                    return Err(CoordError::InvalidTransition(
-                        "A5 acknowledgement belongs to a different owner incarnation".into(),
-                    ));
-                }
-                head.next_acknowledge_a5(nonce, position)
-            },
-        )
-        .await?;
-        Ok(())
-    }
 }
 
 #[derive(Deserialize)]
@@ -220,9 +187,9 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
     head: &PartitionHead,
     node_id: &str,
     target_pos: LogPosition,
-) -> Result<(), ReplError> {
+) -> Result<(PartitionHead, VersionToken), ReplError> {
     let store = env.primary_store();
-    let (current, _) = match load_head(store, &head.partition_id).await {
+    let (current, token) = match load_head(store, &head.partition_id).await {
         Ok(loaded) => loaded,
         Err(CoordError::Store(err)) => {
             return Err(ReplError::QuorumFailed {
@@ -282,7 +249,7 @@ pub(crate) async fn verify_degraded_authority<E: Env>(
             });
         }
     }
-    Ok(())
+    Ok((current, token))
 }
 
 /// Uploads all contiguous local entries in `(uploaded_pos + 1)..=target_pos` to object

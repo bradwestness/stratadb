@@ -14,6 +14,10 @@ use crate::archive::{
 };
 use crate::repl::ReplicaState;
 
+mod resumed;
+use resumed::ResumedVerification;
+pub(crate) use resumed::{ResumeRequest, ResumedCoverage};
+
 /// Errors while preparing, queueing, or confirming a journal prefix.
 #[derive(Debug, Error)]
 pub enum JournalUploadError {
@@ -35,6 +39,10 @@ pub enum JournalUploadError {
     MissingStagedTarget,
     #[error("staged target {0:?} falls in the preceding archive prefix")]
     BeforeStream(LogPoint),
+    #[error("journal cursor {0:?} lacks verified archive coverage")]
+    UnverifiedStart(LogPoint),
+    #[error("resumed archive frame at {0:?} disagrees with the local staged journal prefix")]
+    ResumedFrameMismatch(LogPosition),
     #[error("staged journal upload stopped before reaching {0:?}")]
     TargetNotQueued(LogPoint),
 }
@@ -171,14 +179,17 @@ pub struct JournalUploadQueue {
     start: LogPoint,
     queued: LogPoint,
     staged: Option<StagedCoverage>,
+    resumed: ResumedVerification,
     receipts: mpsc::Sender<PendingJournalReceipt>,
     landed: watch::Receiver<Option<LandedPoint>>,
 }
 
 impl JournalUploadQueue {
-    /// Starts after a verified archive point. This queue only confirms new uploads on its stream.
+    /// Starts after a verified archive point.
     /// A partition that has accepted raw uploads cannot open a journal cursor.
     /// The cursor reserves its partition for the uploader's lifetime.
+    /// On a resumed stream with existing slots, the owner must verify the landed
+    /// journal prefix through staged recovery before this queue can submit frames.
     pub fn new(
         handle: UploadHandle,
         partition: ArchivePartition,
@@ -201,6 +212,7 @@ impl JournalUploadQueue {
                 start: after,
                 queued: after,
                 staged: None,
+                resumed: ResumedVerification::default(),
                 receipts,
                 landed,
             },
@@ -218,6 +230,19 @@ impl JournalUploadQueue {
         self.queued
     }
 
+    fn verify_staged_start(&self, journal: &ArchiveJournal<'_>) -> Result<(), JournalUploadError> {
+        if !journal.matches_uploader(&self.handle) {
+            return Err(JournalUploadError::StreamMismatch);
+        }
+        if self.receipts.is_closed() || !self.handle.admission().is_open() {
+            return Err(UploadError::Stopped.into());
+        }
+        if self.start.epoch == journal.upload_epoch() && self.handle.resumed().is_none() {
+            return Err(JournalUploadError::UnverifiedStart(self.start));
+        }
+        Ok(())
+    }
+
     /// Observes whether the shared uploader admits work.
     #[must_use]
     pub fn admission(&self) -> UploadAdmission {
@@ -226,6 +251,7 @@ impl JournalUploadQueue {
 
     /// Reads and submits at most one bounded journal batch. Cancelling during backpressure
     /// preserves the cursor and receipts for frames already submitted.
+    /// Returns [`JournalUploadError::UnverifiedStart`] while resumed coverage is unverified.
     pub async fn queue_batch<L: LogDevice>(
         &mut self,
         log: &L,
@@ -237,6 +263,9 @@ impl JournalUploadQueue {
         }
         if self.receipts.is_closed() {
             return Err(UploadError::Stopped.into());
+        }
+        if self.handle.resumed().is_some() && !self.resumed.ready_for_submission() {
+            return Err(JournalUploadError::UnverifiedStart(self.queued));
         }
         let (after, staged) = match self.staged {
             Some(coverage) => coverage.resume(self.queued, journal)?,
@@ -304,7 +333,7 @@ impl JournalUploadQueue {
         let target = journal
             .staged_target()
             .ok_or(JournalUploadError::MissingStagedTarget)?;
-        if target.position <= self.start.position {
+        if target.position <= self.start.position && !self.resumed.initialized() {
             return Err(JournalUploadError::BeforeStream(target));
         }
         // Check the current journal even if the target was previously queued.

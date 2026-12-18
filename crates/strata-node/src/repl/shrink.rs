@@ -203,15 +203,12 @@ impl PartitionOwner {
     ) -> Result<LogPosition, ReplError> {
         policy.validate()?;
         self.require_ready_not_fenced(env).await?;
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-
-        let target = self.commit_index;
         if self.head.degraded {
-            let res = verify_degraded_authority(env, &self.head, &self.node_id, target).await;
-            self.map_fenced(res)?;
-            return Ok(target);
+            return self.degraded_read_index(env).await;
         }
 
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let target = self.commit_index;
         let peers = self.peer_ids();
         match self
             .confirm_read_index_until_ack_or_timeout(env, log, &peers, target, policy)

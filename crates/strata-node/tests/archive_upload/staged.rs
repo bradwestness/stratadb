@@ -17,6 +17,8 @@ use strata_substrate::{LogDevice, LogEntry, LogPoint, ReplicaMeta};
 
 use super::*;
 
+#[path = "staged/owner.rs"]
+mod owner;
 #[path = "staged/queue.rs"]
 mod queue;
 

@@ -256,6 +256,11 @@ impl PartitionHead {
                 "A5 acknowledgement requires an activated full-profile RF-1 owner".into(),
             ));
         }
+        if self.acknowledged_a5_position() > Some(position) {
+            return Err(CoordError::InvalidTransition(
+                "A5 acknowledgement cannot lower the published watermark".into(),
+            ));
+        }
         let mut next = self.clone();
         next.revision = next_revision(self.revision)?;
         next.write_nonce = write_nonce;

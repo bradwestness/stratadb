@@ -11,6 +11,7 @@ use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_
 use super::head::{ArchiveFenceRef, PartitionHead, archive_fence_path, head_path};
 use super::head_retirement::HeadRecord;
 use super::owner_history::checkpoint_evicted_history;
+use super::{PartitionState, TierProfile};
 
 /// Result of a conditional CAS update on a partition head record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +195,13 @@ fn validate_pending_archive_watermark(
     current: &PartitionHead,
     next: &PartitionHead,
 ) -> Result<(), CoordError> {
+    if continues_a5_epoch(current, next)
+        && current.acknowledged_a5_position() > next.acknowledged_a5_position()
+    {
+        return Err(CoordError::InvalidTransition(
+            "same-epoch transition cannot lower the published A5 watermark".into(),
+        ));
+    }
     if !current.activated && next.activated && current.pending_archive_next_seq() > 1 {
         let barrier = next
             .owner_history
@@ -220,6 +228,13 @@ fn validate_pending_archive_watermark(
         ));
     }
     Ok(())
+}
+
+fn continues_a5_epoch(current: &PartitionHead, next: &PartitionHead) -> bool {
+    current.epoch == next.epoch
+        && next.state == PartitionState::Active
+        && next.tier_profile == TierProfile::Full
+        && next.degraded
 }
 
 pub(super) struct PreparedHeadUpdate {
