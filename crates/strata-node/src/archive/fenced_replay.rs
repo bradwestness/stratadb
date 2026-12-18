@@ -11,9 +11,9 @@ use super::{
     ArchiveError, ArchiveFenceCursor, ArchiveIncarnation, ArchivePartition, ArchiveReadError,
     ArchiveReader, CatalogReplay, ReplayError, ReplayStep, segment_path_in,
 };
+use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::{
-    CoordError, HeadCasOutcome, OwnerHistoryEntry, PartitionHead, RetentionClass, cas_update_head,
-    load_head,
+    CoordError, HeadCasOutcome, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
 };
 
 /// One step through a sealed archive stream.
@@ -91,12 +91,22 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         &self,
         successor: &PartitionHead,
     ) -> Result<HeadCasOutcome, CoordError> {
+        self.commit_takeover_checked(successor, async || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn commit_takeover_checked<R: From<CoordError>>(
+        &self,
+        successor: &PartitionHead,
+        before_submit: impl AsyncFnOnce() -> Result<(), R>,
+    ) -> Result<HeadCasOutcome, R> {
         if successor.partition_id != self.head.partition_id {
             return Err(CoordError::InvalidTransition(
                 "takeover successor must belong to the selected partition".into(),
-            ));
+            )
+            .into());
         }
-        cas_update_head(self.store, &self.token, successor).await
+        cas_update_head_checked(self.store, &self.token, successor, before_submit).await
     }
 
     fn verify_head(&self, generation: u64, token: &VersionToken) -> Result<(), FencedReplayError> {

@@ -39,6 +39,8 @@ pub enum TakeoverPreparationError {
     AmbiguousRetentionClass(Epoch),
     #[error("protection proof belongs to a different store than the takeover snapshot")]
     ProtectionStoreMismatch,
+    #[error("archive replay requires retiring the staged successor boot {0:?}")]
+    StagedSuccessorStream(ArchiveIncarnation),
     #[error("archive takeover preparation has not finished")]
     Incomplete,
     #[error(transparent)]
@@ -63,6 +65,7 @@ pub struct ArchiveTakeoverPreparation<'a, S> {
     target_epoch: Epoch,
     created_at_ms: u64,
     phase: PreparationPhase,
+    staged_successor: Option<ArchiveIncarnation>,
 }
 
 enum PreparationPhase {
@@ -103,7 +106,12 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             target_epoch,
             created_at_ms,
             phase: PreparationPhase::Discover,
+            staged_successor: None,
         })
+    }
+
+    pub(crate) fn preserve_staged_successor(&mut self, successor: ArchiveIncarnation) {
+        self.staged_successor = Some(successor);
     }
 
     /// Performs a bounded discovery, selection, or fence step. Selection
@@ -117,10 +125,25 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
         clock: &C,
         protection: impl FnOnce(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, S>,
     ) -> Result<ArchiveTakeoverStep, TakeoverPreparationError> {
+        self.next_with_admission(tracker, storm_guard, clock, protection, &async || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn next_with_admission<C: Clock>(
+        &mut self,
+        tracker: &mut LivenessTracker,
+        storm_guard: &mut StormGuard,
+        clock: &C,
+        protection: impl FnOnce(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, S>,
+        check_authority: &impl AsyncFn() -> Result<(), FenceError>,
+    ) -> Result<ArchiveTakeoverStep, TakeoverPreparationError> {
         match self.phase {
             PreparationPhase::Discover => self.discover(storm_guard, clock).await,
             PreparationPhase::Select { range, class } => self.select(range, class, protection),
-            PreparationPhase::Fence(index) => self.fence(index, tracker, storm_guard, clock).await,
+            PreparationPhase::Fence(index) => {
+                self.fence(index, tracker, storm_guard, clock, check_authority)
+                    .await
+            }
             PreparationPhase::Complete => Ok(ArchiveTakeoverStep::Complete),
         }
     }
@@ -212,6 +235,12 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             self.phase = PreparationPhase::Fence(0);
             return Ok(ArchiveTakeoverStep::Continue);
         };
+        // Retirement covers the entire boot, including streams in other classes.
+        if self.staged_successor.as_ref() == Some(requirement.incarnation) {
+            return Err(TakeoverPreparationError::StagedSuccessorStream(
+                requirement.incarnation.clone(),
+            ));
+        }
         let mut classes = self.classes.select(&requirement)?.into_iter();
         let class = classes
             .nth(class_index)
@@ -259,6 +288,7 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
         tracker: &mut LivenessTracker,
         storm_guard: &mut StormGuard,
         clock: &C,
+        check_authority: &impl AsyncFn() -> Result<(), FenceError>,
     ) -> Result<ArchiveTakeoverStep, TakeoverPreparationError> {
         let Some(stream) = self.fences.streams.get_mut(index) else {
             self.phase = PreparationPhase::Complete;
@@ -278,6 +308,7 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
                 tracker,
                 storm_guard,
                 clock,
+                check_authority,
             )
             .await?;
         if !matches!(step, FenceStep::Retry { .. }) {

@@ -1,5 +1,6 @@
 //! Synchronous staging of degraded journal entries before A5 publication.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,8 +8,10 @@ use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
 use tokio::sync::Mutex;
 
 use super::degraded::{upload_degraded_range, verify_authority, verify_degraded_authority};
+use super::staged_authority::StagedArchive;
 use super::stle::journal_metadata;
 use super::{PartitionOwner, ReplError};
+use crate::coord::liveness::require_current_boot;
 use crate::coord::{CoordError, PartitionHead, RetentionClass};
 use crate::doc::{ArchiveJournal, DocError, JournalUploadError, JournalUploadQueue};
 
@@ -18,18 +21,24 @@ const STAGED_ARCHIVE_BUDGET: Duration = Duration::from_secs(2);
 pub(super) struct StagedArchiveScope {
     generation: u64,
     retention_class: RetentionClass,
-    boot: u64,
+    boot: NonZeroU64,
+    check_boot: bool,
 }
 
 impl StagedArchiveScope {
-    pub(super) fn for_head<E: Env>(env: &E, head: &PartitionHead) -> Result<Self, ReplError> {
+    fn for_head<E: Env>(
+        env: &E,
+        head: &PartitionHead,
+        check_boot: bool,
+    ) -> Result<Self, ReplError> {
         let boot = env
             .local_node_epoch(&head.owner)
             .ok_or(ReplError::ActivationIncarnation { epoch: head.epoch })?;
         let scope = Self {
             generation: head.generation,
             retention_class: head.retention_class,
-            boot: boot.get(),
+            boot,
+            check_boot,
         };
         if scope.matches(head) {
             Ok(scope)
@@ -38,11 +47,28 @@ impl StagedArchiveScope {
         }
     }
 
+    pub(super) async fn verify_boot<E: Env>(
+        scope: Option<Self>,
+        env: &E,
+        node_id: &str,
+    ) -> Result<(), CoordError> {
+        if let Some(Self {
+            boot,
+            check_boot: true,
+            ..
+        }) = scope
+        {
+            require_current_boot(env.primary_store(), node_id, boot).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(self, head: &PartitionHead) -> bool {
         head.degraded
             && self.generation == head.generation
             && self.retention_class == head.retention_class
-            && (head.owner_node_epoch == self.boot || !head.activated && head.owner_node_epoch == 0)
+            && (head.owner_node_epoch == self.boot.get()
+                || !head.activated && head.owner_node_epoch == 0)
     }
 }
 
@@ -69,7 +95,7 @@ impl PartitionOwner {
     /// Legacy A5 objects remain part of this commit path for restart compatibility.
     #[must_use]
     pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
-        self.staged_archive = Some(queue);
+        self.staged_archive = Some(StagedArchive::Configured(queue));
         self
     }
 
@@ -107,7 +133,7 @@ impl PartitionOwner {
         &mut self,
         env: &E,
         position: LogPosition,
-    ) -> Result<(), ReplError> {
+    ) -> Result<Option<StagedArchiveScope>, ReplError> {
         let generation = self.head.generation;
         let incarnation = self.head.owner_node_epoch;
         let stage_scope = {
@@ -128,6 +154,7 @@ impl PartitionOwner {
         if self.head.acknowledged_a5_position() < Some(position) {
             self.record_a5_attempt(env, position);
         }
+        let node_id = self.node_id.clone();
         self.cas_same_epoch_head_update(
             env,
             |head| {
@@ -149,12 +176,13 @@ impl PartitionOwner {
                 }
                 head.next_acknowledge_a5(nonce, position)
             },
+            || StagedArchiveScope::verify_boot(stage_scope, env, &node_id),
         )
         .await?;
         if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(position) {
             self.ready = false;
         }
-        Ok(())
+        Ok(stage_scope)
     }
 
     pub(super) async fn upload_and_verify_degraded<E: Env>(
@@ -211,14 +239,14 @@ impl PartitionOwner {
     async fn verify_staged_archive<E: Env>(
         &self,
         env: &E,
-        queue: &Mutex<JournalUploadQueue>,
+        archive: &StagedArchive,
         target_pos: LogPosition,
     ) -> Result<StagedArchiveScope, ReplError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        let scope = StagedArchiveScope::for_head(env, &self.head)?;
+        let scope = StagedArchiveScope::for_head(env, &self.head, archive.requires_binding())?;
         // Activation publishes the boot stamp along with the new barrier for an initial claim.
         let mut head = self.head.clone();
-        head.owner_node_epoch = scope.boot;
+        head.owner_node_epoch = scope.boot.get();
         let barrier = if head.activated {
             head.owner_history
                 .get(&head.epoch.0)
@@ -234,7 +262,10 @@ impl PartitionOwner {
         let source = ArchiveJournal::staged(&head, barrier, target)
             .map_err(|err| map_archive_failure(target_pos, err.into()))?;
         let upload = async {
-            let mut queue = queue.lock().await;
+            let mut queue = archive.queue().lock().await;
+            if archive.requires_binding() {
+                queue.verify_takeover_stream(env, &head, &head.owner, scope.boot.get())?;
+            }
             if queue
                 .verify_resumed_staged(log, &self.local_replica, &head, barrier, &source)
                 .await?

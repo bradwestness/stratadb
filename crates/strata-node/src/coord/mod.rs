@@ -6,7 +6,7 @@ mod boot_incarnation;
 pub mod error;
 pub mod head;
 mod head_retirement;
-mod head_store;
+pub(crate) mod head_store;
 mod head_transitions;
 pub mod liveness;
 mod liveness_state;

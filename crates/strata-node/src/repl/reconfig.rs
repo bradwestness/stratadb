@@ -7,15 +7,18 @@ use std::time::Duration;
 use rand::RngCore;
 use strata_substrate::{Env, Epoch, LogPosition, StoreError};
 
+use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::{
-    CoordError, HeadCasOutcome, PartitionHead, PartitionState, TierProfile, cas_update_head,
-    load_head,
+    CoordError, HeadCasOutcome, PartitionHead, PartitionState, TierProfile, load_head,
 };
 
 use super::error::ReplError;
 use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::replica::ReplicaState;
+use super::staged_authority::{self, StagedArchive};
+
+mod recovery;
 
 /// Default peer acknowledgement timeout before automatic shrink to degraded RF 1 (`docs/design.md`).
 pub const DEFAULT_PEER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,6 +41,7 @@ const MAX_RECONFIG_CAS_ATTEMPTS: usize = 4;
 type MembershipTransition<'a> =
     dyn Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError> + Sync + 'a;
 
+#[derive(Clone, Copy)]
 enum EpochHeadTransition<'a> {
     Restart(NonZeroU64),
     Membership(&'a MembershipTransition<'a>),
@@ -217,15 +221,17 @@ impl PartitionOwner {
         self.check_local_not_fenced(log).await
     }
 
-    pub(super) async fn cas_same_epoch_head_update<E: Env, F, B>(
+    pub(super) async fn cas_same_epoch_head_update<E: Env, F, B, A>(
         &mut self,
         env: &E,
         already_satisfied: F,
         build_next: B,
+        before_submit: impl Fn() -> A,
     ) -> Result<bool, ReplError>
     where
         F: Fn(&PartitionHead) -> bool,
         B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError>,
+        A: Future<Output = Result<(), CoordError>> + Send,
     {
         for _ in 0..MAX_RECONFIG_CAS_ATTEMPTS {
             if already_satisfied(&self.head) {
@@ -233,7 +239,14 @@ impl PartitionOwner {
             }
             let nonce = env.with_rng(RngCore::next_u64);
             let proposed = build_next(&self.head, nonce)?;
-            match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
+            match cas_update_head_checked(
+                env.primary_store(),
+                &self.head_token,
+                &proposed,
+                async || before_submit().await,
+            )
+            .await
+            {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
                     self.head = head;
                     self.head_token = token;
@@ -318,86 +331,6 @@ impl PartitionOwner {
         Ok(())
     }
 
-    pub(super) async fn prepare_recovery_epoch<E: Env>(
-        &mut self,
-        env: &E,
-        log: &E::Log,
-    ) -> Result<(), ReplError> {
-        self.fence_recovery_epoch(log).await?;
-        let restart_stamp = env.local_node_epoch(&self.node_id).filter(|epoch| {
-            if self.head.activated {
-                epoch.get() != self.head.owner_node_epoch
-            } else {
-                self.head.owner_node_epoch != 0
-                    && epoch.get() > self.head.owner_node_epoch
-                    && !self.head.sealed_recovery_required
-            }
-        });
-        let Some(node_epoch) = restart_stamp else {
-            return if self.head.activated {
-                self.require_restart_barrier().await
-            } else {
-                Ok(())
-            };
-        };
-        let committed = self
-            .try_epoch_reconfig_head(env, EpochHeadTransition::Restart(node_epoch))
-            .await?;
-        if !committed {
-            return Err(CoordError::EpochConflict {
-                current: self.head.epoch,
-                current_owner: self.head.owner.clone(),
-            }
-            .into());
-        }
-        self.fence_recovery_epoch(log).await
-    }
-
-    async fn fence_recovery_epoch(
-        &mut self,
-        log: &impl strata_substrate::LogDevice,
-    ) -> Result<(), ReplError> {
-        let promised_epoch = self.local_replica.fence_epoch(log, self.head.epoch).await?;
-        if promised_epoch > self.head.epoch {
-            self.stepped_down = true;
-            return Err(ReplError::Fenced { promised_epoch });
-        }
-        Ok(())
-    }
-
-    async fn require_restart_barrier(&self) -> Result<(), ReplError> {
-        if !self
-            .local_replica
-            .has_intact_barrier_for_epoch(self.head.epoch)
-            .await
-        {
-            return Err(ReplError::InvalidRequest(format!(
-                "cannot resume already-activated epoch {} without activation barrier in log",
-                self.head.epoch.0
-            )));
-        }
-        Ok(())
-    }
-
-    async fn build_restart_head<E: Env>(
-        &self,
-        env: &E,
-        node_epoch: NonZeroU64,
-        nonce: u64,
-    ) -> Result<PartitionHead, ReplError> {
-        if !self.head.activated {
-            return Ok(self
-                .head
-                .next_restart_unactivated_owner(node_epoch, nonce)?);
-        }
-        let next = self.head.next_restart_owner(node_epoch, nonce)?;
-        self.require_restart_barrier().await?;
-        if self.head.degraded {
-            self.verify_recovery_authority(env).await?;
-        }
-        Ok(next)
-    }
-
     pub(super) async fn cas_epoch_reconfig_head<E: Env, B>(
         &mut self,
         env: &E,
@@ -458,7 +391,7 @@ impl PartitionOwner {
                 write_nonce: proposed.write_nonce,
                 was_ready,
             });
-            match cas_update_head(env.primary_store(), &self.head_token, &proposed).await {
+            match self.submit_epoch_reconfig(env, transition, &proposed).await {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
                     self.transition_to_reconfig_head(head, token);
                     return Ok(true);
@@ -475,20 +408,60 @@ impl PartitionOwner {
                         promised_epoch: current.epoch.max(self.head.epoch),
                     });
                 }
-                Err(CoordError::Store(err)) if !matches!(err, StoreError::Indeterminate(_)) => {
-                    self.pending_reconfig = None;
-                    self.ready = was_ready;
-                    return Err(CoordError::Store(err).into());
-                }
                 Err(err) => {
-                    // Ambiguous write: keep `self.ready = false` and `pending_reconfig` until
-                    // `recover_and_activate` or `shrink_to_degraded` reconciles object storage.
-                    return Err(ReplError::Coord(err));
+                    // Ambiguous writes retain pending_reconfig for head reconciliation.
+                    if self.pending_reconfig.is_none()
+                        || matches!(&err, ReplError::Coord(CoordError::Store(e))
+                            if !matches!(e, StoreError::Indeterminate(_)))
+                    {
+                        self.pending_reconfig = None;
+                        self.ready = was_ready;
+                    }
+                    return Err(err);
                 }
             }
         }
         self.pending_reconfig = None;
         self.ready = was_ready;
         Ok(false)
+    }
+
+    async fn submit_epoch_reconfig<E: Env>(
+        &mut self,
+        env: &E,
+        transition: EpochHeadTransition<'_>,
+        proposed: &PartitionHead,
+    ) -> Result<HeadCasOutcome, ReplError> {
+        let queue = self
+            .staged_archive
+            .as_ref()
+            .and_then(StagedArchive::protected_queue);
+        let pending = &mut self.pending_reconfig;
+        cas_update_head_checked(
+            env.primary_store(),
+            &self.head_token,
+            proposed,
+            async || {
+                if let (EpochHeadTransition::Restart(boot), Some(queue), true) =
+                    (transition, queue, proposed.degraded)
+                {
+                    let check = staged_authority::verify_admission(
+                        env,
+                        queue,
+                        proposed,
+                        &proposed.owner,
+                        boot,
+                        Some(proposed.epoch),
+                    )
+                    .await;
+                    if check.is_err() {
+                        *pending = None;
+                    }
+                    check?;
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 }

@@ -7,16 +7,17 @@ use strata_substrate::{Env, LogPosition};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot};
 use crate::coord::head::SealedRecoveryAnchor;
+use crate::coord::liveness::require_current_boot;
 use crate::coord::takeover::confirm_takeover_fence;
 use crate::coord::{CoordError, HeadCasOutcome};
 
-use super::degraded::verify_degraded_authority;
+use super::degraded::verify_authority;
 use super::failover::FencedTakeoverPlan;
 use super::fenced_restore::{
     FencedRestoreError, VerifiedPrefix, preflight_restore, verify_activation_uploads, write_restore,
 };
-use super::recovery_anchor;
 use super::{PartitionOwner, ReplError};
+use super::{recovery_anchor, staged_authority};
 
 impl PartitionOwner {
     pub(super) async fn activate_from_sealed_archive<E: Env>(
@@ -44,11 +45,8 @@ impl PartitionOwner {
         .await?;
         verify_activation_uploads(&snapshot, &self.local_replica, outcome.barrier).await?;
         snapshot.verify_current().await?;
-        verify_degraded_authority(env, &self.head, &self.node_id, outcome.barrier).await?;
-        let _ = self
-            .upload_and_verify_degraded(env, outcome.barrier)
+        self.upload_sealed_barrier(env, log, outcome.barrier)
             .await?;
-        self.check_local_not_fenced(log).await?;
 
         // The sealed replay was verified for this exact head. Reusing it with
         // a refreshed token could activate a different recovery plan.
@@ -62,9 +60,14 @@ impl PartitionOwner {
             .map_err(ReplError::from)?;
         self.record_a5_attempt(env, outcome.barrier);
         match snapshot
-            .commit_takeover(&next)
-            .await
-            .map_err(ReplError::from)?
+            .commit_takeover_checked(&next, async || {
+                if self.protected_staged_queue().is_some() {
+                    self.check_local_not_fenced(log).await?;
+                    require_current_boot(env.primary_store(), &self.node_id, node_epoch).await?;
+                }
+                Ok::<_, ReplError>(())
+            })
+            .await?
         {
             HeadCasOutcome::Committed { head, token } => {
                 self.head = head;
@@ -75,6 +78,23 @@ impl PartitionOwner {
         self.finish_activation(outcome.barrier, outcome.archived_through.position)
             .await;
         Ok(outcome.barrier)
+    }
+
+    async fn upload_sealed_barrier<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+        barrier: LogPosition,
+    ) -> Result<(), FencedRestoreError> {
+        verify_authority(env, &self.head, &self.node_id, barrier, self.store_check()).await?;
+        let uploaded = self.upload_and_verify_degraded(env, barrier).await?;
+        if uploaded.stage_scope.is_some()
+            && (uploaded.token != self.head_token || uploaded.head != self.head)
+        {
+            return Err(FencedReplayError::HeadChanged.into());
+        }
+        self.check_local_not_fenced(log).await?;
+        Ok(())
     }
 
     async fn prepare_sealed_restore<'a, E: Env>(
@@ -114,6 +134,7 @@ impl PartitionOwner {
             verified_prefix,
         )
         .await?;
+        self.verify_sealed_admission(env).await?;
         prefix
             .fence_checkpoint(
                 log,
@@ -134,6 +155,25 @@ impl PartitionOwner {
         Ok((snapshot, prefix))
     }
 
+    async fn verify_sealed_admission<E: Env>(&self, env: &E) -> Result<(), FencedRestoreError> {
+        if let Some(queue) = self.protected_staged_queue() {
+            let boot = env
+                .local_node_epoch(&self.node_id)
+                .filter(|boot| boot.get() == self.head.owner_node_epoch)
+                .ok_or(FencedRestoreError::BootIncarnation)?;
+            staged_authority::verify_admission(
+                env,
+                queue,
+                &self.head,
+                &self.node_id,
+                boot,
+                Some(self.head.epoch),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn pin_sealed_claim<E: Env>(
         &mut self,
         env: &E,
@@ -150,9 +190,8 @@ impl PartitionOwner {
         next.sealed_recovery_required = true;
         next.sealed_recovery_anchor = checkpoint.map(Box::new);
         match snapshot
-            .commit_takeover(&next)
-            .await
-            .map_err(ReplError::from)?
+            .commit_takeover_checked(&next, async || self.verify_sealed_admission(env).await)
+            .await?
         {
             HeadCasOutcome::Committed { head, token } => {
                 self.head = head;

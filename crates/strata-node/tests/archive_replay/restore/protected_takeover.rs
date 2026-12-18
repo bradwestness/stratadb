@@ -270,6 +270,8 @@ async fn sealed_prefix_below_the_local_witness_leaves_the_original_claim_intact(
 
 #[path = "protected_takeover/durability.rs"]
 mod durability;
+#[path = "protected_takeover/staged.rs"]
+mod staged;
 
 fn booted_env() -> RecoveryEnv {
     let mut env = RecoveryEnv::new();

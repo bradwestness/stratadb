@@ -7,9 +7,9 @@ use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken,
 };
 
+use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::{
     CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
-    cas_update_head,
 };
 
 use super::archive_commit::StagedArchiveScope;
@@ -334,7 +334,14 @@ pub(super) async fn activate_head_record<E: Env>(
             env.local_node_epoch(node_id),
         )?;
         verify_staged_activation_scope(stage_scope, &activated_head, barrier_pos)?;
-        match cas_update_head(env.primary_store(), head_token, &activated_head).await? {
+        match cas_update_head_checked(
+            env.primary_store(),
+            head_token,
+            &activated_head,
+            async || StagedArchiveScope::verify_boot(stage_scope, env, node_id).await,
+        )
+        .await?
+        {
             HeadCasOutcome::Committed {
                 head: next_head,
                 token,

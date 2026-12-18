@@ -130,7 +130,8 @@ pub async fn takeover_and_activate<E: Env>(
                 .await
                 .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))
         },
-        async |_, ()| Ok(()),
+        async |_, (), _| Ok(()),
+        async |_, _| Ok(()),
     )
     .await?;
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
@@ -272,16 +273,17 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
             checkpoint = anchor;
             Ok::<_, FencedRestoreError>(readiness.with_fence(fence))
         },
-        async |epoch, readiness: ClaimReadiness| {
+        async |head, readiness: ClaimReadiness, _| {
             readiness
                 .fence(
                     log,
                     &recovery.local_replica,
                     recovery.snapshot.head(),
-                    epoch,
+                    head.epoch,
                 )
                 .await
         },
+        async |_, _| Ok(()),
     )
     .await?;
     let local_replica = Arc::clone(&recovery.local_replica);

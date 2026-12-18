@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use strata_substrate::{Clock, Env, Epoch, ObjectStore, VersionToken};
+use strata_substrate::{Clock, Env, ObjectStore, VersionToken};
 
 use super::{
     CoordError, HeadCasOutcome, PartitionHead, PrecheckFence, StormGuard, TakeoverOutcome,
@@ -15,7 +15,8 @@ pub(super) async fn publish_claim<E: Env, R: From<CoordError>>(
     proposed: &PartitionHead,
     guard: &mut StormGuard,
     policy: &PrecheckFence<'_>,
-    fence_local: impl AsyncFnOnce(Epoch) -> Result<(), R>,
+    fence_local: impl AsyncFnOnce(&mut StormGuard) -> Result<(), R>,
+    before_submit: impl AsyncFnOnce(&mut StormGuard) -> Result<(), R>,
 ) -> Result<TakeoverOutcome, R> {
     let (store, clock) = (env.primary_store(), env.clock());
     let update = prepare_head_update(store, token, proposed)
@@ -24,10 +25,15 @@ pub(super) async fn publish_claim<E: Env, R: From<CoordError>>(
     let outcome = match update {
         ControlFlow::Break(conflict) => conflict,
         ControlFlow::Continue(update) => {
-            fence_local(proposed.epoch).await?;
+            fence_local(guard).await?;
             guard.record_takeover_attempt(clock.now());
+            let update = update
+                .resolve(store)
+                .await
+                .inspect_err(|err| record_if_store_outage(err, guard, clock))?;
+            before_submit(guard).await?;
             update
-                .commit(store)
+                .submit(store)
                 .await
                 .inspect_err(|err| record_if_store_outage(err, guard, clock))?
         }

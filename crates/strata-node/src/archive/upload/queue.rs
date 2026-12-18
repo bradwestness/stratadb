@@ -1,15 +1,17 @@
 //! Bounded producer queue and its admission state.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use strata_substrate::Epoch;
+use strata_substrate::{Env, Epoch};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 
 use super::{ResumedUpload, UploadError, UploadedSegment, UploaderConfig};
 use crate::archive::{ArchiveError, ArchivePartition, run::checked_frame_header};
+use crate::coord::RetentionClass;
 use crate::repl::{MAX_LOG_RECORD_BYTES, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader};
 
 enum SubmissionMode {
@@ -92,6 +94,7 @@ pub struct UploadHandle {
     pub(super) config: Arc<UploaderConfig>,
     pub(super) partition: Option<ArchivePartition>,
     pub(super) resumed: Option<Arc<ResumedUpload>>,
+    pub(super) worker_env: Arc<dyn Any + Send + Sync>,
 }
 
 impl UploadHandle {
@@ -233,6 +236,38 @@ pub(crate) struct JournalUploadHandle {
 }
 
 impl JournalUploadHandle {
+    pub(crate) fn uses_primary_store<E: Env>(&self, env: &E) -> bool {
+        self.handle
+            .worker_env
+            .downcast_ref::<E>()
+            .is_some_and(|worker| std::ptr::eq(worker.primary_store(), env.primary_store()))
+    }
+
+    pub(crate) fn uses_log_device<E: Env>(&self, env: &E) -> bool {
+        self.handle
+            .worker_env
+            .downcast_ref::<E>()
+            .and_then(Env::log_device)
+            .zip(env.log_device())
+            .is_some_and(|(worker, local)| std::ptr::eq(worker, local))
+    }
+
+    pub(crate) fn matches_stream(
+        &self,
+        partition: &str,
+        generation: u64,
+        retention_class: RetentionClass,
+        node_id: &str,
+        boot: u64,
+    ) -> bool {
+        let config = self.config();
+        config.generation == generation
+            && config.retention_class == retention_class
+            && config.node_id == node_id
+            && config.node_epoch == boot
+            && ArchivePartition::parse(partition).as_ref() == Some(self.partition())
+    }
+
     pub(crate) fn config(&self) -> &UploaderConfig {
         &self.handle.config
     }

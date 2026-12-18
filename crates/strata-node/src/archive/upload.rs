@@ -186,6 +186,7 @@ impl<E: Env> SegmentUploader<E> {
         let byte_budget = Arc::new(Semaphore::new(MAX_SEGMENT_BYTES));
         let admission = Arc::new(Mutex::new(AdmissionState::default()));
         let config = Arc::new(config);
+        let worker_env = Arc::clone(&env);
         let handle = UploadHandle {
             sender,
             byte_budget: Arc::clone(&byte_budget),
@@ -193,6 +194,7 @@ impl<E: Env> SegmentUploader<E> {
             config: Arc::clone(&config),
             partition: partition.clone(),
             resumed: None,
+            worker_env,
         };
         let uploader = Self {
             env,

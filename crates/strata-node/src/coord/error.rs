@@ -55,6 +55,8 @@ pub enum CoordError {
     SealedRecoveryRequired { epoch: Epoch },
     #[error("partition head changed since sealed archive recovery was planned")]
     SealedPlanHeadChanged,
+    #[error("staged successor {node_id:?} boot {boot} is retired or superseded")]
+    SupersededBoot { node_id: String, boot: u64 },
     #[error(
         "storm guard open (consecutive_failures={consecutive_failures}, cooldown_remaining_ms={cooldown_remaining_ms})"
     )]
