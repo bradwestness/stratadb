@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::task::Poll;
 
-use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, StoreError};
+use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, StoreError, VersionToken};
 use thiserror::Error;
 
 use super::history::{ActivationBounds, ActivationLookup, CheckpointHistory, HistoryBudget};
@@ -122,9 +122,22 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         node_id: &str,
         node_epoch: u64,
     ) -> Result<Self, ArchiveReadError> {
+        let (reader, _) =
+            Self::open_with_head_token(store, partition_id, retention_class, node_id, node_epoch)
+                .await?;
+        Ok(reader)
+    }
+
+    pub(super) async fn open_with_head_token(
+        store: &'a S,
+        partition_id: &str,
+        retention_class: RetentionClass,
+        node_id: &str,
+        node_epoch: u64,
+    ) -> Result<(Self, VersionToken), ArchiveReadError> {
         let partition =
             ArchivePartition::parse(partition_id).ok_or(ArchiveReadError::PartitionId)?;
-        let (head, _) = load_head(store, partition_id).await?;
+        let (head, head_token) = load_head(store, partition_id).await?;
         segment_path_in(
             Some(&partition),
             head.generation,
@@ -134,7 +147,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             1,
         )?;
         let history = CheckpointHistory::new(&head)?;
-        Ok(Self {
+        let reader = Self {
             store,
             head,
             partition,
@@ -146,7 +159,8 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             history,
             pending: None,
             activation_lookup: None,
-        })
+        };
+        Ok((reader, head_token))
     }
 
     pub(super) const fn partition_epoch(&self) -> Epoch {

@@ -70,6 +70,12 @@ enum FencePosition {
     Exhausted,
 }
 
+pub(super) struct SealedStream<'a, S> {
+    pub(super) store: &'a S,
+    pub(super) path: ObjectPath,
+    pub(super) fence: SegmentFence,
+}
+
 impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
     /// Starts at slot one. The caller supplies a timestamp from its environment.
     /// A policy enabled after the stream was created cannot rule out earlier expiry.
@@ -151,6 +157,17 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             }
             PhysicalSlot::Missing => Ok(FenceStep::Retry { sequence }),
         }
+    }
+
+    pub(super) fn sealed_stream(&self) -> Option<SealedStream<'a, S>> {
+        let FencePosition::Sealed(path, fence) = &self.position else {
+            return None;
+        };
+        Some(SealedStream {
+            store: self.store,
+            path: path.clone(),
+            fence: *fence,
+        })
     }
 
     async fn create_or_resolve(

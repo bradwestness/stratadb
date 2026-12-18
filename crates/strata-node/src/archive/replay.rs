@@ -137,7 +137,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         Ok(replay)
     }
 
-    fn new(
+    pub(super) fn new(
         archive: ArchiveReader<'a, S>,
         after: LogPoint,
         upper_sequence: u64,
