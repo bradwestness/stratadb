@@ -15,11 +15,7 @@ lines	site/index.html		998
 lines	site/styles.css		1954
 complexity	crates/strata-cli/src/target.rs	resolve_adapter_target	40
 complexity	crates/strata-cloud/src/gcs_wire_server.rs	read_request	16
-complexity	crates/strata-host/src/journal/codec.rs	decode_op	22
 complexity	crates/strata-host/src/journal/header.rs	SegmentHeader::decode	21
-complexity	crates/strata-host/src/journal/recovery.rs	open_and_recover	17
-complexity	crates/strata-host/src/journal/replay.rs	replay_segment	20
-complexity	crates/strata-host/src/journal/state.rs	StagedCursor::stage_op	21
 complexity	crates/strata-keys/src/codec.rs	decode_element	22
 complexity	crates/strata-keys/src/codec.rs	encode_element	21
 complexity	crates/strata-keys/src/pattern.rs	plan_pattern	18

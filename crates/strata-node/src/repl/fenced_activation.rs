@@ -1,18 +1,21 @@
 //! Finalizes a degraded takeover after reconstructing its journal.
 
+use std::sync::Arc;
+
 use rand::RngCore;
 use strata_substrate::{Env, LogPosition};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot};
+use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::takeover::confirm_takeover_fence;
 use crate::coord::{CoordError, HeadCasOutcome};
 
 use super::degraded::verify_degraded_authority;
 use super::failover::FencedTakeoverPlan;
 use super::fenced_restore::{
-    FencedRestoreError, VerifiedPrefix, preflight_conversion, preflight_restore,
-    verify_activation_uploads, write_restore,
+    FencedRestoreError, VerifiedPrefix, preflight_restore, verify_activation_uploads, write_restore,
 };
+use super::recovery_anchor;
 use super::{PartitionOwner, ReplError};
 
 impl PartitionOwner {
@@ -20,7 +23,8 @@ impl PartitionOwner {
         &mut self,
         env: &E,
         recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
-        verified_prefix: Option<VerifiedPrefix>,
+        verified_prefix: Option<Arc<VerifiedPrefix>>,
+        checkpoint: Option<SealedRecoveryAnchor>,
     ) -> Result<LogPosition, FencedRestoreError> {
         let node_epoch = env
             .local_node_epoch(&self.node_id)
@@ -28,14 +32,14 @@ impl PartitionOwner {
             .ok_or(FencedRestoreError::BootIncarnation)?;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let (snapshot, prefix) = self
-            .prepare_sealed_restore(env, recovery, log, verified_prefix)
+            .prepare_sealed_restore(env, recovery, log, verified_prefix, checkpoint)
             .await?;
         let outcome = write_restore(
             &snapshot,
             recovery.sources,
             &self.local_replica,
             log,
-            prefix,
+            &prefix,
         )
         .await?;
         verify_activation_uploads(&snapshot, &self.local_replica, outcome.barrier).await?;
@@ -77,8 +81,10 @@ impl PartitionOwner {
         env: &'a E,
         recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
         log: &E::Log,
-        verified_prefix: Option<VerifiedPrefix>,
-    ) -> Result<(TakeoverSnapshot<'a, E::PrimaryStore>, VerifiedPrefix), FencedRestoreError> {
+        verified_prefix: Option<Arc<VerifiedPrefix>>,
+        checkpoint: Option<SealedRecoveryAnchor>,
+    ) -> Result<(TakeoverSnapshot<'a, E::PrimaryStore>, Arc<VerifiedPrefix>), FencedRestoreError>
+    {
         let store = env.primary_store();
         let snapshot =
             TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone());
@@ -91,6 +97,13 @@ impl PartitionOwner {
         if promised_epoch > self.head.epoch {
             return Err(ReplError::Fenced { promised_epoch }.into());
         }
+        let checkpoint = match checkpoint {
+            Some(checkpoint) => Some(checkpoint),
+            None => {
+                recovery_anchor::capture(log, &self.local_replica, &snapshot, recovery.anchor)
+                    .await?
+            }
+        };
         let prefix = preflight_restore(
             &snapshot,
             recovery.sources,
@@ -100,9 +113,18 @@ impl PartitionOwner {
             verified_prefix,
         )
         .await?;
-        if !self.head.sealed_recovery_required {
-            preflight_conversion(log, &self.local_replica, &self.head, &prefix).await?;
-            self.pin_sealed_claim(env, &snapshot).await?;
+        prefix
+            .fence_checkpoint(
+                log,
+                &self.local_replica,
+                &self.head,
+                self.head.epoch,
+                checkpoint.as_ref(),
+            )
+            .await?;
+        let needs_checkpoint = self.head.sealed_recovery_anchor.is_none() && checkpoint.is_some();
+        if !self.head.sealed_recovery_required || needs_checkpoint {
+            self.pin_sealed_claim(env, &snapshot, checkpoint).await?;
             return Ok((
                 TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone()),
                 prefix,
@@ -115,6 +137,7 @@ impl PartitionOwner {
         &mut self,
         env: &E,
         snapshot: &TakeoverSnapshot<'_, E::PrimaryStore>,
+        checkpoint: Option<SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         // Preserve the boot stamp and pending floor. An ordinary replacement
         // must see the sealed requirement before replay can stage any entries.
@@ -124,6 +147,7 @@ impl PartitionOwner {
         })?;
         next.write_nonce = env.with_rng(RngCore::next_u64);
         next.sealed_recovery_required = true;
+        next.sealed_recovery_anchor = checkpoint.map(Box::new);
         match snapshot
             .commit_takeover(&next)
             .await

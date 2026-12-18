@@ -13,7 +13,7 @@ use super::super::degraded::{
     DegradedHistory, parse_degraded_segment_path, validate_degraded_segment,
 };
 use super::super::error::ReplError;
-use super::super::rpc::{DegradedSegment, MAX_REPL_RPC_BYTES, decode_rpc};
+use super::super::rpc::{DegradedSegment, LogRecord, MAX_REPL_RPC_BYTES, decode_rpc};
 
 struct Segment {
     path: ObjectPath,
@@ -22,6 +22,7 @@ struct Segment {
     start: LogPosition,
     end: LogPosition,
     retained_end: LogPosition,
+    copied_only: bool,
 }
 
 impl Segment {
@@ -99,9 +100,10 @@ impl Archive {
                     promised_epoch: epoch,
                 });
             }
-            let Some(retained_end) = history
-                .retained_end(store, head, epoch, end)
-                .await?
+            let limit = history.upload_limit(store, head, epoch).await?;
+            let retained = limit.retained_end(end);
+            let Some(retained_end) = retained
+                .or_else(|| limit.copied_end(head, end))
                 .filter(|&limit| limit >= start)
             else {
                 continue;
@@ -113,9 +115,10 @@ impl Archive {
                 start,
                 end,
                 retained_end,
+                copied_only: retained.is_none(),
             });
         }
-        segments.sort_by_key(|s| (s.epoch, s.start, s.end));
+        segments.sort_by_key(|s| (s.copied_only, s.epoch, s.start, s.end));
         let mut archive = Self {
             segments,
             spans: BTreeMap::new(),
@@ -127,9 +130,109 @@ impl Archive {
             )));
         }
         for index in 0..archive.segments.len() {
-            archive.merge(store, &head.partition_id, index).await?;
+            if archive.segments[index].copied_only {
+                archive
+                    .fill_from_copy(store, head, &mut history, index)
+                    .await?;
+            } else {
+                archive.merge(store, head, &mut history, index).await?;
+            }
         }
+        archive.discard_disconnected_copies();
         Ok(archive)
+    }
+
+    fn discard_disconnected_copies(&mut self) {
+        let mut next = Some(1);
+        self.spans.retain(|start, span| {
+            if next == Some(start.0) {
+                next = span.end.0.checked_add(1);
+                true
+            } else {
+                // Retained uploads still participate in archive gap validation.
+                !self.segments[span.segment].copied_only
+            }
+        });
+    }
+
+    // An abandoned upload can fill missing positions in the carried A5 prefix.
+    // It has no authority to replace a retained span or supply its own epoch.
+    async fn fill_from_copy<S: ObjectStore>(
+        &mut self,
+        store: &S,
+        head: &PartitionHead,
+        history: &mut DegradedHistory,
+        index: usize,
+    ) -> Result<(), ReplError> {
+        let segment = &self.segments[index];
+        let gaps = self.gaps(segment.start, segment.retained_end);
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        let (token, entries) = segment.read(store, &head.partition_id).await?;
+        for (start, end) in gaps {
+            for run in segment
+                .window(&entries, start, end)?
+                .chunk_by(|a, b| a.epoch == b.epoch)
+            {
+                if run[0].epoch >= segment.epoch {
+                    break;
+                }
+                if let Some((start, end)) = Self::authorized_copy(store, head, history, run).await?
+                {
+                    self.spans.insert(
+                        start,
+                        Span {
+                            segment: index,
+                            end,
+                        },
+                    );
+                }
+            }
+        }
+        self.segments[index].read_token = Some(token);
+        Ok(())
+    }
+
+    async fn authorized_copy<S: ObjectStore>(
+        store: &S,
+        head: &PartitionHead,
+        history: &mut DegradedHistory,
+        entries: &[LogEntry],
+    ) -> Result<Option<(LogPosition, LogPosition)>, ReplError> {
+        let limit = history.upload_limit(store, head, entries[0].epoch).await?;
+        let Some(committed) = limit.committed_range() else {
+            return Ok(None);
+        };
+        let start = entries.partition_point(|entry| entry.position < *committed.start());
+        let end = entries.partition_point(|entry| entry.position <= *committed.end());
+        let Some(window) = entries.get(start..end).filter(|window| !window.is_empty()) else {
+            return Ok(None);
+        };
+        let matches_activation = |entry: &LogEntry| {
+            let barrier = LogRecord::decode(&entry.payload)
+                .is_ok_and(|record| record == LogRecord::Barrier { epoch: entry.epoch });
+            barrier == (entry.position == *committed.start())
+        };
+        Ok(window
+            .iter()
+            .all(matches_activation)
+            .then(|| (window[0].position, window[window.len() - 1].position)))
+    }
+
+    fn gaps(&self, mut start: LogPosition, end: LogPosition) -> Vec<(LogPosition, LogPosition)> {
+        let mut gaps = Vec::new();
+        for (&next, span) in self.spans.range(self.overlapping_start(start)..=end) {
+            if start < next {
+                gaps.push((start, LogPosition(next.0 - 1)));
+            }
+            if span.end >= end {
+                return gaps;
+            }
+            start = LogPosition(span.end.0 + 1);
+        }
+        gaps.push((start, end));
+        gaps
     }
 
     fn overlapping_start(&self, position: LogPosition) -> LogPosition {
@@ -143,13 +246,31 @@ impl Archive {
     async fn merge<S: ObjectStore>(
         &mut self,
         store: &S,
-        partition: &str,
+        head: &PartitionHead,
+        history: &mut DegradedHistory,
         index: usize,
     ) -> Result<(), ReplError> {
+        let partition = &head.partition_id;
         let (token, entries) = self.segments[index].read(store, partition).await?;
         // A provider may expose more version fields on a GET than on a LIST.
         self.segments[index].read_token = Some(token);
         let incoming = &self.segments[index];
+        for run in incoming
+            .window(&entries, incoming.start, incoming.retained_end)?
+            .chunk_by(|a, b| a.epoch == b.epoch)
+        {
+            let entry = &run[0];
+            if history
+                .upload_limit(store, head, entry.epoch)
+                .await?
+                .is_abandoned()
+            {
+                return Err(ReplError::Codec(format!(
+                    "retained upload {} contains abandoned epoch {} at position {}",
+                    incoming.path, entry.epoch.0, entry.position.0
+                )));
+            }
+        }
         let first_span = self.overlapping_start(incoming.start);
         let mut end = incoming.retained_end;
         if let Some(diff) = self
@@ -251,8 +372,13 @@ impl Archive {
         self.spans.iter().map(|(&start, &span)| (start, span))
     }
 
+    pub(super) fn first_copied_position(&self) -> Option<LogPosition> {
+        self.spans()
+            .find_map(|(start, span)| self.segments[span.segment].copied_only.then_some(start))
+    }
+
     pub(super) fn has_epoch(&self, epoch: Epoch) -> bool {
-        self.segments.last().is_some_and(|seg| seg.epoch == epoch)
+        self.segments.iter().any(|seg| seg.epoch == epoch)
     }
 
     pub(super) async fn read_span<S: ObjectStore>(

@@ -16,7 +16,7 @@ mod conversion;
 #[path = "activation/restart.rs"]
 mod restart;
 #[path = "activation/retired.rs"]
-mod retired;
+pub(super) mod retired;
 
 #[tokio::test]
 async fn unacknowledged_predecessor_put_does_not_strand_a_sealed_claim() {
@@ -291,10 +291,10 @@ async fn sealed_takeover_supersedes_an_expired_claim_with_or_without_partial_upl
     for partial in [false, true] {
         let mut env = stamped_env();
         let head = acknowledged_head();
-        create_head(&env.store, &head).await.unwrap();
+        let token = create_head(&env.store, &head).await.unwrap();
         let frames = [barrier_frame(1, 1, 0), write_frame(2, 1, 1)];
         let sealed = write_and_seal(&env.store, &head, &frames).await;
-        let (claimed, token) = interrupt_sealed_claim(&env, &sealed).await;
+        let (claimed, token) = leave_sealed_claim(&env.store, &head, &token).await;
         if partial {
             put_upload(&env.store, claimed.epoch, log_entries(&frames[..1])).await;
         }
@@ -344,29 +344,19 @@ async fn sealed_takeover_supersedes_an_expired_claim_with_or_without_partial_upl
     }
 }
 
-async fn interrupt_sealed_claim(
-    env: &RecoveryEnv,
-    sealed: &ArchiveFenceCursor<'_, MemoryObjectStore>,
+async fn leave_sealed_claim(
+    store: &MemoryObjectStore,
+    head: &PartitionHead,
+    token: &VersionToken,
 ) -> (PartitionHead, VersionToken) {
-    let witness = LogPoint {
-        position: LogPosition(3),
-        epoch: Epoch(1),
+    let mut next = next_claim(head, SECOND, SECOND_STAMP);
+    next.sealed_recovery_required = true;
+    next.archive_fence.as_mut().unwrap().next_seq = 3;
+    let HeadCasOutcome::Committed { head, token } =
+        cas_update_head(store, token, &next).await.unwrap()
+    else {
+        panic!("expected a durable claim without activation");
     };
-    env.log
-        .save_meta(&ReplicaMeta {
-            promised_epoch: Epoch(1),
-            min_witness_point: witness,
-        })
-        .await
-        .unwrap();
-    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
-    assert!(matches!(
-        take_over(env, replica, &first_source(sealed)).await,
-        Err(FencedRestoreError::Witness(point)) if point == witness
-    ));
-    let (head, token) = load_head(&env.store, PARTITION).await.unwrap();
-    assert_eq!(head.epoch, Epoch(2));
-    assert!(head.sealed_recovery_required);
     (head, token)
 }
 

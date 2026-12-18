@@ -164,7 +164,7 @@ async fn sealed_recovery_checks_retired_uploads_committed_by_ordinary_activation
     assert_eq!(load_head(&env.store, PARTITION).await.unwrap(), before);
 }
 
-pub(super) fn conflicting_write() -> Bytes {
+pub(in super::super) fn conflicting_write() -> Bytes {
     let payload = DocLogRecord {
         kind: DocRecordKind::Delete,
         updated_at_micros: 42,

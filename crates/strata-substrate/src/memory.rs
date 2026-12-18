@@ -14,9 +14,9 @@ use tokio::sync::Notify;
 use crate::ChildObjectPage;
 use crate::traits::{Clock, LogDevice, ObjectStore, Transport};
 use crate::types::{
-    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
-    ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
-    VersionToken, WallTime,
+    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
+    MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+    TransportError, VersionToken, WallTime,
 };
 
 #[derive(Clone, Debug)]
@@ -268,6 +268,7 @@ struct LogState {
     last_position: LogPosition,
     entries: BTreeMap<LogPosition, LogEntry>,
     meta: Option<ReplicaMeta>,
+    checkpoint: Option<LogRecoveryCheckpoint>,
 }
 
 /// In-memory [`LogDevice`] for unit tests.
@@ -327,6 +328,7 @@ impl LogDevice for MemoryLogDevice {
         guard.base = base;
         guard.last_position = base.position;
         guard.entries.clear();
+        guard.checkpoint = None;
         Ok(())
     }
 
@@ -357,6 +359,20 @@ impl LogDevice for MemoryLogDevice {
     async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
         let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
         Ok(guard.meta.clone())
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        let mut guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        guard.checkpoint = Some(checkpoint);
+        Ok(())
+    }
+
+    async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
+        let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
+        Ok(guard.checkpoint)
     }
 }
 

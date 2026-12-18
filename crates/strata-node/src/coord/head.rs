@@ -17,8 +17,9 @@ pub use super::head_store::{HeadCasOutcome, cas_update_head, create_head, load_h
 pub(crate) use super::head_transitions::validate_takeover_fence;
 use super::metadata::{
     FreshMember, KeyRangeHex, MAX_FOLLOWERS, OwnerHistoryEntry, PartitionState, RetentionClass,
-    TierProfile,
+    TierProfile, validate_prev_quorum,
 };
+pub use super::metadata::{PrevQuorumRef, SealedRecoveryAnchor};
 use super::owner_history::validate_checkpoint_ref;
 
 /// Maximum number of entries retained in [`PartitionHead::owner_history`].
@@ -79,13 +80,6 @@ pub struct ArchiveFenceRef {
     pub next_seq: u64,
 }
 
-/// Reference to the last activated non-degraded epoch and its active replica set (`A1`, `I1`, `I3`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrevQuorumRef {
-    pub epoch: Epoch,
-    pub replicas: BTreeSet<String>,
-}
-
 /// Authoritative partition state stored as JSON at `partitions/{pid}/head`.
 ///
 /// Reads legacy inline-only heads. The persisted checkpoint format requires a
@@ -119,6 +113,9 @@ pub struct PartitionHead {
     /// This unactivated claim must use sealed archive recovery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed_recovery_required: bool,
+    /// Verified local prefix that can be reused when retrying this sealed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_recovery_anchor: Option<Box<SealedRecoveryAnchor>>,
     #[serde(default)]
     pub tier_profile: TierProfile,
     #[serde(default)]
@@ -212,6 +209,7 @@ impl PartitionHead {
             degraded,
             activated: false,
             sealed_recovery_required: false,
+            sealed_recovery_anchor: None,
             tier_profile: TierProfile::Full,
             retention_class: RetentionClass::Standard,
             state: PartitionState::Active,
@@ -381,6 +379,20 @@ impl PartitionHead {
     }
 
     fn validate_partition_refs(&self) -> Result<(), CoordError> {
+        self.validate_sealed_recovery()?;
+        if let Some(fence) = &self.archive_fence {
+            validate_segment_id(&fence.survivor_node)?;
+        }
+        if let Some(prev) = &self.prev_quorum {
+            validate_prev_quorum(prev, self.epoch)?;
+        }
+        if let Some(range) = &self.range {
+            range.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_sealed_recovery(&self) -> Result<(), CoordError> {
         if self.sealed_recovery_required
             && (self.activated
                 || !self.degraded
@@ -392,14 +404,13 @@ impl PartitionHead {
                 "sealed recovery requires a boot-stamped, unactivated A5 claim".into(),
             ));
         }
-        if let Some(fence) = &self.archive_fence {
-            validate_segment_id(&fence.survivor_node)?;
-        }
-        if let Some(prev) = &self.prev_quorum {
-            validate_prev_quorum(prev, self.epoch)?;
-        }
-        if let Some(range) = &self.range {
-            range.validate()?;
+        if let Some(anchor) = &self.sealed_recovery_anchor
+            && (!self.sealed_recovery_required
+                || anchor.point.position.0 == 0
+                || anchor.point.epoch.0 == 0
+                || anchor.point.epoch >= self.epoch)
+        {
+            return Err(CoordError::Codec("invalid sealed recovery anchor".into()));
         }
         Ok(())
     }
@@ -476,23 +487,4 @@ impl PartitionHead {
 
 fn encode_head_error(err: &serde_json::Error) -> CoordError {
     CoordError::Codec(format!("encode partition head: {err}"))
-}
-
-fn validate_prev_quorum(prev: &PrevQuorumRef, head_epoch: Epoch) -> Result<(), CoordError> {
-    if prev.epoch.0 == 0 || prev.epoch >= head_epoch {
-        return Err(CoordError::Codec(format!(
-            "prev_quorum epoch {} out of valid range 1..{}",
-            prev.epoch.0, head_epoch.0
-        )));
-    }
-    if prev.replicas.len() < 2 || prev.replicas.len() > MAX_REPLICAS {
-        return Err(CoordError::Codec(format!(
-            "prev_quorum replicas count {} out of valid range 2..={MAX_REPLICAS}",
-            prev.replicas.len()
-        )));
-    }
-    for replica in &prev.replicas {
-        validate_segment_id(replica)?;
-    }
-    Ok(())
 }

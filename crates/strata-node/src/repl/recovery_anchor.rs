@@ -1,0 +1,251 @@
+//! Verifies journal checkpoints across protected preparation, claim, and restart.
+
+use sha2::{Digest, Sha256};
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogRecoveryCheckpoint, ObjectStore,
+};
+
+use crate::archive::TakeoverSnapshot;
+use crate::coord::PartitionHead;
+use crate::coord::head::SealedRecoveryAnchor;
+use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
+
+pub(super) async fn select(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
+    let position = local.commit_index().await;
+    let claim = snapshot.head().sealed_recovery_anchor.as_deref().cloned();
+    let durable = log
+        .load_recovery_checkpoint()
+        .await
+        .map_err(ReplError::from)?;
+    let mut candidates = [
+        claim,
+        durable.map(|saved| SealedRecoveryAnchor {
+            point: saved.point,
+            digest: saved.digest,
+        }),
+    ];
+    candidates
+        .sort_by_key(|saved| std::cmp::Reverse(saved.as_ref().map(|saved| saved.point.position)));
+    for saved in candidates
+        .into_iter()
+        .flatten()
+        .filter(|saved| saved.point.position >= position)
+    {
+        if matches_history(local, snapshot, saved.point).await?
+            && journal_digest(log, snapshot.head(), saved.point, &[]).await? == Some(saved.digest)
+        {
+            return Ok(Some(saved));
+        }
+    }
+    if position == LogPosition(0) {
+        return Ok(None);
+    }
+    let point = local
+        .point_at(position)
+        .await
+        .ok_or(FencedRestoreError::Anchor(LogPoint {
+            position,
+            epoch: Epoch(0),
+        }))?;
+    capture(log, local, snapshot, point).await
+}
+
+pub(super) async fn capture(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    point: LogPoint,
+) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
+    if point == LogPoint::default() {
+        return Ok(None);
+    }
+    if !matches_history(local, snapshot, point).await? {
+        return Err(FencedRestoreError::Anchor(point));
+    }
+    if let Some(pinned) = snapshot.head().sealed_recovery_anchor.as_deref()
+        && pinned.point == point
+    {
+        return Ok(Some(pinned.clone()));
+    }
+    let digest = journal_digest(log, snapshot.head(), point, &[])
+        .await?
+        .ok_or(FencedRestoreError::Anchor(point))?;
+    Ok(Some(SealedRecoveryAnchor { point, digest }))
+}
+
+async fn matches_history(
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    point: LogPoint,
+) -> Result<bool, FencedRestoreError> {
+    let Some(barrier) = snapshot.recovery_anchor_barrier(point).await? else {
+        return Ok(false);
+    };
+    Ok(local.point_at(point.position).await == Some(point)
+        && local.barrier_position_for_epoch(barrier.epoch).await == Some(barrier.position))
+}
+
+pub(super) async fn persist(
+    log: &impl LogDevice,
+    anchor: Option<&SealedRecoveryAnchor>,
+) -> Result<(), FencedRestoreError> {
+    if let Some(anchor) = anchor {
+        log.save_recovery_checkpoint(LogRecoveryCheckpoint {
+            point: anchor.point,
+            digest: anchor.digest,
+        })
+        .await
+        .map_err(ReplError::from)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_durable(
+    log: &impl LogDevice,
+    head: &PartitionHead,
+    anchor: Option<&SealedRecoveryAnchor>,
+) -> Result<(), FencedRestoreError> {
+    if let Some(anchor) = anchor
+        && journal_digest(log, head, anchor.point, &[]).await? != Some(anchor.digest)
+    {
+        return Err(FencedRestoreError::Anchor(anchor.point));
+    }
+    Ok(())
+}
+
+/// Checks an existing claim against the durable prefix and the independently verified suffix.
+pub(super) async fn verify_pinned(
+    log: &impl LogDevice,
+    head: &PartitionHead,
+    selected: Option<&SealedRecoveryAnchor>,
+    through: LogPoint,
+    replay: &[LogEntry],
+) -> Result<(), FencedRestoreError> {
+    if let Some(pinned) = head.sealed_recovery_anchor.as_deref()
+        && Some(pinned) != selected
+        && (pinned.point.position > through.position
+            || journal_digest(log, head, pinned.point, replay).await? != Some(pinned.digest))
+    {
+        return Err(FencedRestoreError::Anchor(pinned.point));
+    }
+    Ok(())
+}
+
+async fn journal_digest(
+    log: &impl LogDevice,
+    head: &PartitionHead,
+    anchor: LogPoint,
+    replay: &[LogEntry],
+) -> Result<Option<[u8; 32]>, ReplError> {
+    let mut digest = Sha256::new();
+    digest.update(b"stratadb sealed recovery anchor v1");
+    digest.update((head.partition_id.len() as u64).to_le_bytes());
+    digest.update(head.partition_id.as_bytes());
+    digest.update(head.generation.to_le_bytes());
+    let replay_start = replay.first().map(|entry| entry.position);
+    let mut next = LogPosition(1);
+    loop {
+        if replay_start == Some(next) {
+            return Ok(digest_entries(digest, next, anchor, replay));
+        }
+        let count = replay_start.map_or(32, |start| (start.0 - next.0).min(32));
+        let entries = log.read(next, usize::try_from(count).unwrap_or(32)).await?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        for entry in entries {
+            if entry.position != next {
+                return Ok(None);
+            }
+            hash_entry(&mut digest, &entry);
+            if next == anchor.position {
+                return Ok((entry.epoch == anchor.epoch).then(|| digest.finalize().into()));
+            }
+            next = LogPosition(next.0 + 1);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn digest_entries(
+    mut digest: Sha256,
+    mut next: LogPosition,
+    anchor: LogPoint,
+    entries: &[LogEntry],
+) -> Option<[u8; 32]> {
+    for entry in entries {
+        if entry.position != next {
+            return None;
+        }
+        hash_entry(&mut digest, entry);
+        if next == anchor.position {
+            return (entry.epoch == anchor.epoch).then(|| digest.finalize().into());
+        }
+        next = LogPosition(next.0 + 1);
+    }
+    None
+}
+
+fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
+    digest.update(entry.position.0.to_le_bytes());
+    digest.update(entry.epoch.0.to_le_bytes());
+    digest.update((entry.payload.len() as u64).to_le_bytes());
+    digest.update(&entry.payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use bytes::Bytes;
+    use strata_substrate::memory::MemoryLogDevice;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn earlier_anchor_checks_the_pinned_digest_against_replayed_entries() {
+        let mut head =
+            PartitionHead::initial("partition", "node", BTreeSet::from(["node".into()]), 1)
+                .unwrap();
+        let log = MemoryLogDevice::default();
+        let entries = [
+            LogEntry {
+                position: LogPosition(1),
+                epoch: Epoch(1),
+                payload: Bytes::from_static(b"barrier"),
+            },
+            LogEntry {
+                position: LogPosition(2),
+                epoch: Epoch(1),
+                payload: Bytes::from_static(b"original payload"),
+            },
+        ];
+        let point = LogPoint {
+            position: LogPosition(2),
+            epoch: Epoch(1),
+        };
+        log.append(None, &entries).await.unwrap();
+        let digest = journal_digest(&log, &head, point, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        head.sealed_recovery_anchor = Some(Box::new(SealedRecoveryAnchor { point, digest }));
+        let divergent = [LogEntry {
+            payload: Bytes::from_static(b"divergent payload"),
+            ..entries[1].clone()
+        }];
+        log.append(Some(LogPosition(1)), &divergent).await.unwrap();
+
+        verify_pinned(&log, &head, None, point, &entries[1..])
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_pinned(&log, &head, None, point, &divergent).await,
+            Err(FencedRestoreError::Anchor(anchor)) if anchor == point
+        ));
+    }
+}

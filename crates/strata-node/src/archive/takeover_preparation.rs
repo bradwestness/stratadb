@@ -128,6 +128,19 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
     /// Binds the completed seals to their activation ranges and checks the
     /// original head again. The resulting plan can drive the takeover claim.
     pub async fn plan(&self) -> Result<SealedRecoveryPlan<'_, S>, TakeoverPreparationError> {
+        let plan = self.bind_completed_seals()?;
+        self.snapshot
+            .verify_current()
+            .await
+            .map_err(SealedPlanError::from)?;
+        Ok(plan)
+    }
+
+    /// Assembles completed seals for claim preflight or reuses them after the
+    /// claim. The takeover replay checks them against its pinned head.
+    pub(crate) fn bind_completed_seals(
+        &self,
+    ) -> Result<SealedRecoveryPlan<'_, S>, TakeoverPreparationError> {
         if !matches!(self.phase, PreparationPhase::Complete) {
             return Err(TakeoverPreparationError::Incomplete);
         }
@@ -142,8 +155,7 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             .as_ref()
             .ok_or(TakeoverPreparationError::Incomplete)?
             .planner()
-            .bind(&seals, |epoch| self.classes.selected.get(&epoch).cloned())
-            .await?)
+            .bind_verified_seals(&seals, |epoch| self.classes.selected.get(&epoch).cloned())?)
     }
 
     async fn discover<C: Clock>(

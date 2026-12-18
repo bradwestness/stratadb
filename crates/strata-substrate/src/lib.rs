@@ -13,7 +13,7 @@ pub mod types;
 pub use listing::{ChildObjectPage, ChildObjectPageBuilder};
 pub use traits::{ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, Transport};
 pub use types::{
-    ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
-    ObjectMeta, ObjectPath, PathError, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
-    TransportError, VersionToken, WallTime,
+    ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PathError, PutMode,
+    Redundancy, ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
 };

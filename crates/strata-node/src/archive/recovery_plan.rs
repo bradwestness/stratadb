@@ -184,6 +184,19 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
     where
         'a: 'b,
     {
+        let plan = self.bind_verified_seals(seals, historical_classes)?;
+        self.snapshot.verify_current().await?;
+        Ok(plan)
+    }
+
+    pub(super) fn bind_verified_seals<'b>(
+        &self,
+        seals: &[&'b ArchiveFenceCursor<'b, S>],
+        historical_classes: impl Fn(Epoch) -> Option<BTreeSet<RetentionClass>>,
+    ) -> Result<SealedRecoveryPlan<'b, S>, SealedPlanError>
+    where
+        'a: 'b,
+    {
         let ranges = &self.selection.ranges;
         let bindings = bind_seals(self.snapshot, seals, ranges)?;
         let sources = select_sources(
@@ -192,7 +205,6 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
             historical_classes,
             &bindings,
         )?;
-        self.snapshot.verify_current().await?;
         Ok(SealedRecoveryPlan {
             snapshot: self.snapshot,
             anchor: self.selection.after,

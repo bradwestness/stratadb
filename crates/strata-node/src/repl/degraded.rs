@@ -2,6 +2,7 @@
 //! verification (`A6`).
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use bytes::Bytes;
 use serde::Deserialize;
@@ -27,7 +28,9 @@ use super::rpc::{
 pub(super) struct DegradedHistory(BTreeMap<Epoch, RetiredUploadLimit>);
 
 #[derive(Clone, Copy, Default)]
-struct RetiredUploadLimit {
+pub(super) struct RetiredUploadLimit {
+    first_position: Option<LogPosition>,
+    acknowledged_end: Option<LogPosition>,
     next_barrier: Option<LogPosition>,
     abandoned: bool,
 }
@@ -40,6 +43,16 @@ impl DegradedHistory {
         epoch: Epoch,
         end: LogPosition,
     ) -> Result<Option<LogPosition>, CoordError> {
+        let limit = self.upload_limit(store, head, epoch).await?;
+        Ok(limit.retained_end(end))
+    }
+
+    pub(super) async fn upload_limit(
+        &mut self,
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+        epoch: Epoch,
+    ) -> Result<RetiredUploadLimit, CoordError> {
         let limit = if let Some(limit) = self.0.get(&epoch) {
             *limit
         } else {
@@ -47,15 +60,41 @@ impl DegradedHistory {
             self.0.insert(epoch, limit);
             limit
         };
-        Ok((!limit.abandoned).then(|| {
-            limit
-                .next_barrier
-                .map_or(end, |barrier| end.min(LogPosition(barrier.0 - 1)))
-        }))
+        Ok(limit)
     }
 }
 
 impl RetiredUploadLimit {
+    pub(super) const fn is_abandoned(self) -> bool {
+        self.abandoned
+    }
+
+    pub(super) fn retained_end(self, end: LogPosition) -> Option<LogPosition> {
+        (!self.abandoned).then(|| self.before_successor(end))
+    }
+
+    pub(super) fn copied_end(self, head: &PartitionHead, end: LogPosition) -> Option<LogPosition> {
+        let floor = head.pending_archive_next_seq().checked_sub(1)?;
+        self.abandoned
+            .then(|| self.before_successor(end.min(LogPosition(floor))))
+    }
+
+    pub(super) fn committed_range(self) -> Option<RangeInclusive<LogPosition>> {
+        let first = self.first_position?;
+        // A later activation commits its preceding prefix, including any
+        // surviving tail past the original owner's acknowledgement.
+        let end = self.next_barrier.map_or_else(
+            || self.acknowledged_end.unwrap_or(first),
+            |next| LogPosition(next.0 - 1),
+        );
+        Some(first..=end)
+    }
+
+    fn before_successor(self, end: LogPosition) -> LogPosition {
+        self.next_barrier
+            .map_or(end, |barrier| end.min(LogPosition(barrier.0 - 1)))
+    }
+
     async fn load(
         store: &impl ObjectStore,
         head: &PartitionHead,
@@ -81,7 +120,11 @@ impl RetiredUploadLimit {
     ) -> bool {
         for entry in entries {
             if entry.partition_epoch <= epoch {
-                self.abandoned = entry.partition_epoch == epoch && entry.is_abandoned();
+                if entry.partition_epoch == epoch {
+                    self.abandoned = entry.is_abandoned();
+                    self.first_position = entry.first_position;
+                    self.acknowledged_end = entry.last_position;
+                }
                 return true;
             }
             if let Some(barrier) = entry.first_position {

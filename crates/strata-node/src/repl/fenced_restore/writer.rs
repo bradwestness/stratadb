@@ -81,7 +81,7 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
 
     pub(super) async fn append_verified(
         &mut self,
-        entries: Vec<LogEntry>,
+        entries: impl IntoIterator<Item = LogEntry>,
     ) -> Result<(), FencedRestoreError> {
         for entry in entries {
             self.queue(entry).await?;

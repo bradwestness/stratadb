@@ -58,6 +58,13 @@ pub(crate) async fn recover_degraded_segments<E: Env>(
     } else {
         summary.matched_prefix
     };
+    // Activation must republish any recovered entries that would disappear
+    // from the archive when a later head no longer carries the A5 floor.
+    let verified_uploaded_pos = archive
+        .first_copied_position()
+        .map_or(verified_uploaded_pos, |first| {
+            verified_uploaded_pos.min(LogPosition(first.0 - 1))
+        });
     Ok(DegradedRecoveryResult {
         recovered_pos: summary.last.position,
         verified_uploaded_pos,

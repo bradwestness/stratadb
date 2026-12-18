@@ -2,14 +2,20 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use strata_substrate::LogError;
 
-use super::codec::encode_snapshot_frames;
+use super::codec::{JournalOp, encode_batch_frame, encode_snapshot_frames};
 use super::header::{SEGMENT_HEADER_LEN, SegmentHeader};
+#[cfg(unix)]
+use super::replay::ValidatedSegment;
 use super::state::JournalState;
 
 const DIR_LOCK_FILE: &str = ".journal.lock";
@@ -88,15 +94,90 @@ pub(crate) fn write_atomic_segment(
     header: &SegmentHeader,
     initial_frames: &[Vec<u8>],
 ) -> Result<(File, u64), AtomicSegmentError> {
+    let encoded_header = header.encode();
     let tmp_path = segment_tmp_path(dir, header.segment_id);
     let final_path = segment_path(dir, header.segment_id);
+    write_segment_file(dir, &tmp_path, &final_path, |tmp| {
+        tmp.write_all(&encoded_header)?;
+        for frame in initial_frames {
+            tmp.write_all(frame)?;
+        }
+        Ok(encoded_header.len() as u64
+            + initial_frames
+                .iter()
+                .fold(0_u64, |acc, frame| acc.saturating_add(frame.len() as u64)))
+    })
+}
 
+/// Rewrites the validated byte prefix into independently synced storage.
+#[cfg(unix)]
+pub(crate) fn replace_replayed_segment(
+    dir: &Path,
+    active_path: &Path,
+    verified: ValidatedSegment,
+) -> Result<File, LogError> {
+    let source = File::open(active_path).map_err(|err| {
+        LogError::Io(format!(
+            "open recovered segment {}: {err}",
+            active_path.display()
+        ))
+    })?;
+    let tmp_path = active_path.with_extension("tmp");
+    write_segment_file(dir, &tmp_path, active_path, |tmp| {
+        copy_replayed_prefix(source, tmp, verified)
+    })
+    .map(|(file, _len)| file)
+    .map_err(AtomicSegmentError::into_log_error)
+}
+
+#[cfg(unix)]
+fn copy_replayed_prefix(
+    source: File,
+    tmp: &mut File,
+    verified: ValidatedSegment,
+) -> io::Result<u64> {
+    // Read through the page cache to preserve the exact bytes validated by
+    // replay. A filesystem copy could clone blocks with stale disk contents.
+    let mut reader = BufReader::new(source.take(verified.len));
+    let mut digest = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        tmp.write_all(chunk)?;
+        digest.update(chunk);
+        let copied = chunk.len();
+        reader.consume(copied);
+    }
+    if reader.get_ref().limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "short recovered segment",
+        ));
+    }
+    let copied: [u8; 32] = digest.finalize().into();
+    if copied != verified.digest {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "verified segment bytes changed during recovery",
+        ));
+    }
+    Ok(verified.len)
+}
+
+fn write_segment_file(
+    dir: &Path,
+    tmp_path: &Path,
+    final_path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<u64>,
+) -> Result<(File, u64), AtomicSegmentError> {
     let mut tmp = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(true)
-        .open(&tmp_path)
+        .open(tmp_path)
         .map_err(|e| {
             AtomicSegmentError::PreRename(LogError::Io(format!(
                 "create temp segment {}: {e}",
@@ -104,37 +185,25 @@ pub(crate) fn write_atomic_segment(
             )))
         })?;
 
-    let encoded_header = header.encode();
-    let write_res = tmp
-        .write_all(&encoded_header)
-        .and_then(|()| {
-            for frame in initial_frames {
-                tmp.write_all(frame)?;
-            }
-            Ok(())
-        })
-        .and_then(|()| tmp.sync_data());
-    if let Err(err) = write_res {
-        drop(tmp);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(AtomicSegmentError::PreRename(LogError::Io(format!(
-            "write temp segment {}: {err}",
-            tmp_path.display()
-        ))));
-    }
-
-    let len = encoded_header.len() as u64
-        + initial_frames
-            .iter()
-            .fold(0_u64, |acc, f| acc.saturating_add(f.len() as u64));
+    let len = match write(&mut tmp).and_then(|len| tmp.sync_data().map(|()| len)) {
+        Ok(len) => len,
+        Err(err) => {
+            drop(tmp);
+            let _ = fs::remove_file(tmp_path);
+            return Err(AtomicSegmentError::PreRename(LogError::Io(format!(
+                "write temp segment {}: {err}",
+                tmp_path.display()
+            ))));
+        }
+    };
 
     #[cfg(unix)]
     {
         // Keep `tmp` open across rename so we already hold a valid read/write handle positioned
         // at EOF (`len`), avoiding fallible post-rename open/seek syscalls.
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        if let Err(err) = fs::rename(tmp_path, final_path) {
             drop(tmp);
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(tmp_path);
             return Err(AtomicSegmentError::PreRename(LogError::Io(format!(
                 "rename segment {}: {err}",
                 final_path.display()
@@ -147,8 +216,8 @@ pub(crate) fn write_atomic_segment(
     #[cfg(not(unix))]
     {
         drop(tmp);
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = fs::rename(tmp_path, final_path) {
+            let _ = fs::remove_file(tmp_path);
             return Err(AtomicSegmentError::PreRename(LogError::Io(format!(
                 "rename segment {}: {err}",
                 final_path.display()
@@ -158,7 +227,7 @@ pub(crate) fn write_atomic_segment(
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&final_path)
+            .open(final_path)
             .map_err(|e| {
                 AtomicSegmentError::PostRename(LogError::Io(format!(
                     "open segment {}: {e}",
@@ -201,8 +270,17 @@ pub(crate) fn write_snapshot_segment(
     max_batch_bytes: usize,
 ) -> Result<(File, u64, u64), AtomicSegmentError> {
     let live = state.live_entries();
-    let frames = encode_snapshot_frames(&live, max_frame_bytes, max_batch_bytes)
+    let mut frames = encode_snapshot_frames(&live, max_frame_bytes, max_batch_bytes)
         .map_err(AtomicSegmentError::PreRename)?;
+    if let Some(checkpoint) = state.checkpoint {
+        frames.push(
+            encode_batch_frame(
+                &[JournalOp::RecoveryCheckpoint(checkpoint)],
+                max_frame_bytes,
+            )
+            .map_err(AtomicSegmentError::PreRename)?,
+        );
+    }
     let snapshot_bytes = frames
         .iter()
         .fold(0_u64, |acc, f| acc.saturating_add(f.len() as u64));

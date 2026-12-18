@@ -11,8 +11,10 @@ mod fenced_activation;
 mod fenced_restore;
 pub mod owner;
 mod probe;
+mod protected_takeover;
 mod quorum_recovery;
 pub mod reconfig;
+mod recovery_anchor;
 pub mod regrow;
 pub mod replica;
 mod replica_log;
@@ -33,6 +35,9 @@ pub(crate) use fenced_restore::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
 };
 pub use owner::PartitionOwner;
+pub use protected_takeover::{
+    ProtectedArchiveTakeover, ProtectedTakeoverError, takeover_and_activate_protected,
+};
 pub use reconfig::{
     CommitOutcome, DEFAULT_LEARNER_CATCHUP_LAG, DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,
     DEFAULT_PEER_ACK_TIMEOUT, DEFAULT_PEER_RETRY_BACKOFF, DEFAULT_TARGET_RF, LearnerProgress,

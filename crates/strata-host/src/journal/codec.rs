@@ -1,7 +1,9 @@
 //! CRC32C-framed `CommitBatch` binary encoding and decoding for [`super::FormattedJournal`].
 
 use bytes::Bytes;
-use strata_substrate::{Epoch, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta};
+use strata_substrate::{
+    Epoch, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, ReplicaMeta,
+};
 
 use super::crc32c::crc32c;
 
@@ -14,6 +16,7 @@ const OP_TAG_APPEND: u8 = 1;
 const OP_TAG_RESET: u8 = 2;
 const OP_TAG_TRIM_BEFORE: u8 = 3;
 const OP_TAG_SAVE_META: u8 = 4;
+const OP_TAG_RECOVERY_CHECKPOINT: u8 = 5;
 
 /// Durable mutation operation packed inside a `CommitBatch` frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +28,7 @@ pub(crate) enum JournalOp {
     Reset(LogPoint),
     TrimBefore(LogPosition),
     SaveMeta(ReplicaMeta),
+    RecoveryCheckpoint(LogRecoveryCheckpoint),
 }
 
 /// Result of attempting to decode one CRC32C-framed record from a segment buffer.
@@ -164,6 +168,12 @@ fn encode_op(op: &JournalOp, out: &mut Vec<u8>) -> Result<(), LogError> {
             out.extend_from_slice(&meta.min_witness_point.position.0.to_le_bytes());
             out.extend_from_slice(&meta.min_witness_point.epoch.0.to_le_bytes());
         }
+        JournalOp::RecoveryCheckpoint(checkpoint) => {
+            out.push(OP_TAG_RECOVERY_CHECKPOINT);
+            out.extend_from_slice(&checkpoint.point.position.0.to_le_bytes());
+            out.extend_from_slice(&checkpoint.point.epoch.0.to_le_bytes());
+            out.extend_from_slice(&checkpoint.digest);
+        }
     }
     Ok(())
 }
@@ -287,92 +297,95 @@ fn decode_batch_body(body: &[u8]) -> Result<Vec<JournalOp>, String> {
 
 fn decode_op(cursor: &mut Cursor<'_>) -> Result<JournalOp, String> {
     match cursor.read_u8()? {
-        OP_TAG_APPEND => {
-            let has_trunc = cursor.read_u8()?;
-            let trunc_pos = cursor.read_u64()?;
-            let truncate_after = match has_trunc {
-                0 => None,
-                1 => Some(LogPosition(trunc_pos)),
-                other => return Err(format!("invalid truncate flag {other}")),
-            };
-            let entry_count = cursor.read_u32()? as usize;
-            let mut entries = Vec::with_capacity(entry_count.min(1024));
-            for _ in 0..entry_count {
-                let position = LogPosition(cursor.read_u64()?);
-                let epoch = Epoch(cursor.read_u64()?);
-                let payload_len = cursor.read_u32()? as usize;
-                let payload = Bytes::copy_from_slice(cursor.read_bytes(payload_len)?);
-                entries.push(LogEntry {
-                    position,
-                    epoch,
-                    payload,
-                });
-            }
-            Ok(JournalOp::Append {
-                truncate_after,
-                entries,
-            })
-        }
-        OP_TAG_RESET => Ok(JournalOp::Reset(LogPoint {
-            position: LogPosition(cursor.read_u64()?),
-            epoch: Epoch(cursor.read_u64()?),
-        })),
+        OP_TAG_APPEND => decode_append(cursor),
+        OP_TAG_RESET => Ok(JournalOp::Reset(cursor.read_point()?)),
         OP_TAG_TRIM_BEFORE => Ok(JournalOp::TrimBefore(LogPosition(cursor.read_u64()?))),
         OP_TAG_SAVE_META => Ok(JournalOp::SaveMeta(ReplicaMeta {
             promised_epoch: Epoch(cursor.read_u64()?),
-            min_witness_point: LogPoint {
-                position: LogPosition(cursor.read_u64()?),
-                epoch: Epoch(cursor.read_u64()?),
-            },
+            min_witness_point: cursor.read_point()?,
+        })),
+        OP_TAG_RECOVERY_CHECKPOINT => Ok(JournalOp::RecoveryCheckpoint(LogRecoveryCheckpoint {
+            point: cursor.read_point()?,
+            digest: cursor.read_array()?,
         })),
         other => Err(format!("unknown journal op tag {other}")),
     }
 }
 
+fn decode_append(cursor: &mut Cursor<'_>) -> Result<JournalOp, String> {
+    let has_trunc = cursor.read_u8()?;
+    let trunc_pos = cursor.read_u64()?;
+    let truncate_after = match has_trunc {
+        0 => None,
+        1 => Some(LogPosition(trunc_pos)),
+        other => return Err(format!("invalid truncate flag {other}")),
+    };
+    let entry_count = cursor.read_u32()? as usize;
+    let mut entries = Vec::with_capacity(entry_count.min(1024));
+    for _ in 0..entry_count {
+        let position = LogPosition(cursor.read_u64()?);
+        let epoch = Epoch(cursor.read_u64()?);
+        let payload_len = cursor.read_u32()? as usize;
+        let payload = Bytes::copy_from_slice(cursor.read_bytes(payload_len)?);
+        entries.push(LogEntry {
+            position,
+            epoch,
+            payload,
+        });
+    }
+    Ok(JournalOp::Append {
+        truncate_after,
+        entries,
+    })
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
-    pos: usize,
 }
 
 impl<'a> Cursor<'a> {
     const fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self { data }
     }
 
     const fn is_eof(&self) -> bool {
-        self.pos == self.data.len()
+        self.data.is_empty()
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "cursor overflow".to_owned())?;
-        if end > self.data.len() {
-            return Err("unexpected EOF in batch body".to_owned());
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
+        let (slice, remaining) = self
+            .data
+            .split_at_checked(len)
+            .ok_or("unexpected EOF in batch body")?;
+        self.data = remaining;
         Ok(slice)
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
-        Ok(self.read_bytes(1)?[0])
+        Ok(u8::from_le_bytes(self.read_array()?))
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(self.read_array()?))
+    }
+
+    fn read_point(&mut self) -> Result<LogPoint, String> {
+        Ok(LogPoint {
+            position: LogPosition(self.read_u64()?),
+            epoch: Epoch(self.read_u64()?),
+        })
     }
 
     fn read_u64(&mut self) -> Result<u64, String> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_array()?))
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.read_bytes(N)?
+            .try_into()
+            .map_err(|_| "invalid field length".into())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

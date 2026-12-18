@@ -239,6 +239,14 @@ pub struct LogEntry {
     pub payload: Bytes,
 }
 
+/// Advisory recovery point and a digest of the journal prefix in its partition generation.
+/// Recovery must verify both the digest and the current activation history before reusing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRecoveryCheckpoint {
+    pub point: LogPoint,
+    pub digest: [u8; 32],
+}
+
 /// Durable replica metadata (`LD4`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaMeta {
