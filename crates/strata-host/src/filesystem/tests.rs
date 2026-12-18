@@ -1,5 +1,6 @@
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use strata_substrate::testkit::{ObjectStoreSuiteConfig, run_object_store_suite};
@@ -7,7 +8,159 @@ use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError};
 use tempfile::TempDir;
 
 use super::FilesystemObjectStore;
-use super::io::{LOCK_FILE_NAME, OBJECT_MAGIC, open_lock_file};
+use super::io::{OBJECT_MAGIC, sync_dir};
+use super::lock::{LOCK_FILE_NAME, open_lock_file};
+
+#[cfg(feature = "grpc")]
+#[path = "upload_shutdown.rs"]
+mod upload_shutdown;
+
+#[test]
+fn open_requires_durable_root_ancestry_even_after_a_failed_open() {
+    let dir = TempDir::new().expect("tempdir");
+    let base = dir.path().canonicalize().expect("resolve tempdir");
+    let parent = base.join("new-parent");
+    let root = parent.join("store");
+
+    // Fail first at the immediate parent, then at the pre-existing ancestor.
+    for fail_at in [parent.as_path(), base.as_path()] {
+        let mut synced = Vec::new();
+        let result = FilesystemObjectStore::open_with_dir_sync(root.clone(), |path| {
+            if path == fail_at {
+                return Err(std::io::Error::other("injected ancestor sync failure"));
+            }
+            sync_dir(path)?;
+            synced.push(path.to_path_buf());
+            Ok(())
+        });
+        assert!(matches!(result, Err(StoreError::Unavailable(message))
+            if message.contains("injected ancestor sync failure")));
+        assert!(root.is_dir());
+        let required = [
+            root.join("objects"),
+            root.join("tmp"),
+            root.clone(),
+            parent.clone(),
+        ];
+        assert_eq!(synced, required[..if fail_at == parent { 3 } else { 4 }]);
+    }
+
+    FilesystemObjectStore::open(root).expect("retry with durable ancestors");
+}
+
+#[test]
+fn symlinked_open_requires_target_and_alias_ancestry() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().expect("tempdir");
+    let base = dir.path().canonicalize().expect("resolve tempdir");
+    let physical = base.join("data");
+    let root = physical.join("new-parent/store");
+    let aliases = base.join("aliases");
+    let relay = base.join("relay");
+    for path in [&root, &aliases, &relay] {
+        fs::create_dir_all(path).expect("create test directory");
+    }
+    // Exercise both a root symlink and an aliased parent with an intermediate symlink.
+    symlink(&root, aliases.join("root")).expect("symlink store root");
+    symlink("../relay/link", aliases.join("parent")).expect("symlink through relay");
+    symlink("../data/new-parent", relay.join("link")).expect("symlink store parent");
+
+    for (configured, required) in [
+        (aliases.join("root"), vec![&physical, &aliases]),
+        (
+            aliases.join("parent/store"),
+            vec![&physical, &aliases, &relay],
+        ),
+    ] {
+        for fail_at in required {
+            let result = FilesystemObjectStore::open_with_dir_sync(configured.clone(), |path| {
+                if path == fail_at {
+                    return Err(std::io::Error::other(
+                        "injected symlink ancestry sync failure",
+                    ));
+                }
+                sync_dir(path)
+            });
+            assert!(matches!(result, Err(StoreError::Unavailable(message))
+                if message.contains("injected symlink ancestry sync failure")));
+        }
+        FilesystemObjectStore::open(configured).expect("retry with durable ancestry");
+    }
+}
+
+#[tokio::test]
+async fn symlinked_store_subdirectories_require_durable_ancestry() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().expect("tempdir");
+    let base = dir.path().canonicalize().expect("resolve tempdir");
+    let root = base.join("store");
+    let data = base.join("data/staging");
+    let staging = base.join("scratch/staging");
+    let aliases = base.join("aliases");
+    for path in [&root, &data.join("objects"), &staging.join("tmp"), &aliases] {
+        fs::create_dir_all(path).expect("create directory");
+    }
+    symlink("../aliases/objects", root.join("objects")).expect("symlink objects alias");
+    symlink("../data/staging/objects", aliases.join("objects")).expect("symlink objects target");
+    symlink("../scratch/staging/tmp", root.join("tmp")).expect("symlink staging target");
+
+    for fail_at in [&data, &aliases, &staging] {
+        let result = FilesystemObjectStore::open_with_dir_sync(root.clone(), |path| {
+            if path == fail_at {
+                return Err(std::io::Error::other(
+                    "injected subtree ancestry sync failure",
+                ));
+            }
+            sync_dir(path)
+        });
+        assert!(matches!(result, Err(StoreError::Unavailable(message))
+            if message.contains("injected subtree ancestry sync failure")));
+    }
+
+    let store = FilesystemObjectStore::open(root).expect("retry with durable subtree ancestry");
+    let path = ObjectPath::parse("segments/node/1.stsg").expect("path");
+    let bytes = Bytes::from_static(b"segment");
+    let stored = store
+        .put(&path, bytes.clone(), PutMode::Create)
+        .await
+        .expect("put");
+    let object = store.get(&path, None).await.expect("get");
+    assert_eq!(object.token, stored.token);
+    assert_eq!(object.bytes, bytes);
+    assert!(data.join("objects/segments/node/1.stsg@obj").is_file());
+}
+
+#[tokio::test]
+async fn get_requires_directory_sync_after_an_indeterminate_rename() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = FilesystemObjectStore::open(dir.path()).expect("open fs store");
+    let path = ObjectPath::parse("segments/node/1.stsg").expect("path");
+    let body = Bytes::from_static(b"segment");
+    store
+        .inner
+        .fail_object_dir_sync
+        .store(true, Ordering::Relaxed);
+
+    assert!(matches!(
+        store.put(&path, body.clone(), PutMode::Create).await,
+        Err(StoreError::Indeterminate(_))
+    ));
+    let visible = store.head(&path).await.expect("renamed object is visible");
+    assert!(matches!(
+        store.get(&path, Some(0..100)).await,
+        Err(StoreError::Unavailable(_))
+    ));
+
+    store
+        .inner
+        .fail_object_dir_sync
+        .store(false, Ordering::Relaxed);
+    let recovered = store.get(&path, Some(0..100)).await.expect("durable read");
+    assert_eq!(recovered.token, visible.token);
+    assert_eq!(recovered.bytes, body);
+}
 
 #[tokio::test]
 async fn filesystem_object_store_passes_conformance_suite() {

@@ -8,12 +8,17 @@
 //! satisfying `OS1`–`OS12`.
 
 mod io;
+mod lock;
+#[cfg(unix)]
+mod root;
 
-use std::fs::{self, File, TryLockError};
+#[cfg(unix)]
+use std::fs::TryLockError;
+use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -25,24 +30,31 @@ use strata_substrate::{
 use uuid::Uuid;
 
 use self::io::{
-    LOCK_FILE_NAME, ensure_subdirs_synced, lock_exclusive, lock_shared, object_file_path,
-    open_lock_file, prune_empty_parents, read_header, read_payload_range, sweep_tmp_dir, sync_dir,
-    walk_objects, write_framed_atomic,
+    object_file_path, prune_empty_parents, read_header, read_payload_range, sync_dir, walk_objects,
+    write_framed_atomic,
+};
+use self::lock::{LockMode, StoreLock};
+#[cfg(unix)]
+use self::{
+    io::sweep_tmp_dir,
+    lock::{LOCK_FILE_NAME, open_lock_file},
 };
 
 #[derive(Debug)]
 struct FsStoreInner {
     objects_root: PathBuf,
     tmp_root: PathBuf,
-    lock_path: PathBuf,
-    /// In-process read/write lock paired with the OS advisory lock on `lock_path`.
-    in_process_lock: RwLock<()>,
+    lock: StoreLock,
     version_seq: AtomicU64,
+    #[cfg(test)]
+    fail_object_dir_sync: std::sync::atomic::AtomicBool,
 }
 
 /// Local-directory [`ObjectStore`] implementation (`filesystem` adapter).
 ///
 /// Always declared [`Redundancy::SingleZone`] (`OS12`).
+/// Cancelling an operation waiting for a lock releases the caller's resources.
+/// Writes that have started their filesystem work can still land after cancellation.
 #[derive(Clone, Debug)]
 pub struct FilesystemObjectStore {
     inner: Arc<FsStoreInner>,
@@ -50,40 +62,50 @@ pub struct FilesystemObjectStore {
 
 impl FilesystemObjectStore {
     /// Opens or creates a filesystem-backed object store at `root`.
+    ///
+    /// Requires Unix and a filesystem that supports syncing the store directories
+    /// and their ancestry, including any symlink targets and alias directories
+    /// traversed during open.
+    ///
+    /// Keep the configured paths and aliases stable while the store is in use.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
-        let root = root.into();
-        let root_existed = root.is_dir();
-        fs::create_dir_all(&root)
-            .map_err(|e| StoreError::Unavailable(format!("init filesystem store root: {e}")))?;
-        if !root_existed {
-            sync_dir(&root)
-                .map_err(|e| StoreError::Unavailable(format!("sync store root: {e}")))?;
-            if let Some(parent) = root.parent()
-                && !parent.as_os_str().is_empty()
-                && parent.is_dir()
-            {
-                let _ = sync_dir(parent);
-            }
+        #[cfg(unix)]
+        {
+            Self::open_with_dir_sync(root.into(), sync_dir)
         }
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+            Err(StoreError::Invalid(
+                "filesystem object store requires Unix directory sync support".to_owned(),
+            ))
+        }
+    }
 
-        let objects_root = root.join("objects");
-        let tmp_root = root.join("tmp");
-        ensure_subdirs_synced(&root, &objects_root)
-            .and_then(|()| ensure_subdirs_synced(&root, &tmp_root))
-            .map_err(|e| StoreError::Unavailable(format!("init filesystem store dirs: {e}")))?;
-
-        let lock_path = root.join(LOCK_FILE_NAME);
-        let lock_existed = lock_path.exists();
+    #[cfg(unix)]
+    fn open_with_dir_sync(
+        root: PathBuf,
+        mut sync_directory: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<Self, StoreError> {
+        let dirs = root::StoreDirectories::create(root)?;
+        let lock_path = dirs.root.join(LOCK_FILE_NAME);
         let lock_file = open_lock_file(&lock_path)?;
-        if !lock_existed {
-            sync_dir(&root)
-                .map_err(|e| StoreError::Unavailable(format!("sync store lock entry: {e}")))?;
+
+        // Visible directories can belong to a concurrent or failed open. Sync the
+        // whole path on every open so the store is reachable after a crash.
+        for dir in &dirs.sync_paths {
+            sync_directory(dir).map_err(|e| {
+                StoreError::Unavailable(format!(
+                    "sync filesystem store directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
         }
 
         // Safely reclaim abandoned staging files only when no other handle/process is active.
         match lock_file.try_lock() {
             Ok(()) => {
-                sweep_tmp_dir(&tmp_root)
+                sweep_tmp_dir(&dirs.staging)
                     .map_err(|e| StoreError::Unavailable(format!("sweep tmp dir: {e}")))?;
             }
             Err(TryLockError::WouldBlock) => {}
@@ -97,17 +119,36 @@ impl FilesystemObjectStore {
 
         Ok(Self {
             inner: Arc::new(FsStoreInner {
-                objects_root,
-                tmp_root,
-                lock_path,
-                in_process_lock: RwLock::new(()),
+                objects_root: dirs.objects,
+                tmp_root: dirs.staging,
+                lock: StoreLock::new(lock_path),
                 version_seq: AtomicU64::new(1),
+                #[cfg(test)]
+                fail_object_dir_sync: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
 }
 
 impl FsStoreInner {
+    fn sync_object_dirs(&self, object: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_object_dir_sync.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(
+                "injected object directory sync failure",
+            ));
+        }
+        // A prior failed write may have created visible subdirectories as well as the leaf.
+        for dir in object
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&self.objects_root))
+        {
+            sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
     fn next_token(&self) -> VersionToken {
         let seq = self.version_seq.fetch_add(1, Ordering::Relaxed);
         VersionToken::new(format!("fs-{seq:020}-{}", Uuid::new_v4().simple()))
@@ -125,7 +166,6 @@ impl FsStoreInner {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
-        let _guard = lock_shared(&self.in_process_lock, &self.lock_path)?;
         let obj_path = object_file_path(&self.objects_root, path)?;
         let mut file = File::open(&obj_path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -135,6 +175,12 @@ impl FsStoreInner {
             }
         })?;
         let header = read_header(&mut file, path)?;
+        // A prior rename can be visible even when its directory sync failed.
+        self.sync_object_dirs(&obj_path).map_err(|e| {
+            StoreError::Unavailable(format!(
+                "confirm object directory durability for {path}: {e}"
+            ))
+        })?;
         let bytes = read_payload_range(&mut file, path, &header, range)?;
         Ok(Object {
             bytes,
@@ -144,7 +190,6 @@ impl FsStoreInner {
     }
 
     fn head_blocking(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
-        let _guard = lock_shared(&self.in_process_lock, &self.lock_path)?;
         let obj_path = object_file_path(&self.objects_root, path)?;
         let mut file = File::open(&obj_path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -168,7 +213,6 @@ impl FsStoreInner {
         body: &[u8],
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        let _guard = lock_exclusive(&self.in_process_lock, &self.lock_path)?;
         let obj_path = object_file_path(&self.objects_root, path)?;
         match mode {
             PutMode::Create => match File::open(&obj_path) {
@@ -199,7 +243,10 @@ impl FsStoreInner {
             }
         }
         let token = self.next_token();
-        write_framed_atomic(&self.objects_root, &self.tmp_root, &obj_path, &token, body)?;
+        write_framed_atomic(&self.tmp_root, &obj_path, &token, body)?;
+        self.sync_object_dirs(&obj_path).map_err(|e| {
+            StoreError::Indeterminate(format!("sync object directories after rename: {e}"))
+        })?;
         Ok(Stored {
             token,
             server_time: Some(Self::now_wall()),
@@ -211,7 +258,6 @@ impl FsStoreInner {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> Result<Vec<ObjectMeta>, StoreError> {
-        let _guard = lock_shared(&self.in_process_lock, &self.lock_path)?;
         let walk_root = match prefix {
             Some(p) => self.objects_root.join(p.as_str()),
             None => self.objects_root.clone(),
@@ -247,7 +293,6 @@ impl FsStoreInner {
     }
 
     fn delete_blocking(&self, path: &ObjectPath) -> Result<(), StoreError> {
-        let _guard = lock_exclusive(&self.in_process_lock, &self.lock_path)?;
         let obj_path = object_file_path(&self.objects_root, path)?;
         match fs::remove_file(&obj_path) {
             Ok(()) => {
@@ -275,17 +320,27 @@ impl ObjectStore for FilesystemObjectStore {
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
-        tokio::task::spawn_blocking(move || inner.get_blocking(&path, range))
+        self.inner
+            .lock
+            .run(
+                LockMode::Shared,
+                move || inner.get_blocking(&path, range),
+                || StoreError::Unavailable("filesystem get task failed".to_owned()),
+            )
             .await
-            .map_err(|e| StoreError::Unavailable(format!("filesystem get task failed: {e}")))?
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
-        tokio::task::spawn_blocking(move || inner.head_blocking(&path))
+        self.inner
+            .lock
+            .run(
+                LockMode::Shared,
+                move || inner.head_blocking(&path),
+                || StoreError::Unavailable("filesystem head task failed".to_owned()),
+            )
             .await
-            .map_err(|e| StoreError::Unavailable(format!("filesystem head task failed: {e}")))?
     }
 
     async fn put(
@@ -296,9 +351,14 @@ impl ObjectStore for FilesystemObjectStore {
     ) -> Result<Stored, StoreError> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
-        tokio::task::spawn_blocking(move || inner.put_blocking(&path, &body, mode))
+        self.inner
+            .lock
+            .run(
+                LockMode::Exclusive,
+                move || inner.put_blocking(&path, &body, mode),
+                || StoreError::Indeterminate("filesystem put task failed".to_owned()),
+            )
             .await
-            .map_err(|e| StoreError::Indeterminate(format!("filesystem put task failed: {e}")))?
     }
 
     async fn list(
@@ -309,21 +369,41 @@ impl ObjectStore for FilesystemObjectStore {
         let inner = Arc::clone(&self.inner);
         let prefix = prefix.cloned();
         let start_after = start_after.cloned();
-        tokio::task::spawn_blocking(move || {
-            inner.list_blocking(prefix.as_ref(), start_after.as_ref())
-        })
-        .await
-        .map_err(|e| StoreError::Unavailable(format!("filesystem list task failed: {e}")))?
+        self.inner
+            .lock
+            .run(
+                LockMode::Shared,
+                move || inner.list_blocking(prefix.as_ref(), start_after.as_ref()),
+                || StoreError::Unavailable("filesystem list task failed".to_owned()),
+            )
+            .await
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
-        tokio::task::spawn_blocking(move || inner.delete_blocking(&path))
+        self.inner
+            .lock
+            .run(
+                LockMode::Exclusive,
+                move || inner.delete_blocking(&path),
+                || StoreError::Unavailable("filesystem delete task failed".to_owned()),
+            )
             .await
-            .map_err(|e| StoreError::Unavailable(format!("filesystem delete task failed: {e}")))?
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn open_rejects_unsupported_directory_durability_before_creating_store() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = dir.path().join("store");
+    assert!(matches!(
+        FilesystemObjectStore::open(&root),
+        Err(StoreError::Invalid(message)) if message.contains("directory sync")
+    ));
+    assert!(!root.exists());
+}

@@ -18,6 +18,9 @@ pub trait ObjectStore: Send + Sync {
     fn redundancy(&self) -> Redundancy;
 
     /// Fetches an object or byte range (`OS4`, `OS5`).
+    ///
+    /// A successful read confirms that the returned version is durable according to
+    /// the store's guarantees, including when the write returned [`StoreError::Indeterminate`].
     fn get(
         &self,
         path: &ObjectPath,
@@ -107,7 +110,16 @@ pub trait Clock: Send + Sync {
     fn wall(&self) -> WallTime;
 
     /// Suspends until at least `now() + duration` (`CK3`).
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        async move {
+            let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+            self.sleep_until(MonoTime(self.now().0.saturating_add(delta_ns)))
+                .await;
+        }
+    }
+
+    /// Suspends until `now()` reaches the absolute monotonic `deadline` (`CK3`).
+    fn sleep_until(&self, deadline: MonoTime) -> impl Future<Output = ()> + Send;
 }
 
 /// Static-dispatch environment bundle injected into every engine component.

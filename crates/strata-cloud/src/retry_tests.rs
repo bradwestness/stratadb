@@ -206,6 +206,43 @@ mod s3_retry_tests {
     }
 
     #[tokio::test]
+    async fn s3_create_409_can_reconcile_an_empty_key_and_retry() {
+        let server = ScriptedHttpServer::start(vec![
+            http_response(
+                "409 Conflict",
+                "",
+                "<Error><Code>ConditionalRequestConflict</Code></Error>",
+            ),
+            http_response("404 Not Found", "", ""),
+            http_response("200 OK", "ETag: \"v1\"\r\n", ""),
+            http_response("412 Precondition Failed", "", "object already exists"),
+        ])
+        .await;
+        let store = build_s3_from_builder(s3_builder(&server.base_url), Redundancy::MultiZone)
+            .expect("build s3");
+        let path = ObjectPath::parse("p/0001.seg").expect("path");
+        let payload = Bytes::from_static(b"segment");
+
+        assert!(matches!(
+            store.put(&path, payload.clone(), PutMode::Create).await,
+            Err(StoreError::Indeterminate(_))
+        ));
+        assert!(matches!(
+            store.get(&path, Some(0..1024)).await,
+            Err(StoreError::NotFound(missing)) if missing == path
+        ));
+        store
+            .put(&path, payload.clone(), PutMode::Create)
+            .await
+            .expect("retry succeeds");
+        assert!(matches!(
+            store.put(&path, payload, PutMode::Create).await,
+            Err(StoreError::AlreadyExists(occupied)) if occupied == path
+        ));
+        assert_eq!(server.attempts(), 4);
+    }
+
+    #[tokio::test]
     async fn s3_create_500_does_not_retry_into_false_already_exists() {
         let server = ScriptedHttpServer::start(vec![
             http_response(

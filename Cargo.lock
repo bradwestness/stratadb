@@ -2019,6 +2019,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures",
+ "rand 0.9.5",
  "strata-node",
  "strata-proto",
  "strata-substrate",

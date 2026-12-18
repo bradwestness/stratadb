@@ -131,12 +131,15 @@ pub(crate) fn build_s3_from_builder(
     let store = builder
         .build()
         .map_err(|e| StoreError::Invalid(format!("build s3 store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
-        redundancy,
-        TokenRequirement::ETag,
-    ))
+    Ok(CloudObjectStore {
+        put_error: crate::error::map_s3_put_error,
+        ..CloudObjectStore::with_token_req(
+            Arc::new(store),
+            Arc::new(put_store),
+            redundancy,
+            TokenRequirement::ETag,
+        )
+    })
 }
 
 #[cfg(feature = "s3")]

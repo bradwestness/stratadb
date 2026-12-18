@@ -42,6 +42,11 @@ impl Clock for SystemClock {
     async fn sleep(&self, duration: Duration) {
         tokio::time::sleep(duration).await;
     }
+
+    async fn sleep_until(&self, deadline: MonoTime) {
+        let deadline = self.origin + Duration::from_nanos(deadline.0);
+        tokio::time::sleep_until(deadline.into()).await;
+    }
 }
 
 #[cfg(test)]

@@ -111,7 +111,7 @@ path       = ".strata-local/store"
 redundancy = "single-zone"
 ```
 
-`FilesystemObjectStore` (in `strata-host`) implements full create-only (`OS1`) and atomic CAS conditional updates (`OS2`) using sidecar version tokens and atomic renames on local disk, so you can run clusters and tests on a laptop with zero Docker containers or cloud credentials.
+`FilesystemObjectStore` (in `strata-host`) implements create-only writes (`OS1`) and atomic CAS conditional updates (`OS2`) using framed version tokens and atomic renames on local disk. The adapter requires Unix and a filesystem that supports syncing directories.
 
 ## Certifying Any Backend
 

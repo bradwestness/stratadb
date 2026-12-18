@@ -97,6 +97,7 @@ fn make_dev_ephemeral_cfg(dir: &Path) -> ServerConfig {
     cfg
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn single_node_dev_crud_patch_batch_idempotency_and_restart() {
     let dir = TempDir::new().expect("tempdir");
@@ -490,6 +491,7 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
     node.shutdown().await.expect("shutdown");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn two_node_rf2_live_http2_replication_fetch_heartbeat_and_restart() {
     let dir = TempDir::new().expect("tempdir");
@@ -652,6 +654,7 @@ async fn verify_heartbeat_and_fetch_log(
     assert!(fetched.len() >= 2, "expected barrier + data entry");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn append_stream_persists_pipelined_batches_over_http2() {
     let dir = TempDir::new().expect("tempdir");
@@ -733,6 +736,7 @@ async fn append_stream_persists_pipelined_batches_over_http2() {
     replica_node.shutdown().await.expect("shutdown");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn shutdown_completes_promptly_with_idle_open_append_stream_and_releases_journal_lock() {
     let dir = TempDir::new().expect("tempdir");
@@ -829,6 +833,7 @@ async fn shutdown_completes_promptly_with_idle_open_append_stream_and_releases_j
     restarted.shutdown().await.expect("shutdown restarted");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn shutdown_completes_promptly_with_stalled_fetch_log_stream() {
     let dir = TempDir::new().expect("tempdir");
@@ -925,6 +930,7 @@ async fn shutdown_completes_promptly_with_stalled_fetch_log_stream() {
     restarted.shutdown().await.expect("shutdown restarted");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn ensure_partition_head_fails_closed_when_head_missing_over_existing_journal() {
     let dir = TempDir::new().expect("tempdir");
@@ -1034,6 +1040,7 @@ async fn ensure_partition_head_fails_closed_when_head_missing_over_existing_jour
     recovered.shutdown().await.expect("shutdown recovered");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn concurrent_rf2_cold_start_bootstraps_without_tripping_dur003() {
     for round in 0..5_usize {
@@ -1096,6 +1103,7 @@ async fn concurrent_rf2_cold_start_bootstraps_without_tripping_dur003() {
     }
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn shutdown_aborts_queued_data_rpcs_without_executing_post_shutdown_writes() {
     let dir = TempDir::new().expect("tempdir");
@@ -1213,6 +1221,7 @@ async fn shutdown_aborts_queued_data_rpcs_without_executing_post_shutdown_writes
     restarted.shutdown().await.expect("shutdown restarted");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn dropping_running_node_aborts_liveness_and_releases_journal_lock() {
     let dir = TempDir::new().expect("tempdir");
@@ -1524,6 +1533,7 @@ async fn verify_stalled_put_force_cancels_on_drop(
     let _ = tokio::time::timeout(Duration::from_secs(3), drop_put_task).await;
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn shutdown_cancels_stalled_data_get_and_put_and_releases_journal_lock() {
     let dir = TempDir::new().expect("tempdir");
@@ -1625,6 +1635,7 @@ async fn assert_oversized_put_limit_exceeded(
     ));
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn live_grpc_emits_typed_error_details_and_handles_head_changed_and_stle() {
     let dir = TempDir::new().expect("tempdir");
@@ -1725,6 +1736,7 @@ async fn live_grpc_emits_typed_error_details_and_handles_head_changed_and_stle()
     node.shutdown().await.expect("shutdown");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn heartbeat_hlc_isolation_and_nonblocking_under_owner_lock() {
     let dir = TempDir::new().expect("tempdir");
@@ -1830,6 +1842,7 @@ async fn heartbeat_hlc_isolation_and_nonblocking_under_owner_lock() {
     node.shutdown().await.expect("shutdown");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn large_stle_append_fits_within_16mib_grpc_limit() {
     let dir = TempDir::new().expect("tempdir");
@@ -1920,6 +1933,7 @@ async fn large_stle_append_fits_within_16mib_grpc_limit() {
     node.shutdown().await.expect("shutdown");
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
 async fn running_node_boots_and_heals_corrupted_self_liveness_object() {
     use strata_node::coord::{LivenessRecord, liveness_path};
