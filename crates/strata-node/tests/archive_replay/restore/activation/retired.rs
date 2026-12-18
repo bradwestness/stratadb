@@ -307,8 +307,10 @@ async fn check_retired_upload(expire_activation_upload: bool) {
     let sources = successor_sources(&first, &second);
     assert!(matches!(
         ordinary_takeover(&env).await,
-        Err(ReplError::Coord(CoordError::InvalidTransition(reason)))
-            if reason.contains("pending A5 archive watermark")
+        Err(ReplError::Coord(CoordError::A5BarrierShortfall {
+            required: LogPosition(4),
+            ..
+        }))
     ));
     let (ordinary, _) = load_head(&env.store, PARTITION).await.unwrap();
     assert!(!ordinary.activated);

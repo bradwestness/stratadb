@@ -118,6 +118,7 @@ pub fn map_coord_error(err: &CoordError) -> Status {
         ),
         CoordError::EpochConflict { .. }
         | CoordError::InvalidTransition(_)
+        | CoordError::A5BarrierShortfall { .. }
         | CoordError::SealedPlanHeadChanged
         | CoordError::SealedRecoveryRequired { .. }
         | CoordError::OwnerStillLive { .. } => status_with_detail(
@@ -192,6 +193,7 @@ pub fn map_repl_error(err: &ReplError) -> Status {
         ReplError::LogMismatch { .. }
         | ReplError::MissingLogDevice
         | ReplError::Log(_)
+        | ReplError::A5Gap { .. }
         | ReplError::Codec(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }

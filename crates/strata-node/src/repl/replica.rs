@@ -136,7 +136,7 @@ impl ReplicaState {
     }
 
     /// Returns `true` if this replica holds an intact (non-partial-catchup) `Barrier` for `epoch`.
-    pub(crate) async fn has_intact_barrier_for_epoch(&self, epoch: Epoch) -> bool {
+    pub async fn has_intact_barrier_for_epoch(&self, epoch: Epoch) -> bool {
         self.inner.lock().await.has_intact_barrier_for_epoch(epoch)
     }
 

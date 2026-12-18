@@ -1,6 +1,7 @@
 //! Configuration and `STRATA_STORE_URL` parsing for `strata-node`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -8,6 +9,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use strata_cloud::{CloudObjectStore, CloudStoreConfig};
 use strata_host::{FilesystemObjectStore, FormattedJournal};
+use strata_node::coord::RetentionClass;
 use strata_node::{NodeConfig, TierProfile};
 use strata_substrate::Redundancy;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
@@ -104,6 +106,28 @@ pub struct NetworkConfig {
     /// Require a verified segment before acknowledging degraded full-profile mutations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_degraded_archive: bool,
+    /// Enable automatic takeover for archive streams that the operator verifies
+    /// have been continuously protected against deletion and replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_archive: Option<ProtectedArchiveConfig>,
+}
+
+/// Operator-verified protection for full-profile archives in one generation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedArchiveConfig {
+    pub generation: NonZeroU64,
+    pub retention_classes: BTreeSet<RetentionClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical: Vec<HistoricalArchiveConfig>,
+}
+
+/// An explicit retention class assignment for a historical activation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalArchiveConfig {
+    pub epoch: NonZeroU64,
+    pub retention_classes: BTreeSet<RetentionClass>,
 }
 
 impl Default for NetworkConfig {
@@ -119,6 +143,7 @@ impl Default for NetworkConfig {
             initial_owner: None,
             group_depth: None,
             require_degraded_archive: false,
+            protected_archive: None,
         }
     }
 }
@@ -179,7 +204,7 @@ impl LogDeviceConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum PrimaryStoreConfig {
     Filesystem(FilesystemConfig),
@@ -187,26 +212,26 @@ pub enum PrimaryStoreConfig {
     Cloud(CloudStoreConfig),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FilesystemConfig {
     pub adapter: FilesystemTag,
     pub path: PathBuf,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FilesystemTag {
     Filesystem,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MemoryConfig {
     pub adapter: MemoryTag,
     #[serde(default = "default_single_zone")]
     pub redundancy: Redundancy,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MemoryTag {
     Memory,

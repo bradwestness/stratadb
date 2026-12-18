@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use strata_node::{NodeConfig, TierProfile};
 use strata_server::{
@@ -141,7 +141,12 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
 
 fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
     if let Some(url) = args.store_url {
-        cfg.substrate.primary = parse_store_url(&url)?;
+        let primary = parse_store_url(&url)?;
+        ensure!(
+            cfg.network.protected_archive.is_none() || primary == cfg.substrate.primary,
+            "--store-url / STRATA_STORE_URL must match substrate.primary when network.protected_archive is configured"
+        );
+        cfg.substrate.primary = primary;
     }
     if let Some(node_id) = args.node_id {
         cfg.node.node_id = node_id;
@@ -165,6 +170,10 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
         cfg.network.advertise_addr = Some(advertise_addr);
     }
     if let Some(partition_id) = args.partition_id {
+        ensure!(
+            cfg.network.protected_archive.is_none() || partition_id == cfg.network.partition_id,
+            "--partition-id / STRATA_PARTITION_ID must match network.partition_id when network.protected_archive is configured"
+        );
         cfg.network.partition_id = partition_id;
     }
     for raw_peer in args.peers {
@@ -245,6 +254,73 @@ mod tests {
             node.env().log_device().expect("log device").durability(),
             DurabilityClass::Node
         );
+    }
+
+    #[test]
+    fn protected_archive_rejects_a_different_primary_store_override() {
+        let dir = TempDir::new().expect("tempdir");
+        let config_path = dir.path().join("node.toml");
+        let mut cfg = dev_config("node-a".into(), "local".into(), dir.path(), false);
+        let protection = r#"generation = 1
+retention_classes = ["standard"]"#;
+        cfg.network.protected_archive = Some(toml::from_str(protection).unwrap());
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let original = dir.path().join("store");
+        let replacement = dir.path().join("replacement");
+        let resolve = |path: &std::path::Path| {
+            let mut args = empty_start_args();
+            args.config = Some(config_path.clone());
+            args.store_url = Some(url::Url::from_file_path(path).unwrap().to_string());
+            resolve_start_config(args)
+        };
+        assert!(
+            resolve(&original)
+                .unwrap()
+                .network
+                .protected_archive
+                .is_some()
+        );
+        let error = resolve(&replacement).unwrap_err();
+        assert!(error.to_string().contains("network.protected_archive"));
+
+        cfg.network.protected_archive = None;
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+        let resolved = resolve(&replacement).unwrap();
+        assert!(matches!(resolved.substrate.primary,
+            strata_server::PrimaryStoreConfig::Filesystem(store) if store.path == replacement
+        ));
+    }
+
+    #[test]
+    fn protected_archive_rejects_a_different_partition_override() {
+        let dir = TempDir::new().expect("tempdir");
+        let config_path = dir.path().join("node.toml");
+        let mut cfg = dev_config("node-a".into(), "local".into(), dir.path(), false);
+        cfg.network.partition_id = "orders".to_owned();
+        cfg.network.protected_archive =
+            Some(toml::from_str("generation = 1\nretention_classes = [\"standard\"]").unwrap());
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let resolve = |partition: &str| {
+            let mut args = empty_start_args();
+            args.config = Some(config_path.clone());
+            args.partition_id = Some(partition.to_owned());
+            resolve_start_config(args)
+        };
+        let matching = resolve("orders").unwrap();
+        assert_eq!(matching.network.partition_id, "orders");
+        assert!(matching.network.protected_archive.is_some());
+        let error = resolve("p0").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must match network.partition_id")
+        );
+
+        cfg.network.protected_archive = None;
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(resolve("p0").unwrap().network.partition_id, "p0");
     }
 
     #[test]

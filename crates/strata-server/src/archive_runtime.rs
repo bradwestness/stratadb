@@ -18,7 +18,6 @@ use strata_node::repl::{
 };
 use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPoint, LogPosition};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
@@ -110,13 +109,38 @@ impl ArchiveSource {
     }
 }
 
-pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
-    let reporter = ctx.archive_durability.reporter();
+pub(crate) async fn run(ctx: &ServerContext) {
+    if let Some(worker) = prepare(ctx).await {
+        worker.run(ctx).await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<tokio::task::JoinHandle<()>> {
+    let worker = prepare(ctx).await?;
+    let ctx = Arc::clone(ctx);
+    Some(tokio::spawn(async move { worker.run(&ctx).await }))
+}
+
+struct ArchiveWorker {
+    config: UploaderConfig,
+    partition: ArchivePartition,
+    source: ArchiveSource,
+    reporter: durability::Reporter,
+}
+
+impl ArchiveWorker {
+    async fn run(self, ctx: &ServerContext) {
+        run_archive(ctx, self.config, self.partition, self.source, self.reporter).await;
+    }
+}
+
+async fn prepare(ctx: &ServerContext) -> Option<ArchiveWorker> {
     let source = ctx.archive_source.read().await.clone()?;
     if source.head.owner != ctx.node_id {
         return None;
     }
-    let node_epoch = ctx.env.local_node_epoch(&ctx.node_id)?.get();
+    let node_epoch = ctx.env.local_node_epoch(&ctx.node_id)?;
     let Some(partition) = ArchivePartition::parse(&ctx.partition_id) else {
         tracing::warn!(partition = %ctx.partition_id, "partition ID does not support segment archiving");
         return None;
@@ -125,14 +149,16 @@ pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
         generation: source.head.generation,
         retention_class: source.head.retention_class,
         node_id: ctx.node_id.clone(),
-        node_epoch,
+        node_epoch: node_epoch.get(),
         flush_tick: FLUSH_TICK,
         max_in_flight: 1,
     };
-    let ctx = Arc::clone(ctx);
-    Some(tokio::spawn(async move {
-        run_archive(&ctx, config, partition, source, reporter).await;
-    }))
+    Some(ArchiveWorker {
+        config,
+        partition,
+        source,
+        reporter: ctx.archive_durability.reporter(),
+    })
 }
 
 async fn run_archive(

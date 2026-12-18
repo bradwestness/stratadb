@@ -269,10 +269,13 @@ impl PartitionHead {
     }
 
     pub(crate) fn require_archive_barrier(&self, position: LogPosition) -> Result<(), CoordError> {
-        if position.0 < self.pending_archive_next_seq().max(1) {
-            return Err(CoordError::InvalidTransition(
-                "activation barrier must follow the pending A5 archive watermark".into(),
-            ));
+        let required = LogPosition(self.pending_archive_next_seq().max(1));
+        if position < required {
+            return Err(CoordError::A5BarrierShortfall {
+                epoch: self.epoch,
+                barrier: position,
+                required,
+            });
         }
         Ok(())
     }
