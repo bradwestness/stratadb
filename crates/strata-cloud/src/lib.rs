@@ -4,10 +4,18 @@
 //! `object_store` or cloud SDK types. Individual cloud backends are compiled
 //! selectively via Cargo features (`s3`, `s3-compatible`, `azure`, `gcs`).
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 mod builder;
 mod error;
+#[cfg(feature = "gcs")]
+mod gcs_range;
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+mod object_listing;
+mod range_body;
+#[cfg(feature = "s3")]
+mod s3_read;
 mod token;
 mod url;
 
@@ -21,8 +29,8 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    ByteRange, ChildPrefixPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
-    StoreError, Stored, WallTime,
+    ByteRange, ChildObjectPage, ChildObjectPageBuilder, ChildPrefixPage, Object, ObjectMeta,
+    ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored, WallTime,
 };
 
 use crate::builder::{build_azure, build_gcs, build_s3};
@@ -211,8 +219,11 @@ impl ObjectStore for CloudObjectStore {
         let res = match self.inner.get_opts(&os_path, opts).await {
             Ok(res) => res,
             Err(err) => {
-                if let Some(r) = range
-                    && matches!(err, OsError::Generic { .. })
+                let generic = matches!(err, OsError::Generic { .. });
+                let error = map_error(path, err);
+                if let Some(ref r) = range
+                    && generic
+                    && matches!(error, StoreError::Unavailable(_))
                 {
                     match self.head(path).await {
                         Ok(meta) if r.start >= meta.size => {
@@ -226,12 +237,15 @@ impl ObjectStore for CloudObjectStore {
                         Ok(_) | Err(_) => {}
                     }
                 }
-                return Err(map_error(path, err));
+                return Err(error);
             }
         };
         let token = encode_token(res.meta.e_tag.clone(), res.meta.version.clone());
         let server_time = meta_wall_time(&res.meta);
-        let bytes = res.bytes().await.map_err(|e| map_error(path, e))?;
+        let bytes = match range {
+            Some(requested) => range_body::collect(path, requested, res).await?,
+            None => res.bytes().await.map_err(|e| map_error(path, e))?,
+        };
         Ok(Object {
             bytes,
             token,
@@ -318,6 +332,28 @@ impl ObjectStore for CloudObjectStore {
             Ok(()) | Err(OsError::NotFound { .. }) => Ok(()),
             Err(err) => Err(map_error(path, err)),
         }
+    }
+
+    async fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+        if let Some(store) = &self.paginated {
+            return object_listing::list_page(store.as_ref(), prefix, continuation, limit).await;
+        }
+
+        let mut page = ChildObjectPageBuilder::new(prefix, continuation, limit)?;
+        let cloud_prefix = to_os_path(prefix)?;
+        let mut listing = self.inner.list(Some(&cloud_prefix));
+        while let Some(object) = listing.try_next().await.map_err(map_list_error)? {
+            if let Ok(path) = ObjectPath::parse(object.location.as_ref()) {
+                page.push(path);
+            }
+        }
+        Ok(page.finish())
     }
 
     async fn list_child_prefixes(

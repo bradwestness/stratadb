@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+mod listing;
+
 const MAX_BODY_BYTES: usize = 80 * 1024 * 1024;
 const LAST_MODIFIED_HTTP: &str = "Tue, 08 Dec 2026 00:00:00 GMT";
 const LAST_MODIFIED_ISO: &str = "2026-12-08T00:00:00Z";
@@ -179,7 +181,7 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<BucketState>>) -> Vec<u
     }
 
     match (req.method.as_str(), key_enc) {
-        ("GET", None | Some("")) => handle_list(raw_query, state),
+        ("GET", None | Some("")) => listing::handle_list(raw_query, state),
         ("PUT", Some(k)) => handle_put(&percent_decode(k, false), req, state),
         ("HEAD", Some(k)) => handle_get_or_head(&percent_decode(k, false), req, state, true),
         ("GET", Some(k)) => handle_get_or_head(&percent_decode(k, false), req, state, false),
@@ -303,51 +305,6 @@ fn handle_delete(key: &str, state: &Arc<Mutex<BucketState>>) -> Vec<u8> {
     } else {
         build_response("404 Not Found", &[], b"")
     }
-}
-
-fn handle_list(raw_query: &str, state: &Arc<Mutex<BucketState>>) -> Vec<u8> {
-    let mut prefix = String::new();
-    let mut start_after = None;
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match percent_decode(k, true).as_str() {
-            "prefix" => prefix = percent_decode(v, true),
-            "start-after" => start_after = Some(percent_decode(v, true)),
-            _ => {}
-        }
-    }
-
-    let guard = state.lock().expect("lock bucket state");
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
-    );
-    for (key, obj) in &guard.objects {
-        if !prefix.is_empty() && !key.starts_with(&prefix) {
-            continue;
-        }
-        if let Some(ref after) = start_after
-            && key.as_str() <= after.as_str()
-        {
-            continue;
-        }
-        let esc_key = xml_escape(key);
-        let esc_etag = xml_escape(&obj.etag);
-        xml.push_str("<Contents><Key>");
-        xml.push_str(&esc_key);
-        xml.push_str("</Key><LastModified>");
-        xml.push_str(LAST_MODIFIED_ISO);
-        xml.push_str("</LastModified><ETag>");
-        xml.push_str(&esc_etag);
-        xml.push_str("</ETag><Size>");
-        xml.push_str(&obj.body.len().to_string());
-        xml.push_str("</Size></Contents>");
-    }
-    xml.push_str("</ListBucketResult>");
-    build_response(
-        "200 OK",
-        &[("Content-Type", "application/xml")],
-        xml.as_bytes(),
-    )
 }
 
 fn parse_byte_range(header: &str) -> Option<(usize, usize)> {

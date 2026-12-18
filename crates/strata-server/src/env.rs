@@ -1,7 +1,7 @@
 //! Concrete host [`Env`] wiring (`ConfiguredObjectStore`, `ConfiguredLogDevice`,
 //! `TonicPeerTransport`, and `SystemClock`).
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -15,9 +15,9 @@ use strata_host::{
 use strata_node::StrataNode;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
-    ByteRange, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry, LogError, LogPoint,
-    LogPosition, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, ReplicaMeta,
-    StoreError, Stored,
+    ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry,
+    LogError, LogPoint, LogPosition, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode,
+    Redundancy, ReplicaMeta, StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -85,6 +85,31 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.delete(path).await,
             Self::Memory(s) => s.delete(path).await,
             Self::Cloud(s) => s.delete(path).await,
+        }
+    }
+
+    async fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        match self {
+            Self::Filesystem(store) => {
+                store
+                    .list_child_objects_page(prefix, continuation, limit)
+                    .await
+            }
+            Self::Memory(store) => {
+                store
+                    .list_child_objects_page(prefix, continuation, limit)
+                    .await
+            }
+            Self::Cloud(store) => {
+                store
+                    .list_child_objects_page(prefix, continuation, limit)
+                    .await
+            }
         }
     }
 

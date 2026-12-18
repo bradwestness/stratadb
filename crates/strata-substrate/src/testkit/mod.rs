@@ -6,6 +6,7 @@
 mod log_and_clock;
 mod object_store;
 mod object_store_large;
+mod object_store_paging;
 
 use std::fmt;
 

@@ -11,6 +11,13 @@ use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy, StoreError}
 use crate::CloudObjectStore;
 use crate::token::TokenRequirement;
 
+#[cfg(any(feature = "s3", feature = "gcs"))]
+mod catalog_discovery;
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+mod object_listing;
+#[cfg(feature = "s3")]
+mod ranged_reads;
+
 #[tokio::test]
 async fn put_dispatches_to_put_inner_while_reads_and_deletes_use_inner() {
     let read_store = Arc::new(InMemory::new());
@@ -83,7 +90,6 @@ mod http_retry_harness {
     pub(super) struct ScriptedHttpServer {
         pub(super) base_url: String,
         attempts: Arc<AtomicUsize>,
-        #[cfg(feature = "s3")]
         pub(super) request_targets: Arc<Mutex<Vec<String>>>,
         handle: JoinHandle<()>,
     }
@@ -97,9 +103,7 @@ mod http_retry_harness {
             let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
             let attempts = Arc::new(AtomicUsize::new(0));
             let attempts_bg = Arc::clone(&attempts);
-            #[cfg(feature = "s3")]
             let request_targets = Arc::new(Mutex::new(Vec::new()));
-            #[cfg(feature = "s3")]
             let targets_bg = Arc::clone(&request_targets);
 
             let handle = tokio::spawn(async move {
@@ -129,7 +133,6 @@ mod http_retry_harness {
                         }
                     };
                     let headers = String::from_utf8_lossy(&buf[..header_end]);
-                    #[cfg(feature = "s3")]
                     if let Some(target) = headers.split_whitespace().nth(1) {
                         targets_bg.lock().await.push(target.to_owned());
                     }
@@ -159,7 +162,6 @@ mod http_retry_harness {
             Self {
                 base_url: format!("http://{addr}"),
                 attempts,
-                #[cfg(feature = "s3")]
                 request_targets,
                 handle,
             }

@@ -16,6 +16,7 @@ mod root;
 use std::fs::TryLockError;
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use strata_substrate::memory::matches_prefix;
 use strata_substrate::{
-    ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
-    Stored, VersionToken, WallTime,
+    ByteRange, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
+    StoreError, Stored, VersionToken, WallTime,
 };
 use uuid::Uuid;
 
@@ -388,6 +389,32 @@ impl ObjectStore for FilesystemObjectStore {
                 LockMode::Exclusive,
                 move || inner.delete_blocking(&path),
                 || StoreError::Unavailable("filesystem delete task failed".to_owned()),
+            )
+            .await
+    }
+
+    async fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.clone();
+        let continuation = continuation.map(str::to_owned);
+        self.inner
+            .lock
+            .run(
+                LockMode::Shared,
+                move || {
+                    self::io::child_object_page(
+                        &inner.objects_root,
+                        &prefix,
+                        continuation.as_deref(),
+                        limit,
+                    )
+                },
+                || StoreError::Unavailable("filesystem child object list task failed".into()),
             )
             .await
     }

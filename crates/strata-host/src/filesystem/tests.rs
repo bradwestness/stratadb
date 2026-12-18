@@ -340,31 +340,33 @@ async fn unpolled_filesystem_futures_do_not_mutate_state() {
 }
 
 #[tokio::test]
-async fn corrupt_object_headers_fail_safely_without_panicking() {
+async fn malformed_object_headers_report_corruption() {
     let dir = TempDir::new().expect("tempdir");
     let store = FilesystemObjectStore::open(dir.path()).expect("open");
-    let bad_magic = ObjectPath::parse("corrupt/magic").expect("path");
-    let huge_tok = ObjectPath::parse("corrupt/huge").expect("path");
+    let path = ObjectPath::parse("malformed").expect("path");
+    let file = dir.path().join("objects/malformed@obj");
+    let header = |len: u32, token: &[u8]| [OBJECT_MAGIC, &len.to_le_bytes()[..], token].concat();
 
-    fs::create_dir_all(dir.path().join("objects/corrupt")).expect("mkdir");
-    fs::write(
-        dir.path().join("objects/corrupt/magic@obj"),
-        b"BADMAGIC1234",
-    )
-    .expect("write");
-    let mut huge = Vec::new();
-    huge.extend_from_slice(OBJECT_MAGIC);
-    huge.extend_from_slice(&u32::MAX.to_le_bytes());
-    fs::write(dir.path().join("objects/corrupt/huge@obj"), &huge).expect("write");
-
-    assert!(matches!(
-        store.head(&bad_magic).await,
-        Err(StoreError::Unavailable(_))
-    ));
-    assert!(matches!(
-        store.get(&huge_tok, None).await,
-        Err(StoreError::Unavailable(_))
-    ));
+    for (frame, expected) in [
+        (b"BADMAGIC1234".to_vec(), "invalid header magic"),
+        (OBJECT_MAGIC.to_vec(), "truncated header"),
+        (header(0, b""), "invalid token length"),
+        (header(u32::MAX, b""), "invalid token length"),
+        (header(2, b"x"), "truncated header"),
+        (header(1, b"\xff"), "invalid token UTF-8"),
+    ] {
+        fs::write(&file, frame).expect("write malformed frame");
+        assert!(matches!(
+            store.head(&path).await,
+            Err(StoreError::Corrupt { path: actual, reason })
+                if actual == path && reason.starts_with(expected)
+        ));
+        assert!(matches!(
+            store.get(&path, None).await,
+            Err(StoreError::Corrupt { path: actual, reason })
+                if actual == path && reason.starts_with(expected)
+        ));
+    }
 }
 
 #[tokio::test]

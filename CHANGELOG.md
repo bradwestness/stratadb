@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Archive catalog discovery pages immediate objects in a single uploader incarnation. It reports removed or invalid catalogs, including corrupt filesystem frames and unreadable cloud objects, and retries transient failures at the same candidate. Cloud adapters enforce listing entry and range body limits. Catalog publication retries a minute if its existing object disappears during collision readback.
 - The catalog replay reader streams full-profile journal entries from a verified anchor. It checks physical gaps and fences, activation history, and each entry's predecessor before advancing.
 - Live full-profile owners publish UTC-minute catalogs from durable, activation-verified segment streams. Catalogs support textual partition IDs and keep a separate watermark for each head.
 - Full-profile owners archive their committed and applied journal prefix in replayable STLE v3 frames. Live owners rebuild the prefix in a new incarnation's archive after restart, batching across journal pages. Portable textual partition IDs use dedicated segment namespaces.
@@ -44,6 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Project site (`site/` — skeuomorphic mountaineering gear, topographic field atlas, and multi-layer parallax descent through Earth's geological strata), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
 
 ### Fixed
+- Archive catalog publication skips corrupt occupied minutes. Discovery skips GCS objects whose transcoding prevents bounded reads, and cloud listing ignores oversized error bodies and XML-unsafe foreign keys.
+- Cloud archive catalog discovery advances past listing pages that contain unsupported object names or directory prefixes.
 - Archive uploader shutdown publishes completed segment uploads and retries readback of canceled creates within a bounded window. Catalog publication rolls over during stalled segment reads and preserves in-flight reads and writes during bounded shutdown.
 - Filesystem stores sync the ancestry of the store root, object directory, and staging directory, including symlink targets and alias directories. Readback confirms object directory durability, and opening the adapter requires Unix directory sync support.
 - Filesystem store lock waits are cancellable, so stopping an archive uploader releases waiting segments and allows the runtime to shut down while another process holds the store lock.

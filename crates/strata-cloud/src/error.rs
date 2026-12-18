@@ -6,6 +6,20 @@ use strata_substrate::{ObjectPath, StoreError};
 
 /// Maps errors from read/head/delete operations (`OS10`).
 pub(crate) fn map_error(path: &ObjectPath, err: OsError) -> StoreError {
+    #[cfg(feature = "gcs")]
+    if has_source::<crate::gcs_range::TranscodedRange>(&err) {
+        return StoreError::Unreadable {
+            path: path.clone(),
+            reason: crate::gcs_range::TranscodedRange.to_string(),
+        };
+    }
+    #[cfg(feature = "s3")]
+    if has_source::<crate::s3_read::OfflineObject>(&err) {
+        return StoreError::Unreadable {
+            path: path.clone(),
+            reason: crate::s3_read::OfflineObject.to_string(),
+        };
+    }
     match err {
         OsError::AlreadyExists { .. } => StoreError::AlreadyExists(path.clone()),
         OsError::Precondition { .. } => StoreError::Precondition(path.clone()),
@@ -25,6 +39,18 @@ pub(crate) fn map_error(path: &ObjectPath, err: OsError) -> StoreError {
         )),
         other => StoreError::Unavailable(other.to_string()),
     }
+}
+
+#[cfg(any(feature = "s3", feature = "gcs"))]
+fn has_source<T: std::error::Error + 'static>(error: &OsError) -> bool {
+    let mut source: &dyn std::error::Error = error;
+    while let Some(next) = source.source() {
+        if next.is::<T>() {
+            return true;
+        }
+        source = next;
+    }
+    false
 }
 
 /// Maps errors from prefix-listing streams (`OS10`).

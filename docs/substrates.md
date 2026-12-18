@@ -26,7 +26,7 @@ Any PaaS object store or self-hosted S3-compatible service can power StrataDB as
 | `OS7` | **Metadata-only `head`** | Forward probing without downloading bodies | HTTP `HEAD` |
 | `OS8` | **Idempotent `delete`** | GC and cleanup; missing object returns `Ok(())` | HTTP `DELETE` |
 | `OS9` | **Server timestamp (optional)** | HLC drift bounding only (never safety); falls back to local wall clock | HTTP `Date` / `last_modified` |
-| `OS10` | **Semantic error mapping** | Translates provider HTTP errors into `AlreadyExists`, `Precondition`, `NotFound`, `Unavailable`, `Indeterminate` | Adapter-internal |
+| `OS10` | **Semantic error mapping** | Distinguishes conditional conflicts, missing objects, corrupt data, unreadable objects, transient unavailability, indeterminate writes, and invalid requests | Adapter-internal |
 | `OS11` | **Large create-only puts** | Multipart SST / segment uploads (up to 64 MiB) must remain atomic `Create` | Verified explicitly by `testkit` |
 | `OS12` | **Declared redundancy** | Multi-zone clusters refuse single-zone primary stores at startup | Config metadata (`multi-zone` vs `single-zone`) |
 

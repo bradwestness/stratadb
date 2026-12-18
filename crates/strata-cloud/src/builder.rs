@@ -14,6 +14,8 @@ use strata_substrate::{Redundancy, StoreError};
 
 use crate::CloudObjectStore;
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+use crate::object_listing::ListPageConnector;
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 use crate::token::TokenRequirement;
 
 #[cfg(feature = "gcs")]
@@ -154,7 +156,7 @@ where
     use object_store::ClientConfigKey;
     use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 
-    let mut builder = AmazonS3Builder::new();
+    let mut builder = AmazonS3Builder::new().with_http_connector(ListPageConnector::S3);
     for (os_key, os_value) in env_vars {
         let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str()) else {
             continue;
@@ -252,7 +254,7 @@ where
     use object_store::ClientConfigKey;
     use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 
-    let mut builder = MicrosoftAzureBuilder::new();
+    let mut builder = MicrosoftAzureBuilder::new().with_http_connector(ListPageConnector::AZURE);
     let mut msi_endpoint: Option<String> = None;
 
     for (os_key, os_value) in env_vars {
@@ -366,7 +368,7 @@ where
     use object_store::ClientConfigKey;
     use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 
-    let mut builder = GoogleCloudStorageBuilder::new();
+    let mut builder = GoogleCloudStorageBuilder::new().with_http_connector(ListPageConnector::GCS);
     let mut fallback_service_account: Option<String> = None;
     let mut explicit_google_service_account = false;
 
