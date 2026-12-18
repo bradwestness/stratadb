@@ -101,6 +101,59 @@ async fn live_staged_a5_publishes_each_mutation_after_its_shared_receipt() {
         .unwrap();
 }
 
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
+#[tokio::test]
+async fn staged_restart_preserves_the_verified_prefix_and_lands_its_new_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = RunningNode::start(staged_config(dir.path())).await.unwrap();
+    let first_boot = first.env().local_node_epoch("node-a").unwrap();
+    let prior = put_document(&first, "prior").await;
+    first.shutdown().await.unwrap();
+
+    let restarted = RunningNode::start(staged_config(dir.path())).await.unwrap();
+    let env = restarted.env();
+    assert!(env.local_node_epoch("node-a").unwrap() > first_boot);
+    let (head, _) = load_head(env.primary_store(), "p0").await.unwrap();
+    let barrier = LogPosition(prior.position + 1);
+    assert_eq!(head.epoch, Epoch(prior.epoch + 1));
+    assert_eq!(
+        head.owner_history[&head.epoch.0].last_position,
+        Some(barrier)
+    );
+    let mut restart_stream = reader(&restarted).await;
+    let ArchiveStep::Segment(first_slot) = restart_stream.next().await.unwrap() else {
+        panic!("restart must land its activation barrier before serving")
+    };
+    let [run] = first_slot.runs() else {
+        panic!("verified old prefix should already be covered")
+    };
+    let frames = run.frames().collect::<Vec<_>>();
+    let [frame] = frames.as_slice() else {
+        panic!("only the new barrier requires upload")
+    };
+    let decoded = decode_stle(frame).unwrap();
+    assert_eq!(decoded.header.position, barrier);
+    assert_eq!(decoded.header.prev_epoch, Epoch(prior.epoch));
+    assert_eq!(decoded.header.kind, StleKind::Barrier);
+    assert_eq!(decoded.header.flags, STLE_FLAG_STAGED_A5);
+    drop(restart_stream);
+
+    let mut client = StrataDataClient::connect(restarted.endpoint_uri())
+        .await
+        .unwrap();
+    let retry = PutRequest {
+        durability: Durability::Archived.into(),
+        ..put_request("prior")
+    };
+    let old = client.put(retry).await.unwrap().into_inner();
+    assert_eq!(old.achieved_durability(), Durability::Archived);
+    assert!(old.deduplicated);
+    assert_eq!(old.version, Some(prior));
+    let new = put_document(&restarted, "after-restart").await;
+    assert_eq!(new.position, barrier.0 + 1);
+    restarted.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn shared_slot_collision_keeps_live_staged_a5_unpublished() {
     let dir = tempfile::tempdir().unwrap();

@@ -5,6 +5,15 @@ use strata_substrate::{Epoch, LogDevice, LogEntry};
 use super::{ReplError, ReplicaInner, ReplicaState};
 
 impl ReplicaState {
+    /// Compares bytes loaded from the durable journal before a restart. The caller supplies
+    /// independent publication evidence because startup has not rebuilt the commit index yet.
+    pub async fn matches_restart_entry(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
+        let guard = self.inner.lock().await;
+        !guard.needs_resync
+            && guard.promised_epoch == expected_epoch
+            && guard.entries.get(&entry.position) == Some(entry)
+    }
+
     /// Compares an archive entry to a cached committed entry without starting journal I/O.
     /// An interrupted write or changed promise makes the cached proof unavailable.
     pub async fn matches_cached_commit(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {

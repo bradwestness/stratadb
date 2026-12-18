@@ -6,7 +6,7 @@ use std::time::Duration;
 use strata_node::archive::{ArchiveCandidate, ArchiveRecovery, RecoveryError, RecoveryStep};
 use strata_node::coord::PartitionHead;
 use strata_node::repl::ReplicaState;
-use strata_substrate::{Clock, Env, LogPoint, LogPosition};
+use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
 
 use crate::env::ConfiguredObjectStore;
 use crate::grpc::{ServerContext, wait_for_shutdown};
@@ -79,6 +79,27 @@ pub(super) async fn find(
     head: &PartitionHead,
     applied: LogPosition,
 ) -> Option<ResumePlan> {
+    search(ctx, head, applied, Proof::Committed).await
+}
+
+pub(super) async fn find_for_restart(
+    ctx: &ServerContext,
+    head: &PartitionHead,
+) -> Option<ResumePlan> {
+    let published = head
+        .owner_history
+        .get(&head.epoch.0)
+        .and_then(|entry| entry.last_position.or(entry.first_position))
+        .unwrap_or(LogPosition(0));
+    search(ctx, head, published, Proof::Restart).await
+}
+
+async fn search(
+    ctx: &ServerContext,
+    head: &PartitionHead,
+    published: LogPosition,
+    proof: Proof,
+) -> Option<ResumePlan> {
     let replica = ctx.replica.as_deref()?;
     let store = ctx.env.primary_store();
     let advisory_store = super::advisory_filesystem_store(store);
@@ -87,7 +108,8 @@ pub(super) async fn find(
         store: advisory_store.as_ref().unwrap_or(store),
         replica,
         head,
-        applied,
+        published,
+        proof,
         plan: ResumePlan::default(),
     };
     let mut shutdown = ctx.subscribe_shutdown();
@@ -111,21 +133,23 @@ struct Search<'a> {
     store: &'a ConfiguredObjectStore,
     replica: &'a ReplicaState,
     head: &'a PartitionHead,
-    applied: LogPosition,
+    published: LogPosition,
+    proof: Proof,
     plan: ResumePlan,
 }
 
 impl Search<'_> {
     async fn run(&mut self) -> Result<(), RecoveryError> {
-        let mut replay = ArchiveRecovery::open(self.store, self.head, self.plan.point).await?;
-        while self.plan.point.position < self.applied {
+        let mut replay = match self.proof {
+            Proof::Committed => {
+                ArchiveRecovery::open(self.store, self.head, self.plan.point).await?
+            }
+            Proof::Restart => ArchiveRecovery::open_for_restart(self.store, self.head).await?,
+        };
+        while self.plan.point.position < self.published {
             match replay.next().await {
                 Ok(RecoveryStep::Candidate(candidate)) => {
-                    if !self
-                        .replica
-                        .matches_cached_commit(self.head.epoch, &candidate.entry)
-                        .await
-                    {
+                    if !self.matches_published(&candidate.entry).await {
                         replay.skip_incarnation();
                     } else if !self.plan.record(self.head, &candidate) {
                         break;
@@ -145,4 +169,27 @@ impl Search<'_> {
         }
         Ok(())
     }
+
+    async fn matches_published(&self, entry: &LogEntry) -> bool {
+        if entry.position > self.published {
+            return false;
+        }
+        match self.proof {
+            Proof::Committed => {
+                self.replica
+                    .matches_cached_commit(self.head.epoch, entry)
+                    .await
+            }
+            Proof::Restart => {
+                self.replica
+                    .matches_restart_entry(self.head.epoch, entry)
+                    .await
+            }
+        }
+    }
+}
+
+enum Proof {
+    Committed,
+    Restart,
 }

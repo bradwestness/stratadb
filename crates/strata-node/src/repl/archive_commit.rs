@@ -6,7 +6,7 @@ use std::time::Duration;
 use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
 use tokio::sync::Mutex;
 
-use super::degraded::{upload_degraded_range, verify_degraded_authority};
+use super::degraded::{upload_degraded_range, verify_authority, verify_degraded_authority};
 use super::stle::journal_metadata;
 use super::{PartitionOwner, ReplError};
 use crate::coord::{CoordError, PartitionHead, RetentionClass};
@@ -168,6 +168,7 @@ impl PartitionOwner {
         } else {
             None
         };
+        let check = self.store_check();
         let upload_res = upload_degraded_range(
             env,
             &self.head.partition_id,
@@ -175,6 +176,7 @@ impl PartitionOwner {
             &self.local_replica,
             &mut self.degraded_uploaded_pos,
             target_pos,
+            check,
         )
         .await;
         self.map_fenced(upload_res)?;
@@ -182,7 +184,7 @@ impl PartitionOwner {
             let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
             self.check_local_not_fenced(log).await?;
         }
-        let post = verify_degraded_authority(env, &self.head, &self.node_id, target_pos).await;
+        let post = verify_authority(env, &self.head, &self.node_id, target_pos, check).await;
         let (head, token) = self.map_fenced(post)?;
         Ok(VerifiedDegradedUpload {
             stage_scope,
@@ -248,10 +250,7 @@ impl PartitionOwner {
         };
         tokio::select! {
             biased;
-            () = env.clock().sleep(STAGED_ARCHIVE_BUDGET) => Err(ReplError::QuorumFailed {
-                position: target_pos,
-                reason: "staged archive did not land within two seconds".into(),
-            }),
+            () = env.clock().sleep(STAGED_ARCHIVE_BUDGET) => Err(ReplError::StagedArchiveTimeout { position: target_pos }),
             result = upload => result.map(|()| scope).map_err(|err| map_archive_failure(target_pos, err)),
         }
     }

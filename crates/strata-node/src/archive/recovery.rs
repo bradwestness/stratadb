@@ -64,6 +64,27 @@ pub struct ArchiveRecovery<'a, S> {
 }
 
 impl<'a, S: ObjectStore> ArchiveRecovery<'a, S> {
+    /// Includes the outgoing activated incarnation when verifying a restart prefix.
+    /// The caller must still verify every candidate against its local durable journal.
+    pub async fn open_for_restart(
+        store: &'a S,
+        head: &'a PartitionHead,
+    ) -> Result<Self, RecoveryError> {
+        let mut recovery = Self::open(store, head, LogPoint::default()).await?;
+        if head.activated
+            && head
+                .owner_history
+                .get(&head.epoch.0)
+                .is_some_and(|entry| entry.authorizes_upload(&head.owner, head.owner_node_epoch))
+        {
+            recovery.remaining.push_back(ArchiveIncarnation {
+                node_id: head.owner.clone(),
+                node_epoch: head.owner_node_epoch,
+            });
+        }
+        Ok(recovery)
+    }
+
     /// Opens a bounded search starting at a caller-verified journal point.
     pub async fn open(
         store: &'a S,

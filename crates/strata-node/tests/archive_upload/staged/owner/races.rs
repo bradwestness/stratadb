@@ -1,5 +1,53 @@
 use super::*;
 
+#[tokio::test]
+async fn staged_activation_preserves_transient_authority_read_errors() {
+    for path in [
+        format!("partitions/{PARTITION}/head"),
+        format!("partitions/{PARTITION}/fences"),
+        format!("partitions/{PARTITION}/fences/node-a-e{:020}-s{:020}", 1, 1),
+    ] {
+        let (env, mut events) = full_env(Behavior::Normal);
+        let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+        let fence = ObjectPath::parse(format!(
+            "partitions/{PARTITION}/fences/node-a-e{:020}-s{:020}",
+            1, 1,
+        ))
+        .unwrap();
+        env.store
+            .put(
+                &fence,
+                Bytes::from_static(br#"{"survivor_node":"node-a","epoch":1}"#),
+                PutMode::Create,
+            )
+            .await
+            .unwrap();
+        env.store.hold_next_legacy_put.store(true, Ordering::SeqCst);
+        let activation = start_activation(&env, owner);
+        land_slot(&env, &mut events, 1).await;
+        bounded(env.store.legacy_put_entered.notified()).await;
+        *env.store.unavailable_read.lock().unwrap() = Some(ObjectPath::parse(&path).unwrap());
+        env.store.legacy_put_release.add_permits(1);
+
+        let (mut owner, result) = bounded(activation).await.unwrap();
+        assert!(
+            matches!(result, Err(ReplError::Store(StoreError::Unavailable(_)))),
+            "{path}: {result:?}"
+        );
+        assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
+        assert_eq!(
+            bounded(owner.recover_and_activate(env.as_ref()))
+                .await
+                .unwrap(),
+            LogPosition(1)
+        );
+        assert_eq!(watermark(owner.head()), Some(LogPosition(1)));
+        assert_eq!(env.store.attempts.load(Ordering::SeqCst), 1);
+        drop(owner);
+        bounded(worker).await.unwrap();
+    }
+}
+
 fn competing_owner(
     env: &Arc<TestEnv>,
     owner: PartitionOwner,
@@ -18,12 +66,6 @@ fn competing_owner(
         other.with_staged_archive(queue),
         worker,
     )
-}
-
-async fn land_slot(env: &TestEnv, events: &mut mpsc::UnboundedReceiver<Event>, sequence: u64) {
-    emit_flush(env).await;
-    assert_eq!(next_event(events).await, Event::Create(slot(sequence)));
-    assert_eq!(next_event(events).await, Event::Land(slot(sequence)));
 }
 
 #[tokio::test]
@@ -258,19 +300,25 @@ async fn retention_change_during_activation(timeout: bool) {
     }
 
     let (owner, result) = bounded(activation).await.unwrap();
-    assert!(matches!(
-        result,
-        Err(ReplError::QuorumFailed {
-            position: LogPosition(1),
-            ..
-        })
-    ));
     let (head, token) = load_head(&env.store, PARTITION).await.unwrap();
     assert_eq!(head, pending);
     if timeout {
+        assert!(matches!(
+            result,
+            Err(ReplError::StagedArchiveTimeout {
+                position: LogPosition(1)
+            })
+        ));
         assert_eq!(owner.head().retention_class, RetentionClass::Standard);
         env.store.first_gate.add_permits(1);
     } else {
+        assert!(matches!(
+            result,
+            Err(ReplError::QuorumFailed {
+                position: LogPosition(1),
+                ..
+            })
+        ));
         assert_eq!(owner.head(), &head);
         assert_eq!(owner.head_token(), &token);
     }

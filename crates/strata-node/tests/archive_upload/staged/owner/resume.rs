@@ -278,9 +278,8 @@ async fn slow_resumed_slot_keeps_its_in_flight_read_across_owner_timeouts() {
     let (mut owner, result) = bounded(attempt).await.unwrap();
     assert!(matches!(
         result,
-        Err(ReplError::QuorumFailed {
-            position: LogPosition(2),
-            ..
+        Err(ReplError::StagedArchiveTimeout {
+            position: LogPosition(2)
         })
     ));
     assert_eq!(watermark(owner.head()), Some(LogPosition(1)));

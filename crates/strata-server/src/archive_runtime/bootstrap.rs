@@ -1,11 +1,11 @@
-//! Hands the staged uploader from the first activation to the live journal source.
+//! Hands the staged uploader from startup activation to the live journal source.
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use strata_node::coord::PartitionHead;
+use anyhow::{Context, Result, ensure};
+use strata_node::coord::{PartitionHead, RetentionClass};
 use strata_node::doc::{ArchivePrefix, JournalUploadQueue, PartitionDocumentStore};
-use strata_substrate::Epoch;
+use strata_substrate::{Env, Epoch};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -16,13 +16,24 @@ use super::{ArchiveSource, ArchiveWorker, resume, validate_staged_scope};
 type AppliedPrefix = watch::Receiver<Option<ArchivePrefix>>;
 
 pub(crate) struct BootstrapArchive {
+    generation: u64,
+    retention_class: RetentionClass,
     queue: Arc<Mutex<JournalUploadQueue>>,
     applied: Mutex<Option<oneshot::Sender<AppliedPrefix>>>,
 }
 
 impl BootstrapArchive {
-    pub(crate) fn queue(&self) -> Arc<Mutex<JournalUploadQueue>> {
-        Arc::clone(&self.queue)
+    pub(crate) fn queue(&self, head: &PartitionHead) -> Result<Arc<Mutex<JournalUploadQueue>>> {
+        self.verify_scope(head)?;
+        Ok(Arc::clone(&self.queue))
+    }
+
+    fn verify_scope(&self, head: &PartitionHead) -> Result<()> {
+        ensure!(
+            self.generation == head.generation && self.retention_class == head.retention_class,
+            "startup archive stream changed during owner recovery"
+        );
+        Ok(())
     }
 
     async fn follow(&self, source: &ArchiveSource) -> Result<()> {
@@ -54,31 +65,61 @@ impl BootstrapWorker {
     }
 }
 
-pub(crate) fn prepare_bootstrap(
+pub(crate) async fn prepare_bootstrap(
     ctx: &mut ServerContext,
     head: Option<&PartitionHead>,
 ) -> Result<Option<BootstrapWorker>> {
-    let Some(head) = head.filter(|head| should_stage_initial_barrier(ctx, head)) else {
+    let Some(head) =
+        head.filter(|head| ctx.staged_a5.is_some() && head.owner == ctx.node_id && head.degraded)
+    else {
         return Ok(None);
     };
+    let restart = should_stage_restart(ctx, head).await;
+    if !restart && !should_stage_initial_barrier(head) {
+        return Ok(None);
+    }
     validate_staged_scope(ctx, head)?;
-    let worker = ArchiveWorker::open(ctx, head, resume::ResumePlan::default())?;
+    let resumed = if restart {
+        let replica = ctx.replica.as_deref().context("missing restart replica")?;
+        let resumed = resume::find_for_restart(ctx, head)
+            .await
+            .context("archive generation changed during startup search")?;
+        // Every skipped entry matched the durable journal below the old head's
+        // published boundary. Protect that prefix before accepting any peer RPCs.
+        replica.advance_commit_index(resumed.point().position).await;
+        resumed
+    } else {
+        resume::ResumePlan::default()
+    };
+    let worker = ArchiveWorker::open(ctx, head, resumed)?;
     let (tx, applied) = oneshot::channel();
     ctx.bootstrap_archive = Some(BootstrapArchive {
+        generation: head.generation,
+        retention_class: head.retention_class,
         queue: Arc::clone(&worker.queue),
         applied: Mutex::new(Some(tx)),
     });
     Ok(Some(BootstrapWorker { worker, applied }))
 }
 
-fn should_stage_initial_barrier(ctx: &ServerContext, head: &PartitionHead) -> bool {
-    ctx.staged_a5.is_some()
-        && head.owner == ctx.node_id
-        && head.epoch == Epoch(1)
-        && head.degraded
+fn should_stage_initial_barrier(head: &PartitionHead) -> bool {
+    head.epoch == Epoch(1)
         && !head.activated
         && head.owner_node_epoch == 0
         && head.archive_fence.is_none()
+}
+
+async fn should_stage_restart(ctx: &ServerContext, head: &PartitionHead) -> bool {
+    let Some(replica) = &ctx.replica else {
+        return false;
+    };
+    head.activated
+        && head.owner_node_epoch > 0
+        && ctx
+            .env
+            .local_node_epoch(&ctx.node_id)
+            .is_some_and(|boot| boot.get() > head.owner_node_epoch)
+        && replica.has_intact_barrier_for_epoch(head.epoch).await
 }
 
 pub(crate) async fn source_for_owner(
@@ -86,6 +127,7 @@ pub(crate) async fn source_for_owner(
     store: PartitionDocumentStore,
 ) -> Result<(PartitionDocumentStore, Option<ArchiveSource>)> {
     if let Some(bootstrap) = &ctx.bootstrap_archive {
+        bootstrap.verify_scope(store.owner().head())?;
         let source = ArchiveSource::new(&store)
             .context("bootstrap archive requires a full-profile owner")?;
         bootstrap.follow(&source).await?;

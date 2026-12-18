@@ -9,6 +9,7 @@ use strata_substrate::{
 use crate::coord::PartitionHead;
 
 use self::archive::Archive;
+use super::degraded::StoreCheck;
 use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
@@ -25,11 +26,12 @@ pub(crate) struct DegradedRecoveryResult {
 }
 
 /// Reconciles the selected archived log with the local journal in bounded chunks.
-pub(crate) async fn recover_degraded_segments<E: Env>(
+pub(super) async fn recover_degraded_segments<E: Env>(
     env: &E,
     log: &E::Log,
     head: &PartitionHead,
     local_replica: &ReplicaState,
+    check: StoreCheck,
 ) -> Result<DegradedRecoveryResult, ReplError> {
     let partition = &head.partition_id;
     let store = env.primary_store();
@@ -38,11 +40,8 @@ pub(crate) async fn recover_degraded_segments<E: Env>(
     let listed = store
         .list(Some(&prefix), None)
         .await
-        .map_err(|err| ReplError::QuorumFailed {
-            position: LogPosition(0),
-            reason: format!("degraded segment list failed: {err}"),
-        })?;
-    let archive = Archive::load(store, head, &format!("{prefix}/"), listed).await?;
+        .map_err(|err| check.store_error(err, LogPosition(0), "degraded segment list failed"))?;
+    let archive = Archive::load(store, head, &format!("{prefix}/"), listed, check).await?;
     let summary = summarize_archive(store, head, local_replica, &archive).await?;
     let decision = recovery_decision(head, local_replica, &archive, &summary).await?;
     if let RecoveryDecision::Reconcile = decision {
