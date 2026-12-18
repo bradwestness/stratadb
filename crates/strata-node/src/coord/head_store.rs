@@ -139,6 +139,15 @@ fn validate_head_transition(
         ));
     }
     validate_sealed_claim_transition(current, next)?;
+    if current.retention_class != next.retention_class
+        && (current.acknowledged_a5_position().is_some()
+            || current.pending_archive_next_seq() > 1
+            || current.sealed_recovery_required)
+    {
+        return Err(CoordError::InvalidTransition(
+            "retention class must stay fixed while A5 archive recovery depends on it".into(),
+        ));
+    }
     validate_pending_archive_watermark(current, next)
 }
 

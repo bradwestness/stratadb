@@ -1,0 +1,416 @@
+//! Selects sealed replay ranges from one authoritative partition head.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore};
+use thiserror::Error;
+
+use crate::TierProfile;
+use crate::coord::{
+    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
+    RetentionClass,
+};
+use crate::repl::{
+    FencedRecoverySource, FencedTakeoverPlan, MAX_FENCED_RESTORE_ENTRIES,
+    MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplicaState,
+};
+
+use super::history::PAGES_PER_STEP;
+use super::{
+    ArchiveFenceCursor, ArchiveIncarnation, ArchivePartition, ArchiveReadError, FencedReplayError,
+    TakeoverSnapshot, segment_path_in,
+};
+
+/// Missing authoritative history or sealed streams needed to assemble a replay.
+#[derive(Debug, Error)]
+pub enum SealedPlanError {
+    #[error("sealed recovery requires a degraded full-profile head with no pending prior quorum")]
+    IneligibleHead,
+    #[error("the verified anchor {0:?} disagrees with the activation history")]
+    Anchor(LogPoint),
+    #[error("missing activation or abandonment evidence for epoch {0:?}")]
+    MissingHistory(Epoch),
+    #[error("the last activation has no durable A5 watermark")]
+    MissingA5Watermark,
+    #[error("the required activation for epoch {0:?} has no uploader incarnation")]
+    Unstamped(Epoch),
+    #[error("at least {required} replay entries are required, exceeding the limit of {limit}")]
+    ReplayLimit { required: u64, limit: usize },
+    #[error(
+        "planned restore needs at least {required} physical slot reads across both passes, exceeding the limit of {limit}"
+    )]
+    SlotLimit { required: u64, limit: u64 },
+    #[error("missing seal for protected archive incarnation {0:?}")]
+    MissingSeal(ArchiveIncarnation),
+    #[error("conflicting seals for archive incarnation {0:?}")]
+    ConflictingSeals(ArchiveIncarnation),
+    #[error("multiple retention classes have seals for activation epoch {0:?}")]
+    AmbiguousRetentionClass(Epoch),
+    #[error(transparent)]
+    Coordination(#[from] CoordError),
+    #[error(transparent)]
+    Replay(#[from] FencedReplayError),
+}
+
+/// Replay sources and the exact head from which they were selected.
+pub struct SealedRecoveryPlan<'a, S> {
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+    anchor: LogPoint,
+    sources: Vec<FencedRecoverySource<'a, S>>,
+}
+
+impl<'a, S> SealedRecoveryPlan<'a, S> {
+    /// Returns the ordered sources for restoring the snapshot's existing claim.
+    #[must_use]
+    pub fn sources(&self) -> &[FencedRecoverySource<'a, S>] {
+        &self.sources
+    }
+
+    /// Prepares a takeover bound to the original snapshot and verified anchor.
+    #[must_use]
+    pub fn for_takeover(&self, local_replica: Arc<ReplicaState>) -> FencedTakeoverPlan<'_, S> {
+        FencedTakeoverPlan::new(self.snapshot, local_replica, &self.sources, self.anchor)
+    }
+}
+
+/// Plans replay of each activated owner's archive stream after a caller-verified
+/// journal point. Head history defines the range boundaries. A later activation's
+/// stream can supply recovered copies of earlier entries.
+/// The last stream stays unbounded so replay checks its tail through the seal.
+///
+/// Supply only streams whose retention and fencing authority have already
+/// been established. Planning reads head history and checks seal identities.
+/// The restore step verifies the physical slots and the complete journal chain.
+pub async fn plan_sealed_recovery<'a, S: ObjectStore>(
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+    after: LogPoint,
+    seals: &[&'a ArchiveFenceCursor<'a, S>],
+) -> Result<SealedRecoveryPlan<'a, S>, SealedPlanError> {
+    plan_sealed_recovery_with_classes(snapshot, after, seals, &BTreeMap::new()).await
+}
+
+/// Plans sealed recovery with caller-verified retention classes for historical
+/// activation epochs. Without an explicit class, a historical range requires
+/// a unique physical stream. The final range always uses the head's class.
+pub async fn plan_sealed_recovery_with_classes<'a, S: ObjectStore>(
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+    after: LogPoint,
+    seals: &[&'a ArchiveFenceCursor<'a, S>],
+    historical_classes: &BTreeMap<Epoch, RetentionClass>,
+) -> Result<SealedRecoveryPlan<'a, S>, SealedPlanError> {
+    let mut planner = SealedRecoveryPlanner::new(snapshot, after).await?;
+    loop {
+        match planner.step(seals, historical_classes).await? {
+            SealedPlanningStep::Pending(next) => planner = next,
+            SealedPlanningStep::Ready(plan) => return Ok(plan),
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Read-only history traversal pinned to the exact takeover snapshot.
+pub struct SealedRecoveryPlanner<'a, S> {
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+    selection: Selection<'a>,
+    history: OwnerHistoryCursor,
+    selected: bool,
+}
+
+/// Result of a bounded sealed recovery planning step.
+pub enum SealedPlanningStep<'a, S> {
+    /// More history is needed. Pass the continuation to the next step.
+    Pending(SealedRecoveryPlanner<'a, S>),
+    /// The required streams were selected and the exact head was read back.
+    Ready(SealedRecoveryPlan<'a, S>),
+}
+
+impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
+    /// Verifies the head and searches its inline activation history.
+    pub async fn new(
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        after: LogPoint,
+    ) -> Result<Self, SealedPlanError> {
+        let head = snapshot.head();
+        if head.tier_profile != TierProfile::Full
+            || !head.degraded
+            || head.state != PartitionState::Active
+            || head.prev_quorum.is_some()
+        {
+            return Err(SealedPlanError::IneligibleHead);
+        }
+        snapshot.verify_current().await?;
+        let history = OwnerHistoryCursor::new(head)?;
+        let mut selection = Selection::new(head, after)?;
+        let selected = selection.visit(
+            head.owner_history
+                .range(..=selection.expected)
+                .rev()
+                .map(|(_, entry)| entry),
+        )?;
+        Ok(Self {
+            snapshot,
+            selection,
+            history,
+            selected,
+        })
+    }
+
+    /// Reads at most eight checkpoint pages. Seal selection and head readback
+    /// occur in the step that reaches the verified anchor.
+    pub async fn step(
+        mut self,
+        seals: &[&'a ArchiveFenceCursor<'a, S>],
+        historical_classes: &BTreeMap<Epoch, RetentionClass>,
+    ) -> Result<SealedPlanningStep<'a, S>, SealedPlanError> {
+        for _ in 0..PAGES_PER_STEP {
+            if self.selected {
+                break;
+            }
+            let Some(entries) = self
+                .history
+                .read_through(self.snapshot.store(), self.snapshot.head(), Epoch(1))
+                .await?
+            else {
+                return Err(SealedPlanError::MissingHistory(Epoch(
+                    self.selection.expected.max(1),
+                )));
+            };
+            self.selected = self.selection.visit(entries.iter().rev())?;
+        }
+        if !self.selected {
+            return Ok(SealedPlanningStep::Pending(self));
+        }
+        let ranges = self.selection.ranges;
+        let bindings = bind_seals(self.snapshot, seals, &ranges)?;
+        let sources = select_sources(
+            ranges,
+            self.snapshot.head().retention_class,
+            historical_classes,
+            &bindings,
+        )?;
+        self.snapshot.verify_current().await?;
+        Ok(SealedPlanningStep::Ready(SealedRecoveryPlan {
+            snapshot: self.snapshot,
+            anchor: self.selection.after,
+            sources,
+        }))
+    }
+}
+
+struct Range {
+    incarnation: ArchiveIncarnation,
+    epoch: Epoch,
+    through: Option<LogPosition>,
+}
+
+impl Range {
+    fn seal<'a, 'b, S>(
+        &self,
+        final_class: RetentionClass,
+        historical_classes: &BTreeMap<Epoch, RetentionClass>,
+        bindings: &'b SealBindings<'a, S>,
+    ) -> Result<&'b SealBinding<'a, S>, SealedPlanError> {
+        let missing = || SealedPlanError::MissingSeal(self.incarnation.clone());
+        let candidates = bindings.get(&self.incarnation).ok_or_else(missing)?;
+        let class = if self.through.is_none() {
+            Some(final_class)
+        } else {
+            historical_classes.get(&self.epoch).copied()
+        };
+        let binding = if let Some(class) = class {
+            candidates.get(&class).ok_or_else(missing)?
+        } else if candidates.len() == 1 {
+            candidates.values().next().ok_or_else(missing)?
+        } else {
+            return Err(SealedPlanError::AmbiguousRetentionClass(self.epoch));
+        };
+        if binding.conflicting {
+            return Err(SealedPlanError::ConflictingSeals(self.incarnation.clone()));
+        }
+        Ok(binding)
+    }
+}
+
+fn select_sources<'a, S: ObjectStore>(
+    ranges: Vec<Range>,
+    final_class: RetentionClass,
+    historical_classes: &BTreeMap<Epoch, RetentionClass>,
+    bindings: &SealBindings<'a, S>,
+) -> Result<Vec<FencedRecoverySource<'a, S>>, SealedPlanError> {
+    // A shared stream can contain uploads from different activations out of
+    // journal order. Replay each activation separately through its seal.
+    let mut slots = 0u64;
+    let mut sources = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().rev() {
+        let binding = range.seal(final_class, historical_classes, bindings)?;
+        slots = slots.saturating_add(binding.sequence.saturating_mul(PLANNED_RESTORE_PASSES));
+        if slots > MAX_PLANNED_RESTORE_SLOTS {
+            return Err(SealedPlanError::SlotLimit {
+                required: slots,
+                limit: MAX_PLANNED_RESTORE_SLOTS,
+            });
+        }
+        sources.push(FencedRecoverySource {
+            cursor: binding.cursor,
+            retention_class: binding.cursor.retention_class(),
+            incarnation: range.incarnation,
+            through: range.through,
+            upload_epoch: Some(range.epoch),
+        });
+    }
+    Ok(sources)
+}
+
+struct Selection<'h> {
+    head: &'h PartitionHead,
+    after: LogPoint,
+    expected: u64,
+    next_barrier: Option<LogPosition>,
+    ranges: Vec<Range>,
+}
+
+impl<'h> Selection<'h> {
+    fn new(head: &'h PartitionHead, after: LogPoint) -> Result<Self, SealedPlanError> {
+        if (after.position.0 == 0) != (after.epoch.0 == 0) || after.position.0 == u64::MAX {
+            return Err(SealedPlanError::Anchor(after));
+        }
+        Ok(Self {
+            head,
+            after,
+            expected: head.epoch.0 - u64::from(!head.activated),
+            next_barrier: None,
+            ranges: Vec::new(),
+        })
+    }
+    fn visit<'a>(
+        &mut self,
+        entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
+    ) -> Result<bool, SealedPlanError> {
+        for entry in entries {
+            if entry.partition_epoch.0 != self.expected {
+                return Err(SealedPlanError::MissingHistory(Epoch(self.expected)));
+            }
+            self.expected -= 1;
+            match entry.first_position {
+                Some(barrier) if self.visit_activation(entry, barrier)? => return Ok(true),
+                Some(_) => {}
+                None if entry.is_abandoned() => {}
+                None => return Err(SealedPlanError::MissingHistory(entry.partition_epoch)),
+            }
+        }
+        Ok(false)
+    }
+
+    fn visit_activation(
+        &mut self,
+        entry: &OwnerHistoryEntry,
+        barrier: LogPosition,
+    ) -> Result<bool, SealedPlanError> {
+        let through = self.next_barrier.map(|point| LogPosition(point.0 - 1));
+        if through.is_none() {
+            let watermark = self
+                .head
+                .archive_recovery_watermark(entry)
+                .ok_or(SealedPlanError::MissingA5Watermark)?;
+            let required = watermark.0.saturating_sub(self.after.position.0);
+            if required > MAX_FENCED_RESTORE_ENTRIES as u64 {
+                return Err(SealedPlanError::ReplayLimit {
+                    required,
+                    limit: MAX_FENCED_RESTORE_ENTRIES,
+                });
+            }
+        }
+        if through.is_none_or(|end| end > self.after.position) {
+            self.record_range(entry, through)?;
+        }
+        if barrier <= self.after.position {
+            if entry.partition_epoch != self.after.epoch {
+                return Err(SealedPlanError::Anchor(self.after));
+            }
+            return Ok(true);
+        }
+        self.next_barrier = Some(barrier);
+        Ok(barrier == LogPosition(1))
+    }
+
+    fn record_range(
+        &mut self,
+        entry: &OwnerHistoryEntry,
+        through: Option<LogPosition>,
+    ) -> Result<(), SealedPlanError> {
+        if entry.node_epoch == 0 {
+            return Err(SealedPlanError::Unstamped(entry.partition_epoch));
+        }
+        self.ranges.push(Range {
+            incarnation: ArchiveIncarnation {
+                node_id: entry.node_id.clone(),
+                node_epoch: entry.node_epoch,
+            },
+            epoch: entry.partition_epoch,
+            through,
+        });
+        Ok(())
+    }
+}
+
+struct SealBinding<'a, S> {
+    cursor: &'a ArchiveFenceCursor<'a, S>,
+    sequence: u64,
+    conflicting: bool,
+}
+
+type SealBindings<'a, S> =
+    BTreeMap<ArchiveIncarnation, BTreeMap<RetentionClass, SealBinding<'a, S>>>;
+
+fn bind_seals<'a, S: ObjectStore>(
+    snapshot: &TakeoverSnapshot<'a, S>,
+    seals: &[&'a ArchiveFenceCursor<'a, S>],
+    ranges: &[Range],
+) -> Result<SealBindings<'a, S>, SealedPlanError> {
+    let head = snapshot.head();
+    let partition = ArchivePartition::parse(&head.partition_id)
+        .ok_or(FencedReplayError::Read(ArchiveReadError::PartitionId))?;
+    let required: BTreeSet<_> = ranges.iter().map(|range| &range.incarnation).collect();
+    let mut bindings = SealBindings::new();
+    for &cursor in seals {
+        let incarnation = cursor.incarnation();
+        if !required.contains(incarnation) {
+            continue;
+        }
+        let Some(stream) = cursor.sealed_stream() else {
+            continue;
+        };
+        if !std::ptr::eq(snapshot.store(), stream.store) {
+            continue;
+        }
+        let class = cursor.retention_class();
+        let expected = segment_path_in(
+            Some(&partition),
+            head.generation,
+            class,
+            &incarnation.node_id,
+            incarnation.node_epoch,
+            stream.fence.sequence,
+        )
+        .map_err(FencedReplayError::from)?;
+        if expected == stream.path {
+            bindings
+                .entry(incarnation.clone())
+                .or_default()
+                .entry(class)
+                .and_modify(|binding| {
+                    binding.conflicting |= binding
+                        .cursor
+                        .sealed_stream()
+                        .is_some_and(|prior| prior.fence != stream.fence);
+                })
+                .or_insert(SealBinding {
+                    cursor,
+                    sequence: stream.fence.sequence,
+                    conflicting: false,
+                });
+        }
+    }
+    Ok(bindings)
+}

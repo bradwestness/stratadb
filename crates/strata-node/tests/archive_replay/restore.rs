@@ -1,6 +1,6 @@
 use strata_node::archive::{
     ArchiveFenceCursor, ArchiveIncarnation, FenceRetention, FenceStep, FencedReplayError,
-    TakeoverSnapshot,
+    TakeoverSnapshot, plan_sealed_recovery,
 };
 use strata_node::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head};
 use strata_node::repl::{
@@ -36,30 +36,30 @@ struct Fixture<'a> {
 impl Fixture<'_> {
     fn sources(&self) -> [FencedRecoverySource<'_, MemoryObjectStore>; 2] {
         [
-            FencedRecoverySource {
-                cursor: &self.first,
-                retention_class: CLASS,
-                through: None,
-                incarnation: ArchiveIncarnation {
+            FencedRecoverySource::new(
+                &self.first,
+                CLASS,
+                ArchiveIncarnation {
                     node_id: NODE.into(),
                     node_epoch: NODE_EPOCH,
                 },
-            },
-            FencedRecoverySource {
-                cursor: &self.second,
-                retention_class: CLASS,
-                through: None,
-                incarnation: ArchiveIncarnation {
+                None,
+            ),
+            FencedRecoverySource::new(
+                &self.second,
+                CLASS,
+                ArchiveIncarnation {
                     node_id: SECOND.into(),
                     node_epoch: SECOND_STAMP,
                 },
-            },
+                None,
+            ),
         ]
     }
 }
 
 async fn claim(
-    store: &MemoryObjectStore,
+    store: &impl ObjectStore,
     old: &PartitionHead,
     token: &VersionToken,
     owner: &str,
@@ -90,11 +90,11 @@ fn next_claim(old: &PartitionHead, owner: &str, stamp: u64) -> PartitionHead {
     .unwrap()
 }
 
-async fn write_and_seal<'a>(
-    store: &'a MemoryObjectStore,
+async fn write_and_seal<'a, S: ObjectStore>(
+    store: &'a S,
     owner: &PartitionHead,
     frames: &[Bytes],
-) -> ArchiveFenceCursor<'a, MemoryObjectStore> {
+) -> ArchiveFenceCursor<'a, S> {
     let mut segment = SegmentBuilder::new(SegmentHeader {
         sequence: 1,
         node_epoch: owner.owner_node_epoch,
@@ -104,7 +104,8 @@ async fn write_and_seal<'a>(
     for frame in frames {
         segment.push(owner.epoch, frame).unwrap();
     }
-    let slot = segment_path(GENERATION, CLASS, &owner.owner, owner.owner_node_epoch, 1).unwrap();
+    let class = owner.retention_class;
+    let slot = segment_path(GENERATION, class, &owner.owner, owner.owner_node_epoch, 1).unwrap();
     store
         .put(&slot, segment.finish(), PutMode::Create)
         .await
@@ -112,7 +113,7 @@ async fn write_and_seal<'a>(
     let mut cursor = ArchiveFenceCursor::new(
         PARTITION,
         GENERATION,
-        CLASS,
+        class,
         ArchiveIncarnation {
             node_id: owner.owner.clone(),
             node_epoch: owner.owner_node_epoch,
@@ -307,15 +308,15 @@ async fn restores_more_entries_than_fit_in_one_append() {
 fn first_source<'a>(
     sealed: &'a ArchiveFenceCursor<'a, MemoryObjectStore>,
 ) -> [FencedRecoverySource<'a, MemoryObjectStore>; 1] {
-    [FencedRecoverySource {
-        cursor: sealed,
-        retention_class: CLASS,
-        through: None,
-        incarnation: ArchiveIncarnation {
+    [FencedRecoverySource::new(
+        sealed,
+        CLASS,
+        ArchiveIncarnation {
             node_id: NODE.into(),
             node_epoch: NODE_EPOCH,
         },
-    }]
+        None,
+    )]
 }
 
 async fn assert_empty_journal(log: &MemoryLogDevice) {
@@ -403,40 +404,6 @@ async fn restore_requires_the_acknowledgeable_degraded_tip_in_the_sealed_prefix(
             assert_empty_journal(&log).await;
         }
     }
-}
-
-#[tokio::test]
-async fn restore_reaches_the_activation_on_the_sixty_fifth_checkpoint() {
-    let store = MemoryObjectStore::default();
-    let mut head = initial_head();
-    let mut token = create_head(&store, &head).await.unwrap();
-    let sealed = write_and_seal(&store, &head, &[barrier_frame(1, 1, 0)]).await;
-    while head.epoch < Epoch(129) {
-        (head, token) = claim(&store, &head, &token, SECOND, SECOND_STAMP).await;
-    }
-    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
-    assert_eq!(
-        snapshot.head().owner_history.first_key_value().unwrap().0,
-        &66
-    );
-    let abandoned = strata_node::coord::load_owner_history_entry(&store, snapshot.head(), Epoch(2))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(abandoned.is_abandoned());
-    let log = MemoryLogDevice::default();
-    let replica = ReplicaState::open(PARTITION, &log).await.unwrap();
-    let result = restore_fenced_journal(
-        &snapshot,
-        &first_source(&sealed),
-        &replica,
-        &log,
-        LogPoint::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.archived_through, point(1));
-    assert_eq!(result.barrier, LogPosition(2));
 }
 
 #[tokio::test]

@@ -118,6 +118,7 @@ pub fn map_coord_error(err: &CoordError) -> Status {
         ),
         CoordError::EpochConflict { .. }
         | CoordError::InvalidTransition(_)
+        | CoordError::SealedPlanHeadChanged
         | CoordError::SealedRecoveryRequired { .. }
         | CoordError::OwnerStillLive { .. } => status_with_detail(
             Code::Unavailable,

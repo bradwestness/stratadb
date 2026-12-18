@@ -1,6 +1,9 @@
 use super::FencedRestoreError;
 
-const MAX_ENTRIES: usize = 65_536;
+pub(crate) const MAX_FENCED_RESTORE_ENTRIES: usize = 65_536;
+/// Aggregate physical slots across both passes, including terminal fences.
+pub(crate) const MAX_PLANNED_RESTORE_SLOTS: u64 = 65_536;
+pub(crate) const PLANNED_RESTORE_PASSES: u64 = 2;
 const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bounds payloads and index entries retained by the replica and journal
@@ -15,9 +18,9 @@ pub(super) struct ReplayBudget {
 impl ReplayBudget {
     pub(super) fn add(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
         let estimated_bytes = self.estimated_bytes.saturating_add(bytes);
-        if self.entries == MAX_ENTRIES || estimated_bytes > MAX_ESTIMATED_BYTES {
+        if self.entries == MAX_FENCED_RESTORE_ENTRIES || estimated_bytes > MAX_ESTIMATED_BYTES {
             return Err(FencedRestoreError::ReplayBudgetExceeded {
-                max_entries: MAX_ENTRIES,
+                max_entries: MAX_FENCED_RESTORE_ENTRIES,
                 max_estimated_bytes: MAX_ESTIMATED_BYTES,
             });
         }

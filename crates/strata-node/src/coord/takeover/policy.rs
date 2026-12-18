@@ -1,20 +1,36 @@
 //! Resume and successor rules for each takeover mode.
 
-use strata_substrate::Epoch;
+use strata_substrate::{Epoch, VersionToken};
 
 use super::{ArchiveFenceRef, CoordError, PartitionHead};
 
-pub(crate) enum PrecheckFence {
-    Deferred { sealed: bool },
+pub(crate) enum PrecheckFence<'a> {
+    Deferred,
+    Sealed(&'a VersionToken),
     Static(Option<ArchiveFenceRef>),
 }
 
-impl PrecheckFence {
+impl PrecheckFence<'_> {
     fn sealed(&self) -> bool {
-        matches!(self, Self::Deferred { sealed: true })
+        matches!(self, Self::Sealed(_))
     }
 
-    pub(super) fn require_compatible_claim(&self, head: &PartitionHead) -> Result<(), CoordError> {
+    pub(super) fn verify_token(&self, token: &VersionToken) -> Result<(), CoordError> {
+        if let Self::Sealed(expected) = self
+            && *expected != token
+        {
+            return Err(CoordError::SealedPlanHeadChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_head(
+        &self,
+        head: &PartitionHead,
+        token: &VersionToken,
+    ) -> Result<(), CoordError> {
+        self.verify_token(token)?;
+        head.require_active_state()?;
         if head.sealed_recovery_required && !self.sealed() {
             return Err(CoordError::SealedRecoveryRequired { epoch: head.epoch });
         }

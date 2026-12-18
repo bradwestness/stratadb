@@ -44,6 +44,8 @@ pub enum CoordError {
     InvalidTransition(String),
     #[error("partition epoch {epoch:?} requires sealed archive recovery")]
     SealedRecoveryRequired { epoch: Epoch },
+    #[error("partition head changed since sealed archive recovery was planned")]
+    SealedPlanHeadChanged,
     #[error(
         "storm guard open (consecutive_failures={consecutive_failures}, cooldown_remaining_ms={cooldown_remaining_ms})"
     )]
