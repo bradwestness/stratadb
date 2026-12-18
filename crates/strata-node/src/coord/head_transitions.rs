@@ -209,6 +209,16 @@ impl PartitionHead {
             .map_or(0, |fence| fence.next_seq)
     }
 
+    pub(crate) fn archive_recovery_watermark(
+        &self,
+        activation: &OwnerHistoryEntry,
+    ) -> Option<LogPosition> {
+        let pending = LogPosition(self.pending_archive_next_seq().saturating_sub(1));
+        activation
+            .last_position
+            .map(|position| position.max(pending))
+    }
+
     pub(crate) fn acknowledged_a5_position(&self) -> Option<LogPosition> {
         if self.tier_profile != TierProfile::Full || !self.degraded || !self.activated {
             return None;

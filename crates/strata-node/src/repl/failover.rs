@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use strata_substrate::{Env, LogPoint, LogPosition, ObjectPath, ObjectStore, VersionToken};
 
-use crate::archive::previous_activation;
+use crate::archive::{FencedReplayError, TakeoverSnapshot, previous_activation};
 use crate::coord::takeover::{ComputedArchiveFence, PrecheckFence, attempt_takeover_inner};
 use crate::coord::{
     ArchiveFenceRef, CoordError, LivenessTracker, OwnerHistoryEntry, PartitionHead, StormGuard,
@@ -128,12 +128,29 @@ pub async fn takeover_and_activate<E: Env>(
 
 /// A caller-selected sealed recovery plan for a degraded full-profile takeover.
 pub struct FencedTakeoverPlan<'a, S> {
-    /// Local replica to restore under the boot-stamped claimant.
-    pub local_replica: Arc<ReplicaState>,
-    /// All journal ranges needed after the verified anchor, in activation order.
-    pub sources: &'a [FencedRecoverySource<'a, S>],
-    /// The end of the verified local prefix. An empty replica uses the genesis point.
-    pub anchor: LogPoint,
+    pub(super) local_replica: Arc<ReplicaState>,
+    pub(super) sources: &'a [FencedRecoverySource<'a, S>],
+    pub(super) anchor: LogPoint,
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+}
+
+impl<'a, S> FencedTakeoverPlan<'a, S> {
+    /// Binds caller-selected sources and a verified local anchor to the exact
+    /// snapshot used to select them. Sources must be in activation order.
+    #[must_use]
+    pub const fn new(
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        local_replica: Arc<ReplicaState>,
+        sources: &'a [FencedRecoverySource<'a, S>],
+        anchor: LogPoint,
+    ) -> Self {
+        Self {
+            local_replica,
+            sources,
+            anchor,
+            snapshot,
+        }
+    }
 }
 
 impl<S> FencedTakeoverPlan<'_, S> {
@@ -216,6 +233,12 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
     }
     env.log_device().ok_or(ReplError::MissingLogDevice)?;
     validate_partition(partition_id, &recovery.local_replica)?;
+    if !std::ptr::eq(env.primary_store(), recovery.snapshot.store()) {
+        return Err(FencedReplayError::StoreMismatch.into());
+    }
+    if recovery.snapshot.head().partition_id != partition_id {
+        return Err(FencedReplayError::HeadChanged.into());
+    }
     let outcome = claim_for_activation(
         env,
         self_node_id,
@@ -225,7 +248,13 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
         base_stagger,
         Some(&recovery),
     )
-    .await?;
+    .await
+    .map_err(|err| match err {
+        ReplError::Coord(CoordError::SealedPlanHeadChanged) => {
+            FencedReplayError::HeadChanged.into()
+        }
+        other => FencedRestoreError::from(other),
+    })?;
     let local_replica = Arc::clone(&recovery.local_replica);
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
         if owner.head().activated {
@@ -263,9 +292,9 @@ async fn claim_for_activation<E: Env>(
         tracker,
         storm_guard,
         base_stagger,
-        PrecheckFence::Deferred {
-            sealed: sealed.is_some(),
-        },
+        sealed.map_or(PrecheckFence::Deferred, |plan| {
+            PrecheckFence::Sealed(plan.snapshot.token())
+        }),
         async |epoch| {
             if let Some(plan) = sealed {
                 return plan.local_replica.has_intact_barrier_for_epoch(epoch).await;

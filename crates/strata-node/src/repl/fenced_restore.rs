@@ -1,6 +1,6 @@
 //! Bounded journal reconstruction for an unactivated full-profile takeover.
 
-use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
 use crate::TierProfile;
@@ -14,10 +14,14 @@ use super::quorum_recovery::{append_epoch_barrier, epoch_barrier_entry};
 use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 
 mod degraded_coverage;
+mod planned;
 mod replay_budget;
 mod writer;
 
 pub(super) use degraded_coverage::verify_activation_uploads;
+pub(crate) use replay_budget::{
+    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
+};
 
 use replay_budget::ReplayBudget;
 use writer::RestoreWriter;
@@ -31,6 +35,26 @@ pub struct FencedRecoverySource<'a, S> {
     /// Use `None` to consume all later entries. The last source must be unbounded.
     /// Every range still verifies the complete physical stream through its seal.
     pub through: Option<LogPosition>,
+    pub(crate) upload_epoch: Option<Epoch>,
+}
+
+impl<'a, S> FencedRecoverySource<'a, S> {
+    /// Selects a caller-specified journal range from a protected stream.
+    #[must_use]
+    pub const fn new(
+        cursor: &'a ArchiveFenceCursor<'a, S>,
+        retention_class: RetentionClass,
+        incarnation: ArchiveIncarnation,
+        through: Option<LogPosition>,
+    ) -> Self {
+        Self {
+            cursor,
+            retention_class,
+            incarnation,
+            through,
+            upload_epoch: None,
+        }
+    }
 }
 
 /// The reconstructed prefix and its locally durable successor barrier.
@@ -215,9 +239,14 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
     verify_restore_replica(log, local, head, anchor, through).await?;
 
     let mut writer = RestoreWriter::new(log, local, head, anchor, through);
-    writer
-        .replay(snapshot, sources, entries.into_iter())
-        .await?;
+    if planned::uses_planned_sources(sources) {
+        planned::verify_second_pass(snapshot, sources, local, anchor, &entries).await?;
+        writer.append_verified(entries).await?;
+    } else {
+        writer
+            .replay(snapshot, sources, entries.into_iter())
+            .await?;
+    }
     snapshot.verify_current().await?;
     let barrier = append_epoch_barrier(log, head, local, through).await?;
     let tip = LogPoint {
@@ -334,6 +363,9 @@ async fn verify_prefix<'a, S: ObjectStore>(
     local: &ReplicaState,
     anchor: LogPoint,
 ) -> Result<VerifiedPrefix, FencedRestoreError> {
+    if planned::uses_planned_sources(sources) {
+        return planned::verify_prefix(snapshot, sources, local, anchor).await;
+    }
     let mut prefix = VerifiedPrefix {
         anchor,
         through: anchor,
@@ -344,7 +376,7 @@ async fn verify_prefix<'a, S: ObjectStore>(
         let mut replay = source.open(snapshot, prefix.through).await?;
         loop {
             match replay
-                .next_checking_overlap(async |entry| prefix.matches_entry(entry, local).await)
+                .next_checking_overlap(None, async |entry| prefix.matches_entry(entry, local).await)
                 .await?
             {
                 FencedReplayStep::Entry(entry) => {
@@ -395,11 +427,9 @@ fn verify_restore_boundary(
     if point.epoch != activation.epoch || point.position < activation.position {
         return Err(FencedRestoreError::MissingPreviousActivation(activation));
     }
-    let claimed = LogPosition(head.pending_archive_next_seq().saturating_sub(1));
-    let acknowledged = previous
-        .last_position
+    let watermark = head
+        .archive_recovery_watermark(previous)
         .ok_or(FencedRestoreError::MissingA5Watermark)?;
-    let watermark = claimed.max(acknowledged);
     if point.position < watermark {
         return Err(FencedRestoreError::ArchiveFenceCoverage(watermark));
     }

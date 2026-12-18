@@ -8,7 +8,7 @@ use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore};
 
 use crate::coord::{CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead};
 
-const PAGES_PER_STEP: usize = 8;
+pub(super) const PAGES_PER_STEP: usize = 8;
 const CACHED_PAGES: usize = 8;
 
 pub(super) struct HistoryBudget(usize);

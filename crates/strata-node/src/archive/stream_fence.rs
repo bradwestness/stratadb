@@ -170,6 +170,14 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         })
     }
 
+    pub(super) const fn incarnation(&self) -> &ArchiveIncarnation {
+        &self.incarnation
+    }
+
+    pub(super) const fn retention_class(&self) -> RetentionClass {
+        self.class
+    }
+
     async fn create_or_resolve(
         &self,
         path: &ObjectPath,

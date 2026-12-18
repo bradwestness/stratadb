@@ -66,6 +66,15 @@ async fn take_over(
     local_replica: Arc<ReplicaState>,
     sources: &[FencedRecoverySource<'_, MemoryObjectStore>],
 ) -> Result<FailoverOutcome, FencedRestoreError> {
+    let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
+    let plan = FencedTakeoverPlan::new(&snapshot, local_replica, sources, LogPoint::default());
+    take_over_plan(env, plan).await
+}
+
+async fn take_over_plan(
+    env: &RecoveryEnv,
+    plan: FencedTakeoverPlan<'_, MemoryObjectStore>,
+) -> Result<FailoverOutcome, FencedRestoreError> {
     takeover_and_activate_from_archive(
         env,
         env.node_id,
@@ -73,11 +82,7 @@ async fn take_over(
         &mut LivenessTracker::default(),
         &mut StormGuard::default(),
         Duration::ZERO,
-        FencedTakeoverPlan {
-            local_replica,
-            sources,
-            anchor: LogPoint::default(),
-        },
+        plan,
     )
     .await
 }
@@ -102,23 +107,30 @@ fn acknowledged_head() -> PartitionHead {
     head
 }
 
+async fn seal_acknowledged_prefix<'a>(
+    env: &'a RecoveryEnv,
+    head: &PartitionHead,
+) -> ArchiveFenceCursor<'a, MemoryObjectStore> {
+    let frames = [barrier_frame(1, 1, 0), write_frame(2, 1, 1)];
+    write_and_seal(&env.store, head, &frames).await
+}
+
 #[tokio::test]
 async fn sealed_archive_takeover_activates_an_empty_replica() {
     let env = stamped_env();
     let head = acknowledged_head();
     create_head(&env.store, &head).await.unwrap();
-    let sealed = write_and_seal(
-        &env.store,
-        &head,
-        &[barrier_frame(1, 1, 0), write_frame(2, 1, 1)],
-    )
-    .await;
+    let sealed = seal_acknowledged_prefix(&env, &head).await;
+    let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
+    let plan = plan_sealed_recovery(&snapshot, LogPoint::default(), &[&sealed])
+        .await
+        .unwrap();
     let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
     let FailoverOutcome::BecameOwner {
         mut owner,
         barrier_pos,
         archive_fence,
-    } = take_over(&env, Arc::clone(&replica), &first_source(&sealed))
+    } = take_over_plan(&env, plan.for_takeover(Arc::clone(&replica)))
         .await
         .unwrap()
     else {
@@ -146,6 +158,38 @@ async fn sealed_archive_takeover_activates_an_empty_replica() {
         .await
         .unwrap();
     assert_eq!(written, [LogPosition(4)]);
+}
+
+#[tokio::test]
+async fn a5_acknowledgement_invalidates_the_plan_before_takeover() {
+    let env = stamped_env();
+    let mut head = acknowledged_head();
+    let token = create_head(&env.store, &head).await.unwrap();
+    let sealed = seal_acknowledged_prefix(&env, &head).await;
+    let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
+    let plan = plan_sealed_recovery(&snapshot, LogPoint::default(), &[&sealed])
+        .await
+        .unwrap();
+
+    put_upload(&env.store, head.epoch, log_entries(&[write_frame(3, 1, 1)])).await;
+    head.revision += 1;
+    head.write_nonce += 1;
+    head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(3));
+    let HeadCasOutcome::Committed { head, token } =
+        cas_update_head(&env.store, &token, &head).await.unwrap()
+    else {
+        panic!("expected A5 acknowledgement");
+    };
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    assert!(matches!(
+        take_over_plan(&env, plan.for_takeover(replica)).await,
+        Err(FencedRestoreError::Replay(FencedReplayError::HeadChanged))
+    ));
+    assert_eq!(
+        load_head(&env.store, PARTITION).await.unwrap(),
+        (head, token)
+    );
+    assert_empty_journal(&env.log).await;
 }
 
 #[tokio::test]
@@ -366,12 +410,7 @@ async fn sealed_takeover_preserves_a_live_claim_from_another_boot() {
     env.boot = NonZeroU64::new(SECOND_STAMP + 1);
     let head = acknowledged_head();
     let token = create_head(&env.store, &head).await.unwrap();
-    let sealed = write_and_seal(
-        &env.store,
-        &head,
-        &[barrier_frame(1, 1, 0), write_frame(2, 1, 1)],
-    )
-    .await;
+    let sealed = seal_acknowledged_prefix(&env, &head).await;
     let (claimed, token) = claim(&env.store, &head, &token, SECOND, SECOND_STAMP).await;
     let mut publisher =
         LivenessRenewer::new(SECOND, "zone-b", "127.0.0.1:1234", SECOND_STAMP).unwrap();

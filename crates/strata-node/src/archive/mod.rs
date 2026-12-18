@@ -10,6 +10,7 @@ mod incarnations;
 mod progress;
 mod reader;
 mod recovery;
+mod recovery_plan;
 mod replay;
 mod run;
 mod segment;
@@ -30,6 +31,10 @@ pub use incarnations::{ArchiveIncarnation, prior_archive_incarnations};
 pub use progress::ArchiveProgress;
 pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};
 pub use recovery::{ArchiveCandidate, ArchiveRecovery, RecoveryError, RecoveryStep};
+pub use recovery_plan::{
+    SealedPlanError, SealedPlanningStep, SealedRecoveryPlan, SealedRecoveryPlanner,
+    plan_sealed_recovery, plan_sealed_recovery_with_classes,
+};
 pub use replay::{CatalogReplay, ReplayError, ReplayStep};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};

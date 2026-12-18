@@ -13,7 +13,7 @@ use super::history::{ActivationBounds, HistoryBudget};
 use super::run::Frames;
 use super::{
     ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment, CatalogError, NodeCatalog,
-    SegmentFence, SegmentRun,
+    SegmentFence,
 };
 use crate::coord::RetentionClass;
 use crate::repl::{ReplError, STLE_VERSION_JOURNAL, StleHeader, StleKind, stle_to_log_entry};
@@ -194,11 +194,12 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
     /// Returns the next entry or stream boundary. Errors leave the offending slot
     /// or journal entry available to inspect on retry.
     pub async fn next(&mut self) -> Result<ReplayStep, ReplayError> {
-        self.next_checking_overlap(async |_| true).await
+        self.next_checking_overlap(None, async |_| true).await
     }
 
     pub(super) async fn next_checking_overlap(
         &mut self,
+        upload_epoch: Option<Epoch>,
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
@@ -221,41 +222,57 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
                 Some(ArchiveStep::Exhausted) => return Ok(ReplayStep::CatalogEnd),
             }
         }
-        self.replay_segment(&mut budget, matches_prefix).await
+        self.replay_segment(&mut budget, upload_epoch, matches_prefix)
+            .await
     }
 
     async fn replay_segment(
         &mut self,
         budget: &mut HistoryBudget,
+        upload_epoch: Option<Epoch>,
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         if let Some(pending) = &mut self.pending {
-            while let Some(frame) = pending.peek() {
+            while let Some((upload, frame)) = pending.peek() {
                 let (header, entry) = stle_to_log_entry(frame)?;
-                let at_anchor = self.last == self.anchor;
-                if self
-                    .through_position
-                    .is_some_and(|end| header.position > end)
+                if upload_epoch.is_some_and(|epoch| upload != epoch)
+                    || self
+                        .through_position
+                        .is_some_and(|end| header.position > end)
                 {
                     pending.advance();
                     continue;
                 }
-                let overlap = at_anchor && header.position <= self.anchor.position;
-                if overlap && !matches_prefix(&entry).await {
-                    return Err(ReplayError::JournalChain(entry.position));
-                }
-                if overlap && header.position < self.anchor.position {
+                if upload_epoch.is_some() {
+                    // Both planned passes compare overlap with the local journal.
+                    // Its verified prefix can predate recorded activation history.
+                    if header.position > self.anchor.position
+                        && verify_candidate(&mut self.archive, header, budget)
+                            .await?
+                            .is_pending()
+                    {
+                        return Ok(ReplayStep::HistoryPending {
+                            sequence: self.sequence,
+                        });
+                    }
                     pending.advance();
-                    continue;
+                    return Ok(ReplayStep::Entry(entry));
                 }
-                if verify_frame(&mut self.archive, self.last, header, overlap, budget)
-                    .await?
-                    .is_pending()
-                {
+                let Poll::Ready(overlap) = verify_sequential_entry(
+                    &mut self.archive,
+                    self.anchor,
+                    self.last,
+                    header,
+                    &entry,
+                    budget,
+                    &matches_prefix,
+                )
+                .await?
+                else {
                     return Ok(ReplayStep::HistoryPending {
                         sequence: self.sequence,
                     });
-                }
+                };
                 pending.advance();
                 if overlap {
                     continue;
@@ -272,6 +289,67 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
             sequence: self.sequence,
         })
     }
+}
+
+async fn verify_sequential_entry<S: ObjectStore>(
+    archive: &mut ArchiveReader<'_, S>,
+    anchor: LogPoint,
+    last: LogPoint,
+    header: StleHeader,
+    entry: &LogEntry,
+    budget: &mut HistoryBudget,
+    matches_prefix: &impl AsyncFn(&LogEntry) -> bool,
+) -> Result<Poll<bool>, ReplayError> {
+    let overlap = last == anchor && entry.position <= anchor.position;
+    if overlap && !matches_prefix(entry).await {
+        return Err(ReplayError::JournalChain(entry.position));
+    }
+    if overlap && entry.position < anchor.position {
+        return Ok(Poll::Ready(true));
+    }
+    Ok(verify_frame(archive, last, header, overlap, budget)
+        .await?
+        .map(|()| overlap))
+}
+
+// Planned streams can contain recovered copies in a different physical order.
+// The pinned activations determine each candidate's exact predecessor epoch.
+async fn verify_candidate<S: ObjectStore>(
+    archive: &mut ArchiveReader<'_, S>,
+    header: StleHeader,
+    budget: &mut HistoryBudget,
+) -> Result<Poll<()>, ReplayError> {
+    if header.version != STLE_VERSION_JOURNAL {
+        return Err(ReplayError::UnsupportedVersion(header.version));
+    }
+    let previous = LogPosition(header.position.0 - 1);
+    let Poll::Ready(bounds) = archive
+        .activation_bounds(previous, budget)
+        .await
+        .map_err(ArchiveReadError::from)?
+    else {
+        return Ok(Poll::Pending);
+    };
+    if header.kind == StleKind::Barrier
+        && bounds.after
+            != Some(LogPoint {
+                position: header.position,
+                epoch: header.epoch,
+            })
+    {
+        return Err(ReplayError::JournalChain(header.position));
+    }
+    let prev_epoch = bounds.at_or_before.map_or(Epoch(0), |point| point.epoch);
+    verify_predecessor(
+        LogPoint {
+            position: previous,
+            epoch: prev_epoch,
+        },
+        header,
+        false,
+    )?;
+    verify_activation_bounds(header, previous, bounds)?;
+    Ok(Poll::Ready(()))
 }
 
 async fn verify_frame<S: ObjectStore>(
@@ -360,7 +438,7 @@ fn verify_activation_bounds(
     Ok(())
 }
 
-struct ReplayFrames(VecDeque<Peekable<Frames>>);
+struct ReplayFrames(VecDeque<(Epoch, Peekable<Frames>)>);
 
 impl ReplayFrames {
     fn from_segment(segment: ArchivedSegment) -> Self {
@@ -368,21 +446,21 @@ impl ReplayFrames {
             segment
                 .into_runs()
                 .into_iter()
-                .map(SegmentRun::into_frames)
-                .map(Iterator::peekable)
+                .map(|run| (run.index().upload_epoch, run.into_frames().peekable()))
                 .collect(),
         )
     }
 
-    fn peek(&mut self) -> Option<&Bytes> {
-        while self.0.front_mut()?.peek().is_none() {
+    fn peek(&mut self) -> Option<(Epoch, &Bytes)> {
+        while self.0.front_mut()?.1.peek().is_none() {
             self.0.pop_front();
         }
-        self.0.front_mut()?.peek()
+        let (epoch, frames) = self.0.front_mut()?;
+        frames.peek().map(|frame| (*epoch, frame))
     }
 
     fn advance(&mut self) {
-        if let Some(run) = self.0.front_mut() {
+        if let Some((_, run)) = self.0.front_mut() {
             run.next();
         }
     }

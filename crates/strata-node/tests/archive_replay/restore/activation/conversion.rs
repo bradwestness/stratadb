@@ -1,4 +1,39 @@
+use strata_node::archive::SealedPlanError;
+
 use super::*;
+
+#[tokio::test]
+async fn planning_rejects_a_pending_archive_floor_over_the_replay_limit() {
+    let store = MemoryObjectStore::default();
+    let mut head = initial_head();
+    head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(65_536));
+    let token = create_head(&store, &head).await.unwrap();
+    let claim = head
+        .next_takeover_with_node_epoch(
+            SECOND,
+            SECOND_STAMP,
+            head.revision + 1,
+            Some(ArchiveFenceRef {
+                survivor_node: head.owner.clone(),
+                next_seq: 65_538,
+            }),
+        )
+        .unwrap();
+    let HeadCasOutcome::Committed { head, token } =
+        cas_update_head(&store, &token, &claim).await.unwrap()
+    else {
+        panic!("expected interrupted ordinary claim");
+    };
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    assert!(matches!(
+        plan_sealed_recovery(&snapshot, LogPoint::default(), &[]).await,
+        Err(SealedPlanError::ReplayLimit {
+            required: 65_537,
+            limit: 65_536,
+        })
+    ));
+    assert_eq!(load_head(&store, PARTITION).await.unwrap(), (head, token));
+}
 
 #[tokio::test]
 async fn short_seal_preserves_the_ordinary_claim_and_its_archive_floor() {
@@ -182,15 +217,15 @@ fn selected_source<'a>(
     owner: &PartitionHead,
     through: Option<LogPosition>,
 ) -> FencedRecoverySource<'a, MemoryObjectStore> {
-    FencedRecoverySource {
+    FencedRecoverySource::new(
         cursor,
-        retention_class: CLASS,
-        incarnation: ArchiveIncarnation {
+        CLASS,
+        ArchiveIncarnation {
             node_id: owner.owner.clone(),
             node_epoch: owner.owner_node_epoch,
         },
         through,
-    }
+    )
 }
 
 #[tokio::test]

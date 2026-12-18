@@ -211,7 +211,7 @@ pub(crate) async fn attempt_takeover_inner<E, F, Fut>(
     tracker: &mut LivenessTracker,
     storm_guard: &mut StormGuard,
     base_stagger: Duration,
-    precheck_fence: PrecheckFence,
+    precheck_fence: PrecheckFence<'_>,
     intact_barrier: impl AsyncFn(Epoch) -> bool,
     compute_fence: F,
 ) -> Result<TakeoverOutcome, CoordError>
@@ -236,8 +236,8 @@ where
     storm_guard.check_allowed(clock.now())?;
 
     let (initial_head, initial_token) =
-        load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
-    precheck_fence.require_compatible_claim(&initial_head)?;
+        load_head_guarded(store, partition_id, storm_guard, clock).await?;
+    precheck_fence.verify_head(&initial_head, &initial_token)?;
     if can_resume(&initial_head).await {
         return resume_takeover(store, initial_head, initial_token, storm_guard, clock).await;
     }
@@ -250,8 +250,8 @@ where
     wait_for_preference(clock, tracker, &initial_head, self_node_id, base_stagger).await;
 
     storm_guard.check_allowed(clock.now())?;
-    let (head, token) = load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
-    precheck_fence.require_compatible_claim(&head)?;
+    let (head, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
+    precheck_fence.verify_head(&head, &token)?;
     let resumable = can_resume(&head).await;
     let (head, token) = match check_owner_or_epoch_advanced(
         head,
@@ -288,13 +288,32 @@ where
     let write_nonce = env.with_rng(RngCore::next_u64);
     let proposed =
         precheck_fence.propose_successor(&head, self_node_id, boot, write_nonce, archive_fence)?;
-    match Box::pin(commit_takeover(env, &token, &proposed, storm_guard)).await {
+    Box::pin(publish_claim(
+        env,
+        &token,
+        &proposed,
+        storm_guard,
+        &precheck_fence,
+    ))
+    .await
+}
+
+async fn publish_claim<E: Env>(
+    env: &E,
+    token: &VersionToken,
+    proposed: &PartitionHead,
+    storm_guard: &mut StormGuard,
+    precheck_fence: &PrecheckFence<'_>,
+) -> Result<TakeoverOutcome, CoordError> {
+    let clock = env.clock();
+    match commit_takeover(env, token, proposed, storm_guard).await {
         Ok(HeadCasOutcome::Committed { head, token }) => {
             storm_guard.record_store_success(clock.now());
             Ok(TakeoverOutcome::Won { head, token })
         }
         Ok(HeadCasOutcome::Conflict { current, token }) => {
             storm_guard.record_store_success(clock.now());
+            precheck_fence.verify_token(&token)?;
             Ok(TakeoverOutcome::LostRace { current, token })
         }
         Err(err) => {
@@ -381,8 +400,8 @@ async fn resolve_superseded_head<S: ObjectStore, C: Clock>(
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> Result<TakeoverOutcome, CoordError> {
-    let (current, token) =
-        load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
+    let (current, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
+    current.require_active_state()?;
     let resumable = can_resume(&current).await;
     match check_owner_or_epoch_advanced(current, token, resumable, prior_epoch, storm_guard, clock)
     {
@@ -416,17 +435,15 @@ fn check_owner_or_epoch_advanced<C: Clock>(
     ControlFlow::Continue((head, token))
 }
 
-async fn load_active_head_guarded<S: ObjectStore, C: Clock>(
+async fn load_head_guarded<S: ObjectStore, C: Clock>(
     store: &S,
     partition_id: &str,
     storm_guard: &mut StormGuard,
     clock: &C,
 ) -> Result<(PartitionHead, VersionToken), CoordError> {
-    let (head, token) = load_head(store, partition_id).await.inspect_err(|err| {
+    load_head(store, partition_id).await.inspect_err(|err| {
         record_if_store_outage(err, storm_guard, clock);
-    })?;
-    head.require_active_state()?;
-    Ok((head, token))
+    })
 }
 
 async fn ensure_owner_expired<S: ObjectStore, C: Clock>(

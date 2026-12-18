@@ -50,7 +50,9 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
             let mut replay = source.open(snapshot, self.appended).await?;
             loop {
                 match replay
-                    .next_checking_overlap(async |entry| self.local.matches_entry(entry).await)
+                    .next_checking_overlap(None, async |entry| {
+                        self.local.matches_entry(entry).await
+                    })
                     .await?
                 {
                     FencedReplayStep::Entry(entry) => {
@@ -72,6 +74,20 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
             }
         }
         if self.appended != self.target || expected.next().is_some() {
+            return Err(FencedRestoreError::ReplayChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn append_verified(
+        &mut self,
+        entries: Vec<LogEntry>,
+    ) -> Result<(), FencedRestoreError> {
+        for entry in entries {
+            self.queue(entry).await?;
+        }
+        self.flush().await?;
+        if self.appended != self.target {
             return Err(FencedRestoreError::ReplayChanged);
         }
         Ok(())

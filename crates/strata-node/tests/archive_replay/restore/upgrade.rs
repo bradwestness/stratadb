@@ -7,6 +7,53 @@ use strata_substrate::ObjectPath;
 
 use super::*;
 
+#[tokio::test]
+async fn planned_restore_accepts_a_verified_barrier_after_legacy_history() {
+    let store = MemoryObjectStore::default();
+    let mut legacy = initial_head();
+    let entry = legacy.owner_history.get_mut(&1).unwrap();
+    entry.first_position = None;
+    entry.last_position = None;
+    let token = create_head(&store, &legacy).await.unwrap();
+    let (claimed, token) = claim(&store, &legacy, &token, SECOND, SECOND_STAMP).await;
+    let active = activate_a5(&claimed, claimed.revision + 1, LogPosition(3));
+    let HeadCasOutcome::Committed { head, token } =
+        cas_update_head(&store, &token, &active).await.unwrap()
+    else {
+        panic!("expected activation after the legacy epoch");
+    };
+    let frames = [
+        barrier_frame(1, 1, 0),
+        write_frame(2, 1, 1),
+        barrier_frame(3, 2, 1),
+        write_frame(4, 2, 2),
+    ];
+    let seal = write_and_seal(&store, &head, &frames[2..]).await;
+    claim(&store, &head, &token, "node-c", SECOND_STAMP + 1).await;
+    let snapshot = TakeoverSnapshot::load(&store, PARTITION).await.unwrap();
+    let anchor = LogPoint {
+        position: LogPosition(3),
+        epoch: Epoch(2),
+    };
+    let plan = plan_sealed_recovery(&snapshot, anchor, &[&seal])
+        .await
+        .unwrap();
+    let entries: Vec<_> = frames
+        .iter()
+        .map(|frame| stle_to_log_entry(frame).unwrap().1)
+        .collect();
+    let log = MemoryLogDevice::default();
+    log.append(None, &entries[..3]).await.unwrap();
+    let replica = ReplicaState::open(PARTITION, &log).await.unwrap();
+    replica.advance_commit_index(anchor.position).await;
+    let restored = restore_fenced_journal(&snapshot, plan.sources(), &replica, &log, anchor)
+        .await
+        .unwrap();
+    assert_eq!(restored.archived_through.position, LogPosition(4));
+    assert_eq!(restored.barrier, LogPosition(5));
+    assert_eq!(log.read(LogPosition(1), 4).await.unwrap(), entries);
+}
+
 // Freeze the pre-upgrade wire shapes. Deserialization drops unknown history
 // fields just as a pre-upgrade reader would before checksumming or rewriting.
 #[derive(Deserialize, Serialize)]

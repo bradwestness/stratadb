@@ -29,6 +29,9 @@ pub use failover::{
 pub use fenced_restore::{
     FencedRecoverySource, FencedRestoreError, FencedRestoreOutcome, restore_fenced_journal,
 };
+pub(crate) use fenced_restore::{
+    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
+};
 pub use owner::PartitionOwner;
 pub use reconfig::{
     CommitOutcome, DEFAULT_LEARNER_CATCHUP_LAG, DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,

@@ -1,7 +1,7 @@
 //! Reads the full trusted journal prefix of a physically sealed stream.
 
 use bytes::Bytes;
-use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken};
+use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken};
 use thiserror::Error;
 
 use super::incarnations::previous_activation;
@@ -78,6 +78,10 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
 
     pub(crate) const fn store(&self) -> &'a S {
         self.store
+    }
+
+    pub(crate) const fn token(&self) -> &VersionToken {
+        &self.token
     }
 
     /// Attempts a takeover or activation CAS in the snapshot's store. Call only after every
@@ -198,15 +202,20 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
     /// Reads one entry or boundary. A missing slot leaves the reader there for
     /// retry. Completion includes the caller's anchor if there are no later entries.
     pub async fn next(&mut self) -> Result<FencedReplayStep, FencedReplayError> {
-        self.next_checking_overlap(async |_| true).await
+        self.next_checking_overlap(None, async |_| true).await
     }
 
     pub(crate) async fn next_checking_overlap(
         &mut self,
+        upload_epoch: Option<Epoch>,
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<FencedReplayStep, FencedReplayError> {
         if !self.complete {
-            match self.replay.next_checking_overlap(matches_prefix).await? {
+            match self
+                .replay
+                .next_checking_overlap(upload_epoch, matches_prefix)
+                .await?
+            {
                 ReplayStep::Entry(mut entry) => {
                     // Staged candidates may outlive the current segment.
                     entry.payload = Bytes::copy_from_slice(&entry.payload);
