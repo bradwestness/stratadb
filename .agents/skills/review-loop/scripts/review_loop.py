@@ -39,11 +39,11 @@ REPO_CONFIG = {
         "strict substrate crate isolation, deterministic engine/sim code with "
         "`BTreeMap` and `biased;` `tokio::select!`, typed `thiserror` errors in "
         "library crates, clean modular decomposition with "
-        "`./scripts/check-file-sizes.sh` <= 500 lines/file, deterministic "
+        "`./scripts/check-code-quality.sh` for file size and cyclomatic complexity, deterministic "
         "flake-free tests)."
     ),
     "default_gates": [
-        "./scripts/check-file-sizes.sh",
+        "./scripts/check-code-quality.sh",
         "cargo fmt && cargo fmt --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
         'RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib',

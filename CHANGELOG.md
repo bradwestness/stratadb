@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- CI enforces a 500-line source file limit and a Rust cyclomatic complexity limit of 15, with a baseline that can only shrink.
 - A bounded archive uploader per node incarnation and retention class. It batches frames across partitions, stays silent when idle, reconciles ambiguous create-only PUTs, and issues receipts in contiguous sequence order.
 - Versioned `STSG` archive segment and `STFN` fence codecs in `strata-node::archive`, with canonical object paths, bounded checksummed indexes, and zero-copy access to the original `STLE` frames.
 - Initial cloud-agnostic Rust workspace (`strata-substrate`, `strata-keys`, `strata-host`, `strata-cloud`, `strata-node`, `strata-sim`, `strata-server`, `strata-cli`).
