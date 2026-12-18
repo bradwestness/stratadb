@@ -3,6 +3,7 @@
 //! and in-flight/durable idempotency (`I6`).
 
 mod admission;
+mod archive_journal;
 mod archive_prefix;
 pub mod error;
 mod idempotency;
@@ -17,6 +18,7 @@ pub mod store;
 pub mod types;
 mod validate;
 
+pub use archive_journal::{ArchiveJournal, ArchiveJournalFrame};
 pub use archive_prefix::ArchivePrefix;
 pub use error::{DocError, PatchError};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};

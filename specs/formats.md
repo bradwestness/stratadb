@@ -79,7 +79,7 @@ Offset  Size  Field
 0       4     magic            "STLE" (0x53 0x54 0x4C 0x45)
 4       1     version          1 (v1); 2 reserved for TTL; 3 (full-profile journal)
 5       1     kind             1=Write, 2=Barrier, 3=Seal(Split), 4=Noop, 5=ProfileSeal
-6       2     flags            bit 0: zstd compressed payload; bits 1..15: 0
+6       2     flags            bit 0: zstd compressed payload; bit 1: staged A5 (v3 only); bits 2..15: 0
 8       8     partition_id     u64 LE
 16      8     epoch            u64 LE
 24      8     position         u64 LE (1-based monotonic sequence per partition)
@@ -92,6 +92,8 @@ Offset  Size  Field
 ```
 
 Total header + trailer overhead: `60` bytes.
+
+An STLE v3 frame with the staged A5 flag carries durable journal bytes awaiting publication. Archive readers require the uploader's recorded activation and expose the frame only when that upload epoch's `owner_history.last_position` in the pinned head or its checkpoints covers the frame position. Unflagged frames use the existing activation checks. Readers must support this flag before writers place staged frames in shared segments.
 
 #### STLE v1 Entry Kind Payloads
 
@@ -121,7 +123,7 @@ Total header + trailer overhead: `60` bytes.
 
 #### STLE v3 Full-Profile Journal Payloads
 
-The header and checksums use the same layout as v1, with `version = 3` and `flags = 0`. The payload is the exact tagged journal `LogRecord`:
+The header and checksums use the same layout as v1, with `version = 3`. The flags field is zero for ordinary journal frames and has bit 1 set for staged A5 frames. The payload is the exact tagged journal `LogRecord`:
 
 - **Barrier (`kind = 2`)** carries tag `0x01` followed by the eight-byte big-endian activation epoch, equal to the frame epoch. Its frame `hlc_us` is zero.
 - **Write (`kind = 1`)** carries tag `0x02` followed by the encoded `DocLogRecord`. The frame `hlc_us` equals the record's update timestamp in microseconds.

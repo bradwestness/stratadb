@@ -5,6 +5,7 @@ use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, StoreError, 
 use thiserror::Error;
 
 use super::history::{ActivationBounds, ActivationLookup, CheckpointHistory, HistoryBudget};
+use super::run::UploadBounds;
 use super::slot::{PhysicalSlot, read_slot};
 use super::{
     ArchiveError, ArchivePartition, CatalogError, NodeCatalog, Segment, SegmentFence,
@@ -12,7 +13,8 @@ use super::{
 };
 use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{
-    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
+    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
+    RetentionClass, load_head,
 };
 
 /// Errors while reading the trusted prefix of an archive stream.
@@ -51,11 +53,12 @@ pub struct ArchivedSegment {
     pub(super) retention_class: RetentionClass,
     pub(super) path: ObjectPath,
     runs: Vec<SegmentRun>,
+    awaiting_publication: bool,
 }
 
 impl ArchivedSegment {
-    /// Returns contiguous trusted spans in physical order. A stored run may be split
-    /// if it contains frames from its upload epoch before that epoch's activation barrier.
+    /// Returns contiguous trusted spans in physical order. A stored run may be split by
+    /// activation barriers or staged frames outside the pinned head's published A5 watermark.
     #[must_use]
     pub fn runs(&self) -> &[SegmentRun] {
         &self.runs
@@ -98,13 +101,14 @@ pub struct ArchiveReader<'a, S> {
     history: CheckpointHistory,
     pending: Option<PendingSegment>,
     activation_lookup: Option<ActivationLookup>,
+    awaiting_publication: bool,
 }
 
 struct PendingSegment {
     path: ObjectPath,
     segment: Segment,
     cursor: OwnerHistoryCursor,
-    barriers: BTreeMap<Epoch, Option<LogPosition>>,
+    uploads: BTreeMap<Epoch, Option<UploadBounds>>,
 }
 
 impl PendingSegment {
@@ -116,9 +120,12 @@ impl PendingSegment {
     ) {
         for entry in entries {
             if entry.authorizes_upload(node_id, node_epoch)
-                && let Some(barrier) = self.barriers.get_mut(&entry.partition_epoch)
+                && let Some(bounds) = self.uploads.get_mut(&entry.partition_epoch)
             {
-                *barrier = entry.first_position;
+                *bounds = entry.first_position.map(|barrier| UploadBounds {
+                    barrier,
+                    acknowledged_through: entry.last_position,
+                });
             }
         }
     }
@@ -126,6 +133,7 @@ impl PendingSegment {
 
 impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
     /// Opens a stream against the current authoritative partition head.
+    /// Reopen the stream to read staged frames published under a newer head revision.
     pub async fn open(
         store: &'a S,
         partition_id: &str,
@@ -170,6 +178,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             history,
             pending: None,
             activation_lookup: None,
+            awaiting_publication: false,
         };
         Ok((reader, head_token))
     }
@@ -216,7 +225,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
     /// Refreshes the activation evidence for uploads through `epoch` without moving the cursor.
     /// Returns `false` while the latest head predates the epoch or its activation is pending.
     pub async fn confirm_epoch(&mut self, epoch: Epoch) -> Result<bool, ArchiveReadError> {
-        if Self::includes_epoch(&self.head, epoch) {
+        if Self::includes_epoch(&self.head, epoch) && !self.awaiting_publication {
             return Ok(true);
         }
         let (head, _) = load_head(self.store, &self.head.partition_id).await?;
@@ -229,10 +238,13 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         if !Self::includes_epoch(&head, epoch) {
             return Ok(false);
         }
-        self.history = CheckpointHistory::new(&head)?;
-        self.head = head;
-        self.pending = None;
-        self.activation_lookup = None;
+        if head.revision > self.head.revision {
+            self.history = CheckpointHistory::new(&head)?;
+            self.head = head;
+            self.pending = None;
+            self.activation_lookup = None;
+            self.awaiting_publication = false;
+        }
         Ok(true)
     }
 
@@ -242,14 +254,57 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
 
     /// Reads the next slot. Invalid objects and store failures leave the sequence unchanged.
     pub async fn next(&mut self) -> Result<ArchiveStep, ArchiveReadError> {
+        let step = self.read_next().await?;
+        self.advance(&step);
+        Ok(step)
+    }
+
+    /// Reads the next slot for live catalog publication. Returns `None` without advancing while
+    /// activation is pending or the current upload epoch can still publish withheld staged frames.
+    /// Retries of a withheld slot refresh the head even within the same epoch.
+    pub async fn next_for_catalog(
+        &mut self,
+        landed_epoch: Epoch,
+    ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
+        if !self.confirm_epoch(landed_epoch).await? || self.awaiting_publication {
+            return Ok(None);
+        }
+        let step = self.read_next().await?;
+        if matches!(&step, ArchiveStep::Segment(segment) if segment.awaiting_publication) {
+            self.awaiting_publication = true;
+            return Ok(None);
+        }
+        self.advance(&step);
+        Ok(Some(step))
+    }
+
+    async fn read_next(&mut self) -> Result<ArchiveStep, ArchiveReadError> {
         loop {
-            if let Some(step) = self.next_bounded(&mut HistoryBudget::default()).await? {
+            if let Some(step) = self.read_bounded(&mut HistoryBudget::default()).await? {
                 return Ok(step);
             }
         }
     }
 
     pub(super) async fn next_bounded(
+        &mut self,
+        budget: &mut HistoryBudget,
+    ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
+        let step = self.read_bounded(budget).await?;
+        if let Some(step) = &step {
+            self.advance(step);
+        }
+        Ok(step)
+    }
+
+    fn advance(&mut self, step: &ArchiveStep) {
+        if let ArchiveStep::Segment(segment) = step {
+            self.sequence = segment.header.sequence.checked_add(1);
+            self.awaiting_publication = false;
+        }
+    }
+
+    async fn read_bounded(
         &mut self,
         budget: &mut HistoryBudget,
     ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
@@ -264,9 +319,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         let Some(pending) = self.pending.take() else {
             return Ok(Some(ArchiveStep::Exhausted));
         };
-        let archived = self.trusted_segment(pending)?;
-        self.sequence = archived.header.sequence.checked_add(1);
-        Ok(Some(ArchiveStep::Segment(archived)))
+        Ok(Some(ArchiveStep::Segment(self.trusted_segment(pending)?)))
     }
 
     async fn open_slot(&mut self) -> Result<Option<ArchiveStep>, ArchiveReadError> {
@@ -293,7 +346,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             PhysicalSlot::Segment(segment) => segment,
         };
         let frame_id = self.partition.frame_id();
-        let barriers = segment
+        let uploads = segment
             .runs()
             .iter()
             .filter(|run| run.index().partition_id == frame_id)
@@ -303,7 +356,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             path,
             segment,
             cursor: self.history.start(),
-            barriers,
+            uploads,
         };
         pending.record_uploads(
             self.head.owner_history.values(),
@@ -321,7 +374,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         let Some(pending) = &mut self.pending else {
             return Ok(Poll::Ready(()));
         };
-        let Some((&oldest, _)) = pending.barriers.first_key_value() else {
+        let Some((&oldest, _)) = pending.uploads.first_key_value() else {
             return Ok(Poll::Ready(()));
         };
         // Reaching the oldest requested epoch resolves every upload in this slot.
@@ -347,11 +400,17 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         let header = pending.segment.header;
         let frame_id = self.partition.frame_id();
         let mut runs = Vec::new();
+        let mut awaiting_publication = false;
         for run in pending.segment.into_runs() {
-            if run.index().partition_id == frame_id
-                && let Some(&Some(barrier)) = pending.barriers.get(&run.index().upload_epoch)
+            let index = *run.index();
+            if index.partition_id == frame_id
+                && let Some(&Some(bounds)) = pending.uploads.get(&index.upload_epoch)
             {
-                run.append_trusted(barrier, &mut runs)?;
+                let withheld = run.append_trusted(bounds, &mut runs)?;
+                awaiting_publication |= withheld
+                    && index.upload_epoch == self.head.epoch
+                    && self.head.degraded
+                    && self.head.state == PartitionState::Active;
             }
         }
         Ok(ArchivedSegment {
@@ -362,6 +421,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             retention_class: self.retention_class,
             path: pending.path,
             runs,
+            awaiting_publication,
         })
     }
 

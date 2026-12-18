@@ -2,9 +2,27 @@ use bytes::{Buf, BufMut, Bytes};
 use strata_substrate::{Epoch, LogPosition};
 
 use super::{ArchiveError, ArchiveReadError};
-use crate::repl::{STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader, StleKind, decode_stle};
+use crate::repl::{
+    STLE_FLAG_STAGED_A5, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader, StleKind, decode_stle,
+};
 
 pub(super) const INDEX_ENTRY_LEN: usize = 64;
+
+/// Visibility evidence from the history entry that authorizes this uploader.
+#[derive(Clone, Copy)]
+pub(super) struct UploadBounds {
+    pub(super) barrier: LogPosition,
+    pub(super) acknowledged_through: Option<LogPosition>,
+}
+
+impl UploadBounds {
+    fn includes(self, header: StleHeader) -> bool {
+        header.flags & STLE_FLAG_STAGED_A5 == 0
+            || self
+                .acknowledged_through
+                .is_some_and(|end| header.position <= end)
+    }
+}
 
 /// An archive index entry for a contiguous run of frames from one partition and upload epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,26 +159,29 @@ impl SegmentRun {
         Frames(self.body)
     }
 
-    /// Appends contiguous views of the frames authorized by the upload epoch's barrier.
+    /// Appends contiguous trusted views and reports whether a span awaits A5 publication.
     pub(super) fn append_trusted(
         self,
-        barrier: LogPosition,
+        bounds: UploadBounds,
         runs: &mut Vec<Self>,
-    ) -> Result<(), ArchiveReadError> {
+    ) -> Result<bool, ArchiveReadError> {
         let mut raw = self.body.clone();
         let mut span = None;
+        let mut withheld = false;
         while !raw.is_empty() {
             let start = self.body.len() - raw.len();
             let frame = read_frame(&mut raw)?;
             let header = checked_frame_header(&frame, self.index.upload_epoch)?;
             let recovered = header.epoch < self.index.upload_epoch;
-            let before_barrier = header.position < barrier;
+            let before_barrier = header.position < bounds.barrier;
             if (recovered && !before_barrier)
-                || (header.position == barrier && header.kind != StleKind::Barrier)
+                || (header.position == bounds.barrier && header.kind != StleKind::Barrier)
             {
                 return Err(ArchiveReadError::ActivationConflict(header.position));
             }
-            if !recovered && before_barrier {
+            let awaits_publication = (recovered || !before_barrier) && !bounds.includes(header);
+            withheld |= awaits_publication;
+            if (!recovered && before_barrier) || awaits_publication {
                 self.finish_span(span.take(), start, runs);
             } else if let Some((_, index)) = &mut span {
                 index.extend(header, frame.len());
@@ -170,7 +191,7 @@ impl SegmentRun {
             }
         }
         self.finish_span(span, self.body.len(), runs);
-        Ok(())
+        Ok(withheld)
     }
 
     fn finish_span(&self, span: Option<(usize, RunIndex)>, end: usize, runs: &mut Vec<Self>) {
