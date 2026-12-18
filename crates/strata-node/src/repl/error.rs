@@ -38,6 +38,15 @@ pub enum ReplError {
     Store(#[from] StoreError),
     #[error("peer transport error: {0}")]
     Transport(#[from] TransportError),
+    #[error(
+        "epoch {} A5 recovery found a gap after position {}, found position {}",
+        epoch.0, after.0, found.0
+    )]
+    A5Gap {
+        epoch: Epoch,
+        after: LogPosition,
+        found: LogPosition,
+    },
     #[error("replication codec error: {0}")]
     Codec(String),
     #[error("invalid replication request: {0}")]

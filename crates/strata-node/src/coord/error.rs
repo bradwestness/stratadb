@@ -1,6 +1,6 @@
 //! Error types and identifier validation for object-store coordination.
 
-use strata_substrate::{ByteRange, Epoch, LogError, ObjectPath, StoreError};
+use strata_substrate::{ByteRange, Epoch, LogError, LogPosition, ObjectPath, StoreError};
 use thiserror::Error;
 
 /// Maximum serialized JSON payload accepted for any coordination record (256 KiB).
@@ -42,6 +42,15 @@ pub enum CoordError {
     },
     #[error("invalid head transition: {0}")]
     InvalidTransition(String),
+    #[error(
+        "epoch {} activation barrier at {} must follow the pending A5 archive watermark (next position {})",
+        epoch.0, barrier.0, required.0
+    )]
+    A5BarrierShortfall {
+        epoch: Epoch,
+        barrier: LogPosition,
+        required: LogPosition,
+    },
     #[error("partition epoch {epoch:?} requires sealed archive recovery")]
     SealedRecoveryRequired { epoch: Epoch },
     #[error("partition head changed since sealed archive recovery was planned")]

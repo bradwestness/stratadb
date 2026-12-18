@@ -20,6 +20,8 @@ use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition, ObjectPath,
 
 #[path = "archive_runtime/durability.rs"]
 mod durability;
+#[path = "archive_runtime/protected_takeover.rs"]
+mod protected_takeover;
 #[path = "archive_runtime/resume.rs"]
 mod resume;
 

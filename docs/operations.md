@@ -37,6 +37,20 @@ Set `require_degraded_archive = true` under `[network]` to require both the sync
 
 A mutation can commit before its segment lands. A two-second confirmation timeout returns `UNAVAILABLE` with `NO_QUORUM`. An A5 position that stays uncovered for two seconds pauses new degraded writes until the uploader catches up. Retry an ambiguous result with the original idempotency key.
 
+For automatic takeover of the configured degraded full-profile partition, enable protected recovery on eligible nodes after they support the checked fence, sealed claim, and journal checkpoint formats. At the object store, verify continuous protection against deletion and replacement for every selected physical stream since its creation. Protection covers any other partitions sharing those streams and lasts through recovery and replay.
+
+With protected recovery enabled, any `--store-url` or `STRATA_STORE_URL` value must match `substrate.primary` in the TOML file, and any `--partition-id` or `STRATA_PARTITION_ID` value must match `network.partition_id`.
+
+```toml
+[network.protected_archive]
+generation = 1
+retention_classes = ["standard"]
+```
+
+Use the authoritative head's generation and list the classes that meet that protection requirement. A unique catalog hint can select a historical class. To specify classes for a historical activation whose catalogs are missing or ambiguous, add a `[[network.protected_archive.historical]]` entry with its `epoch` and `retention_classes`. The final activation uses the head's retention class.
+
+The standby waits for owner expiry, checks the head after the preference delay, and installs the recovered document store before serving owner traffic. It then starts the shared uploader for the successor. Protected recovery checkpoints in the formatted journal require Unix directory sync.
+
 ---
 
 ## 3. Rolling Upgrades & Upgrade Gate Safety

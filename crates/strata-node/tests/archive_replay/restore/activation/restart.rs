@@ -141,8 +141,11 @@ async fn ordinary_recovery_rejects_unrecorded_barriers_inside_the_a5_floor() {
         let mut owner = open_owner(&env, fourth.clone(), token.clone()).await;
         assert!(matches!(
             owner.recover_and_activate(&env).await,
-            Err(ReplError::Coord(CoordError::InvalidTransition(reason)))
-                if reason.contains("pending A5 archive watermark")
+            Err(ReplError::Coord(CoordError::A5BarrierShortfall {
+                barrier,
+                required: LogPosition(3),
+                ..
+            })) if barrier < LogPosition(3)
         ));
         assert_eq!(
             load_head(&env.store, PARTITION).await.unwrap(),

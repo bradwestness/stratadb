@@ -1469,14 +1469,12 @@ async fn degraded_rf1_a6_archive_takeover_recovers_prior_segments_and_rejects_ga
     );
     let e1_snap = r1.snapshot_entries().await;
 
-    // Simulate total loss of degraded survivor n1; fresh node n2 runs A6 archive takeover.
+    // Lose the degraded survivor and recover its A5 prefix on a fresh node.
     n1.env().sim_log().expect("sim_log1").crash_offline(true);
     let (head2, tok2) = run_a6_takeover(n2.env(), "n2", "n1", 4).await;
     assert_eq!(head2.epoch, Epoch(2));
     assert!(head2.degraded && !head2.activated);
 
-    // n2 has an empty local log and MUST recover pos 1..=3 from object-store degraded segments
-    // before appending Barrier(2) at pos 4 and activating Epoch 2.
     let r2 = Arc::new(
         ReplicaState::open("p0", n2.env().log_device().expect("log2"))
             .await
@@ -1507,8 +1505,7 @@ async fn degraded_rf1_a6_archive_takeover_recovers_prior_segments_and_rejects_ga
         vec![LogPosition(5)]
     );
 
-    // Gap detection: remove Epoch-2 full segment and Epoch-1 pos 2..=3 segment, leaving a gap
-    // (pos 1 from e1 and pos 5 from e2) -> Epoch 3 recovery MUST fail with Codec instead of activating.
+    // Leave a gap between the two archived activation barriers.
     let e1_data =
         degraded_segment_path("p0", Epoch(1), LogPosition(2), LogPosition(3)).expect("e1 data");
     let e2_full =
@@ -1517,15 +1514,17 @@ async fn degraded_rf1_a6_archive_takeover_recovers_prior_segments_and_rejects_ga
     cluster.store().delete(&e2_full).await.expect("del e2 full");
 
     let (head3, tok3) = run_a6_takeover(n3.env(), "n3", "n2", 6).await;
-    let r3 = Arc::new(
-        ReplicaState::open("p0", n3.env().log_device().expect("log3"))
-            .await
-            .expect("open r3"),
-    );
-    let mut owner3 = PartitionOwner::new("n3", head3, tok3, Arc::clone(&r3)).expect("owner3");
+    let r3 = ReplicaState::open("p0", n3.env().log_device().expect("log3"))
+        .await
+        .expect("open r3");
+    let mut owner3 = PartitionOwner::new("n3", head3, tok3, Arc::new(r3)).expect("owner3");
     assert!(matches!(
         owner3.recover_and_activate(n3.env()).await,
-        Err(ReplError::Codec(_))
+        Err(ReplError::A5Gap {
+            epoch: Epoch(3),
+            after: LogPosition(1),
+            found: LogPosition(4)
+        })
     ));
     assert!(!owner3.head().activated);
 }

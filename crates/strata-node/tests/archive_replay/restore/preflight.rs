@@ -93,7 +93,11 @@ async fn assert_ordinary_activation_rejects_missing_watermark(
     let too_early = head.next_activate_at(4, Some(LogPosition(2))).unwrap();
     assert!(matches!(
         cas_update_head(store, token, &too_early).await,
-        Err(CoordError::InvalidTransition(reason)) if reason.contains("pending A5 archive watermark")
+        Err(CoordError::A5BarrierShortfall {
+            barrier: LogPosition(2),
+            required: LogPosition(3),
+            ..
+        })
     ));
     let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
     let mut owner = PartitionOwner::new(
@@ -105,8 +109,11 @@ async fn assert_ordinary_activation_rejects_missing_watermark(
     .unwrap();
     assert!(matches!(
         owner.recover_and_activate(env).await,
-        Err(ReplError::Coord(CoordError::InvalidTransition(reason)))
-            if reason.contains("pending A5 archive watermark")
+        Err(ReplError::Coord(CoordError::A5BarrierShortfall {
+            barrier: LogPosition(2),
+            required: LogPosition(3),
+            ..
+        }))
     ));
     assert_eq!(replica.last_point().await, point(1));
     let barrier =

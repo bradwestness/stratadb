@@ -86,13 +86,15 @@ impl ArchiveSummary {
         &mut self,
         entry: &LogEntry,
         local_matches: bool,
-        target_segment: bool,
+        upload_epoch: Epoch,
+        recovery_epoch: Epoch,
     ) -> Result<(), ReplError> {
         if self.last.position.0.checked_add(1) != Some(entry.position.0) {
-            return Err(ReplError::Codec(format!(
-                "gap in degraded segments after pos {}, found {}",
-                self.last.position.0, entry.position.0
-            )));
+            return Err(ReplError::A5Gap {
+                epoch: recovery_epoch,
+                after: self.last.position,
+                found: entry.position,
+            });
         }
         if entry.epoch < self.last.epoch {
             return Err(ReplError::Codec(format!(
@@ -111,7 +113,7 @@ impl ArchiveSummary {
         }
         if !local_matches {
             self.first_diff.get_or_insert(entry.position);
-            if target_segment {
+            if upload_epoch == recovery_epoch {
                 self.first_target_diff.get_or_insert(entry.position);
             }
         }
@@ -134,7 +136,7 @@ async fn summarize_archive<S: ObjectStore>(
             .read_span(store, &head.partition_id, start, span)
             .await?;
         for entry in &entries {
-            summary.record(entry, local.matches_entry(entry).await, epoch == head.epoch)?;
+            summary.record(entry, local.matches_entry(entry).await, epoch, head.epoch)?;
         }
     }
     Ok(summary)
