@@ -1,6 +1,7 @@
 //! Background archiving of the live owner's committed and applied journal prefix.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use strata_node::TierProfile;
 use strata_node::archive::{
     ArchivePartition, SegmentUploader, UploadHandle, UploadReceipt, UploaderConfig,
 };
+use strata_node::coord::PartitionHead;
 use strata_node::doc::{DocLogRecord, PartitionDocumentStore};
 use strata_node::repl::{
     LogRecord, MAX_RPC_ENTRIES_WIRE_BYTES, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle,
@@ -17,9 +19,11 @@ use strata_node::repl::{
 use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPosition};
 use tokio::task::JoinHandle;
 
+use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 mod catalogs;
+mod resume;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +31,63 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
 const READ_ENTRIES: usize = 32;
 const MAX_PENDING_RECEIPTS: usize = 4096;
+
+fn advisory_filesystem_store(store: &ConfiguredObjectStore) -> Option<ConfiguredObjectStore> {
+    match store {
+        ConfiguredObjectStore::Filesystem(store) => Some(ConfiguredObjectStore::Filesystem(
+            store.with_advisory_reads(),
+        )),
+        _ => None,
+    }
+}
+
+struct ArchiveUploadEnv {
+    server: Arc<ServerEnv>,
+    advisory: Option<ConfiguredObjectStore>,
+}
+
+impl ArchiveUploadEnv {
+    fn new(server: Arc<ServerEnv>) -> Self {
+        let advisory = advisory_filesystem_store(server.primary_store());
+        Self { server, advisory }
+    }
+}
+
+impl Env for ArchiveUploadEnv {
+    type PrimaryStore = ConfiguredObjectStore;
+    type Log = <ServerEnv as Env>::Log;
+    type PeerTransport = <ServerEnv as Env>::PeerTransport;
+    type EnvClock = <ServerEnv as Env>::EnvClock;
+    type Rng = <ServerEnv as Env>::Rng;
+
+    fn primary_store(&self) -> &Self::PrimaryStore {
+        // Collision and shutdown readback use bounded workers. Creates keep
+        // the filesystem store's normal durable write path.
+        self.advisory
+            .as_ref()
+            .unwrap_or(self.server.primary_store())
+    }
+
+    fn log_device(&self) -> Option<&Self::Log> {
+        self.server.log_device()
+    }
+
+    fn transport(&self) -> &Self::PeerTransport {
+        self.server.transport()
+    }
+
+    fn clock(&self) -> &Self::EnvClock {
+        self.server.clock()
+    }
+
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        self.server.local_node_epoch(node_id)
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
+        self.server.with_rng(f)
+    }
+}
 
 pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
     let store = ctx.owner_store().await?;
@@ -39,7 +100,7 @@ pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
     Some(tokio::spawn(async move {
         let mut stop = ctx.subscribe_shutdown();
         // A live mutation can hold this mutex across I/O before the node is ready.
-        let config = {
+        let (config, head, applied) = {
             let guard = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut stop) => return,
@@ -49,23 +110,36 @@ pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
             if head.tier_profile != TierProfile::Full {
                 return;
             }
-            UploaderConfig {
+            let config = UploaderConfig {
                 generation: head.generation,
                 retention_class: head.retention_class,
                 node_id: ctx.node_id.clone(),
                 node_epoch,
                 flush_tick: FLUSH_TICK,
                 max_in_flight: 1,
-            }
+            };
+            let applied = guard.applied_position().min(guard.owner().commit_index());
+            (config, head.clone(), applied)
         };
-        run_archive(&ctx, config, partition).await;
+        run_archive(&ctx, config, partition, &head, applied).await;
     }))
 }
 
-async fn run_archive(ctx: &ServerContext, config: UploaderConfig, partition: ArchivePartition) {
+async fn run_archive(
+    ctx: &ServerContext,
+    config: UploaderConfig,
+    partition: ArchivePartition,
+    head: &PartitionHead,
+    applied: LogPosition,
+) {
+    let after = resume::find(ctx, head, applied).await;
+    if ctx.is_shutting_down() {
+        return;
+    }
     let frame_id = partition.frame_id();
+    let upload_env = Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env)));
     let (handle, uploader) =
-        match SegmentUploader::new_for_partition(Arc::clone(&ctx.env), config.clone(), partition) {
+        match SegmentUploader::new_for_partition(upload_env, config.clone(), partition) {
             Ok(worker) => worker,
             Err(err) => {
                 tracing::warn!(%err, "could not start archive segment uploader");
@@ -75,7 +149,11 @@ async fn run_archive(ctx: &ServerContext, config: UploaderConfig, partition: Arc
     let mut upload_stop = ctx.subscribe_shutdown();
     let mut source_stop = ctx.subscribe_shutdown();
     let catalog_rx = uploader.subscribe_landed();
-    let mut cursor = ArchiveCursor::default();
+    let mut cursor = ArchiveCursor {
+        landed: after.position,
+        prev_epoch: after.epoch,
+        ..ArchiveCursor::default()
+    };
     let source = async {
         let result = tokio::select! {
             biased;
@@ -91,7 +169,7 @@ async fn run_archive(ctx: &ServerContext, config: UploaderConfig, partition: Arc
     let ((), result, ()) = tokio::join!(
         source,
         uploader.run_until(wait_for_shutdown(&mut upload_stop)),
-        catalogs::run(ctx, &config, catalog_rx),
+        catalogs::run(ctx, &config, catalog_rx, after.position),
     );
     if let Err(err) = result {
         tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");

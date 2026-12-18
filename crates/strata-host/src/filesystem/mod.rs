@@ -9,6 +9,7 @@
 
 mod io;
 mod lock;
+mod reads;
 #[cfg(unix)]
 mod root;
 
@@ -31,10 +32,11 @@ use strata_substrate::{
 use uuid::Uuid;
 
 use self::io::{
-    object_file_path, prune_empty_parents, read_header, read_payload_range, sync_dir, walk_objects,
+    object_file_path, open_object, prune_empty_parents, read_header, sync_dir, walk_objects,
     write_framed_atomic,
 };
 use self::lock::{LockMode, StoreLock};
+use self::reads::ReadMode;
 #[cfg(unix)]
 use self::{
     io::sweep_tmp_dir,
@@ -59,6 +61,7 @@ struct FsStoreInner {
 #[derive(Clone, Debug)]
 pub struct FilesystemObjectStore {
     inner: Arc<FsStoreInner>,
+    read_mode: ReadMode,
 }
 
 impl FilesystemObjectStore {
@@ -119,6 +122,7 @@ impl FilesystemObjectStore {
         drop(lock_file);
 
         Ok(Self {
+            read_mode: ReadMode::Normal,
             inner: Arc::new(FsStoreInner {
                 objects_root: dirs.objects,
                 tmp_root: dirs.staging,
@@ -133,6 +137,14 @@ impl FilesystemObjectStore {
 
 impl FsStoreInner {
     fn sync_object_dirs(&self, object: &Path) -> std::io::Result<()> {
+        self.sync_object_dirs_with(object, sync_dir)
+    }
+
+    fn sync_object_dirs_with(
+        &self,
+        object: &Path,
+        mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_object_dir_sync.load(Ordering::Relaxed) {
             return Err(std::io::Error::other(
@@ -145,7 +157,7 @@ impl FsStoreInner {
             .skip(1)
             .take_while(|dir| dir.starts_with(&self.objects_root))
         {
-            sync_dir(dir)?;
+            sync(dir)?;
         }
         Ok(())
     }
@@ -162,43 +174,9 @@ impl FsStoreInner {
         WallTime(u64::try_from(dur.as_micros()).unwrap_or(u64::MAX))
     }
 
-    fn get_blocking(
-        &self,
-        path: &ObjectPath,
-        range: Option<ByteRange>,
-    ) -> Result<Object, StoreError> {
-        let obj_path = object_file_path(&self.objects_root, path)?;
-        let mut file = File::open(&obj_path).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                StoreError::NotFound(path.clone())
-            } else {
-                StoreError::Unavailable(format!("open object {path}: {e}"))
-            }
-        })?;
-        let header = read_header(&mut file, path)?;
-        // A prior rename can be visible even when its directory sync failed.
-        self.sync_object_dirs(&obj_path).map_err(|e| {
-            StoreError::Unavailable(format!(
-                "confirm object directory durability for {path}: {e}"
-            ))
-        })?;
-        let bytes = read_payload_range(&mut file, path, &header, range)?;
-        Ok(Object {
-            bytes,
-            token: header.token,
-            server_time: Some(Self::now_wall()),
-        })
-    }
-
     fn head_blocking(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
         let obj_path = object_file_path(&self.objects_root, path)?;
-        let mut file = File::open(&obj_path).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                StoreError::NotFound(path.clone())
-            } else {
-                StoreError::Unavailable(format!("open object {path}: {e}"))
-            }
-        })?;
+        let mut file = open_object(&obj_path, path)?;
         let header = read_header(&mut file, path)?;
         Ok(ObjectMeta {
             path: path.clone(),
@@ -216,7 +194,8 @@ impl FsStoreInner {
     ) -> Result<Stored, StoreError> {
         let obj_path = object_file_path(&self.objects_root, path)?;
         match mode {
-            PutMode::Create => match File::open(&obj_path) {
+            // Check occupancy without opening the object under the write lock.
+            PutMode::Create => match fs::symlink_metadata(&obj_path) {
                 Ok(_) => return Err(StoreError::AlreadyExists(path.clone())),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
@@ -319,16 +298,7 @@ impl ObjectStore for FilesystemObjectStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let inner = Arc::clone(&self.inner);
-        let path = path.clone();
-        self.inner
-            .lock
-            .run(
-                LockMode::Shared,
-                move || inner.get_blocking(&path, range),
-                || StoreError::Unavailable("filesystem get task failed".to_owned()),
-            )
-            .await
+        self.read_object(path, range).await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
@@ -399,23 +369,21 @@ impl ObjectStore for FilesystemObjectStore {
         continuation: Option<&str>,
         limit: NonZeroUsize,
     ) -> Result<ChildObjectPage, StoreError> {
-        let inner = Arc::clone(&self.inner);
+        // Directory pages discover names from atomic publishes. A later GET
+        // confirms the object and may see deletion between page and body reads.
+        let directory = self.inner.objects_root.join(prefix.as_str());
         let prefix = prefix.clone();
         let continuation = continuation.map(str::to_owned);
-        self.inner
-            .lock
-            .run(
-                LockMode::Shared,
-                move || {
-                    self::io::child_object_page(
-                        &inner.objects_root,
-                        &prefix,
-                        continuation.as_deref(),
-                        limit,
-                    )
-                },
-                || StoreError::Unavailable("filesystem child object list task failed".into()),
-            )
+        self.read_mode
+            .run(move |check_cancelled| {
+                self::io::child_object_page(
+                    &directory,
+                    &prefix,
+                    continuation.as_deref(),
+                    limit,
+                    check_cancelled,
+                )
+            })
             .await
     }
 

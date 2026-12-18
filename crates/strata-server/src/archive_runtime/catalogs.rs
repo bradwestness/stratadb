@@ -8,7 +8,7 @@ use strata_node::archive::{
     CatalogDraft, CatalogError, LandedPrefix, UploaderConfig, publish_catalog,
 };
 use strata_node::coord::CoordError;
-use strata_substrate::{Clock, Env, Epoch, ObjectStore, StoreError};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectStore, StoreError};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -28,11 +28,17 @@ pub(super) async fn run(
     ctx: &ServerContext,
     config: &UploaderConfig,
     landed: watch::Receiver<LandedPrefix>,
+    resume_after: LogPosition,
 ) {
     let mut shutdown = ctx.subscribe_shutdown();
-    let result = Publisher::new(config)
+    let primary = ctx.env.primary_store();
+    // The advisory filesystem handle changes GETs, including collision
+    // readback, while catalog PUTs still use the normal durable write path.
+    let advisory = super::advisory_filesystem_store(primary);
+    let result = Publisher::starting_after(config, resume_after)
         .follow(
-            ctx.env.as_ref(),
+            advisory.as_ref().unwrap_or(primary),
+            ctx.env.clock(),
             &ctx.partition_id,
             landed,
             wait_for_shutdown(&mut shutdown),
@@ -46,6 +52,7 @@ pub(super) async fn run(
 struct Publisher<'a> {
     config: &'a UploaderConfig,
     progress: ArchiveProgress,
+    starts_at_origin: bool,
     sequence: u64,
     minute_ms: u64,
     collecting: Option<CatalogBuilder>,
@@ -53,10 +60,16 @@ struct Publisher<'a> {
 }
 
 impl<'a> Publisher<'a> {
+    #[cfg(test)]
     fn new(config: &'a UploaderConfig) -> Self {
+        Self::starting_after(config, LogPosition(0))
+    }
+
+    fn starting_after(config: &'a UploaderConfig, resume_after: LogPosition) -> Self {
         Self {
             config,
             progress: ArchiveProgress::new(config.generation),
+            starts_at_origin: resume_after.0 == 0,
             sequence: 0,
             minute_ms: 0,
             collecting: None,
@@ -64,9 +77,10 @@ impl<'a> Publisher<'a> {
         }
     }
 
-    async fn follow<E: Env>(
+    async fn follow(
         &mut self,
-        env: &E,
+        store: &impl ObjectStore,
+        clock: &impl Clock,
         partition: &str,
         mut landed: watch::Receiver<LandedPrefix>,
         stop: impl Future<Output = ()>,
@@ -74,7 +88,7 @@ impl<'a> Publisher<'a> {
         let mut source = SegmentSource {
             config: self.config,
             partition,
-            store: env.primary_store(),
+            store,
             reader: None,
         };
         let (start_shutdown, read_deadline) = watch::channel(None);
@@ -83,7 +97,7 @@ impl<'a> Publisher<'a> {
         let (deadline, drain) = {
             // Keep the same reads and writes in flight when shutdown begins.
             let mut follow =
-                std::pin::pin!(self.read_prefix(env, &mut source, &mut landed, &shutdown));
+                std::pin::pin!(self.read_prefix(clock, &mut source, &mut landed, &shutdown));
             let finished = tokio::select! {
                 biased;
                 () = stop => false,
@@ -103,39 +117,39 @@ impl<'a> Publisher<'a> {
             };
             (deadline, drain)
         };
-        timeout_at(deadline, self.flush(env, &shutdown)).await??;
+        timeout_at(deadline, self.flush(store, clock, &shutdown)).await??;
         drain
     }
 
-    async fn read_prefix<E: Env>(
+    async fn read_prefix(
         &mut self,
-        env: &E,
-        source: &mut SegmentSource<'_, E::PrimaryStore>,
+        clock: &impl Clock,
+        source: &mut SegmentSource<'_, impl ObjectStore>,
         landed: &mut watch::Receiver<LandedPrefix>,
         shutdown: &Shutdown,
     ) -> Result<()> {
         loop {
-            self.publish_pending(env, shutdown).await?;
-            self.roll_minute(env.clock().wall().0 / 1000)?;
-            self.publish_pending(env, shutdown).await?;
+            self.publish_pending(source.store, clock, shutdown).await?;
+            self.roll_minute(clock.wall().0 / 1000)?;
+            self.publish_pending(source.store, clock, shutdown).await?;
             let prefix = *landed.borrow_and_update();
             if prefix.sequence > self.sequence {
-                self.read_segment(env, source, prefix.upload_epoch, shutdown)
+                self.read_segment(clock, source, prefix.upload_epoch, shutdown)
                     .await?;
-            } else if !self.wait_for_work(env.clock(), landed, shutdown).await {
+            } else if !self.wait_for_work(clock, landed, shutdown).await {
                 return Ok(());
             }
         }
     }
 
-    async fn read_segment<E: Env>(
+    async fn read_segment(
         &mut self,
-        env: &E,
-        source: &mut SegmentSource<'_, E::PrimaryStore>,
+        clock: &impl Clock,
+        source: &mut SegmentSource<'_, impl ObjectStore>,
         epoch: Epoch,
         shutdown: &Shutdown,
     ) -> Result<()> {
-        let clock = env.clock();
+        let store = source.store;
         let mut next = std::pin::pin!(source.read_retrying(clock, epoch, shutdown));
         let mut cutoff = std::pin::pin!(shutdown.read_cutoff());
         loop {
@@ -145,7 +159,7 @@ impl<'a> Publisher<'a> {
                 segment = &mut next => return self.capture(clock.wall().0 / 1000, &segment?),
                 () = clock.sleep(WALL_CHECK), if self.collecting.is_some() => {
                     self.roll_minute(clock.wall().0 / 1000)?;
-                    self.publish_pending(env, shutdown).await?;
+                    self.publish_pending(store, clock, shutdown).await?;
                 }
             }
         }
@@ -176,7 +190,11 @@ impl<'a> Publisher<'a> {
 
     fn capture(&mut self, observed_ms: u64, archived: &ArchivedSegment) -> Result<()> {
         self.roll_minute(observed_ms)?;
-        self.progress.observe(archived)?;
+        // A resumed stream can publish its spans. Its earlier positions still
+        // belong to other streams and cannot support this catalog's watermark.
+        if self.starts_at_origin {
+            self.progress.observe(archived)?;
+        }
         if !archived.runs().is_empty() {
             if self.collecting.is_none() {
                 self.collecting = Some(CatalogBuilder::new(
@@ -205,20 +223,30 @@ impl<'a> Publisher<'a> {
         Ok(())
     }
 
-    async fn flush(&mut self, env: &impl Env, shutdown: &Shutdown) -> Result<()> {
-        self.publish_pending(env, shutdown).await?;
+    async fn flush(
+        &mut self,
+        store: &impl ObjectStore,
+        clock: &impl Clock,
+        shutdown: &Shutdown,
+    ) -> Result<()> {
+        self.publish_pending(store, clock, shutdown).await?;
         self.finish_minute()?;
-        self.publish_pending(env, shutdown).await
+        self.publish_pending(store, clock, shutdown).await
     }
 
-    async fn publish_pending(&mut self, env: &impl Env, shutdown: &Shutdown) -> Result<()> {
+    async fn publish_pending(
+        &mut self,
+        store: &impl ObjectStore,
+        clock: &impl Clock,
+        shutdown: &Shutdown,
+    ) -> Result<()> {
         loop {
-            match self.publish_one(env.primary_store()).await {
+            match self.publish_one(store).await {
                 Ok(()) => return Ok(()),
                 Err(
                     CatalogError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
                     | CatalogError::AmbiguousWrite(_),
-                ) => shutdown.retry(env.clock()).await,
+                ) => shutdown.retry(clock).await,
                 Err(err) => return Err(err.into()),
             }
         }

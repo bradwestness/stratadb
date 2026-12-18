@@ -1,4 +1,6 @@
 use std::fs;
+use std::num::NonZeroUsize;
+use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -14,6 +16,9 @@ use super::lock::{LOCK_FILE_NAME, open_lock_file};
 #[cfg(feature = "grpc")]
 #[path = "upload_shutdown.rs"]
 mod upload_shutdown;
+
+#[path = "advisory_tests.rs"]
+mod advisory_tests;
 
 #[test]
 fn open_requires_durable_root_ancestry_even_after_a_failed_open() {
@@ -148,18 +153,42 @@ async fn get_requires_directory_sync_after_an_indeterminate_rename() {
         Err(StoreError::Indeterminate(_))
     ));
     let visible = store.head(&path).await.expect("renamed object is visible");
-    assert!(matches!(
-        store.get(&path, Some(0..100)).await,
-        Err(StoreError::Unavailable(_))
-    ));
+    let advisory = store.with_advisory_reads();
+    for reader in [&store, &advisory] {
+        assert!(matches!(
+            reader.get(&path, Some(0..100)).await,
+            Err(StoreError::Unavailable(_))
+        ));
+    }
 
     store
         .inner
         .fail_object_dir_sync
         .store(false, Ordering::Relaxed);
-    let recovered = store.get(&path, Some(0..100)).await.expect("durable read");
-    assert_eq!(recovered.token, visible.token);
-    assert_eq!(recovered.bytes, body);
+    for reader in [&store, &advisory] {
+        let recovered = reader.get(&path, Some(0..100)).await.expect("durable read");
+        assert_eq!(recovered.token, visible.token);
+        assert_eq!(recovered.bytes, body);
+    }
+}
+
+#[tokio::test]
+async fn create_detects_an_occupied_slot_without_opening_it() {
+    let dir = TempDir::new().unwrap();
+    let store = FilesystemObjectStore::open(dir.path()).unwrap();
+    let catalog = ObjectPath::parse("catalogs/minute").unwrap();
+    let slot = dir.path().join("objects/catalogs/minute@obj");
+    fs::create_dir(slot.parent().unwrap()).unwrap();
+    // A Unix socket occupies a directory entry but cannot be opened as a file.
+    let _listener = UnixListener::bind(&slot).unwrap();
+
+    assert!(matches!(
+        store
+            .put(&catalog, Bytes::new(), PutMode::Create)
+            .await,
+        Err(StoreError::AlreadyExists(path)) if path == catalog
+    ));
+    assert!(slot.exists());
 }
 
 #[tokio::test]
@@ -169,6 +198,31 @@ async fn filesystem_object_store_passes_conformance_suite() {
     run_object_store_suite(store, ObjectStoreSuiteConfig::fast())
         .await
         .expect("filesystem object store must pass OS1-OS11");
+}
+
+#[tokio::test]
+async fn directory_page_can_discover_objects_while_another_writer_holds_the_store_lock() {
+    let dir = TempDir::new().unwrap();
+    let store = FilesystemObjectStore::open(dir.path()).unwrap();
+    let prefix = ObjectPath::parse("catalogs").unwrap();
+    let path = prefix.child("minute").unwrap();
+    store
+        .put(&path, Bytes::new(), PutMode::Create)
+        .await
+        .unwrap();
+    let lock = open_lock_file(&dir.path().join(LOCK_FILE_NAME)).unwrap();
+    lock.lock().unwrap();
+    let page = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store
+            .with_advisory_reads()
+            .list_child_objects_page(&prefix, None, NonZeroUsize::MIN),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(page.paths, [path]);
+    drop(lock);
 }
 
 #[tokio::test]

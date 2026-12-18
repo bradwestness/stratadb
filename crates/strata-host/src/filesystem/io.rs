@@ -58,6 +58,47 @@ pub(super) fn object_file_path(
     Ok(out)
 }
 
+pub(super) fn open_object(file: &Path, path: &ObjectPath) -> Result<File, StoreError> {
+    File::open(file).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => StoreError::NotFound(path.clone()),
+        _ => StoreError::Unavailable(format!("open object {path}: {err}")),
+    })
+}
+
+/// Checks that a synced path still links the immutable version that was opened.
+#[cfg(unix)]
+pub(super) fn verify_object_link(
+    file: &File,
+    file_path: &Path,
+    path: &ObjectPath,
+) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let stat_error = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound => StoreError::NotFound(path.clone()),
+        _ => StoreError::Unavailable(format!("stat object {path}: {err}")),
+    };
+    let opened = file.metadata().map_err(stat_error)?;
+    let linked = fs::metadata(file_path).map_err(stat_error)?;
+    if (opened.dev(), opened.ino()) != (linked.dev(), linked.ino()) {
+        return Err(StoreError::Unavailable(format!(
+            "object {path} changed while confirming directory durability"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn verify_object_link(
+    _file: &File,
+    _file_path: &Path,
+    _path: &ObjectPath,
+) -> Result<(), StoreError> {
+    Err(StoreError::Invalid(
+        "filesystem object store requires Unix directory sync support".to_owned(),
+    ))
+}
+
 /// Reads and validates only the framed object header without reading the payload bytes.
 pub(super) fn read_header(file: &mut File, path: &ObjectPath) -> Result<ObjectHeader, StoreError> {
     let corrupt = |reason| StoreError::Corrupt {
@@ -262,14 +303,14 @@ pub(super) fn child_prefixes(
 }
 
 pub(super) fn child_object_page(
-    objects_root: &Path,
+    dir: &Path,
     prefix: &ObjectPath,
     continuation: Option<&str>,
     limit: NonZeroUsize,
+    check_cancelled: &dyn Fn() -> io::Result<()>,
 ) -> Result<ChildObjectPage, StoreError> {
     let mut page = ChildObjectPageBuilder::new(prefix, continuation, limit)?;
-    let dir = objects_root.join(prefix.as_str());
-    let entries = match fs::read_dir(&dir) {
+    let mut entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(page.finish()),
         Err(err) => {
@@ -279,8 +320,13 @@ pub(super) fn child_object_page(
             )));
         }
     };
-    for entry in entries {
+    loop {
+        check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        let Some(entry) = entries.next() else {
+            break;
+        };
         let entry = entry.map_err(|err| StoreError::Unavailable(format!("dir entry: {err}")))?;
+        check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
         let kind = entry
             .file_type()
             .map_err(|err| StoreError::Unavailable(format!("entry file type: {err}")))?;
