@@ -12,12 +12,7 @@ pub fn catalog_path(
     node_epoch: u64,
     at_ms: u64,
 ) -> Result<ObjectPath, CatalogError> {
-    if generation == 0 || node_epoch == 0 {
-        return Err(CatalogError::Format(
-            "zero catalog generation or node epoch",
-        ));
-    }
-    let node = segment_node_component(node_id)?;
+    let prefix = catalog_prefix(generation, node_id, node_epoch)?;
     let minute = i64::try_from(at_ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
@@ -26,8 +21,22 @@ pub fn catalog_path(
             "catalog timestamp is outside the UTC path range",
         ))?
         .format("%Y%m%dT%H%M");
+    Ok(prefix.child(&format!("{minute}.json"))?)
+}
+
+pub(super) fn catalog_prefix(
+    generation: u64,
+    node_id: &str,
+    node_epoch: u64,
+) -> Result<ObjectPath, CatalogError> {
+    if generation == 0 || node_epoch == 0 {
+        return Err(CatalogError::Format(
+            "zero catalog generation or node epoch",
+        ));
+    }
+    let node = segment_node_component(node_id)?;
     Ok(ObjectPath::parse(format!(
-        "gen-{generation}/catalogs/{node}/{node_epoch}/{minute}.json"
+        "gen-{generation}/catalogs/{node}/{node_epoch}"
     ))?)
 }
 
@@ -41,11 +50,16 @@ pub async fn load_catalog<S: ObjectStore>(
     at_ms: u64,
 ) -> Result<Option<NodeCatalog>, CatalogError> {
     let path = catalog_path(generation, node_id, node_epoch, at_ms)?;
-    match store
-        .get(&path, Some(0..MAX_CATALOG_BYTES as u64 + 1))
-        .await
-    {
-        Ok(object) => Ok(Some(decode_catalog(&object.bytes, generation, &path)?)),
+    load_catalog_at_path(store, generation, &path).await
+}
+
+pub(super) async fn load_catalog_at_path<S: ObjectStore>(
+    store: &S,
+    generation: u64,
+    path: &ObjectPath,
+) -> Result<Option<NodeCatalog>, CatalogError> {
+    match store.get(path, Some(0..MAX_CATALOG_BYTES as u64 + 1)).await {
+        Ok(object) => Ok(Some(decode_catalog(&object.bytes, generation, path)?)),
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -97,7 +111,17 @@ async fn verify_catalog<S: ObjectStore>(
     let object = store
         .get(path, Some(0..MAX_CATALOG_BYTES as u64 + 1))
         .await
-        .map_err(|err| ambiguous.map_or_else(|| err.into(), CatalogError::AmbiguousWrite))?;
+        .map_err(|err| match (ambiguous, err) {
+            (Some(message), _) => CatalogError::AmbiguousWrite(message),
+            (None, StoreError::Corrupt { .. } | StoreError::Unreadable { .. }) => {
+                CatalogError::Conflict(path.clone())
+            }
+            (None, StoreError::NotFound(_)) => StoreError::Unavailable(format!(
+                "catalog at {path} disappeared after a create collision"
+            ))
+            .into(),
+            (None, err) => err.into(),
+        })?;
     if object.bytes == *intended {
         Ok(())
     } else {

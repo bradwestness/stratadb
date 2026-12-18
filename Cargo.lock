@@ -2003,11 +2003,15 @@ dependencies = [
 name = "strata-cloud"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures",
  "object_store",
+ "quick-xml",
  "serde",
+ "strata-node",
  "strata-substrate",
+ "thiserror",
  "tokio",
  "toml",
  "url",

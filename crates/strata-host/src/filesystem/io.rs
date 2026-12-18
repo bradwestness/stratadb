@@ -3,10 +3,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use strata_substrate::{ByteRange, ObjectPath, StoreError, VersionToken};
+use strata_substrate::{
+    ByteRange, ChildObjectPage, ChildObjectPageBuilder, ObjectPath, StoreError, VersionToken,
+};
 use uuid::Uuid;
 
 /// 8-byte file header magic for framed filesystem objects (`magic || token_len || token || body`).
@@ -57,40 +60,52 @@ pub(super) fn object_file_path(
 
 /// Reads and validates only the framed object header without reading the payload bytes.
 pub(super) fn read_header(file: &mut File, path: &ObjectPath) -> Result<ObjectHeader, StoreError> {
+    let corrupt = |reason| StoreError::Corrupt {
+        path: path.clone(),
+        reason,
+    };
     let file_len = file
         .metadata()
         .map_err(|e| StoreError::Unavailable(format!("stat object {path}: {e}")))?
         .len();
     let mut fixed = [0_u8; HEADER_FIXED_LEN];
-    file.read_exact(&mut fixed)
-        .map_err(|e| StoreError::Unavailable(format!("read object header {path}: {e}")))?;
+    read_header_part(file, path, &mut fixed)?;
     if &fixed[..8] != OBJECT_MAGIC {
-        return Err(StoreError::Unavailable(format!(
-            "corrupt object header magic at {path}"
-        )));
+        return Err(corrupt("invalid header magic".into()));
     }
     let token_len = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]) as usize;
     if token_len == 0 || token_len > MAX_TOKEN_LEN {
-        return Err(StoreError::Unavailable(format!(
-            "corrupt object token length {token_len} at {path}"
-        )));
+        return Err(corrupt(format!("invalid token length {token_len}")));
     }
     let header_len = (HEADER_FIXED_LEN + token_len) as u64;
     if file_len < header_len {
-        return Err(StoreError::Unavailable(format!(
-            "truncated object header at {path}"
-        )));
+        return Err(corrupt("truncated header".into()));
     }
     let mut tok_bytes = vec![0_u8; token_len];
-    file.read_exact(&mut tok_bytes)
-        .map_err(|e| StoreError::Unavailable(format!("read object token {path}: {e}")))?;
-    let token_str = String::from_utf8(tok_bytes).map_err(|e| {
-        StoreError::Unavailable(format!("corrupt object token UTF-8 at {path}: {e}"))
-    })?;
+    read_header_part(file, path, &mut tok_bytes)?;
+    let token_str =
+        String::from_utf8(tok_bytes).map_err(|e| corrupt(format!("invalid token UTF-8: {e}")))?;
     Ok(ObjectHeader {
         token: VersionToken::new(token_str),
         header_len,
         payload_len: file_len - header_len,
+    })
+}
+
+fn read_header_part(
+    file: &mut File,
+    path: &ObjectPath,
+    bytes: &mut [u8],
+) -> Result<(), StoreError> {
+    file.read_exact(bytes).map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            StoreError::Corrupt {
+                path: path.clone(),
+                reason: "truncated header".into(),
+            }
+        } else {
+            StoreError::Unavailable(format!("read object header {path}: {err}"))
+        }
     })
 }
 
@@ -244,6 +259,45 @@ pub(super) fn child_prefixes(
     }
     children.sort();
     Ok(children)
+}
+
+pub(super) fn child_object_page(
+    objects_root: &Path,
+    prefix: &ObjectPath,
+    continuation: Option<&str>,
+    limit: NonZeroUsize,
+) -> Result<ChildObjectPage, StoreError> {
+    let mut page = ChildObjectPageBuilder::new(prefix, continuation, limit)?;
+    let dir = objects_root.join(prefix.as_str());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(page.finish()),
+        Err(err) => {
+            return Err(StoreError::Unavailable(format!(
+                "read dir {}: {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| StoreError::Unavailable(format!("dir entry: {err}")))?;
+        let kind = entry
+            .file_type()
+            .map_err(|err| StoreError::Unavailable(format!("entry file type: {err}")))?;
+        if kind.is_file()
+            && let Some(name) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(OBJECT_SUFFIX))
+        {
+            page.push(
+                prefix
+                    .child(name)
+                    .map_err(|err| StoreError::Invalid(err.to_string()))?,
+            );
+        }
+    }
+    Ok(page.finish())
 }
 
 /// Walks `dir` (which must be `objects_root` or a subdirectory of it) collecting framed object files.

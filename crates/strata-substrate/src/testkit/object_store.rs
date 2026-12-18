@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::testkit::object_store_large::check_os11_large_create;
+use crate::testkit::object_store_paging::check_child_object_pages;
 use crate::testkit::{ConformanceError, ObjectStoreSuiteConfig, SuiteReport};
 use crate::traits::ObjectStore;
 use crate::types::{ObjectPath, PutMode, StoreError};
@@ -38,7 +39,8 @@ async fn run_object_store_checks<S: ObjectStore + 'static>(
     passed.push("OS7");
     passed.push("OS8");
 
-    check_os6_ordered_list(store, cfg).await?;
+    let (dir, direct) = check_os6_ordered_list(store, cfg).await?;
+    check_child_object_pages(store.as_ref(), &dir, direct).await?;
     passed.push("OS6");
 
     check_os11_large_create(store, cfg).await?;
@@ -371,7 +373,7 @@ async fn check_os5_edge_ranges<S: ObjectStore>(
 async fn check_os6_ordered_list<S: ObjectStore>(
     store: &Arc<S>,
     cfg: &ObjectStoreSuiteConfig,
-) -> Result<(), ConformanceError> {
+) -> Result<(ObjectPath, Vec<ObjectPath>), ConformanceError> {
     let dir = cfg
         .prefix
         .child("os6-list")
@@ -456,7 +458,7 @@ async fn check_os6_ordered_list<S: ObjectStore>(
             ),
         ));
     }
-    Ok(())
+    Ok((dir, created))
 }
 
 async fn cleanup_prefix<S: ObjectStore>(store: &Arc<S>, prefix: &ObjectPath) {

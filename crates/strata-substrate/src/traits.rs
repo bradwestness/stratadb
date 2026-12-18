@@ -1,12 +1,13 @@
 //! The four pluggable substrate seam traits and the deterministic [`Env`] bundle.
 
 use std::future::Future;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use bytes::Bytes;
 use rand::RngCore;
 
+use crate::ChildObjectPage;
 use crate::types::{
     ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
     ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
@@ -55,6 +56,31 @@ pub trait ObjectStore: Send + Sync {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send;
+
+    /// Lists up to `limit` immediate object children.
+    ///
+    /// Use `None` for the first page, then pass the returned opaque continuation with the
+    /// same prefix and limit. A page can be empty and still have a continuation. The
+    /// cursor remains usable after cancelling a request or a failed request.
+    /// The default pages the result of a recursive listing for older adapters.
+    fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<ChildObjectPage, StoreError>> + Send {
+        async move {
+            let after = ChildObjectPage::path_cursor(prefix, continuation)?;
+            let objects = self.list(Some(prefix), after.as_ref()).await?;
+            Ok(ChildObjectPage::from_ordered(
+                objects
+                    .into_iter()
+                    .map(|object| object.path)
+                    .filter(|path| path.is_direct_child_of(prefix)),
+                limit,
+            ))
+        }
+    }
 
     /// Lists immediate child prefixes, without returning objects below them.
     ///

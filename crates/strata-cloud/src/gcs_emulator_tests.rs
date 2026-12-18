@@ -3,12 +3,10 @@
 
 use std::sync::Arc;
 
-use object_store::ClientConfigKey;
-use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use strata_substrate::testkit::{ObjectStoreSuiteConfig, run_object_store_suite};
 use strata_substrate::{ObjectPath, ObjectStore, Redundancy, StoreError};
 
-use crate::builder::build_gcs_from_builder;
+use crate::builder::{build_gcs_from_builder, gcs_builder_from_env};
 use crate::gcs_wire_server::GcsXmlEmulator;
 
 fn build_gcs_emulator_store(
@@ -16,14 +14,8 @@ fn build_gcs_emulator_store(
     bucket: &str,
     allow_http: bool,
 ) -> Arc<crate::CloudObjectStore> {
-    let builder = GoogleCloudStorageBuilder::new()
-        .with_bucket_name(bucket)
-        .with_base_url(base_url)
-        .with_bearer_token("emulator-token")
-        .with_config(
-            GoogleConfigKey::Client(ClientConfigKey::AllowHttp),
-            allow_http.to_string(),
-        );
+    let builder = gcs_builder_from_env([], bucket, Some(base_url), allow_http)
+        .with_bearer_token("emulator-token");
     Arc::new(build_gcs_from_builder(builder, Redundancy::SingleZone).expect("build gcs store"))
 }
 

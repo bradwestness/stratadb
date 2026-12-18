@@ -3,12 +3,14 @@
 //! Engine crates depend exclusively on this crate so they remain completely
 //! decoupled from cloud SDKs, local filesystems, and ambient OS clocks/entropy.
 
+mod listing;
 pub mod memory;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod traits;
 pub mod types;
 
+pub use listing::{ChildObjectPage, ChildObjectPageBuilder};
 pub use traits::{ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, Transport};
 pub use types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,

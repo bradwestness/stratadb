@@ -65,6 +65,14 @@ impl ObjectPath {
     pub fn child(&self, segment: &str) -> Result<Self, PathError> {
         Self::parse(format!("{}/{segment}", self.0))
     }
+
+    /// Checks whether this path is an immediate child of `prefix`.
+    #[must_use]
+    pub fn is_direct_child_of(&self, prefix: &Self) -> bool {
+        self.0
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent == prefix.as_str())
+    }
 }
 
 impl TryFrom<String> for ObjectPath {
@@ -185,6 +193,12 @@ pub enum StoreError {
     Precondition(ObjectPath),
     #[error("object not found at {0}")]
     NotFound(ObjectPath),
+    /// Stored object data or metadata is malformed. Retrying the same version will fail.
+    #[error("corrupt object at {path}: {reason}")]
+    Corrupt { path: ObjectPath, reason: String },
+    /// The stored representation or storage tier prevents the requested read.
+    #[error("unreadable object at {path}: {reason}")]
+    Unreadable { path: ObjectPath, reason: String },
     #[error("object store temporarily unavailable: {0}")]
     Unavailable(String),
     #[error("object store write outcome indeterminate: {0}")]

@@ -8,22 +8,26 @@ repository.workspace = true
 
 [features]
 default = []
-s3 = ["object_store/aws"]
+s3 = ["object_store/aws", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
 s3-compatible = ["s3"]
-azure = ["object_store/azure"]
-gcs = ["object_store/gcp"]
+azure = ["object_store/azure", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
+gcs = ["object_store/gcp", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
 all-clouds = ["s3", "s3-compatible", "azure", "gcs"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
 bytes.workspace = true
 futures.workspace = true
 object_store.workspace = true
+quick-xml = { version = "0.41", features = ["serialize"], optional = true }
 serde.workspace = true
 strata-substrate.workspace = true
+thiserror = { workspace = true, optional = true }
 tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+strata-node.workspace = true
 toml.workspace = true
 
 [lints]

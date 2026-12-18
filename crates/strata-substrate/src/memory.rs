@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, ready};
+use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::Notify;
 
+use crate::ChildObjectPage;
 use crate::traits::{Clock, LogDevice, ObjectStore, Transport};
 use crate::types::{
     ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
@@ -171,6 +173,30 @@ impl ObjectStore for MemoryObjectStore {
             });
         }
         Ok(out)
+    }
+
+    async fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        let after = ChildObjectPage::path_cursor(prefix, continuation)?;
+        // '-' is the lowest byte allowed at the start of a validated path segment.
+        let first = prefix
+            .child("-")
+            .map_err(|err| StoreError::Invalid(err.to_string()))?;
+        let start = after.as_ref().map_or(Included(&first), Excluded);
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        let children = guard
+            .range::<ObjectPath, _>((start, Unbounded))
+            .take_while(|(path, _)| matches_prefix(path.as_str(), prefix.as_str()))
+            .filter(|(path, _)| path.is_direct_child_of(prefix))
+            .map(|(path, _)| path.clone());
+        Ok(ChildObjectPage::from_ordered(children, limit))
     }
 
     async fn list_child_prefixes(

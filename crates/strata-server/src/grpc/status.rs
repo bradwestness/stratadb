@@ -265,7 +265,7 @@ fn map_store_error(err: &StoreError) -> Status {
             "NO_QUORUM",
             Some(unavailable_detail(v1::UnavailableReason::NoQuorum, 0)),
         ),
-        StoreError::Invalid(_) => {
+        StoreError::Invalid(_) | StoreError::Corrupt { .. } | StoreError::Unreadable { .. } => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }
     }
@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_store_invalid_and_corrupt_coord_json_to_internal() {
+    fn maps_store_invalid_and_corruption_to_internal() {
         let coord_store_invalid = map_coord_error(&CoordError::Store(StoreError::Invalid(
             "malformed backend version token".to_owned(),
         )));
@@ -432,6 +432,12 @@ mod tests {
             "operation not supported".to_owned(),
         )));
         let _ = assert_status(&repl_store_invalid, Code::Internal, "INTERNAL");
+
+        let corrupt_object = map_coord_error(&CoordError::Store(StoreError::Corrupt {
+            path: ObjectPath::parse("partitions/p0/head").unwrap(),
+            reason: "truncated header".into(),
+        }));
+        let _ = assert_status(&corrupt_object, Code::Internal, "INTERNAL");
 
         let corrupt_head_json = br#"{
             "partition_id": "p0",
