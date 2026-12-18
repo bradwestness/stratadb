@@ -13,6 +13,8 @@ use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore, PutMode};
 
 #[path = "archive_replay/activation.rs"]
 mod activation;
+#[path = "archive_replay/fenced.rs"]
+mod fenced;
 #[path = "archive_replay/recovery.rs"]
 mod recovery;
 

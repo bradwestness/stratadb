@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Fenced journal replay recovers entries through the original fence even when later slots lack catalog entries. Completion requires the original fence and an unchanged partition head in the store pinned for the takeover CAS. Staged entries retain only their own payloads.
 - Archive fencing places an immutable tombstone at the first physical gap of a deposed uploader's stream when the takeover caller can verify continuous protection against slot deletion and replacement. It reconciles conditional-create races and ambiguous responses at the same slot before returning a durable fence.
 - The archive recovery cursor traverses discovered catalogs across prior activated owner incarnations. It keeps an entry pending until the caller accepts it, so a rejected stream leaves the verified journal position intact. Live restart uses the cursor to compare entries against the locally committed journal.
 - Full-profile `Put`, `Patch`, `Delete`, and `Batch` support `ARCHIVED` durability with a ten-second post-commit wait for a trusted segment. Idempotent retries can request stronger durability for the original commit, including after the cached result is evicted. A bounded journal lookup recovers positions omitted from the idempotency index and returns a retryable error if it cannot establish whether a key committed. Archive confirmation checks that the segment still contains the original entry. Clients must check the response for explicit archive confirmation.
