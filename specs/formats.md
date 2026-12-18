@@ -5,7 +5,7 @@ Authoritative specification of byte layouts, key encoding, journal and archive f
 ## 1. Conventions & Limits
 
 - **Byte order:** Little-endian for all framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJX`, `STSG`, `STFN`, SST). Big-endian strictly for order-preserving key encoding (`strata-keys`).
-- **Checksums:** Castagnoli CRC32C (`0x1EDC6F41`, hardware-accelerated via `crc32c`).
+- **Checksums:** Fields named `crc32c` use Castagnoli CRC32C (`0x1EDC6F41`). The STSG `total_crc32` field uses IEEE CRC-32.
 - **Identifiers:**
   - `cluster_generation`: unsigned `u64` (starts at `1`; incremented on cold restore).
   - `keyspace_id`: unsigned `u32` (never `0`; assigned monotonically via create-only claim objects).
@@ -182,15 +182,17 @@ Index (64 bytes per partition-epoch run):
 
 Footer (32 bytes):
   index_offset (u64), index_entries (u32), reserved (u32),
-  footer_crc32c (u32), magic_tail "GSTZ" (4B), total_crc32c (u32), padding (4B)
+  footer_crc32c (u32), magic_tail "GSTZ" (4B), total_crc32 (u32), padding (4B)
 ```
 
+- **Checksums and bounds.** `footer_crc32c` covers the first 16 bytes of the footer. `total_crc32` is IEEE CRC-32 (CRC-32/ISO-HDLC, reflected polynomial `0xEDB88320`, initial value and final XOR `0xFFFFFFFF`). It covers every preceding byte in the object through `magic_tail`, including the embedded STLE CRC32C fields. The different polynomial lets the segment-level checksum detect equal-length payload substitutions or swaps with valid STLE trailers that an outer CRC32C would miss. The object limit is 16 MiB including its header, index, and footer. Flags, reserved bytes, and padding are zero in v1.
+- **Run boundaries:** Index entries are in physical body order and cover the body exactly. Each run contains consecutive positions for a single partition and upload epoch. The frame's entry epoch may precede its upload epoch, since a new owner can archive frames recovered from an earlier epoch.
 - **`upload_epoch` trust rule:** Every index entry records the `upload_epoch` under which the owner uploaded those frames. Readers trust frames ONLY if `owner_history` in the partition head shows that `upload_epoch` **activated** (`first_position != null`). Pre-activation degraded/oblog uploads are ignored.
 - **Dense sequence fencing (`STFN`):** To fence a deposed degraded RF-1 owner or `object`-profile owner, the takeover candidate writes a create-only `STFN` fence object at the owner's next unallocated sequence number (or first gap for `oblog`):
   ```text
   magic "STFN" (4B), version=1 (1B), reserved (3B),
   fenced_node_epoch (u64), seq (u64), fenced_by_epoch (u64),
-  created_at_ms (u64), crc32c (u32)
+  created_at_ms (u64), crc32c (u32, over the preceding 40 bytes)
   ```
   Because sequence numbers are dense and `PutMode::Create` is atomic (`OS1`), once `STFN` lands at `seq`, the deposed incarnation can never land `seq` or any trusted segment beyond it.
 
