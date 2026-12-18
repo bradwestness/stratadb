@@ -1,0 +1,309 @@
+//! Immutable checkpoints preserve the evidence needed to trust archived upload epochs.
+
+use std::borrow::Cow;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError};
+
+use crate::repl::crc32c;
+
+use super::error::{
+    CoordError, MAX_COORD_JSON_BYTES, coord_read_range, map_decode_validation_err,
+    parse_coord_path, validate_segment_id,
+};
+use super::head::{MAX_OWNER_HISTORY, PartitionHead};
+use super::metadata::OwnerHistoryEntry;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Checkpoint {
+    #[serde(flatten)]
+    payload: CheckpointPayload,
+    checksum_crc32c: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckpointPayload {
+    schema_version: u32,
+    generation: u64,
+    partition_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<ObjectPath>,
+    entries: Vec<OwnerHistoryEntry>,
+}
+
+impl Checkpoint {
+    fn decode(bytes: &Bytes, head: &PartitionHead, latest: Epoch) -> Result<Self, CoordError> {
+        if bytes.len() > MAX_COORD_JSON_BYTES {
+            return Err(CoordError::Codec(
+                "owner history checkpoint is too large".into(),
+            ));
+        }
+        let checkpoint: Self = serde_json::from_slice(bytes)
+            .map_err(|err| CoordError::Codec(format!("decode owner history checkpoint: {err}")))?;
+        checkpoint
+            .payload
+            .validate(head, latest)
+            .map_err(map_decode_validation_err)?;
+        if checkpoint.checksum_crc32c != checkpoint.payload.checksum()? {
+            return Err(CoordError::Codec(
+                "owner history checkpoint checksum mismatch".into(),
+            ));
+        }
+        Ok(checkpoint)
+    }
+}
+
+impl CheckpointPayload {
+    fn checksum(&self) -> Result<u32, CoordError> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|err| CoordError::Codec(format!("encode owner history payload: {err}")))?;
+        Ok(crc32c(&bytes))
+    }
+
+    fn validate(&self, head: &PartitionHead, latest: Epoch) -> Result<(), CoordError> {
+        if self.schema_version != 1
+            || self.generation != head.generation
+            || self.partition_id != head.partition_id
+            || self.entries.len() > MAX_OWNER_HISTORY
+            || self.entries.last().map(|entry| entry.partition_epoch) != Some(latest)
+        {
+            return Err(CoordError::Codec(
+                "owner history checkpoint identity or size mismatch".into(),
+            ));
+        }
+        let mut previous = self
+            .previous
+            .as_ref()
+            .map(|path| checkpoint_epoch(head, path))
+            .transpose()?
+            .unwrap_or(Epoch(0));
+        for entry in &self.entries {
+            if entry.partition_epoch <= previous {
+                return Err(CoordError::Codec(
+                    "owner history checkpoint epochs are not strictly increasing".into(),
+                ));
+            }
+            entry.validate(entry.partition_epoch.0)?;
+            previous = entry.partition_epoch;
+        }
+        Ok(())
+    }
+}
+
+fn checkpoint_path(head: &PartitionHead, epoch: Epoch) -> Result<ObjectPath, CoordError> {
+    validate_segment_id(&head.partition_id)?;
+    parse_coord_path(format!(
+        "gen-{}/partitions/{}/history/e-{:012}.json",
+        head.generation, head.partition_id, epoch.0
+    ))
+}
+
+fn checkpoint_epoch(head: &PartitionHead, path: &ObjectPath) -> Result<Epoch, CoordError> {
+    let invalid =
+        || CoordError::Codec(format!("invalid owner history checkpoint reference {path}"));
+    let file = path.as_str().rsplit('/').next().ok_or_else(invalid)?;
+    let epoch = file
+        .strip_prefix("e-")
+        .and_then(|number| number.strip_suffix(".json"))
+        .and_then(|number| number.parse::<u64>().ok())
+        .filter(|&epoch| epoch > 0)
+        .map(Epoch)
+        .ok_or_else(invalid)?;
+    if *path != checkpoint_path(head, epoch)? {
+        return Err(invalid());
+    }
+    Ok(epoch)
+}
+
+pub(super) fn validate_checkpoint_ref(head: &PartitionHead) -> Result<(), CoordError> {
+    if let Some(path) = &head.history_checkpoint {
+        let latest = checkpoint_epoch(head, path)?;
+        if head
+            .owner_history
+            .first_key_value()
+            .is_none_or(|(&first, _)| first <= latest.0)
+        {
+            return Err(CoordError::Codec(
+                "owner history checkpoint overlaps inline history".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Finds one epoch in the head's inline history or its immutable checkpoint chain.
+///
+/// Epochs outside known history return `None`. Store failures, malformed checkpoints,
+/// and broken chains surface as errors so callers can distinguish missing evidence.
+pub async fn load_owner_history_entry<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+    epoch: Epoch,
+) -> Result<Option<OwnerHistoryEntry>, CoordError> {
+    validate_checkpoint_ref(head)?;
+    if let Some(entry) = head.owner_history.get(&epoch.0) {
+        return Ok(Some(entry.clone()));
+    }
+    let mut next = head.history_checkpoint.clone();
+    while let Some(path) = next {
+        let latest = checkpoint_epoch(head, &path)?;
+        if latest < epoch {
+            break;
+        }
+        let object = store.get(&path, Some(coord_read_range())).await?;
+        let checkpoint = Checkpoint::decode(&object.bytes, head, latest)?.payload;
+        if let Some(entry) = checkpoint
+            .entries
+            .into_iter()
+            .find(|entry| entry.partition_epoch == epoch)
+        {
+            return Ok(Some(entry));
+        }
+        next = checkpoint.previous;
+    }
+    Ok(None)
+}
+
+/// Finds the highest retained incarnation for a node, including evicted entries.
+pub(super) async fn max_owner_incarnation<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+    node_id: &str,
+) -> Result<u64, CoordError> {
+    let mut maximum = max_incarnation(head.owner_history.values(), node_id);
+    let mut next = head.history_checkpoint.clone();
+    while let Some(path) = next {
+        let latest = checkpoint_epoch(head, &path)?;
+        let object = store.get(&path, Some(coord_read_range())).await?;
+        let checkpoint = Checkpoint::decode(&object.bytes, head, latest)?.payload;
+        maximum = maximum.max(max_incarnation(&checkpoint.entries, node_id));
+        next = checkpoint.previous;
+    }
+    Ok(maximum)
+}
+
+fn max_incarnation<'a>(
+    entries: impl IntoIterator<Item = &'a OwnerHistoryEntry>,
+    node_id: &str,
+) -> u64 {
+    entries
+        .into_iter()
+        .filter(|entry| entry.node_id == node_id)
+        .map(|entry| entry.node_epoch)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Writes any trimmed history before the conditional head update can reference it.
+pub(super) async fn checkpoint_evicted_history<'a, S: ObjectStore>(
+    store: &S,
+    current: &PartitionHead,
+    next: &'a PartitionHead,
+) -> Result<Cow<'a, PartitionHead>, CoordError> {
+    let Some(evicted) = validate_history_transition(current, next)? else {
+        return Ok(with_checkpoint(next, current.history_checkpoint.clone()));
+    };
+    let latest = evicted.partition_epoch;
+    let path = checkpoint_path(next, latest)?;
+    let payload = CheckpointPayload {
+        schema_version: 1,
+        generation: next.generation,
+        partition_id: next.partition_id.clone(),
+        previous: current.history_checkpoint.clone(),
+        entries: vec![evicted.clone()],
+    };
+    payload.validate(next, latest)?;
+    let checkpoint = Checkpoint {
+        checksum_crc32c: payload.checksum()?,
+        payload,
+    };
+    create_checkpoint(store, next, &path, latest, &checkpoint).await?;
+    Ok(with_checkpoint(next, Some(path)))
+}
+
+fn validate_history_transition<'a>(
+    current: &'a PartitionHead,
+    next: &PartitionHead,
+) -> Result<Option<&'a OwnerHistoryEntry>, CoordError> {
+    // Only a full history appending a new epoch may evict its oldest entry.
+    // Competing proposals then write identical checkpoints for the same epoch.
+    let evicted = (current.owner_history.len() == MAX_OWNER_HISTORY && next.epoch > current.epoch)
+        .then(|| current.owner_history.values().next())
+        .flatten();
+    let activating = current.epoch == next.epoch && !current.activated && next.activated;
+    for (epoch, entry) in &current.owner_history {
+        if evicted == Some(entry) && !next.owner_history.contains_key(epoch) {
+            continue;
+        }
+        let retained = next.owner_history.get(epoch).is_some_and(|proposed| {
+            proposed == entry
+                || (activating && *epoch == current.epoch.0 && entry.allows_activation(proposed))
+        });
+        if !retained {
+            return Err(CoordError::InvalidTransition(format!(
+                "head transition changed or omitted owner history for epoch {epoch}"
+            )));
+        }
+    }
+    if next
+        .owner_history
+        .keys()
+        .any(|epoch| *epoch != next.epoch.0 && !current.owner_history.contains_key(epoch))
+    {
+        return Err(CoordError::InvalidTransition(
+            "head transition inserted historical owner evidence".into(),
+        ));
+    }
+    Ok(evicted)
+}
+
+fn with_checkpoint(head: &PartitionHead, path: Option<ObjectPath>) -> Cow<'_, PartitionHead> {
+    if head.history_checkpoint == path {
+        return Cow::Borrowed(head);
+    }
+    // A caller can build its next transition from the prior proposal. The stored
+    // head's reference remains authoritative in that case.
+    let mut updated = head.clone();
+    updated.history_checkpoint = path;
+    Cow::Owned(updated)
+}
+
+async fn create_checkpoint<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+    path: &ObjectPath,
+    latest: Epoch,
+    checkpoint: &Checkpoint,
+) -> Result<(), CoordError> {
+    let body = serde_json::to_vec(checkpoint)
+        .map(Bytes::from)
+        .map_err(|err| CoordError::Codec(format!("encode owner history checkpoint: {err}")))?;
+    if body.len() > MAX_COORD_JSON_BYTES {
+        return Err(CoordError::Codec(
+            "owner history checkpoint is too large".into(),
+        ));
+    }
+    let ambiguous = match store.put(path, body, PutMode::Create).await {
+        Ok(_) => return Ok(()),
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => None,
+        Err(StoreError::Indeterminate(msg)) => Some(msg),
+        Err(err) => return Err(err.into()),
+    };
+    let existing =
+        store
+            .get(path, Some(coord_read_range()))
+            .await
+            .map_err(|err| match ambiguous {
+                Some(msg) => CoordError::AmbiguousWrite(format!(
+                    "checkpoint {path} create was indeterminate: {msg}; read-back failed: {err}"
+                )),
+                None => err.into(),
+            })?;
+    if Checkpoint::decode(&existing.bytes, head, latest)? != *checkpoint {
+        return Err(CoordError::InvalidTransition(format!(
+            "owner history checkpoint {path} contains conflicting entries"
+        )));
+    }
+    Ok(())
+}

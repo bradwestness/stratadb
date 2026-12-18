@@ -391,6 +391,22 @@ impl ObjectStore for FilesystemObjectStore {
             )
             .await
     }
+
+    async fn list_child_prefixes(
+        &self,
+        prefix: &ObjectPath,
+    ) -> Result<Vec<ObjectPath>, StoreError> {
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.clone();
+        self.inner
+            .lock
+            .run(
+                LockMode::Shared,
+                move || self::io::child_prefixes(&inner.objects_root, &prefix),
+                || StoreError::Unavailable("filesystem child prefix list task failed".into()),
+            )
+            .await
+    }
 }
 
 #[cfg(all(test, unix))]

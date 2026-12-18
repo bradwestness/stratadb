@@ -10,8 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rand::RngCore;
 use strata_node::coord::{
-    CoordError, LivenessRenewer, PartitionHead, create_head, load_head,
-    read_previous_liveness_incarnation,
+    CoordError, LivenessRenewer, PartitionHead, create_head, load_head, reserve_boot_incarnation,
 };
 use strata_node::doc::{DocStoreConfig, PartitionDocumentStore};
 use strata_node::repl::{PartitionOwner, ReplicaState};
@@ -69,8 +68,7 @@ impl RunningNode {
             .unwrap_or_else(|| format!("http://{local_addr}"));
 
         let node = boot_node(&cfg)?;
-        let (node_cfg, env) = node.into_parts();
-        let env = Arc::new(env);
+        let (node_cfg, mut env) = node.into_parts();
 
         let replica = match env.log_device() {
             Some(log) => Some(Arc::new(
@@ -84,7 +82,7 @@ impl RunningNode {
         let partition_head = if let Some(replica_state) = replica.as_ref() {
             Some(
                 ensure_partition_head(
-                    env.as_ref(),
+                    &env,
                     &node_cfg.node_id,
                     &cfg.network,
                     replica_state.as_ref(),
@@ -95,18 +93,22 @@ impl RunningNode {
             None
         };
 
-        let incarnation = next_boot_incarnation(env.as_ref(), &node_cfg.node_id).await?;
+        let incarnation =
+            reserve_boot_incarnation(env.primary_store(), &node_cfg.node_id, env.clock().wall())
+                .await
+                .context("reserve boot incarnation")?;
         let mut renewer = LivenessRenewer::new(
             &node_cfg.node_id,
             &node_cfg.zone,
             &advertise_addr,
-            incarnation,
+            incarnation.get(),
         )
         .context("construct liveness renewer")?;
         let _ = renewer
-            .renew(env.as_ref())
+            .renew(&env)
             .await
             .context("publish initial node liveness")?;
+        env.set_local_identity(node_cfg.node_id.clone(), incarnation);
 
         let ctx = Arc::new(ServerContext::new(
             node_cfg.node_id.clone(),
@@ -115,7 +117,7 @@ impl RunningNode {
             cfg.network.partition_id.clone(),
             cfg.network.namespace.clone(),
             cfg.network.keyspace.clone(),
-            Arc::clone(&env),
+            Arc::new(env),
             replica.clone(),
         ));
 
@@ -296,16 +298,6 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
             }
         }
     })
-}
-
-async fn next_boot_incarnation(env: &ServerEnv, node_id: &str) -> Result<u64> {
-    let prev = read_previous_liveness_incarnation(env.primary_store(), node_id)
-        .await
-        .context("read previous node liveness incarnation")?;
-    let min_next = prev
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("liveness incarnation overflow for node {node_id:?}"))?;
-    Ok(min_next.max(env.clock().wall().0).max(1))
 }
 
 async fn activate_owner_store(

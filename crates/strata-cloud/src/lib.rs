@@ -297,6 +297,25 @@ impl ObjectStore for CloudObjectStore {
             Err(err) => Err(map_error(path, err)),
         }
     }
+
+    async fn list_child_prefixes(
+        &self,
+        prefix: &ObjectPath,
+    ) -> Result<Vec<ObjectPath>, StoreError> {
+        let prefix = to_os_path(prefix)?;
+        let listing = self
+            .inner
+            .list_with_delimiter(Some(&prefix))
+            .await
+            .map_err(map_list_error)?;
+        listing
+            .common_prefixes
+            .into_iter()
+            .map(|path| {
+                ObjectPath::parse(path.as_ref()).map_err(|e| StoreError::Invalid(e.to_string()))
+            })
+            .collect()
+    }
 }
 
 #[cfg(all(test, feature = "gcs"))]
@@ -310,9 +329,10 @@ mod retry_tests;
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use object_store::memory::InMemory;
-    use strata_substrate::Redundancy;
     use strata_substrate::testkit::{ObjectStoreSuiteConfig, run_object_store_suite};
+    use strata_substrate::{ObjectPath, ObjectStore, PutMode, Redundancy};
 
     use super::CloudObjectStore;
 
@@ -323,5 +343,28 @@ mod tests {
         run_object_store_suite(store, ObjectStoreSuiteConfig::fast())
             .await
             .expect("CloudObjectStore wrapper must pass OS1-OS11");
+    }
+
+    #[tokio::test]
+    async fn cloud_adapter_lists_only_immediate_child_prefixes() {
+        let inner = Arc::new(InMemory::new());
+        let store = CloudObjectStore::from_inner(inner, Redundancy::MultiZone);
+        let prefix = ObjectPath::parse("partitions").unwrap();
+        for key in [
+            "p1/head",
+            "p1/degraded/segment",
+            "p2/degraded/segment",
+            "root-object",
+        ] {
+            let path = prefix.child(key).unwrap();
+            store
+                .put(&path, Bytes::new(), PutMode::Create)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.list_child_prefixes(&prefix).await.unwrap(),
+            [prefix.child("p1").unwrap(), prefix.child("p2").unwrap()]
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, ready};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -170,6 +171,33 @@ impl ObjectStore for MemoryObjectStore {
             });
         }
         Ok(out)
+    }
+
+    async fn list_child_prefixes(
+        &self,
+        prefix: &ObjectPath,
+    ) -> Result<Vec<ObjectPath>, StoreError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let parent = format!("{prefix}/");
+        let parse_error = |e: crate::types::PathError| StoreError::Invalid(e.to_string());
+        let mut cursor = Included(prefix.child("-").map_err(parse_error)?);
+        let mut children = Vec::new();
+        while let Some((path, _)) = guard.range((cursor, Unbounded)).next() {
+            let Some(relative) = path.as_str().strip_prefix(&parent) else {
+                break;
+            };
+            let Some((child, _)) = relative.split_once('/') else {
+                cursor = Excluded(path.clone());
+                continue;
+            };
+            children.push(prefix.child(child).map_err(parse_error)?);
+            // ASCII '0' immediately follows '/', so this skips the entire subtree.
+            cursor = Included(prefix.child(&format!("{child}0")).map_err(parse_error)?);
+        }
+        Ok(children)
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {

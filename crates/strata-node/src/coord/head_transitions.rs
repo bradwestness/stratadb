@@ -2,6 +2,7 @@
 //! takeover, learner registration/removal, and promotion regrow.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use strata_substrate::{Epoch, LogPosition};
 
@@ -32,6 +33,15 @@ impl PartitionHead {
         write_nonce: u64,
         barrier_pos: Option<LogPosition>,
     ) -> Result<Self, CoordError> {
+        self.next_activate_with_node_epoch(write_nonce, barrier_pos, None)
+    }
+
+    pub(crate) fn next_activate_with_node_epoch(
+        &self,
+        write_nonce: u64,
+        barrier_pos: Option<LogPosition>,
+        node_epoch: Option<NonZeroU64>,
+    ) -> Result<Self, CoordError> {
         self.require_active_state()?;
         if self.activated {
             return Err(CoordError::InvalidTransition(format!(
@@ -48,7 +58,41 @@ impl PartitionHead {
             && let Some(entry) = next.owner_history.get_mut(&next.epoch.0)
         {
             entry.first_position = Some(pos);
+            if let Some(node_epoch) = node_epoch {
+                entry.node_epoch = node_epoch.get();
+                next.owner_node_epoch = node_epoch.get();
+            }
         }
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// Advances an intact restarted owner's epoch while keeping its replica configuration.
+    pub(crate) fn next_restart_owner(
+        &self,
+        node_epoch: NonZeroU64,
+        write_nonce: u64,
+    ) -> Result<Self, CoordError> {
+        self.require_active_state()?;
+        if !self.activated {
+            return Err(CoordError::InvalidTransition(
+                "owner restart requires an activated epoch".into(),
+            ));
+        }
+        let mut next = self.clone();
+        next.epoch = next_epoch(self.epoch)?;
+        next.revision = next_revision(self.revision)?;
+        next.write_nonce = write_nonce;
+        next.owner_node_epoch = node_epoch.get();
+        next.activated = false;
+        next.archive_fence = None;
+        next.prev_quorum = carry_prev_quorum(self);
+        record_owner_history(
+            &mut next.owner_history,
+            next.epoch,
+            &next.owner,
+            next.owner_node_epoch,
+        );
         next.validate()?;
         Ok(next)
     }

@@ -822,7 +822,7 @@ async fn storm_guard_half_open_probe_retrips_when_reads_recover_but_writes_still
 }
 
 #[tokio::test]
-async fn cas_update_head_precondition_with_unavailable_reload_returns_ambiguous_write() {
+async fn cas_update_head_with_unavailable_authoritative_read_returns_store_error() {
     let env = LocalEnv::new(105);
     let head = PartitionHead::initial(
         "p0",
@@ -841,12 +841,12 @@ async fn cas_update_head_precondition_with_unavailable_reload_returns_ambiguous_
         .await
         .expect("e2 cas");
 
-    // Inject transient GET outage so the follow-up load_head after Precondition fails.
+    // An unavailable authoritative read aborts the CAS before attempting a write.
     env.store.set_get_unavailable(true);
     let stale_proposal = head.next_shrink_degraded("n1", 3).expect("shrink");
     assert!(matches!(
         cas_update_head(env.primary_store(), &stale_tok, &stale_proposal).await,
-        Err(CoordError::AmbiguousWrite(_))
+        Err(CoordError::Store(StoreError::Unavailable(_)))
     ));
 }
 
@@ -1829,9 +1829,9 @@ async fn same_epoch_learner_and_degraded_authority_fence_on_terminal_and_non_ful
 
         let mut mutated = owner.head().clone();
         mutated.learners.insert("n2".to_owned());
+        mutated.revision += 1;
         mutated.write_nonce = 99;
         mutate(&mut mutated);
-        mutated.validate().expect("mutated head valid");
         let _ = cas_update_head(env.primary_store(), owner.head_token(), &mutated)
             .await
             .expect("overwrite mutated head");
@@ -1865,9 +1865,9 @@ async fn same_epoch_learner_and_degraded_authority_fence_on_terminal_and_non_ful
         owner2.add_learner(&env2, "n2").await.expect("add learner");
 
         let mut mutated2 = owner2.head().clone();
+        mutated2.revision += 1;
         mutated2.write_nonce = 100;
         mutate(&mut mutated2);
-        mutated2.validate().expect("mutated head valid");
         let _ = cas_update_head(env2.primary_store(), owner2.head_token(), &mutated2)
             .await
             .expect("overwrite mutated head");
@@ -1914,9 +1914,9 @@ async fn reconcile_and_epoch_reconfig_cas_conflicts_fence_on_terminal_and_non_fu
         let activated_tok = initial_owner.head_token().clone();
 
         let mut mutated = activated_head.clone();
+        mutated.revision += 1;
         mutated.write_nonce = 200;
         mutate(&mut mutated);
-        mutated.validate().expect("mutated head valid");
         let _ = cas_update_head(env.primary_store(), &activated_tok, &mutated)
             .await
             .expect("overwrite mutated head");
@@ -1975,12 +1975,12 @@ async fn reconcile_and_epoch_reconfig_cas_conflicts_fence_on_terminal_and_non_fu
             .expect("append local barrier");
 
         let mut mutated2 = rf2_head;
+        mutated2.revision += 1;
         mutated2.write_nonce = 300;
         if label == "Object" || label == "MemoryObject" {
             mutated2.replicas = BTreeSet::from(["n1".to_owned()]);
         }
         mutate(&mut mutated2);
-        mutated2.validate().expect("mutated head valid");
         let _ = cas_update_head(env2.primary_store(), &tok2, &mutated2)
             .await
             .expect("overwrite mutated head");

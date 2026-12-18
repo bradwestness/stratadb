@@ -14,10 +14,10 @@ use strata_substrate::{
 
 use super::error::{CoordError, validate_segment_id};
 use super::head::{
-    ArchiveFenceRef, HeadCasOutcome, PartitionHead, cas_update_head, load_head,
-    validate_takeover_fence,
+    ArchiveFenceRef, HeadCasOutcome, PartitionHead, load_head, validate_takeover_fence,
 };
 pub use super::head_store::place_archive_fence;
+use super::head_store::prepare_head_update;
 use super::liveness::{LivenessRecord, LivenessTracker};
 use super::storm_guard::StormGuard;
 
@@ -202,7 +202,7 @@ pub async fn attempt_takeover<E: Env>(
 
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`,
 /// computing any required `A6` archive fence from the reloaded post-stagger head immediately
-/// before placing the fence and committing the head CAS.
+/// before committing the successor head and placing its fence.
 pub(crate) async fn attempt_takeover_with_fence<E, F, Fut>(
     env: &E,
     self_node_id: &str,
@@ -256,11 +256,7 @@ where
     let (initial_head, initial_token) =
         load_active_head_guarded(store, partition_id, storm_guard, clock).await?;
     if initial_head.owner == self_node_id {
-        storm_guard.record_store_success(clock.now());
-        return Ok(TakeoverOutcome::AlreadyOwner {
-            head: initial_head,
-            token: initial_token,
-        });
+        return resume_takeover(store, initial_head, initial_token, storm_guard, clock).await;
     }
     if let PrecheckFence::Static(ref static_fence) = precheck_fence {
         validate_takeover_fence(&initial_head, static_fence.as_ref())?;
@@ -319,22 +315,12 @@ where
     validate_takeover_fence(&head, archive_fence.as_ref())?;
 
     let write_nonce = env.with_rng(RngCore::next_u64);
-    let proposed = head.next_takeover(self_node_id, write_nonce, archive_fence)?;
-    let next_epoch = proposed.epoch;
-
-    fence_local_promised_epoch(env, next_epoch).await?;
-
-    storm_guard.record_takeover_attempt(clock.now());
-
-    if let Some(ref fence_ref) = proposed.archive_fence
-        && let Err(err) =
-            place_archive_fence(store, partition_id, fence_ref, self_node_id, next_epoch).await
-    {
-        record_if_store_outage(&err, storm_guard, clock);
-        return Err(err);
-    }
-
-    match cas_update_head(store, &token, &proposed).await {
+    let node_epoch = env
+        .local_node_epoch(self_node_id)
+        .map_or(0, std::num::NonZeroU64::get);
+    let proposed =
+        head.next_takeover_with_node_epoch(self_node_id, node_epoch, write_nonce, archive_fence)?;
+    match Box::pin(commit_takeover(env, &token, &proposed, storm_guard)).await {
         Ok(HeadCasOutcome::Committed { head, token }) => {
             storm_guard.record_store_success(clock.now());
             Ok(TakeoverOutcome::Won { head, token })
@@ -348,6 +334,54 @@ where
             Err(err)
         }
     }
+}
+
+async fn resume_takeover<S: ObjectStore, C: Clock>(
+    store: &S,
+    head: PartitionHead,
+    token: VersionToken,
+    storm_guard: &mut StormGuard,
+    clock: &C,
+) -> Result<TakeoverOutcome, CoordError> {
+    confirm_takeover_fence(store, &head)
+        .await
+        .inspect_err(|err| {
+            record_if_store_outage(err, storm_guard, clock);
+        })?;
+    storm_guard.record_store_success(clock.now());
+    Ok(TakeoverOutcome::AlreadyOwner { head, token })
+}
+
+async fn commit_takeover<E: Env>(
+    env: &E,
+    token: &VersionToken,
+    proposed: &PartitionHead,
+    storm_guard: &mut StormGuard,
+) -> Result<HeadCasOutcome, CoordError> {
+    let store = env.primary_store();
+    let update = match prepare_head_update(store, token, proposed).await? {
+        ControlFlow::Continue(update) => update,
+        ControlFlow::Break(conflict) => return Ok(conflict),
+    };
+    fence_local_promised_epoch(env, proposed.epoch).await?;
+    storm_guard.record_takeover_attempt(env.clock().now());
+    // The successor head revokes the old owner's authority and records the
+    // fence parameters so activation can resume a failed fence create.
+    let outcome = update.commit(store).await?;
+    if let HeadCasOutcome::Committed { head, .. } = &outcome {
+        confirm_takeover_fence(store, head).await?;
+    }
+    Ok(outcome)
+}
+
+pub(crate) async fn confirm_takeover_fence<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+) -> Result<(), CoordError> {
+    if let Some(fence) = &head.archive_fence {
+        place_archive_fence(store, &head.partition_id, fence, &head.owner, head.epoch).await?;
+    }
+    Ok(())
 }
 
 async fn resolve_superseded_head<S: ObjectStore, C: Clock>(

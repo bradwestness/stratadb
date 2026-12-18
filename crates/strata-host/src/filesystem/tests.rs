@@ -366,3 +366,30 @@ async fn corrupt_object_headers_fail_safely_without_panicking() {
         Err(StoreError::Unavailable(_))
     ));
 }
+
+#[tokio::test]
+async fn shallow_listing_skips_corrupt_objects_in_partition_subtrees() {
+    let dir = TempDir::new().unwrap();
+    let store = FilesystemObjectStore::open(dir.path().join("store")).unwrap();
+    let prefix = ObjectPath::parse("partitions").unwrap();
+    let head = prefix.child("p1/head").unwrap();
+    let segment = prefix.child("p1/degraded/old-segment").unwrap();
+    for path in [&head, &segment] {
+        store
+            .put(path, Bytes::from_static(b"body"), PutMode::Create)
+            .await
+            .unwrap();
+    }
+    let file = super::io::object_file_path(&store.inner.objects_root, &segment).unwrap();
+    fs::write(file, b"invalid frame").unwrap();
+
+    assert!(store.list(Some(&prefix), None).await.is_err());
+    assert_eq!(
+        store.list_child_prefixes(&prefix).await.unwrap(),
+        [prefix.child("p1").unwrap()]
+    );
+    assert_eq!(
+        store.get(&head, None).await.unwrap().bytes,
+        Bytes::from_static(b"body")
+    );
+}

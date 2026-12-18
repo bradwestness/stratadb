@@ -11,6 +11,7 @@ use crate::coord::{
     load_head,
 };
 
+use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
 use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
@@ -305,6 +306,37 @@ impl PartitionOwner {
             self.ready = true;
         }
         Ok(())
+    }
+
+    pub(super) async fn prepare_activated_restart<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<(), ReplError> {
+        if !self
+            .local_replica
+            .has_intact_barrier_for_epoch(self.head.epoch)
+            .await
+        {
+            return Err(ReplError::InvalidRequest(format!(
+                "cannot resume already-activated epoch {} without activation barrier in log",
+                self.head.epoch.0
+            )));
+        }
+        let Some(node_epoch) = env
+            .local_node_epoch(&self.node_id)
+            .filter(|epoch| epoch.get() != self.head.owner_node_epoch)
+        else {
+            return Ok(());
+        };
+        if self.head.degraded {
+            let res =
+                verify_degraded_authority(env, &self.head, &self.node_id, self.commit_index).await;
+            self.map_fenced(res)?;
+        }
+        self.cas_epoch_reconfig_head(env, |head, nonce| {
+            head.next_restart_owner(node_epoch, nonce)
+        })
+        .await
     }
 
     pub(super) async fn cas_epoch_reconfig_head<E: Env, B>(

@@ -56,6 +56,23 @@ pub struct OwnerHistoryEntry {
 }
 
 impl OwnerHistoryEntry {
+    pub(super) fn allows_activation(&self, proposed: &Self) -> bool {
+        self.node_id == proposed.node_id
+            && self.first_position.is_none()
+            && proposed.first_position.is_some()
+            && self.last_position == proposed.last_position
+            && (self.node_epoch == proposed.node_epoch || proposed.node_epoch != 0)
+    }
+
+    /// Checks that this activated epoch belongs to the uploader's node incarnation.
+    #[must_use]
+    pub fn authorizes_upload(&self, node_id: &str, node_epoch: u64) -> bool {
+        node_epoch != 0
+            && self.node_epoch == node_epoch
+            && self.node_id == node_id
+            && self.first_position.is_some()
+    }
+
     /// Creates an unactivated owner history entry for `(partition_epoch, node_id)`.
     #[must_use]
     pub fn new(partition_epoch: Epoch, node_id: impl Into<String>) -> Self {

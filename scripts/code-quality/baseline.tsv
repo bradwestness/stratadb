@@ -8,7 +8,7 @@ lines	crates/strata-proto/tests/grpc_contracts.rs		1149
 lines	crates/strata-server/tests/live_grpc.rs		2038
 lines	crates/strata-sim/tests/coord_failover.rs		1095
 lines	crates/strata-sim/tests/doc_mutations.rs		2898
-lines	crates/strata-sim/tests/repl_protocol.rs		3697
+lines	crates/strata-sim/tests/repl_protocol.rs		3696
 lines	crates/strata-sim/tests/shrink_regrow_failover.rs		1534
 lines	crates/strata-sim/tests/sim_harness.rs		1865
 lines	site/index.html		998
@@ -24,15 +24,12 @@ complexity	crates/strata-keys/src/codec.rs	decode_element	22
 complexity	crates/strata-keys/src/codec.rs	encode_element	21
 complexity	crates/strata-keys/src/pattern.rs	plan_pattern	18
 complexity	crates/strata-node/src/coord/head.rs	PartitionHead::validate_membership	25
-complexity	crates/strata-node/src/coord/takeover.rs	attempt_takeover_inner	23
+complexity	crates/strata-node/src/coord/takeover.rs	attempt_takeover_inner	20
 complexity	crates/strata-node/src/doc/record.rs	DocLogRecord::decode	19
 complexity	crates/strata-node/src/doc/record.rs	decode_mutation	18
 complexity	crates/strata-node/src/doc/validate.rs	validate_batch_request	16
 complexity	crates/strata-node/src/doc/validate.rs	validate_patch_op	19
-complexity	crates/strata-node/src/repl/degraded_recovery.rs	reconcile_recovered_state	19
-complexity	crates/strata-node/src/repl/degraded_recovery.rs	recover_degraded_segments	16
 complexity	crates/strata-node/src/repl/owner.rs	PartitionOwner::commit_batch	16
-complexity	crates/strata-node/src/repl/owner.rs	PartitionOwner::recover_and_activate	21
 complexity	crates/strata-node/src/repl/quorum_recovery.rs	reconcile_prev_quorum_if_needed	16
 complexity	crates/strata-node/src/repl/reconfig.rs	PartitionOwner::resume_reconfig_if_needed	19
 complexity	crates/strata-node/src/repl/rpc.rs	validate_append_request	18

@@ -526,20 +526,19 @@ async fn append_response_reports_max_verified_and_truncates_divergent_tail_acros
     let epoch2_head = PartitionHead {
         epoch: Epoch(2),
         revision: 2,
-        activated: true,
+        activated: false,
         owner_history: BTreeMap::from([
             (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
             (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
         ]),
         ..head
     };
-    let token2 = match cas_update_head(n1.env().primary_store(), &token, &epoch2_head)
-        .await
-        .expect("cas e2")
-    {
-        strata_node::coord::HeadCasOutcome::Committed { token, .. } => token,
-        strata_node::coord::HeadCasOutcome::Conflict { .. } => panic!("unexpected conflict"),
-    };
+    let store = n1.env().primary_store();
+    let staged_token = must_cas_head(store, &token, &epoch2_head).await;
+    let epoch2_head = epoch2_head
+        .next_activate_at(3, Some(LogPosition(4097)))
+        .expect("activation");
+    let token2 = must_cas_head(store, &staged_token, &epoch2_head).await;
 
     let mut owner = PartitionOwner::new("n1", epoch2_head, token2, Arc::clone(&r1)).expect("owner");
     assert_eq!(
@@ -1024,7 +1023,7 @@ async fn large_documents_replicate_and_probe_within_rpc_budget_and_oversized_rej
         revision: owner.head().revision + 1,
         activated: false,
         owner_history: BTreeMap::from([
-            (1, OwnerHistoryEntry::new(Epoch(1), "n1")),
+            (1, owner.head().owner_history[&1].clone()),
             (2, OwnerHistoryEntry::new(Epoch(2), "n1")),
         ]),
         ..owner.head().clone()
@@ -2282,7 +2281,7 @@ async fn put_degraded_segment(
 }
 
 async fn must_cas_head(
-    store: &strata_sim::SimObjectStore,
+    store: &impl ObjectStore,
     tok: &strata_substrate::VersionToken,
     head: &PartitionHead,
 ) -> strata_substrate::VersionToken {

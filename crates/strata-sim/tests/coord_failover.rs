@@ -154,14 +154,14 @@ async fn head_record_lifecycle_and_bounded_owner_history() {
             survivor_node: head.owner.clone(),
             next_seq: i + 1,
         });
-        head = head
+        let next = head
             .next_takeover(next_owner, 100 + i, fence)
             .expect("takeover");
-        tok = match cas_update_head(store.as_ref(), &tok, &head)
+        (head, tok) = match cas_update_head(store.as_ref(), &tok, &next)
             .await
             .expect("cas takeover")
         {
-            HeadCasOutcome::Committed { token, .. } => token,
+            HeadCasOutcome::Committed { head, token } => (head, token),
             HeadCasOutcome::Conflict { .. } => panic!("unexpected conflict"),
         };
         assert!(head.owner_history.len() <= MAX_OWNER_HISTORY);
