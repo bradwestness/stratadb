@@ -16,6 +16,8 @@ pub enum ReplError {
     EpochNotActivated { epoch: Epoch },
     #[error("owner has already stepped down")]
     SteppedDown,
+    #[error("unactivated epoch {} belongs to another boot incarnation", epoch.0)]
+    ActivationIncarnation { epoch: Epoch },
     #[error("replica log mismatch at prev ({}, {})", prev.position.0, prev.epoch.0)]
     LogMismatch {
         prev: LogPoint,

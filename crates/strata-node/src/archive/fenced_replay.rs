@@ -63,7 +63,11 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
     /// Pins the head and its CAS token to the store the caller selected as authoritative.
     pub async fn load(store: &'a S, partition_id: &str) -> Result<Self, CoordError> {
         let (head, token) = load_head(store, partition_id).await?;
-        Ok(Self { store, head, token })
+        Ok(Self::from_claim(store, head, token))
+    }
+
+    pub(crate) const fn from_claim(store: &'a S, head: PartitionHead, token: VersionToken) -> Self {
+        Self { store, head, token }
     }
 
     /// Select all streams and build the successor from this head.
@@ -76,7 +80,7 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         self.store
     }
 
-    /// Attempts the takeover CAS in the snapshot's store. Call only after every
+    /// Attempts a takeover or activation CAS in the snapshot's store. Call only after every
     /// required stream has completed replay using this snapshot and the caller
     /// has established authority and durably fenced the local replica promise.
     pub async fn commit_takeover(
@@ -194,8 +198,15 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
     /// Reads one entry or boundary. A missing slot leaves the reader there for
     /// retry. Completion includes the caller's anchor if there are no later entries.
     pub async fn next(&mut self) -> Result<FencedReplayStep, FencedReplayError> {
+        self.next_checking_overlap(async |_| true).await
+    }
+
+    pub(crate) async fn next_checking_overlap(
+        &mut self,
+        matches_prefix: impl AsyncFn(&LogEntry) -> bool,
+    ) -> Result<FencedReplayStep, FencedReplayError> {
         if !self.complete {
-            match self.replay.next().await? {
+            match self.replay.next_checking_overlap(matches_prefix).await? {
                 ReplayStep::Entry(mut entry) => {
                     // Staged candidates may outlive the current segment.
                     entry.payload = Bytes::copy_from_slice(&entry.payload);

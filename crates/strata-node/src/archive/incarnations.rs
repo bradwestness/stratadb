@@ -16,7 +16,7 @@ pub struct ArchiveIncarnation {
     pub node_epoch: u64,
 }
 
-pub(super) async fn previous_activation(
+pub(crate) async fn previous_activation(
     store: &impl ObjectStore,
     head: &PartitionHead,
 ) -> Result<Option<OwnerHistoryEntry>, CoordError> {

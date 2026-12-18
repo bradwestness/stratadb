@@ -194,6 +194,13 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
     /// Returns the next entry or stream boundary. Errors leave the offending slot
     /// or journal entry available to inspect on retry.
     pub async fn next(&mut self) -> Result<ReplayStep, ReplayError> {
+        self.next_checking_overlap(async |_| true).await
+    }
+
+    pub(super) async fn next_checking_overlap(
+        &mut self,
+        matches_prefix: impl AsyncFn(&LogEntry) -> bool,
+    ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
         if self.pending.is_none() {
             if self.sequence >= self.upper_sequence {
@@ -214,26 +221,33 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
                 Some(ArchiveStep::Exhausted) => return Ok(ReplayStep::CatalogEnd),
             }
         }
-        self.replay_segment(&mut budget).await
+        self.replay_segment(&mut budget, matches_prefix).await
     }
 
     async fn replay_segment(
         &mut self,
         budget: &mut HistoryBudget,
+        matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         if let Some(pending) = &mut self.pending {
             while let Some(frame) = pending.peek() {
                 let (header, entry) = stle_to_log_entry(frame)?;
                 let at_anchor = self.last == self.anchor;
-                if (at_anchor && header.position < self.anchor.position)
-                    || self
-                        .through_position
-                        .is_some_and(|end| header.position > end)
+                if self
+                    .through_position
+                    .is_some_and(|end| header.position > end)
                 {
                     pending.advance();
                     continue;
                 }
-                let overlap = at_anchor && header.position == self.anchor.position;
+                let overlap = at_anchor && header.position <= self.anchor.position;
+                if overlap && !matches_prefix(&entry).await {
+                    return Err(ReplayError::JournalChain(entry.position));
+                }
+                if overlap && header.position < self.anchor.position {
+                    pending.advance();
+                    continue;
+                }
                 if verify_frame(&mut self.archive, self.last, header, overlap, budget)
                     .await?
                     .is_pending()

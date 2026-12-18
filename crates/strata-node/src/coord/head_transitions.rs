@@ -10,6 +10,8 @@ use super::error::{CoordError, validate_segment_id};
 use super::head::{ArchiveFenceRef, MAX_OWNER_HISTORY, MAX_STANDBY, PartitionHead, PrevQuorumRef};
 use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 
+mod restart;
+
 impl PartitionHead {
     /// Rejects state transitions on terminal (`Split` / `Dropped`) partitions (`I7`).
     pub(crate) fn require_active_state(&self) -> Result<(), CoordError> {
@@ -63,6 +65,7 @@ impl PartitionHead {
         next.revision = next_revision(self.revision)?;
         next.write_nonce = write_nonce;
         next.activated = true;
+        next.sealed_recovery_required = false;
         next.prev_quorum = None;
         if let Some(pos) = barrier_pos
             && let Some(entry) = next.owner_history.get_mut(&next.epoch.0)
@@ -76,31 +79,6 @@ impl PartitionHead {
                 next.owner_node_epoch = node_epoch.get();
             }
         }
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Advances an intact restarted owner's epoch while keeping its replica configuration.
-    pub(crate) fn next_restart_owner(
-        &self,
-        node_epoch: NonZeroU64,
-        write_nonce: u64,
-    ) -> Result<Self, CoordError> {
-        self.require_active_state()?;
-        if !self.activated {
-            return Err(CoordError::InvalidTransition(
-                "owner restart requires an activated epoch".into(),
-            ));
-        }
-        let mut next = self.clone();
-        next.epoch = next_epoch(self.epoch)?;
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.owner_node_epoch = node_epoch.get();
-        next.activated = false;
-        next.archive_fence = self.carry_archive_fence()?;
-        next.prev_quorum = carry_prev_quorum(self);
-        Self::record_successor(&mut next);
         next.validate()?;
         Ok(next)
     }
@@ -417,6 +395,7 @@ impl PartitionHead {
     }
 
     fn record_successor(next: &mut Self) {
+        next.sealed_recovery_required = false;
         next.owner_history.insert(
             next.epoch.0,
             OwnerHistoryEntry::with_node_epoch(next.epoch, &next.owner, next.owner_node_epoch),

@@ -25,6 +25,7 @@ pub use catalog_discovery::{CatalogDiscovery, CatalogDiscoveryStep};
 pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
 pub use fence::SegmentFence;
 pub use fenced_replay::{FencedReplay, FencedReplayError, FencedReplayStep, TakeoverSnapshot};
+pub(crate) use incarnations::previous_activation;
 pub use incarnations::{ArchiveIncarnation, prior_archive_incarnations};
 pub use progress::ArchiveProgress;
 pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};

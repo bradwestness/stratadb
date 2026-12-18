@@ -1,0 +1,214 @@
+use super::*;
+
+#[tokio::test]
+async fn sealed_recovery_checks_retired_uploads_committed_by_ordinary_activation() {
+    let mut env = stamped_env();
+    let head = initial_head();
+    assert_eq!(head.owner_history[&1].last_position, Some(LogPosition(1)));
+    create_head(&env.store, &head).await.unwrap();
+    let initial_barrier = barrier_frame(1, 1, 0);
+    put_upload(
+        &env.store,
+        Epoch(1),
+        log_entries(&[initial_barrier.clone(), write_frame(2, 1, 1)]),
+    )
+    .await;
+    let first = write_and_seal(&env.store, &head, &[initial_barrier, conflicting_write()]).await;
+    let FailoverOutcome::BecameOwner {
+        owner,
+        barrier_pos: LogPosition(3),
+        ..
+    } = ordinary_takeover(&env).await.unwrap()
+    else {
+        panic!("expected ordinary epoch 2 activation");
+    };
+    let barrier_upload =
+        degraded_segment_path(PARTITION, Epoch(2), LogPosition(3), LogPosition(3)).unwrap();
+    assert!(env.store.get(&barrier_upload, None).await.is_ok());
+    let second = write_and_seal(&env.store, owner.head(), &[barrier_frame(3, 2, 1)]).await;
+
+    env.node_id = "node-c";
+    env.boot = NonZeroU64::new(SECOND_STAMP + 1);
+    env.log = MemoryLogDevice::default();
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    assert!(matches!(
+        take_over(&env, replica, &successor_sources(&first, &second)).await,
+        Err(FencedRestoreError::DegradedCoverage(LogPoint {
+            position: LogPosition(2),
+            epoch: Epoch(1)
+        }))
+    ));
+    assert_eq!(env.log.read(LogPosition(1), 1).await.unwrap(), []);
+    assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
+}
+
+pub(super) fn conflicting_write() -> Bytes {
+    let payload = DocLogRecord {
+        kind: DocRecordKind::Delete,
+        updated_at_micros: 42,
+        request_fingerprint: 0,
+        idempotency_key: None,
+        mutations: vec![CommittedMutation::NoopDelete {
+            key: Bytes::from_static(b"other-key"),
+        }],
+    }
+    .encode()
+    .unwrap();
+    frame(2, 1, 1, StleKind::Write, 42, &LogRecord::Data { payload })
+}
+
+#[tokio::test]
+async fn sealed_recovery_rejects_conflicts_at_and_before_a_stream_boundary() {
+    check_stream_overlap(2).await;
+    check_stream_overlap(3).await;
+}
+
+async fn check_stream_overlap(boundary: u64) {
+    let mut env = stamped_env();
+    let mut head = acknowledged_head();
+    head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(boundary));
+    create_head(&env.store, &head).await.unwrap();
+    let mut frames = vec![barrier_frame(1, 1, 0), write_frame(2, 1, 1)];
+    if boundary == 3 {
+        frames.push(write_frame(3, 1, 1));
+    }
+    let first = write_and_seal(&env.store, &head, &frames).await;
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let FailoverOutcome::BecameOwner { owner, .. } =
+        take_over(&env, replica, &first_source(&first))
+            .await
+            .unwrap()
+    else {
+        panic!("expected epoch 2 activation");
+    };
+    let conflicting = conflicting_write();
+    assert_eq!(
+        stle_to_log_entry(&frames[1]).unwrap().0,
+        stle_to_log_entry(&conflicting).unwrap().0
+    );
+    let mut successor_frames = frames[1..].to_vec();
+    successor_frames[0] = conflicting;
+    successor_frames.push(barrier_frame(boundary + 1, 2, 1));
+    let second = write_and_seal(&env.store, owner.head(), &successor_frames).await;
+    let upload = degraded_segment_path(
+        PARTITION,
+        Epoch(2),
+        LogPosition(1),
+        LogPosition(boundary + 1),
+    )
+    .unwrap();
+    env.store.delete(&upload).await.unwrap();
+
+    env.node_id = "node-c";
+    env.boot = NonZeroU64::new(SECOND_STAMP + 1);
+    env.log = MemoryLogDevice::default();
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    assert!(matches!(
+        take_over(&env, replica, &successor_sources(&first, &second)).await,
+        Err(FencedRestoreError::Replay(FencedReplayError::Replay(
+            strata_node::archive::ReplayError::JournalChain(LogPosition(2))
+        )))
+    ));
+    assert_eq!(env.log.read(LogPosition(1), 1).await.unwrap(), []);
+    assert!(!load_head(&env.store, PARTITION).await.unwrap().0.activated);
+}
+
+#[tokio::test]
+async fn a_late_retired_upload_does_not_raise_the_ordinary_or_sealed_fence() {
+    check_retired_upload(false).await;
+    check_retired_upload(true).await;
+}
+
+async fn check_retired_upload(expire_activation_upload: bool) {
+    let mut env = stamped_env();
+    let head = acknowledged_head();
+    create_head(&env.store, &head).await.unwrap();
+    let first = write_and_seal(
+        &env.store,
+        &head,
+        &[barrier_frame(1, 1, 0), write_frame(2, 1, 1)],
+    )
+    .await;
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let FailoverOutcome::BecameOwner { owner, .. } =
+        take_over(&env, replica, &first_source(&first))
+            .await
+            .unwrap()
+    else {
+        panic!("expected epoch 2 activation");
+    };
+    let second_frame = barrier_frame(3, 2, 1);
+    let second = write_and_seal(&env.store, owner.head(), &[second_frame]).await;
+    put_upload(
+        &env.store,
+        Epoch(1),
+        log_entries(&[
+            barrier_frame(1, 1, 0),
+            write_frame(2, 1, 1),
+            write_frame(3, 1, 1),
+            write_frame(4, 1, 1),
+        ]),
+    )
+    .await;
+
+    env.node_id = "node-c";
+    env.boot = NonZeroU64::new(SECOND_STAMP + 1);
+    env.log = MemoryLogDevice::default();
+    if !expire_activation_upload {
+        assert!(matches!(
+            ordinary_takeover(&env).await.unwrap(),
+            FailoverOutcome::BecameOwner { barrier_pos: LogPosition(4), archive_fence: Some(fence), .. }
+                if fence.next_seq == 4
+        ));
+        return;
+    }
+
+    let upload =
+        degraded_segment_path(PARTITION, Epoch(2), LogPosition(1), LogPosition(3)).unwrap();
+    env.store.delete(&upload).await.unwrap();
+    let sources = successor_sources(&first, &second);
+    assert!(matches!(
+        ordinary_takeover(&env).await,
+        Err(ReplError::Coord(CoordError::InvalidTransition(reason)))
+            if reason.contains("pending A5 archive watermark")
+    ));
+    let (ordinary, _) = load_head(&env.store, PARTITION).await.unwrap();
+    assert!(!ordinary.activated);
+    assert!(!ordinary.sealed_recovery_required);
+    assert_eq!(ordinary.archive_fence.as_ref().unwrap().next_seq, 4);
+
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let FailoverOutcome::AlreadyOwner {
+        owner,
+        commit_index,
+    } = take_over(&env, replica, &sources).await.unwrap()
+    else {
+        panic!("expected activation of the converted claim");
+    };
+    assert_eq!(owner.head().epoch, ordinary.epoch);
+    assert_eq!(owner.head().revision, ordinary.revision + 2);
+    assert_eq!(commit_index, LogPosition(4));
+    assert_eq!(
+        env.log.read(LogPosition(4), 1).await.unwrap(),
+        log_entries(&[barrier_frame(4, 3, 2)])
+    );
+}
+
+fn successor_sources<'a>(
+    first: &'a ArchiveFenceCursor<'a, MemoryObjectStore>,
+    second: &'a ArchiveFenceCursor<'a, MemoryObjectStore>,
+) -> [FencedRecoverySource<'a, MemoryObjectStore>; 2] {
+    let [first_source] = first_source(first);
+    [
+        first_source,
+        FencedRecoverySource {
+            cursor: second,
+            retention_class: CLASS,
+            incarnation: ArchiveIncarnation {
+                node_id: SECOND.into(),
+                node_epoch: SECOND_STAMP,
+            },
+            through: None,
+        },
+    ]
+}
