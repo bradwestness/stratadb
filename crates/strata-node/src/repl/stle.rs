@@ -4,7 +4,7 @@
 //! - `0..4`   magic `"STLE"`
 //! - `4`      version (`1` or `3`)
 //! - `5`      kind (`1=Write, 2=Barrier, 3=Seal, 4=Noop, 5=ProfileSeal`)
-//! - `6..8`   flags (`u16` LE; bit 0 = zstd compressed)
+//! - `6..8`   flags (`u16` LE; bit 0 = zstd compressed, bit 1 = staged A5 journal frame)
 //! - `8..16`  `partition_id` (`u64` LE)
 //! - `16..24` `epoch` (`u64` LE)
 //! - `24..32` `position` (`u64` LE)
@@ -39,6 +39,23 @@ pub const STLE_TRAILER_LEN: usize = 4;
 
 /// Bit flag indicating zstd-compressed payload bytes.
 pub const STLE_FLAG_ZSTD: u16 = 0x0001;
+
+/// Version 3 frame whose visibility requires the upload epoch's published A5 watermark.
+pub const STLE_FLAG_STAGED_A5: u16 = 0x0002;
+
+fn validate_flags(version: u8, flags: u16) -> Result<(), ReplError> {
+    if flags & STLE_FLAG_ZSTD != 0 {
+        return Err(ReplError::Codec(
+            "STLE zstd payload compression is not yet supported".to_owned(),
+        ));
+    }
+    if flags == 0 || (version == STLE_VERSION_JOURNAL && flags == STLE_FLAG_STAGED_A5) {
+        return Ok(());
+    }
+    Err(ReplError::Codec(format!(
+        "unsupported STLE flags 0x{flags:04x}"
+    )))
+}
 
 /// Logical entry kind carried in an `STLE` frame (`specs/formats.md` §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,17 +144,7 @@ pub fn encode_stle(header: &StleHeader, payload: &[u8]) -> Result<Bytes, ReplErr
             header.version
         )));
     }
-    if header.flags & STLE_FLAG_ZSTD != 0 {
-        return Err(ReplError::Codec(
-            "STLE zstd payload compression is not yet supported".to_owned(),
-        ));
-    }
-    if header.flags != 0 {
-        return Err(ReplError::Codec(format!(
-            "unsupported STLE flags 0x{:04x}",
-            header.flags
-        )));
-    }
+    validate_flags(header.version, header.flags)?;
     if header.epoch.0 == 0 || header.position.0 == 0 {
         return Err(ReplError::Codec(format!(
             "STLE epoch ({}) and position ({}) must be >= 1",
@@ -198,16 +205,7 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
     }
     let kind = StleKind::from_byte(raw[5])?;
     let flags = u16::from_le_bytes([raw[6], raw[7]]);
-    if flags & STLE_FLAG_ZSTD != 0 {
-        return Err(ReplError::Codec(
-            "STLE zstd payload compression is not yet supported".to_owned(),
-        ));
-    }
-    if flags != 0 {
-        return Err(ReplError::Codec(format!(
-            "unsupported STLE flags 0x{flags:04x}"
-        )));
-    }
+    validate_flags(version, flags)?;
     let partition_id = read_u64_le(&raw[8..16]);
     let epoch = Epoch(read_u64_le(&raw[16..24]));
     let position = LogPosition(read_u64_le(&raw[24..32]));
@@ -267,27 +265,50 @@ fn validate_journal_frame(frame: &StleFrame) -> Result<(), ReplError> {
         epoch: header.epoch,
         payload: frame.payload.clone(),
     };
-    let hlc_us = match (header.kind, validate_log_entry_record(&entry)?) {
-        (StleKind::Barrier, LogRecord::Barrier { .. }) => 0,
-        (StleKind::Write, LogRecord::Data { payload }) => {
-            let record = DocLogRecord::decode(&payload)
-                .map_err(|err| ReplError::Codec(format!("invalid STLE journal document: {err}")))?;
-            u64::try_from(record.updated_at_micros).map_err(|_| {
-                ReplError::Codec("negative STLE journal document timestamp".to_owned())
-            })?
-        }
-        _ => {
-            return Err(ReplError::Codec(
-                "STLE kind disagrees with journal record".to_owned(),
-            ));
-        }
-    };
+    let (kind, hlc_us) = journal_metadata(&entry)?;
+    if header.kind != kind {
+        return Err(ReplError::Codec(
+            "STLE kind disagrees with journal record".to_owned(),
+        ));
+    }
     if header.hlc_us != hlc_us {
         return Err(ReplError::Codec(
             "STLE HLC disagrees with journal record".to_owned(),
         ));
     }
     Ok(())
+}
+
+fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), ReplError> {
+    match validate_log_entry_record(entry)? {
+        LogRecord::Barrier { .. } => Ok((StleKind::Barrier, 0)),
+        LogRecord::Data { payload } => {
+            let record = DocLogRecord::decode(&payload)
+                .map_err(|err| ReplError::Codec(format!("invalid STLE journal document: {err}")))?;
+            let hlc_us = u64::try_from(record.updated_at_micros).map_err(|_| {
+                ReplError::Codec("negative STLE journal document timestamp".to_owned())
+            })?;
+            Ok((StleKind::Write, hlc_us))
+        }
+    }
+}
+
+pub(crate) fn journal_frame_header(
+    entry: &LogEntry,
+    partition_id: u64,
+    prev_epoch: Epoch,
+) -> Result<StleHeader, ReplError> {
+    let (kind, hlc_us) = journal_metadata(entry)?;
+    Ok(StleHeader {
+        version: STLE_VERSION_JOURNAL,
+        kind,
+        flags: 0,
+        partition_id,
+        epoch: entry.epoch,
+        position: entry.position,
+        prev_epoch,
+        hlc_us,
+    })
 }
 
 /// Wraps a [`LogEntry`] as a canonical `STLE` binary frame for zero-re-encode replication/archiving.
@@ -314,11 +335,6 @@ pub fn stle_from_log_entry(
 /// Decodes a canonical `STLE` frame back into `(StleHeader, LogEntry)` without copying payload bytes.
 pub fn stle_to_log_entry(raw: &Bytes) -> Result<(StleHeader, LogEntry), ReplError> {
     let frame = decode_stle(raw)?;
-    if frame.header.flags & STLE_FLAG_ZSTD != 0 {
-        return Err(ReplError::Codec(
-            "STLE zstd payload compression is not yet supported".to_owned(),
-        ));
-    }
     Ok((
         frame.header,
         LogEntry {
@@ -404,11 +420,19 @@ mod tests {
         ));
 
         let unknown_hdr = StleHeader {
-            flags: 0x0002,
+            flags: 0x0004,
             ..zstd_hdr
         };
         assert!(matches!(
             encode_stle(&unknown_hdr, b"payload"),
+            Err(ReplError::Codec(_))
+        ));
+        let staged_v1 = StleHeader {
+            flags: STLE_FLAG_STAGED_A5,
+            ..zstd_hdr
+        };
+        assert!(matches!(
+            encode_stle(&staged_v1, b"payload"),
             Err(ReplError::Codec(_))
         ));
 

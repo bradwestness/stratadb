@@ -1,5 +1,6 @@
 use std::future::pending;
 
+use bytes::Bytes;
 use futures::poll;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
@@ -7,7 +8,10 @@ use strata_host::{TonicPeerTransport, TonicTransportConfig};
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::archive::{Segment, segment_path};
 use strata_node::coord::RetentionClass;
-use strata_node::doc::{CommittedMutation, DocRecordKind, DocumentVersion, PutRequest};
+use strata_node::doc::{
+    CommittedMutation, DocLogRecord, DocRecordKind, DocumentVersion, PutRequest,
+};
+use strata_node::repl::{LogRecord, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle};
 use strata_substrate::memory::{ManualClock, MemoryLogDevice, MemoryObjectStore, NoopTransport};
 use strata_substrate::{
     ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored,
@@ -103,7 +107,7 @@ async fn first_flush_spans_multiple_journal_pages_while_owner_mutex_is_held() {
     let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
     "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
     let node = RunningNode::start(config).await.unwrap();
-    let writes = READ_ENTRIES * 3;
+    let writes = 96;
     let config = seed_journal(&node, writes).await;
     let path = segment_path(
         config.generation,
@@ -126,7 +130,7 @@ async fn first_flush_spans_multiple_journal_pages_while_owner_mutex_is_held() {
     let applied = locked.subscribe_archive_prefix();
     tokio::time::timeout(
         timeout,
-        cursor.queue_committed(node.context(), &config, 0, &handle, &receipts, &applied),
+        cursor.queue_committed(node.context(), &config, &handle, &receipts, &applied),
     )
     .await
     .expect("queue all available journal pages before the first flush")
@@ -144,7 +148,7 @@ async fn first_flush_spans_multiple_journal_pages_while_owner_mutex_is_held() {
         panic!("expected a single contiguous run")
     };
     assert_eq!(run.index().first_pos, LogPosition(1));
-    assert!(run.index().last_pos.0 > u64::try_from(READ_ENTRIES).unwrap());
+    assert!(run.index().last_pos.0 > 32);
 
     drop(handle);
     tokio::time::timeout(timeout, worker)
@@ -153,7 +157,7 @@ async fn first_flush_spans_multiple_journal_pages_while_owner_mutex_is_held() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        cursor.queued,
+        cursor.queued.position,
         LogPosition(u64::try_from(writes + 1).unwrap())
     );
     drop(locked);
@@ -252,35 +256,71 @@ fn held_uploader() -> (
     (env, handle, uploader, config)
 }
 
-fn journal_entries(positions: std::ops::RangeInclusive<u64>) -> Vec<LogEntry> {
-    positions
+fn journal_frames(mut after: LogPoint, through: u64) -> Vec<ArchiveJournalFrame> {
+    let data = DocLogRecord {
+        kind: DocRecordKind::Delete,
+        updated_at_micros: 0,
+        request_fingerprint: 1,
+        idempotency_key: None,
+        mutations: vec![CommittedMutation::NoopDelete {
+            key: Bytes::from_static(b"missing"),
+        }],
+    }
+    .encode()
+    .unwrap();
+    (after.position.0 + 1..=through)
         .map(|position| {
-            let record = if position == BARRIER.position.0 {
-                LogRecord::Barrier {
-                    epoch: BARRIER.epoch,
-                }
-            } else {
-                LogRecord::Data {
-                    payload: DocLogRecord {
-                        kind: DocRecordKind::Delete,
-                        updated_at_micros: 1,
-                        request_fingerprint: position,
-                        idempotency_key: Some(position.to_string()),
-                        mutations: vec![CommittedMutation::NoopDelete {
-                            key: encode_tuple(&[KeyElement::String("missing".into())]).unwrap(),
-                        }],
-                    }
-                    .encode()
-                    .unwrap(),
-                }
-            };
-            LogEntry {
-                position: LogPosition(position),
+            let point = LogPoint {
                 epoch: BARRIER.epoch,
-                payload: record.encode().unwrap(),
-            }
+                position: LogPosition(position),
+            };
+            let (kind, record) = if point.position == BARRIER.position {
+                (
+                    StleKind::Barrier,
+                    LogRecord::Barrier {
+                        epoch: BARRIER.epoch,
+                    },
+                )
+            } else {
+                (
+                    StleKind::Write,
+                    LogRecord::Data {
+                        payload: data.clone(),
+                    },
+                )
+            };
+            let header = StleHeader {
+                version: STLE_VERSION_JOURNAL,
+                partition_id: 0,
+                epoch: point.epoch,
+                position: point.position,
+                prev_epoch: after.epoch,
+                hlc_us: 0,
+                flags: 0,
+                kind,
+            };
+            let bytes = encode_stle(&header, &record.encode().unwrap()).unwrap();
+            let frame = ArchiveJournalFrame {
+                after,
+                point,
+                bytes,
+            };
+            after = point;
+            frame
         })
         .collect()
+}
+
+async fn queue_barrier(
+    cursor: &mut ArchiveCursor,
+    handle: &UploadHandle,
+    receipts: &mpsc::Sender<PendingReceipt>,
+) {
+    let frames = journal_frames(LogPoint::default(), 1);
+    cursor
+        .queue_frames(BARRIER.epoch, frames, handle, receipts)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -292,20 +332,13 @@ async fn landed_receipts_are_delivered_while_later_upload_blocks_the_source() {
     let mut worker = Box::pin(uploader.run());
     let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
     let mut cursor = ArchiveCursor::default();
-    let prefix = ActivatedPrefix {
-        epoch: BARRIER.epoch,
-        barrier: BARRIER.position,
-        applied: LogPosition(128),
-    };
-    cursor
-        .queue_slice(0, &prefix, journal_entries(1..=1), &handle, &receipts)
-        .await
-        .unwrap();
+    queue_barrier(&mut cursor, &handle, &receipts).await;
     assert!(poll!(&mut worker).is_pending());
     env.clock.advance(FLUSH_TICK);
     assert!(poll!(&mut worker).is_pending());
     let worker = tokio::spawn(worker);
-    let backlog = cursor.queue_slice(0, &prefix, journal_entries(2..=128), &handle, &receipts);
+    let frames = journal_frames(cursor.queued, 128);
+    let backlog = cursor.queue_frames(BARRIER.epoch, frames, &handle, &receipts);
     tokio::pin!(backlog);
     tokio::time::timeout(Duration::from_secs(2), async {
         env.store.first_created.notified().await;
@@ -341,15 +374,7 @@ async fn graceful_shutdown_drains_receipts_confirmed_by_durable_readback() {
     let mut worker = Box::pin(uploader.run_until(wait_for_shutdown(&mut shutdown)));
     let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
     let mut cursor = ArchiveCursor::default();
-    let prefix = ActivatedPrefix {
-        epoch: BARRIER.epoch,
-        barrier: BARRIER.position,
-        applied: BARRIER.position,
-    };
-    cursor
-        .queue_slice(0, &prefix, journal_entries(1..=1), &handle, &receipts)
-        .await
-        .unwrap();
+    queue_barrier(&mut cursor, &handle, &receipts).await;
     assert!(poll!(&mut worker).is_pending());
     env.clock.advance(FLUSH_TICK);
     assert!(poll!(&mut worker).is_pending());
@@ -373,15 +398,7 @@ async fn last_source_exit_closes_admission_before_pending_receipts_drain() {
     let (env, handle, uploader, config) = held_uploader();
     reporter.start(resume::ResumePlan::default(), handle.admission());
     let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
-    let prefix = ActivatedPrefix {
-        epoch: BARRIER.epoch,
-        barrier: BARRIER.position,
-        applied: BARRIER.position,
-    };
-    ArchiveCursor::default()
-        .queue_slice(0, &prefix, journal_entries(1..=1), &handle, &receipts)
-        .await
-        .unwrap();
+    queue_barrier(&mut ArchiveCursor::default(), &handle, &receipts).await;
 
     let other_producer = handle.clone();
     drop(other_producer);
@@ -413,15 +430,7 @@ async fn uploader_collision_closes_admission_before_the_receipt_collector_exits(
     reporter.start(resume::ResumePlan::default(), handle.admission());
     let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
     let mut cursor = ArchiveCursor::default();
-    let prefix = ActivatedPrefix {
-        epoch: BARRIER.epoch,
-        barrier: BARRIER.position,
-        applied: BARRIER.position,
-    };
-    cursor
-        .queue_slice(0, &prefix, journal_entries(1..=1), &handle, &receipts)
-        .await
-        .unwrap();
+    queue_barrier(&mut cursor, &handle, &receipts).await;
     let slot = segment_path(1, RetentionClass::Standard, "node-a", 1, 1).unwrap();
     env.store
         .store

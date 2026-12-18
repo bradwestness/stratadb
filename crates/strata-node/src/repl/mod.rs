@@ -45,14 +45,16 @@ pub use reconfig::{
 };
 pub use regrow::select_learner_candidate;
 pub use replica::ReplicaState;
+pub(crate) use replica::archive_slice::ArchiveReadLimit;
 pub use rpc::{
     AppendRequest, AppendResponse, CommittedLogSlice, DegradedSegment, HeartbeatOutcome, LogRecord,
     MAX_ENTRIES_PER_RPC, MAX_LOG_RECORD_BYTES, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,
     METHOD_APPEND, METHOD_PROBE, METHOD_READ_INDEX, ProbeRequest, ProbeResponse, ReadIndexRequest,
     ReadIndexResponse, decode_rpc, degraded_segment_path, encode_rpc, estimated_entry_wire_bytes,
 };
+pub(crate) use stle::journal_frame_header;
 pub use stle::{
-    STLE_FLAG_ZSTD, STLE_HEADER_LEN, STLE_MAGIC, STLE_TRAILER_LEN, STLE_VERSION_JOURNAL,
-    STLE_VERSION_V1, StleFrame, StleHeader, StleKind, crc32c, decode_stle, encode_stle,
-    stle_from_log_entry, stle_to_log_entry,
+    STLE_FLAG_STAGED_A5, STLE_FLAG_ZSTD, STLE_HEADER_LEN, STLE_MAGIC, STLE_TRAILER_LEN,
+    STLE_VERSION_JOURNAL, STLE_VERSION_V1, StleFrame, StleHeader, StleKind, crc32c, decode_stle,
+    encode_stle, stle_from_log_entry, stle_to_log_entry,
 };

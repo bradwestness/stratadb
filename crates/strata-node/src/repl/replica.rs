@@ -23,6 +23,7 @@ use super::rpc::{
 };
 use super::transport::dispatch_replica_rpc;
 
+pub(super) mod archive_slice;
 mod commit_proof;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
@@ -73,8 +74,7 @@ impl ReplicaState {
         &self.partition_id
     }
 
-    /// Resynchronizes in-memory replica state from `log` if a previous `log.append` was
-    /// interrupted or cancelled before completing.
+    /// Resynchronizes replica state from `log` after an interrupted append.
     pub async fn resync<L: LogDevice>(&self, log: &L) -> Result<(), ReplError> {
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await

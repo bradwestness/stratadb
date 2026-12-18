@@ -359,11 +359,9 @@ impl<S: ObjectStore> SegmentSource<'_, S> {
             }
             self.reader = Some(reader);
         }
-        if let Some(reader) = &mut self.reader
-            && reader.confirm_epoch(epoch).await?
-        {
-            return Ok(Some(reader.next().await?));
+        match &mut self.reader {
+            Some(reader) => reader.next_for_catalog(epoch).await,
+            None => Ok(None),
         }
-        Ok(None)
     }
 }

@@ -4,19 +4,18 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
+use anyhow::{Context, Result};
 use strata_node::TierProfile;
 use strata_node::archive::{
     ArchiveIncarnation, ArchivePartition, SegmentUploader, UploadHandle, UploadReceipt,
     UploaderConfig,
 };
 use strata_node::coord::PartitionHead;
-use strata_node::doc::{ArchivePrefix, DocLogRecord, PartitionDocumentStore};
-use strata_node::repl::{
-    LogRecord, MAX_RPC_ENTRIES_WIRE_BYTES, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle,
+use strata_node::doc::{
+    ArchiveJournal, ArchiveJournalFrame, ArchivePrefix, DocError, PartitionDocumentStore,
 };
-use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPoint, LogPosition};
+use strata_node::repl::ReplError;
+use strata_substrate::{Clock, Env, Epoch, LogPoint, LogPosition};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
@@ -31,7 +30,6 @@ mod tests;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
-const READ_ENTRIES: usize = 32;
 const MAX_PENDING_RECEIPTS: usize = 4096;
 
 pub(crate) fn advisory_filesystem_store(
@@ -179,7 +177,6 @@ async fn run_archive(
     if ctx.is_shutting_down() {
         return;
     }
-    let frame_id = partition.frame_id();
     let upload_env = Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env)));
     let (handle, uploader) =
         match SegmentUploader::new_for_partition(upload_env, config.clone(), partition) {
@@ -195,16 +192,13 @@ async fn run_archive(
     reporter.start(resumed, handle.admission());
     let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
     let (upload_done, mut upload_finished) = oneshot::channel();
-    let mut cursor = ArchiveCursor {
-        queued: after.position,
-        prev_epoch: after.epoch,
-    };
+    let mut cursor = ArchiveCursor { queued: after };
     let source = async {
         let result = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut source_stop) => Ok(()),
             _ = &mut upload_finished => Ok(()),
-            result = cursor.run(ctx, &config, frame_id, &handle, &receipts, &archive.prefix) => result,
+            result = cursor.run(ctx, &config, &handle, &receipts, &archive.prefix) => result,
         };
         drop(handle);
         drop(receipts);
@@ -263,67 +257,15 @@ async fn collect_receipts(
     }
 }
 
-struct ActivatedPrefix {
-    epoch: Epoch,
-    barrier: LogPosition,
-    applied: LogPosition,
-}
-
-impl ActivatedPrefix {
-    fn for_upload(prefix: ArchivePrefix, config: &UploaderConfig) -> Option<Self> {
-        if prefix.node_epoch != config.node_epoch
-            || prefix.generation != config.generation
-            || prefix.retention_class != config.retention_class
-        {
-            return None;
-        }
-        Some(Self {
-            epoch: prefix.epoch,
-            barrier: prefix.barrier,
-            applied: prefix.applied,
-        })
-    }
-
-    fn encode(&self, partition_id: u64, prev_epoch: Epoch, entry: &LogEntry) -> Result<Bytes> {
-        ensure!(
-            entry.position <= self.applied
-                && ((entry.epoch < self.epoch && entry.position < self.barrier)
-                    || (entry.epoch == self.epoch && entry.position >= self.barrier)),
-            "journal position {} disagrees with the activated archive prefix",
-            entry.position.0
-        );
-        let (kind, hlc_us) = match LogRecord::decode(&entry.payload)? {
-            LogRecord::Barrier { epoch } if epoch == entry.epoch => (StleKind::Barrier, 0),
-            LogRecord::Barrier { .. } => bail!("journal barrier epoch disagrees with its entry"),
-            LogRecord::Data { payload } => {
-                let record = DocLogRecord::decode(&payload)?;
-                (StleKind::Write, u64::try_from(record.updated_at_micros)?)
-            }
-        };
-        ensure!(
-            entry.position != self.barrier || kind == StleKind::Barrier,
-            "activated archive prefix is missing its barrier"
-        );
-        Ok(encode_stle(
-            &StleHeader {
-                version: STLE_VERSION_JOURNAL,
-                kind,
-                flags: 0,
-                partition_id,
-                epoch: entry.epoch,
-                position: entry.position,
-                prev_epoch,
-                hlc_us,
-            },
-            &entry.payload,
-        )?)
-    }
+fn matches_uploader(prefix: &ArchivePrefix, config: &UploaderConfig) -> bool {
+    prefix.node_epoch == config.node_epoch
+        && prefix.generation == config.generation
+        && prefix.retention_class == config.retention_class
 }
 
 #[derive(Default)]
 struct ArchiveCursor {
-    queued: LogPosition,
-    prev_epoch: Epoch,
+    queued: LogPoint,
 }
 
 impl ArchiveCursor {
@@ -331,15 +273,14 @@ impl ArchiveCursor {
         &mut self,
         ctx: &ServerContext,
         config: &UploaderConfig,
-        partition_id: u64,
         handle: &UploadHandle,
         receipts: &mpsc::Sender<PendingReceipt>,
         applied: &watch::Receiver<Option<ArchivePrefix>>,
     ) -> Result<()> {
         loop {
-            self.queue_committed(ctx, config, partition_id, handle, receipts, applied)
+            self.queue_committed(ctx, config, handle, receipts, applied)
                 .await?;
-            if self.queued.0 == u64::MAX {
+            if self.queued.position.0 == u64::MAX {
                 return Ok(());
             }
             ctx.env.clock().sleep(POLL_INTERVAL).await;
@@ -350,7 +291,6 @@ impl ArchiveCursor {
         &mut self,
         ctx: &ServerContext,
         config: &UploaderConfig,
-        partition_id: u64,
         handle: &UploadHandle,
         receipts: &mpsc::Sender<PendingReceipt>,
         applied: &watch::Receiver<Option<ArchivePrefix>>,
@@ -363,65 +303,47 @@ impl ArchiveCursor {
             .env
             .log_device()
             .context("archive owner has no journal")?;
-        while let Some(next) = self.queued.0.checked_add(1).map(LogPosition) {
-            let prefix = applied
-                .borrow()
-                .and_then(|prefix| ActivatedPrefix::for_upload(prefix, config));
-            if let Some(prefix) = prefix.filter(|prefix| next <= prefix.applied) {
-                let slice = replica
-                    .read_committed_slice(
-                        log,
-                        &ctx.partition_id,
-                        prefix.epoch,
-                        next,
-                        READ_ENTRIES,
-                        MAX_RPC_ENTRIES_WIRE_BYTES,
-                    )
-                    .await?;
-                if slice.promised_epoch == prefix.epoch
-                    && self
-                        .queue_slice(partition_id, &prefix, slice.entries, handle, receipts)
-                        .await?
-                {
-                    continue;
-                }
+        loop {
+            let prefix = *applied.borrow();
+            let Some(prefix) = prefix.filter(|prefix| {
+                prefix.applied > self.queued.position && matches_uploader(prefix, config)
+            }) else {
+                return Ok(());
+            };
+            let source = ArchiveJournal::committed(&ctx.partition_id, prefix);
+            let frames = match source.read(log, replica, self.queued).await {
+                Ok(frames) => frames,
+                Err(DocError::Repl(ReplError::Fenced { .. })) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            if frames.is_empty() {
+                return Ok(());
             }
-            break;
+            self.queue_frames(source.upload_epoch(), frames, handle, receipts)
+                .await?;
         }
-        Ok(())
     }
 
-    async fn queue_slice(
+    async fn queue_frames(
         &mut self,
-        partition_id: u64,
-        prefix: &ActivatedPrefix,
-        entries: Vec<LogEntry>,
+        epoch: Epoch,
+        frames: Vec<ArchiveJournalFrame>,
         handle: &UploadHandle,
         receipts: &mpsc::Sender<PendingReceipt>,
-    ) -> Result<bool> {
-        let mut advanced = false;
-        for entry in entries
-            .into_iter()
-            .take_while(|entry| entry.position <= prefix.applied)
-        {
+    ) -> Result<()> {
+        for frame in frames {
             let slot = receipts
                 .reserve()
                 .await
                 .context("archive receipt collector stopped")?;
-            let frame = prefix.encode(partition_id, self.prev_epoch, &entry)?;
-            let receipt = handle.queue(prefix.epoch, frame).await?;
+            let receipt = handle.queue(epoch, frame.bytes).await?;
             slot.send(PendingReceipt {
-                after: LogPoint {
-                    position: self.queued,
-                    epoch: self.prev_epoch,
-                },
-                position: entry.position,
+                after: frame.after,
+                position: frame.point.position,
                 receipt,
             });
-            self.queued = entry.position;
-            self.prev_epoch = entry.epoch;
-            advanced = true;
+            self.queued = frame.point;
         }
-        Ok(advanced)
+        Ok(())
     }
 }

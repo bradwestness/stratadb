@@ -22,6 +22,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 #[path = "archive_upload/regressions.rs"]
 mod regressions;
+#[path = "archive_upload/staged.rs"]
+mod staged;
 
 const TICK: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(5);
