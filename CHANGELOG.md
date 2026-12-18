@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Immutable UTC-minute archive catalogs group segment receipts across retention classes. Catalog watermarks track contiguous archive-reader-verified positions and idle minutes emit no catalog object.
 - Archive takeover discovery checks ownership hints and reconciles shallow partition listing pages in batches of at most 64 heads, even while the owner ID has a live heartbeat. For stamped archive-backed heads, discovery and fenced takeover require a live heartbeat to match the head's owner incarnation. Discovery reports corrupt heads alongside other candidates.
 - A single-stream archive reader validates stored segment and fence identities, stops at the first missing slot or fence, and returns only runs authorized by the partition's activation history.
 - Durable boot incarnation reservations preserve uploader identity across liveness loss or repair and clock rollback. The first reservation scans partition heads and their retained history using shallow partition discovery.
