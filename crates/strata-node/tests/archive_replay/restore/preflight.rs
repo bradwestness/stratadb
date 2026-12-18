@@ -188,8 +188,8 @@ async fn check_acknowledgement_race(auto_shrink: bool) {
     assert_missing_watermark(store, &sealed).await;
 }
 
-pub(super) struct RecoveryEnv {
-    pub(super) store: MemoryObjectStore,
+pub(super) struct RecoveryEnv<S = MemoryObjectStore> {
+    pub(super) store: S,
     pub(super) log: MemoryLogDevice,
     clock: ManualClock,
     rng: Mutex<SmallRng>,
@@ -199,8 +199,14 @@ pub(super) struct RecoveryEnv {
 
 impl RecoveryEnv {
     pub(super) fn new() -> Self {
+        Self::with_store(MemoryObjectStore::default())
+    }
+}
+
+impl<S> RecoveryEnv<S> {
+    pub(super) fn with_store(store: S) -> Self {
         Self {
-            store: MemoryObjectStore::default(),
+            store,
             log: MemoryLogDevice::default(),
             clock: ManualClock::default(),
             rng: Mutex::new(SmallRng::seed_from_u64(43)),
@@ -210,8 +216,8 @@ impl RecoveryEnv {
     }
 }
 
-impl Env for RecoveryEnv {
-    type PrimaryStore = MemoryObjectStore;
+impl<S: ObjectStore + 'static> Env for RecoveryEnv<S> {
+    type PrimaryStore = S;
     type Log = MemoryLogDevice;
     type PeerTransport = NoopTransport;
     type EnvClock = ManualClock;

@@ -1,12 +1,96 @@
 //! Monotonic-clock peer liveness discovery and expiry tracking (`specs/protocol.md` §5.1).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
-use strata_substrate::{Clock, MonoTime, ObjectStore, StoreError, VersionToken};
+use serde::{Deserialize, Serialize};
+use strata_substrate::{
+    Clock, MonoTime, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken,
+};
 
-use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
+use super::error::{CoordError, MAX_COORD_JSON_BYTES, validate_segment_id};
 use super::liveness::{DEFAULT_LIVENESS_EXPIRY, LivenessRecord, liveness_path, liveness_prefix};
+use super::liveness_state::{self, LivenessState};
+
+pub(crate) enum BootRetirement {
+    Live,
+    Confirmed,
+    Pending(RetirementCas),
+}
+
+pub(crate) struct RetirementCas {
+    pub(super) intent: RetirementIntent,
+    state: LivenessState,
+}
+
+impl RetirementCas {
+    /// A conflict or ambiguous response can authorize sealing only through durable readback.
+    pub(crate) async fn confirm<S: ObjectStore>(mut self, store: &S) -> Result<bool, CoordError> {
+        let intent = self.intent;
+        let path = liveness_path(&intent.node_id)?;
+        match store
+            .put(&path, self.state.encode()?, intent.put_mode())
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {
+                intent.is_retired(store, &path).await
+            }
+            Err(StoreError::Indeterminate(message)) => {
+                if intent.is_retired(store, &path).await? {
+                    return Ok(true);
+                }
+                Err(CoordError::AmbiguousWrite(message))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct RetirementIntent {
+    node_id: String,
+    incarnation: NonZeroU64,
+    expected: Option<VersionToken>,
+}
+
+impl RetirementIntent {
+    fn put_mode(&self) -> PutMode {
+        self.expected
+            .clone()
+            .map_or(PutMode::Create, PutMode::Update)
+    }
+
+    async fn is_retired(
+        &self,
+        store: &impl ObjectStore,
+        path: &ObjectPath,
+    ) -> Result<bool, CoordError> {
+        Ok(liveness_state::read(store, &self.node_id, path)
+            .await?
+            .is_some_and(|(state, _)| state.supersedes(self.incarnation.get())))
+    }
+
+    /// A competing head writer can proceed once the retirement's exact CAS
+    /// precondition has been consumed by retirement, renewal, or cancellation.
+    /// An archive slot create requires a separate reservation on the head.
+    pub(super) async fn cancel(&self, store: &impl ObjectStore) -> Result<(), CoordError> {
+        let path = liveness_path(&self.node_id)?;
+        let state = match liveness_state::read(store, &self.node_id, &path).await? {
+            Some((state, token)) if self.expected.as_ref() == Some(&token) => Some(state),
+            None if self.expected.is_none() => None,
+            _ => return Ok(()),
+        };
+        let bytes = LivenessState::cancel_retirement(state, &self.node_id)?.encode()?;
+        match store.put(&path, bytes, self.put_mode()).await {
+            Ok(_) | Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => Ok(()),
+            // Leave the intent visible on uncertain outcomes. A retry rechecks
+            // the precondition even if the cancellation response was lost.
+            Err(err) => Err(err.into()),
+        }
+    }
+}
 
 /// Snapshot of a peer's observed liveness state tracked purely on the observer's monotonic clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,22 +215,15 @@ impl LivenessTracker {
                 seen.insert(node_id.to_owned());
                 continue;
             }
-            match store.get(&meta.path, Some(coord_read_range())).await {
-                Ok(obj) => match LivenessRecord::from_json_bytes(&obj.bytes) {
-                    Ok(record) if record.node_id == node_id => {
-                        let observed_at = clock.now();
+            match liveness_state::read(store, node_id, &meta.path).await {
+                Ok(Some((state, token))) => {
+                    self.observe_state(node_id, &state, token, clock.now());
+                    if state.heartbeat().is_some() {
                         seen.insert(node_id.to_owned());
-                        self.observe(record, obj.token, observed_at);
                     }
-                    Ok(_) | Err(CoordError::Codec(_)) => {
-                        self.mark_missing(node_id);
-                    }
-                    Err(err) => return Err(err),
-                },
-                Err(StoreError::NotFound(_)) => {
-                    self.mark_missing(node_id);
                 }
-                Err(err) => return Err(CoordError::Store(err)),
+                Ok(None) | Err(CoordError::Codec(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         self.peers.retain(|id, _| seen.contains(id));
@@ -174,23 +251,10 @@ impl LivenessTracker {
                 {
                     return Ok(!self.is_expired(node_id, check_time));
                 }
-                let obj = match store.get(&path, Some(coord_read_range())).await {
-                    Ok(obj) => obj,
-                    Err(StoreError::NotFound(_)) => {
-                        self.mark_missing(node_id);
-                        return Ok(false);
-                    }
-                    Err(err) => return Err(CoordError::Store(err)),
-                };
-                let record = LivenessRecord::from_json_bytes(&obj.bytes)?;
-                if record.node_id != node_id {
-                    return Err(CoordError::Codec(format!(
-                        "liveness record node_id {:?} does not match path {node_id:?}",
-                        record.node_id
-                    )));
+                match liveness_state::read(store, node_id, &path).await? {
+                    Some((state, token)) => self.observe_state(node_id, &state, token, clock.now()),
+                    None => self.mark_missing(node_id),
                 }
-                let observed_at = clock.now();
-                self.observe(record, obj.token, observed_at);
                 Ok(!self.is_expired(node_id, check_time))
             }
             Err(StoreError::NotFound(_)) => {
@@ -212,5 +276,66 @@ impl LivenessTracker {
             return Ok(None);
         }
         Ok(self.peer(node_id).map(|peer| peer.record.incarnation))
+    }
+
+    fn observe_state(
+        &mut self,
+        node_id: &str,
+        state: &LivenessState,
+        token: VersionToken,
+        now: MonoTime,
+    ) {
+        if let Some(heartbeat) = state.heartbeat() {
+            if self
+                .peer(node_id)
+                .is_some_and(|peer| state.supersedes(peer.record.incarnation))
+            {
+                self.mark_missing(node_id);
+            }
+            self.observe(heartbeat.record.clone(), token, now);
+        } else {
+            self.mark_missing(node_id);
+        }
+    }
+
+    /// Observes the exact object version that a retirement CAS would replace.
+    pub(crate) async fn prepare_retirement<S: ObjectStore, C: Clock>(
+        &mut self,
+        store: &S,
+        node_id: &str,
+        incarnation: u64,
+        clock: &C,
+    ) -> Result<BootRetirement, CoordError> {
+        let path = liveness_path(node_id)?;
+        let current = liveness_state::read(store, node_id, &path).await?;
+        let (state, expected) = if let Some((state, token)) = current {
+            let now = clock.now();
+            self.observe_state(node_id, &state, token.clone(), now);
+            if state
+                .heartbeat()
+                .is_some_and(|heartbeat| heartbeat.record.incarnation == incarnation)
+                && (!self.is_expired(node_id, now)
+                    || self.peer(node_id).is_none_or(|peer| peer.token != token))
+            {
+                return Ok(BootRetirement::Live);
+            }
+            if state.supersedes(incarnation) {
+                return Ok(BootRetirement::Confirmed);
+            }
+            (Some(state), Some(token))
+        } else {
+            self.mark_missing(node_id);
+            (None, None)
+        };
+        let incarnation = NonZeroU64::new(incarnation)
+            .ok_or_else(|| CoordError::Codec("zero liveness retirement incarnation".into()))?;
+        Ok(BootRetirement::Pending(RetirementCas {
+            intent: RetirementIntent {
+                node_id: node_id.to_owned(),
+                incarnation,
+                expected,
+            },
+            state: LivenessState::retire(state, node_id, incarnation.get()),
+        }))
     }
 }

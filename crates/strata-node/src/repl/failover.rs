@@ -4,10 +4,12 @@ use std::ops::AsyncFnOnce;
 use std::sync::Arc;
 use std::time::Duration;
 
-use strata_substrate::{Env, LogPoint, LogPosition, ObjectPath, ObjectStore, VersionToken};
+use strata_substrate::{Clock, Env, LogPoint, LogPosition, ObjectPath, ObjectStore, VersionToken};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot, previous_activation};
-use crate::coord::takeover::{ComputedArchiveFence, PrecheckFence, attempt_takeover_inner};
+use crate::coord::takeover::{
+    ComputedArchiveFence, PrecheckFence, attempt_takeover_inner, record_if_store_outage,
+};
 use crate::coord::{
     ArchiveFenceRef, CoordError, LivenessTracker, OwnerHistoryEntry, PartitionHead, StormGuard,
     TakeoverOutcome, TierProfile,
@@ -15,7 +17,7 @@ use crate::coord::{
 
 use super::degraded::{DegradedHistory, parse_degraded_segment_path};
 use super::error::ReplError;
-use super::fenced_restore::{FencedRecoverySource, FencedRestoreError};
+use super::fenced_restore::{FencedRecoverySource, FencedRestoreError, verify_claim_coverage};
 use super::owner::PartitionOwner;
 use super::replica::ReplicaState;
 
@@ -110,14 +112,20 @@ pub async fn takeover_and_activate<E: Env>(
     local_replica: Arc<ReplicaState>,
 ) -> Result<FailoverOutcome, ReplError> {
     validate_partition(partition_id, &local_replica)?;
-    let outcome = claim_for_activation(
+    let outcome = attempt_takeover_inner(
         env,
         self_node_id,
         partition_id,
         tracker,
         storm_guard,
         base_stagger,
-        None,
+        PrecheckFence::Deferred,
+        async |_| true,
+        async |head, guard| {
+            compute_takeover_fence(env.primary_store(), &head)
+                .await
+                .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))
+        },
     )
     .await?;
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
@@ -153,45 +161,32 @@ impl<'a, S> FencedTakeoverPlan<'a, S> {
     }
 }
 
-impl<S> FencedTakeoverPlan<'_, S> {
-    pub(super) async fn archive_fence(
-        &self,
-        store: &impl ObjectStore,
-        head: &PartitionHead,
-    ) -> Result<ArchiveFenceRef, CoordError> {
-        if !head.degraded || head.tier_profile != TierProfile::Full || head.prev_quorum.is_some() {
-            return Err(CoordError::InvalidTransition(
-                "sealed recovery requires a degraded full-profile claim with no pending prior quorum".into(),
-            ));
-        }
-        let previous = sealed_predecessor(store, head).await?;
-        let Some(last) = self.sources.last() else {
-            return Err(CoordError::InvalidTransition(
-                "missing sealed recovery streams".into(),
-            ));
-        };
-        if previous.node_id != last.incarnation.node_id
-            || previous.node_epoch != last.incarnation.node_epoch
-            || head.retention_class != last.retention_class
-            || last.through.is_some()
-        {
-            return Err(CoordError::InvalidTransition(
-                "sealed recovery plan requires the last stream of the activated A5 owner".into(),
-            ));
-        }
-        // An acknowledgement updates the exact head token used for the claim.
-        // A standalone legacy PUT cannot raise the acknowledged floor.
-        let next_seq = previous
-            .last_position
-            .and_then(|position| position.0.checked_add(1))
-            .ok_or_else(|| {
-                CoordError::InvalidTransition("missing or overflowing A5 watermark".into())
-            })?;
-        Ok(ArchiveFenceRef {
+async fn sealed_claim_fence(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+) -> Result<(ArchiveFenceRef, OwnerHistoryEntry), CoordError> {
+    if !head.degraded || head.tier_profile != TierProfile::Full || head.prev_quorum.is_some() {
+        return Err(CoordError::InvalidTransition(
+            "sealed recovery requires a degraded full-profile claim with no pending prior quorum"
+                .into(),
+        ));
+    }
+    let previous = sealed_predecessor(store, head).await?;
+    // An acknowledgement updates the exact head token used for the claim.
+    // A standalone legacy PUT cannot raise the acknowledged floor.
+    let next_seq = previous
+        .last_position
+        .and_then(|position| position.0.checked_add(1))
+        .ok_or_else(|| {
+            CoordError::InvalidTransition("missing or overflowing A5 watermark".into())
+        })?;
+    Ok((
+        ArchiveFenceRef {
             survivor_node: head.owner.clone(),
             next_seq,
-        })
-    }
+        },
+        previous,
+    ))
 }
 
 async fn sealed_predecessor(
@@ -214,7 +209,8 @@ async fn sealed_predecessor(
 /// recovery on this node. This path requires a boot-stamped environment and a proven
 /// degraded activation. The legacy A5 archive remains the successor's synchronous write path.
 ///
-/// A failed restore leaves the claim unactivated. The same incarnation can retry with a
+/// The sealed prefix must cover the pinned A5 watermark before claiming ownership.
+/// A failed restore after claiming leaves the claim unactivated. The same incarnation can retry with a
 /// corrected plan. An eligible replacement can supersede the unactivated claim once its
 /// incarnation is no longer live. Use this entry point only when all eligible nodes support
 /// sealed claims and abandonment in checkpointed owner history. An activated owner with
@@ -239,28 +235,52 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
     if recovery.snapshot.head().partition_id != partition_id {
         return Err(FencedReplayError::HeadChanged.into());
     }
-    let outcome = claim_for_activation(
+    let mut verified_prefix = None;
+    let outcome = attempt_takeover_inner(
         env,
         self_node_id,
         partition_id,
         tracker,
         storm_guard,
         base_stagger,
-        Some(&recovery),
+        PrecheckFence::Sealed(recovery.snapshot.token()),
+        async |epoch| {
+            recovery
+                .local_replica
+                .has_intact_barrier_for_epoch(epoch)
+                .await
+        },
+        async |head, guard| {
+            let (fence, previous) = sealed_claim_fence(env.primary_store(), &head)
+                .await
+                .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))?;
+            verified_prefix = Some(
+                verify_claim_coverage(
+                    recovery.snapshot,
+                    recovery.sources,
+                    &recovery.local_replica,
+                    recovery.anchor,
+                    &previous,
+                )
+                .await
+                .inspect_err(|err| {
+                    if err.is_store_outage() {
+                        guard.record_store_failure(env.clock().now());
+                    }
+                })?,
+            );
+            Ok::<_, FencedRestoreError>(ComputedArchiveFence::Fence(Some(fence)))
+        },
     )
-    .await
-    .map_err(|err| match err {
-        ReplError::Coord(CoordError::SealedPlanHeadChanged) => {
-            FencedReplayError::HeadChanged.into()
-        }
-        other => FencedRestoreError::from(other),
-    })?;
+    .await?;
     let local_replica = Arc::clone(&recovery.local_replica);
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
         if owner.head().activated {
             return Ok(owner.recover_and_activate(env).await?);
         }
-        owner.activate_from_sealed_archive(env, &recovery).await
+        owner
+            .activate_from_sealed_archive(env, &recovery, verified_prefix)
+            .await
     })
     .await
 }
@@ -275,47 +295,17 @@ fn validate_partition(partition_id: &str, local_replica: &ReplicaState) -> Resul
     Ok(())
 }
 
-async fn claim_for_activation<E: Env>(
-    env: &E,
-    self_node_id: &str,
-    partition_id: &str,
-    tracker: &mut LivenessTracker,
-    storm_guard: &mut StormGuard,
-    base_stagger: Duration,
-    sealed: Option<&FencedTakeoverPlan<'_, E::PrimaryStore>>,
-) -> Result<TakeoverOutcome, ReplError> {
-    let store = env.primary_store();
-    Ok(attempt_takeover_inner(
-        env,
-        self_node_id,
-        partition_id,
-        tracker,
-        storm_guard,
-        base_stagger,
-        sealed.map_or(PrecheckFence::Deferred, |plan| {
-            PrecheckFence::Sealed(plan.snapshot.token())
-        }),
-        async |epoch| {
-            if let Some(plan) = sealed {
-                return plan.local_replica.has_intact_barrier_for_epoch(epoch).await;
-            }
-            true
-        },
-        |head| async move {
-            if let Some(plan) = sealed {
-                let fence = plan.archive_fence(store, &head).await?;
-                return Ok(ComputedArchiveFence::Fence(Some(fence)));
-            }
-            match compute_archive_fence(store, &head).await {
-                Ok(fence) => Ok(ComputedArchiveFence::Fence(fence)),
-                Err(ReplError::Fenced { .. }) => Ok(ComputedArchiveFence::Superseded),
-                Err(ReplError::Store(err)) => Err(CoordError::Store(err)),
-                Err(ReplError::Coord(err)) => Err(err),
-                Err(err) => Err(CoordError::Codec(err.to_string())),
-            }
-        },
-    )
-    .await?)
+async fn compute_takeover_fence(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+) -> Result<ComputedArchiveFence, CoordError> {
+    match compute_archive_fence(store, head).await {
+        Ok(fence) => Ok(ComputedArchiveFence::Fence(fence)),
+        Err(ReplError::Fenced { .. }) => Ok(ComputedArchiveFence::Superseded),
+        Err(ReplError::Store(err)) => Err(CoordError::Store(err)),
+        Err(ReplError::Coord(err)) => Err(err),
+        Err(err) => Err(CoordError::Codec(err.to_string())),
+    }
 }
 
 async fn finish_failover<R: From<ReplError>>(

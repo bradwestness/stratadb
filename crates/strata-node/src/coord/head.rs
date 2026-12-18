@@ -98,7 +98,12 @@ pub struct PartitionHead {
     pub generation: u64,
     pub epoch: Epoch,
     /// Strictly monotonic per-CAS write revision (`head_version`) so bytes always change (`OS3`).
-    #[serde(alias = "head_version", alias = "checkpoint_revision")]
+    #[serde(
+        alias = "head_version",
+        alias = "checkpoint_revision",
+        alias = "retirement_revision",
+        alias = "retirement_checkpoint_revision"
+    )]
     pub revision: u64,
     /// Deterministic write nonce used to resolve `StoreError::Indeterminate` CAS outcomes.
     pub write_nonce: u64,
@@ -151,6 +156,7 @@ pub struct PartitionHead {
 
 #[derive(Deserialize)]
 struct CheckpointWireFields {
+    #[serde(alias = "retirement_checkpoint_revision")]
     checkpoint_revision: Option<u64>,
     history_checkpoint_crc32c: Option<u32>,
 }

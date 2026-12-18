@@ -15,6 +15,30 @@ use super::{FencedRestoreError, VerifiedPrefix};
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
+pub(super) enum UploadCheck<'a> {
+    BeforeClaim,
+    Restore,
+    Activate(&'a LogEntry),
+}
+
+impl UploadCheck<'_> {
+    fn predecessor_end(
+        &self,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+        end: LogPosition,
+        tip: LogPosition,
+    ) -> LogPosition {
+        if matches!(self, Self::Restore) && !snapshot.head().sealed_recovery_required {
+            return end;
+        }
+        end.min(tip)
+    }
+
+    fn abandons_head(&self, snapshot: &TakeoverSnapshot<'_, impl ObjectStore>) -> bool {
+        matches!(self, Self::BeforeClaim) && !snapshot.head().activated
+    }
+}
+
 /// Checks surviving uploads against the verified anchor and replay suffix.
 /// Use ordinary recovery's history bounds for retired uploads. A successor
 /// barrier can commit records beyond the uploading owner's own watermark.
@@ -24,23 +48,24 @@ pub(super) async fn verify_replay_uploads<S: ObjectStore>(
     activation_epoch: Epoch,
     prefix: &VerifiedPrefix,
     local: &ReplicaState,
-    barrier: Option<&LogEntry>,
+    check: UploadCheck<'_>,
 ) -> Result<(), FencedRestoreError> {
     let mut history = DegradedHistory::default();
     visit_uploads(snapshot, async |upload| {
         let through = match upload.epoch.cmp(&activation_epoch) {
-            // The pinned watermark was checked before this scan. A predecessor
-            // PUT alone cannot acknowledge a write after the claim CAS.
-            Ordering::Equal if barrier.is_some() || snapshot.head().sealed_recovery_required => {
-                Some(upload.end.min(prefix.through.position))
+            // The pinned watermark guarantees the acknowledged tail is within
+            // the prefix. A predecessor PUT can extend beyond that boundary.
+            Ordering::Equal => {
+                Some(check.predecessor_end(snapshot, upload.end, prefix.through.position))
             }
-            Ordering::Equal => Some(upload.end),
             Ordering::Less => history
                 .retained_end(snapshot.store(), snapshot.head(), upload.epoch, upload.end)
                 .await
                 .map_err(ReplError::from)?,
             Ordering::Greater => {
-                if let Some(barrier) = barrier.filter(|barrier| upload.epoch == barrier.epoch) {
+                if let UploadCheck::Activate(barrier) = check
+                    && upload.epoch == barrier.epoch
+                {
                     return verify_claim_upload(
                         snapshot,
                         upload,
@@ -54,7 +79,9 @@ pub(super) async fn verify_replay_uploads<S: ObjectStore>(
                     )
                     .await;
                 }
-                if upload.epoch >= snapshot.head().epoch {
+                if upload.epoch > snapshot.head().epoch
+                    || (upload.epoch == snapshot.head().epoch && !check.abandons_head(snapshot))
+                {
                     return Err(FencedRestoreError::LaterDegradedUpload(upload.epoch));
                 }
                 // Pinned history proves the intervening claims abandoned.
@@ -160,9 +187,6 @@ async fn visit_uploads<S: ObjectStore>(
     let prefix_slash = format!("{prefix}/");
     let mut continuation = None;
     loop {
-        // The pinned, unactivated head has already fenced acknowledgements by
-        // the old owner. A5 puts precede its final authority check, so any upload
-        // it could acknowledge predates this scan.
         let page = snapshot
             .store()
             .list_child_objects_page(&prefix, continuation.as_deref(), PAGE_SIZE)

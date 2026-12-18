@@ -4,9 +4,24 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use strata_substrate::MonoTime;
+use strata_substrate::{MonoTime, StoreError};
 
 use super::error::CoordError;
+
+pub(crate) const fn is_coord_outage(err: &CoordError) -> bool {
+    match err {
+        CoordError::Store(err) => is_store_outage(err),
+        CoordError::AmbiguousWrite(_) => true,
+        _ => false,
+    }
+}
+
+pub(crate) const fn is_store_outage(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Unavailable(_) | StoreError::Indeterminate(_)
+    )
+}
 
 /// Configuration for [`StormGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,6 +10,7 @@ use super::{
     ArchiveError, ArchivePartition, CatalogError, NodeCatalog, Segment, SegmentFence,
     SegmentHeader, SegmentRun, segment_path_in,
 };
+use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
 };
@@ -28,6 +29,16 @@ pub enum ArchiveReadError {
     /// A frame contradicts the recorded activation of its upload epoch.
     #[error("archive frame at position {} conflicts with the upload epoch's activation barrier", .0.0)]
     ActivationConflict(LogPosition),
+}
+
+impl ArchiveReadError {
+    pub(crate) const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Store(err) => is_store_outage(err),
+            Self::Coordination(err) => is_coord_outage(err),
+            _ => false,
+        }
+    }
 }
 
 /// A single stored segment in the contiguous prefix, filtered to trusted runs of the requested partition.

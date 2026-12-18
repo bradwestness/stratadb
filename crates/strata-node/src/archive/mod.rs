@@ -4,6 +4,7 @@ mod catalog;
 mod catalog_discovery;
 mod catalog_store;
 mod fence;
+mod fence_slot;
 mod fenced_replay;
 mod history;
 mod incarnations;
@@ -26,6 +27,7 @@ pub use catalog::{
 pub use catalog_discovery::{CatalogDiscovery, CatalogDiscoveryStep};
 pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
 pub use fence::SegmentFence;
+pub(crate) use fence_slot::StreamFenceIntent;
 pub use fenced_replay::{FencedReplay, FencedReplayError, FencedReplayStep, TakeoverSnapshot};
 pub(crate) use incarnations::previous_activation;
 pub use incarnations::{ArchiveIncarnation, prior_archive_incarnations};

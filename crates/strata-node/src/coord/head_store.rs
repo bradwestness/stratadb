@@ -9,6 +9,7 @@ use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, Vers
 
 use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
 use super::head::{ArchiveFenceRef, PartitionHead, archive_fence_path, head_path};
+use super::head_retirement::HeadRecord;
 use super::owner_history::checkpoint_evicted_history;
 
 /// Result of a conditional CAS update on a partition head record.
@@ -59,6 +60,15 @@ pub async fn load_head<S: ObjectStore>(
     store: &S,
     partition_id: &str,
 ) -> Result<(PartitionHead, VersionToken), CoordError> {
+    let record = load_head_record(store, partition_id).await?;
+    let token = record.token().clone();
+    Ok((record.head, token))
+}
+
+pub(super) async fn load_head_record<S: ObjectStore>(
+    store: &S,
+    partition_id: &str,
+) -> Result<HeadRecord, CoordError> {
     let path = head_path(partition_id)?;
     let obj = store
         .get(&path, Some(coord_read_range()))
@@ -67,14 +77,14 @@ pub async fn load_head<S: ObjectStore>(
             StoreError::NotFound(_) => CoordError::HeadNotFound(partition_id.to_owned()),
             other => CoordError::Store(other),
         })?;
-    let head = PartitionHead::from_json_bytes(&obj.bytes)?;
-    if head.partition_id != partition_id {
+    let record = HeadRecord::decode(obj)?;
+    if record.head.partition_id != partition_id {
         return Err(CoordError::Codec(format!(
             "head partition_id {:?} does not match path {partition_id:?}",
-            head.partition_id
+            record.head.partition_id
         )));
     }
-    Ok((head, obj.token))
+    Ok(record)
 }
 
 /// Conditionally updates a partition head record (`OS2`/`OS3`), resolving `Precondition`
@@ -97,20 +107,21 @@ pub(super) async fn prepare_head_update<S: ObjectStore>(
     next: &PartitionHead,
 ) -> Result<ControlFlow<HeadCasOutcome, PreparedHeadUpdate>, CoordError> {
     next.validate()?;
-    let (current, token) = load_head(store, &next.partition_id).await?;
+    let record = load_head_record(store, &next.partition_id).await?;
+    let token = record.token().clone();
     if token != *expected_token {
         return Ok(ControlFlow::Break(HeadCasOutcome::Conflict {
-            current,
+            current: record.head,
             token,
         }));
     }
-    validate_head_transition(&current, next)?;
-    let next = checkpoint_evicted_history(store, &current, next).await?;
+    validate_head_transition(&record.head, next)?;
+    let next = checkpoint_evicted_history(store, &record.head, next).await?;
     Ok(ControlFlow::Continue(PreparedHeadUpdate {
         path: head_path(&next.partition_id)?,
         body: next.to_json_bytes()?,
         next: next.into_owned(),
-        token,
+        base: record,
     }))
 }
 
@@ -215,7 +226,7 @@ pub(super) struct PreparedHeadUpdate {
     path: ObjectPath,
     body: Bytes,
     next: PartitionHead,
-    token: VersionToken,
+    base: HeadRecord,
 }
 
 impl PreparedHeadUpdate {
@@ -227,10 +238,12 @@ impl PreparedHeadUpdate {
             path,
             body,
             next,
-            token: expected_token,
+            base,
         } = self;
+        base.before_update(store, &next).await?;
+        let expected_token = base.token().clone();
         match store
-            .put(&path, body, PutMode::Update(expected_token.clone()))
+            .put(&path, body, PutMode::Update(base.physical_token))
             .await
         {
             Ok(stored) => Ok(HeadCasOutcome::Committed {

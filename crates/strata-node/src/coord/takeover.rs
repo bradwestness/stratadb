@@ -3,23 +3,18 @@
 //! and storm-guard protection.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
 use rand::RngCore;
-use strata_substrate::{
-    Clock, Env, Epoch, LogDevice, ObjectStore, ReplicaMeta, StoreError, VersionToken,
-};
+use strata_substrate::{Clock, Env, Epoch, LogDevice, ObjectStore, ReplicaMeta, VersionToken};
 
 use super::error::{CoordError, validate_segment_id};
-use super::head::{
-    ArchiveFenceRef, HeadCasOutcome, PartitionHead, load_head, validate_takeover_fence,
-};
+use super::head::{ArchiveFenceRef, HeadCasOutcome, PartitionHead, load_head};
 pub use super::head_store::place_archive_fence;
 use super::head_store::prepare_head_update;
 use super::liveness::{LivenessRecord, LivenessTracker};
-use super::storm_guard::StormGuard;
+use super::storm_guard::{StormGuard, is_coord_outage};
 
 mod policy;
 
@@ -195,7 +190,7 @@ pub async fn attempt_takeover<E: Env>(
         base_stagger,
         precheck_fence,
         async |_| true,
-        move |_head| async move { Ok(ComputedArchiveFence::Fence(archive_fence)) },
+        async move |_, _| Ok(ComputedArchiveFence::Fence(archive_fence)),
     )
     .await
 }
@@ -204,7 +199,7 @@ pub async fn attempt_takeover<E: Env>(
 /// computing any required `A6` archive fence from the reloaded post-stagger head immediately
 /// before committing the successor head and placing its fence.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn attempt_takeover_inner<E, F, Fut>(
+pub(crate) async fn attempt_takeover_inner<E, R>(
     env: &E,
     self_node_id: &str,
     partition_id: &str,
@@ -213,12 +208,11 @@ pub(crate) async fn attempt_takeover_inner<E, F, Fut>(
     base_stagger: Duration,
     precheck_fence: PrecheckFence<'_>,
     intact_barrier: impl AsyncFn(Epoch) -> bool,
-    compute_fence: F,
-) -> Result<TakeoverOutcome, CoordError>
+    compute_fence: impl AsyncFnOnce(PartitionHead, &mut StormGuard) -> Result<ComputedArchiveFence, R>,
+) -> Result<TakeoverOutcome, R>
 where
     E: Env,
-    F: FnOnce(PartitionHead) -> Fut,
-    Fut: Future<Output = Result<ComputedArchiveFence, CoordError>>,
+    R: From<CoordError>,
 {
     validate_segment_id(self_node_id)?;
     validate_segment_id(partition_id)?;
@@ -233,25 +227,21 @@ where
             .can_resume(head, self_node_id, boot, &intact_barrier)
             .await
     };
-    storm_guard.check_allowed(clock.now())?;
-
     let (initial_head, initial_token) =
-        load_head_guarded(store, partition_id, storm_guard, clock).await?;
-    precheck_fence.verify_head(&initial_head, &initial_token)?;
+        load_takeover_head(store, partition_id, storm_guard, clock, &precheck_fence).await?;
     if can_resume(&initial_head).await {
-        return resume_takeover(store, initial_head, initial_token, storm_guard, clock).await;
+        return resume_takeover(store, initial_head, initial_token, storm_guard, clock)
+            .await
+            .map_err(R::from);
     }
-    if let PrecheckFence::Static(ref static_fence) = precheck_fence {
-        validate_takeover_fence(&initial_head, static_fence.as_ref())?;
-    }
+    precheck_fence.validate_initial_fence(&initial_head)?;
 
     ensure_owner_expired(store, &initial_head, tracker, storm_guard, clock).await?;
 
     wait_for_preference(clock, tracker, &initial_head, self_node_id, base_stagger).await;
 
-    storm_guard.check_allowed(clock.now())?;
-    let (head, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
-    precheck_fence.verify_head(&head, &token)?;
+    let (head, token) =
+        load_takeover_head(store, partition_id, storm_guard, clock, &precheck_fence).await?;
     let resumable = can_resume(&head).await;
     let (head, token) = match check_owner_or_epoch_advanced(
         head,
@@ -266,9 +256,9 @@ where
     };
     ensure_owner_expired(store, &head, tracker, storm_guard, clock).await?;
 
-    let archive_fence = match compute_fence(head.clone()).await {
-        Ok(ComputedArchiveFence::Fence(fence)) => fence,
-        Ok(ComputedArchiveFence::Superseded) => {
+    let archive_fence = match compute_fence(head.clone(), storm_guard).await? {
+        ComputedArchiveFence::Fence(fence) => fence,
+        ComputedArchiveFence::Superseded => {
             return resolve_superseded_head(
                 store,
                 can_resume,
@@ -277,13 +267,13 @@ where
                 storm_guard,
                 clock,
             )
-            .await;
-        }
-        Err(err) => {
-            record_if_store_outage(&err, storm_guard, clock);
-            return Err(err);
+            .await
+            .map_err(R::from);
         }
     };
+    if precheck_fence.sealed() {
+        ensure_owner_expired(store, &head, tracker, storm_guard, clock).await?;
+    }
 
     let write_nonce = env.with_rng(RngCore::next_u64);
     let proposed =
@@ -296,6 +286,7 @@ where
         &precheck_fence,
     ))
     .await
+    .map_err(R::from)
 }
 
 async fn publish_claim<E: Env>(
@@ -446,6 +437,19 @@ async fn load_head_guarded<S: ObjectStore, C: Clock>(
     })
 }
 
+async fn load_takeover_head<S: ObjectStore, C: Clock>(
+    store: &S,
+    partition_id: &str,
+    storm_guard: &mut StormGuard,
+    clock: &C,
+    policy: &PrecheckFence<'_>,
+) -> Result<(PartitionHead, VersionToken), CoordError> {
+    storm_guard.check_allowed(clock.now())?;
+    let (head, token) = load_head_guarded(store, partition_id, storm_guard, clock).await?;
+    policy.verify_head(&head, &token)?;
+    Ok((head, token))
+}
+
 async fn ensure_owner_expired<S: ObjectStore, C: Clock>(
     store: &S,
     head: &PartitionHead,
@@ -471,12 +475,12 @@ async fn ensure_owner_expired<S: ObjectStore, C: Clock>(
     }
 }
 
-fn record_if_store_outage<C: Clock>(err: &CoordError, storm_guard: &mut StormGuard, clock: &C) {
-    if matches!(
-        err,
-        CoordError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
-            | CoordError::AmbiguousWrite(_)
-    ) {
+pub(crate) fn record_if_store_outage<C: Clock>(
+    err: &CoordError,
+    storm_guard: &mut StormGuard,
+    clock: &C,
+) {
+    if is_coord_outage(err) {
         storm_guard.record_store_failure(clock.now());
     }
 }

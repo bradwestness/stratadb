@@ -24,7 +24,6 @@ complexity	crates/strata-keys/src/codec.rs	decode_element	22
 complexity	crates/strata-keys/src/codec.rs	encode_element	21
 complexity	crates/strata-keys/src/pattern.rs	plan_pattern	18
 complexity	crates/strata-node/src/coord/head.rs	PartitionHead::validate_membership	25
-complexity	crates/strata-node/src/coord/takeover.rs	attempt_takeover_inner	18
 complexity	crates/strata-node/src/doc/record.rs	decode_mutation	18
 complexity	crates/strata-node/src/doc/validate.rs	validate_batch_request	16
 complexity	crates/strata-node/src/doc/validate.rs	validate_patch_op	19
