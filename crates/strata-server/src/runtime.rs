@@ -126,6 +126,9 @@ impl RunningNode {
             replica,
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
+        if cfg.network.staged_a5 {
+            ctx.staged_a5 = takeover.as_ref().map(TakeoverPolicy::streams).cloned();
+        }
         let ctx = Arc::new(ctx);
 
         let liveness_task =
@@ -332,6 +335,7 @@ pub(crate) async fn install_owner_store(
     owner: PartitionOwner,
     group_depth: Option<usize>,
 ) -> Result<()> {
+    archive_runtime::validate_staged_scope(ctx, owner.head())?;
     let doc_cfg = DocStoreConfig {
         group_depth,
         ..DocStoreConfig::default()
@@ -339,11 +343,18 @@ pub(crate) async fn install_owner_store(
     let store = PartitionDocumentStore::open_and_activate(owner, ctx.env.as_ref(), doc_cfg)
         .await
         .context("activate owner partition document store")?;
+    let (store, source) = if ctx.staged_a5.is_some() {
+        let (store, source) = Box::pin(archive_runtime::ArchiveSource::staged(ctx, store)).await?;
+        (store, Some(source))
+    } else {
+        let source = archive_runtime::ArchiveSource::new(&store);
+        (store, source)
+    };
     if ctx.require_degraded_archive {
         ctx.archive_durability
             .record_recovered_a5(store.owner().head(), store.last_mutation_position());
     }
-    ctx.set_owner_store(store).await;
+    ctx.install_owner_store(store, source).await;
     Ok(())
 }
 

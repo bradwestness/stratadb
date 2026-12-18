@@ -31,9 +31,23 @@ use crate::runtime::install_owner_store;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct TakeoverPolicy {
+    streams: ProtectedStreams,
+    historical: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProtectedStreams {
     generation: NonZeroU64,
     classes: BTreeSet<RetentionClass>,
-    historical: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+}
+
+impl ProtectedStreams {
+    pub(crate) fn includes(&self, head: &PartitionHead) -> bool {
+        head.generation == self.generation.get()
+            && head.state == PartitionState::Active
+            && head.tier_profile == TierProfile::Full
+            && self.classes.contains(&head.retention_class)
+    }
 }
 
 impl TryFrom<&ProtectedArchiveConfig> for TakeoverPolicy {
@@ -66,8 +80,10 @@ impl TryFrom<&ProtectedArchiveConfig> for TakeoverPolicy {
             );
         }
         Ok(Self {
-            generation: config.generation,
-            classes: config.retention_classes.clone(),
+            streams: ProtectedStreams {
+                generation: config.generation,
+                classes: config.retention_classes.clone(),
+            },
             historical,
         })
     }
@@ -76,6 +92,10 @@ impl TryFrom<&ProtectedArchiveConfig> for TakeoverPolicy {
 impl TakeoverPolicy {
     pub(crate) fn configured(config: &ServerConfig) -> Result<Option<Self>> {
         let Some(protected) = &config.network.protected_archive else {
+            ensure!(
+                !config.network.staged_a5,
+                "network.staged_a5 requires network.protected_archive"
+            );
             return Ok(None);
         };
         ensure!(
@@ -83,6 +103,10 @@ impl TakeoverPolicy {
             "network.protected_archive requires the full storage profile"
         );
         Ok(Some(Self::try_from(protected)?))
+    }
+
+    pub(crate) fn streams(&self) -> &ProtectedStreams {
+        &self.streams
     }
 
     pub(crate) async fn recovers_on_startup(
@@ -121,12 +145,7 @@ impl TakeoverPolicy {
     }
 
     fn allows_head(&self, head: &PartitionHead) -> bool {
-        head.generation == self.generation.get()
-            && head.state == PartitionState::Active
-            && head.tier_profile == TierProfile::Full
-            && head.degraded
-            && head.prev_quorum.is_none()
-            && self.classes.contains(&head.retention_class)
+        self.streams.includes(head) && head.degraded && head.prev_quorum.is_none()
     }
 }
 
@@ -202,7 +221,7 @@ async fn install_recovered_owner(
     tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown) => true,
-        installed = install_owner_store(ctx, owner, group_depth) => {
+        installed = Box::pin(install_owner_store(ctx, owner, group_depth)) => {
             if let Err(err) = installed {
                 tracing::warn!(%err, partition = %ctx.partition_id, "recovered owner store could not open");
                 return false;
@@ -359,7 +378,7 @@ impl RecoveryWorker {
             &mut self.guard,
             request,
             |_, class| {
-                if self.policy.classes.contains(&class) {
+                if self.policy.streams.classes.contains(&class) {
                     FenceRetention::Protected(store)
                 } else {
                     FenceRetention::Unverified

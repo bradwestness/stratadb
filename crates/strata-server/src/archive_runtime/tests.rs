@@ -13,6 +13,43 @@ use crate::{RunningNode, dev_config};
 
 mod uploader_lifecycle;
 
+#[tokio::test]
+async fn replacement_receipts_rewind_the_live_slot_index_to_their_predecessor() {
+    use strata_node::coord::RetentionClass;
+    use strata_substrate::Epoch;
+
+    let ctx = test_context();
+    let reporter = ctx.archive_durability.reporter();
+    let stream = Arc::new(slot::SlotStream {
+        generation: 1,
+        retention_class: RetentionClass::Standard,
+        incarnation: ArchiveIncarnation {
+            node_id: ctx.node_id.clone(),
+            node_epoch: 4,
+        },
+    });
+    let old = NonZeroU64::MIN;
+    let replacement = NonZeroU64::new(2).unwrap();
+    reporter.land(&stream, old, LogPoint::default(), LogPosition(3));
+    let after = LogPoint {
+        epoch: Epoch(1),
+        position: LogPosition(1),
+    };
+    reporter.land(&stream, replacement, after, LogPosition(2));
+
+    let original = ctx.archive_durability.test_slot(LogPosition(1)).unwrap();
+    assert_eq!(original.sequence, old);
+    assert_eq!(original.through, after.position);
+    assert_eq!(
+        ctx.archive_durability
+            .test_slot(LogPosition(2))
+            .unwrap()
+            .sequence,
+        replacement
+    );
+    assert!(ctx.archive_durability.test_slot(LogPosition(3)).is_none());
+}
+
 fn journal_queue(handle: UploadHandle) -> (JournalUploadQueue, JournalReceiptCollector) {
     JournalUploadQueue::new(
         handle,
@@ -117,21 +154,19 @@ async fn first_flush_spans_multiple_journal_pages_while_owner_mutex_is_held() {
         SegmentUploader::new_for_partition(Arc::clone(&env), config.clone(), ArchivePartition::P0)
             .unwrap();
     let worker = tokio::spawn(uploader.run());
-    let (mut queue, mut pending) = journal_queue(handle);
+    let (queue, mut pending) = journal_queue(handle);
+    let queue = Mutex::new(queue);
     let timeout = Duration::from_secs(5);
     let owner = node.context().owner_store().await.unwrap();
     // A subsequent mutation can keep the store locked across peer I/O.
     let locked = owner.lock().await;
     let applied = locked.subscribe_archive_prefix();
-    tokio::time::timeout(
-        timeout,
-        queue_committed(node.context(), &mut queue, &applied),
-    )
-    .await
-    .expect("queue all available journal pages before the first flush")
-    .unwrap();
+    tokio::time::timeout(timeout, queue_committed(node.context(), &queue, &applied))
+        .await
+        .expect("queue all available journal pages before the first flush")
+        .unwrap();
     assert_eq!(
-        queue.queued().position,
+        queue.lock().await.queued().position,
         LogPosition(u64::try_from(writes + 1).unwrap())
     );
 

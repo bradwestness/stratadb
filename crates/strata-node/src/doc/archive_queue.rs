@@ -7,7 +7,7 @@ use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
-use super::{ArchiveJournal, ArchiveJournalFrame, DocError};
+use super::{ArchiveJournal, ArchiveJournalFrame, ArchivePrefix, DocError};
 use crate::archive::{
     ArchivePartition, JournalUploadHandle, UploadAdmission, UploadError, UploadHandle,
     UploadReceipt, UploadedSegment,
@@ -75,6 +75,11 @@ pub struct JournalReceiptCollector {
 }
 
 impl JournalReceiptCollector {
+    /// Stops accepting new receipts while leaving submitted receipts available to drain.
+    pub fn close(&mut self) {
+        self.pending.close();
+    }
+
     /// Waits for the next journal frame's segment to land in the contiguous prefix.
     /// Cancelling the wait retains the outstanding frame for the next call.
     pub async fn next(&mut self) -> Result<Option<JournalReceipt>, UploadError> {
@@ -228,6 +233,15 @@ impl JournalUploadQueue {
     #[must_use]
     pub fn queued(&self) -> LogPoint {
         self.queued
+    }
+
+    /// Reports whether applied data or an epoch change needs another journal step.
+    #[must_use]
+    pub fn needs_applied_prefix(&self, prefix: &ArchivePrefix) -> bool {
+        prefix.applied > self.queued.position
+            || self
+                .staged
+                .is_some_and(|staged| staged.upload_epoch < prefix.epoch)
     }
 
     fn verify_staged_start(&self, journal: &ArchiveJournal<'_>) -> Result<(), JournalUploadError> {
