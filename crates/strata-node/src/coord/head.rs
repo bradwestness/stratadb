@@ -2,25 +2,22 @@
 //! structured owner history, tier/retention metadata, and conditional CAS updates (`OS1`–`OS3`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, ObjectPath};
 
-use crate::repl::crc32c;
-
-use super::error::{
-    CoordError, MAX_COORD_JSON_BYTES, map_decode_validation_err, parse_coord_path,
-    validate_segment_id,
-};
+use super::error::{CoordError, parse_coord_path, validate_segment_id};
 pub use super::head_store::{HeadCasOutcome, cas_update_head, create_head, load_head};
 pub(crate) use super::head_transitions::validate_takeover_fence;
 use super::metadata::{
-    FreshMember, KeyRangeHex, MAX_FOLLOWERS, OwnerHistoryEntry, PartitionState, RetentionClass,
-    TierProfile, validate_prev_quorum,
+    A5ArchiveMode, FreshMember, KeyRangeHex, MAX_FOLLOWERS, OwnerHistoryEntry, PartitionState,
+    RetentionClass, TierProfile, validate_prev_quorum,
 };
 pub use super::metadata::{PrevQuorumRef, SealedRecoveryAnchor};
 use super::owner_history::validate_checkpoint_ref;
+
+mod wire;
 
 /// Maximum number of entries retained in [`PartitionHead::owner_history`].
 pub const MAX_OWNER_HISTORY: usize = 64;
@@ -96,7 +93,9 @@ pub struct PartitionHead {
         alias = "head_version",
         alias = "checkpoint_revision",
         alias = "retirement_revision",
-        alias = "retirement_checkpoint_revision"
+        alias = "retirement_checkpoint_revision",
+        alias = "staged_a5_revision",
+        alias = "retirement_staged_a5_revision"
     )]
     pub revision: u64,
     /// Deterministic write nonce used to resolve `StoreError::Indeterminate` CAS outcomes.
@@ -139,6 +138,9 @@ pub struct PartitionHead {
     /// Newest immutable checkpoint of epochs evicted from inline history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_checkpoint: Option<ObjectPath>,
+    /// The first staged A5 epoch stored in the immutable checkpoint chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_a5_checkpoint_epoch: Option<NonZeroU64>,
     /// Archive takeover fence (`A6`) or an A5 recovery floor carried by reconfiguration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_fence: Option<ArchiveFenceRef>,
@@ -149,36 +151,6 @@ pub struct PartitionHead {
     /// Monotonic millisecond update timestamp.
     #[serde(default)]
     pub updated_at_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct CheckpointWireFields {
-    #[serde(alias = "retirement_checkpoint_revision")]
-    checkpoint_revision: Option<u64>,
-    history_checkpoint_crc32c: Option<u32>,
-}
-
-impl CheckpointWireFields {
-    fn validate(&self, head: &PartitionHead) -> Result<(), CoordError> {
-        match (
-            self.checkpoint_revision,
-            self.history_checkpoint_crc32c,
-            head.history_checkpoint.as_ref(),
-        ) {
-            (None, None, None) => Ok(()),
-            (Some(_), Some(checksum), Some(path)) => {
-                if checksum != head.history_checksum(path)? {
-                    return Err(CoordError::Codec(
-                        "head owner history checkpoint checksum mismatch".into(),
-                    ));
-                }
-                Ok(())
-            }
-            _ => Err(CoordError::Codec(
-                "checkpointed head requires checkpoint_revision, history_checkpoint and history_checkpoint_crc32c".into(),
-            )),
-        }
-    }
 }
 
 impl PartitionHead {
@@ -219,6 +191,7 @@ impl PartitionHead {
             range: None,
             owner_history,
             history_checkpoint: None,
+            staged_a5_checkpoint_epoch: None,
             archive_fence: None,
             prev_quorum: None,
             updated_at_ms: 0,
@@ -375,6 +348,11 @@ impl PartitionHead {
                 "unactivated head cannot record a current epoch activation barrier".to_owned(),
             ));
         }
+        if current.a5_archive_mode == A5ArchiveMode::Staged && !self.degraded {
+            return Err(CoordError::Codec(
+                "current staged archive history requires a degraded head".into(),
+            ));
+        }
         validate_checkpoint_ref(self)
     }
 
@@ -415,22 +393,6 @@ impl PartitionHead {
         Ok(())
     }
 
-    /// Serializes this head record to JSON bytes after validating invariants and size bounds.
-    pub fn to_json_bytes(&self) -> Result<Bytes, CoordError> {
-        self.validate()?;
-        let bytes = if let Some(path) = &self.history_checkpoint {
-            self.encode_checkpointed(path)?
-        } else {
-            serde_json::to_vec(self).map_err(|err| encode_head_error(&err))?
-        };
-        if bytes.len() > MAX_COORD_JSON_BYTES {
-            return Err(CoordError::Codec(format!(
-                "partition head exceeds {MAX_COORD_JSON_BYTES} bytes"
-            )));
-        }
-        Ok(Bytes::from(bytes))
-    }
-
     /// Validated single-replica heads require archive-backed takeover.
     pub(super) fn requires_archive_takeover(&self) -> bool {
         self.replicas.len() == 1
@@ -442,49 +404,4 @@ impl PartitionHead {
             || self.owner_node_epoch == 0
             || live_incarnation == self.owner_node_epoch
     }
-
-    fn encode_checkpointed(&self, checkpoint: &ObjectPath) -> Result<Vec<u8>, CoordError> {
-        let serde_json::Value::Object(mut fields) =
-            serde_json::to_value(self).map_err(|err| encode_head_error(&err))?
-        else {
-            return Err(CoordError::Codec(
-                "partition head must encode as an object".into(),
-            ));
-        };
-        // Legacy writers require revision (or head_version) to decode a head and
-        // acquire its CAS token. Fence them atomically with the first spill.
-        fields.insert("checkpoint_revision".into(), self.revision.into());
-        fields.insert(
-            "history_checkpoint_crc32c".into(),
-            self.history_checksum(checkpoint)?.into(),
-        );
-        fields.remove("revision");
-        serde_json::to_vec(&fields).map_err(|err| encode_head_error(&err))
-    }
-
-    fn history_checksum(&self, checkpoint: &ObjectPath) -> Result<u32, CoordError> {
-        let bytes = serde_json::to_vec(&(checkpoint, &self.owner_history))
-            .map_err(|err| encode_head_error(&err))?;
-        Ok(crc32c(&bytes))
-    }
-
-    /// Decodes and validates a JSON head record with bounded payload size.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CoordError> {
-        if bytes.len() > MAX_COORD_JSON_BYTES {
-            return Err(CoordError::Codec(format!(
-                "partition head exceeds {MAX_COORD_JSON_BYTES} bytes"
-            )));
-        }
-        let head: Self = serde_json::from_slice(bytes)
-            .map_err(|e| CoordError::Codec(format!("decode partition head: {e}")))?;
-        let wire: CheckpointWireFields = serde_json::from_slice(bytes)
-            .map_err(|e| CoordError::Codec(format!("decode head checkpoint fields: {e}")))?;
-        head.validate().map_err(map_decode_validation_err)?;
-        wire.validate(&head)?;
-        Ok(head)
-    }
-}
-
-fn encode_head_error(err: &serde_json::Error) -> CoordError {
-    CoordError::Codec(format!("encode partition head: {err}"))
 }

@@ -12,7 +12,7 @@ use super::staged_authority::StagedArchive;
 use super::stle::journal_metadata;
 use super::{PartitionOwner, ReplError};
 use crate::coord::liveness::require_current_boot;
-use crate::coord::{CoordError, PartitionHead, RetentionClass};
+use crate::coord::{A5ArchiveMode, CoordError, PartitionHead, RetentionClass};
 use crate::doc::{ArchiveJournal, DocError, JournalUploadError, JournalUploadQueue};
 
 const STAGED_ARCHIVE_BUDGET: Duration = Duration::from_secs(2);
@@ -26,6 +26,14 @@ pub(super) struct StagedArchiveScope {
 }
 
 impl StagedArchiveScope {
+    pub(super) fn publication_mode(scope: Option<Self>) -> A5ArchiveMode {
+        if scope.is_some() {
+            A5ArchiveMode::Staged
+        } else {
+            A5ArchiveMode::Legacy
+        }
+    }
+
     fn for_head<E: Env>(
         env: &E,
         head: &PartitionHead,
@@ -73,6 +81,15 @@ impl StagedArchiveScope {
 }
 
 impl PartitionOwner {
+    pub(super) fn require_staged_archive_mode(&self) -> Result<(), ReplError> {
+        if self.head.a5_archive_mode() == A5ArchiveMode::Staged && self.staged_archive.is_none() {
+            return Err(ReplError::StagedArchiveRequired {
+                epoch: self.head.epoch,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn degraded_read_index<E: Env>(
         &mut self,
         env: &E,
@@ -104,6 +121,7 @@ impl PartitionOwner {
         local_tip: LogPosition,
         entries: &[LogEntry],
     ) -> Result<(), ReplError> {
+        self.require_staged_archive_mode()?;
         if self.staged_archive.is_none() {
             return Ok(());
         }
@@ -190,6 +208,7 @@ impl PartitionOwner {
         env: &E,
         target_pos: LogPosition,
     ) -> Result<VerifiedDegradedUpload, ReplError> {
+        self.require_staged_archive_mode()?;
         let stage_scope = if let Some(queue) = &self.staged_archive {
             let staged = Box::pin(self.verify_staged_archive(env, queue, target_pos)).await;
             Some(self.map_fenced(staged)?)

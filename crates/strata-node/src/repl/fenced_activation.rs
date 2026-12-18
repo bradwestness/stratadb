@@ -9,8 +9,9 @@ use crate::archive::{FencedReplayError, TakeoverSnapshot};
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::liveness::require_current_boot;
 use crate::coord::takeover::confirm_takeover_fence;
-use crate::coord::{CoordError, HeadCasOutcome};
+use crate::coord::{A5ArchiveMode, CoordError, HeadCasOutcome};
 
+use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_authority;
 use super::failover::FencedTakeoverPlan;
 use super::fenced_restore::{
@@ -45,7 +46,8 @@ impl PartitionOwner {
         .await?;
         verify_activation_uploads(&snapshot, &self.local_replica, outcome.barrier).await?;
         snapshot.verify_current().await?;
-        self.upload_sealed_barrier(env, log, outcome.barrier)
+        let mode = self
+            .upload_sealed_barrier(env, log, outcome.barrier)
             .await?;
 
         // The sealed replay was verified for this exact head. Reusing it with
@@ -56,6 +58,7 @@ impl PartitionOwner {
                 env.with_rng(RngCore::next_u64),
                 Some(outcome.barrier),
                 Some(node_epoch),
+                mode,
             )
             .map_err(ReplError::from)?;
         self.record_a5_attempt(env, outcome.barrier);
@@ -85,7 +88,7 @@ impl PartitionOwner {
         env: &E,
         log: &E::Log,
         barrier: LogPosition,
-    ) -> Result<(), FencedRestoreError> {
+    ) -> Result<A5ArchiveMode, FencedRestoreError> {
         verify_authority(env, &self.head, &self.node_id, barrier, self.store_check()).await?;
         let uploaded = self.upload_and_verify_degraded(env, barrier).await?;
         if uploaded.stage_scope.is_some()
@@ -94,7 +97,7 @@ impl PartitionOwner {
             return Err(FencedReplayError::HeadChanged.into());
         }
         self.check_local_not_fenced(log).await?;
-        Ok(())
+        Ok(StagedArchiveScope::publication_mode(uploaded.stage_scope))
     }
 
     async fn prepare_sealed_restore<'a, E: Env>(

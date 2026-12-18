@@ -1,6 +1,7 @@
 //! Immutable checkpoints preserve the evidence needed to trust archived upload epochs.
 
 use std::borrow::Cow;
+use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use super::error::{
     parse_coord_path, validate_segment_id,
 };
 use super::head::{MAX_OWNER_HISTORY, PartitionHead};
-use super::metadata::OwnerHistoryEntry;
+use super::metadata::{A5ArchiveMode, OwnerHistoryEntry};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Checkpoint {
@@ -119,17 +120,28 @@ fn checkpoint_epoch(head: &PartitionHead, path: &ObjectPath) -> Result<Epoch, Co
 }
 
 pub(super) fn validate_checkpoint_ref(head: &PartitionHead) -> Result<(), CoordError> {
-    if let Some(path) = &head.history_checkpoint {
-        let latest = checkpoint_epoch(head, path)?;
-        if head
+    let latest = head
+        .history_checkpoint
+        .as_ref()
+        .map(|path| checkpoint_epoch(head, path))
+        .transpose()?;
+    if head
+        .staged_a5_checkpoint_epoch
+        .is_some_and(|epoch| latest.is_none_or(|latest| epoch.get() > latest.0))
+    {
+        return Err(CoordError::Codec(
+            "staged A5 checkpoint epoch is outside checkpointed history".into(),
+        ));
+    }
+    if let Some(latest) = latest
+        && head
             .owner_history
             .first_key_value()
             .is_none_or(|(&first, _)| first <= latest.0)
-        {
-            return Err(CoordError::Codec(
-                "owner history checkpoint overlaps inline history".into(),
-            ));
-        }
+    {
+        return Err(CoordError::Codec(
+            "owner history checkpoint overlaps inline history".into(),
+        ));
     }
     Ok(())
 }
@@ -340,7 +352,11 @@ pub(super) async fn checkpoint_evicted_history<'a, S: ObjectStore>(
     next: &'a PartitionHead,
 ) -> Result<Cow<'a, PartitionHead>, CoordError> {
     let Some(evicted) = validate_history_transition(current, next)? else {
-        return Ok(with_checkpoint(next, current.history_checkpoint.clone()));
+        return Ok(with_checkpoint(
+            next,
+            current.history_checkpoint.clone(),
+            current.staged_a5_checkpoint_epoch,
+        ));
     };
     let latest = evicted.partition_epoch;
     let path = checkpoint_path(next, latest)?;
@@ -357,7 +373,10 @@ pub(super) async fn checkpoint_evicted_history<'a, S: ObjectStore>(
         payload,
     };
     create_checkpoint(store, next, &path, latest, &checkpoint).await?;
-    Ok(with_checkpoint(next, Some(path)))
+    let staged_epoch = current
+        .staged_a5_checkpoint_epoch
+        .or(NonZeroU64::new(latest.0).filter(|_| evicted.a5_archive_mode == A5ArchiveMode::Staged));
+    Ok(with_checkpoint(next, Some(path), staged_epoch))
 }
 
 fn validate_history_transition<'a>(
@@ -417,14 +436,19 @@ fn updates_current_entry(
         && entry.allows_a5_acknowledgement(proposed)
 }
 
-fn with_checkpoint(head: &PartitionHead, path: Option<ObjectPath>) -> Cow<'_, PartitionHead> {
-    if head.history_checkpoint == path {
+fn with_checkpoint(
+    head: &PartitionHead,
+    path: Option<ObjectPath>,
+    staged_epoch: Option<NonZeroU64>,
+) -> Cow<'_, PartitionHead> {
+    if head.history_checkpoint == path && head.staged_a5_checkpoint_epoch == staged_epoch {
         return Cow::Borrowed(head);
     }
     // A caller can build its next transition from the prior proposal. The stored
-    // head's reference remains authoritative in that case.
+    // head's checkpoint metadata remains authoritative in that case.
     let mut updated = head.clone();
     updated.history_checkpoint = path;
+    updated.staged_a5_checkpoint_epoch = staged_epoch;
     Cow::Owned(updated)
 }
 

@@ -2,7 +2,6 @@
 //! takeover, learner registration/removal, and promotion regrow.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 
 use strata_substrate::{Epoch, LogPosition};
 
@@ -10,6 +9,7 @@ use super::error::{CoordError, validate_segment_id};
 use super::head::{ArchiveFenceRef, MAX_OWNER_HISTORY, MAX_STANDBY, PartitionHead, PrevQuorumRef};
 use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 
+mod activation;
 mod restart;
 
 impl PartitionHead {
@@ -23,67 +23,6 @@ impl PartitionHead {
         }
         Ok(())
     }
-    /// Returns a transition marking the current epoch activated after barrier commit (`A4`).
-    pub fn next_activate(&self, write_nonce: u64) -> Result<Self, CoordError> {
-        self.next_activate_at(write_nonce, None)
-    }
-
-    /// Returns a transition marking the current epoch activated and recording `first_position`
-    /// on `owner_history[epoch]` (`specs/formats.md` §5.2).
-    pub fn next_activate_at(
-        &self,
-        write_nonce: u64,
-        barrier_pos: Option<LogPosition>,
-    ) -> Result<Self, CoordError> {
-        self.activate(write_nonce, barrier_pos, None, false)
-    }
-
-    pub(crate) fn next_activate_with_node_epoch(
-        &self,
-        write_nonce: u64,
-        barrier_pos: Option<LogPosition>,
-        node_epoch: Option<NonZeroU64>,
-    ) -> Result<Self, CoordError> {
-        self.activate(write_nonce, barrier_pos, node_epoch, self.degraded)
-    }
-
-    fn activate(
-        &self,
-        write_nonce: u64,
-        barrier_pos: Option<LogPosition>,
-        node_epoch: Option<NonZeroU64>,
-        track_a5: bool,
-    ) -> Result<Self, CoordError> {
-        self.require_active_state()?;
-        if self.activated {
-            return Err(CoordError::InvalidTransition(format!(
-                "epoch {} is already activated",
-                self.epoch.0
-            )));
-        }
-        let mut next = self.clone();
-        next.revision = next_revision(self.revision)?;
-        next.write_nonce = write_nonce;
-        next.activated = true;
-        next.sealed_recovery_required = false;
-        next.sealed_recovery_anchor = None;
-        next.prev_quorum = None;
-        if let Some(pos) = barrier_pos
-            && let Some(entry) = next.owner_history.get_mut(&next.epoch.0)
-        {
-            entry.first_position = Some(pos);
-            if track_a5 {
-                entry.last_position = Some(pos);
-            }
-            if let Some(node_epoch) = node_epoch {
-                entry.node_epoch = node_epoch.get();
-                next.owner_node_epoch = node_epoch.get();
-            }
-        }
-        next.validate()?;
-        Ok(next)
-    }
-
     /// Returns a transition shrinking the partition to degraded RF 1 at `epoch + 1`.
     ///
     /// Preserves `owner_node_epoch` when `survivor` is the current owner; resets it to `0`

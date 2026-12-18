@@ -137,6 +137,7 @@ impl PartitionOwner {
         }
 
         self.prepare_recovery_epoch(env, log).await?;
+        self.require_staged_archive_mode()?;
         if !self.head.activated
             && let Some(barrier) = self.activate_unactivated(env, log).await?
         {
