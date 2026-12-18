@@ -3,7 +3,7 @@
 //! duplicate-safe truncation, same-epoch conflict rejection (`I4`), and committed-prefix
 //! protection (`I3`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, TransportError};
@@ -25,6 +25,7 @@ use super::transport::dispatch_replica_rpc;
 
 pub(super) mod archive_slice;
 mod commit_proof;
+mod epoch_barrier;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
@@ -116,23 +117,6 @@ impl ReplicaState {
     /// Returns the durable log position of the activation `Barrier` for `epoch`, if present.
     pub(crate) async fn barrier_position_for_epoch(&self, epoch: Epoch) -> Option<LogPosition> {
         self.inner.lock().await.barrier_position_for_epoch(epoch)
-    }
-
-    pub(super) async fn first_position_in_epochs(
-        &self,
-        epochs: &BTreeSet<Epoch>,
-    ) -> Option<LogPosition> {
-        let oldest = *epochs.first()?;
-        self.inner
-            .lock()
-            .await
-            .entries
-            .values()
-            .rev()
-            .take_while(|entry| entry.epoch >= oldest)
-            .filter(|entry| epochs.contains(&entry.epoch))
-            .last()
-            .map(|entry| entry.position)
     }
 
     /// Returns `true` if this replica holds an intact (non-partial-catchup) `Barrier` for `epoch`.
@@ -342,8 +326,15 @@ impl ReplicaState {
         self.check_partition_id(&req.partition_id)?;
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
+        Self::append_locked(log, &mut guard, req).await
+    }
 
-        if let Err(promised_epoch) = ensure_promised_epoch(log, &mut guard, req.epoch).await? {
+    async fn append_locked<L: LogDevice>(
+        log: &L,
+        guard: &mut ReplicaInner,
+        req: &AppendRequest,
+    ) -> Result<AppendResponse, ReplError> {
+        if let Err(promised_epoch) = ensure_promised_epoch(log, guard, req.epoch).await? {
             return Ok(AppendResponse::Fenced { promised_epoch });
         }
 
@@ -366,7 +357,7 @@ impl ReplicaState {
 
         if let Some(idx) = first_diff
             && let Err(promised_epoch) =
-                apply_append_entries(log, &mut guard, req, &req.entries[idx..]).await?
+                apply_append_entries(log, guard, req, &req.entries[idx..]).await?
         {
             return Ok(AppendResponse::Fenced { promised_epoch });
         }

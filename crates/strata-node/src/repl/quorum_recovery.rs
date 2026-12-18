@@ -12,6 +12,7 @@ use crate::coord::{
     cas_update_head,
 };
 
+use super::archive_commit::StagedArchiveScope;
 use super::error::ReplError;
 use super::probe::{ProbeSummary, probe_peer_and_reconcile};
 use super::replica::ReplicaState;
@@ -271,28 +272,9 @@ pub(crate) async fn ensure_epoch_barrier<L: LogDevice>(
     local_replica: &ReplicaState,
 ) -> Result<LogPosition, ReplError> {
     let abandoned = head.abandoned_since_activation(store).await?;
-    if let Some(first) = local_replica.first_position_in_epochs(&abandoned).await {
-        let prev = local_replica
-            .point_at(LogPosition(first.0 - 1))
-            .await
-            .ok_or_else(|| {
-                ReplError::InvalidRequest(format!(
-                    "missing local point before abandoned entry at position {}",
-                    first.0
-                ))
-            })?;
-        return append_epoch_barrier(log, head, local_replica, prev).await;
-    }
-    if let Some(last) = local_replica.last_entry().await
-        && last.epoch == head.epoch
-        && LogRecord::decode(&last.payload)
-            .is_ok_and(|rec| rec == LogRecord::Barrier { epoch: head.epoch })
-    {
-        head.require_archive_barrier(last.position)?;
-        return Ok(last.position);
-    }
-    let prev = local_replica.last_point().await;
-    append_epoch_barrier(log, head, local_replica, prev).await
+    local_replica
+        .ensure_activation_barrier(log, head, &abandoned)
+        .await
 }
 
 /// Appends the activation barrier immediately after a verified journal point.
@@ -335,12 +317,13 @@ pub(super) fn epoch_barrier_entry(
 
 /// CAS-activates `head` (`head.activated = true`) with bounded retries for concurrent same-epoch
 /// updates (e.g. `next_add_learner` or retrying after an `Indeterminate` CAS) (`A4`).
-pub(crate) async fn activate_head_record<E: Env>(
+pub(super) async fn activate_head_record<E: Env>(
     env: &E,
     node_id: &str,
     head: &mut PartitionHead,
     head_token: &mut VersionToken,
     barrier_pos: LogPosition,
+    stage_scope: Option<StagedArchiveScope>,
 ) -> Result<(), ReplError> {
     for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
         require_activation_incarnation(env, node_id, head)?;
@@ -350,6 +333,7 @@ pub(crate) async fn activate_head_record<E: Env>(
             Some(barrier_pos),
             env.local_node_epoch(node_id),
         )?;
+        verify_staged_activation_scope(stage_scope, &activated_head, barrier_pos)?;
         match cas_update_head(env.primary_store(), head_token, &activated_head).await? {
             HeadCasOutcome::Committed {
                 head: next_head,
@@ -360,27 +344,23 @@ pub(crate) async fn activate_head_record<E: Env>(
                 return Ok(());
             }
             HeadCasOutcome::Conflict { current, token } => {
-                if is_active_full_same_epoch_owner(&current, head.epoch, node_id) {
-                    *head = current;
-                    *head_token = token;
-                    if head.activated {
-                        if env
-                            .local_node_epoch(node_id)
-                            .is_some_and(|epoch| epoch.get() != head.owner_node_epoch)
-                        {
-                            return Err(ReplError::QuorumFailed {
-                                position: barrier_pos,
-                                reason: "activation committed under another boot incarnation"
-                                    .to_owned(),
-                            });
-                        }
-                        return Ok(());
-                    }
-                    continue;
+                if !is_active_full_same_epoch_owner(&current, head.epoch, node_id) {
+                    return Err(ReplError::Fenced {
+                        promised_epoch: current.epoch.max(head.epoch),
+                    });
                 }
-                return Err(ReplError::Fenced {
-                    promised_epoch: current.epoch.max(head.epoch),
-                });
+                *head = current;
+                *head_token = token;
+                verify_staged_activation_scope(stage_scope, head, barrier_pos)?;
+                if head.activated {
+                    return verify_activation_conflict(
+                        env,
+                        node_id,
+                        head,
+                        barrier_pos,
+                        stage_scope,
+                    );
+                }
             }
         }
     }
@@ -388,4 +368,52 @@ pub(crate) async fn activate_head_record<E: Env>(
         position: barrier_pos,
         reason: "exceeded activation head CAS retry limit".to_owned(),
     })
+}
+
+fn verify_staged_activation_scope(
+    stage_scope: Option<StagedArchiveScope>,
+    head: &PartitionHead,
+    barrier_pos: LogPosition,
+) -> Result<(), ReplError> {
+    if stage_scope.is_some_and(|scope| !scope.matches(head)) {
+        return Err(ReplError::QuorumFailed {
+            position: barrier_pos,
+            reason: "staged archive scope changed before activation".into(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_activation_conflict<E: Env>(
+    env: &E,
+    node_id: &str,
+    head: &PartitionHead,
+    barrier_pos: LogPosition,
+    stage_scope: Option<StagedArchiveScope>,
+) -> Result<(), ReplError> {
+    if env
+        .local_node_epoch(node_id)
+        .is_some_and(|epoch| epoch.get() != head.owner_node_epoch)
+    {
+        return Err(ReplError::QuorumFailed {
+            position: barrier_pos,
+            reason: "activation committed under another boot incarnation".into(),
+        });
+    }
+    if stage_scope.is_some()
+        && (head
+            .owner_history
+            .get(&head.epoch.0)
+            .and_then(|entry| entry.first_position)
+            != Some(barrier_pos)
+            || head
+                .acknowledged_a5_position()
+                .is_none_or(|position| position < barrier_pos))
+    {
+        return Err(ReplError::QuorumFailed {
+            position: barrier_pos,
+            reason: "activation head does not publish the staged barrier".into(),
+        });
+    }
+    Ok(())
 }

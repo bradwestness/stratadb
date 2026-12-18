@@ -45,7 +45,8 @@ impl PartitionOwner {
         verify_activation_uploads(&snapshot, &self.local_replica, outcome.barrier).await?;
         snapshot.verify_current().await?;
         verify_degraded_authority(env, &self.head, &self.node_id, outcome.barrier).await?;
-        self.upload_and_verify_degraded(env, outcome.barrier)
+        let _ = self
+            .upload_and_verify_degraded(env, outcome.barrier)
             .await?;
         self.check_local_not_fenced(log).await?;
 

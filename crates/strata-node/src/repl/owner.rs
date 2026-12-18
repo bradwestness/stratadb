@@ -9,11 +9,13 @@ use bytes::Bytes;
 use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, MonoTime, VersionToken,
 };
+use tokio::sync::Mutex;
 
 use crate::coord::PartitionHead;
 use crate::coord::takeover::confirm_takeover_fence;
+use crate::doc::JournalUploadQueue;
 
-use super::degraded::{upload_degraded_range, verify_degraded_authority};
+use super::degraded::verify_degraded_authority;
 use super::degraded_recovery::recover_degraded_segments;
 use super::error::ReplError;
 use super::quorum_recovery::{
@@ -38,6 +40,7 @@ pub struct PartitionOwner {
     pub(super) commit_index: LogPosition,
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
+    pub(super) staged_archive: Option<Arc<Mutex<JournalUploadQueue>>>,
     pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
     pub(super) ready: bool,
@@ -76,6 +79,7 @@ impl PartitionOwner {
             commit_index: LogPosition(0),
             degraded_uploaded_pos: LogPosition(0),
             degraded_committed_uploaded_pos: LogPosition(0),
+            staged_archive: None,
             a5_attempt: None,
             pending_reconfig: None,
             ready: false,
@@ -127,22 +131,24 @@ impl PartitionOwner {
             return Ok(self.commit_index);
         }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        if self.pending_reconfig.is_some() || self.head.activated {
+        if self.pending_reconfig.is_some() || self.head.activated || self.staged_archive.is_some() {
             self.reconcile_head_from_store(env).await?;
         }
 
         self.prepare_recovery_epoch(env, log).await?;
-        if self.head.activated {
-            return self.rehydrate_activated(env, log).await;
+        if !self.head.activated
+            && let Some(barrier) = self.activate_unactivated(env, log).await?
+        {
+            return Ok(barrier);
         }
-        self.activate_unactivated(env, log).await
+        self.rehydrate_activated(env, log).await
     }
 
     async fn activate_unactivated<E: Env>(
         &mut self,
         env: &E,
         log: &E::Log,
-    ) -> Result<LogPosition, ReplError> {
+    ) -> Result<Option<LogPosition>, ReplError> {
         require_activation_incarnation(env, &self.node_id, &self.head)?;
         let peers = self.peer_ids();
         let probed = self.probe_and_reconcile_peers(env, log, &peers).await?;
@@ -177,24 +183,24 @@ impl PartitionOwner {
             ensure_epoch_barrier(env.primary_store(), log, &self.head, &self.local_replica).await;
         let barrier_pos = self.map_fenced(barrier_res)?;
         self.replicate_all_peers(env, &peers, barrier_pos).await?;
-        if self.head.degraded {
-            self.upload_and_verify_degraded(env, barrier_pos).await?;
-            if barrier_pos.0 > self.commit_index.0.saturating_add(1) {
-                self.record_a5_attempt(env, barrier_pos);
-            }
-        }
-
+        let stage_scope = self.stage_activation(env, barrier_pos).await?;
         let cas_res = activate_head_record(
             env,
             &self.node_id,
             &mut self.head,
             &mut self.head_token,
             barrier_pos,
+            stage_scope,
         )
         .await;
         self.map_fenced(cas_res)?;
+        // An activation conflict can adopt a head whose durable A5 prefix extends
+        // past this attempt's barrier. Recovery must verify that prefix before serving.
+        if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(barrier_pos) {
+            return Ok(None);
+        }
         self.finish_activation(barrier_pos, recovered_commit).await;
-        Ok(barrier_pos)
+        Ok(Some(barrier_pos))
     }
 
     /// Commits a group-commit batch of application mutation payloads (`A3`, `A4`, `A5`, `A6`).
@@ -258,24 +264,13 @@ impl PartitionOwner {
 
     /// Confirms linearizable read-index authority (`I5`), stepping down if fenced.
     pub async fn read_index<E: Env>(&mut self, env: &E) -> Result<LogPosition, ReplError> {
-        if self.stepped_down {
-            return Err(ReplError::SteppedDown);
+        self.require_ready_not_fenced(env).await?;
+
+        if self.head.degraded {
+            return self.degraded_read_index(env).await;
         }
-        if !self.head.activated || !self.ready {
-            return Err(ReplError::EpochNotActivated {
-                epoch: self.head.epoch,
-            });
-        }
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        self.check_local_not_fenced(log).await?;
 
         let target = self.commit_index;
-        if self.head.degraded {
-            let res = verify_degraded_authority(env, &self.head, &self.node_id, target).await;
-            self.map_fenced(res)?;
-            return Ok(target);
-        }
-
         let peers = self.peer_ids();
         let res = confirm_read_index_peers(
             env,
@@ -318,6 +313,12 @@ impl PartitionOwner {
                 ));
             }
             self.upload_and_acknowledge_degraded(env, local_tip).await?;
+            if self.head.acknowledged_a5_position() > Some(local_tip) {
+                return Err(ReplError::QuorumFailed {
+                    position: local_tip,
+                    reason: "A5 watermark advanced during rehydration".into(),
+                });
+            }
         } else {
             self.replicate_all_peers(env, &peers, local_tip).await?;
         }
@@ -382,25 +383,6 @@ impl PartitionOwner {
         self.ready = true;
     }
 
-    pub(super) async fn upload_and_verify_degraded<E: Env>(
-        &mut self,
-        env: &E,
-        target_pos: LogPosition,
-    ) -> Result<(), ReplError> {
-        let upload_res = upload_degraded_range(
-            env,
-            &self.head.partition_id,
-            self.head.epoch,
-            &self.local_replica,
-            &mut self.degraded_uploaded_pos,
-            target_pos,
-        )
-        .await;
-        self.map_fenced(upload_res)?;
-        let post = verify_degraded_authority(env, &self.head, &self.node_id, target_pos).await;
-        self.map_fenced(post)
-    }
-
     pub(super) fn peer_ids(&self) -> Vec<String> {
         self.head
             .replicas
@@ -437,6 +419,7 @@ impl PartitionOwner {
         prev: LogPoint,
         entries: &[LogEntry],
     ) -> Result<LogPoint, ReplError> {
+        self.require_staged_archive_admission(prev.position, entries)?;
         let res = self
             .local_replica
             .append_as_owner(log, &self.head.partition_id, self.head.epoch, prev, entries)

@@ -10,14 +10,16 @@ use tokio::task::JoinError;
 pub(crate) use self::queue::JournalUploadHandle;
 use self::queue::{AdmissionState, ReceiptSender, Request};
 pub use self::queue::{UploadAdmission, UploadHandle, UploadReceipt};
+pub(crate) use self::resume::{ResumedStream, ResumedUpload};
 use self::tasks::{Landed, UploadTasks};
 use super::{
-    ArchiveError, ArchivePartition, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder, SegmentHeader,
-    segment_path_in,
+    ArchiveError, ArchivePartition, ArchiveReadError, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder,
+    SegmentHeader, segment_path_in,
 };
 use crate::coord::RetentionClass;
 
 mod queue;
+mod resume;
 mod tasks;
 
 const QUEUE_FRAMES: usize = 32;
@@ -77,6 +79,10 @@ pub enum UploadError {
     RetryDeadlineExhausted,
     #[error("archive slot {0} is occupied by a fence or different bytes")]
     SlotOccupied(ObjectPath),
+    #[error("cannot resume an archive stream with gaps in its physical slots")]
+    ResumeGap,
+    #[error("could not verify the existing archive stream: {0}")]
+    ResumeRead(#[from] ArchiveReadError),
     #[error("archive upload task failed: {0}")]
     Task(#[from] JoinError),
 }
@@ -129,8 +135,9 @@ impl Batch {
 
 /// Single worker for one generation, node incarnation, and retention class.
 ///
-/// Create one worker for each active retention class. A worker starts at sequence 1 and
-/// each process restart must use a new node epoch.
+/// Create one worker for each active retention class. A fresh worker starts at sequence 1,
+/// and a process restart must use a new node epoch. Use [`Self::resume`] to replace a
+/// quiesced worker within the same boot.
 pub struct SegmentUploader<E: Env> {
     env: Arc<E>,
     config: Arc<UploaderConfig>,
@@ -185,6 +192,7 @@ impl<E: Env> SegmentUploader<E> {
             state: Arc::clone(&admission),
             config: Arc::clone(&config),
             partition: partition.clone(),
+            resumed: None,
         };
         let uploader = Self {
             env,

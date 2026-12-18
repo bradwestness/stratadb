@@ -50,7 +50,7 @@ pub use stream_fence::{ArchiveFenceCursor, FenceError, FenceRetention, FenceStep
 pub use takeover_preparation::{
     ArchiveTakeoverPreparation, ArchiveTakeoverStep, TakeoverPreparationError,
 };
-pub(crate) use upload::JournalUploadHandle;
+pub(crate) use upload::{JournalUploadHandle, ResumedStream, ResumedUpload};
 pub use upload::{
     LandedPrefix, SegmentUploader, UploadAdmission, UploadError, UploadHandle, UploadReceipt,
     UploadedSegment, UploaderConfig,

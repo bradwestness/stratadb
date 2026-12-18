@@ -25,6 +25,7 @@ pub use archive_queue::{
     JournalReceipt, JournalReceiptCollector, JournalUploadError, JournalUploadQueue,
     StagedJournalUpload,
 };
+pub(crate) use archive_queue::{ResumeRequest, ResumedCoverage};
 pub use error::{DocError, PatchError};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};

@@ -2,6 +2,7 @@
 //! owner group commit (`A3`, `A5`, `A6`), epoch recovery with barriers (`A4`), and
 //! read-index reads (`I5`).
 
+mod archive_commit;
 mod codec;
 mod degraded;
 mod degraded_recovery;

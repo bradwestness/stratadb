@@ -279,7 +279,7 @@ fn validate_journal_frame(frame: &StleFrame) -> Result<(), ReplError> {
     Ok(())
 }
 
-fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), ReplError> {
+pub(super) fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), ReplError> {
     match validate_log_entry_record(entry)? {
         LogRecord::Barrier { .. } => Ok((StleKind::Barrier, 0)),
         LogRecord::Data { payload } => {

@@ -6,6 +6,44 @@ use strata_node::repl::{LogRecord, MAX_LOG_RECORD_BYTES, STLE_VERSION_JOURNAL};
 use super::*;
 
 #[tokio::test]
+async fn resumed_uploader_requires_a_contiguous_unfenced_prefix() {
+    let (env, _) = setup(Behavior::Normal);
+    let mut segment =
+        strata_node::archive::SegmentBuilder::new(strata_node::archive::SegmentHeader {
+            sequence: 2,
+            node_epoch: config(1).node_epoch,
+            created_at_ms: 0,
+        })
+        .unwrap();
+    segment.push(Epoch(7), &frame(1, 1)).unwrap();
+    env.store
+        .inner
+        .put(&slot(2), segment.finish(), PutMode::Create)
+        .await
+        .unwrap();
+    assert!(matches!(
+        SegmentUploader::resume(Arc::clone(&env), config(1), None).await,
+        Err(UploadError::ResumeGap)
+    ));
+
+    let fence = SegmentFence {
+        fenced_node_epoch: config(1).node_epoch,
+        sequence: 1,
+        fenced_by_epoch: 8,
+        created_at_ms: 0,
+    };
+    env.store
+        .inner
+        .put(&slot(1), fence.encode().unwrap(), PutMode::Create)
+        .await
+        .unwrap();
+    assert!(matches!(
+        SegmentUploader::resume(env, config(1), None).await,
+        Err(UploadError::SlotOccupied(path)) if path == slot(1)
+    ));
+}
+
+#[tokio::test]
 async fn malformed_journal_write_cannot_queue_or_land() {
     let (env, _events) = setup(Behavior::Normal);
     let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
@@ -403,4 +441,51 @@ fn reserved_producer_cannot_publish_after_worker_drop() {
         handle.try_queue(Epoch(7), frame(1, 2)),
         Err(UploadError::Stopped)
     ));
+}
+
+#[tokio::test]
+async fn fence_at_first_gap_prevents_receipts_for_later_landed_segments() {
+    let (env, mut events) = setup(Behavior::HoldFirst);
+    let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(2)).unwrap();
+    let landed = uploader.subscribe_landed();
+    let worker = tokio::spawn(uploader.run());
+    let first = handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
+    advance_after_sleep(&env.clock, TICK).await;
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
+
+    let second = handle.try_queue(Epoch(7), frame(1, 2)).unwrap();
+    advance_after_sleep(&env.clock, TICK).await;
+    assert_eq!(next_event(&mut events).await, Event::Create(slot(2)));
+    assert_eq!(next_event(&mut events).await, Event::Land(slot(2)));
+
+    let fence = SegmentFence {
+        fenced_node_epoch: 43,
+        sequence: 1,
+        fenced_by_epoch: 8,
+        created_at_ms: env.clock.wall().0 / 1000,
+    };
+    env.store
+        .inner
+        .put(&slot(1), fence.encode().unwrap(), PutMode::Create)
+        .await
+        .unwrap();
+    env.store.first_gate.add_permits(1);
+    assert!(matches!(
+        bounded(worker).await.unwrap(),
+        Err(UploadError::SlotOccupied(path)) if path == slot(1)
+    ));
+    assert!(matches!(
+        bounded(first.wait()).await,
+        Err(UploadError::Stopped)
+    ));
+    assert!(matches!(
+        bounded(second.wait()).await,
+        Err(UploadError::Stopped)
+    ));
+    assert!(landed.has_changed().is_err());
+    assert_eq!(landed.borrow().sequence, 0);
+    assert_eq!(
+        SegmentFence::decode(&env.store.get(&slot(1), None).await.unwrap().bytes).unwrap(),
+        fence
+    );
 }
