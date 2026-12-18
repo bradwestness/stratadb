@@ -27,8 +27,8 @@ pub use replay::{CatalogReplay, ReplayError, ReplayStep};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use upload::{
-    LandedPrefix, SegmentUploader, UploadError, UploadHandle, UploadReceipt, UploadedSegment,
-    UploaderConfig,
+    LandedPrefix, SegmentUploader, UploadAdmission, UploadError, UploadHandle, UploadReceipt,
+    UploadedSegment, UploaderConfig,
 };
 
 use std::borrow::Cow;

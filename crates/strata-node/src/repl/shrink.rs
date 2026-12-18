@@ -146,6 +146,11 @@ impl PartitionOwner {
         self.require_ready_not_fenced(env).await?;
         let local_tip = self.local_replica.last_point().await.position;
         if local_tip <= self.commit_index {
+            // A previous commit may have been canceled after quorum but before
+            // publishing its index to the replica's committed readers.
+            self.local_replica
+                .advance_commit_index(self.commit_index)
+                .await;
             return Ok(self.commit_index);
         }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;

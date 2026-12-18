@@ -31,6 +31,8 @@ message PutRequest {
   // Optional per-document TTL override in seconds (0 clears override / uses keyspace default).
   optional uint64 ttl_seconds = 7;
   bool return_previous = 8;
+  // Defaults to REPLICATED. Set durability on BatchRequest for an atomic batch.
+  Durability durability = 9;
 }
 
 // Result of a committed Put mutation.
@@ -39,6 +41,9 @@ message PutResponse {
   optional Document previous = 2;
   // True when the mutation was satisfied from the idempotency cache without re-applying (I6).
   bool deduplicated = 3;
+  // An ARCHIVED request requires an explicit ARCHIVED response, even when the RPC succeeds.
+  // For batch operations, use the outer response field.
+  Durability achieved_durability = 4;
 }
 
 // Sets a field at RFC 6901 JSON pointer path, creating intermediate objects as needed.
@@ -102,6 +107,8 @@ message PatchRequest {
   string idempotency_key = 6;
   optional uint64 ttl_seconds = 7;
   bool return_document = 8;
+  // Defaults to REPLICATED. Set durability on BatchRequest for an atomic batch.
+  Durability durability = 9;
 }
 
 // Result of a committed Patch mutation.
@@ -109,6 +116,9 @@ message PatchResponse {
   DocumentVersion version = 1;
   optional Document document = 2;
   bool deduplicated = 3;
+  // An ARCHIVED request requires an explicit ARCHIVED response, even when the RPC succeeds.
+  // For batch operations, use the outer response field.
+  Durability achieved_durability = 4;
 }
 
 // Delete request returning the exact previous document image when one existed (I14).
@@ -117,6 +127,8 @@ message DeleteRequest {
   TupleKey key = 2;
   optional DocumentVersion if_version = 3;
   string idempotency_key = 4;
+  // Defaults to REPLICATED. Set durability on BatchRequest for an atomic batch.
+  Durability durability = 5;
 }
 
 // Result of a committed Delete mutation.
@@ -125,6 +137,9 @@ message DeleteResponse {
   optional DocumentVersion version = 2;
   optional Document previous = 3;
   bool deduplicated = 4;
+  // An ARCHIVED request requires an explicit ARCHIVED response, even when the RPC succeeds.
+  // An unlogged no-op satisfies the requested durability without an archive entry.
+  Durability achieved_durability = 5;
 }
 
 // One mutation inside an atomic transaction-group BatchRequest.
@@ -150,6 +165,8 @@ message BatchRequest {
   KeyspaceRef keyspace = 1;
   repeated BatchOp ops = 2;
   string idempotency_key = 3;
+  // Applies to the entire batch and defaults to REPLICATED.
+  Durability durability = 4;
 }
 
 // Result of a committed atomic Batch mutation.
@@ -157,6 +174,9 @@ message BatchResponse {
   DocumentVersion version = 1;
   repeated BatchOpResult results = 2;
   bool deduplicated = 3;
+  // An ARCHIVED request requires an explicit ARCHIVED response, even when the RPC succeeds.
+  // This field on the outer response covers all operations in the transaction.
+  Durability achieved_durability = 4;
 }
 
 // Prefix or wildcard skip-scan query with optional CEL filter pushdown and metrics.

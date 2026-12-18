@@ -23,6 +23,8 @@ use super::rpc::{
 };
 use super::transport::dispatch_replica_rpc;
 
+mod commit_proof;
+
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
     partition_id: String,
@@ -143,16 +145,6 @@ impl ReplicaState {
             .is_some_and(|existing| {
                 existing.epoch == entry.epoch && existing.payload == entry.payload
             })
-    }
-
-    /// Compares an archive entry to a cached committed entry without starting journal I/O.
-    /// An interrupted write or changed promise makes the cached proof unavailable.
-    pub async fn matches_cached_commit(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
-        let guard = self.inner.lock().await;
-        !guard.needs_resync
-            && guard.promised_epoch == expected_epoch
-            && entry.position <= guard.commit_index
-            && guard.entries.get(&entry.position) == Some(entry)
     }
 
     /// Returns the replica's current `commit_index`.

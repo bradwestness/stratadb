@@ -218,6 +218,7 @@ pub fn put_result_to_proto(
         version: Some(version_to_proto(res.version)),
         previous,
         deduplicated: res.deduplicated,
+        achieved_durability: v1::Durability::Unspecified as i32,
     })
 }
 
@@ -228,6 +229,7 @@ pub fn patch_result_to_proto(res: PatchResult) -> Result<v1::PatchResponse, Stat
         version: Some(version_to_proto(res.version)),
         document,
         deduplicated: res.deduplicated,
+        achieved_durability: v1::Durability::Unspecified as i32,
     })
 }
 
@@ -239,6 +241,7 @@ pub fn delete_result_to_proto(res: DeleteResult) -> Result<v1::DeleteResponse, S
         version: res.version.map(version_to_proto),
         previous,
         deduplicated: res.deduplicated,
+        achieved_durability: v1::Durability::Unspecified as i32,
     })
 }
 
@@ -269,6 +272,7 @@ pub fn batch_result_to_proto(
         version: Some(version_to_proto(res.version)),
         results,
         deduplicated: res.deduplicated,
+        achieved_durability: v1::Durability::Unspecified as i32,
     })
 }
 

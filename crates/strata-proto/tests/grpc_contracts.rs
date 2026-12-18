@@ -75,10 +75,10 @@ fn sample_put_request() -> v1::PutRequest {
             epoch: 1,
             position: 5,
         }),
-        if_not_exists: false,
         idempotency_key: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
         ttl_seconds: Some(3600),
         return_previous: true,
+        ..v1::PutRequest::default()
     }
 }
 
@@ -107,10 +107,9 @@ fn sample_patch_request() -> v1::PatchRequest {
             },
         ],
         precondition_cel: Some("doc.inventory.us_west >= 2".to_owned()),
-        if_version: None,
         idempotency_key: "patch-1".to_owned(),
-        ttl_seconds: None,
         return_document: true,
+        ..v1::PatchRequest::default()
     }
 }
 
@@ -454,8 +453,7 @@ fn client_patch_delete_batch_and_scan_validators() {
     let del = v1::DeleteRequest {
         keyspace: Some(sample_keyspace()),
         key: Some(sample_tuple_key()),
-        if_version: None,
-        idempotency_key: String::new(),
+        ..v1::DeleteRequest::default()
     };
     validate_delete_request(&del).expect("valid delete");
 
@@ -474,6 +472,7 @@ fn client_patch_delete_batch_and_scan_validators() {
             },
         ],
         idempotency_key: "batch-1".to_owned(),
+        durability: 0,
     };
     validate_batch_request(&batch).expect("valid batch");
 
@@ -818,7 +817,7 @@ mod grpc_loopback {
                     position: 7,
                 }),
                 previous: None,
-                deduplicated: false,
+                ..Default::default()
             }))
         }
 
@@ -832,7 +831,7 @@ mod grpc_loopback {
                     position: 8,
                 }),
                 document: None,
-                deduplicated: false,
+                ..Default::default()
             }))
         }
 
@@ -847,7 +846,7 @@ mod grpc_loopback {
                     position: 9,
                 }),
                 previous: None,
-                deduplicated: false,
+                ..Default::default()
             }))
         }
 
@@ -861,7 +860,7 @@ mod grpc_loopback {
                     position: 10,
                 }),
                 results: vec![],
-                deduplicated: false,
+                ..Default::default()
             }))
         }
 
@@ -1092,11 +1091,9 @@ mod grpc_loopback {
                 keyspace: Some(sample_keyspace()),
                 key: Some(sample_tuple_key()),
                 json: Bytes::from_static(br#"{"ok":true}"#),
-                if_version: None,
                 if_not_exists: true,
                 idempotency_key: "req-1".to_owned(),
-                ttl_seconds: None,
-                return_previous: false,
+                ..v1::PutRequest::default()
             })
             .await
             .expect("put")

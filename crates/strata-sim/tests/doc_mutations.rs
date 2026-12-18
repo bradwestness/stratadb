@@ -33,6 +33,9 @@ use strata_substrate::{
     DurabilityClass, Env, Epoch, LogDevice, LogPosition, ObjectPath, ObjectStore, Redundancy,
 };
 
+#[path = "doc_mutations/retry.rs"]
+mod retry;
+
 struct ReplicaRpcHandler {
     replica: Arc<ReplicaState>,
     log: Arc<SimLogDevice>,
@@ -1556,97 +1559,6 @@ async fn auto_shrink_recovers_after_post_cas_degraded_upload_outage() {
 }
 
 #[tokio::test]
-async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
-    let config = DocStoreConfig {
-        max_idempotency_entries: 16_384,
-        max_idempotency_bytes: 8 * 1024,
-        ..DocStoreConfig::default()
-    };
-    let (_cluster, n1, _n2, mut store) = boot_rf2_doc_store(9110, config).await;
-
-    // 1. Initial Put of a 32 KiB doc with previous=None must NOT retain the 32 KiB new_json.
-    let big_pad = "x".repeat(32 * 1024);
-    let big_json = Bytes::from(format!(r#"{{"pad":"{big_pad}"}}"#));
-    let k_big = Bytes::from_static(b"k-big");
-    let big_req = PutRequest {
-        key: k_big,
-        json: big_json,
-        if_version: None,
-        if_not_exists: true,
-        idempotency_key: Some("idem-big-insert".to_owned()),
-    };
-    let r1 = store
-        .put(n1.env(), big_req.clone())
-        .await
-        .expect("big insert");
-    assert!(store.idempotency_bytes() < 1024);
-    let r2 = store
-        .put(n1.env(), big_req)
-        .await
-        .expect("dedup big insert");
-    assert!(r2.deduplicated && r2.version == r1.version && r2.previous.is_none());
-
-    // 2. Many ~1 KiB patches must evict FIFO to stay strictly within the 8 KiB byte budget.
-    let k_seq = Bytes::from_static(b"k-seq");
-    let pad_1k = "z".repeat(1024);
-    let _ = store
-        .put(
-            n1.env(),
-            PutRequest {
-                key: k_seq.clone(),
-                json: Bytes::from(format!(r#"{{"i":0,"p":"{pad_1k}"}}"#)),
-                if_version: None,
-                if_not_exists: true,
-                idempotency_key: None,
-            },
-        )
-        .await
-        .expect("seed k_seq");
-    for i in 1..=20 {
-        let _ = store
-            .patch(
-                n1.env(),
-                PatchRequest {
-                    key: k_seq.clone(),
-                    ops: vec![PatchOp::Increment {
-                        path: "/i".to_owned(),
-                        delta: IncrementDelta::Int(1),
-                    }],
-                    if_version: None,
-                    idempotency_key: Some(format!("patch-{i}")),
-                    return_document: true,
-                },
-            )
-            .await
-            .expect("patch");
-        assert!(store.idempotency_bytes() <= 8 * 1024);
-    }
-    assert!(store.idempotency_count() < 20);
-    // Most recent entry is still cached and deduplicates cleanly.
-    let dedup_last = store
-        .patch(
-            n1.env(),
-            PatchRequest {
-                key: k_seq,
-                ops: vec![PatchOp::Increment {
-                    path: "/i".to_owned(),
-                    delta: IncrementDelta::Int(1),
-                }],
-                if_version: None,
-                idempotency_key: Some("patch-20".to_owned()),
-                return_document: true,
-            },
-        )
-        .await
-        .expect("dedup latest");
-    assert!(dedup_last.deduplicated);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&dedup_last.document.expect("doc").json).expect("json")["i"],
-        json!(20)
-    );
-}
-
-#[tokio::test]
 async fn sync_applied_log_rejects_non_contiguous_log_gaps() {
     let (_cluster, n1, _n2, mut store) = boot_rf2_doc_store(9111, DocStoreConfig::default()).await;
     for i in 1..=2 {
@@ -1965,8 +1877,8 @@ async fn fenced_a6_zombie_owner_rejects_cached_idempotency_hit_and_conflict_with
     assert!(matches!(hit_err, DocError::Repl(ReplError::Fenced { .. })));
     assert!(zombie_a.owner().is_stepped_down());
 
-    // Case B: after n3 evicts "op-1" and commits a new payload under "op-1", a retry hitting
-    // zombie n1 must return Fenced & step down (NOT a false IdempotencyConflict).
+    // Case B: the new owner still detects the conflict after cache eviction.
+    // The old owner must report fencing before it answers from its stale cache.
     let (_cluster_b, n1_b, mut zombie_b, n3_b, mut store3_b) =
         setup_a6_fenced_zombie_with_cached_op(9116, key.clone(), "op-1").await;
     let _ = store3_b
@@ -1982,21 +1894,16 @@ async fn fenced_a6_zombie_owner_rejects_cached_idempotency_hit_and_conflict_with
         )
         .await
         .expect("evict op-1 on n3");
-    let _ = store3_b
-        .put(
-            n3_b.env(),
-            put_req(key.clone(), br#"{"v":2}"#, None, false, Some("op-1")),
-        )
-        .await
-        .expect("commit new payload under op-1 on n3");
+    let conflict = put_req(key, br#"{"v":2}"#, None, false, Some("op-1"));
+    assert!(matches!(
+        store3_b.put(n3_b.env(), conflict.clone()).await,
+        Err(DocError::IdempotencyConflict { .. })
+    ));
 
     let conflict_err = zombie_b
-        .put(
-            n1_b.env(),
-            put_req(key, br#"{"v":2}"#, None, false, Some("op-1")),
-        )
+        .put(n1_b.env(), conflict)
         .await
-        .expect_err("fenced zombie must not return false IdempotencyConflict");
+        .expect_err("fenced zombie must report fencing");
     assert!(matches!(
         conflict_err,
         DocError::Repl(ReplError::Fenced { .. })

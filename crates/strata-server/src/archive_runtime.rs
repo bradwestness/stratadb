@@ -1,6 +1,5 @@
 //! Background archiving of the live owner's committed and applied journal prefix.
 
-use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,21 +8,25 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use strata_node::TierProfile;
 use strata_node::archive::{
-    ArchivePartition, SegmentUploader, UploadHandle, UploadReceipt, UploaderConfig,
+    ArchiveIncarnation, ArchivePartition, SegmentUploader, UploadHandle, UploadReceipt,
+    UploaderConfig,
 };
 use strata_node::coord::PartitionHead;
-use strata_node::doc::{DocLogRecord, PartitionDocumentStore};
+use strata_node::doc::{ArchivePrefix, DocLogRecord, PartitionDocumentStore};
 use strata_node::repl::{
     LogRecord, MAX_RPC_ENTRIES_WIRE_BYTES, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle,
 };
-use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPosition};
+use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPoint, LogPosition};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 mod catalogs;
+pub(crate) mod durability;
 mod resume;
+mod slot;
 #[cfg(test)]
 mod tests;
 
@@ -89,39 +92,44 @@ impl Env for ArchiveUploadEnv {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ArchiveSource {
+    head: Arc<PartitionHead>,
+    prefix: watch::Receiver<Option<ArchivePrefix>>,
+}
+
+impl ArchiveSource {
+    pub(crate) fn new(store: &PartitionDocumentStore) -> Option<Self> {
+        let head = store.owner().head();
+        (head.tier_profile == TierProfile::Full).then(|| Self {
+            head: Arc::new(head.clone()),
+            prefix: store.subscribe_archive_prefix(),
+        })
+    }
+}
+
 pub(crate) async fn spawn(ctx: &Arc<ServerContext>) -> Option<JoinHandle<()>> {
-    let store = ctx.owner_store().await?;
+    let reporter = ctx.archive_durability.reporter();
+    let source = ctx.archive_source.read().await.clone()?;
+    if source.head.owner != ctx.node_id {
+        return None;
+    }
     let node_epoch = ctx.env.local_node_epoch(&ctx.node_id)?.get();
     let Some(partition) = ArchivePartition::parse(&ctx.partition_id) else {
         tracing::warn!(partition = %ctx.partition_id, "partition ID does not support segment archiving");
         return None;
     };
+    let config = UploaderConfig {
+        generation: source.head.generation,
+        retention_class: source.head.retention_class,
+        node_id: ctx.node_id.clone(),
+        node_epoch,
+        flush_tick: FLUSH_TICK,
+        max_in_flight: 1,
+    };
     let ctx = Arc::clone(ctx);
     Some(tokio::spawn(async move {
-        let mut stop = ctx.subscribe_shutdown();
-        // A live mutation can hold this mutex across I/O before the node is ready.
-        let (config, head, applied) = {
-            let guard = tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut stop) => return,
-                guard = store.lock() => guard,
-            };
-            let head = guard.owner().head();
-            if head.tier_profile != TierProfile::Full {
-                return;
-            }
-            let config = UploaderConfig {
-                generation: head.generation,
-                retention_class: head.retention_class,
-                node_id: ctx.node_id.clone(),
-                node_epoch,
-                flush_tick: FLUSH_TICK,
-                max_in_flight: 1,
-            };
-            let applied = guard.applied_position().min(guard.owner().commit_index());
-            (config, head.clone(), applied)
-        };
-        run_archive(&ctx, config, partition, &head, applied).await;
+        run_archive(&ctx, config, partition, source, reporter).await;
     }))
 }
 
@@ -129,10 +137,15 @@ async fn run_archive(
     ctx: &ServerContext,
     config: UploaderConfig,
     partition: ArchivePartition,
-    head: &PartitionHead,
-    applied: LogPosition,
+    archive: ArchiveSource,
+    reporter: durability::Reporter,
 ) {
-    let after = resume::find(ctx, head, applied).await;
+    let applied = archive
+        .prefix
+        .borrow()
+        .map_or(LogPosition(0), |prefix| prefix.applied);
+    let resumed = resume::find(ctx, &archive.head, applied).await;
+    let after = resumed.point();
     if ctx.is_shutting_down() {
         return;
     }
@@ -149,30 +162,74 @@ async fn run_archive(
     let mut upload_stop = ctx.subscribe_shutdown();
     let mut source_stop = ctx.subscribe_shutdown();
     let catalog_rx = uploader.subscribe_landed();
+    reporter.start(resumed, handle.admission());
+    let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
+    let (upload_done, mut upload_finished) = oneshot::channel();
     let mut cursor = ArchiveCursor {
-        landed: after.position,
+        queued: after.position,
         prev_epoch: after.epoch,
-        ..ArchiveCursor::default()
     };
     let source = async {
         let result = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut source_stop) => Ok(()),
-            result = cursor.run(ctx, &config, frame_id, &handle) => result,
+            _ = &mut upload_finished => Ok(()),
+            result = cursor.run(ctx, &config, frame_id, &handle, &receipts, &archive.prefix) => result,
         };
         drop(handle);
-        drop(cursor);
+        drop(receipts);
         if let Err(err) = result {
             tracing::error!(%err, partition = %ctx.partition_id, "archive journal source stopped");
         }
     };
-    let ((), result, ()) = tokio::join!(
+    let upload = async {
+        let result = uploader
+            .run_until(wait_for_shutdown(&mut upload_stop))
+            .await;
+        let _ = upload_done.send(());
+        if let Err(err) = result {
+            tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");
+        }
+    };
+    tokio::join!(
         source,
-        uploader.run_until(wait_for_shutdown(&mut upload_stop)),
+        upload,
+        collect_receipts(ctx, pending, reporter, &config),
         catalogs::run(ctx, &config, catalog_rx, after.position),
     );
-    if let Err(err) = result {
-        tracing::error!(%err, partition = %ctx.partition_id, "archive segment uploader stopped");
+}
+
+struct PendingReceipt {
+    after: LogPoint,
+    position: LogPosition,
+    receipt: UploadReceipt,
+}
+
+async fn collect_receipts(
+    ctx: &ServerContext,
+    mut pending: mpsc::Receiver<PendingReceipt>,
+    reporter: durability::Reporter,
+    config: &UploaderConfig,
+) {
+    let stream = Arc::new(slot::SlotStream {
+        generation: config.generation,
+        retention_class: config.retention_class,
+        incarnation: ArchiveIncarnation {
+            node_id: config.node_id.clone(),
+            node_epoch: config.node_epoch,
+        },
+    });
+    let mut force = ctx.subscribe_force_cancel();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut force) => {}
+        () = async {
+            while let Some(PendingReceipt { after, position, receipt }) = pending.recv().await {
+                let Ok(segment) = receipt.wait().await else { break };
+                let Some(sequence) = NonZeroU64::new(segment.header.sequence) else { break };
+                reporter.land(&stream, sequence, after, position);
+            }
+        } => {}
     }
 }
 
@@ -183,25 +240,17 @@ struct ActivatedPrefix {
 }
 
 impl ActivatedPrefix {
-    fn capture(store: &PartitionDocumentStore, config: &UploaderConfig) -> Option<Self> {
-        let owner = store.owner();
-        let head = owner.head();
-        if owner.is_stepped_down()
-            || !head.activated
-            || head.tier_profile != TierProfile::Full
-            || head.generation != config.generation
-            || head.retention_class != config.retention_class
+    fn for_upload(prefix: ArchivePrefix, config: &UploaderConfig) -> Option<Self> {
+        if prefix.node_epoch != config.node_epoch
+            || prefix.generation != config.generation
+            || prefix.retention_class != config.retention_class
         {
             return None;
         }
-        let history = head.owner_history.get(&head.epoch.0)?;
-        if !history.authorizes_upload(&config.node_id, config.node_epoch) {
-            return None;
-        }
         Some(Self {
-            epoch: head.epoch,
-            barrier: history.first_position?,
-            applied: store.applied_position().min(owner.commit_index()),
+            epoch: prefix.epoch,
+            barrier: prefix.barrier,
+            applied: prefix.applied,
         })
     }
 
@@ -243,39 +292,27 @@ impl ActivatedPrefix {
 
 #[derive(Default)]
 struct ArchiveCursor {
-    landed: LogPosition,
+    queued: LogPosition,
     prev_epoch: Epoch,
-    pending: VecDeque<(LogPosition, UploadReceipt)>,
 }
 
 impl ArchiveCursor {
-    fn next_position(&self) -> Option<LogPosition> {
-        self.pending
-            .back()
-            .map_or(self.landed, |(position, _)| *position)
-            .0
-            .checked_add(1)
-            .map(LogPosition)
-    }
-
     async fn run(
         &mut self,
         ctx: &ServerContext,
         config: &UploaderConfig,
         partition_id: u64,
         handle: &UploadHandle,
+        receipts: &mpsc::Sender<PendingReceipt>,
+        applied: &watch::Receiver<Option<ArchivePrefix>>,
     ) -> Result<()> {
         loop {
-            self.queue_committed(ctx, config, partition_id, handle)
+            self.queue_committed(ctx, config, partition_id, handle, receipts, applied)
                 .await?;
-            if self.next_position().is_none() {
-                return self.drain_receipts().await;
+            if self.queued.0 == u64::MAX {
+                return Ok(());
             }
-            if self.pending.is_empty() {
-                ctx.env.clock().sleep(POLL_INTERVAL).await;
-            } else {
-                self.drain_receipts().await?;
-            }
+            ctx.env.clock().sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -285,6 +322,8 @@ impl ArchiveCursor {
         config: &UploaderConfig,
         partition_id: u64,
         handle: &UploadHandle,
+        receipts: &mpsc::Sender<PendingReceipt>,
+        applied: &watch::Receiver<Option<ArchivePrefix>>,
     ) -> Result<()> {
         let replica = ctx
             .replica
@@ -294,15 +333,10 @@ impl ArchiveCursor {
             .env
             .log_device()
             .context("archive owner has no journal")?;
-        let store = ctx
-            .owner_store()
-            .await
-            .context("archive owner has no document store")?;
-        while let Some(next) = self.next_position() {
-            let prefix = {
-                let guard = store.lock().await;
-                ActivatedPrefix::capture(&guard, config)
-            };
+        while let Some(next) = self.queued.0.checked_add(1).map(LogPosition) {
+            let prefix = applied
+                .borrow()
+                .and_then(|prefix| ActivatedPrefix::for_upload(prefix, config));
             if let Some(prefix) = prefix.filter(|prefix| next <= prefix.applied) {
                 let slice = replica
                     .read_committed_slice(
@@ -316,7 +350,7 @@ impl ArchiveCursor {
                     .await?;
                 if slice.promised_epoch == prefix.epoch
                     && self
-                        .queue_slice(partition_id, &prefix, slice.entries, handle)
+                        .queue_slice(partition_id, &prefix, slice.entries, handle, receipts)
                         .await?
                 {
                     continue;
@@ -333,36 +367,31 @@ impl ArchiveCursor {
         prefix: &ActivatedPrefix,
         entries: Vec<LogEntry>,
         handle: &UploadHandle,
+        receipts: &mpsc::Sender<PendingReceipt>,
     ) -> Result<bool> {
         let mut advanced = false;
         for entry in entries
             .into_iter()
             .take_while(|entry| entry.position <= prefix.applied)
         {
-            if self.pending.len() == MAX_PENDING_RECEIPTS {
-                self.land_next().await?;
-            }
+            let slot = receipts
+                .reserve()
+                .await
+                .context("archive receipt collector stopped")?;
             let frame = prefix.encode(partition_id, self.prev_epoch, &entry)?;
             let receipt = handle.queue(prefix.epoch, frame).await?;
-            self.pending.push_back((entry.position, receipt));
+            slot.send(PendingReceipt {
+                after: LogPoint {
+                    position: self.queued,
+                    epoch: self.prev_epoch,
+                },
+                position: entry.position,
+                receipt,
+            });
+            self.queued = entry.position;
             self.prev_epoch = entry.epoch;
             advanced = true;
         }
         Ok(advanced)
-    }
-
-    async fn land_next(&mut self) -> Result<()> {
-        if let Some((position, receipt)) = self.pending.pop_front() {
-            receipt.wait().await?;
-            self.landed = position;
-        }
-        Ok(())
-    }
-
-    async fn drain_receipts(&mut self) -> Result<()> {
-        while !self.pending.is_empty() {
-            self.land_next().await?;
-        }
-        Ok(())
     }
 }

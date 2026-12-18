@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Full-profile `Put`, `Patch`, `Delete`, and `Batch` support `ARCHIVED` durability with a ten-second post-commit wait for a trusted segment. Idempotent retries can request stronger durability for the original commit, including after the cached result is evicted. A bounded journal lookup recovers positions omitted from the idempotency index and returns a retryable error if it cannot establish whether a key committed. Archive confirmation checks that the segment still contains the original entry. Clients must check the response for explicit archive confirmation.
 - Archive catalog discovery pages immediate objects in a single uploader incarnation. It reports removed or invalid catalogs, including corrupt filesystem frames and unreadable cloud objects, and retries transient failures at the same candidate. Cloud adapters enforce listing entry and range body limits. Catalog publication retries a minute if its existing object disappears during collision readback.
 - The catalog replay reader streams full-profile journal entries from a verified anchor. It checks physical gaps and fences, activation history, and each entry's predecessor before advancing.
 - Live full-profile owners publish UTC-minute catalogs from durable, activation-verified segment streams. Catalogs support textual partition IDs and keep a separate watermark for each head.

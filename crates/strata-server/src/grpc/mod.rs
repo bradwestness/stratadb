@@ -27,6 +27,7 @@ pub use self::status::{
     ERROR_DOMAIN, map_coord_error, map_doc_error, map_proto_error, map_repl_error,
 };
 
+use crate::archive_runtime::{ArchiveSource, durability::ArchiveDurability};
 use crate::env::ServerEnv;
 
 use self::admin_service::StrataAdminService;
@@ -94,6 +95,8 @@ pub struct ServerContext {
     pub env: Arc<ServerEnv>,
     pub replica: Option<Arc<ReplicaState>>,
     pub store: RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>,
+    pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
+    pub(crate) archive_durability: ArchiveDurability,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -129,6 +132,8 @@ impl ServerContext {
             env,
             replica,
             store: RwLock::new(None),
+            archive_source: RwLock::new(None),
+            archive_durability: ArchiveDurability::default(),
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,
@@ -233,6 +238,7 @@ impl ServerContext {
     /// Installs the activated owner [`PartitionDocumentStore`] for serving `StrataData` requests.
     pub async fn set_owner_store(&self, mut store: PartitionDocumentStore) {
         self.flush_pending_external_wall(&mut store);
+        *self.archive_source.write().await = ArchiveSource::new(&store);
         let handle = Arc::new(Mutex::new(store));
         {
             let mut guard = self.store.write().await;

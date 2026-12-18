@@ -187,3 +187,47 @@ async fn publish_prior_archive(config: ServerConfig) -> (u64, DocumentVersion) {
     owner.shutdown().await.unwrap();
     (incarnation, version)
 }
+
+#[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
+#[tokio::test]
+async fn archived_retry_revalidates_the_original_slot_after_catalog_removal() {
+    use strata_proto::v1::Durability;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = || rf1_config(dir.path());
+    let (incarnation, prior) = publish_prior_archive(config()).await;
+    let store = FilesystemObjectStore::open(dir.path().join("store")).unwrap();
+    let catalog = latest_catalog(&store, incarnation).await;
+    let restarted = RunningNode::start(config()).await.unwrap();
+    let new = put_document(&restarted, "new").await;
+    // This requires the new uploader to have skipped the verified prefix.
+    archived_write(&restarted, point(&prior), new.position, "new").await;
+    store
+        .delete(&catalog_path(1, "node-a", incarnation, catalog.created_at_ms).unwrap())
+        .await
+        .unwrap();
+
+    let mut client = StrataDataClient::connect(restarted.endpoint_uri())
+        .await
+        .unwrap();
+    let request = PutRequest {
+        durability: Durability::Archived as i32,
+        ..put_request("prior")
+    };
+    let response = client.put(request.clone()).await.unwrap().into_inner();
+    assert_eq!(response.achieved_durability(), Durability::Archived);
+    assert!(response.deduplicated);
+    assert_eq!(response.version, Some(prior));
+
+    replace_archived_write(
+        &store,
+        &old_stream(incarnation),
+        LogPosition(prior.position),
+    )
+    .await;
+    assert_eq!(
+        client.put(request).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    restarted.shutdown().await.unwrap();
+}

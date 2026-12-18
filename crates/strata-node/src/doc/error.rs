@@ -43,6 +43,8 @@ pub enum DocError {
         expected: Option<DocumentVersion>,
         actual: Option<DocumentVersion>,
     },
+    #[error("admission for new document writes is closed")]
+    WriteAdmissionClosed,
     #[error("document not found")]
     NotFound,
     #[error(
@@ -54,6 +56,8 @@ pub enum DocError {
     },
     #[error("idempotency key {key:?} was already committed with a different mutation")]
     IdempotencyConflict { key: String },
+    #[error("committed journal idempotency lookup could not complete")]
+    IdempotencyLookupUnavailable,
     #[error("patch error: {0}")]
     Patch(#[from] PatchError),
     #[error("replication error: {0}")]

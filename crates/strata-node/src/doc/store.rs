@@ -11,6 +11,7 @@ use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 use crate::hlc::BoundedHlc;
 use crate::repl::{CommitOutcome, PartitionOwner};
 
+use super::archive_prefix::ArchivePrefix;
 use super::error::DocError;
 use super::idempotency::{CachedIdempotency, IdempotencyTable};
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
@@ -36,6 +37,8 @@ pub struct PartitionDocumentStore {
     pub(super) applied_position: LogPosition,
     pub(super) idempotency: IdempotencyTable,
     pub(super) hlc: BoundedHlc,
+    pub(super) committed_hlc_us: i64,
+    pub(super) archive_prefix: tokio::sync::watch::Sender<Option<ArchivePrefix>>,
 }
 
 impl PartitionDocumentStore {
@@ -60,6 +63,8 @@ impl PartitionDocumentStore {
             memtable: BTreeMap::new(),
             applied_position: LogPosition(0),
             hlc: BoundedHlc::default(),
+            committed_hlc_us: 0,
+            archive_prefix: tokio::sync::watch::Sender::new(None),
         };
         store.sync_applied_log().await?;
         Ok(store)
@@ -75,6 +80,7 @@ impl PartitionDocumentStore {
     /// such as membership reconciliation).
     #[must_use]
     pub fn owner_mut(&mut self) -> &mut PartitionOwner {
+        self.archive_prefix.send_replace(None);
         &mut self.owner
     }
 
@@ -118,7 +124,7 @@ impl PartitionDocumentStore {
         self.hlc.observe_external_wall(wall_us, now);
     }
 
-    /// Returns the estimated RAM bytes currently retained by the durable idempotency table.
+    /// Returns the estimated RAM bytes currently retained by cached idempotency responses.
     #[must_use]
     pub const fn idempotency_bytes(&self) -> usize {
         self.idempotency.retained_bytes()
@@ -149,6 +155,16 @@ impl PartitionDocumentStore {
     /// Commits a single UTF-8 JSON document upsert with optional optimistic concurrency
     /// (`if_version` / `if_not_exists`) and durable idempotency (`I1`–`I6`).
     pub async fn put<E: Env>(&mut self, env: &E, req: PutRequest) -> Result<PutResult, DocError> {
+        self.put_with_admission(env, req, || true).await
+    }
+
+    /// Checks admission before appending a new Put record. Replays can still succeed.
+    pub async fn put_with_admission<E: Env>(
+        &mut self,
+        env: &E,
+        req: PutRequest,
+        admit: impl FnOnce() -> bool + Send,
+    ) -> Result<PutResult, DocError> {
         validate_put_request(&req)?;
         let fp = fingerprint_put(&req);
         if let Some(cached) = self
@@ -173,7 +189,7 @@ impl PartitionDocumentStore {
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
         };
-        let committed = self.commit_and_apply_record(env, record).await?;
+        let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_put_result(false)
     }
 
@@ -183,6 +199,16 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         req: PatchRequest,
+    ) -> Result<PatchResult, DocError> {
+        self.patch_with_admission(env, req, || true).await
+    }
+
+    /// Checks admission before appending a new Patch record. Replays can still succeed.
+    pub async fn patch_with_admission<E: Env>(
+        &mut self,
+        env: &E,
+        req: PatchRequest,
+        admit: impl FnOnce() -> bool + Send,
     ) -> Result<PatchResult, DocError> {
         validate_patch_request(&req)?;
         let fp = fingerprint_patch(&req);
@@ -208,7 +234,7 @@ impl PartitionDocumentStore {
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
         };
-        let committed = self.commit_and_apply_record(env, record).await?;
+        let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_patch_result(req.return_document, false)
     }
 
@@ -217,6 +243,16 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         req: DeleteRequest,
+    ) -> Result<DeleteResult, DocError> {
+        self.delete_with_admission(env, req, || true).await
+    }
+
+    /// Checks admission before appending a new Delete record. Replays can still succeed.
+    pub async fn delete_with_admission<E: Env>(
+        &mut self,
+        env: &E,
+        req: DeleteRequest,
+        admit: impl FnOnce() -> bool + Send,
     ) -> Result<DeleteResult, DocError> {
         validate_delete_request(&req)?;
         let fp = fingerprint_delete(&req);
@@ -247,6 +283,7 @@ impl PartitionDocumentStore {
             return Ok(DeleteResult {
                 deleted: false,
                 version: None,
+                commit_version: None,
                 previous: None,
                 deduplicated: false,
             });
@@ -259,7 +296,7 @@ impl PartitionDocumentStore {
             idempotency_key: req.idempotency_key,
             mutations: vec![mutation],
         };
-        let committed = self.commit_and_apply_record(env, record).await?;
+        let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_delete_result(false)
     }
 
@@ -269,6 +306,16 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         req: BatchRequest,
+    ) -> Result<BatchResult, DocError> {
+        self.batch_with_admission(env, req, || true).await
+    }
+
+    /// Checks admission before appending a new Batch record. Replays can still succeed.
+    pub async fn batch_with_admission<E: Env>(
+        &mut self,
+        env: &E,
+        req: BatchRequest,
+        admit: impl FnOnce() -> bool + Send,
     ) -> Result<BatchResult, DocError> {
         validate_batch_request(&req, self.config.group_depth)?;
         let fp = fingerprint_batch(&req);
@@ -319,47 +366,36 @@ impl PartitionDocumentStore {
             idempotency_key: req.idempotency_key,
             mutations,
         };
-        let committed = self.commit_and_apply_record(env, record).await?;
+        let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_batch_result(&return_patch_docs, false)
     }
 
-    async fn prepare_and_check_idempotency<E: Env>(
-        &mut self,
-        env: &E,
-        key: Option<&str>,
-        kind: DocRecordKind,
-        fp: u64,
-    ) -> Result<Option<CachedIdempotency>, DocError> {
-        self.owner
-            .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
-            .await?;
-        let _ = self
-            .owner
-            .commit_pending(env, self.config.reconfig_policy.as_ref())
-            .await?;
-        self.sync_applied_log().await?;
-        let Some(k) = key else {
-            return Ok(None);
-        };
-        if matches!(self.idempotency.lookup(k, kind, fp), Ok(None)) {
-            return Ok(None);
-        }
-        // Confirm linearizable read authority (`I5`, `I6`) before serving a cached hit or
-        // returning `IdempotencyConflict`, so fenced/partitioned owners step down or report
-        // quorum failure instead of answering from stale in-memory state.
-        self.confirm_read_authority(env).await?;
-        Ok(self.idempotency.lookup(k, kind, fp)?.cloned())
+    pub(super) async fn prepare_mutation<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+        let result = self.recover_pending(env).await;
+        self.finish_owner_operation(result).await
     }
 
-    async fn confirm_read_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+    async fn recover_pending<E: Env>(&mut self, env: &E) -> Result<(), crate::repl::ReplError> {
+        let policy = self.config.reconfig_policy.as_ref();
+        self.owner.resume_reconfig_if_needed(env, policy).await?;
+        self.owner.commit_pending(env, policy).await?;
+        Ok(())
+    }
+
+    pub(super) async fn confirm_read_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+        let result = self.read_index(env).await;
+        self.finish_owner_operation(result).await
+    }
+
+    async fn read_index<E: Env>(&mut self, env: &E) -> Result<(), crate::repl::ReplError> {
         self.owner
             .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
             .await?;
-        let _ = match &self.config.reconfig_policy {
+        match &self.config.reconfig_policy {
             Some(policy) => self.owner.read_index_with_shrink(env, policy).await?,
             None => self.owner.read_index(env).await?,
         };
-        self.sync_applied_log().await
+        Ok(())
     }
 
     async fn evaluate_with_authority<E, T, F>(&mut self, env: &E, eval: F) -> Result<T, DocError>
@@ -386,6 +422,7 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         record: DocLogRecord,
+        admit: impl FnOnce() -> bool,
     ) -> Result<CachedIdempotency, DocError> {
         let encoded_len = record.encoded_len()?;
         if encoded_len > MAX_DOC_LOG_RECORD_BYTES {
@@ -394,17 +431,32 @@ impl PartitionDocumentStore {
             )));
         }
         let encoded = record.encode()?;
-        let committed_pos = match &self.config.reconfig_policy {
-            Some(policy) => match self
+        if !admit() {
+            return Err(DocError::WriteAdmissionClosed);
+        }
+        let commit = match &self.config.reconfig_policy {
+            Some(policy) => self
                 .owner
                 .commit_batch_with_shrink(env, vec![encoded], policy)
-                .await?
-            {
-                CommitOutcome::Committed { positions }
-                | CommitOutcome::ShrunkAndCommitted { positions, .. } => positions[0],
-            },
-            None => self.owner.commit_batch(env, vec![encoded]).await?[0],
+                .await
+                .map(|outcome| match outcome {
+                    CommitOutcome::Committed { positions }
+                    | CommitOutcome::ShrunkAndCommitted { positions, .. } => positions[0],
+                }),
+            None => self
+                .owner
+                .commit_batch(env, vec![encoded])
+                .await
+                .map(|positions| positions[0]),
         };
+        let committed_pos = match commit {
+            Ok(position) => position,
+            Err(err) => {
+                self.publish_archive_prefix();
+                return Err(err.into());
+            }
+        };
+        self.sync_applied_log().await?;
         let point = self
             .owner
             .local_replica()
@@ -416,7 +468,6 @@ impl PartitionDocumentStore {
                     committed_pos.0
                 ))
             })?;
-        self.sync_applied_log().await?;
         let version = DocumentVersion {
             epoch: point.epoch,
             position: point.position,

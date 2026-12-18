@@ -52,7 +52,8 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 ### 2.4 Per-Write Options & TTL
 
 - `if_version`: optional `uint64`. `0` (`if_not_exists`) requires the key not to exist (an expired TTL document counts as missing).
-- `idempotency_key`: optional UTF-8 string (`<= 128` bytes) in the request body. Retrying the same key with the same mutation payload replays the cached `WriteResponse` (waiting for upload if `ARCHIVED`). Retrying the same key with a **different** mutation payload fails with `ALREADY_EXISTS` (`IDEMPOTENCY_CONFLICT`).
+- `idempotency_key`: optional UTF-8 string (`<= 128` bytes) in the request body. Retrying the same key with the same mutation payload replays the original mutation result (waiting for upload if `ARCHIVED`). Retrying the same key with a **different** mutation payload fails with `ALREADY_EXISTS` (`IDEMPOTENCY_CONFLICT`).
+- `durability`: defaults to `REPLICATED`. On full-profile owners, `ARCHIVED` waits up to `10 s` after commit for a trusted archive segment containing the mutation's journal entry. `DEADLINE_EXCEEDED` with reason `ARCHIVE_TIMEOUT` means the mutation committed and archive acknowledgement timed out. An idempotent retry can request either durability level. If the owner cannot verify that the original entry is still archived, it returns `UNAVAILABLE` without repeating the mutation. Clients requesting `ARCHIVED` must require `achieved_durability = DURABILITY_ARCHIVED` in the response, including during a rolling upgrade. A legacy owner can ignore the request field, commit at replicated durability, and return success with the confirmation absent. For `Batch`, set durability on the outer request and check confirmation on the outer response. An unlogged delete of a missing document satisfies the requested durability without an archive entry. Each partition admits at most eight concurrent `ARCHIVED` mutations. When the limit is reached, the owner returns `RESOURCE_EXHAUSTED` before starting the mutation.
 - `oneof expiry`:
   - unset: `Put` uses the keyspace's `default_ttl_s`; `Patch` preserves the existing document's expiry setting (restarting the TTL clock from the patch commit time when a duration is set).
   - `ttl_seconds` (`uint64`, `>= 1` whole second): overrides TTL for this write.
@@ -127,6 +128,7 @@ Every error carries a standard `google.rpc.Status` containing `google.rpc.ErrorI
 | `FAILED_PRECONDITION` | `NOT_OWNER` | `NotOwner(owner_node, replica_hints)` | Yes (redirect to hinted owner/replica) |
 | `UNAVAILABLE` | `NO_QUORUM`, `FENCED`, `ACTIVATING`, `SPLIT_IN_PROGRESS`, `PROFILE_CHANGE`, `HANDOFF`, `OVERLOADED` | `Unavailable(reason, retry_after_ms)` / `SplitInProgress` | Yes (backoff with server hint) |
 | `RESOURCE_EXHAUSTED` | `BACKPRESSURE` | `RetryAfter(delay_ms, signal)` | Yes (wait `delay_ms * [1.0, 1.2]`) |
+| `DEADLINE_EXCEEDED` | `ARCHIVE_TIMEOUT` | `ErrorInfo` | Yes, with the original idempotency key |
 | `ABORTED` | `VERSION_CONFLICT` | `VersionConflict(key, expected, actual, exists, op_index)` | No (final) |
 | `ABORTED` | `CONDITION_FAILED` | `ConditionFailed(op_index, expression)` | No (final) |
 | `ALREADY_EXISTS` | `IDEMPOTENCY_CONFLICT` | `ErrorInfo` | No (final — same idempotency key used with different payload) |

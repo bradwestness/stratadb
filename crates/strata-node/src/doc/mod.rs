@@ -2,6 +2,7 @@
 //! splicing (`I13`), delete before-images (`I14`), optimistic concurrency (`if_version`),
 //! and in-flight/durable idempotency (`I6`).
 
+mod archive_prefix;
 pub mod error;
 mod idempotency;
 mod json_lexer;
@@ -15,6 +16,7 @@ pub mod store;
 pub mod types;
 mod validate;
 
+pub use archive_prefix::ArchivePrefix;
 pub use error::{DocError, PatchError};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};

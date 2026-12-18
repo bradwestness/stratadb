@@ -44,6 +44,27 @@ fn unavailable_detail(
     })
 }
 
+pub(crate) fn archive_backpressure() -> Status {
+    status_with_detail(
+        Code::ResourceExhausted,
+        "too many ARCHIVED mutations in flight for this partition",
+        "BACKPRESSURE",
+        Some(v1::error_detail::Detail::RetryAfter(v1::RetryAfter {
+            delay_ms: 100,
+            signal: v1::BackpressureSignal::UploadLag as i32,
+        })),
+    )
+}
+
+pub(crate) fn archive_timeout() -> Status {
+    status_with_detail(
+        Code::DeadlineExceeded,
+        "mutation committed but archive acknowledgement timed out",
+        "ARCHIVE_TIMEOUT",
+        None,
+    )
+}
+
 /// Maps wire validation [`ProtoError`]s into canonical gRPC statuses with `ErrorDetail`.
 #[must_use]
 pub fn map_proto_error(err: &ProtoError) -> Status {
@@ -175,6 +196,8 @@ pub fn map_doc_error(err: &DocError) -> Status {
         | DocError::CrossGroupBatch { .. } => {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
         }
+        DocError::IdempotencyLookupUnavailable => Status::unavailable(err.to_string()),
+        DocError::WriteAdmissionClosed => Status::unavailable("partition archive uploader stopped"),
         DocError::NotFound => {
             status_with_detail(Code::NotFound, err.to_string(), "DOCUMENT_NOT_FOUND", None)
         }

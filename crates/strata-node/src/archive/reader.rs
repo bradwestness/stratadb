@@ -148,6 +148,14 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         })
     }
 
+    pub(super) const fn partition_epoch(&self) -> Epoch {
+        self.head.epoch
+    }
+
+    pub(super) fn set_starting_slot(&mut self, sequence: std::num::NonZeroU64) {
+        self.sequence = Some(sequence.get());
+    }
+
     /// Returns the archive generation pinned at open.
     #[must_use]
     pub const fn generation(&self) -> u64 {

@@ -601,11 +601,7 @@ fn aggregate_patch_and_batch_payload_bounds_enforced() {
                 })),
             },
         ],
-        precondition_cel: None,
-        if_version: None,
-        idempotency_key: String::new(),
-        ttl_seconds: None,
-        return_document: false,
+        ..v1::PatchRequest::default()
     };
     assert!(matches!(
         validate_patch_request(&oversized_patch),
@@ -623,17 +619,13 @@ fn aggregate_patch_and_batch_payload_bounds_enforced() {
             keyspace: Some(keyspace()),
             key: Some(simple_key()),
             json: large_doc.clone(),
-            if_version: None,
-            if_not_exists: false,
-            idempotency_key: String::new(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })),
     };
     let batch_req = v1::BatchRequest {
         keyspace: Some(keyspace()),
         ops: vec![put_op(), put_op(), put_op()],
-        idempotency_key: String::new(),
+        ..v1::BatchRequest::default()
     };
     assert!(matches!(
         validate_batch_request(&batch_req),

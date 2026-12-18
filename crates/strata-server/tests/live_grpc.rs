@@ -173,11 +173,9 @@ async fn single_node_dev_crud_patch_batch_idempotency_and_restart() {
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["tenant-a", "order-1"])),
             json: Bytes::from_static(br#"{"status":"open","qty":1}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "idem-put-1".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect("idempotent retry after restart")
@@ -194,11 +192,9 @@ async fn verify_put_get_and_idempotency(
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["tenant-a", "order-1"])),
             json: Bytes::from_static(br#"{"status":"open","qty":1}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "idem-put-1".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect("initial put")
@@ -212,11 +208,9 @@ async fn verify_put_get_and_idempotency(
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["tenant-a", "order-1"])),
             json: Bytes::from_static(br#"{"status":"open","qty":1}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "idem-put-1".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect("idempotent retry")
@@ -230,11 +224,9 @@ async fn verify_put_get_and_idempotency(
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["tenant-a", "order-1"])),
             json: Bytes::from_static(br#"{"status":"tampered","qty":9}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "idem-put-1".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect_err("conflict rejected");
@@ -246,11 +238,8 @@ async fn verify_put_get_and_idempotency(
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["tenant-a", "order-1"])),
             json: Bytes::from_static(br#"{"status":"dup"}"#),
-            if_version: None,
             if_not_exists: true,
-            idempotency_key: String::new(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect_err("if_not_exists rejected");
@@ -281,11 +270,9 @@ async fn verify_patch_and_optimistic_concurrency(
                     })),
                 },
             ],
-            precondition_cel: None,
             if_version: Some(initial_ver),
-            idempotency_key: String::new(),
-            ttl_seconds: None,
             return_document: true,
+            ..v1::PatchRequest::default()
         })
         .await
         .expect("patch succeeds")
@@ -304,11 +291,8 @@ async fn verify_patch_and_optimistic_concurrency(
                     json_value: Bytes::from_static(br#""shipped""#),
                 })),
             }],
-            precondition_cel: None,
             if_version: Some(initial_ver),
-            idempotency_key: String::new(),
-            ttl_seconds: None,
-            return_document: false,
+            ..v1::PatchRequest::default()
         })
         .await
         .expect_err("stale if_version fails");
@@ -330,11 +314,8 @@ async fn verify_batch_and_delete(
                         keyspace: Some(ks_ref("default", "default")),
                         key: Some(str_key(&["tenant-a", "order-2"])),
                         json: Bytes::from_static(br#"{"total":99}"#),
-                        if_version: None,
                         if_not_exists: true,
-                        idempotency_key: String::new(),
-                        ttl_seconds: None,
-                        return_previous: false,
+                        ..v1::PutRequest::default()
                     })),
                 },
                 v1::BatchOp {
@@ -342,11 +323,12 @@ async fn verify_batch_and_delete(
                         keyspace: Some(ks_ref("default", "default")),
                         key: Some(str_key(&["tenant-a", "order-1"])),
                         if_version: patched_version,
-                        idempotency_key: String::new(),
+                        ..v1::DeleteRequest::default()
                     })),
                 },
             ],
             idempotency_key: "idem-batch-1".to_owned(),
+            durability: 0,
         })
         .await
         .expect("batch succeeds")
@@ -373,11 +355,7 @@ async fn verify_batch_and_delete(
                         keyspace: Some(ks_ref("default", "default")),
                         key: Some(str_key(&["tenant-a", "k1"])),
                         json: Bytes::from_static(b"{}"),
-                        if_version: None,
-                        if_not_exists: false,
-                        idempotency_key: String::new(),
-                        ttl_seconds: None,
-                        return_previous: false,
+                        ..v1::PutRequest::default()
                     })),
                 },
                 v1::BatchOp {
@@ -385,15 +363,11 @@ async fn verify_batch_and_delete(
                         keyspace: Some(ks_ref("default", "default")),
                         key: Some(str_key(&["tenant-b", "k2"])),
                         json: Bytes::from_static(b"{}"),
-                        if_version: None,
-                        if_not_exists: false,
-                        idempotency_key: String::new(),
-                        ttl_seconds: None,
-                        return_previous: false,
+                        ..v1::PutRequest::default()
                     })),
                 },
             ],
-            idempotency_key: String::new(),
+            ..v1::BatchRequest::default()
         })
         .await
         .expect_err("cross-group batch rejected");
@@ -442,11 +416,8 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["k1"])),
             json: Bytes::from_static(b"{}"),
-            if_version: None,
-            if_not_exists: false,
-            idempotency_key: String::new(),
             ttl_seconds: Some(60),
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect_err("ttl_seconds");
@@ -464,10 +435,7 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
                 })),
             }],
             precondition_cel: Some("doc.a == 0".to_owned()),
-            if_version: None,
-            idempotency_key: String::new(),
-            ttl_seconds: None,
-            return_document: false,
+            ..v1::PatchRequest::default()
         })
         .await
         .expect_err("precondition_cel");
@@ -547,11 +515,9 @@ async fn two_node_rf2_live_http2_replication_fetch_heartbeat_and_restart() {
             keyspace: Some(ks_ref("default", "orders")),
             key: Some(str_key(&["t1", "o1"])),
             json: Bytes::from_static(br#"{"amount":42}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "rf2-put-1".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect("RF-2 put succeeds")
@@ -971,11 +937,9 @@ async fn ensure_partition_head_fails_closed_when_head_missing_over_existing_jour
             keyspace: Some(ks_ref("default", "orders")),
             key: Some(str_key(&["t1", "o1"])),
             json: Bytes::from_static(br#"{"v":1}"#),
-            if_version: None,
             if_not_exists: true,
             idempotency_key: "dur003-put".to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect("put succeeds");
@@ -1084,11 +1048,9 @@ async fn concurrent_rf2_cold_start_bootstraps_without_tripping_dur003() {
                     keyspace: Some(ks_ref("default", "orders")),
                     key: Some(str_key(&["t1", "cold-start"])),
                     json: Bytes::from_static(br#"{"ok":true}"#),
-                    if_version: None,
                     if_not_exists: true,
                     idempotency_key: "cold-start-put".to_owned(),
-                    ttl_seconds: None,
-                    return_previous: false,
+                    ..v1::PutRequest::default()
                 })
                 .await
                 .expect("put succeeds after concurrent cold-start")
@@ -1132,11 +1094,9 @@ async fn shutdown_aborts_queued_data_rpcs_without_executing_post_shutdown_writes
                     keyspace: Some(ks_ref("default", "default")),
                     key: Some(str_key(&["tenant-q", &format!("queued-{i}")])),
                     json: Bytes::from_static(br#"{"queued":true}"#),
-                    if_version: None,
                     if_not_exists: true,
                     idempotency_key: format!("queued-idem-{i}"),
-                    ttl_seconds: None,
-                    return_previous: false,
+                    ..v1::PutRequest::default()
                 })
                 .await
                 .map(|_| ())
@@ -1443,11 +1403,8 @@ async fn verify_stalled_put_force_cancels_on_shutdown(
                 keyspace: Some(ks_ref("default", "orders")),
                 key: Some(str_key(&["tenant-s", "order-2"])),
                 json: Bytes::from_static(br#"{"stalled":true}"#),
-                if_version: None,
-                if_not_exists: false,
                 idempotency_key: "stalled-put-1".to_owned(),
-                ttl_seconds: None,
-                return_previous: false,
+                ..v1::PutRequest::default()
             })
             .await
     });
@@ -1508,11 +1465,8 @@ async fn verify_stalled_put_force_cancels_on_drop(
                 keyspace: Some(ks_ref("default", "orders")),
                 key: Some(str_key(&["tenant-s", "order-3"])),
                 json: Bytes::from_static(br#"{"dropped":true}"#),
-                if_version: None,
-                if_not_exists: false,
                 idempotency_key: "stalled-put-drop".to_owned(),
-                ttl_seconds: None,
-                return_previous: false,
+                ..v1::PutRequest::default()
             })
             .await
     });
@@ -1620,11 +1574,7 @@ async fn assert_oversized_put_limit_exceeded(
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["electronics", "too-big"])),
             json: oversized_json,
-            if_version: None,
-            if_not_exists: false,
-            idempotency_key: String::new(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         })
         .await
         .expect_err("oversized document must fail with LIMIT_EXCEEDED");
@@ -1653,11 +1603,9 @@ async fn live_grpc_emits_typed_error_details_and_handles_head_changed_and_stle()
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["electronics", sku])),
             json: Bytes::from_static(json),
-            if_version: None,
             if_not_exists,
             idempotency_key: idem.to_owned(),
-            ttl_seconds: None,
-            return_previous: false,
+            ..v1::PutRequest::default()
         };
 
     // 1. Duplicate JSON keys emit structured BAD_REQUEST ErrorDetail.
