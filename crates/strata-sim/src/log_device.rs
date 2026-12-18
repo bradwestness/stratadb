@@ -9,7 +9,8 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    Clock, DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta,
+    Clock, DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, ReplicaMeta,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -49,6 +50,7 @@ struct DurableLog {
     last_position: LogPosition,
     entries: BTreeMap<LogPosition, LogEntry>,
     meta: Option<ReplicaMeta>,
+    checkpoint: Option<LogRecoveryCheckpoint>,
 }
 
 struct SimLogInner {
@@ -417,6 +419,7 @@ impl LogDevice for SimLogDevice {
             durable.base = base;
             durable.last_position = base.position;
             durable.entries.clear();
+            durable.checkpoint = None;
             Ok(())
         })
     }
@@ -461,5 +464,25 @@ impl LogDevice for SimLogDevice {
         self.wait_sync_or_crash(start_epoch, Duration::ZERO).await?;
         let guard = self.lock_in_epoch(start_epoch)?;
         Ok(guard.durable.meta.clone())
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        let entry_epoch = self.capture_entry_epoch(false)?;
+        let _write_lock = self.write_gate.lock().await;
+        let (inflight, delay) = self.begin_durable_write(entry_epoch, false, |_| Ok(()))?;
+        self.wait_sync_or_crash(inflight.start_epoch, delay).await?;
+        self.finish_durable_write(inflight, false, false, |durable| {
+            durable.checkpoint = Some(checkpoint);
+            Ok(())
+        })
+    }
+
+    async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
+        let start_epoch = self.capture_entry_epoch(false)?;
+        self.wait_sync_or_crash(start_epoch, Duration::ZERO).await?;
+        Ok(self.lock_in_epoch(start_epoch)?.durable.checkpoint)
     }
 }

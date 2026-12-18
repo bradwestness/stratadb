@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use strata_substrate::{LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta};
+use strata_substrate::{
+    LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, ReplicaMeta,
+};
 
 use super::codec::JournalOp;
 use super::header::SegmentHeader;
@@ -15,6 +17,7 @@ pub(crate) struct JournalState {
     pub trimmed_before: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
     pub meta: Option<ReplicaMeta>,
+    pub checkpoint: Option<LogRecoveryCheckpoint>,
 }
 
 /// Shared read-path journal state protected by an `RwLock`.
@@ -54,6 +57,7 @@ impl JournalState {
             trimmed_before: header.trimmed_before,
             entries: BTreeMap::new(),
             meta: header.meta.clone(),
+            checkpoint: None,
         }
     }
 
@@ -65,27 +69,12 @@ impl JournalState {
         truncate_after: Option<LogPosition>,
         entries: &[LogEntry],
     ) -> Result<LogPosition, LogError> {
-        let effective_last = match truncate_after {
-            Some(after) => self.last_position.min(after).max(self.base.position),
-            None => self.last_position.max(self.base.position),
-        };
-        let mut expected = effective_last
-            .0
-            .checked_add(1)
-            .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
-
-        for entry in entries {
-            if entry.position.0 != expected {
-                return Err(LogError::OutOfOrder {
-                    expected,
-                    actual: entry.position.0,
-                });
-            }
-            expected = expected
-                .checked_add(1)
-                .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
-        }
-        Ok(effective_last)
+        validate_append(
+            self.base.position,
+            self.last_position,
+            truncate_after,
+            entries,
+        )
     }
 
     /// Validates and applies a [`JournalOp`].
@@ -119,6 +108,7 @@ impl JournalState {
                 self.last_position = base.position;
                 self.trimmed_before = LogPosition(0);
                 self.entries.clear();
+                self.checkpoint = None;
                 Ok(true)
             }
             JournalOp::TrimBefore(position) => {
@@ -136,6 +126,9 @@ impl JournalState {
                 };
                 self.meta = Some(merged);
                 Ok(true)
+            }
+            JournalOp::RecoveryCheckpoint(checkpoint) => {
+                Ok(self.checkpoint.replace(*checkpoint) != Some(*checkpoint))
             }
         }
     }
@@ -169,12 +162,42 @@ impl JournalState {
     }
 }
 
+fn validate_append(
+    base_position: LogPosition,
+    last_position: LogPosition,
+    truncate_after: Option<LogPosition>,
+    entries: &[LogEntry],
+) -> Result<LogPosition, LogError> {
+    let effective_last = match truncate_after {
+        Some(after) => last_position.min(after).max(base_position),
+        None => last_position.max(base_position),
+    };
+    let mut expected = effective_last
+        .0
+        .checked_add(1)
+        .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
+
+    for entry in entries {
+        if entry.position.0 != expected {
+            return Err(LogError::OutOfOrder {
+                expected,
+                actual: entry.position.0,
+            });
+        }
+        expected = expected
+            .checked_add(1)
+            .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
+    }
+    Ok(effective_last)
+}
+
 /// Lightweight validation cursor used by group-commit staging without cloning `entries`.
 pub(crate) struct StagedCursor {
     base: LogPoint,
     last_position: LogPosition,
     trimmed_before: LogPosition,
     meta: Option<ReplicaMeta>,
+    checkpoint: Option<LogRecoveryCheckpoint>,
     min_live_position: Option<LogPosition>,
 }
 
@@ -186,6 +209,7 @@ impl StagedCursor {
             last_position: state.last_position,
             trimmed_before: state.trimmed_before,
             meta: state.meta.clone(),
+            checkpoint: state.checkpoint,
             min_live_position: state.entries.keys().next().copied(),
         }
     }
@@ -195,51 +219,13 @@ impl StagedCursor {
             JournalOp::Append {
                 truncate_after,
                 entries,
-            } => {
-                let effective_last = match truncate_after {
-                    Some(after) => self.last_position.min(*after).max(self.base.position),
-                    None => self.last_position.max(self.base.position),
-                };
-                let mut expected = effective_last
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
-                for entry in entries {
-                    if entry.position.0 != expected {
-                        return Err(LogError::OutOfOrder {
-                            expected,
-                            actual: entry.position.0,
-                        });
-                    }
-                    expected = expected
-                        .checked_add(1)
-                        .ok_or_else(|| LogError::Io("log position overflow".to_owned()))?;
-                }
-                let truncated = truncate_after.is_some_and(|after| after < self.last_position);
-                if entries.is_empty() && !truncated {
-                    return Ok(false);
-                }
-                self.last_position = entries.last().map_or(effective_last, |e| e.position);
-                if let Some(first) = entries.first() {
-                    self.min_live_position = Some(
-                        self.min_live_position
-                            .map_or(first.position, |prev| prev.min(first.position)),
-                    );
-                } else if truncated
-                    && (self.last_position <= self.base.position
-                        || self
-                            .min_live_position
-                            .is_some_and(|min_p| min_p > self.last_position))
-                {
-                    self.min_live_position = None;
-                }
-                Ok(true)
-            }
+            } => self.stage_append(*truncate_after, entries),
             JournalOp::Reset(base) => {
                 self.base = *base;
                 self.last_position = base.position;
                 self.trimmed_before = LogPosition(0);
                 self.min_live_position = None;
+                self.checkpoint = None;
                 Ok(true)
             }
             JournalOp::TrimBefore(pos) => {
@@ -264,7 +250,42 @@ impl StagedCursor {
                 self.meta = Some(merged);
                 Ok(true)
             }
+            JournalOp::RecoveryCheckpoint(checkpoint) => {
+                Ok(self.checkpoint.replace(*checkpoint) != Some(*checkpoint))
+            }
         }
+    }
+
+    fn stage_append(
+        &mut self,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<bool, LogError> {
+        let effective_last = validate_append(
+            self.base.position,
+            self.last_position,
+            truncate_after,
+            entries,
+        )?;
+        let truncated = truncate_after.is_some_and(|after| after < self.last_position);
+        if entries.is_empty() && !truncated {
+            return Ok(false);
+        }
+        self.last_position = entries.last().map_or(effective_last, |e| e.position);
+        if let Some(first) = entries.first() {
+            self.min_live_position = Some(
+                self.min_live_position
+                    .map_or(first.position, |prev| prev.min(first.position)),
+            );
+        } else if truncated
+            && (self.last_position <= self.base.position
+                || self
+                    .min_live_position
+                    .is_some_and(|min_p| min_p > self.last_position))
+        {
+            self.min_live_position = None;
+        }
+        Ok(true)
     }
 }
 

@@ -20,7 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use strata_substrate::{
-    DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta,
+    DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
+    ReplicaMeta,
 };
 use tokio::sync::oneshot;
 
@@ -265,5 +266,32 @@ impl LogDevice for FormattedJournal {
                 Ok(guard.state.meta.clone())
             });
         ready(res)
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        if !cfg!(unix) {
+            return Err(LogError::Io(
+                "durable recovery checkpoints require Unix directory sync".into(),
+            ));
+        }
+        self.submit_op(JournalOp::RecoveryCheckpoint(checkpoint), 53)
+            .await
+    }
+
+    fn load_recovery_checkpoint(
+        &self,
+    ) -> impl Future<Output = Result<Option<LogRecoveryCheckpoint>, LogError>> + Send {
+        let result = self
+            .shared_state
+            .read()
+            .map_err(|e| LogError::Io(format!("journal read lock poisoned: {e}")))
+            .and_then(|guard| {
+                guard.check_healthy()?;
+                Ok(guard.state.checkpoint)
+            });
+        ready(result)
     }
 }

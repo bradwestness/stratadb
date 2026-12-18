@@ -1,5 +1,7 @@
 //! Bounded journal reconstruction for an unactivated full-profile takeover.
 
+use std::sync::Arc;
+
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
@@ -17,6 +19,7 @@ use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 mod degraded_coverage;
 mod planned;
 mod replay_budget;
+mod replica_readiness;
 mod writer;
 
 pub(super) use degraded_coverage::verify_activation_uploads;
@@ -26,6 +29,7 @@ pub(crate) use replay_budget::{
 
 use degraded_coverage::{UploadCheck, verify_replay_uploads};
 use replay_budget::ReplayBudget;
+use replica_readiness::{ReplicaReadiness, verify_local_anchor, verify_restore_replica};
 use writer::RestoreWriter;
 
 /// A journal range from a sealed stream selected by the caller's takeover plan.
@@ -170,7 +174,11 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     anchor: LogPoint,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
     let prefix = preflight_restore(snapshot, sources, local, anchor, false, None).await?;
-    write_restore(snapshot, sources, local, log, prefix).await
+    let head = snapshot.head();
+    prefix
+        .fence_checkpoint(log, local, head, head.epoch, None)
+        .await?;
+    write_restore(snapshot, sources, local, log, &prefix).await
 }
 
 pub(super) struct VerifiedPrefix {
@@ -184,6 +192,7 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
     snapshot: &'a TakeoverSnapshot<'a, S>,
     sources: &[FencedRecoverySource<'a, S>],
     local: &ReplicaState,
+    log: &impl LogDevice,
     anchor: LogPoint,
     previous: &OwnerHistoryEntry,
 ) -> Result<VerifiedPrefix, FencedRestoreError> {
@@ -192,6 +201,8 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
     verify_local_anchor(local, anchor).await?;
     let prefix = verify_prefix(snapshot, sources, local, anchor).await?;
     verify_restore_boundary(head, previous, activation, prefix.through)?;
+    let target = strata_substrate::Epoch(head.epoch.0.saturating_add(1));
+    verify_restore_replica(log, local, target, anchor, prefix.through).await?;
     verify_replay_uploads(
         snapshot,
         activation.epoch,
@@ -205,6 +216,13 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
 }
 
 impl VerifiedPrefix {
+    const fn readiness(&self) -> ReplicaReadiness {
+        ReplicaReadiness {
+            anchor: self.anchor,
+            through: self.through,
+        }
+    }
+
     async fn matches_entry(&self, entry: &LogEntry, local: &ReplicaState) -> bool {
         if entry.position <= self.anchor.position {
             return local.matches_entry(entry).await;
@@ -223,8 +241,8 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     local: &ReplicaState,
     anchor: LogPoint,
     activating: bool,
-    verified_prefix: Option<VerifiedPrefix>,
-) -> Result<VerifiedPrefix, FencedRestoreError> {
+    verified_prefix: Option<Arc<VerifiedPrefix>>,
+) -> Result<Arc<VerifiedPrefix>, FencedRestoreError> {
     let head = snapshot.head();
     validate_takeover(head, local, sources.is_empty())?;
     snapshot.verify_current().await?;
@@ -236,7 +254,7 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     let activation = final_activation(head, sources.last(), &previous)?;
     let prefix = match verified_prefix {
         Some(prefix) => prefix,
-        None => verify_prefix(snapshot, sources, local, anchor).await?,
+        None => Arc::new(verify_prefix(snapshot, sources, local, anchor).await?),
     };
     verify_restore_boundary(head, &previous, activation, prefix.through)?;
     let barrier = epoch_barrier_entry(head, prefix.through)?;
@@ -278,29 +296,25 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
     sources: &[FencedRecoverySource<'a, S>],
     local: &ReplicaState,
     log: &L,
-    prefix: VerifiedPrefix,
+    prefix: &VerifiedPrefix,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
     let head = snapshot.head();
+    snapshot.verify_current().await?;
+    // Check again after fencing appends from older epochs.
+    prefix.readiness().fence(log, local, head.epoch).await?;
     let VerifiedPrefix {
         anchor,
         through,
-        entries,
-    } = prefix;
-    snapshot.verify_current().await?;
-    let promised_epoch = local.fence_epoch(log, head.epoch).await?;
-    if promised_epoch != head.epoch {
-        return Err(ReplError::Fenced { promised_epoch }.into());
-    }
-    // Check again after fencing appends from older epochs.
-    verify_restore_replica(log, local, head, anchor, through).await?;
+        ref entries,
+    } = *prefix;
 
     let mut writer = RestoreWriter::new(log, local, head, anchor, through);
     if planned::uses_planned_sources(sources) {
-        planned::verify_second_pass(snapshot, sources, local, anchor, &entries).await?;
-        writer.append_verified(entries).await?;
+        planned::verify_second_pass(snapshot, sources, local, anchor, entries).await?;
+        writer.append_verified(entries.iter().cloned()).await?;
     } else {
         writer
-            .replay(snapshot, sources, entries.into_iter())
+            .replay(snapshot, sources, entries.iter().cloned())
             .await?;
     }
     snapshot.verify_current().await?;
@@ -336,56 +350,6 @@ fn validate_takeover(
     if head.prev_quorum.is_some() {
         // Ordinary recovery treats a later durable barrier as quorum reconciliation evidence.
         return Err(FencedRestoreError::PendingPriorQuorum);
-    }
-    Ok(())
-}
-
-pub(super) async fn preflight_conversion(
-    log: &impl LogDevice,
-    local: &ReplicaState,
-    head: &PartitionHead,
-    prefix: &VerifiedPrefix,
-) -> Result<(), FencedRestoreError> {
-    verify_restore_replica(log, local, head, prefix.anchor, prefix.through).await
-}
-
-async fn verify_restore_replica(
-    log: &impl LogDevice,
-    local: &ReplicaState,
-    head: &PartitionHead,
-    anchor: LogPoint,
-    through: LogPoint,
-) -> Result<(), FencedRestoreError> {
-    if let Some(meta) = log.load_meta().await.map_err(ReplError::from)? {
-        if meta.promised_epoch > head.epoch {
-            return Err(ReplError::Fenced {
-                promised_epoch: meta.promised_epoch,
-            }
-            .into());
-        }
-        let required = meta.min_witness_point;
-        // Replay ends in the last activated epoch. The pinned history proves
-        // every intervening epoch abandoned, so a position-1 floor from any
-        // of those epochs or this unactivated claim can only guard catch-up.
-        let retry_floor = required.position == LogPosition(1)
-            && through.epoch < required.epoch
-            && required.epoch <= head.epoch;
-        if !retry_floor && (through.position < required.position || through.epoch < required.epoch)
-        {
-            return Err(FencedRestoreError::Witness(required));
-        }
-    }
-    verify_local_anchor(local, anchor).await
-}
-
-async fn verify_local_anchor(
-    local: &ReplicaState,
-    anchor: LogPoint,
-) -> Result<(), FencedRestoreError> {
-    if anchor.position < local.commit_index().await
-        || local.point_at(anchor.position).await != Some(anchor)
-    {
-        return Err(FencedRestoreError::Anchor(anchor));
     }
     Ok(())
 }

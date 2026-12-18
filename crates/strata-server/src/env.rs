@@ -16,8 +16,8 @@ use strata_node::StrataNode;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry,
-    LogError, LogPoint, LogPosition, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode,
-    Redundancy, ReplicaMeta, StoreError, Stored,
+    LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, Object, ObjectMeta, ObjectPath,
+    ObjectStore, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -194,6 +194,23 @@ impl LogDevice for ConfiguredLogDevice {
         match self {
             Self::Formatted(l) => l.load_meta().await,
             Self::Memory(l) => l.load_meta().await,
+        }
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        match self {
+            Self::Formatted(l) => l.save_recovery_checkpoint(checkpoint).await,
+            Self::Memory(l) => l.save_recovery_checkpoint(checkpoint).await,
+        }
+    }
+
+    async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
+        match self {
+            Self::Formatted(l) => l.load_recovery_checkpoint().await,
+            Self::Memory(l) => l.load_recovery_checkpoint().await,
         }
     }
 }

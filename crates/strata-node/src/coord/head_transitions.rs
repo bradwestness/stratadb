@@ -66,6 +66,7 @@ impl PartitionHead {
         next.write_nonce = write_nonce;
         next.activated = true;
         next.sealed_recovery_required = false;
+        next.sealed_recovery_anchor = None;
         next.prev_quorum = None;
         if let Some(pos) = barrier_pos
             && let Some(entry) = next.owner_history.get_mut(&next.epoch.0)
@@ -406,6 +407,7 @@ impl PartitionHead {
 
     fn record_successor(next: &mut Self) {
         next.sealed_recovery_required = false;
+        next.sealed_recovery_anchor = None;
         next.owner_history.insert(
             next.epoch.0,
             OwnerHistoryEntry::with_node_epoch(next.epoch, &next.owner, next.owner_node_epoch),

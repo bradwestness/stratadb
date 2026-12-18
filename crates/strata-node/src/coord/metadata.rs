@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use strata_substrate::{Epoch, LogPosition};
+use strata_substrate::{Epoch, LogPoint, LogPosition};
 
 pub use crate::TierProfile;
 
 use super::error::{CoordError, validate_segment_id};
+use super::head::MAX_REPLICAS;
 
 /// Maximum number of partition IDs listed in `degraded_owned` or `oblog_owned` on a liveness record.
 pub const MAX_OWNED_LIST_LEN: usize = 1000;
@@ -40,6 +41,21 @@ pub enum PartitionState {
     Active,
     Split,
     Dropped,
+}
+
+/// Reference to the last activated non-degraded epoch and its active replica set (`A1`, `I1`, `I3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrevQuorumRef {
+    pub epoch: Epoch,
+    pub replicas: BTreeSet<String>,
+}
+
+/// A committed journal prefix captured by a sealed recovery claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedRecoveryAnchor {
+    pub point: LogPoint,
+    /// SHA-256 over the contiguous local entries through the anchor.
+    pub digest: [u8; 32],
 }
 
 /// Structured history record for one epoch in [`super::PartitionHead::owner_history`].
@@ -310,4 +326,26 @@ pub const fn monotonic_timestamp_ms(prev_ms: u64, wall_us: u64) -> u64 {
     let now_ms = wall_us / 1_000;
     let next = prev_ms.saturating_add(1);
     if now_ms > next { now_ms } else { next }
+}
+
+pub(super) fn validate_prev_quorum(
+    prev: &PrevQuorumRef,
+    head_epoch: Epoch,
+) -> Result<(), CoordError> {
+    if prev.epoch.0 == 0 || prev.epoch >= head_epoch {
+        return Err(CoordError::Codec(format!(
+            "prev_quorum epoch {} out of valid range 1..{}",
+            prev.epoch.0, head_epoch.0
+        )));
+    }
+    if prev.replicas.len() < 2 || prev.replicas.len() > MAX_REPLICAS {
+        return Err(CoordError::Codec(format!(
+            "prev_quorum replicas count {} out of valid range 2..={MAX_REPLICAS}",
+            prev.replicas.len()
+        )));
+    }
+    for replica in &prev.replicas {
+        validate_segment_id(replica)?;
+    }
+    Ok(())
 }

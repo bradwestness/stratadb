@@ -10,15 +10,20 @@ use rand::RngCore;
 use strata_substrate::{Clock, Env, Epoch, LogDevice, ObjectStore, ReplicaMeta, VersionToken};
 
 use super::error::{CoordError, validate_segment_id};
-use super::head::{ArchiveFenceRef, HeadCasOutcome, PartitionHead, load_head};
+use super::head::{
+    ArchiveFenceRef, HeadCasOutcome, PartitionHead, SealedRecoveryAnchor, load_head,
+};
 pub use super::head_store::place_archive_fence;
 use super::head_store::prepare_head_update;
 use super::liveness::{LivenessRecord, LivenessTracker};
 use super::storm_guard::{StormGuard, is_coord_outage};
 
 mod policy;
+mod publish;
 
 pub(crate) use policy::PrecheckFence;
+pub(crate) use publish::confirm_takeover_fence;
+use publish::publish_claim;
 
 /// Default base stagger interval separating preference tiers during owner takeover.
 pub const DEFAULT_BASE_STAGGER: Duration = Duration::from_millis(500);
@@ -160,11 +165,51 @@ pub async fn fence_local_promised_epoch<E: Env>(
 }
 
 /// Result of computing an optional post-stagger `A6` archive fence for a reloaded partition head.
-pub(crate) enum ComputedArchiveFence {
-    /// Fence computation succeeded (or no fence is needed because `!head.degraded`).
-    Fence(Option<ArchiveFenceRef>),
+pub(crate) enum ComputedArchiveFence<T = ()> {
+    Ready(ClaimFences<T>),
     /// Object storage already contains higher-epoch evidence superseding the reloaded head.
     Superseded,
+}
+
+pub(crate) struct ClaimFences<T> {
+    archive: Option<ArchiveFenceRef>,
+    anchor: Option<SealedRecoveryAnchor>,
+    readiness: Option<T>,
+}
+
+impl<T> ComputedArchiveFence<T> {
+    pub(crate) const fn ordinary(archive: Option<ArchiveFenceRef>) -> Self {
+        Self::Ready(ClaimFences {
+            archive,
+            anchor: None,
+            readiness: None,
+        })
+    }
+
+    pub(crate) const fn sealed(
+        fence: ArchiveFenceRef,
+        anchor: Option<SealedRecoveryAnchor>,
+        readiness: T,
+    ) -> Self {
+        Self::Ready(ClaimFences {
+            archive: Some(fence),
+            anchor,
+            readiness: Some(readiness),
+        })
+    }
+}
+
+async fn fence_claim<E: Env, R: From<CoordError>, T>(
+    env: &E,
+    epoch: Epoch,
+    readiness: Option<T>,
+    fence_sealed: impl AsyncFnOnce(Epoch, T) -> Result<(), R>,
+) -> Result<(), R> {
+    if let Some(readiness) = readiness {
+        fence_sealed(epoch, readiness).await
+    } else {
+        Ok(fence_local_promised_epoch(env, epoch).await?)
+    }
 }
 
 /// Executes a full preference-staggered, storm-guarded, fenced takeover for `partition_id`.
@@ -190,7 +235,8 @@ pub async fn attempt_takeover<E: Env>(
         base_stagger,
         precheck_fence,
         async |_| true,
-        async move |_, _| Ok(ComputedArchiveFence::Fence(archive_fence)),
+        async move |_, _, _| Ok(ComputedArchiveFence::ordinary(archive_fence)),
+        async |_, ()| Ok(()),
     )
     .await
 }
@@ -199,7 +245,7 @@ pub async fn attempt_takeover<E: Env>(
 /// computing any required `A6` archive fence from the reloaded post-stagger head immediately
 /// before committing the successor head and placing its fence.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn attempt_takeover_inner<E, R>(
+pub(crate) async fn attempt_takeover_inner<E, R, T>(
     env: &E,
     self_node_id: &str,
     partition_id: &str,
@@ -208,7 +254,12 @@ pub(crate) async fn attempt_takeover_inner<E, R>(
     base_stagger: Duration,
     precheck_fence: PrecheckFence<'_>,
     intact_barrier: impl AsyncFn(Epoch) -> bool,
-    compute_fence: impl AsyncFnOnce(PartitionHead, &mut StormGuard) -> Result<ComputedArchiveFence, R>,
+    compute_fence: impl AsyncFnOnce(
+        &PartitionHead,
+        &mut LivenessTracker,
+        &mut StormGuard,
+    ) -> Result<ComputedArchiveFence<T>, R>,
+    fence_sealed: impl AsyncFnOnce(Epoch, T) -> Result<(), R>,
 ) -> Result<TakeoverOutcome, R>
 where
     E: Env,
@@ -234,11 +285,14 @@ where
             .await
             .map_err(R::from);
     }
+    drop(initial_token);
     precheck_fence.validate_initial_fence(&initial_head)?;
 
     ensure_owner_expired(store, &initial_head, tracker, storm_guard, clock).await?;
 
     wait_for_preference(clock, tracker, &initial_head, self_node_id, base_stagger).await;
+    let prior_epoch = initial_head.epoch;
+    drop(initial_head);
 
     let (head, token) =
         load_takeover_head(store, partition_id, storm_guard, clock, &precheck_fence).await?;
@@ -247,7 +301,7 @@ where
         head,
         token,
         resumable,
-        initial_head.epoch,
+        prior_epoch,
         storm_guard,
         clock,
     ) {
@@ -256,62 +310,38 @@ where
     };
     ensure_owner_expired(store, &head, tracker, storm_guard, clock).await?;
 
-    let archive_fence = match compute_fence(head.clone(), storm_guard).await? {
-        ComputedArchiveFence::Fence(fence) => fence,
-        ComputedArchiveFence::Superseded => {
-            return resolve_superseded_head(
-                store,
-                can_resume,
-                partition_id,
-                head.epoch,
-                storm_guard,
-                clock,
-            )
-            .await
-            .map_err(R::from);
-        }
+    let ComputedArchiveFence::Ready(fences) = compute_fence(&head, tracker, storm_guard).await?
+    else {
+        return resolve_superseded_head(
+            store,
+            can_resume,
+            partition_id,
+            head.epoch,
+            storm_guard,
+            clock,
+        )
+        .await
+        .map_err(R::from);
     };
     if precheck_fence.sealed() {
         ensure_owner_expired(store, &head, tracker, storm_guard, clock).await?;
     }
 
     let write_nonce = env.with_rng(RngCore::next_u64);
-    let proposed =
-        precheck_fence.propose_successor(&head, self_node_id, boot, write_nonce, archive_fence)?;
+    let mut proposed =
+        precheck_fence.propose_successor(&head, self_node_id, boot, write_nonce, fences.archive)?;
+    proposed.sealed_recovery_anchor = head
+        .sealed_recovery_anchor
+        .or_else(|| fences.anchor.map(Box::new));
     Box::pin(publish_claim(
         env,
         &token,
         &proposed,
         storm_guard,
         &precheck_fence,
+        async |epoch| fence_claim(env, epoch, fences.readiness, fence_sealed).await,
     ))
     .await
-    .map_err(R::from)
-}
-
-async fn publish_claim<E: Env>(
-    env: &E,
-    token: &VersionToken,
-    proposed: &PartitionHead,
-    storm_guard: &mut StormGuard,
-    precheck_fence: &PrecheckFence<'_>,
-) -> Result<TakeoverOutcome, CoordError> {
-    let clock = env.clock();
-    match commit_takeover(env, token, proposed, storm_guard).await {
-        Ok(HeadCasOutcome::Committed { head, token }) => {
-            storm_guard.record_store_success(clock.now());
-            Ok(TakeoverOutcome::Won { head, token })
-        }
-        Ok(HeadCasOutcome::Conflict { current, token }) => {
-            storm_guard.record_store_success(clock.now());
-            precheck_fence.verify_token(&token)?;
-            Ok(TakeoverOutcome::LostRace { current, token })
-        }
-        Err(err) => {
-            record_if_store_outage(&err, storm_guard, clock);
-            Err(err)
-        }
-    }
 }
 
 async fn wait_for_preference(
@@ -349,38 +379,6 @@ async fn resume_takeover<S: ObjectStore, C: Clock>(
         })?;
     storm_guard.record_store_success(clock.now());
     Ok(TakeoverOutcome::AlreadyOwner { head, token })
-}
-
-async fn commit_takeover<E: Env>(
-    env: &E,
-    token: &VersionToken,
-    proposed: &PartitionHead,
-    storm_guard: &mut StormGuard,
-) -> Result<HeadCasOutcome, CoordError> {
-    let store = env.primary_store();
-    let update = match prepare_head_update(store, token, proposed).await? {
-        ControlFlow::Continue(update) => update,
-        ControlFlow::Break(conflict) => return Ok(conflict),
-    };
-    fence_local_promised_epoch(env, proposed.epoch).await?;
-    storm_guard.record_takeover_attempt(env.clock().now());
-    // The successor head revokes the old owner's authority and records the
-    // fence parameters so activation can resume a failed fence create.
-    let outcome = update.commit(store).await?;
-    if let HeadCasOutcome::Committed { head, .. } = &outcome {
-        confirm_takeover_fence(store, head).await?;
-    }
-    Ok(outcome)
-}
-
-pub(crate) async fn confirm_takeover_fence<S: ObjectStore>(
-    store: &S,
-    head: &PartitionHead,
-) -> Result<(), CoordError> {
-    if let Some(fence) = &head.archive_fence {
-        place_archive_fence(store, &head.partition_id, fence, &head.owner, head.epoch).await?;
-    }
-    Ok(())
 }
 
 async fn resolve_superseded_head<S: ObjectStore, C: Clock>(

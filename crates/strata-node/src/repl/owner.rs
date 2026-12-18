@@ -173,7 +173,8 @@ impl PartitionOwner {
         let prev_commit = self.map_fenced(prev_res)?;
         recovered_commit = recovered_commit.max(prev_commit);
 
-        let barrier_res = ensure_epoch_barrier(log, &self.head, &self.local_replica).await;
+        let barrier_res =
+            ensure_epoch_barrier(env.primary_store(), log, &self.head, &self.local_replica).await;
         let barrier_pos = self.map_fenced(barrier_res)?;
         self.replicate_all_peers(env, &peers, barrier_pos).await?;
         if self.head.degraded {

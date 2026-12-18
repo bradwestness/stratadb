@@ -12,6 +12,7 @@ grpc = ["dep:strata-node", "dep:strata-proto", "dep:tonic"]
 
 [dependencies]
 bytes.workspace = true
+sha2.workspace = true
 strata-node = { workspace = true, optional = true }
 strata-proto = { workspace = true, optional = true }
 strata-substrate.workspace = true

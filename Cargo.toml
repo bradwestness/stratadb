@@ -34,6 +34,7 @@ protox = "0.10"
 rand = { version = "0.9", default-features = false, features = ["small_rng"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 tempfile = "3.19"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }

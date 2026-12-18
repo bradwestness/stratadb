@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use rand::RngCore;
-use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, VersionToken};
+use strata_substrate::{
+    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken,
+};
 
 use crate::coord::{
     CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
@@ -263,10 +265,24 @@ pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
 
 /// Appends (or reuses on idempotent retry) the epoch-start activation `Barrier` entry (`A4`).
 pub(crate) async fn ensure_epoch_barrier<L: LogDevice>(
+    store: &impl ObjectStore,
     log: &L,
     head: &PartitionHead,
     local_replica: &ReplicaState,
 ) -> Result<LogPosition, ReplError> {
+    let abandoned = head.abandoned_since_activation(store).await?;
+    if let Some(first) = local_replica.first_position_in_epochs(&abandoned).await {
+        let prev = local_replica
+            .point_at(LogPosition(first.0 - 1))
+            .await
+            .ok_or_else(|| {
+                ReplError::InvalidRequest(format!(
+                    "missing local point before abandoned entry at position {}",
+                    first.0
+                ))
+            })?;
+        return append_epoch_barrier(log, head, local_replica, prev).await;
+    }
     if let Some(last) = local_replica.last_entry().await
         && last.epoch == head.epoch
         && LogRecord::decode(&last.payload)

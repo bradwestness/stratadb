@@ -116,6 +116,35 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         self.verify_head(head.generation, &token)
     }
 
+    pub(crate) async fn recovery_anchor_barrier(
+        &self,
+        point: LogPoint,
+    ) -> Result<Option<LogPoint>, FencedReplayError> {
+        use std::task::Poll;
+
+        use super::history::{ActivationLookup, CheckpointHistory, HistoryBudget};
+
+        let mut history = CheckpointHistory::new(&self.head).map_err(ArchiveReadError::from)?;
+        let mut lookup = ActivationLookup::new(point.position, &self.head, &history);
+        loop {
+            let bounds = lookup
+                .resolve(
+                    self.store,
+                    &self.head,
+                    &mut history,
+                    &mut HistoryBudget::default(),
+                )
+                .await
+                .map_err(ArchiveReadError::from)?;
+            if let Poll::Ready(bounds) = bounds {
+                return Ok(bounds
+                    .at_or_before
+                    .filter(|barrier| barrier.epoch == point.epoch));
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Finds the last prior activation and proves every intervening epoch abandoned.
     pub(crate) async fn previous_activation(
         &self,

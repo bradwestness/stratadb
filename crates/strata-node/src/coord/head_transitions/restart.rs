@@ -1,10 +1,33 @@
 //! Ownership transitions for restarting a stamped node.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
+use strata_substrate::{Epoch, ObjectStore};
+
 use super::{CoordError, PartitionHead, carry_prev_quorum, next_epoch, next_revision};
+use crate::coord::{OwnerHistoryCursor, OwnerHistoryEntry, TierProfile};
 
 impl PartitionHead {
+    /// Returns explicitly abandoned claims after the last recorded activation.
+    pub(crate) async fn abandoned_since_activation(
+        &self,
+        store: &impl ObjectStore,
+    ) -> Result<BTreeSet<Epoch>, CoordError> {
+        let mut epochs = BTreeSet::new();
+        if collect_abandoned(self.owner_history.values().rev(), &mut epochs) {
+            return Ok(epochs);
+        }
+        let mut cursor = OwnerHistoryCursor::new(self)?;
+        while let Some(entries) = cursor.read_through(store, self, Epoch(1)).await? {
+            if collect_abandoned(entries.iter().rev(), &mut epochs) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(epochs)
+    }
+
     /// Advances an intact restarted owner's epoch while keeping its replica configuration.
     pub(crate) fn next_restart_owner(
         &self,
@@ -34,7 +57,20 @@ impl PartitionHead {
                 "resuming an unactivated claim requires a newer boot incarnation".into(),
             ));
         }
-        self.restart_owner(node_epoch, write_nonce)
+        let mut next = self.restart_owner(node_epoch, write_nonce)?;
+        if self.degraded
+            && self.tier_profile == TierProfile::Full
+            && self.prev_quorum.is_none()
+            && self.archive_fence.is_some()
+            && self
+                .owner_history
+                .get(&self.epoch.0)
+                .is_some_and(|entry| entry.last_position.is_none())
+        {
+            // The same CAS proves the old boot never activated this epoch.
+            self.record_abandoned_predecessor(&mut next)?;
+        }
+        Ok(next)
     }
 
     fn restart_owner(&self, node_epoch: NonZeroU64, write_nonce: u64) -> Result<Self, CoordError> {
@@ -55,4 +91,19 @@ impl PartitionHead {
         next.validate()?;
         Ok(next)
     }
+}
+
+fn collect_abandoned<'a>(
+    newest_first: impl Iterator<Item = &'a OwnerHistoryEntry>,
+    epochs: &mut BTreeSet<Epoch>,
+) -> bool {
+    for entry in newest_first {
+        if entry.first_position.is_some() {
+            return true;
+        }
+        if entry.is_abandoned() {
+            epochs.insert(entry.partition_epoch);
+        }
+    }
+    false
 }

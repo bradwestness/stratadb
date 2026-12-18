@@ -9,9 +9,9 @@ use rand::RngCore;
 
 use crate::ChildObjectPage;
 use crate::types::{
-    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, MonoTime, Object,
-    ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
-    WallTime,
+    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
+    MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+    TransportError, WallTime,
 };
 
 /// One shallow listing page and its opaque continuation, if more pages may follow.
@@ -148,7 +148,7 @@ pub trait LogDevice: Send + Sync {
         entries: &[LogEntry],
     ) -> impl Future<Output = Result<(), LogError>> + Send;
 
-    /// Durably resets the log to empty at the given base point (`LD4`).
+    /// Durably resets the log to empty at the given base point and discards the recovery checkpoint (`LD4`).
     fn reset(&self, base: LogPoint) -> impl Future<Output = Result<(), LogError>> + Send;
 
     /// Reads up to `max` entries starting at or after `from` in ascending position order (`LD2`).
@@ -172,6 +172,23 @@ pub trait LogDevice: Send + Sync {
 
     /// Loads durable replica metadata if previously saved.
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
+
+    /// Durably replaces the advisory recovery checkpoint without changing replica metadata.
+    fn save_recovery_checkpoint(
+        &self,
+        _checkpoint: LogRecoveryCheckpoint,
+    ) -> impl Future<Output = Result<(), LogError>> + Send {
+        std::future::ready(Err(LogError::Io(
+            "log recovery checkpoints are unsupported".into(),
+        )))
+    }
+
+    /// Loads the last recovery checkpoint, if the device supports it and has one.
+    fn load_recovery_checkpoint(
+        &self,
+    ) -> impl Future<Output = Result<Option<LogRecoveryCheckpoint>, LogError>> + Send {
+        std::future::ready(Ok(None))
+    }
 }
 
 /// Node-to-node RPC transport seam (`TR1`–`TR4`).

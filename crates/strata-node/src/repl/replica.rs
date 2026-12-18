@@ -3,7 +3,7 @@
 //! duplicate-safe truncation, same-epoch conflict rejection (`I4`), and committed-prefix
 //! protection (`I3`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, TransportError};
@@ -116,6 +116,23 @@ impl ReplicaState {
     /// Returns the durable log position of the activation `Barrier` for `epoch`, if present.
     pub(crate) async fn barrier_position_for_epoch(&self, epoch: Epoch) -> Option<LogPosition> {
         self.inner.lock().await.barrier_position_for_epoch(epoch)
+    }
+
+    pub(super) async fn first_position_in_epochs(
+        &self,
+        epochs: &BTreeSet<Epoch>,
+    ) -> Option<LogPosition> {
+        let oldest = *epochs.first()?;
+        self.inner
+            .lock()
+            .await
+            .entries
+            .values()
+            .rev()
+            .take_while(|entry| entry.epoch >= oldest)
+            .filter(|entry| epochs.contains(&entry.epoch))
+            .last()
+            .map(|entry| entry.position)
     }
 
     /// Returns `true` if this replica holds an intact (non-partial-catchup) `Barrier` for `epoch`.

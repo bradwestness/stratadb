@@ -2,8 +2,11 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use strata_substrate::LogError;
 
 use super::codec::{
@@ -15,6 +18,13 @@ use super::recovery::RecoveryStats;
 use super::state::JournalState;
 
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedSegment {
+    pub len: u64,
+    #[cfg(unix)]
+    pub digest: [u8; 32],
+}
 
 /// Streams and validates all CRC32C-framed records in a single journal segment file.
 ///
@@ -29,7 +39,7 @@ pub(crate) fn replay_segment(
     max_frame_bytes: usize,
     journal_state: &mut JournalState,
     stats: &mut RecoveryStats,
-) -> Result<u64, LogError> {
+) -> Result<ValidatedSegment, LogError> {
     let mut file = File::open(path)
         .map_err(|e| LogError::Io(format!("open segment {}: {e}", path.display())))?;
     let file_len = file
@@ -37,52 +47,45 @@ pub(crate) fn replay_segment(
         .map_err(|e| LogError::Io(format!("stat segment {}: {e}", path.display())))?
         .len();
 
-    let header = read_header_from_file(&mut file, path)?;
+    let header_bytes = read_header_bytes(&mut file, path)?;
+    let header = SegmentHeader::decode(&header_bytes)?;
     validate_segment_header(&header, segment_id, path, is_first_live, journal_state)?;
 
     let snapshot_end = compute_snapshot_end(&header, file_len, path)?;
     let mut offset = SEGMENT_HEADER_LEN as u64;
     let mut frame_buf = Vec::new();
+    #[cfg(unix)]
+    let mut digest = {
+        let mut digest = Sha256::new();
+        digest.update(header_bytes);
+        digest
+    };
 
     while offset < file_len {
         let remaining = file_len - offset;
         match read_next_frame(&mut file, path, remaining, max_frame_bytes, &mut frame_buf)? {
             Ok((ops, total_len)) => {
                 let next_offset = offset.saturating_add(total_len);
-                if header.is_snapshot && offset < snapshot_end && next_offset > snapshot_end {
-                    return Err(LogError::Corrupt(format!(
-                        "snapshot frame crosses snapshot_bytes boundary in {} at offset {offset}",
-                        path.display()
-                    )));
-                }
-                for op in &ops {
-                    journal_state.apply_op(op).map_err(|e| {
-                        LogError::Corrupt(format!(
-                            "inconsistent operation in segment {segment_id} at offset {offset}: {e}"
-                        ))
-                    })?;
-                }
+                apply_replayed_frame(journal_state, &ops, path, offset..next_offset, snapshot_end)?;
+                #[cfg(unix)]
+                digest.update(&frame_buf);
                 offset = next_offset;
                 stats.frames_replayed += 1;
             }
             Err(err) => {
-                if header.is_snapshot && offset < snapshot_end {
-                    return Err(LogError::Corrupt(format!(
-                        "corrupt snapshot payload in {} at offset {offset}: {err:?}",
-                        path.display()
-                    )));
-                }
                 handle_frame_error(
                     path,
                     &mut file,
-                    file_len,
-                    is_latest,
-                    offset,
+                    FramePosition {
+                        file_len,
+                        offset,
+                        snapshot_end,
+                        is_latest,
+                    },
                     max_frame_bytes,
                     err,
                 )?;
                 let torn_bytes = file_len - offset;
-                truncate_torn_tail(path, offset)?;
                 stats.torn_tail_bytes_truncated =
                     stats.torn_tail_bytes_truncated.saturating_add(torn_bytes);
                 break;
@@ -98,10 +101,39 @@ pub(crate) fn replay_segment(
     }
 
     stats.segments_replayed += 1;
-    Ok(offset)
+    Ok(ValidatedSegment {
+        len: offset,
+        #[cfg(unix)]
+        digest: digest.finalize().into(),
+    })
 }
 
-fn read_header_from_file(file: &mut File, path: &Path) -> Result<SegmentHeader, LogError> {
+fn apply_replayed_frame(
+    journal_state: &mut JournalState,
+    ops: &[JournalOp],
+    path: &Path,
+    frame: Range<u64>,
+    snapshot_end: u64,
+) -> Result<(), LogError> {
+    let offset = frame.start;
+    if offset < snapshot_end && frame.end > snapshot_end {
+        return Err(LogError::Corrupt(format!(
+            "snapshot frame crosses snapshot_bytes boundary in {} at offset {offset}",
+            path.display()
+        )));
+    }
+    for op in ops {
+        journal_state.apply_op(op).map_err(|err| {
+            LogError::Corrupt(format!(
+                "inconsistent operation in segment {} at offset {offset}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn read_header_bytes(file: &mut File, path: &Path) -> Result<[u8; SEGMENT_HEADER_LEN], LogError> {
     let mut buf = [0_u8; SEGMENT_HEADER_LEN];
     if let Err(err) = file.read_exact(&mut buf) {
         if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -115,7 +147,7 @@ fn read_header_from_file(file: &mut File, path: &Path) -> Result<SegmentHeader, 
             path.display()
         )));
     }
-    SegmentHeader::decode(&buf)
+    Ok(buf)
 }
 
 fn validate_segment_header(
@@ -229,15 +261,33 @@ fn read_next_frame(
     }
 }
 
+#[derive(Clone, Copy)]
+struct FramePosition {
+    file_len: u64,
+    offset: u64,
+    snapshot_end: u64,
+    is_latest: bool,
+}
+
 fn handle_frame_error(
     path: &Path,
     file: &mut File,
-    file_len: u64,
-    is_latest: bool,
-    offset: u64,
+    position: FramePosition,
     max_frame_bytes: usize,
     err: FrameDecodeError,
 ) -> Result<(), LogError> {
+    let FramePosition {
+        file_len,
+        offset,
+        snapshot_end,
+        is_latest,
+    } = position;
+    if offset < snapshot_end {
+        return Err(LogError::Corrupt(format!(
+            "corrupt snapshot payload in {} at offset {offset}: {err:?}",
+            path.display()
+        )));
+    }
     if !is_latest {
         return Err(LogError::Corrupt(format!(
             "corrupt sealed segment {} at offset {offset}: {err:?}",
@@ -278,7 +328,8 @@ fn handle_frame_error(
             }
             Ok(())
         }
-    }
+    }?;
+    truncate_torn_tail(path, offset)
 }
 
 /// Scans `file` starting at `start` in bounded chunks to detect whether any intact,

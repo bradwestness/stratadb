@@ -20,6 +20,8 @@ mod fence_takeover;
 mod interrupted;
 #[path = "restore/preflight.rs"]
 mod preflight;
+#[path = "restore/protected_takeover.rs"]
+mod protected_takeover;
 #[path = "restore/ranges.rs"]
 mod ranges;
 #[path = "restore/upgrade.rs"]

@@ -7,6 +7,7 @@ use std::time::Duration;
 use strata_substrate::{Clock, Env, LogPoint, LogPosition, ObjectPath, ObjectStore, VersionToken};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot, previous_activation};
+use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::takeover::{
     ComputedArchiveFence, PrecheckFence, attempt_takeover_inner, record_if_store_outage,
 };
@@ -17,8 +18,11 @@ use crate::coord::{
 
 use super::degraded::{DegradedHistory, parse_degraded_segment_path};
 use super::error::ReplError;
-use super::fenced_restore::{FencedRecoverySource, FencedRestoreError, verify_claim_coverage};
+use super::fenced_restore::{
+    FencedRecoverySource, FencedRestoreError, VerifiedPrefix, verify_claim_coverage,
+};
 use super::owner::PartitionOwner;
+use super::recovery_anchor;
 use super::replica::ReplicaState;
 
 /// Outcome of attempting end-to-end partition failover and epoch activation.
@@ -121,11 +125,12 @@ pub async fn takeover_and_activate<E: Env>(
         base_stagger,
         PrecheckFence::Deferred,
         async |_| true,
-        async |head, guard| {
-            compute_takeover_fence(env.primary_store(), &head)
+        async |head, _, guard| {
+            compute_takeover_fence(env.primary_store(), head)
                 .await
                 .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))
         },
+        async |_, ()| Ok(()),
     )
     .await?;
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
@@ -224,18 +229,16 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
     base_stagger: Duration,
     recovery: FencedTakeoverPlan<'_, E::PrimaryStore>,
 ) -> Result<FailoverOutcome, FencedRestoreError> {
-    if env.local_node_epoch(self_node_id).is_none() {
-        return Err(FencedRestoreError::BootIncarnation);
-    }
-    env.log_device().ok_or(ReplError::MissingLogDevice)?;
-    validate_partition(partition_id, &recovery.local_replica)?;
-    if !std::ptr::eq(env.primary_store(), recovery.snapshot.store()) {
-        return Err(FencedReplayError::StoreMismatch.into());
-    }
-    if recovery.snapshot.head().partition_id != partition_id {
-        return Err(FencedReplayError::HeadChanged.into());
-    }
+    validate_fenced_takeover(
+        env,
+        self_node_id,
+        partition_id,
+        recovery.snapshot,
+        &recovery.local_replica,
+    )?;
+    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
     let mut verified_prefix = None;
+    let mut checkpoint = None;
     let outcome = attempt_takeover_inner(
         env,
         self_node_id,
@@ -250,26 +253,34 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
                 .has_intact_barrier_for_epoch(epoch)
                 .await
         },
-        async |head, guard| {
-            let (fence, previous) = sealed_claim_fence(env.primary_store(), &head)
-                .await
-                .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))?;
-            verified_prefix = Some(
-                verify_claim_coverage(
-                    recovery.snapshot,
-                    recovery.sources,
+        async |head, _, guard| {
+            let anchor = recovery_anchor::capture(
+                log,
+                &recovery.local_replica,
+                recovery.snapshot,
+                recovery.anchor,
+            )
+            .await
+            .inspect_err(|err| {
+                if err.is_store_outage() {
+                    guard.record_store_failure(env.clock().now());
+                }
+            })?;
+            let (fence, prefix) = preflight_sealed_claim(env, head, &recovery, guard).await?;
+            let readiness = ClaimReadiness::new(Arc::clone(&prefix), anchor.clone());
+            verified_prefix = Some(prefix);
+            checkpoint = anchor;
+            Ok::<_, FencedRestoreError>(readiness.with_fence(fence))
+        },
+        async |epoch, readiness: ClaimReadiness| {
+            readiness
+                .fence(
+                    log,
                     &recovery.local_replica,
-                    recovery.anchor,
-                    &previous,
+                    recovery.snapshot.head(),
+                    epoch,
                 )
                 .await
-                .inspect_err(|err| {
-                    if err.is_store_outage() {
-                        guard.record_store_failure(env.clock().now());
-                    }
-                })?,
-            );
-            Ok::<_, FencedRestoreError>(ComputedArchiveFence::Fence(Some(fence)))
         },
     )
     .await?;
@@ -279,10 +290,88 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
             return Ok(owner.recover_and_activate(env).await?);
         }
         owner
-            .activate_from_sealed_archive(env, &recovery, verified_prefix)
+            .activate_from_sealed_archive(env, &recovery, verified_prefix, checkpoint)
             .await
     })
     .await
+}
+
+pub(super) struct ClaimReadiness {
+    prefix: Arc<VerifiedPrefix>,
+    checkpoint: Option<SealedRecoveryAnchor>,
+}
+
+impl ClaimReadiness {
+    pub(super) const fn new(
+        prefix: Arc<VerifiedPrefix>,
+        checkpoint: Option<SealedRecoveryAnchor>,
+    ) -> Self {
+        Self { prefix, checkpoint }
+    }
+
+    pub(super) fn with_fence(self, fence: ArchiveFenceRef) -> ComputedArchiveFence<Self> {
+        ComputedArchiveFence::sealed(fence, self.checkpoint.clone(), self)
+    }
+
+    pub(super) async fn fence(
+        self,
+        log: &impl strata_substrate::LogDevice,
+        local: &ReplicaState,
+        head: &PartitionHead,
+        target: strata_substrate::Epoch,
+    ) -> Result<(), FencedRestoreError> {
+        self.prefix
+            .fence_checkpoint(log, local, head, target, self.checkpoint.as_ref())
+            .await
+    }
+}
+
+pub(super) fn validate_fenced_takeover<E: Env>(
+    env: &E,
+    self_node_id: &str,
+    partition_id: &str,
+    snapshot: &TakeoverSnapshot<'_, E::PrimaryStore>,
+    local_replica: &ReplicaState,
+) -> Result<(), FencedRestoreError> {
+    if env.local_node_epoch(self_node_id).is_none() {
+        return Err(FencedRestoreError::BootIncarnation);
+    }
+    env.log_device().ok_or(ReplError::MissingLogDevice)?;
+    validate_partition(partition_id, local_replica)?;
+    if !std::ptr::eq(env.primary_store(), snapshot.store()) {
+        return Err(FencedReplayError::StoreMismatch.into());
+    }
+    if snapshot.head().partition_id != partition_id {
+        return Err(FencedReplayError::HeadChanged.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn preflight_sealed_claim<E: Env>(
+    env: &E,
+    head: &PartitionHead,
+    recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
+    guard: &mut StormGuard,
+) -> Result<(ArchiveFenceRef, Arc<VerifiedPrefix>), FencedRestoreError> {
+    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+    let (fence, previous) = sealed_claim_fence(env.primary_store(), head)
+        .await
+        .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))?;
+    let prefix = verify_claim_coverage(
+        recovery.snapshot,
+        recovery.sources,
+        &recovery.local_replica,
+        log,
+        recovery.anchor,
+        &previous,
+    )
+    .await
+    .inspect_err(|err| {
+        if err.is_store_outage() {
+            guard.record_store_failure(env.clock().now());
+        }
+    })?;
+    Ok((fence, Arc::new(prefix)))
 }
 
 fn validate_partition(partition_id: &str, local_replica: &ReplicaState) -> Result<(), ReplError> {
@@ -300,7 +389,7 @@ async fn compute_takeover_fence(
     head: &PartitionHead,
 ) -> Result<ComputedArchiveFence, CoordError> {
     match compute_archive_fence(store, head).await {
-        Ok(fence) => Ok(ComputedArchiveFence::Fence(fence)),
+        Ok(fence) => Ok(ComputedArchiveFence::ordinary(fence)),
         Err(ReplError::Fenced { .. }) => Ok(ComputedArchiveFence::Superseded),
         Err(ReplError::Store(err)) => Err(CoordError::Store(err)),
         Err(ReplError::Coord(err)) => Err(err),
@@ -308,7 +397,7 @@ async fn compute_takeover_fence(
     }
 }
 
-async fn finish_failover<R: From<ReplError>>(
+pub(super) async fn finish_failover<R: From<ReplError>>(
     outcome: TakeoverOutcome,
     self_node_id: &str,
     local_replica: Arc<ReplicaState>,
