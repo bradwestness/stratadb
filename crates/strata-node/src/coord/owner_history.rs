@@ -132,6 +132,41 @@ pub(super) fn validate_checkpoint_ref(head: &PartitionHead) -> Result<(), CoordE
     Ok(())
 }
 
+/// Walks one head snapshot's immutable checkpoints from newest to oldest.
+pub(crate) struct OwnerHistoryCursor {
+    next: Option<ObjectPath>,
+}
+
+impl OwnerHistoryCursor {
+    pub(crate) fn new(head: &PartitionHead) -> Result<Self, CoordError> {
+        validate_checkpoint_ref(head)?;
+        Ok(Self {
+            next: head.history_checkpoint.clone(),
+        })
+    }
+
+    /// Reads one checkpoint if it may contain the requested epoch or a newer one.
+    /// A failed read leaves the cursor at the same checkpoint.
+    pub(crate) async fn read_through<S: ObjectStore>(
+        &mut self,
+        store: &S,
+        head: &PartitionHead,
+        epoch: Epoch,
+    ) -> Result<Option<Vec<OwnerHistoryEntry>>, CoordError> {
+        let Some(path) = &self.next else {
+            return Ok(None);
+        };
+        let latest = checkpoint_epoch(head, path)?;
+        if latest < epoch {
+            return Ok(None);
+        }
+        let object = store.get(path, Some(coord_read_range())).await?;
+        let checkpoint = Checkpoint::decode(&object.bytes, head, latest)?.payload;
+        self.next = checkpoint.previous;
+        Ok(Some(checkpoint.entries))
+    }
+}
+
 /// Finds one epoch in the head's inline history or its immutable checkpoint chain.
 ///
 /// Epochs outside known history return `None`. Store failures, malformed checkpoints,
@@ -141,26 +176,17 @@ pub async fn load_owner_history_entry<S: ObjectStore>(
     head: &PartitionHead,
     epoch: Epoch,
 ) -> Result<Option<OwnerHistoryEntry>, CoordError> {
-    validate_checkpoint_ref(head)?;
+    let mut history = OwnerHistoryCursor::new(head)?;
     if let Some(entry) = head.owner_history.get(&epoch.0) {
         return Ok(Some(entry.clone()));
     }
-    let mut next = head.history_checkpoint.clone();
-    while let Some(path) = next {
-        let latest = checkpoint_epoch(head, &path)?;
-        if latest < epoch {
-            break;
-        }
-        let object = store.get(&path, Some(coord_read_range())).await?;
-        let checkpoint = Checkpoint::decode(&object.bytes, head, latest)?.payload;
-        if let Some(entry) = checkpoint
-            .entries
+    while let Some(entries) = history.read_through(store, head, epoch).await? {
+        if let Some(entry) = entries
             .into_iter()
             .find(|entry| entry.partition_epoch == epoch)
         {
             return Ok(Some(entry));
         }
-        next = checkpoint.previous;
     }
     Ok(None)
 }

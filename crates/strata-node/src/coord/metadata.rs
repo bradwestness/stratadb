@@ -101,7 +101,7 @@ impl OwnerHistoryEntry {
         }
     }
 
-    /// Validates identifier and position ordering invariants.
+    /// Validates identifiers, the activation position, and position ordering.
     pub fn validate(&self, expected_epoch: u64) -> Result<(), CoordError> {
         if self.partition_epoch.0 != expected_epoch {
             return Err(CoordError::Codec(format!(
@@ -110,6 +110,11 @@ impl OwnerHistoryEntry {
             )));
         }
         validate_segment_id(&self.node_id)?;
+        if self.first_position == Some(LogPosition(0)) {
+            return Err(CoordError::Codec(
+                "owner_history first_position must be >= 1".to_owned(),
+            ));
+        }
         if let (Some(first), Some(last)) = (self.first_position, self.last_position)
             && last < first
         {
