@@ -20,7 +20,9 @@ Guidance for contributors and AI coding agents working in this repository.
    - Rust Edition 2024, `unsafe_code = "forbid"` workspace-wide.
    - Workspace Clippy lints enforce `clippy::all`, `clippy::pedantic`, and `clippy::cognitive_complexity` (`-D warnings`).
    - Use typed `thiserror` errors in library crates; `anyhow` only in binaries (`strata-server`, `strata-cli`). Avoid `unwrap()` / `expect()` in production paths.
-   - Keep every source file under 500 lines (`./scripts/check-file-sizes.sh`) by decomposing cleanly by responsibility.
+   - Run `./scripts/check-code-quality.sh`. CI enforces at most 500 lines per source file, including test and site sources, and cyclomatic complexity at most 15 per Rust function or method. The gate counts control flow in closures and async blocks toward the enclosing function.
+   - Decompose large or complex types into composable components with one responsibility each. Extract focused types or services that own their state, and put decision logic in independently testable functions. Compose these components through small interfaces. Split modules along those boundaries. Moving methods into more files or adding lint suppressions does not simplify a type.
+   - The baseline records existing violations. Reduce or remove an entry whenever its code gets smaller or simpler. Adding or increasing exceptions is forbidden.
 4. **Deterministic, flake-free tests:**
    - Never sleep-then-assert on async state; synchronize via channels, `Notify`, or bounded predicate polling.
    - Use unique `tempfile::TempDir` directories per test and never rely on shared external state in unit tests.
@@ -54,7 +56,7 @@ All changes MUST land on `main` via short-lived, semantically named Pull Request
 Run before committing or pushing any change:
 
 ```bash
-./scripts/check-file-sizes.sh
+./scripts/check-code-quality.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib

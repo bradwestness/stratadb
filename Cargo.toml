@@ -10,6 +10,7 @@ members = [
     "crates/strata-sim",
     "crates/strata-server",
     "crates/strata-cli",
+    "scripts/code-quality",
 ]
 
 [workspace.package]

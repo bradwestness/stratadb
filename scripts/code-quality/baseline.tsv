@@ -1,0 +1,44 @@
+# Existing exceptions. Lower or remove entries as the code improves.
+# Metric, repository-relative source path, qualified function (if any), ceiling.
+lines	crates/strata-host/tests/formatted_journal.rs		1003
+lines	crates/strata-node/tests/coord_regression.rs		2026
+lines	crates/strata-node/tests/replica_log_regression.rs		561
+lines	crates/strata-proto/tests/boundary_regressions.rs		817
+lines	crates/strata-proto/tests/grpc_contracts.rs		1149
+lines	crates/strata-server/tests/live_grpc.rs		2038
+lines	crates/strata-sim/tests/coord_failover.rs		1095
+lines	crates/strata-sim/tests/doc_mutations.rs		2898
+lines	crates/strata-sim/tests/repl_protocol.rs		3697
+lines	crates/strata-sim/tests/shrink_regrow_failover.rs		1534
+lines	crates/strata-sim/tests/sim_harness.rs		1865
+lines	site/index.html		998
+lines	site/styles.css		1954
+complexity	crates/strata-cli/src/target.rs	resolve_adapter_target	40
+complexity	crates/strata-cloud/src/gcs_wire_server.rs	read_request	16
+complexity	crates/strata-host/src/journal/codec.rs	decode_op	22
+complexity	crates/strata-host/src/journal/header.rs	SegmentHeader::decode	21
+complexity	crates/strata-host/src/journal/recovery.rs	open_and_recover	17
+complexity	crates/strata-host/src/journal/replay.rs	replay_segment	20
+complexity	crates/strata-host/src/journal/state.rs	StagedCursor::stage_op	21
+complexity	crates/strata-keys/src/codec.rs	decode_element	22
+complexity	crates/strata-keys/src/codec.rs	encode_element	21
+complexity	crates/strata-keys/src/pattern.rs	plan_pattern	18
+complexity	crates/strata-node/src/coord/head.rs	PartitionHead::validate_membership	25
+complexity	crates/strata-node/src/coord/takeover.rs	attempt_takeover_inner	23
+complexity	crates/strata-node/src/doc/record.rs	DocLogRecord::decode	19
+complexity	crates/strata-node/src/doc/record.rs	decode_mutation	18
+complexity	crates/strata-node/src/doc/validate.rs	validate_batch_request	16
+complexity	crates/strata-node/src/doc/validate.rs	validate_patch_op	19
+complexity	crates/strata-node/src/repl/degraded_recovery.rs	reconcile_recovered_state	19
+complexity	crates/strata-node/src/repl/degraded_recovery.rs	recover_degraded_segments	16
+complexity	crates/strata-node/src/repl/owner.rs	PartitionOwner::commit_batch	16
+complexity	crates/strata-node/src/repl/owner.rs	PartitionOwner::recover_and_activate	21
+complexity	crates/strata-node/src/repl/quorum_recovery.rs	reconcile_prev_quorum_if_needed	16
+complexity	crates/strata-node/src/repl/reconfig.rs	PartitionOwner::resume_reconfig_if_needed	19
+complexity	crates/strata-node/src/repl/rpc.rs	validate_append_request	18
+complexity	crates/strata-proto/src/validate.rs	validate_batch_request	16
+complexity	crates/strata-proto/src/validate.rs	validate_patch_op	20
+complexity	crates/strata-sim/src/history.rs	HistoryOracle::verify_archive_completeness	16
+complexity	crates/strata-sim/src/invariants.rs	<InvariantId as fmt :: Display>::fmt	16
+complexity	crates/strata-substrate/src/testkit/object_store.rs	check_os4_os5_os7_os8	18
+complexity	crates/strata-substrate/src/testkit/object_store.rs	check_os6_ordered_list	16

@@ -79,7 +79,7 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
 STRATA_STORE_URL="s3://my-bucket?region=us-west-2" cargo run -p strata-server --features all-clouds -- start
 
 # 4. Run full local verification gates
-./scripts/check-file-sizes.sh
+./scripts/check-code-quality.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

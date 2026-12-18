@@ -11,7 +11,7 @@ Thank you for your interest in contributing to **StrataDB**!
 Before opening a pull request, run the full verification suite:
 
 ```bash
-./scripts/check-file-sizes.sh
+./scripts/check-code-quality.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib
