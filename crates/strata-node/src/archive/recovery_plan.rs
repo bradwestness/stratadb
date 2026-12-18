@@ -114,7 +114,7 @@ pub struct SealedRecoveryPlanner<'a, S> {
     snapshot: &'a TakeoverSnapshot<'a, S>,
     selection: Selection<'a>,
     history: OwnerHistoryCursor,
-    selected: bool,
+    selection_status: Result<bool, HistorySelectionError>,
 }
 
 /// Result of a bounded sealed recovery planning step.
@@ -152,7 +152,7 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
             snapshot,
             selection,
             history,
-            selected,
+            selection_status: Ok(selected),
         })
     }
 
@@ -163,22 +163,7 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
         seals: &[&'a ArchiveFenceCursor<'a, S>],
         historical_classes: &BTreeMap<Epoch, RetentionClass>,
     ) -> Result<SealedPlanningStep<'a, S>, SealedPlanError> {
-        for _ in 0..PAGES_PER_STEP {
-            if self.selected {
-                break;
-            }
-            let Some(entries) = self
-                .history
-                .read_through(self.snapshot.store(), self.snapshot.head(), Epoch(1))
-                .await?
-            else {
-                return Err(SealedPlanError::MissingHistory(Epoch(
-                    self.selection.expected.max(1),
-                )));
-            };
-            self.selected = self.selection.visit(entries.iter().rev())?;
-        }
-        if !self.selected {
+        if !self.advance_history().await? {
             return Ok(SealedPlanningStep::Pending(self));
         }
         let ranges = self.selection.ranges;
@@ -196,12 +181,38 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
             sources,
         }))
     }
+
+    pub(super) async fn advance_history(&mut self) -> Result<bool, SealedPlanError> {
+        for _ in 0..PAGES_PER_STEP {
+            if self.selection_status? {
+                return Ok(true);
+            }
+            let entries = self
+                .history
+                .read_through(self.snapshot.store(), self.snapshot.head(), Epoch(1))
+                .await?;
+            // Reading a page advances the cursor. Keep any selection failure
+            // so a retry or seal binding cannot continue past a rejected page.
+            self.selection_status = match entries {
+                Some(entries) => self.selection.visit(entries.iter().rev()),
+                None => Err(HistorySelectionError::MissingHistory(Epoch(
+                    self.selection.expected.max(1),
+                ))),
+            };
+        }
+        Ok(self.selection_status?)
+    }
+
+    pub(super) fn ranges(&self) -> &[Range] {
+        &self.selection.ranges
+    }
 }
 
-struct Range {
-    incarnation: ArchiveIncarnation,
-    epoch: Epoch,
-    through: Option<LogPosition>,
+pub(super) struct Range {
+    pub(super) incarnation: ArchiveIncarnation,
+    pub(super) epoch: Epoch,
+    pub(super) barrier: LogPosition,
+    pub(super) through: Option<LogPosition>,
 }
 
 impl Range {
@@ -262,6 +273,29 @@ fn select_sources<'a, S: ObjectStore>(
     Ok(sources)
 }
 
+#[derive(Clone, Copy)]
+enum HistorySelectionError {
+    Anchor(LogPoint),
+    MissingHistory(Epoch),
+    MissingA5Watermark,
+    Unstamped(Epoch),
+    ReplayLimit { required: u64, limit: usize },
+}
+
+impl From<HistorySelectionError> for SealedPlanError {
+    fn from(error: HistorySelectionError) -> Self {
+        match error {
+            HistorySelectionError::Anchor(point) => Self::Anchor(point),
+            HistorySelectionError::MissingHistory(epoch) => Self::MissingHistory(epoch),
+            HistorySelectionError::MissingA5Watermark => Self::MissingA5Watermark,
+            HistorySelectionError::Unstamped(epoch) => Self::Unstamped(epoch),
+            HistorySelectionError::ReplayLimit { required, limit } => {
+                Self::ReplayLimit { required, limit }
+            }
+        }
+    }
+}
+
 struct Selection<'h> {
     head: &'h PartitionHead,
     after: LogPoint,
@@ -271,9 +305,9 @@ struct Selection<'h> {
 }
 
 impl<'h> Selection<'h> {
-    fn new(head: &'h PartitionHead, after: LogPoint) -> Result<Self, SealedPlanError> {
+    fn new(head: &'h PartitionHead, after: LogPoint) -> Result<Self, HistorySelectionError> {
         if (after.position.0 == 0) != (after.epoch.0 == 0) || after.position.0 == u64::MAX {
-            return Err(SealedPlanError::Anchor(after));
+            return Err(HistorySelectionError::Anchor(after));
         }
         Ok(Self {
             head,
@@ -286,17 +320,17 @@ impl<'h> Selection<'h> {
     fn visit<'a>(
         &mut self,
         entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
-    ) -> Result<bool, SealedPlanError> {
+    ) -> Result<bool, HistorySelectionError> {
         for entry in entries {
             if entry.partition_epoch.0 != self.expected {
-                return Err(SealedPlanError::MissingHistory(Epoch(self.expected)));
+                return Err(HistorySelectionError::MissingHistory(Epoch(self.expected)));
             }
             self.expected -= 1;
             match entry.first_position {
                 Some(barrier) if self.visit_activation(entry, barrier)? => return Ok(true),
                 Some(_) => {}
                 None if entry.is_abandoned() => {}
-                None => return Err(SealedPlanError::MissingHistory(entry.partition_epoch)),
+                None => return Err(HistorySelectionError::MissingHistory(entry.partition_epoch)),
             }
         }
         Ok(false)
@@ -306,27 +340,27 @@ impl<'h> Selection<'h> {
         &mut self,
         entry: &OwnerHistoryEntry,
         barrier: LogPosition,
-    ) -> Result<bool, SealedPlanError> {
+    ) -> Result<bool, HistorySelectionError> {
         let through = self.next_barrier.map(|point| LogPosition(point.0 - 1));
         if through.is_none() {
             let watermark = self
                 .head
                 .archive_recovery_watermark(entry)
-                .ok_or(SealedPlanError::MissingA5Watermark)?;
+                .ok_or(HistorySelectionError::MissingA5Watermark)?;
             let required = watermark.0.saturating_sub(self.after.position.0);
             if required > MAX_FENCED_RESTORE_ENTRIES as u64 {
-                return Err(SealedPlanError::ReplayLimit {
+                return Err(HistorySelectionError::ReplayLimit {
                     required,
                     limit: MAX_FENCED_RESTORE_ENTRIES,
                 });
             }
         }
         if through.is_none_or(|end| end > self.after.position) {
-            self.record_range(entry, through)?;
+            self.record_range(entry, barrier, through)?;
         }
         if barrier <= self.after.position {
             if entry.partition_epoch != self.after.epoch {
-                return Err(SealedPlanError::Anchor(self.after));
+                return Err(HistorySelectionError::Anchor(self.after));
             }
             return Ok(true);
         }
@@ -337,10 +371,11 @@ impl<'h> Selection<'h> {
     fn record_range(
         &mut self,
         entry: &OwnerHistoryEntry,
+        barrier: LogPosition,
         through: Option<LogPosition>,
-    ) -> Result<(), SealedPlanError> {
+    ) -> Result<(), HistorySelectionError> {
         if entry.node_epoch == 0 {
-            return Err(SealedPlanError::Unstamped(entry.partition_epoch));
+            return Err(HistorySelectionError::Unstamped(entry.partition_epoch));
         }
         self.ranges.push(Range {
             incarnation: ArchiveIncarnation {
@@ -348,6 +383,7 @@ impl<'h> Selection<'h> {
                 node_epoch: entry.node_epoch,
             },
             epoch: entry.partition_epoch,
+            barrier,
             through,
         });
         Ok(())
