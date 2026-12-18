@@ -7,6 +7,8 @@ use strata_node::coord::{MAX_OWNER_HISTORY, load_head};
 
 use super::*;
 
+#[path = "ranges/discovery.rs"]
+mod discovery;
 #[path = "ranges/planning.rs"]
 mod planning;
 

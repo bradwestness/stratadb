@@ -232,6 +232,8 @@ Footer (32 bytes):
 
 ### 3.4 Node Catalog Objects
 
+Sealed replay discovery checks catalog spans against the uploader incarnations authorized by the pinned partition history. A span from a later activation can point to recovered entries before that activation's barrier. The final stream is required independently of catalog publication. Seal binding reuses the discovery history, and physical replay verifies the hinted entries and exact head version.
+
 Path: `gen-{g}/catalogs/{node_id}/{node_epoch}/{YYYYMMDDTHHMM}.json` (UTC minute bucket, `PutMode::Create`, skipped when idle).
 
 Catalog paths use the same portable node-ID encoding as segments. Catalog spans and watermarks identify authoritative heads by their actual IDs, including textual IDs. A textual segment's spans all belong to the head named by its segment namespace.

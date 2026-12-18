@@ -12,6 +12,7 @@ mod reader;
 mod recovery;
 mod recovery_plan;
 mod replay;
+mod replay_discovery;
 mod run;
 mod segment;
 mod slot;
@@ -36,6 +37,10 @@ pub use recovery_plan::{
     plan_sealed_recovery, plan_sealed_recovery_with_classes,
 };
 pub use replay::{CatalogReplay, ReplayError, ReplayStep};
+pub use replay_discovery::{
+    ReplayCatalogHint, ReplayDiscoveryError, ReplayDiscoveryStep, ReplayStreamDiscovery,
+    ReplayUploadRequirement,
+};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use stream_fence::{ArchiveFenceCursor, FenceError, FenceRetention, FenceStep};
