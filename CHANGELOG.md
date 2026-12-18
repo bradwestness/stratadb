@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The catalog replay reader streams full-profile journal entries from a verified anchor. It checks physical gaps and fences, activation history, and each entry's predecessor before advancing.
 - Live full-profile owners publish UTC-minute catalogs from durable, activation-verified segment streams. Catalogs support textual partition IDs and keep a separate watermark for each head.
 - Full-profile owners archive their committed and applied journal prefix in replayable STLE v3 frames. Live owners rebuild the prefix in a new incarnation's archive after restart, batching across journal pages. Portable textual partition IDs use dedicated segment namespaces.
 - Immutable UTC-minute archive catalogs group segment receipts across retention classes. Catalog watermarks track contiguous archive-reader-verified positions and idle minutes emit no catalog object.

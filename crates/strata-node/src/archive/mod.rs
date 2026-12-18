@@ -3,8 +3,10 @@
 mod catalog;
 mod catalog_store;
 mod fence;
+mod history;
 mod progress;
 mod reader;
+mod replay;
 mod run;
 mod segment;
 mod upload;
@@ -17,6 +19,7 @@ pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
 pub use fence::SegmentFence;
 pub use progress::ArchiveProgress;
 pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};
+pub use replay::{CatalogReplay, ReplayError, ReplayStep};
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use upload::{

@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut, Bytes};
 use strata_substrate::{Epoch, LogPosition};
 
-use super::ArchiveError;
+use super::{ArchiveError, ArchiveReadError};
 use crate::repl::{STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader, StleKind, decode_stle};
 
 pub(super) const INDEX_ENTRY_LEN: usize = 64;
@@ -134,8 +134,11 @@ impl SegmentRun {
 
     /// Iterates over the original framed bytes without decoding or copying the payloads.
     pub fn frames(&self) -> impl Iterator<Item = Bytes> {
-        let mut raw = self.body.clone();
-        std::iter::from_fn(move || read_frame(&mut raw).ok())
+        Frames(self.body.clone())
+    }
+
+    pub(super) fn into_frames(self) -> Frames {
+        Frames(self.body)
     }
 
     /// Appends contiguous views of the frames authorized by the upload epoch's barrier.
@@ -143,7 +146,7 @@ impl SegmentRun {
         self,
         barrier: LogPosition,
         runs: &mut Vec<Self>,
-    ) -> Result<(), ArchiveError> {
+    ) -> Result<(), ArchiveReadError> {
         let mut raw = self.body.clone();
         let mut span = None;
         while !raw.is_empty() {
@@ -152,15 +155,10 @@ impl SegmentRun {
             let header = checked_frame_header(&frame, self.index.upload_epoch)?;
             let recovered = header.epoch < self.index.upload_epoch;
             let before_barrier = header.position < barrier;
-            if recovered && !before_barrier {
-                return Err(ArchiveError::Format(
-                    "recovered STSG frame reaches or exceeds activation barrier",
-                ));
-            }
-            if header.position == barrier && header.kind != StleKind::Barrier {
-                return Err(ArchiveError::Format(
-                    "STSG frame at activation position is not a barrier",
-                ));
+            if (recovered && !before_barrier)
+                || (header.position == barrier && header.kind != StleKind::Barrier)
+            {
+                return Err(ArchiveReadError::ActivationConflict(header.position));
             }
             if !recovered && before_barrier {
                 self.finish_span(span.take(), start, runs);
@@ -183,6 +181,16 @@ impl SegmentRun {
                 body: self.body.slice(start..end),
             });
         }
+    }
+}
+
+pub(super) struct Frames(Bytes);
+
+impl Iterator for Frames {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        read_frame(&mut self.0).ok()
     }
 }
 
