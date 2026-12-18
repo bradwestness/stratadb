@@ -402,7 +402,7 @@ async fn live_shrink_stalls_admission_and_publishes_the_recovered_prefix() {
 
     expire_stall_budget().await;
     assert_unkeyed_rejected(&ctx).await;
-    assert_eq!(prefix.borrow().unwrap().applied, LogPosition(3));
+    assert_eq!(prefix.borrow().as_ref().unwrap().applied, LogPosition(3));
     assert_eq!(
         handle
             .lock()

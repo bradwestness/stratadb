@@ -1,22 +1,20 @@
 //! Background archiving of the live owner's committed and applied journal prefix.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use strata_node::TierProfile;
-use strata_node::archive::{
-    ArchiveIncarnation, ArchivePartition, SegmentUploader, UploadHandle, UploadReceipt,
-    UploaderConfig,
-};
+use strata_node::archive::{ArchiveIncarnation, ArchivePartition, SegmentUploader, UploaderConfig};
 use strata_node::coord::PartitionHead;
 use strata_node::doc::{
-    ArchiveJournal, ArchiveJournalFrame, ArchivePrefix, DocError, PartitionDocumentStore,
+    ArchiveJournal, ArchivePrefix, DocError, JournalReceiptCollector, JournalUploadError,
+    JournalUploadQueue, PartitionDocumentStore,
 };
 use strata_node::repl::ReplError;
-use strata_substrate::{Clock, Env, Epoch, LogPoint, LogPosition};
-use tokio::sync::{mpsc, oneshot, watch};
+use strata_substrate::{Clock, Env, LogPosition};
+use tokio::sync::{oneshot, watch};
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
@@ -30,7 +28,7 @@ mod tests;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
-const MAX_PENDING_RECEIPTS: usize = 4096;
+const MAX_PENDING_RECEIPTS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 pub(crate) fn advisory_filesystem_store(
     store: &ConfiguredObjectStore,
@@ -169,6 +167,7 @@ async fn run_archive(
     let applied = archive
         .prefix
         .borrow()
+        .as_ref()
         .map_or(LogPosition(0), |prefix| prefix.applied);
     let Some(resumed) = resume::find(ctx, &archive.head, applied).await else {
         return;
@@ -179,7 +178,7 @@ async fn run_archive(
     }
     let upload_env = Arc::new(ArchiveUploadEnv::new(Arc::clone(&ctx.env)));
     let (handle, uploader) =
-        match SegmentUploader::new_for_partition(upload_env, config.clone(), partition) {
+        match SegmentUploader::new_for_partition(upload_env, config.clone(), partition.clone()) {
             Ok(worker) => worker,
             Err(err) => {
                 tracing::warn!(%err, "could not start archive segment uploader");
@@ -189,19 +188,24 @@ async fn run_archive(
     let mut upload_stop = ctx.subscribe_shutdown();
     let mut source_stop = ctx.subscribe_shutdown();
     let catalog_rx = uploader.subscribe_landed();
-    reporter.start(resumed, handle.admission());
-    let (receipts, pending) = mpsc::channel(MAX_PENDING_RECEIPTS);
+    let (mut queue, pending) =
+        match JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS) {
+            Ok(queue) => queue,
+            Err(err) => {
+                tracing::warn!(%err, "could not start archive journal queue");
+                return;
+            }
+        };
+    reporter.start(resumed, queue.admission());
     let (upload_done, mut upload_finished) = oneshot::channel();
-    let mut cursor = ArchiveCursor { queued: after };
     let source = async {
         let result = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut source_stop) => Ok(()),
             _ = &mut upload_finished => Ok(()),
-            result = cursor.run(ctx, &config, &handle, &receipts, &archive.prefix) => result,
+            result = drive_journal(ctx, &mut queue, &archive.prefix) => result,
         };
-        drop(handle);
-        drop(receipts);
+        drop(queue);
         if let Err(err) = result {
             tracing::error!(%err, partition = %ctx.partition_id, "archive journal source stopped");
         }
@@ -223,15 +227,9 @@ async fn run_archive(
     );
 }
 
-struct PendingReceipt {
-    after: LogPoint,
-    position: LogPosition,
-    receipt: UploadReceipt,
-}
-
 async fn collect_receipts(
     ctx: &ServerContext,
-    mut pending: mpsc::Receiver<PendingReceipt>,
+    mut pending: JournalReceiptCollector,
     reporter: durability::Reporter,
     config: &UploaderConfig,
 ) {
@@ -248,102 +246,57 @@ async fn collect_receipts(
         biased;
         () = wait_for_shutdown(&mut force) => {}
         () = async {
-            while let Some(PendingReceipt { after, position, receipt }) = pending.recv().await {
-                let Ok(segment) = receipt.wait().await else { break };
-                let Some(sequence) = NonZeroU64::new(segment.header.sequence) else { break };
-                reporter.land(&stream, sequence, after, position);
+            while let Ok(Some(receipt)) = pending.next().await {
+                let Some(sequence) = NonZeroU64::new(receipt.segment.header.sequence) else { break };
+                reporter.land(&stream, sequence, receipt.after, receipt.point.position);
             }
         } => {}
     }
 }
 
-fn matches_uploader(prefix: &ArchivePrefix, config: &UploaderConfig) -> bool {
-    prefix.node_epoch == config.node_epoch
-        && prefix.generation == config.generation
-        && prefix.retention_class == config.retention_class
+async fn drive_journal(
+    ctx: &ServerContext,
+    queue: &mut JournalUploadQueue,
+    applied: &watch::Receiver<Option<ArchivePrefix>>,
+) -> Result<()> {
+    loop {
+        queue_committed(ctx, queue, applied).await?;
+        if queue.queued().position.0 == u64::MAX {
+            return Ok(());
+        }
+        ctx.env.clock().sleep(POLL_INTERVAL).await;
+    }
 }
 
-#[derive(Default)]
-struct ArchiveCursor {
-    queued: LogPoint,
-}
-
-impl ArchiveCursor {
-    async fn run(
-        &mut self,
-        ctx: &ServerContext,
-        config: &UploaderConfig,
-        handle: &UploadHandle,
-        receipts: &mpsc::Sender<PendingReceipt>,
-        applied: &watch::Receiver<Option<ArchivePrefix>>,
-    ) -> Result<()> {
-        loop {
-            self.queue_committed(ctx, config, handle, receipts, applied)
-                .await?;
-            if self.queued.position.0 == u64::MAX {
+async fn queue_committed(
+    ctx: &ServerContext,
+    queue: &mut JournalUploadQueue,
+    applied: &watch::Receiver<Option<ArchivePrefix>>,
+) -> Result<()> {
+    let replica = ctx
+        .replica
+        .as_ref()
+        .context("archive owner has no replica")?;
+    let log = ctx
+        .env
+        .log_device()
+        .context("archive owner has no journal")?;
+    loop {
+        let prefix = applied.borrow().clone();
+        let Some(prefix) = prefix.filter(|prefix| prefix.applied > queue.queued().position) else {
+            return Ok(());
+        };
+        let source = ArchiveJournal::committed(&prefix);
+        match queue.queue_batch(log, replica, &source).await {
+            Ok(true) => {}
+            Ok(false)
+            | Err(
+                JournalUploadError::StreamMismatch
+                | JournalUploadError::Journal(DocError::Repl(ReplError::Fenced { .. })),
+            ) => {
                 return Ok(());
             }
-            ctx.env.clock().sleep(POLL_INTERVAL).await;
+            Err(err) => return Err(err.into()),
         }
-    }
-
-    async fn queue_committed(
-        &mut self,
-        ctx: &ServerContext,
-        config: &UploaderConfig,
-        handle: &UploadHandle,
-        receipts: &mpsc::Sender<PendingReceipt>,
-        applied: &watch::Receiver<Option<ArchivePrefix>>,
-    ) -> Result<()> {
-        let replica = ctx
-            .replica
-            .as_ref()
-            .context("archive owner has no replica")?;
-        let log = ctx
-            .env
-            .log_device()
-            .context("archive owner has no journal")?;
-        loop {
-            let prefix = *applied.borrow();
-            let Some(prefix) = prefix.filter(|prefix| {
-                prefix.applied > self.queued.position && matches_uploader(prefix, config)
-            }) else {
-                return Ok(());
-            };
-            let source = ArchiveJournal::committed(&ctx.partition_id, prefix);
-            let frames = match source.read(log, replica, self.queued).await {
-                Ok(frames) => frames,
-                Err(DocError::Repl(ReplError::Fenced { .. })) => return Ok(()),
-                Err(err) => return Err(err.into()),
-            };
-            if frames.is_empty() {
-                return Ok(());
-            }
-            self.queue_frames(source.upload_epoch(), frames, handle, receipts)
-                .await?;
-        }
-    }
-
-    async fn queue_frames(
-        &mut self,
-        epoch: Epoch,
-        frames: Vec<ArchiveJournalFrame>,
-        handle: &UploadHandle,
-        receipts: &mpsc::Sender<PendingReceipt>,
-    ) -> Result<()> {
-        for frame in frames {
-            let slot = receipts
-                .reserve()
-                .await
-                .context("archive receipt collector stopped")?;
-            let receipt = handle.queue(epoch, frame.bytes).await?;
-            slot.send(PendingReceipt {
-                after: frame.after,
-                position: frame.point.position,
-                receipt,
-            });
-            self.queued = frame.point;
-        }
-        Ok(())
     }
 }

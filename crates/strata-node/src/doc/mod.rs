@@ -5,6 +5,7 @@
 mod admission;
 mod archive_journal;
 mod archive_prefix;
+mod archive_queue;
 pub mod error;
 mod idempotency;
 mod json_lexer;
@@ -20,6 +21,10 @@ mod validate;
 
 pub use archive_journal::{ArchiveJournal, ArchiveJournalFrame};
 pub use archive_prefix::ArchivePrefix;
+pub use archive_queue::{
+    JournalReceipt, JournalReceiptCollector, JournalUploadError, JournalUploadQueue,
+    StagedJournalUpload,
+};
 pub use error::{DocError, PatchError};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};

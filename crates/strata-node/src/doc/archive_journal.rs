@@ -1,12 +1,14 @@
 //! Document journal frame production for the shared segment uploader.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition};
 
 use super::{ArchivePrefix, DocError};
 use crate::TierProfile;
-use crate::archive::ArchivePartition;
-use crate::coord::{PartitionHead, PartitionState};
+use crate::archive::{ArchivePartition, JournalUploadHandle};
+use crate::coord::{OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
 use crate::repl::{
     ArchiveReadLimit, ReplicaState, STLE_FLAG_STAGED_A5, StleKind, encode_stle,
     journal_frame_header,
@@ -23,20 +25,30 @@ pub struct ArchiveJournalFrame {
 /// Reading frames does not commit them or prove that they have landed in object storage.
 pub struct ArchiveJournal<'a> {
     partition_id: &'a str,
+    node_id: &'a str,
+    generation: u64,
+    retention_class: RetentionClass,
+    node_epoch: u64,
     epoch: Epoch,
     barrier: LogPosition,
     limit: ArchiveReadLimit,
+    owner_history: &'a BTreeMap<u64, OwnerHistoryEntry>,
 }
 
 impl<'a> ArchiveJournal<'a> {
     /// Caps background archiving at both the document snapshot and the local commit index.
     #[must_use]
-    pub fn committed(partition_id: &'a str, prefix: ArchivePrefix) -> Self {
+    pub fn committed(prefix: &'a ArchivePrefix) -> Self {
         Self {
-            partition_id,
+            partition_id: &prefix.partition_id,
+            node_id: &prefix.node_id,
+            generation: prefix.generation,
+            retention_class: prefix.retention_class,
+            node_epoch: prefix.node_epoch,
             epoch: prefix.epoch,
             barrier: prefix.barrier,
             limit: ArchiveReadLimit::Applied(prefix.applied),
+            owner_history: &prefix.owner_history,
         }
     }
 
@@ -51,9 +63,14 @@ impl<'a> ArchiveJournal<'a> {
         validate_staged_head(head, barrier, target)?;
         Ok(Self {
             partition_id: &head.partition_id,
+            node_id: &head.owner,
+            generation: head.generation,
+            retention_class: head.retention_class,
+            node_epoch: head.owner_node_epoch,
             epoch: head.epoch,
             barrier,
             limit: ArchiveReadLimit::Staged(target),
+            owner_history: &head.owner_history,
         })
     }
 
@@ -61,6 +78,32 @@ impl<'a> ArchiveJournal<'a> {
     #[must_use]
     pub fn upload_epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    pub(super) fn matches_uploader(&self, handle: &JournalUploadHandle) -> bool {
+        let config = handle.config();
+        self.generation == config.generation
+            && self.retention_class == config.retention_class
+            && self.node_epoch == config.node_epoch
+            && self.node_id == config.node_id
+            && ArchivePartition::parse(self.partition_id).as_ref() == Some(handle.partition())
+    }
+
+    // A retained history entry with no visible staged frames has a zero watermark.
+    pub(super) fn staged_publication(&self, epoch: Epoch) -> Option<LogPosition> {
+        self.owner_history.get(&epoch.0).map(|history| {
+            history
+                .last_position
+                .filter(|_| history.authorizes_upload(self.node_id, self.node_epoch))
+                .unwrap_or_default()
+        })
+    }
+
+    pub(super) fn staged_target(&self) -> Option<LogPoint> {
+        match self.limit {
+            ArchiveReadLimit::Staged(target) => Some(target),
+            ArchiveReadLimit::Applied(_) => None,
+        }
     }
 
     /// Reads a bounded contiguous batch after an exact predecessor in the durable journal.
