@@ -100,6 +100,14 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
             catalog.node_epoch,
         )
         .await?;
+        Self::from_reader(archive, catalog, after)
+    }
+
+    pub(super) fn from_reader(
+        archive: ArchiveReader<'a, S>,
+        catalog: &NodeCatalog,
+        after: LogPoint,
+    ) -> Result<Self, ReplayError> {
         let upper_sequence = archive.catalog_limit(catalog, after.position)?;
         Self::new(archive, after, upper_sequence)
     }
