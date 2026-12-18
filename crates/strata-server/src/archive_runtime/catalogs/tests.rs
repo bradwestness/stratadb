@@ -15,7 +15,6 @@ use strata_substrate::{LogPosition, ObjectPath, PutMode, memory::ManualClock};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::archive_runtime::ArchiveCursor;
 use crate::archive_runtime::tests::ArchiveEnv;
 
 const FIRST_MINUTE: u64 = 60_000;
@@ -117,7 +116,7 @@ async fn poll_pending(mut future: Pin<&mut impl Future>) {
 }
 
 #[tokio::test]
-async fn shutdown_catalog_includes_landed_tail_with_unconsumed_cursor_receipt() {
+async fn shutdown_catalog_includes_landed_tail_with_unconsumed_receipt() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let env = Arc::new(ArchiveEnv::default());
         let config = config();
@@ -139,20 +138,14 @@ async fn shutdown_catalog_includes_landed_tail_with_unconsumed_cursor_receipt() 
             1
         );
 
-        let mut cursor = ArchiveCursor {
-            landed: LogPosition(1),
-            ..ArchiveCursor::default()
-        };
         let tail = handle.try_queue(Epoch(1), frame(2)).unwrap();
-        cursor.pending.push_back((LogPosition(2), tail));
-        // A second receipt from the same segment confirms it landed while the cursor was paused.
+        // A second receipt from the same segment confirms it landed before the tail receipt was consumed.
         let witness = handle.try_queue(Epoch(1), frame(3)).unwrap();
         assert_eq!(
             flush_receipt(env.clock(), config.flush_tick, worker.as_mut(), witness).await,
             2
         );
-        assert_eq!(cursor.landed, LogPosition(1));
-        drop(cursor);
+        drop(tail);
         drop(handle);
         stop.send(()).unwrap();
         worker.await.unwrap();

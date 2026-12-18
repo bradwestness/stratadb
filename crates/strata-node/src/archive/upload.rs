@@ -2,21 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use bytes::Bytes;
 use strata_substrate::{Clock, Env, Epoch, MonoTime, ObjectPath, StoreError};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinError;
 
+use self::queue::{ReceiptSender, Request};
+pub use self::queue::{UploadAdmission, UploadHandle, UploadReceipt};
 use self::tasks::{Landed, UploadTasks};
-use super::run::checked_frame_header;
 use super::{
     ArchiveError, ArchivePartition, MAX_SEGMENT_BYTES, RunIndex, SegmentBuilder, SegmentHeader,
     segment_path_in,
 };
 use crate::coord::RetentionClass;
-use crate::repl::{MAX_LOG_RECORD_BYTES, STLE_HEADER_LEN, STLE_TRAILER_LEN, StleHeader};
 
+mod queue;
 mod tasks;
 
 const QUEUE_FRAMES: usize = 32;
@@ -93,119 +93,6 @@ pub struct LandedPrefix {
     pub sequence: u64,
     /// Highest upload epoch across all runs in the prefix.
     pub upload_epoch: Epoch,
-}
-
-/// A queued frame's receipt. Dropping the receipt leaves the upload queued.
-#[derive(Debug)]
-pub struct UploadReceipt(oneshot::Receiver<Arc<UploadedSegment>>);
-
-impl UploadReceipt {
-    /// Waits until the frame's segment is in the contiguous landed sequence prefix.
-    pub async fn wait(self) -> Result<Arc<UploadedSegment>, UploadError> {
-        self.0.await.map_err(|_| UploadError::Stopped)
-    }
-}
-
-/// Cloneable producer for one uploader. The same producer can serve many partitions.
-#[derive(Clone)]
-pub struct UploadHandle {
-    sender: mpsc::Sender<Request>,
-    byte_budget: Arc<Semaphore>,
-    stopped: Arc<Mutex<bool>>,
-    partition_id: Option<u64>,
-}
-
-impl UploadHandle {
-    /// Validates an STLE frame and queues it for the next flush.
-    ///
-    /// When the bounded queue is full, callers may retry with the same frame.
-    pub fn try_queue(
-        &self,
-        upload_epoch: Epoch,
-        frame: Bytes,
-    ) -> Result<UploadReceipt, UploadError> {
-        let bytes = frame_size(&frame)?;
-        let slot = self.sender.try_reserve().map_err(|err| match err {
-            mpsc::error::TrySendError::Full(()) => UploadError::QueueFull,
-            mpsc::error::TrySendError::Closed(()) => UploadError::Stopped,
-        })?;
-        let budget = Arc::clone(&self.byte_budget)
-            .try_acquire_many_owned(bytes)
-            .map_err(|err| match err {
-                TryAcquireError::Closed => UploadError::Stopped,
-                TryAcquireError::NoPermits => UploadError::QueueFull,
-            })?;
-        self.submit(upload_epoch, frame, slot, budget)
-    }
-
-    /// Queues an STLE frame, waiting for both a queue slot and byte capacity.
-    /// Cancelling the wait releases reserved capacity without submitting the frame.
-    pub async fn queue(
-        &self,
-        upload_epoch: Epoch,
-        frame: Bytes,
-    ) -> Result<UploadReceipt, UploadError> {
-        let bytes = frame_size(&frame)?;
-        let slot = self
-            .sender
-            .reserve()
-            .await
-            .map_err(|_| UploadError::Stopped)?;
-        let budget = Arc::clone(&self.byte_budget)
-            .acquire_many_owned(bytes)
-            .await
-            .map_err(|_| UploadError::Stopped)?;
-        self.submit(upload_epoch, frame, slot, budget)
-    }
-
-    fn submit(
-        &self,
-        upload_epoch: Epoch,
-        frame: Bytes,
-        slot: mpsc::Permit<'_, Request>,
-        budget: OwnedSemaphorePermit,
-    ) -> Result<UploadReceipt, UploadError> {
-        let header = checked_frame_header(&frame, upload_epoch)?;
-        if let Some(partition_id) = self.partition_id
-            && header.partition_id != partition_id
-        {
-            return Err(ArchiveError::Format("frame belongs to another archive partition").into());
-        }
-        // A frame slice can retain an entire segment. Release it before publishing the copy.
-        let queued_frame = Bytes::copy_from_slice(&frame);
-        drop(frame);
-        let (done, receipt) = oneshot::channel();
-        // Reserved permits can send after the receiver closes. Serialize publication with shutdown.
-        let stopped = self.stopped.lock().map_err(|_| UploadError::Stopped)?;
-        if *stopped {
-            return Err(UploadError::Stopped);
-        }
-        slot.send(Request {
-            frame: queued_frame,
-            upload_epoch,
-            header,
-            done,
-            _budget: budget,
-        });
-        Ok(UploadReceipt(receipt))
-    }
-}
-
-fn frame_size(frame: &Bytes) -> Result<u32, ArchiveError> {
-    if frame.len() > MAX_LOG_RECORD_BYTES + STLE_HEADER_LEN + STLE_TRAILER_LEN {
-        return Err(ArchiveError::Format("oversized STLE frame"));
-    }
-    u32::try_from(frame.len()).map_err(|_| ArchiveError::Format("oversized STLE frame"))
-}
-
-type ReceiptSender = oneshot::Sender<Arc<UploadedSegment>>;
-
-struct Request {
-    frame: Bytes,
-    upload_epoch: Epoch,
-    header: StleHeader,
-    done: ReceiptSender,
-    _budget: OwnedSemaphorePermit,
 }
 
 struct Batch {

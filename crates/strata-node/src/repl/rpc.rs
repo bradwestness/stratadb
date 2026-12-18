@@ -104,14 +104,7 @@ impl LogRecord {
 
     /// Decodes a [`LogRecord`] from [`LogEntry::payload`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ReplError> {
-        if bytes.is_empty() {
-            return Err(ReplError::Codec("empty log record payload".to_owned()));
-        }
-        if bytes.len() > MAX_LOG_RECORD_BYTES {
-            return Err(ReplError::Codec(format!(
-                "log record exceeds {MAX_LOG_RECORD_BYTES} bytes"
-            )));
-        }
+        Self::check_size(bytes)?;
         match bytes[0] {
             RECORD_TAG_BARRIER => {
                 if bytes.len() != 9 {
@@ -139,6 +132,28 @@ impl LogRecord {
                 "unknown log record tag 0x{other:02x}"
             ))),
         }
+    }
+
+    /// Borrows the data payload of an already validated journal entry.
+    pub(crate) fn data_payload(bytes: &[u8]) -> Result<Option<&[u8]>, ReplError> {
+        Self::check_size(bytes)?;
+        if bytes[0] == RECORD_TAG_DATA {
+            Ok(Some(&bytes[1..]))
+        } else {
+            Self::decode(bytes).map(|_| None)
+        }
+    }
+
+    fn check_size(bytes: &[u8]) -> Result<(), ReplError> {
+        if bytes.is_empty() {
+            return Err(ReplError::Codec("empty log record payload".to_owned()));
+        }
+        if bytes.len() > MAX_LOG_RECORD_BYTES {
+            return Err(ReplError::Codec(format!(
+                "log record exceeds {MAX_LOG_RECORD_BYTES} bytes"
+            )));
+        }
+        Ok(())
     }
 }
 

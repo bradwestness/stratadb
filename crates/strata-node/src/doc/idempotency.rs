@@ -1,15 +1,23 @@
-//! Bounded, deterministic FIFO idempotency table rebuilt from committed log records (`I6`).
+//! Idempotency positions and bounded response cache rebuilt from committed log records (`I6`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use bytes::Bytes;
+use strata_substrate::{Clock, Env};
+
+use self::index::{IdempotencyIndex, IndexedCommit};
+use crate::repl::LogRecord;
 
 use super::error::DocError;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
+use super::store::PartitionDocumentStore;
 use super::types::{
     BatchOpOutcome, BatchResult, DeleteResult, DocumentVersion, PatchResult, PutResult,
     StoredDocument,
 };
+
+mod index;
 
 /// Minimal committed mutation fields required for exact deduplicated replay (`I6`).
 ///
@@ -138,12 +146,14 @@ impl CachedIdempotency {
             Some(CachedMutationOutcome::Delete { key, previous }) => Ok(DeleteResult {
                 deleted: true,
                 version: Some(self.version),
+                commit_version: Some(self.version),
                 previous: Some(snapshot_to_doc(key, previous)),
                 deduplicated,
             }),
             Some(CachedMutationOutcome::NoopDelete) => Ok(DeleteResult {
                 deleted: false,
                 version: None,
+                commit_version: Some(self.version),
                 previous: None,
                 deduplicated,
             }),
@@ -187,6 +197,7 @@ impl CachedIdempotency {
                     BatchOpOutcome::Delete(DeleteResult {
                         deleted: true,
                         version: Some(self.version),
+                        commit_version: Some(self.version),
                         previous: Some(snapshot_to_doc(key, previous)),
                         deduplicated,
                     })
@@ -194,6 +205,7 @@ impl CachedIdempotency {
                 CachedMutationOutcome::NoopDelete => BatchOpOutcome::Delete(DeleteResult {
                     deleted: false,
                     version: None,
+                    commit_version: Some(self.version),
                     previous: None,
                     deduplicated,
                 }),
@@ -208,7 +220,12 @@ impl CachedIdempotency {
     }
 }
 
-/// Deterministic bounded FIFO map of committed idempotency keys (`I6`).
+// Expire positions from the applied journal's durable HLC. Lookups and
+// uncommitted writes must not expire committed keys.
+const IDEMPOTENCY_WINDOW_US: i64 = 5 * 60 * 1_000_000;
+const LOOKUP_BUDGET: Duration = Duration::from_secs(1);
+
+/// Durable positions and a deterministic, size-bounded FIFO response cache.
 #[derive(Clone, Debug)]
 pub(crate) struct IdempotencyTable {
     entries: BTreeMap<String, CachedIdempotency>,
@@ -216,6 +233,7 @@ pub(crate) struct IdempotencyTable {
     max_entries: usize,
     max_bytes: usize,
     current_bytes: usize,
+    index: IdempotencyIndex,
 }
 
 impl IdempotencyTable {
@@ -226,6 +244,7 @@ impl IdempotencyTable {
             max_entries,
             max_bytes,
             current_bytes: 0,
+            index: IdempotencyIndex::default(),
         }
     }
 
@@ -237,30 +256,28 @@ impl IdempotencyTable {
         self.current_bytes
     }
 
-    pub(crate) fn lookup(
-        &self,
-        key: &str,
-        expected_kind: DocRecordKind,
-        expected_fingerprint: u64,
-    ) -> Result<Option<&CachedIdempotency>, DocError> {
-        let Some(cached) = self.entries.get(key) else {
-            return Ok(None);
-        };
-        if cached.kind != expected_kind || cached.fingerprint != expected_fingerprint {
-            return Err(DocError::IdempotencyConflict {
-                key: key.to_owned(),
-            });
-        }
-        Ok(Some(cached))
-    }
-
-    pub(crate) fn record_from_log(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
-        if self.max_entries == 0 || self.max_bytes == 0 {
-            return;
-        }
+    pub(crate) fn record_from_log(
+        &mut self,
+        version: DocumentVersion,
+        rec: &DocLogRecord,
+        committed_hlc_us: i64,
+    ) {
+        let cutoff = committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US);
+        self.index.expire_before(cutoff);
         let Some(key) = &rec.idempotency_key else {
             return;
         };
+        self.index.record(
+            key,
+            IndexedCommit {
+                version,
+                timestamp: rec.updated_at_micros,
+            },
+            cutoff,
+        );
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return;
+        }
         let entry = CachedIdempotency::from_record(version, rec);
         let entry_bytes = entry.retained_bytes(key);
 
@@ -295,5 +312,109 @@ pub(crate) fn snapshot_to_doc(key: &Bytes, prev: &PreviousDocSnapshot) -> Stored
         json: prev.json.clone(),
         version: prev.version,
         updated_at_micros: prev.updated_at_micros,
+    }
+}
+
+impl PartitionDocumentStore {
+    pub(super) async fn prepare_and_check_idempotency<E: Env>(
+        &mut self,
+        env: &E,
+        key: Option<&str>,
+        kind: DocRecordKind,
+        fp: u64,
+    ) -> Result<Option<CachedIdempotency>, DocError> {
+        self.prepare_mutation(env).await?;
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        self.resolve_idempotency(env, key, kind, fp).await
+    }
+
+    async fn resolve_idempotency<E: Env>(
+        &mut self,
+        env: &E,
+        key: &str,
+        kind: DocRecordKind,
+        fp: u64,
+    ) -> Result<Option<CachedIdempotency>, DocError> {
+        let before = self.applied_position;
+        let Some(mut cached) = self.find_idempotency(env, key).await? else {
+            return Ok(None);
+        };
+
+        // Confirm authority before returning either a replay or a key conflict.
+        self.confirm_read_authority(env).await?;
+        if self.applied_position != before {
+            let Some(current) = self.find_idempotency(env, key).await? else {
+                return Err(DocError::IdempotencyLookupUnavailable);
+            };
+            cached = current;
+        }
+        if cached.kind != kind || cached.fingerprint != fp {
+            return Err(DocError::IdempotencyConflict {
+                key: key.to_owned(),
+            });
+        }
+        Ok(Some(cached))
+    }
+
+    async fn find_idempotency<E: Env>(
+        &self,
+        env: &E,
+        key: &str,
+    ) -> Result<Option<CachedIdempotency>, DocError> {
+        if let Some(cached) = self.idempotency.entries.get(key) {
+            return Ok(Some(cached.clone()));
+        }
+        let index = &self.idempotency.index;
+        let commit = index.by_key.get(key).copied();
+        let overflow = index.overflow_range(key);
+        if commit.is_none() && overflow.is_none() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = env.clock().sleep(LOOKUP_BUDGET) => Err(DocError::IdempotencyLookupUnavailable),
+            result = async {
+                match (commit, overflow) {
+                    (Some(commit), _) => self.load_idempotency(key, commit).await.map(Some),
+                    (None, Some(range)) => {
+                        let cutoff = self.committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US);
+                        range
+                            .find(self.owner.local_replica(), key, cutoff)
+                            .await
+                            .map_err(|_| DocError::IdempotencyLookupUnavailable)
+                    }
+                    (None, None) => Ok(None),
+                }
+            } => result,
+        }
+    }
+
+    async fn load_idempotency(
+        &self,
+        key: &str,
+        commit: IndexedCommit,
+    ) -> Result<CachedIdempotency, DocError> {
+        let entries = self
+            .owner
+            .local_replica()
+            .entries_from(commit.version.position, 1)
+            .await;
+        let [entry] = entries.as_slice() else {
+            return Err(DocError::IdempotencyLookupUnavailable);
+        };
+        if entry.position != commit.version.position || entry.epoch != commit.version.epoch {
+            return Err(DocError::IdempotencyLookupUnavailable);
+        }
+        let payload = LogRecord::data_payload(&entry.payload)?
+            .ok_or(DocError::IdempotencyLookupUnavailable)?;
+        let record = DocLogRecord::decode(payload)?;
+        if record.idempotency_key.as_deref() != Some(key)
+            || record.updated_at_micros != commit.timestamp
+        {
+            return Err(DocError::IdempotencyLookupUnavailable);
+        }
+        Ok(CachedIdempotency::from_record(commit.version, &record))
     }
 }

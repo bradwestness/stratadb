@@ -2,15 +2,17 @@
 
 use std::sync::{Arc, Weak};
 
-use strata_node::doc::{DocError, PartitionDocumentStore};
+use strata_node::doc::{DocError, DocumentVersion, PartitionDocumentStore};
 use strata_proto::v1;
 use strata_proto::v1::strata_data_server::StrataData;
 use strata_proto::validate::{
     validate_batch_request, validate_delete_request, validate_get_request, validate_patch_request,
     validate_put_request,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, SemaphorePermit, watch};
 use tonic::{Request, Response, Status};
+
+use crate::archive_runtime::durability::ArchiveDurability;
 
 use super::convert::{
     batch_request_from_proto, batch_result_to_proto, delete_request_from_proto,
@@ -85,6 +87,51 @@ where
     }
 }
 
+async fn lock_mutation_store(
+    ctx: &ServerContext,
+    durability: v1::Durability,
+) -> Result<
+    (
+        OwnedMutexGuard<PartitionDocumentStore>,
+        Option<SemaphorePermit<'_>>,
+    ),
+    Status,
+> {
+    let admission = (durability == v1::Durability::Archived)
+        .then(|| ctx.archive_durability.admit())
+        .transpose()?;
+    let store = lock_owner_store_or_shutdown(ctx).await?;
+    if admission.is_some() {
+        ArchiveDurability::check_profile(store.owner().head().tier_profile)?;
+    }
+    Ok((store, admission))
+}
+
+fn new_write_admission(
+    ctx: &ServerContext,
+    durability: v1::Durability,
+) -> impl FnOnce() -> bool + '_ {
+    move || {
+        durability != v1::Durability::Archived
+            || (ctx.archive_durability.accepts_new_writes() && !ctx.is_shutting_down())
+    }
+}
+
+async fn confirm_durability(
+    ctx: &ServerContext,
+    durability: v1::Durability,
+    version: Option<DocumentVersion>,
+) -> Result<i32, Status> {
+    if durability == v1::Durability::Archived {
+        if let Some(version) = version {
+            ctx.archive_durability.wait(ctx, version).await?;
+        }
+        Ok(v1::Durability::Archived as i32)
+    } else {
+        Ok(v1::Durability::Replicated as i32)
+    }
+}
+
 #[tonic::async_trait]
 impl StrataData for StrataDataService {
     async fn get(
@@ -130,15 +177,23 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
         let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let mut store = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
         let result = run_store_op_or_cancel(
             &mut force_cancel_rx,
-            store.put(tracked.ctx.env.as_ref(), domain_req),
+            store.put_with_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                new_write_admission(&tracked.ctx, durability),
+            ),
         )
         .await?;
-        let resp = put_result_to_proto(result, return_previous)?;
+        drop(store);
+        let version = Some(result.version);
+        let mut resp = put_result_to_proto(result, return_previous)?;
+        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
         Ok(Response::new(resp))
     }
 
@@ -154,15 +209,23 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
         let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let mut store = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
         let result = run_store_op_or_cancel(
             &mut force_cancel_rx,
-            store.patch(tracked.ctx.env.as_ref(), domain_req),
+            store.patch_with_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                new_write_admission(&tracked.ctx, durability),
+            ),
         )
         .await?;
-        let resp = patch_result_to_proto(result)?;
+        drop(store);
+        let version = Some(result.version);
+        let mut resp = patch_result_to_proto(result)?;
+        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
         Ok(Response::new(resp))
     }
 
@@ -178,15 +241,23 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
         let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let mut store = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
         let result = run_store_op_or_cancel(
             &mut force_cancel_rx,
-            store.delete(tracked.ctx.env.as_ref(), domain_req),
+            store.delete_with_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                new_write_admission(&tracked.ctx, durability),
+            ),
         )
         .await?;
-        let resp = delete_result_to_proto(result)?;
+        drop(store);
+        let version = result.commit_version;
+        let mut resp = delete_result_to_proto(result)?;
+        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
         Ok(Response::new(resp))
     }
 
@@ -202,15 +273,23 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        let durability = req.durability();
         let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
         let mut force_cancel_rx = tracked.ctx.subscribe_force_cancel();
-        let mut store = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+        let (mut store, _admission) = lock_mutation_store(&tracked.ctx, durability).await?;
         let result = run_store_op_or_cancel(
             &mut force_cancel_rx,
-            store.batch(tracked.ctx.env.as_ref(), domain_req),
+            store.batch_with_admission(
+                tracked.ctx.env.as_ref(),
+                domain_req,
+                new_write_admission(&tracked.ctx, durability),
+            ),
         )
         .await?;
-        let resp = batch_result_to_proto(result, &return_previous_flags)?;
+        drop(store);
+        let version = Some(result.version);
+        let mut resp = batch_result_to_proto(result, &return_previous_flags)?;
+        resp.achieved_durability = confirm_durability(&tracked.ctx, durability, version).await?;
         Ok(Response::new(resp))
     }
 
@@ -254,6 +333,17 @@ mod tests {
             env,
             None,
         ))
+    }
+
+    #[test]
+    fn fresh_archived_write_admission_observes_graceful_shutdown() {
+        let ctx = make_test_ctx();
+        assert!(new_write_admission(&ctx, v1::Durability::Archived)());
+        let pending_admission = new_write_admission(&ctx, v1::Durability::Archived);
+        ctx.trigger_shutdown();
+        assert!(ctx.archive_durability.accepts_new_writes());
+        assert!(!pending_admission());
+        assert!(new_write_admission(&ctx, v1::Durability::Replicated)());
     }
 
     #[tokio::test]

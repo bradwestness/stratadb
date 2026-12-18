@@ -1,5 +1,7 @@
 //! Bounded restart search for cataloged entries that match the local committed journal.
 
+use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -13,13 +15,59 @@ use strata_substrate::{Clock, Env, LogPoint, LogPosition, ObjectStore};
 use crate::env::ConfiguredObjectStore;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+use super::slot::{SlotStream, VerifiedSlot};
+
 const RESUME_BUDGET: Duration = Duration::from_secs(2);
+const MAX_RESUMED_SLOTS: usize = 4096;
+
+/// Startup only skips entries for which it can keep a direct read location.
+#[derive(Default)]
+pub(super) struct ResumePlan {
+    slots: Vec<VerifiedSlot>,
+    point: LogPoint,
+}
+
+impl ResumePlan {
+    pub(super) const fn point(&self) -> LogPoint {
+        self.point
+    }
+
+    fn record(&mut self, stream: &Arc<SlotStream>, sequence: u64, point: LogPoint) -> bool {
+        let Some(sequence) = NonZeroU64::new(sequence) else {
+            return false;
+        };
+        let same_slot = self
+            .slots
+            .last_mut()
+            .filter(|slot| slot.sequence == sequence && Arc::ptr_eq(&slot.stream, stream));
+        if let Some(slot) = same_slot {
+            slot.through = point.position;
+        } else {
+            if self.slots.len() == MAX_RESUMED_SLOTS {
+                return false;
+            }
+            self.slots.push(VerifiedSlot {
+                stream: Arc::clone(stream),
+                sequence,
+                after: self.point,
+                through: point.position,
+            });
+        }
+        self.point = point;
+        true
+    }
+
+    pub(super) fn slot(&self, position: LogPosition) -> Option<VerifiedSlot> {
+        let index = self.slots.partition_point(|slot| slot.through < position);
+        self.slots.get(index).cloned()
+    }
+}
 
 pub(super) async fn find(
     ctx: &ServerContext,
     head: &PartitionHead,
     applied: LogPosition,
-) -> LogPoint {
+) -> ResumePlan {
     let store = ctx.env.primary_store();
     let advisory_store = super::advisory_filesystem_store(store);
     let mut search = Search {
@@ -27,7 +75,7 @@ pub(super) async fn find(
         store: advisory_store.as_ref().unwrap_or(store),
         head,
         applied,
-        point: LogPoint::default(),
+        plan: ResumePlan::default(),
     };
     let mut shutdown = ctx.subscribe_shutdown();
     let result = tokio::select! {
@@ -39,7 +87,7 @@ pub(super) async fn find(
     if let Err(err) = result {
         tracing::warn!(%err, partition = %ctx.partition_id, "could not search prior archive history");
     }
-    search.point
+    search.plan
 }
 
 struct Search<'a> {
@@ -47,13 +95,15 @@ struct Search<'a> {
     store: &'a ConfiguredObjectStore,
     head: &'a PartitionHead,
     applied: LogPosition,
-    point: LogPoint,
+    plan: ResumePlan,
 }
 
 impl Search<'_> {
     async fn run(&mut self) -> Result<()> {
         for incarnation in prior_archive_incarnations(self.store, self.head).await? {
-            if self.point.position >= self.applied {
+            if self.plan.point.position >= self.applied
+                || self.plan.slots.len() == MAX_RESUMED_SLOTS
+            {
                 break;
             }
             if let Err(err) = self.scan_incarnation(incarnation).await {
@@ -65,10 +115,15 @@ impl Search<'_> {
 
     async fn scan_incarnation(&mut self, incarnation: ArchiveIncarnation) -> Result<()> {
         let store = self.store;
+        let stream = Arc::new(SlotStream {
+            generation: self.head.generation,
+            retention_class: self.head.retention_class,
+            incarnation,
+        });
         let mut discovery = CatalogDiscovery::new(
             self.head.generation,
-            &incarnation.node_id,
-            incarnation.node_epoch,
+            &stream.incarnation.node_id,
+            stream.incarnation.node_epoch,
         )?;
         let mut replay = None;
         loop {
@@ -88,7 +143,7 @@ impl Search<'_> {
                     &self.head.partition_id,
                     self.head.retention_class,
                     &catalog,
-                    self.point,
+                    self.plan.point,
                 )
                 .await?;
                 ensure!(
@@ -97,7 +152,7 @@ impl Search<'_> {
                 );
                 replay.insert(reader)
             };
-            if !self.verify_window(reader).await? {
+            if !self.verify_window(reader, &stream).await? {
                 break;
             }
         }
@@ -107,6 +162,7 @@ impl Search<'_> {
     async fn verify_window(
         &mut self,
         replay: &mut CatalogReplay<'_, impl ObjectStore>,
+        stream: &Arc<SlotStream>,
     ) -> Result<bool> {
         let replica = self
             .ctx
@@ -121,7 +177,13 @@ impl Search<'_> {
                     {
                         return Ok(false);
                     }
-                    self.point = replay.last_point();
+                    if !self
+                        .plan
+                        .record(stream, replay.slot_sequence(), replay.last_point())
+                        || self.plan.point.position == self.applied
+                    {
+                        return Ok(false);
+                    }
                 }
                 ReplayStep::HistoryPending { .. } | ReplayStep::SegmentEnd { .. } => {
                     tokio::task::yield_now().await;

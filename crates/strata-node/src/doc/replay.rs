@@ -3,7 +3,7 @@
 
 use strata_substrate::LogPosition;
 
-use crate::repl::LogRecord;
+use crate::repl::{LogRecord, ReplError};
 
 use super::error::DocError;
 use super::record::{CommittedMutation, DocLogRecord};
@@ -16,6 +16,22 @@ impl PartitionDocumentStore {
     /// Replays any newly committed log entries from `owner.local_replica()` into `memtable`,
     /// `idempotency`, and `hlc` up through `owner.commit_index()`.
     pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
+        let result = self.apply_committed_prefix().await;
+        self.publish_archive_prefix();
+        result
+    }
+
+    pub(super) async fn finish_owner_operation(
+        &mut self,
+        result: Result<(), ReplError>,
+    ) -> Result<(), DocError> {
+        if let Err(err) = result {
+            self.publish_archive_prefix();
+            return Err(err.into());
+        }
+        self.sync_applied_log().await
+    }
+    async fn apply_committed_prefix(&mut self) -> Result<(), DocError> {
         let target = self.owner.commit_index();
         while self.applied_position < target {
             let mut expected_pos = LogPosition(
@@ -72,6 +88,7 @@ impl PartitionDocumentStore {
     }
 
     pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+        self.committed_hlc_us = self.committed_hlc_us.max(rec.updated_at_micros);
         if let Ok(ts) = u64::try_from(rec.updated_at_micros) {
             self.hlc.observe_committed_hlc(ts);
         }
@@ -95,6 +112,7 @@ impl PartitionDocumentStore {
                 CommittedMutation::NoopDelete { .. } => {}
             }
         }
-        self.idempotency.record_from_log(version, rec);
+        self.idempotency
+            .record_from_log(version, rec, self.committed_hlc_us);
     }
 }

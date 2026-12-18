@@ -19,10 +19,10 @@ pub const MAX_PATCH_OPS: usize = 128;
 /// Maximum idempotency key length in bytes.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 
-/// Default maximum number of durable idempotency entries retained in memory per partition.
+/// Default maximum number of cached idempotency responses per partition.
 pub const DEFAULT_MAX_IDEMPOTENCY_ENTRIES: usize = 16_384;
 
-/// Default maximum total RAM retained by the per-partition durable idempotency table (64 MiB).
+/// Default memory budget for cached idempotency responses per partition (64 MiB).
 pub const DEFAULT_MAX_IDEMPOTENCY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum encoded [`super::record::DocLogRecord`] payload size (6 MiB: provides full headroom
@@ -54,9 +54,9 @@ pub struct DocStoreConfig {
     /// When `Some(depth)`, every key in a `BatchRequest` must decode via `strata-keys` and share
     /// the same `group_prefix_bytes(&tuple, depth)`.
     pub group_depth: Option<usize>,
-    /// Bounded number of committed idempotency entries retained in memory (`I6`).
+    /// Maximum number of cached idempotency responses (`I6`).
     pub max_idempotency_entries: usize,
-    /// Bounded total byte budget retained by the in-memory idempotency table (`I6`).
+    /// Byte budget for cached responses, separate from the active key index (`I6`).
     pub max_idempotency_bytes: usize,
     /// Optional automatic shrink policy used on owner writes and reads during peer outages.
     pub reconfig_policy: Option<ReconfigPolicy>,
@@ -122,6 +122,8 @@ pub struct DeleteRequest {
 pub struct DeleteResult {
     pub deleted: bool,
     pub version: Option<DocumentVersion>,
+    /// Commit version of the journal entry, including a persisted idempotent no-op.
+    pub commit_version: Option<DocumentVersion>,
     pub previous: Option<StoredDocument>,
     pub deduplicated: bool,
 }

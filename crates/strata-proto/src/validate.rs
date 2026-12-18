@@ -78,6 +78,7 @@ pub fn validate_get_request(req: &v1::GetRequest) -> Result<(), ProtoError> {
 
 /// Validates a client [`v1::PutRequest`] at the gRPC boundary.
 pub fn validate_put_request(req: &v1::PutRequest) -> Result<(), ProtoError> {
+    validate_durability(req.durability)?;
     let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
     validate_tuple_key(req.key.as_ref())?;
     validate_utf8_json_bytes("json", &req.json, MAX_DOCUMENT_BYTES)?;
@@ -95,6 +96,7 @@ pub fn validate_put_request(req: &v1::PutRequest) -> Result<(), ProtoError> {
 
 /// Validates a client [`v1::PatchRequest`] at the gRPC boundary.
 pub fn validate_patch_request(req: &v1::PatchRequest) -> Result<(), ProtoError> {
+    validate_durability(req.durability)?;
     let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
     validate_tuple_key(req.key.as_ref())?;
     if req.ops.is_empty() {
@@ -139,6 +141,7 @@ pub fn validate_patch_request(req: &v1::PatchRequest) -> Result<(), ProtoError> 
 
 /// Validates a client [`v1::DeleteRequest`] at the gRPC boundary.
 pub fn validate_delete_request(req: &v1::DeleteRequest) -> Result<(), ProtoError> {
+    validate_durability(req.durability)?;
     let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
     validate_tuple_key(req.key.as_ref())?;
     if let Some(ver) = &req.if_version {
@@ -149,6 +152,7 @@ pub fn validate_delete_request(req: &v1::DeleteRequest) -> Result<(), ProtoError
 
 /// Validates an atomic transaction-group [`v1::BatchRequest`] at the gRPC boundary.
 pub fn validate_batch_request(req: &v1::BatchRequest) -> Result<(), ProtoError> {
+    validate_durability(req.durability)?;
     let outer_ks = validate_keyspace_ref(req.keyspace.as_ref())?;
     if req.ops.is_empty() {
         return Err(ProtoError::InvalidField {
@@ -173,23 +177,48 @@ pub fn validate_batch_request(req: &v1::BatchRequest) -> Result<(), ProtoError> 
     }
     validate_idempotency_key(&req.idempotency_key)?;
     for batch_op in &req.ops {
-        match batch_op.op.as_ref() {
-            None => return Err(ProtoError::MissingField { field: "ops.op" }),
-            Some(v1::batch_op::Op::Put(put)) => {
-                validate_put_request(put)?;
-                check_inner_keyspace(outer_ks, put.keyspace.as_ref())?;
-            }
-            Some(v1::batch_op::Op::Patch(patch)) => {
-                validate_patch_request(patch)?;
-                check_inner_keyspace(outer_ks, patch.keyspace.as_ref())?;
-            }
-            Some(v1::batch_op::Op::Delete(del)) => {
-                validate_delete_request(del)?;
-                check_inner_keyspace(outer_ks, del.keyspace.as_ref())?;
-            }
-        }
+        validate_batch_op(outer_ks, batch_op)?;
     }
     Ok(())
+}
+
+fn validate_batch_op(outer: (&str, &str), op: &v1::BatchOp) -> Result<(), ProtoError> {
+    let (keyspace, durability) = match op.op.as_ref() {
+        None => return Err(ProtoError::MissingField { field: "ops.op" }),
+        Some(v1::batch_op::Op::Put(put)) => {
+            validate_put_request(put)?;
+            (put.keyspace.as_ref(), put.durability)
+        }
+        Some(v1::batch_op::Op::Patch(patch)) => {
+            validate_patch_request(patch)?;
+            (patch.keyspace.as_ref(), patch.durability)
+        }
+        Some(v1::batch_op::Op::Delete(del)) => {
+            validate_delete_request(del)?;
+            (del.keyspace.as_ref(), del.durability)
+        }
+    };
+    validate_batch_op_durability(durability)?;
+    check_inner_keyspace(outer, keyspace)
+}
+
+fn validate_durability(raw: i32) -> Result<(), ProtoError> {
+    v1::Durability::try_from(raw)
+        .map(|_| ())
+        .map_err(|_| ProtoError::InvalidField {
+            field: "durability",
+            reason: format!("unknown durability value {raw}"),
+        })
+}
+
+fn validate_batch_op_durability(raw: i32) -> Result<(), ProtoError> {
+    if raw == v1::Durability::Unspecified as i32 {
+        return Ok(());
+    }
+    Err(ProtoError::InvalidField {
+        field: "ops.durability",
+        reason: "set durability on the enclosing batch".to_owned(),
+    })
 }
 
 /// Validates a client [`v1::ScanRequest`] at the gRPC boundary.

@@ -4,6 +4,9 @@
 //! idempotency metadata (`I6`) so replaying the replicated log after a restart, failover,
 //! or archive takeover reconstructs both the memtable and the durable idempotency table.
 
+mod cursor;
+
+use self::cursor::Cursor;
 use bytes::{BufMut, Bytes, BytesMut};
 use strata_keys::codec::MAX_ENCODED_KEY_BYTES;
 use strata_substrate::{Epoch, LogPosition};
@@ -87,6 +90,12 @@ pub struct DocLogRecord {
 }
 
 impl DocLogRecord {
+    /// Reads idempotency metadata without decoding or copying document payloads.
+    pub(super) fn has_active_key(bytes: &[u8], key: &str, cutoff: i64) -> Result<bool, DocError> {
+        let header = RecordHeader::decode(&mut Cursor::new(bytes))?;
+        Ok(header.updated_at_micros >= cutoff && header.idempotency_key == Some(key))
+    }
+
     /// Computes the exact binary encoded byte length of this [`DocLogRecord`] while validating
     /// field bounds, without allocating any serialization buffer.
     pub(crate) fn encoded_len(&self) -> Result<usize, DocError> {
@@ -155,30 +164,12 @@ impl DocLogRecord {
             )));
         }
         let mut cursor = Cursor::new(bytes);
-        let version = cursor.read_u8()?;
-        if version != RECORD_VERSION {
-            return Err(DocError::Codec(format!(
-                "unsupported doc log record version 0x{version:02x}"
-            )));
-        }
-        let kind = DocRecordKind::from_byte(cursor.read_u8()?)?;
-        let updated_at_micros = cursor.read_i64()?;
-        let request_fingerprint = cursor.read_u64()?;
-        let idem_len = usize::from(cursor.read_u16()?);
-        if idem_len > MAX_IDEMPOTENCY_KEY_BYTES {
-            return Err(DocError::Codec(format!(
-                "idempotency_key length {idem_len} exceeds {MAX_IDEMPOTENCY_KEY_BYTES}"
-            )));
-        }
-        let idempotency_key = if idem_len == 0 {
-            None
-        } else {
-            let raw = cursor.read_slice(idem_len)?;
-            let s = std::str::from_utf8(raw)
-                .map_err(|e| DocError::Codec(format!("invalid UTF-8 idempotency_key: {e}")))?;
-            Some(s.to_owned())
-        };
-
+        let RecordHeader {
+            kind,
+            updated_at_micros,
+            request_fingerprint,
+            idempotency_key,
+        } = RecordHeader::decode(&mut cursor)?;
         let count = usize::from(cursor.read_u16()?);
         if count == 0 || count > MAX_BATCH_OPS {
             return Err(DocError::Codec(format!(
@@ -199,8 +190,50 @@ impl DocLogRecord {
             kind,
             updated_at_micros,
             request_fingerprint,
-            idempotency_key,
+            idempotency_key: idempotency_key.map(str::to_owned),
             mutations,
+        })
+    }
+}
+
+struct RecordHeader<'a> {
+    kind: DocRecordKind,
+    updated_at_micros: i64,
+    request_fingerprint: u64,
+    idempotency_key: Option<&'a str>,
+}
+
+impl<'a> RecordHeader<'a> {
+    fn decode(cursor: &mut Cursor<'a>) -> Result<Self, DocError> {
+        let version = cursor.read_u8()?;
+        if version != RECORD_VERSION {
+            return Err(DocError::Codec(format!(
+                "unsupported doc log record version 0x{version:02x}"
+            )));
+        }
+        let kind = DocRecordKind::from_byte(cursor.read_u8()?)?;
+        let updated_at_micros = cursor.read_i64()?;
+        let request_fingerprint = cursor.read_u64()?;
+        let idem_len = usize::from(cursor.read_u16()?);
+        if idem_len > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(DocError::Codec(format!(
+                "idempotency_key length {idem_len} exceeds {MAX_IDEMPOTENCY_KEY_BYTES}"
+            )));
+        }
+        let idempotency_key = if idem_len == 0 {
+            None
+        } else {
+            let raw = cursor.read_slice(idem_len)?;
+            let key = std::str::from_utf8(raw)
+                .map_err(|e| DocError::Codec(format!("invalid UTF-8 idempotency_key: {e}")))?;
+            Some(key)
+        };
+
+        Ok(Self {
+            kind,
+            updated_at_micros,
+            request_fingerprint,
+            idempotency_key,
         })
     }
 }
@@ -420,66 +453,4 @@ fn decode_prev_snapshot(cursor: &mut Cursor<'_>) -> Result<PreviousDocSnapshot, 
         },
         updated_at_micros,
     })
-}
-
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
-    }
-
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DocError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| DocError::Codec("cursor offset overflow".to_owned()))?;
-        if end > self.buf.len() {
-            return Err(DocError::Codec(
-                "unexpected EOF in doc log record".to_owned(),
-            ));
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, DocError> {
-        Ok(self.read_slice(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, DocError> {
-        let s = self.read_slice(2)?;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, DocError> {
-        let s = self.read_slice(4)?;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, DocError> {
-        let s = self.read_slice(8)?;
-        Ok(u64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
-    fn read_i64(&mut self) -> Result<i64, DocError> {
-        let s = self.read_slice(8)?;
-        Ok(i64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
 }

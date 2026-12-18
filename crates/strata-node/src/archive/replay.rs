@@ -2,10 +2,11 @@
 
 use std::collections::VecDeque;
 use std::iter::Peekable;
+use std::num::NonZeroU64;
 use std::task::Poll;
 
 use bytes::Bytes;
-use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
 use super::history::{ActivationBounds, HistoryBudget};
@@ -91,9 +92,6 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         catalog: &NodeCatalog,
         after: LogPoint,
     ) -> Result<Self, ReplayError> {
-        if (after.position.0 == 0) != (after.epoch.0 == 0) {
-            return Err(ReplayError::Anchor);
-        }
         let archive = ArchiveReader::open(
             store,
             partition_id,
@@ -103,6 +101,42 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         )
         .await?;
         let upper_sequence = archive.catalog_limit(catalog, after.position)?;
+        Self::new(archive, after, upper_sequence)
+    }
+
+    /// Revalidates a previously discovered slot using the current authoritative head.
+    /// The caller must supply a verified journal point immediately before the
+    /// entries of interest. Catalog availability is irrelevant to this read.
+    pub async fn open_verified_slot(
+        store: &'a S,
+        partition_id: &str,
+        retention_class: RetentionClass,
+        incarnation: &super::ArchiveIncarnation,
+        sequence: NonZeroU64,
+        after: LogPoint,
+    ) -> Result<Self, ReplayError> {
+        let mut archive = ArchiveReader::open(
+            store,
+            partition_id,
+            retention_class,
+            &incarnation.node_id,
+            incarnation.node_epoch,
+        )
+        .await?;
+        archive.set_starting_slot(sequence);
+        let mut replay = Self::new(archive, after, sequence.get())?;
+        replay.sequence = sequence.get() - 1;
+        Ok(replay)
+    }
+
+    fn new(
+        archive: ArchiveReader<'a, S>,
+        after: LogPoint,
+        upper_sequence: u64,
+    ) -> Result<Self, ReplayError> {
+        if (after.position.0 == 0) != (after.epoch.0 == 0) {
+            return Err(ReplayError::Anchor);
+        }
         Ok(Self {
             archive,
             anchor: after,
@@ -126,6 +160,18 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
     #[must_use]
     pub const fn last_point(&self) -> LogPoint {
         self.last
+    }
+
+    /// Physical sequence of the slot most recently opened, or zero before any slot.
+    #[must_use]
+    pub const fn slot_sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The partition epoch in the authoritative head selected at open.
+    #[must_use]
+    pub const fn partition_epoch(&self) -> Epoch {
+        self.archive.partition_epoch()
     }
 
     /// The authoritative generation against which this replay is verified.

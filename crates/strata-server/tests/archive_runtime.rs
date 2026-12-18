@@ -18,6 +18,8 @@ use strata_proto::v1::{DocumentVersion, KeyValue, KeyspaceRef, PutRequest, Tuple
 use strata_server::{RunningNode, ServerConfig, dev_config};
 use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition, ObjectPath, ObjectStore};
 
+#[path = "archive_runtime/durability.rs"]
+mod durability;
 #[path = "archive_runtime/resume.rs"]
 mod resume;
 
@@ -135,25 +137,29 @@ async fn put_document(owner: &RunningNode, idempotency_key: &str) -> DocumentVer
         .await
         .unwrap();
     client
-        .put(PutRequest {
-            keyspace: Some(KeyspaceRef {
-                namespace: "default".to_owned(),
-                keyspace: "default".to_owned(),
-            }),
-            key: Some(TupleKey {
-                components: vec![KeyValue {
-                    value: Some(key_value::Value::StringValue(idempotency_key.to_owned())),
-                }],
-            }),
-            json: Bytes::from_static(DOCUMENT),
-            idempotency_key: idempotency_key.to_owned(),
-            ..PutRequest::default()
-        })
+        .put(put_request(idempotency_key))
         .await
         .unwrap()
         .into_inner()
         .version
         .unwrap()
+}
+
+fn put_request(idempotency_key: &str) -> PutRequest {
+    PutRequest {
+        keyspace: Some(KeyspaceRef {
+            namespace: "default".to_owned(),
+            keyspace: "default".to_owned(),
+        }),
+        key: Some(TupleKey {
+            components: vec![KeyValue {
+                value: Some(key_value::Value::StringValue(idempotency_key.to_owned())),
+            }],
+        }),
+        json: Bytes::from_static(DOCUMENT),
+        idempotency_key: idempotency_key.to_owned(),
+        ..PutRequest::default()
+    }
 }
 
 #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
