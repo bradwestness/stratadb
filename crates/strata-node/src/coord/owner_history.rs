@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError};
+use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError};
 
 use crate::repl::crc32c;
 
@@ -133,8 +133,10 @@ pub(super) fn validate_checkpoint_ref(head: &PartitionHead) -> Result<(), CoordE
 }
 
 /// Walks one head snapshot's immutable checkpoints from newest to oldest.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct OwnerHistoryCursor {
     next: Option<ObjectPath>,
+    earliest_activation: Option<LogPosition>,
 }
 
 impl OwnerHistoryCursor {
@@ -142,6 +144,10 @@ impl OwnerHistoryCursor {
         validate_checkpoint_ref(head)?;
         Ok(Self {
             next: head.history_checkpoint.clone(),
+            earliest_activation: validate_activation_order(
+                head.owner_history.values().rev(),
+                None,
+            )?,
         })
     }
 
@@ -162,9 +168,31 @@ impl OwnerHistoryCursor {
         }
         let object = store.get(path, Some(coord_read_range())).await?;
         let checkpoint = Checkpoint::decode(&object.bytes, head, latest)?.payload;
+        self.earliest_activation =
+            validate_activation_order(checkpoint.entries.iter().rev(), self.earliest_activation)?;
         self.next = checkpoint.previous;
         Ok(Some(checkpoint.entries))
     }
+}
+
+// Each page is visited from newest to oldest. Carry the last recorded position
+// across pages, including those that contain only epochs without activation evidence.
+fn validate_activation_order<'a>(
+    entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
+    mut newer: Option<LogPosition>,
+) -> Result<Option<LogPosition>, CoordError> {
+    for older in entries.filter_map(|entry| entry.first_position) {
+        if let Some(newer) = newer
+            && older >= newer
+        {
+            return Err(CoordError::Codec(format!(
+                "owner history activation positions must increase with epoch ({} >= {})",
+                older.0, newer.0
+            )));
+        }
+        newer = Some(older);
+    }
+    Ok(newer)
 }
 
 /// Finds one epoch in the head's inline history or its immutable checkpoint chain.

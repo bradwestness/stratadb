@@ -283,7 +283,7 @@ async fn enforces_activation_barrier_from_a_spilled_checkpoint() {
     put(&store, 1, segment(1, NODE_EPOCH, &frames)).await;
     assert!(matches!(
         reader.next().await,
-        Err(ArchiveReadError::Format(_))
+        Err(ArchiveReadError::ActivationConflict(LogPosition(2)))
     ));
 
     store.delete(&slot(1)).await.unwrap();
@@ -312,9 +312,7 @@ async fn rejects_write_at_activation_and_retries_same_slot() {
     put(&store, 1, segment(1, NODE_EPOCH, &frames)).await;
     assert!(matches!(
         reader.next().await,
-        Err(ArchiveReadError::Format(ArchiveError::Format(
-            "STSG frame at activation position is not a barrier"
-        )))
+        Err(ArchiveReadError::ActivationConflict(LogPosition(5)))
     ));
 
     store.delete(&slot(1)).await.unwrap();
@@ -355,11 +353,11 @@ async fn rejects_recovered_frames_at_or_after_activation_and_retries_same_slot()
             (Epoch(2), frame(1, 1, 6)),
         ],
     ];
-    for frames in cases {
+    for (frames, position) in cases.into_iter().zip([5, 6]) {
         put(&store, 1, segment(1, NODE_EPOCH, &frames)).await;
         assert!(matches!(
             reader.next().await,
-            Err(ArchiveReadError::Format(_))
+            Err(ArchiveReadError::ActivationConflict(found)) if found == LogPosition(position)
         ));
         store.delete(&slot(1)).await.unwrap();
         assert!(matches!(
