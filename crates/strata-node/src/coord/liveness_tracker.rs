@@ -174,7 +174,14 @@ impl LivenessTracker {
                 {
                     return Ok(!self.is_expired(node_id, check_time));
                 }
-                let obj = store.get(&path, Some(coord_read_range())).await?;
+                let obj = match store.get(&path, Some(coord_read_range())).await {
+                    Ok(obj) => obj,
+                    Err(StoreError::NotFound(_)) => {
+                        self.mark_missing(node_id);
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(CoordError::Store(err)),
+                };
                 let record = LivenessRecord::from_json_bytes(&obj.bytes)?;
                 if record.node_id != node_id {
                     return Err(CoordError::Codec(format!(
@@ -192,5 +199,18 @@ impl LivenessTracker {
             }
             Err(err) => Err(CoordError::Store(err)),
         }
+    }
+
+    /// Refreshes liveness and returns the observed incarnation if it is still live.
+    pub(super) async fn poll_live_incarnation<S: ObjectStore, C: Clock>(
+        &mut self,
+        store: &S,
+        node_id: &str,
+        clock: &C,
+    ) -> Result<Option<u64>, CoordError> {
+        if !self.poll_node(store, node_id, clock).await? {
+            return Ok(None);
+        }
+        Ok(self.peer(node_id).map(|peer| peer.record.incarnation))
     }
 }

@@ -9,8 +9,6 @@
 
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 use std::ffi::OsString;
-#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
-use std::sync::Arc;
 
 use strata_substrate::{Redundancy, StoreError};
 
@@ -133,9 +131,9 @@ pub(crate) fn build_s3_from_builder(
         .map_err(|e| StoreError::Invalid(format!("build s3 store: {e}")))?;
     Ok(CloudObjectStore {
         put_error: crate::error::map_s3_put_error,
-        ..CloudObjectStore::with_token_req(
-            Arc::new(store),
-            Arc::new(put_store),
+        ..CloudObjectStore::with_paginated_inner(
+            store,
+            put_store,
             redundancy,
             TokenRequirement::ETag,
         )
@@ -232,9 +230,9 @@ pub(crate) fn build_azure_from_builder(
     let store = builder
         .build()
         .map_err(|e| StoreError::Invalid(format!("build azure-blob store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
+    Ok(CloudObjectStore::with_paginated_inner(
+        store,
+        put_store,
         redundancy,
         TokenRequirement::ETag,
     ))
@@ -347,9 +345,9 @@ pub(crate) fn build_gcs_from_builder(
     let store = builder
         .build()
         .map_err(|e| StoreError::Invalid(format!("build gcs store: {e}")))?;
-    Ok(CloudObjectStore::with_token_req(
-        Arc::new(store),
-        Arc::new(put_store),
+    Ok(CloudObjectStore::with_paginated_inner(
+        store,
+        put_store,
         redundancy,
         TokenRequirement::Version,
     ))
