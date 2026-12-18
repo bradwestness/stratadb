@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
-use strata_node::archive::{ArchiveIncarnation, CatalogReplay, ReplayStep};
+use strata_node::archive::{ArchiveIncarnation, ArchivePartition, CatalogReplay, ReplayStep};
 use strata_node::coord::{
     ArchiveFenceRef, HeadCasOutcome, OwnerHistoryEntry, PartitionHead, cas_update_head, create_head,
 };
 use strata_node::doc::{
     ArchiveJournal, ArchiveJournalFrame, ArchivePrefix, CommittedMutation, DocError, DocLogRecord,
-    DocRecordKind,
+    DocRecordKind, JournalUploadError, JournalUploadQueue,
 };
 use strata_node::repl::{
     AppendRequest, AppendResponse, LogRecord, ReplError, ReplicaState, STLE_FLAG_STAGED_A5,
@@ -16,6 +16,9 @@ use strata_node::repl::{
 use strata_substrate::{LogDevice, LogEntry, LogPoint, ReplicaMeta};
 
 use super::*;
+
+#[path = "staged/queue.rs"]
+mod queue;
 
 const PARTITION: &str = "0000000000000005";
 const OWNER_EPOCH: Epoch = Epoch(2);
@@ -98,18 +101,20 @@ async fn replica(entries: &[LogEntry]) -> (MemoryLogDevice, ReplicaState) {
     (log, replica)
 }
 
-fn committed(head: &PartitionHead, applied: LogPosition) -> ArchiveJournal<'_> {
-    ArchiveJournal::committed(
-        &head.partition_id,
-        ArchivePrefix {
-            generation: head.generation,
-            retention_class: head.retention_class,
-            node_epoch: head.owner_node_epoch,
-            epoch: head.epoch,
-            barrier: BARRIER,
-            applied,
-        },
-    )
+fn prefix(head: &PartitionHead, applied: LogPosition) -> ArchivePrefix {
+    ArchivePrefix {
+        partition_id: Arc::from(head.partition_id.as_str()),
+        generation: head.generation,
+        retention_class: head.retention_class,
+        node_id: Arc::from(head.owner.as_str()),
+        node_epoch: head.owner_node_epoch,
+        epoch: head.epoch,
+        barrier: head.owner_history[&head.epoch.0]
+            .first_position
+            .unwrap_or(BARRIER),
+        applied,
+        owner_history: Arc::new(head.owner_history.clone()),
+    }
 }
 
 async fn land_frames(
@@ -139,6 +144,44 @@ fn publish_through(head: &mut PartitionHead, position: LogPosition) {
         .get_mut(&OWNER_EPOCH.0)
         .unwrap()
         .last_position = Some(position);
+}
+
+#[tokio::test]
+async fn applied_prefix_cannot_publish_another_partitions_staged_frames() {
+    let (log, replica) = replica(&journal()).await;
+    let mut local_head = head().next_activate_at(4, Some(BARRIER)).unwrap();
+    publish_through(&mut local_head, BARRIER);
+    let mut foreign_head = local_head.clone();
+    foreign_head.partition_id = "0000000000000006".into();
+    publish_through(&mut foreign_head, LogPosition(5));
+
+    let (env, _events) = setup(Behavior::Normal);
+    let (handle, _uploader) = SegmentUploader::new(env, config(1)).unwrap();
+    let (mut queue, _receipts) = JournalUploadQueue::new(
+        handle,
+        ArchivePartition::Canonical(5),
+        point(3, OWNER_EPOCH),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap();
+    let target = point(4, OWNER_EPOCH);
+    let staged = ArchiveJournal::staged(&local_head, BARRIER, target).unwrap();
+    let _waiter = queue.queue_staged(&log, &replica, &staged).await.unwrap();
+    replica.advance_commit_index(LogPosition(5)).await;
+
+    let foreign = prefix(&foreign_head, LogPosition(5));
+    assert!(matches!(
+        queue
+            .queue_batch(&log, &replica, &ArchiveJournal::committed(&foreign))
+            .await,
+        Err(JournalUploadError::StreamMismatch)
+    ));
+    let local = prefix(&local_head, LogPosition(5));
+    assert!(matches!(
+        queue.queue_batch(&log, &replica, &ArchiveJournal::committed(&local)).await,
+        Err(JournalUploadError::StagedPublicationPending(point)) if point == target
+    ));
+    assert_eq!(queue.queued(), target);
 }
 
 async fn replay_landed<'a>(
@@ -216,7 +259,8 @@ async fn staged_frames_preserve_journal_entries_and_stop_at_exact_target() {
         .read(&log, &replica, LogPoint::default())
         .await
         .unwrap();
-    let committed = committed(&head, target.position);
+    let applied = prefix(&head, target.position);
+    let committed = ArchiveJournal::committed(&applied);
     assert!(
         committed
             .read(&log, &replica, LogPoint::default())
@@ -287,7 +331,7 @@ async fn assert_archive_rejects_history(entries: Vec<LogEntry>, after: LogPoint)
     let staged_read = staged.read(&log, &replica, after).await;
 
     replica.advance_commit_index(target.position).await;
-    let committed_read = committed(&head, target.position)
+    let committed_read = ArchiveJournal::committed(&prefix(&head, target.position))
         .read(&log, &replica, after)
         .await;
     assert!(matches!(staged_read, Err(DocError::Codec(_))));

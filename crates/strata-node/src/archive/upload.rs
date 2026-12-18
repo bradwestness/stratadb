@@ -7,7 +7,8 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinError;
 
-use self::queue::{ReceiptSender, Request};
+pub(crate) use self::queue::JournalUploadHandle;
+use self::queue::{AdmissionState, ReceiptSender, Request};
 pub use self::queue::{UploadAdmission, UploadHandle, UploadReceipt};
 use self::tasks::{Landed, UploadTasks};
 use super::{
@@ -66,6 +67,10 @@ pub enum UploadError {
     QueueFull,
     #[error("archive uploader stopped")]
     Stopped,
+    #[error("archive upload partition {0:?} is reserved for its journal cursor")]
+    JournalPartitionClaimed(ArchivePartition),
+    #[error("archive upload partition {0:?} already accepted raw frames")]
+    RawPartitionAlreadyUsed(ArchivePartition),
     #[error("archive sequence exhausted for this node incarnation")]
     SequenceExhausted,
     #[error("monotonic clock cannot represent the next archive upload retry deadline")]
@@ -128,11 +133,11 @@ impl Batch {
 /// each process restart must use a new node epoch.
 pub struct SegmentUploader<E: Env> {
     env: Arc<E>,
-    config: UploaderConfig,
+    config: Arc<UploaderConfig>,
     partition: Option<ArchivePartition>,
     requests: mpsc::Receiver<Request>,
     byte_budget: Arc<Semaphore>,
-    stopped: Arc<Mutex<bool>>,
+    admission: Arc<Mutex<AdmissionState>>,
     tasks: UploadTasks,
     landed: BTreeMap<u64, Landed>,
     last_allocated: u64,
@@ -172,12 +177,14 @@ impl<E: Env> SegmentUploader<E> {
         config.path(partition.as_ref(), 1)?;
         let (sender, requests) = mpsc::channel(QUEUE_FRAMES);
         let byte_budget = Arc::new(Semaphore::new(MAX_SEGMENT_BYTES));
-        let stopped = Arc::new(Mutex::new(false));
+        let admission = Arc::new(Mutex::new(AdmissionState::default()));
+        let config = Arc::new(config);
         let handle = UploadHandle {
             sender,
             byte_budget: Arc::clone(&byte_budget),
-            stopped: Arc::clone(&stopped),
-            partition_id: partition.as_ref().map(ArchivePartition::frame_id),
+            state: Arc::clone(&admission),
+            config: Arc::clone(&config),
+            partition: partition.clone(),
         };
         let uploader = Self {
             env,
@@ -185,7 +192,7 @@ impl<E: Env> SegmentUploader<E> {
             partition,
             requests,
             byte_budget,
-            stopped,
+            admission,
             tasks: UploadTasks::default(),
             landed: BTreeMap::new(),
             last_allocated: 0,
@@ -250,7 +257,10 @@ impl<E: Env> SegmentUploader<E> {
     }
 
     fn close_queue(&mut self) {
-        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stopped = true;
         self.requests.close();
         self.byte_budget.close();
     }
