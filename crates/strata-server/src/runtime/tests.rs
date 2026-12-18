@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use strata_keys::{KeyElement, encode_tuple};
+use strata_node::archive::UploadError;
 use strata_node::coord::RetentionClass;
 use strata_node::doc::{
     CommittedMutation, DocLogRecord, DocRecordKind, DocumentVersion, PartitionDocumentStore,
@@ -17,7 +18,7 @@ use tonic::{Code, Request};
 
 use crate::grpc::data_service::StrataDataService;
 
-use super::owner_startup::{Startup, retry_staged_startup};
+use super::owner_startup::{Startup, install_owner_store, retry_staged_startup};
 use super::*;
 
 pub(super) fn staged_startup_config(dir: &std::path::Path) -> ServerConfig {
@@ -72,10 +73,15 @@ async fn occupied_bootstrap_slot_prevents_first_a5_activation() {
         Err(StoreError::NotFound(_))
     ));
     ctx.trigger_shutdown();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    let failure = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        failure.downcast_ref::<UploadError>(),
+        Some(UploadError::SlotOccupied(path)) if path == &occupied
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -126,6 +132,7 @@ async fn timed_out_startup_uses_the_same_queue_and_barrier() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), uploader)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
 }
@@ -216,7 +223,7 @@ async fn staged_restart_retries_transient_head_reads_without_rescanning_legacy_a
     assert_eq!(retry.version, prior);
     assert!(retry.deduplicated);
     ctx.trigger_shutdown();
-    uploader.unwrap().await.unwrap();
+    uploader.unwrap().await.unwrap().unwrap();
 }
 
 async fn restart_context(cfg: &ServerConfig) -> (ServerContext, DocumentVersion) {

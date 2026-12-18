@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The server uses staged shared receipts for protected takeover when `network.staged_a5` is enabled. The successor retains that uploader through retries and hands it to the live journal producer after activation.
 - Protected takeover can use the successor's staged journal uploader in the replication engine. It rechecks boot authority and queue admission before fencing and submitting a claim or restart. Replay plans that would retire the staged successor boot fail before any stream is sealed. Sealed activation verifies the queue's store and resumed log binding when staging the barrier, waits for the shared receipt, and rechecks boot authority before publishing activation. Preparation rechecks the current queue and exact boot before reserving predecessor retirement or a seal. An activated retry rechecks boot authority before advancing A5 and before becoming ready. The activated owner keeps the queue for live degraded writes.
 - An intact RF-1 owner restart with `network.staged_a5` reuses published archive coverage that matches its durable journal and stages its new activation barrier before serving writes. A slow startup upload keeps its queue and prepared barrier while the node remains unready. Transient authority reads, legacy A5 copy outages, and uncertain head writes trigger an authoritative reload with backoff. When another node takes over during activation, the former owner stays online as a non-owner. A terminal startup failure stops liveness renewal.
 - Fresh RF-1 bootstrap with `network.staged_a5` starts the shared uploader before publishing the first activation barrier. The same worker continues archiving once the document store opens.
@@ -70,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Construct manual fenced takeovers with `FencedTakeoverPlan::new` and the pinned snapshot. Create individual manual ranges with `FencedRecoverySource::new`, or use `SealedRecoveryPlan::for_takeover` with generated ranges.
 
 ### Fixed
+- A terminal staged archive uploader failure clears node readiness, stops liveness renewal, and surfaces through runtime shutdown, including after protected takeover.
 - Same-boot replacement journal queues verify their landed archive prefix before accepting applied or staged frames, preventing duplicate frames from breaking sequential replay.
 - Ordinary restart replaces abandoned activation entries and republishes any A5 prefix recovered from abandoned uploads so it remains available after quorum regrowth.
 - Standalone fenced restore verifies the claim's pinned journal digest before writing replay entries or staging an activation barrier.

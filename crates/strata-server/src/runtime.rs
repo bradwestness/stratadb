@@ -27,7 +27,7 @@ use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
 mod owner_startup;
-pub(crate) use owner_startup::install_owner_store;
+pub(crate) use owner_startup::install_activated_store;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
@@ -44,7 +44,7 @@ pub struct RunningNode {
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
     partition_task: Option<JoinHandle<Result<()>>>,
-    bootstrap_archive_task: Option<JoinHandle<()>>,
+    bootstrap_archive_task: Option<JoinHandle<Result<()>>>,
 }
 
 impl RunningNode {
@@ -221,9 +221,13 @@ impl RunningNode {
         } else {
             Ok(())
         };
-        if let Some(task) = self.bootstrap_archive_task.take() {
-            let _ = task.await;
-        }
+        let bootstrap_result = if let Some(task) = self.bootstrap_archive_task.take() {
+            task.await
+                .context("join bootstrap archive task")
+                .and_then(|result| result)
+        } else {
+            Ok(())
+        };
         let server_res = if let Some(mut task) = self.server_task.take() {
             if let Ok(join_res) =
                 tokio::time::timeout(GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT, &mut task).await
@@ -250,6 +254,7 @@ impl RunningNode {
         // `FormattedJournal` lock release remain strictly bounded.
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
+        bootstrap_result?;
         partition_result?;
         if let Some(res) = server_res {
             res?;

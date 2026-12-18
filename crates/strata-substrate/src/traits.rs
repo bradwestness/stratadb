@@ -36,6 +36,16 @@ pub trait ObjectStore: Send + Sync {
         range: Option<ByteRange>,
     ) -> impl Future<Output = Result<Object, StoreError>> + Send;
 
+    /// Reads from the same namespace with the same durability guarantees as [`Self::get`].
+    /// Adapters can isolate blocking readback work so a caller can cancel it during shutdown.
+    fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> impl Future<Output = Result<Object, StoreError>> + Send {
+        self.get(path, range)
+    }
+
     /// Fetches object metadata without reading the body (`OS7`).
     fn head(
         &self,

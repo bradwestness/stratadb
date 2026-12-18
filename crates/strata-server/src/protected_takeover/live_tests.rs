@@ -1,4 +1,6 @@
+use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use bytes::Bytes;
 use strata_node::coord::{LivenessRenewer, reserve_boot_incarnation};
@@ -6,7 +8,10 @@ use strata_proto::v1::strata_data_client::StrataDataClient;
 use strata_proto::v1::{
     Durability, GetRequest, KeyValue, KeyspaceRef, PutRequest, ReadConsistency, TupleKey, key_value,
 };
+use strata_substrate::Clock;
+use tokio::sync::oneshot;
 
+use super::worker::{run_until_owner_with_spawner, spawn_recovery_thread};
 use super::*;
 use crate::{RunningNode, dev_config};
 
@@ -43,7 +48,8 @@ async fn takeover_retries_after_a_thread_spawn_failure_and_serves_grpc() {
         }),
     )
     .await
-    .expect("recovery completes after the injected spawn failure");
+    .expect("recovery completes after the injected spawn failure")
+    .unwrap();
     assert!(attempts >= 2);
     assert!(ctx.is_ready());
     assert!(ctx.archive_source.read().await.is_some());
@@ -99,11 +105,12 @@ async fn shutdown_cancels_a_spawned_recovery_attempt_before_fencing() {
         ctx.trigger_shutdown();
         release.send(()).unwrap();
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(worker, shutdown);
+    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(worker, shutdown)
     })
     .await
     .expect("shutdown joins the recovery attempt");
+    recovered.unwrap();
     let (_, after) = load_head(primary, &ctx.partition_id).await.unwrap();
     assert_eq!(before, after);
     assert!(ctx.owner_store().await.is_none());
