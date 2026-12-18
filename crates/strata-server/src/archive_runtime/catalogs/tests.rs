@@ -32,7 +32,7 @@ fn config() -> UploaderConfig {
     }
 }
 
-async fn activated_store(env: &ArchiveEnv<impl ObjectStore + 'static>, config: &UploaderConfig) {
+async fn activated_store(store: &impl ObjectStore, config: &UploaderConfig) {
     let mut head = PartitionHead::initial(
         "p0",
         &config.node_id,
@@ -46,7 +46,7 @@ async fn activated_store(env: &ArchiveEnv<impl ObjectStore + 'static>, config: &
         OwnerHistoryEntry::with_node_epoch(Epoch(1), &config.node_id, config.node_epoch),
     );
     let activated = head.next_activate_at(2, Some(LogPosition(1))).unwrap();
-    create_head(env.primary_store(), &activated).await.unwrap();
+    create_head(store, &activated).await.unwrap();
 }
 
 fn frame(position: u64) -> Bytes {
@@ -121,7 +121,7 @@ async fn shutdown_catalog_includes_landed_tail_with_unconsumed_cursor_receipt() 
     tokio::time::timeout(Duration::from_secs(2), async {
         let env = Arc::new(ArchiveEnv::default());
         let config = config();
-        activated_store(&env, &config).await;
+        activated_store(env.primary_store(), &config).await;
         env.clock().set_wall(FIRST_MINUTE * 1000);
         let (handle, uploader) = SegmentUploader::new_for_partition(
             Arc::clone(&env),
@@ -158,7 +158,7 @@ async fn shutdown_catalog_includes_landed_tail_with_unconsumed_cursor_receipt() 
         worker.await.unwrap();
 
         Publisher::new(&config)
-            .follow(env.as_ref(), "p0", landed, pending())
+            .follow(env.primary_store(), env.clock(), "p0", landed, pending())
             .await
             .unwrap();
         let catalog = load_catalog(
@@ -189,7 +189,7 @@ async fn shutdown_catalog_includes_landed_tail_with_unconsumed_cursor_receipt() 
 async fn follows_coalesced_receipts_and_flushes_a_verified_textual_catalog() {
     let env = ArchiveEnv::default();
     let config = config();
-    activated_store(&env, &config).await;
+    activated_store(env.primary_store(), &config).await;
     land(&env, &config, 1).await;
     land(&env, &config, 2).await;
     env.clock().set_wall(FIRST_MINUTE * 1000);
@@ -201,7 +201,7 @@ async fn follows_coalesced_receipts_and_flushes_a_verified_textual_catalog() {
     drop(tx);
     tokio::time::timeout(
         Duration::from_secs(2),
-        Publisher::new(&config).follow(&env, "p0", rx, pending()),
+        Publisher::new(&config).follow(env.primary_store(), env.clock(), "p0", rx, pending()),
     )
     .await
     .unwrap()
@@ -232,7 +232,7 @@ async fn follows_coalesced_receipts_and_flushes_a_verified_textual_catalog() {
 async fn rollover_freezes_the_previous_watermark_and_clock_regression_keeps_the_new_minute() {
     let env = ArchiveEnv::default();
     let config = config();
-    activated_store(&env, &config).await;
+    activated_store(env.primary_store(), &config).await;
     land(&env, &config, 1).await;
     land(&env, &config, 2).await;
     let mut source = SegmentSource {
@@ -251,7 +251,11 @@ async fn rollover_freezes_the_previous_watermark_and_clock_regression_keeps_the_
         .unwrap();
     let (_start_shutdown, read_deadline) = watch::channel(None);
     publisher
-        .flush(&env, &Shutdown { read_deadline })
+        .flush(
+            env.primary_store(),
+            env.clock(),
+            &Shutdown { read_deadline },
+        )
         .await
         .unwrap();
 
@@ -279,10 +283,12 @@ async fn idle_publisher_emits_nothing_on_shutdown() {
     let (tx, rx) = watch::channel(LandedPrefix::default());
     drop(tx);
     Publisher::new(&config())
-        .follow(&env, "p0", rx, pending())
+        .follow(env.primary_store(), env.clock(), "p0", rx, pending())
         .await
         .unwrap();
     assert_eq!(env.primary_store().list(None, None).await.unwrap(), []);
 }
 
 mod failures;
+#[cfg(target_os = "linux")]
+mod filesystem;

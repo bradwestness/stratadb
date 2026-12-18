@@ -5,6 +5,7 @@ mod catalog_discovery;
 mod catalog_store;
 mod fence;
 mod history;
+mod incarnations;
 mod progress;
 mod reader;
 mod replay;
@@ -19,6 +20,7 @@ pub use catalog::{
 pub use catalog_discovery::{CatalogDiscovery, CatalogDiscoveryStep};
 pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
 pub use fence::SegmentFence;
+pub use incarnations::{ArchiveIncarnation, prior_archive_incarnations};
 pub use progress::ArchiveProgress;
 pub use reader::{ArchiveReadError, ArchiveReader, ArchiveStep, ArchivedSegment};
 pub use replay::{CatalogReplay, ReplayError, ReplayStep};

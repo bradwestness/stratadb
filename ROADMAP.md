@@ -5,7 +5,7 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Now — Phase 2: Tiered Storage & Base Store
 
 - **Phase 2.1 — Unified node-wide segment uploader, catalogs & `ARCHIVED` durability** ([specs/formats.md](specs/formats.md#33-archived-log-segments-stsg--segment-fences-stfn), [specs/protocol.md](specs/protocol.md#21-owner-pipeline-full-profile-rf-2--rf-3))
-  - Wire the shared per-retention-class uploader and catalog publication into degraded RF-1 commits. Select and reconcile discovered catalog streams across owner incarnations for recovery and background archiving resume. Implement `Durability::Archived` (`10 s` bounded wait), verified by `I2`.
+  - Wire the shared per-retention-class uploader and catalog publication into degraded RF-1 commits. Recover partitions from discovered catalog streams across owner incarnations. Implement `Durability::Archived` (`10 s` bounded wait), verified by `I2`.
 - **Phase 2.2 — LSM SST base store, manifests, local caches & coalesced/eventual reads** ([specs/formats.md](specs/formats.md#4-base-store-sstables--manifests), [specs/protocol.md](specs/protocol.md#23-linearizable-owner-reads--eventual-reads))
   - Implement memtable fold (`5 min` / `64 MiB`), zstd-compressed `64 KiB`-block `STST` SSTables with 10-bit/7-probe Bloom filters, immutable manifests with epoch-fenced `current` pointers, block/SST caches, coalesced RF-1/object `Consistency::Owner` read-index `GET`s, and `Consistency::Eventual` reads, verified by `I9`.
 - **Phase 2.3 — Shared `NodeJournal`, oldest-first trimming, lineage-aware GC & backpressure** ([specs/formats.md](specs/formats.md#32-node-wide-local-journal-formattedjournal--nodejournal), [docs/operations.md](docs/operations.md#2-graduated-backpressure))

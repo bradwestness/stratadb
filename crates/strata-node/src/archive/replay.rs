@@ -128,6 +128,12 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         self.last
     }
 
+    /// The authoritative generation against which this replay is verified.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.archive.generation()
+    }
+
     /// Returns the next entry or stream boundary. Errors leave the offending slot
     /// or journal entry available to inspect on retry.
     pub async fn next(&mut self) -> Result<ReplayStep, ReplayError> {

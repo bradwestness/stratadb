@@ -145,6 +145,16 @@ impl ReplicaState {
             })
     }
 
+    /// Compares an archive entry to a cached committed entry without starting journal I/O.
+    /// An interrupted write or changed promise makes the cached proof unavailable.
+    pub async fn matches_cached_commit(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
+        let guard = self.inner.lock().await;
+        !guard.needs_resync
+            && guard.promised_epoch == expected_epoch
+            && entry.position <= guard.commit_index
+            && guard.entries.get(&entry.position) == Some(entry)
+    }
+
     /// Returns the replica's current `commit_index`.
     pub async fn commit_index(&self) -> LogPosition {
         self.inner.lock().await.commit_index

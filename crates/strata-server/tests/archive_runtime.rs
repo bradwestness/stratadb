@@ -16,9 +16,19 @@ use strata_node::repl::{
 use strata_proto::v1::strata_data_client::StrataDataClient;
 use strata_proto::v1::{DocumentVersion, KeyValue, KeyspaceRef, PutRequest, TupleKey, key_value};
 use strata_server::{RunningNode, ServerConfig, dev_config};
-use strata_substrate::{Env, Epoch, LogDevice, LogPosition, ObjectPath, ObjectStore};
+use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition, ObjectPath, ObjectStore};
+
+#[path = "archive_runtime/resume.rs"]
+mod resume;
 
 const DOCUMENT: &[u8] = br#"{"valid":true}"#;
+
+fn point(version: &DocumentVersion) -> LogPoint {
+    LogPoint {
+        position: LogPosition(version.position),
+        epoch: Epoch(version.epoch),
+    }
+}
 
 fn rf2_config(node: &str, zone: &str, dir: &Path) -> ServerConfig {
     let mut cfg = dev_config(node.to_owned(), zone.to_owned(), dir, false);
@@ -29,7 +39,12 @@ fn rf2_config(node: &str, zone: &str, dir: &Path) -> ServerConfig {
     cfg
 }
 
-async fn archived_write(node: &RunningNode, position: u64) -> (Epoch, u64) {
+async fn archived_write(
+    node: &RunningNode,
+    after: LogPoint,
+    position: u64,
+    idempotency_key: &str,
+) -> (Epoch, u64) {
     let env = node.env();
     let object_store = env.primary_store();
     let ctx = node.context();
@@ -46,11 +61,14 @@ async fn archived_write(node: &RunningNode, position: u64) -> (Epoch, u64) {
     let journal = env
         .log_device()
         .unwrap()
-        .read(LogPosition(1), usize::try_from(position).unwrap())
+        .read(
+            LogPosition(after.position.0 + 1),
+            usize::try_from(position - after.position.0).unwrap(),
+        )
         .await
         .unwrap();
-    let mut previous_position = 0;
-    let mut previous_epoch = Epoch(0);
+    let mut previous_position = after.position.0;
+    let mut previous_epoch = after.epoch;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match reader.next().await.unwrap() {
@@ -61,21 +79,25 @@ async fn archived_write(node: &RunningNode, position: u64) -> (Epoch, u64) {
                         assert_eq!(header.partition_id, 0);
                         assert_eq!(header.position.0, previous_position + 1);
                         assert_eq!(header.prev_epoch, previous_epoch);
-                        assert_eq!(entry, journal[usize::try_from(previous_position).unwrap()]);
+                        assert_eq!(
+                            entry,
+                            journal[usize::try_from(previous_position - after.position.0).unwrap()]
+                        );
                         previous_position = header.position.0;
                         previous_epoch = header.epoch;
                         if header.position == LogPosition(position) {
                             assert_eq!(header.kind, StleKind::Write);
-                            assert_archive_document(&entry.payload, header.hlc_us);
+                            assert_archive_document(&entry.payload, header.hlc_us, idempotency_key);
                             return (header.epoch, header.hlc_us);
                         }
-                        assert_eq!(header.kind, StleKind::Barrier);
-                        assert_eq!(
-                            LogRecord::decode(&entry.payload).unwrap(),
-                            LogRecord::Barrier {
-                                epoch: header.epoch
-                            }
-                        );
+                        if header.kind == StleKind::Barrier {
+                            assert_eq!(
+                                LogRecord::decode(&entry.payload).unwrap(),
+                                LogRecord::Barrier {
+                                    epoch: header.epoch
+                                }
+                            );
+                        }
                     }
                 }
                 ArchiveStep::Gap { .. } => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -87,13 +109,13 @@ async fn archived_write(node: &RunningNode, position: u64) -> (Epoch, u64) {
     .expect("committed write reaches the trusted archive")
 }
 
-fn assert_archive_document(journal_payload: &[u8], hlc_us: u64) {
+fn assert_archive_document(journal_payload: &[u8], hlc_us: u64, idempotency_key: &str) {
     let LogRecord::Data { payload } = LogRecord::decode(journal_payload).unwrap() else {
         panic!("expected a document mutation record");
     };
     let record = DocLogRecord::decode(&payload).unwrap();
     assert_eq!(record.kind, DocRecordKind::Put);
-    assert_eq!(record.idempotency_key.as_deref(), Some("test-put"));
+    assert_eq!(record.idempotency_key.as_deref(), Some(idempotency_key));
     assert_eq!(u64::try_from(record.updated_at_micros).unwrap(), hlc_us);
     let [
         CommittedMutation::Put {
@@ -108,7 +130,7 @@ fn assert_archive_document(journal_payload: &[u8], hlc_us: u64) {
     assert_eq!(new_json.as_ref(), DOCUMENT);
 }
 
-async fn put_document(owner: &RunningNode) -> DocumentVersion {
+async fn put_document(owner: &RunningNode, idempotency_key: &str) -> DocumentVersion {
     let mut client = StrataDataClient::connect(owner.endpoint_uri())
         .await
         .unwrap();
@@ -120,11 +142,11 @@ async fn put_document(owner: &RunningNode) -> DocumentVersion {
             }),
             key: Some(TupleKey {
                 components: vec![KeyValue {
-                    value: Some(key_value::Value::StringValue("test".to_owned())),
+                    value: Some(key_value::Value::StringValue(idempotency_key.to_owned())),
                 }],
             }),
             json: Bytes::from_static(DOCUMENT),
-            idempotency_key: "test-put".into(),
+            idempotency_key: idempotency_key.to_owned(),
             ..PutRequest::default()
         })
         .await
@@ -136,7 +158,7 @@ async fn put_document(owner: &RunningNode) -> DocumentVersion {
 
 #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
 #[tokio::test]
-async fn full_owner_archives_rf2_writes_and_rebuilds_the_prefix_on_restart() {
+async fn full_owner_resumes_rf2_archiving_across_three_incarnations() {
     let dir = tempfile::tempdir().unwrap();
     let node_b = RunningNode::start(rf2_config("node-b", "b", dir.path()))
         .await
@@ -148,16 +170,16 @@ async fn full_owner_archives_rf2_writes_and_rebuilds_the_prefix_on_restart() {
             .insert("node-b".to_owned(), node_b.endpoint_uri());
         cfg
     };
-    let owner = RunningNode::start(owner_config()).await.unwrap();
-    let version = put_document(&owner).await;
-    let archived = archived_write(&owner, version.position).await;
-    assert_eq!(archived.0, Epoch(version.epoch));
-    assert!(archived.1 > 0);
-
-    owner.shutdown().await.unwrap();
-    let restarted = RunningNode::start(owner_config()).await.unwrap();
-    assert_eq!(archived_write(&restarted, version.position).await, archived);
-    restarted.shutdown().await.unwrap();
+    let mut anchor = LogPoint::default();
+    for key in ["first", "second", "third"] {
+        let owner = RunningNode::start(owner_config()).await.unwrap();
+        let version = put_document(&owner, key).await;
+        let archived = archived_write(&owner, anchor, version.position, key).await;
+        assert_eq!(archived.0, Epoch(version.epoch));
+        assert!(archived.1 > 0);
+        anchor = point(&version);
+        owner.shutdown().await.unwrap();
+    }
     node_b.shutdown().await.unwrap();
 }
 
@@ -172,12 +194,23 @@ async fn existing_textual_head_archives_with_a_mixed_case_node_id() {
         cfg
     };
     let owner = RunningNode::start(config()).await.unwrap();
-    let version = put_document(&owner).await;
+    let version = put_document(&owner, "textual-first").await;
+    archived_write(
+        &owner,
+        LogPoint::default(),
+        version.position,
+        "textual-first",
+    )
+    .await;
     owner.shutdown().await.unwrap();
 
     let owner = RunningNode::start(config()).await.unwrap();
+    let anchor = point(&version);
+    let version = put_document(&owner, "textual-second").await;
     assert_eq!(
-        archived_write(&owner, version.position).await.0,
+        archived_write(&owner, anchor, version.position, "textual-second")
+            .await
+            .0,
         Epoch(version.epoch)
     );
     let env = owner.env();
@@ -297,13 +330,26 @@ async fn canonical_zero_archive_and_p0_have_independent_streams() {
     node.shutdown().await.unwrap();
 }
 
-async fn wait_for_first_segment(
+async fn wait_for_first_segment(reader: ArchiveReader<'_, impl ObjectStore>) -> ArchivedSegment {
+    wait_for_segment(reader, LogPosition(1)).await
+}
+
+async fn wait_for_segment(
     mut reader: ArchiveReader<'_, impl ObjectStore>,
+    through: LogPosition,
 ) -> ArchivedSegment {
     loop {
         match reader.next().await.unwrap() {
-            ArchiveStep::Segment(segment) => return segment,
-            ArchiveStep::Gap { sequence: 1 } => {
+            ArchiveStep::Segment(segment) => {
+                if segment
+                    .runs()
+                    .iter()
+                    .any(|run| run.index().last_pos >= through)
+                {
+                    return segment;
+                }
+            }
+            ArchiveStep::Gap { .. } => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             other => panic!("unexpected archive step {other:?}"),

@@ -81,7 +81,7 @@ async fn stalled_read_store(config: &UploaderConfig) -> ArchiveEnv<FaultStore> {
         stall_second_read: true,
         ..FaultStore::default()
     });
-    activated_store(&env, config).await;
+    activated_store(env.primary_store(), config).await;
     land(&env, config, 1).await;
     land(&env, config, 2).await;
     env.clock().set_wall(FIRST_MINUTE * 1000);
@@ -110,7 +110,8 @@ async fn rollover_publishes_verified_bucket_while_next_read_is_stalled() {
     let env = stalled_read_store(&config).await;
     let (_tx, rx) = watch::channel(landed_prefix(2));
     let mut publisher = Publisher::new(&config);
-    let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, pending()));
+    let mut follow =
+        std::pin::pin!(publisher.follow(env.primary_store(), env.clock(), "p0", rx, pending()));
     poll_pending(follow.as_mut()).await;
     assert_eq!(env.primary_store().second_reads.load(Ordering::Relaxed), 1);
 
@@ -127,7 +128,8 @@ async fn watch_closure_bounds_stalled_read_and_flushes_verified_prefix() {
     let env = stalled_read_store(&config).await;
     let (tx, rx) = watch::channel(landed_prefix(2));
     let mut publisher = Publisher::new(&config);
-    let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, pending()));
+    let mut follow =
+        std::pin::pin!(publisher.follow(env.primary_store(), env.clock(), "p0", rx, pending()));
     poll_pending(follow.as_mut()).await;
     assert_eq!(env.primary_store().second_reads.load(Ordering::Relaxed), 1);
 
@@ -152,16 +154,19 @@ async fn shutdown_preserves_the_in_flight_segment_read() {
             second_read_delay: Duration::from_millis(850),
             ..FaultStore::default()
         });
-        activated_store(&env, &config).await;
+        activated_store(env.primary_store(), &config).await;
         land(&env, &config, 1).await;
         land(&env, &config, 2).await;
         env.clock().set_wall(FIRST_MINUTE * 1000);
         let (tx, rx) = watch::channel(landed_prefix(2));
         let (stop, stopped) = oneshot::channel();
         let mut publisher = Publisher::new(&config);
-        let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, async {
-            let _ = stopped.await;
-        }));
+        let mut follow =
+            std::pin::pin!(
+                publisher.follow(env.primary_store(), env.clock(), "p0", rx, async {
+                    let _ = stopped.await;
+                })
+            );
         poll_pending(follow.as_mut()).await;
         assert_eq!(env.primary_store().second_reads.load(Ordering::Relaxed), 1);
 
@@ -198,15 +203,18 @@ async fn shutdown_allows_rollover_put_past_the_segment_read_deadline() {
         catalog_put_delay: Duration::from_millis(800),
         ..FaultStore::default()
     });
-    activated_store(&env, &config).await;
+    activated_store(env.primary_store(), &config).await;
     land(&env, &config, 1).await;
     env.clock().set_wall(FIRST_MINUTE * 1000);
     let (_tx, rx) = watch::channel(landed_prefix(1));
     let (stop, stopped) = oneshot::channel();
     let mut publisher = Publisher::new(&config);
-    let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, async {
-        stopped.await.unwrap();
-    }));
+    let mut follow =
+        std::pin::pin!(
+            publisher.follow(env.primary_store(), env.clock(), "p0", rx, async {
+                stopped.await.unwrap();
+            })
+        );
     poll_pending(follow.as_mut()).await;
 
     env.clock().set_wall(NEXT_MINUTE * 1000);
@@ -227,14 +235,15 @@ async fn shutdown_retries_final_catalog_after_transient_put_failure() {
         fail_first_catalog_put: true,
         ..FaultStore::default()
     });
-    activated_store(&env, &config).await;
+    activated_store(env.primary_store(), &config).await;
     land(&env, &config, 1).await;
     env.clock().set_wall(FIRST_MINUTE * 1000);
     let (tx, rx) = watch::channel(landed_prefix(1));
     drop(tx);
 
     let mut publisher = Publisher::new(&config);
-    let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, pending()));
+    let mut follow =
+        std::pin::pin!(publisher.follow(env.primary_store(), env.clock(), "p0", rx, pending()));
     poll_pending(follow.as_mut()).await;
     assert_eq!(env.primary_store().catalog_puts.load(Ordering::Relaxed), 1);
     env.clock().advance(Duration::from_millis(100));
@@ -253,12 +262,13 @@ async fn shutdown_shortens_a_live_catalog_retry_delay() {
         fail_first_catalog_put: true,
         ..FaultStore::default()
     });
-    activated_store(&env, &config).await;
+    activated_store(env.primary_store(), &config).await;
     land(&env, &config, 1).await;
     env.clock().set_wall(FIRST_MINUTE * 1000);
     let (tx, rx) = watch::channel(landed_prefix(1));
     let mut publisher = Publisher::new(&config);
-    let mut follow = std::pin::pin!(publisher.follow(&env, "p0", rx, pending()));
+    let mut follow =
+        std::pin::pin!(publisher.follow(env.primary_store(), env.clock(), "p0", rx, pending()));
     poll_pending(follow.as_mut()).await;
     env.clock().set_wall(NEXT_MINUTE * 1000);
     env.clock().advance(WALL_CHECK);
