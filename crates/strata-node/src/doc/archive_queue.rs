@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition};
+use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -12,6 +12,7 @@ use crate::archive::{
     ArchivePartition, JournalUploadHandle, UploadAdmission, UploadError, UploadHandle,
     UploadReceipt, UploadedSegment,
 };
+use crate::coord::PartitionHead;
 use crate::repl::ReplicaState;
 
 mod resumed;
@@ -27,6 +28,10 @@ pub enum JournalUploadError {
     Upload(#[from] UploadError),
     #[error("journal range belongs to a different archive stream")]
     StreamMismatch,
+    #[error("journal uploader uses a different primary store")]
+    StoreMismatch,
+    #[error("resumed journal uploader uses a different log device")]
+    LogDeviceMismatch,
     #[error("this uploader already has a journal cursor for the partition")]
     CursorAlreadyOpened,
     #[error("owner history is missing for staged upload epoch {0:?}")]
@@ -248,10 +253,12 @@ impl JournalUploadQueue {
         if !journal.matches_uploader(&self.handle) {
             return Err(JournalUploadError::StreamMismatch);
         }
-        if self.receipts.is_closed() || !self.handle.admission().is_open() {
-            return Err(UploadError::Stopped.into());
-        }
-        if self.start.epoch == journal.upload_epoch() && self.handle.resumed().is_none() {
+        self.verify_takeover_target(journal.upload_epoch())
+    }
+
+    pub(crate) fn verify_takeover_target(&self, target: Epoch) -> Result<(), JournalUploadError> {
+        self.require_admission()?;
+        if self.start.epoch == target && self.handle.resumed().is_none() {
             return Err(JournalUploadError::UnverifiedStart(self.start));
         }
         Ok(())
@@ -261,6 +268,38 @@ impl JournalUploadQueue {
     #[must_use]
     pub fn admission(&self) -> UploadAdmission {
         self.handle.admission()
+    }
+
+    pub(crate) fn verify_takeover_stream(
+        &self,
+        env: &impl Env,
+        head: &PartitionHead,
+        node_id: &str,
+        boot: u64,
+    ) -> Result<(), JournalUploadError> {
+        if !self.handle.uses_primary_store(env) {
+            return Err(JournalUploadError::StoreMismatch);
+        }
+        if self.handle.resumed().is_some() && !self.handle.uses_log_device(env) {
+            return Err(JournalUploadError::LogDeviceMismatch);
+        }
+        if !self.handle.matches_stream(
+            &head.partition_id,
+            head.generation,
+            head.retention_class,
+            node_id,
+            boot,
+        ) {
+            return Err(JournalUploadError::StreamMismatch);
+        }
+        self.require_admission()
+    }
+
+    fn require_admission(&self) -> Result<(), JournalUploadError> {
+        if self.receipts.is_closed() || !self.admission().is_open() {
+            return Err(UploadError::Stopped.into());
+        }
+        Ok(())
     }
 
     /// Reads and submits at most one bounded journal batch. Cancelling during backpressure

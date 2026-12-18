@@ -128,6 +128,7 @@ pub fn map_coord_error(err: &CoordError) -> Status {
         | CoordError::A5BarrierShortfall { .. }
         | CoordError::SealedPlanHeadChanged
         | CoordError::SealedRecoveryRequired { .. }
+        | CoordError::SupersededBoot { .. }
         | CoordError::OwnerStillLive { .. } => status_with_detail(
             Code::Unavailable,
             err.to_string(),
@@ -178,6 +179,7 @@ pub fn map_repl_error(err: &ReplError) -> Status {
         ),
         ReplError::QuorumFailed { .. }
         | ReplError::StagedArchiveTimeout { .. }
+        | ReplError::StagedArchiveAdmission(_)
         | ReplError::Transport(_) => no_quorum(err.to_string(), 0),
         ReplError::Coord(coord_err) => map_coord_error(coord_err),
         ReplError::Store(store_err) => map_store_error(store_err),

@@ -81,12 +81,13 @@ impl<'a> ArchiveJournal<'a> {
     }
 
     pub(super) fn matches_uploader(&self, handle: &JournalUploadHandle) -> bool {
-        let config = handle.config();
-        self.generation == config.generation
-            && self.retention_class == config.retention_class
-            && self.node_epoch == config.node_epoch
-            && self.node_id == config.node_id
-            && ArchivePartition::parse(self.partition_id).as_ref() == Some(handle.partition())
+        handle.matches_stream(
+            self.partition_id,
+            self.generation,
+            self.retention_class,
+            self.node_id,
+            self.node_epoch,
+        )
     }
 
     // A retained history entry with no visible staged frames has a zero watermark.

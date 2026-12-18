@@ -21,7 +21,8 @@ pub mod replica;
 mod replica_log;
 pub mod rpc;
 pub mod shrink;
-pub mod stle;
+pub mod staged_authority;
+mod stle;
 mod transport;
 
 pub use error::ReplError;
@@ -38,6 +39,7 @@ pub(crate) use fenced_restore::{
 pub use owner::PartitionOwner;
 pub use protected_takeover::{
     ProtectedArchiveTakeover, ProtectedTakeoverError, takeover_and_activate_protected,
+    takeover_and_activate_protected_staged,
 };
 pub use reconfig::{
     CommitOutcome, DEFAULT_LEARNER_CATCHUP_LAG, DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,

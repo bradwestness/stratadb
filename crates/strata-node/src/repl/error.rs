@@ -4,6 +4,7 @@ use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, StoreError, Trans
 use thiserror::Error;
 
 use crate::coord::CoordError;
+use crate::doc::JournalUploadError;
 
 /// Errors returned by [`super::ReplicaState`] and [`super::PartitionOwner`].
 #[derive(Debug, Error)]
@@ -30,6 +31,8 @@ pub enum ReplError {
     },
     #[error("shared archive did not confirm position {} within two seconds", position.0)]
     StagedArchiveTimeout { position: LogPosition },
+    #[error("staged archive admission failed: {0}")]
+    StagedArchiveAdmission(Box<JournalUploadError>),
     #[error("missing local log device for full-profile partition owner")]
     MissingLogDevice,
     #[error("coordination error: {0}")]

@@ -201,14 +201,14 @@ impl<T> ComputedArchiveFence<T> {
 
 async fn fence_claim<E: Env, R: From<CoordError>, T>(
     env: &E,
-    epoch: Epoch,
+    proposed: &PartitionHead,
     readiness: Option<T>,
-    fence_sealed: impl AsyncFnOnce(Epoch, T) -> Result<(), R>,
+    fence_sealed: impl AsyncFnOnce(&PartitionHead, T) -> Result<(), R>,
 ) -> Result<(), R> {
     if let Some(readiness) = readiness {
-        fence_sealed(epoch, readiness).await
+        fence_sealed(proposed, readiness).await
     } else {
-        Ok(fence_local_promised_epoch(env, epoch).await?)
+        Ok(fence_local_promised_epoch(env, proposed.epoch).await?)
     }
 }
 
@@ -236,7 +236,8 @@ pub async fn attempt_takeover<E: Env>(
         precheck_fence,
         async |_| true,
         async move |_, _, _| Ok(ComputedArchiveFence::ordinary(archive_fence)),
-        async |_, ()| Ok(()),
+        async |_, (), _| Ok(()),
+        async |_, _| Ok(()),
     )
     .await
 }
@@ -259,7 +260,8 @@ pub(crate) async fn attempt_takeover_inner<E, R, T>(
         &mut LivenessTracker,
         &mut StormGuard,
     ) -> Result<ComputedArchiveFence<T>, R>,
-    fence_sealed: impl AsyncFnOnce(Epoch, T) -> Result<(), R>,
+    fence_sealed: impl AsyncFnOnce(&PartitionHead, T, &mut StormGuard) -> Result<(), R>,
+    before_submit: impl AsyncFnOnce(&PartitionHead, &mut StormGuard) -> Result<(), R>,
 ) -> Result<TakeoverOutcome, R>
 where
     E: Env,
@@ -339,7 +341,13 @@ where
         &proposed,
         storm_guard,
         &precheck_fence,
-        async |epoch| fence_claim(env, epoch, fences.readiness, fence_sealed).await,
+        async |guard| {
+            fence_claim(env, &proposed, fences.readiness, async |head, readiness| {
+                fence_sealed(head, readiness, guard).await
+            })
+            .await
+        },
+        async |guard| before_submit(&proposed, guard).await,
     ))
     .await
 }

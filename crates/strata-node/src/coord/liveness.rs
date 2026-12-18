@@ -27,6 +27,24 @@ pub fn liveness_path(node_id: &str) -> Result<ObjectPath, CoordError> {
     parse_coord_path(format!("cluster/nodes/{node_id}"))
 }
 
+pub(crate) async fn require_current_boot(
+    store: &impl ObjectStore,
+    node_id: &str,
+    boot: NonZeroU64,
+) -> Result<(), CoordError> {
+    let path = liveness_path(node_id)?;
+    if super::liveness_state::read(store, node_id, &path)
+        .await?
+        .is_some_and(|(state, _)| state.supersedes(boot.get()))
+    {
+        return Err(CoordError::SupersededBoot {
+            node_id: node_id.to_owned(),
+            boot: boot.get(),
+        });
+    }
+    Ok(())
+}
+
 /// Reads the previous boot incarnation from `cluster/nodes/{node_id}`, returning `0` when
 /// absent and falling back to best-effort JSON inspection of `incarnation`/`node_epoch` when
 /// the stored object is corrupted so restart incarnation allocation stays strictly monotonic.

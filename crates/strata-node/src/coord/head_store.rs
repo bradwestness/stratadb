@@ -95,8 +95,18 @@ pub async fn cas_update_head<S: ObjectStore>(
     expected_token: &VersionToken,
     next: &PartitionHead,
 ) -> Result<HeadCasOutcome, CoordError> {
+    cas_update_head_checked(store, expected_token, next, async || Ok(())).await
+}
+
+/// Runs an authority check after all head preflight I/O and before submitting the CAS.
+pub(crate) async fn cas_update_head_checked<S: ObjectStore, R: From<CoordError>>(
+    store: &S,
+    expected_token: &VersionToken,
+    next: &PartitionHead,
+    before_submit: impl AsyncFnOnce() -> Result<(), R>,
+) -> Result<HeadCasOutcome, R> {
     match prepare_head_update(store, expected_token, next).await? {
-        ControlFlow::Continue(update) => update.commit(store).await,
+        ControlFlow::Continue(update) => Box::pin(update.commit(store, before_submit)).await,
         ControlFlow::Break(conflict) => Ok(conflict),
     }
 }
@@ -245,17 +255,38 @@ pub(super) struct PreparedHeadUpdate {
 }
 
 impl PreparedHeadUpdate {
-    pub(super) async fn commit<S: ObjectStore>(
+    pub(super) async fn commit<S: ObjectStore, R: From<CoordError>>(
+        self,
+        store: &S,
+        before_submit: impl AsyncFnOnce() -> Result<(), R>,
+    ) -> Result<HeadCasOutcome, R> {
+        let update = self.resolve(store).await?;
+        before_submit().await?;
+        Ok(update.submit(store).await?)
+    }
+
+    pub(super) async fn resolve<S: ObjectStore>(
+        self,
+        store: &S,
+    ) -> Result<ResolvedHeadUpdate, CoordError> {
+        self.base.before_update(store, &self.next).await?;
+        Ok(ResolvedHeadUpdate(self))
+    }
+}
+
+pub(super) struct ResolvedHeadUpdate(PreparedHeadUpdate);
+
+impl ResolvedHeadUpdate {
+    pub(super) async fn submit<S: ObjectStore>(
         self,
         store: &S,
     ) -> Result<HeadCasOutcome, CoordError> {
-        let Self {
+        let PreparedHeadUpdate {
             path,
             body,
             next,
             base,
-        } = self;
-        base.before_update(store, &next).await?;
+        } = self.0;
         let expected_token = base.token().clone();
         match store
             .put(&path, body, PutMode::Update(base.physical_token))

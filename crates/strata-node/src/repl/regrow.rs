@@ -87,6 +87,7 @@ impl PartitionOwner {
                 env,
                 |head| head.learners.contains(learner_node),
                 |head, nonce| head.next_add_learner(learner_node, nonce),
+                || async { Ok(()) },
             )
             .await?;
         if changed {
@@ -117,6 +118,7 @@ impl PartitionOwner {
                 env,
                 |head| !head.learners.contains(learner_node),
                 |head, nonce| head.next_remove_learner(learner_node, nonce),
+                || async { Ok(()) },
             )
             .await?;
         if !self.head.learners.contains(learner_node) {

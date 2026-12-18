@@ -15,6 +15,7 @@ use crate::coord::{
     BootRetirement, CoordError, LivenessTracker, PartitionState, RetentionClass, StormGuard,
     load_owner_history_entry, reserve_stream_fence,
 };
+use crate::repl::ReplError;
 
 /// Outcome of processing one slot while sealing a stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub enum FenceError {
     #[error(transparent)]
     Coordination(#[from] CoordError),
     #[error(transparent)]
+    StagedAdmission(ReplError),
+    #[error(transparent)]
     Read(#[from] ArchiveReadError),
     #[error(transparent)]
     Format(#[from] ArchiveError),
@@ -66,13 +69,14 @@ impl FenceError {
     }
 }
 
-struct CheckedFence<'a, 's, S, C> {
+struct CheckedFence<'a, 's, S, C, A> {
     snapshot: &'a TakeoverSnapshot<'s, S>,
     upload_epoch: Epoch,
     activation: ActivationCheck,
     tracker: &'a mut LivenessTracker,
     guard: &'a mut StormGuard,
     clock: &'a C,
+    check_authority: &'a A,
 }
 
 enum ActivationCheck {
@@ -80,7 +84,7 @@ enum ActivationCheck {
     VerifiedPlan,
 }
 
-impl<S, C: Clock> CheckedFence<'_, '_, S, C> {
+impl<S, C: Clock, A> CheckedFence<'_, '_, S, C, A> {
     fn admit(&mut self) -> Result<(), CoordError> {
         let now = self.clock.now();
         self.guard.check_allowed(now)?;
@@ -202,6 +206,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             tracker,
             guard: storm_guard,
             clock,
+            check_authority: &async || Ok(()),
         })
         .await
     }
@@ -213,6 +218,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         tracker: &mut LivenessTracker,
         storm_guard: &mut StormGuard,
         clock: &C,
+        check_authority: &impl AsyncFn() -> Result<(), FenceError>,
     ) -> Result<FenceStep, FenceError> {
         let snapshot = planner
             .authorized_upload(upload_epoch, &self.incarnation)
@@ -224,13 +230,14 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             tracker,
             guard: storm_guard,
             clock,
+            check_authority,
         })
         .await
     }
 
     async fn next_checked<C: Clock>(
         &mut self,
-        mut checked: CheckedFence<'_, '_, S, C>,
+        mut checked: CheckedFence<'_, '_, S, C, impl AsyncFn() -> Result<(), FenceError>>,
     ) -> Result<FenceStep, FenceError> {
         self.check_snapshot(checked.snapshot, checked.upload_epoch)?;
         let inspecting = matches!(self.position, FencePosition::Inspect(_));
@@ -258,7 +265,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         &self,
         path: &ObjectPath,
         sequence: u64,
-        checked: &mut CheckedFence<'_, '_, S, C>,
+        checked: &mut CheckedFence<'_, '_, S, C, impl AsyncFn() -> Result<(), FenceError>>,
     ) -> Result<PhysicalSlot, FenceError> {
         let reservation = match self.reserve_checked_slot(sequence, checked).await {
             Ok(Some(reservation)) => reservation,
@@ -280,7 +287,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
     async fn reserve_checked_slot<C: Clock>(
         &self,
         sequence: u64,
-        checked: &mut CheckedFence<'_, '_, S, C>,
+        checked: &mut CheckedFence<'_, '_, S, C, impl AsyncFn() -> Result<(), FenceError>>,
     ) -> Result<Option<StreamFenceIntent>, FenceError> {
         if !self.retire_uploader(checked).await? {
             return Ok(None);
@@ -295,6 +302,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
                 class: self.class,
                 fence: self.fence(sequence),
             },
+            checked.check_authority,
         )
         .await?;
         if reservation.is_none() {
@@ -327,7 +335,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
 
     async fn retire_uploader<C: Clock>(
         &self,
-        checked: &mut CheckedFence<'_, '_, S, C>,
+        checked: &mut CheckedFence<'_, '_, S, C, impl AsyncFn() -> Result<(), FenceError>>,
     ) -> Result<bool, FenceError> {
         let snapshot = checked.snapshot;
         let upload_epoch = checked.upload_epoch;
@@ -353,12 +361,14 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             });
         }
         if let BootRetirement::Pending(cas) = retirement {
+            let check_authority = checked.check_authority;
             let reserved = cas
                 .reserve(
                     self.store,
                     &snapshot.head().partition_id,
                     snapshot.token(),
                     || checked.admit(),
+                    check_authority,
                 )
                 .await?;
             let retired = reserved && cas.confirm(self.store).await?;

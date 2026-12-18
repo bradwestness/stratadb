@@ -9,17 +9,17 @@ use bytes::Bytes;
 use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, MonoTime, VersionToken,
 };
-use tokio::sync::Mutex;
 
 use crate::coord::PartitionHead;
-use crate::doc::JournalUploadQueue;
 
+use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
 use super::quorum_recovery::{PeerProbeOutcome, probe_current_peers, validate_owner_head};
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
+use super::staged_authority::StagedArchive;
 use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
 
 mod activation;
@@ -39,7 +39,7 @@ pub struct PartitionOwner {
     pub(super) commit_index: LogPosition,
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
-    pub(super) staged_archive: Option<Arc<Mutex<JournalUploadQueue>>>,
+    pub(super) staged_archive: Option<StagedArchive>,
     pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
     prepared_activation: Option<PreparedActivation>,
@@ -243,7 +243,7 @@ impl PartitionOwner {
         };
 
         let local_tip = self.local_replica.last_point().await.position;
-        if self.head.degraded {
+        let stage_scope = if self.head.degraded {
             if self
                 .head
                 .acknowledged_a5_position()
@@ -253,16 +253,18 @@ impl PartitionOwner {
                     "local log ends before the acknowledged A5 watermark".into(),
                 ));
             }
-            self.upload_and_acknowledge_degraded(env, local_tip).await?;
+            let stage_scope = self.upload_and_acknowledge_degraded(env, local_tip).await?;
             if self.head.acknowledged_a5_position() > Some(local_tip) {
                 return Err(ReplError::QuorumFailed {
                     position: local_tip,
                     reason: "A5 watermark advanced during rehydration".into(),
                 });
             }
+            stage_scope
         } else {
             self.replicate_all_peers(env, &peers, local_tip).await?;
-        }
+            None
+        };
 
         self.commit_index = self
             .commit_index
@@ -276,6 +278,7 @@ impl PartitionOwner {
         self.local_replica
             .advance_commit_index(self.commit_index)
             .await;
+        StagedArchiveScope::verify_boot(stage_scope, env, &self.node_id).await?;
         self.ready = true;
         Ok(self.commit_index)
     }

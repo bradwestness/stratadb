@@ -95,12 +95,13 @@ impl HeadRecord {
         Ok(())
     }
 
-    async fn reserve(
+    async fn reserve<R: From<CoordError>>(
         &self,
         store: &impl ObjectStore,
         intent: Option<RetirementIntent>,
         stream_fence: Option<StreamFenceIntent>,
-    ) -> Result<bool, CoordError> {
+        admit: impl AsyncFnOnce() -> Result<(), R>,
+    ) -> Result<bool, R> {
         let (serial, owner_stream_sealed) = if let Some(prior) = &self.retirement {
             let sealed = prior.resolve(store, &self.head).await?;
             let owner_stream_sealed = prior.owner_stream_sealed
@@ -125,20 +126,20 @@ impl HeadRecord {
             owner_stream_sealed,
         };
         let path = head_path(&self.head.partition_id)?;
+        let body = retirement.encode(&self.head)?;
+        admit().await?;
         match store
-            .put(
-                &path,
-                retirement.encode(&self.head)?,
-                PutMode::Update(self.physical_token.clone()),
-            )
+            .put(&path, body, PutMode::Update(self.physical_token.clone()))
             .await
         {
             Ok(_) => Ok(true),
             Err(StoreError::Precondition(_)) => Ok(false),
             // The caller may act on a reservation only after a successful CAS or
             // after loading the exact intent again.
-            Err(StoreError::Indeterminate(message)) => Err(CoordError::AmbiguousWrite(message)),
-            Err(err) => Err(err.into()),
+            Err(StoreError::Indeterminate(message)) => {
+                Err(CoordError::AmbiguousWrite(message).into())
+            }
+            Err(err) => Err(CoordError::from(err).into()),
         }
     }
 }
@@ -189,13 +190,14 @@ impl RetirementCas {
     /// Reserves retirement with a CAS against the exact pinned head. The intent
     /// remains on that head until the next transition, so a cancelled caller or
     /// an ambiguous response leaves enough evidence to retry or abort safely.
-    pub(crate) async fn reserve(
+    pub(crate) async fn reserve<R: From<CoordError>>(
         &self,
         store: &impl ObjectStore,
         partition_id: &str,
         expected: &VersionToken,
         admit: impl FnOnce() -> Result<(), CoordError>,
-    ) -> Result<bool, CoordError> {
+        check_authority: impl AsyncFnOnce() -> Result<(), R>,
+    ) -> Result<bool, R> {
         let record = load_head_record(store, partition_id).await?;
         if record.token() != expected {
             return Ok(false);
@@ -207,20 +209,24 @@ impl RetirementCas {
             .and_then(|prior| prior.intent.as_ref())
             == Some(&self.intent)
         {
+            check_authority().await?;
             return Ok(true);
         }
-        record.reserve(store, Some(self.intent.clone()), None).await
+        record
+            .reserve(store, Some(self.intent.clone()), None, check_authority)
+            .await
     }
 }
 
 /// Publishes the exact create after boot retirement is durable. Competing head writers
 /// either win the head CAS first or resolve this create before they can commit.
-pub(crate) async fn reserve_stream_fence(
+pub(crate) async fn reserve_stream_fence<R: From<CoordError>>(
     store: &impl ObjectStore,
     partition_id: &str,
     expected: &VersionToken,
     slot: StreamFenceIntent,
-) -> Result<Option<StreamFenceIntent>, CoordError> {
+    admit: impl AsyncFnOnce() -> Result<(), R>,
+) -> Result<Option<StreamFenceIntent>, R> {
     let record = load_head_record(store, partition_id).await?;
     if record.token() != expected {
         return Ok(None);
@@ -231,10 +237,11 @@ pub(crate) async fn reserve_stream_fence(
         .and_then(|prior| prior.stream_fence.as_ref())
         && prior.same_slot(&slot)
     {
+        // The exact create was already reserved. Finish it even if admission closes.
         return Ok(Some(prior.clone()));
     }
     Ok(record
-        .reserve(store, None, Some(slot.clone()))
+        .reserve(store, None, Some(slot.clone()), admit)
         .await?
         .then_some(slot))
 }

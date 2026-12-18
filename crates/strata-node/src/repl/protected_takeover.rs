@@ -1,28 +1,34 @@
 //! Runs protected archive preparation after takeover admission and preference staggering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
 use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectStore};
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 use crate::archive::{
-    ArchiveIncarnation, ArchiveTakeoverPreparation, ArchiveTakeoverStep, FenceRetention, FenceStep,
-    TakeoverPreparationError, TakeoverSnapshot,
+    ArchiveIncarnation, ArchiveTakeoverPreparation, ArchiveTakeoverStep, FenceError,
+    FenceRetention, FenceStep, TakeoverPreparationError, TakeoverSnapshot,
 };
 use crate::coord::head::SealedRecoveryAnchor;
-use crate::coord::takeover::{ComputedArchiveFence, PrecheckFence, attempt_takeover_inner};
+use crate::coord::takeover::{
+    ComputedArchiveFence, PrecheckFence, attempt_takeover_inner, record_if_store_outage,
+};
 use crate::coord::{
     CoordError, LivenessTracker, PartitionHead, RetentionClass, StormGuard, TierProfile,
 };
+
+use crate::doc::{JournalUploadError, JournalUploadQueue};
 
 use super::failover::{
     ClaimReadiness, finish_failover, preflight_sealed_claim, validate_fenced_takeover,
 };
 use super::fenced_restore::VerifiedPrefix;
-use super::recovery_anchor;
 use super::{FailoverOutcome, FencedRestoreError, PartitionOwner, ReplError, ReplicaState};
+use super::{recovery_anchor, staged_authority};
 
 /// The pinned head, local replica, and class assignments for protected recovery.
 pub struct ProtectedArchiveTakeover<'a, S> {
@@ -39,20 +45,52 @@ pub enum ProtectedTakeoverError {
     #[error("archive fence at slot {sequence} for upload epoch {upload_epoch:?} is unconfirmed")]
     RetryFence { upload_epoch: Epoch, sequence: u64 },
     #[error(transparent)]
-    Preparation(#[from] TakeoverPreparationError),
+    Preparation(TakeoverPreparationError),
     #[error(transparent)]
-    Restore(#[from] FencedRestoreError),
+    Restore(FencedRestoreError),
+    #[error("protected takeover staged archive: {0}")]
+    StagedArchive(#[from] JournalUploadError),
+    #[error("staged successor {node_id:?} boot {boot} is retired or superseded")]
+    SupersededBoot { node_id: String, boot: u64 },
+}
+
+impl From<TakeoverPreparationError> for ProtectedTakeoverError {
+    fn from(error: TakeoverPreparationError) -> Self {
+        match error {
+            TakeoverPreparationError::Fence(FenceError::Coordination(
+                error @ CoordError::SupersededBoot { .. },
+            )) => error.into(),
+            TakeoverPreparationError::Fence(FenceError::StagedAdmission(error)) => error.into(),
+            other => Self::Preparation(other),
+        }
+    }
 }
 
 impl From<CoordError> for ProtectedTakeoverError {
     fn from(error: CoordError) -> Self {
-        FencedRestoreError::from(error).into()
+        match error {
+            CoordError::SupersededBoot { node_id, boot } => Self::SupersededBoot { node_id, boot },
+            other => Self::Restore(FencedRestoreError::from(other)),
+        }
     }
 }
 
 impl From<ReplError> for ProtectedTakeoverError {
     fn from(error: ReplError) -> Self {
-        FencedRestoreError::from(error).into()
+        match error {
+            ReplError::Coord(error) => error.into(),
+            ReplError::StagedArchiveAdmission(error) => (*error).into(),
+            other => Self::Restore(FencedRestoreError::from(other)),
+        }
+    }
+}
+
+impl From<FencedRestoreError> for ProtectedTakeoverError {
+    fn from(error: FencedRestoreError) -> Self {
+        match error {
+            FencedRestoreError::Replica(error) => error.into(),
+            other => Self::Restore(other),
+        }
     }
 }
 
@@ -69,47 +107,39 @@ pub async fn takeover_and_activate_protected<'a, E: Env>(
     request: ProtectedArchiveTakeover<'a, E::PrimaryStore>,
     protection: impl Fn(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, E::PrimaryStore>,
 ) -> Result<FailoverOutcome, ProtectedTakeoverError> {
-    let snapshot = request.snapshot;
-    let partition_id = &snapshot.head().partition_id;
-    validate_fenced_takeover(
-        env,
-        self_node_id,
-        partition_id,
-        snapshot,
-        &request.local_replica,
-    )?;
-    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-    let recovery = ProtectedRecovery {
+    ProtectedRecovery {
         env,
         request,
         protection,
-    };
-    let local = &recovery.request.local_replica;
-    let mut verified = None;
-    let outcome = attempt_takeover_inner(
+        staged_archive: None,
+    }
+    .run(self_node_id, tracker, storm_guard)
+    .await
+}
+
+/// Performs protected takeover with a shared durable archive receipt before A5 activation.
+/// The caller runs the uploader and receipt collector independently, using the same
+/// environment type, primary store instance, and boot as the takeover. A resumed uploader
+/// also needs the same log device. Retain both the queue
+/// and the same `request.local_replica` `Arc` across same-boot retries so an in-flight
+/// resumed receipt scan stays tied to the replica it verified.
+/// The activated owner keeps the queue for subsequent degraded writes.
+pub async fn takeover_and_activate_protected_staged<'a, E: Env>(
+    env: &E,
+    self_node_id: &str,
+    tracker: &mut LivenessTracker,
+    storm_guard: &mut StormGuard,
+    request: ProtectedArchiveTakeover<'a, E::PrimaryStore>,
+    protection: impl Fn(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, E::PrimaryStore>,
+    staged_archive: Arc<Mutex<JournalUploadQueue>>,
+) -> Result<FailoverOutcome, ProtectedTakeoverError> {
+    ProtectedRecovery {
         env,
-        self_node_id,
-        partition_id,
-        tracker,
-        storm_guard,
-        recovery.request.base_stagger,
-        PrecheckFence::Sealed(snapshot.token()),
-        async |epoch| local.has_intact_barrier_for_epoch(epoch).await,
-        async |head, tracker, guard| {
-            let (fence, prepared) = recovery.preflight(head, tracker, guard).await?;
-            verified = Some(prepared);
-            Ok::<_, ProtectedTakeoverError>(fence)
-        },
-        async |epoch, readiness: ClaimReadiness| {
-            Ok(readiness.fence(log, local, snapshot.head(), epoch).await?)
-        },
-    )
-    .await?;
-    finish_failover(outcome, self_node_id, Arc::clone(local), async |owner| {
-        recovery
-            .activate(owner, verified, tracker, storm_guard)
-            .await
-    })
+        request,
+        protection,
+        staged_archive: Some(staged_archive),
+    }
+    .run(self_node_id, tracker, storm_guard)
     .await
 }
 
@@ -123,6 +153,7 @@ struct ProtectedRecovery<'a, 'e, E: Env, P> {
     env: &'e E,
     request: ProtectedArchiveTakeover<'a, E::PrimaryStore>,
     protection: P,
+    staged_archive: Option<Arc<Mutex<JournalUploadQueue>>>,
 }
 
 impl<'a, E, P> ProtectedRecovery<'a, '_, E, P>
@@ -130,8 +161,112 @@ where
     E: Env,
     P: Fn(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, E::PrimaryStore>,
 {
+    async fn run(
+        self,
+        self_node_id: &str,
+        tracker: &mut LivenessTracker,
+        storm_guard: &mut StormGuard,
+    ) -> Result<FailoverOutcome, ProtectedTakeoverError> {
+        let snapshot = self.request.snapshot;
+        let env = self.env;
+        let partition_id = &snapshot.head().partition_id;
+        validate_fenced_takeover(
+            env,
+            self_node_id,
+            partition_id,
+            snapshot,
+            &self.request.local_replica,
+        )?;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        self.verify_staged_candidate(self_node_id, None, storm_guard)
+            .await?;
+        let local = &self.request.local_replica;
+        let mut verified = None;
+        let outcome = attempt_takeover_inner(
+            env,
+            self_node_id,
+            partition_id,
+            tracker,
+            storm_guard,
+            self.request.base_stagger,
+            PrecheckFence::Sealed(snapshot.token()),
+            async |epoch| local.has_intact_barrier_for_epoch(epoch).await,
+            async |head, tracker, guard| {
+                let (fence, prepared) = self.preflight(self_node_id, head, tracker, guard).await?;
+                verified = Some(prepared);
+                Ok::<_, ProtectedTakeoverError>(fence)
+            },
+            async |proposed, readiness: ClaimReadiness, guard| {
+                self.verify_staged_claim(proposed, guard).await?;
+                readiness
+                    .fence(log, local, snapshot.head(), proposed.epoch)
+                    .await?;
+                Ok(())
+            },
+            async |proposed, guard| self.verify_staged_claim(proposed, guard).await,
+        )
+        .await?;
+        finish_failover(outcome, self_node_id, Arc::clone(local), async |owner| {
+            self.activate(owner, verified, tracker, storm_guard).await
+        })
+        .await
+    }
+
+    async fn verify_staged_candidate(
+        &self,
+        node_id: &str,
+        target: Option<Epoch>,
+        guard: &mut StormGuard,
+    ) -> Result<(), ProtectedTakeoverError> {
+        self.verify_staged_boot(
+            self.request.snapshot.head(),
+            node_id,
+            self.env.local_node_epoch(node_id),
+            target,
+            guard,
+        )
+        .await
+    }
+
+    async fn verify_staged_claim(
+        &self,
+        proposed: &PartitionHead,
+        guard: &mut StormGuard,
+    ) -> Result<(), ProtectedTakeoverError> {
+        self.verify_staged_boot(
+            proposed,
+            &proposed.owner,
+            NonZeroU64::new(proposed.owner_node_epoch),
+            Some(proposed.epoch),
+            guard,
+        )
+        .await
+    }
+
+    async fn verify_staged_boot(
+        &self,
+        head: &PartitionHead,
+        node_id: &str,
+        boot: Option<NonZeroU64>,
+        target: Option<Epoch>,
+        guard: &mut StormGuard,
+    ) -> Result<(), ProtectedTakeoverError> {
+        if let Some(queue) = &self.staged_archive {
+            let boot = boot.ok_or(FencedRestoreError::BootIncarnation)?;
+            staged_authority::verify_admission(self.env, queue, head, node_id, boot, target)
+                .await
+                .inspect_err(|err| {
+                    if let ReplError::Coord(err) = err {
+                        record_if_store_outage(err, guard, self.env.clock());
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
     async fn preflight(
         &self,
+        node_id: &str,
         head: &PartitionHead,
         tracker: &mut LivenessTracker,
         guard: &mut StormGuard,
@@ -143,7 +278,7 @@ where
         ProtectedTakeoverError,
     > {
         let target = Epoch(head.epoch.0.saturating_add(1));
-        let (preparation, anchor) = self.prepare(target, tracker, guard).await?;
+        let (preparation, anchor) = self.prepare(node_id, target, tracker, guard).await?;
         guard.check_allowed(self.env.clock().now())?;
         let plan = preparation.bind_completed_seals()?;
         let recovery = plan.for_takeover(Arc::clone(&self.request.local_replica));
@@ -165,12 +300,18 @@ where
         tracker: &mut LivenessTracker,
         guard: &mut StormGuard,
     ) -> Result<LogPosition, ProtectedTakeoverError> {
+        owner.staged_archive = self
+            .staged_archive
+            .as_ref()
+            .map(|queue| staged_authority::StagedArchive::ProtectedTakeover(Arc::clone(queue)));
         let head = owner.head();
         let eligible_claim = head.degraded
             && head.tier_profile == TierProfile::Full
             && head.prev_quorum.is_none()
             && head.archive_fence.is_some();
         if head.activated || !eligible_claim {
+            self.verify_staged_candidate(&head.owner, None, guard)
+                .await?;
             return Ok(owner.recover_and_activate(self.env).await?);
         }
         let (preparation, prefix, checkpoint) = if let Some(prepared) = verified {
@@ -180,7 +321,9 @@ where
                 prepared.checkpoint,
             )
         } else {
-            let (preparation, anchor) = self.prepare(head.epoch, tracker, guard).await?;
+            let (preparation, anchor) = self
+                .prepare(&head.owner, head.epoch, tracker, guard)
+                .await?;
             (preparation, None, anchor)
         };
         let plan = preparation.bind_completed_seals()?;
@@ -192,6 +335,7 @@ where
 
     async fn prepare(
         &self,
+        node_id: &str,
         target: Epoch,
         tracker: &mut LivenessTracker,
         guard: &mut StormGuard,
@@ -202,6 +346,15 @@ where
         ),
         ProtectedTakeoverError,
     > {
+        let boot = self.env.local_node_epoch(node_id);
+        self.verify_staged_boot(
+            self.request.snapshot.head(),
+            node_id,
+            boot,
+            Some(target),
+            guard,
+        )
+        .await?;
         let log = self.env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let local = &self.request.local_replica;
         let promised_epoch = local.sync_promised_epoch(log).await?;
@@ -218,7 +371,42 @@ where
             self.request.historical_classes.clone(),
             clock.wall().0 / 1_000,
         )?;
-        prepare_streams(&mut preparation, tracker, guard, clock, &self.protection).await?;
+        let staged_successor = if let Some(queue) = &self.staged_archive {
+            let boot = boot.ok_or(FencedRestoreError::BootIncarnation)?;
+            preparation.preserve_staged_successor(ArchiveIncarnation {
+                node_id: node_id.to_owned(),
+                node_epoch: boot.get(),
+            });
+            Some((queue, boot))
+        } else {
+            None
+        };
+        prepare_streams(
+            &mut preparation,
+            tracker,
+            guard,
+            clock,
+            &self.protection,
+            &async || {
+                if let Some((queue, boot)) = staged_successor {
+                    staged_authority::verify_admission(
+                        self.env,
+                        queue,
+                        self.request.snapshot.head(),
+                        node_id,
+                        boot,
+                        Some(target),
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        ReplError::Coord(err) => FenceError::Coordination(err),
+                        err => FenceError::StagedAdmission(err),
+                    })?;
+                }
+                Ok(())
+            },
+        )
+        .await?;
         Ok((preparation, checkpoint))
     }
 
@@ -260,9 +448,13 @@ async fn prepare_streams<'a, S: ObjectStore, C: Clock>(
     guard: &mut StormGuard,
     clock: &C,
     protect: &impl Fn(&ArchiveIncarnation, RetentionClass) -> FenceRetention<'a, S>,
+    check_authority: &impl AsyncFn() -> Result<(), FenceError>,
 ) -> Result<(), ProtectedTakeoverError> {
     loop {
-        match preparation.next(tracker, guard, clock, protect).await? {
+        match preparation
+            .next_with_admission(tracker, guard, clock, protect, check_authority)
+            .await?
+        {
             ArchiveTakeoverStep::Complete => return Ok(()),
             ArchiveTakeoverStep::Fence {
                 upload_epoch,
