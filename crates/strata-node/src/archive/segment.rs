@@ -90,6 +90,15 @@ impl SegmentBuilder {
     /// or adding it would exceed the segment size limit.
     pub fn push(&mut self, upload_epoch: Epoch, frame: &Bytes) -> Result<(), ArchiveError> {
         let header = checked_frame_header(frame, upload_epoch)?;
+        self.push_checked(header, upload_epoch, frame)
+    }
+
+    pub(super) fn push_checked(
+        &mut self,
+        header: crate::repl::StleHeader,
+        upload_epoch: Epoch,
+        frame: &Bytes,
+    ) -> Result<(), ArchiveError> {
         let mut index_entries = self.index.len();
         let last_run = self
             .index

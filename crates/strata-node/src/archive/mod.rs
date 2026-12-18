@@ -3,10 +3,15 @@
 mod fence;
 mod run;
 mod segment;
+mod upload;
+mod upload_store;
 
 pub use fence::SegmentFence;
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
+pub use upload::{
+    SegmentUploader, UploadError, UploadHandle, UploadReceipt, UploadedSegment, UploaderConfig,
+};
 
 use strata_substrate::{ObjectPath, PathError};
 use thiserror::Error;

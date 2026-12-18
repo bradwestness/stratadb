@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- A bounded archive uploader per node incarnation and retention class. It batches frames across partitions, stays silent when idle, reconciles ambiguous create-only PUTs, and issues receipts in contiguous sequence order.
 - Versioned `STSG` archive segment and `STFN` fence codecs in `strata-node::archive`, with canonical object paths, bounded checksummed indexes, and zero-copy access to the original `STLE` frames.
 - Initial cloud-agnostic Rust workspace (`strata-substrate`, `strata-keys`, `strata-host`, `strata-cloud`, `strata-node`, `strata-sim`, `strata-server`, `strata-cli`).
 - Pluggable storage seam traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`, `Env`), in-memory adapters, and executable `testkit` capability conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `CK1`–`CK3`).
@@ -34,6 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Project site (`site/` — skeuomorphic mountaineering gear, topographic field atlas, and multi-layer parallax descent through Earth's geological strata), brand assets (`assets/`), GitHub Pages + Rust API docs deployment (`stratadb.westness.cc`), and automated GitHub Wiki sync from `docs/`.
 
 ### Fixed
+- Filesystem stores sync the ancestry of the store root, object directory, and staging directory, including symlink targets and alias directories. Readback confirms object directory durability, and opening the adapter requires Unix directory sync support.
+- Filesystem store lock waits are cancellable, so stopping an archive uploader releases waiting segments and allows the runtime to shut down while another process holds the store lock.
+- Archive uploader shutdown resolves outstanding receipts even when producers race worker teardown. Upload retries stop with a typed error when the monotonic clock cannot represent the next deadline.
+- The archive uploader retries S3 conditional creates after a retryable HTTP 409 when readback finds an empty key.
 - Hardened `FilesystemObjectStore` with single-file atomic object+token CAS storage, cross-process locking, and directory `fsync`s.
 - Hardened `CloudObjectStore` to isolate conditional `PUT`s on a zero-retry client (preventing false `AlreadyExists`/`Precondition` on retried ambiguous 5xx writes), use length-prefixed `VersionToken` framing for arbitrary RFC 7232 ETags, enforce `#[serde(deny_unknown_fields)]` plus strict URL/config validation, and isolate S3/Azure/GCS builders with explicit fail-closed ambient-environment allowlists pinning TLS trust/HTTPS, signing, and endpoint/routing authority.
 - Strengthened `strata_substrate::testkit` (`OS1`–`OS11`) with 2-way concurrent 64 MiB `OS11` `Create` race verification, head/middle/tail ranged integrity checks, full draining of racing tasks before return, and unconditional prefix cleanup on failure.

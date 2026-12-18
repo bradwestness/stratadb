@@ -119,7 +119,7 @@ impl SimClock {
         self.wall_offset_us.load(Ordering::SeqCst)
     }
 
-    /// Freezes this node's [`Clock::sleep`] wakeups for `duration` (simulates a VM pause / GC stall).
+    /// Freezes this node's sleep wakeups for `duration` (simulates a VM pause / GC stall).
     pub fn pause_for(&self, duration: Duration) {
         let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let resume_at = self.world.now().0.saturating_add(delta_ns);
@@ -161,16 +161,14 @@ impl Clock for SimClock {
         WallTime(adjusted)
     }
 
-    async fn sleep(&self, duration: Duration) {
-        let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let target = self.world.now().0.saturating_add(delta_ns);
+    async fn sleep_until(&self, deadline: MonoTime) {
         loop {
             let notified = self.world.notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let now = self.world.now().0;
+            let now = self.now();
             let pause_end = self.paused_until_ns.load(Ordering::SeqCst);
-            if now >= target && now >= pause_end {
+            if now >= deadline && now.0 >= pause_end {
                 break;
             }
             notified.await;

@@ -233,8 +233,9 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
     #[test]
-    fn dev_mode_boots_against_local_directory_and_in_memory() {
+    fn dev_mode_boots_against_local_directory() {
         let dir = TempDir::new().expect("tempdir");
         let cfg = dev_config("dev-test".to_owned(), "local".to_owned(), dir.path(), false);
         let node = boot_node(&cfg).expect("dev node boots");
@@ -244,7 +245,11 @@ mod tests {
             node.env().log_device().expect("log device").durability(),
             DurabilityClass::Node
         );
+    }
 
+    #[test]
+    fn dev_mode_boots_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
         let mem_cfg = dev_config("dev-mem".to_owned(), "local".to_owned(), dir.path(), true);
         let mem_node = boot_node(&mem_cfg).expect("in-memory dev node boots");
         assert_eq!(
@@ -257,6 +262,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
     #[test]
     fn start_from_store_url_boots_without_toml() {
         let dir = TempDir::new().expect("tempdir");
@@ -275,6 +281,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
     #[test]
     fn full_profile_boots_with_formatted_journal_and_rejects_missing_log() {
         let dir = TempDir::new().expect("tempdir");

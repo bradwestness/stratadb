@@ -355,14 +355,12 @@ impl Clock for ManualClock {
         WallTime(self.wall_us.load(Ordering::SeqCst))
     }
 
-    async fn sleep(&self, duration: Duration) {
-        let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let target = self.now().0.saturating_add(delta_ns);
-        while self.now().0 < target {
+    async fn sleep_until(&self, deadline: MonoTime) {
+        loop {
             let notified = self.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.now().0 >= target {
+            if self.now() >= deadline {
                 break;
             }
             notified.await;

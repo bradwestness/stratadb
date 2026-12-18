@@ -87,6 +87,7 @@ pub struct CloudObjectStore {
     put_inner: Arc<dyn ArrowObjectStore>,
     redundancy: Redundancy,
     token_req: TokenRequirement,
+    put_error: fn(&ObjectPath, bool, OsError) -> StoreError,
 }
 
 impl CloudObjectStore {
@@ -111,6 +112,7 @@ impl CloudObjectStore {
             put_inner,
             redundancy,
             token_req,
+            put_error: map_put_error,
         }
     }
 
@@ -247,7 +249,7 @@ impl ObjectStore for CloudObjectStore {
             .put_inner
             .put_opts(&os_path, PutPayload::from(body), opts)
             .await
-            .map_err(|e| map_put_error(path, is_update, e))?;
+            .map_err(|e| (self.put_error)(path, is_update, e))?;
         Ok(Stored {
             token: encode_token(res.e_tag, res.version),
             server_time: None,

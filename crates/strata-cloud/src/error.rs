@@ -87,6 +87,23 @@ pub(crate) fn map_put_error(path: &ObjectPath, is_update: bool, err: OsError) ->
     }
 }
 
+#[cfg(feature = "s3")]
+pub(crate) fn map_s3_put_error(path: &ObjectPath, is_update: bool, err: OsError) -> StoreError {
+    if !is_update && let OsError::AlreadyExists { source, .. } = &err {
+        // Arrow's S3 ETagMatch wraps a 304 or 412 in an additional object_store
+        // error. A 409 has the underlying HTTP retry error as its direct source.
+        if !matches!(
+            source.downcast_ref::<OsError>(),
+            Some(OsError::NotModified { .. } | OsError::Precondition { .. })
+        ) {
+            return StoreError::Indeterminate(format!(
+                "S3 conditional create conflicted for {path}"
+            ));
+        }
+    }
+    map_put_error(path, is_update, err)
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::Error as OsError;
@@ -175,7 +192,7 @@ mod tests {
         // AlreadyExists on Create -> AlreadyExists.
         let create_exists = OsError::AlreadyExists {
             path: "p/head".to_owned(),
-            source: "409".into(),
+            source: "object already exists".into(),
         };
         assert!(matches!(
             map_put_error(&path, false, create_exists),

@@ -1,10 +1,9 @@
-//! Single-file framed I/O, directory `fsync`, cross-process locking, and tree helpers
+//! Single-file framed I/O, directory `fsync`, and tree helpers
 //! for [`super::FilesystemObjectStore`].
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 use strata_substrate::{ByteRange, ObjectPath, StoreError, VersionToken};
@@ -17,7 +16,6 @@ const MAX_TOKEN_LEN: usize = 1024;
 /// Suffix containing `@` (disallowed by `ObjectPath::parse`) so object files never collide with
 /// directory prefixes such as `"a"` vs `"a/b"`.
 pub(super) const OBJECT_SUFFIX: &str = "@obj";
-pub(super) const LOCK_FILE_NAME: &str = ".store.lock";
 
 /// Decoded header metadata for a single-file framed object.
 #[derive(Debug)]
@@ -27,109 +25,15 @@ pub(super) struct ObjectHeader {
     pub(super) payload_len: u64,
 }
 
-/// Shared reader lock holding both the OS advisory lock and the in-process read lock.
-///
-/// Field declaration order guarantees the OS lock file is closed before the in-process guard drops.
-pub(super) struct SharedLockGuard<'a> {
-    _file: File,
-    _rw: RwLockReadGuard<'a, ()>,
-}
-
-/// Exclusive writer lock holding both the OS advisory lock and the in-process write lock.
-///
-/// Field declaration order guarantees the OS lock file is closed before the in-process guard drops.
-pub(super) struct ExclusiveLockGuard<'a> {
-    _file: File,
-    _rw: RwLockWriteGuard<'a, ()>,
-}
-
-pub(super) fn lock_shared<'a>(
-    in_process: &'a RwLock<()>,
-    lock_path: &Path,
-) -> Result<SharedLockGuard<'a>, StoreError> {
-    let rw = in_process
-        .read()
-        .map_err(|e| StoreError::Unavailable(format!("store read lock poisoned: {e}")))?;
-    let file = open_lock_file(lock_path)?;
-    file.lock_shared()
-        .map_err(|e| StoreError::Unavailable(format!("acquire shared store lock: {e}")))?;
-    Ok(SharedLockGuard {
-        _file: file,
-        _rw: rw,
-    })
-}
-
-pub(super) fn lock_exclusive<'a>(
-    in_process: &'a RwLock<()>,
-    lock_path: &Path,
-) -> Result<ExclusiveLockGuard<'a>, StoreError> {
-    let rw = in_process
-        .write()
-        .map_err(|e| StoreError::Unavailable(format!("store write lock poisoned: {e}")))?;
-    let file = open_lock_file(lock_path)?;
-    file.lock()
-        .map_err(|e| StoreError::Unavailable(format!("acquire exclusive store lock: {e}")))?;
-    Ok(ExclusiveLockGuard {
-        _file: file,
-        _rw: rw,
-    })
-}
-
-pub(super) fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-        .map_err(|e| StoreError::Unavailable(format!("open store lock file: {e}")))
-}
-
 /// Persists directory metadata after directory creation, atomic renames, or unlinks.
+#[cfg(unix)]
 pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
+    File::open(dir)?.sync_all()
 }
 
-/// Ensures `dir` and any missing ancestors up to `stop_at` exist and are `fsync`ed.
-pub(super) fn ensure_subdirs_synced(stop_at: &Path, target_dir: &Path) -> io::Result<()> {
-    if target_dir.is_dir() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut cur = target_dir;
-    while !cur.is_dir() {
-        missing.push(cur.to_path_buf());
-        if cur == stop_at {
-            break;
-        }
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-    }
-    let existing_ancestor = cur.to_path_buf();
-    for dir in missing.iter().rev() {
-        match fs::create_dir(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    for dir in &missing {
-        sync_dir(dir)?;
-    }
-    if existing_ancestor.is_dir() {
-        sync_dir(&existing_ancestor)?;
-    }
-    Ok(())
+#[cfg(not(unix))]
+pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Maps a validated [`ObjectPath`] to its on-disk framed object file (`<root>/objects/.../<leaf>@obj`).
@@ -225,9 +129,9 @@ pub(super) fn read_payload_range(
     Ok(Bytes::from(buf))
 }
 
-/// Atomically writes a single framed `(token, body)` object file and `fsync`s its parent directory.
+/// Syncs and renames a single framed `(token, body)` object file.
+/// The caller must sync the destination directory before confirming durability.
 pub(super) fn write_framed_atomic(
-    objects_root: &Path,
     tmp_root: &Path,
     target: &Path,
     token: &VersionToken,
@@ -245,7 +149,7 @@ pub(super) fn write_framed_atomic(
     let parent = target
         .parent()
         .ok_or_else(|| StoreError::Invalid("target object path has no parent".to_owned()))?;
-    ensure_subdirs_synced(objects_root, parent)
+    fs::create_dir_all(parent)
         .map_err(|e| StoreError::Unavailable(format!("create parent dir: {e}")))?;
 
     let tmp_path = tmp_root.join(format!("{}.tmp", Uuid::new_v4().simple()));
@@ -272,8 +176,7 @@ pub(super) fn write_framed_atomic(
         return Err(StoreError::Unavailable(format!("atomic rename: {err}")));
     }
 
-    sync_dir(parent)
-        .map_err(|e| StoreError::Indeterminate(format!("sync parent dir after rename: {e}")))
+    Ok(())
 }
 
 /// Best-effort cleanup of empty parent directories below `objects_root` after a delete.
@@ -292,6 +195,7 @@ pub(super) fn prune_empty_parents(objects_root: &Path, start: &Path) {
 }
 
 /// Reclaims stale staging files in `tmp_root` (caller must hold an exclusive store lock).
+#[cfg(unix)]
 pub(super) fn sweep_tmp_dir(tmp_root: &Path) -> io::Result<()> {
     let mut removed_any = false;
     for entry in fs::read_dir(tmp_root)? {
