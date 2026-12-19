@@ -5,6 +5,7 @@ use strata_substrate::{Epoch, LogPoint};
 use tempfile::TempDir;
 
 use super::*;
+use crate::journal::NodeJournal;
 use crate::journal::segment_names::active_name;
 use crate::journal::shared_format::{CONTROL_RECORD_BYTES, ControlKind, ControlRecord};
 use crate::journal::shared_segment::staging::Staging;
@@ -15,6 +16,23 @@ use crate::journal::shared_segment::{
 const FIRST: NonZeroU64 = NonZeroU64::MIN;
 const LAST: NonZeroU64 = NonZeroU64::MIN.saturating_add(1);
 const LIMIT: u64 = 64 * 1024 * 1024;
+
+#[test]
+fn node_open_reports_malformed_split_intents_as_corruption() {
+    let dir = TempDir::new().unwrap();
+    let intent = dir.path().join(INTENT_NAME);
+    fs::write(&intent, []).unwrap();
+    assert!(matches!(
+        NodeJournal::open(dir.path(), LIMIT),
+        Err(LogError::Corrupt(message)) if message.contains("shared journal split intent")
+    ));
+    fs::remove_file(&intent).unwrap();
+    fs::create_dir(&intent).unwrap();
+    assert!(matches!(
+        NodeJournal::open(dir.path(), LIMIT),
+        Err(LogError::Corrupt(message)) if message.contains(INTENT_NAME)
+    ));
+}
 
 fn reset(partition_id: u64) -> SegmentRecord {
     SegmentRecord::Control(ControlRecord {
@@ -86,10 +104,7 @@ fn splits_and_resumes_a_pre_upgrade_prefix_with_the_maximum_record_byte_limit() 
     assert!(path.join(INTENT_NAME).exists());
     assert!(segment_path(path, FIRST).exists());
     assert!(!segment_path(path, LAST).exists());
-    assert!(ActiveSegment::open(path, FIRST, LIMIT).is_err());
-    assert!(SealedSegment::open(path, FIRST).is_err());
-    assert!(SealedSegment::open_for_recovery(path, FIRST).is_err());
-    assert!(seal_active_segment(path, FIRST, LIMIT).is_err());
+    assert_split_blocks_journal_access(path);
     assert!(matches!(
         seal_active_segment_split(path, FIRST, next, u64::MAX),
         Err(LogError::Io(message)) if message.contains("resume")
@@ -122,6 +137,17 @@ fn splits_and_resumes_a_pre_upgrade_prefix_with_the_maximum_record_byte_limit() 
     .unwrap();
     assert_eq!(found, [reset(3)]);
     drop(ActiveSegment::open(path, next, LIMIT).unwrap());
+}
+
+fn assert_split_blocks_journal_access(path: &Path) {
+    assert!(matches!(
+        NodeJournal::open(path, LIMIT),
+        Err(LogError::Io(message)) if message.contains("resume the interrupted shared journal split")
+    ));
+    assert!(ActiveSegment::open(path, FIRST, LIMIT).is_err());
+    assert!(SealedSegment::open(path, FIRST).is_err());
+    assert!(SealedSegment::open_for_recovery(path, FIRST).is_err());
+    assert!(seal_active_segment(path, FIRST, LIMIT).is_err());
 }
 
 #[test]

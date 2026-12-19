@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Full-profile servers can select `shared-local-file` or `shared-volume-file`. Startup syncs the journal directory and the paths needed to reach it, then durably binds each numeric journal slot to its authoritative partition name before accepting traffic. Recovery rejects incomplete restores that lack required segment or promise state.
 - Partition journal handles persist advisory recovery checkpoints alongside their records. Reopen restores the latest checkpoint after the partition's last reset, and sealed rotation preserves it.
 - Added partition `LogDevice` handles over the shared journal. One writer coalesces partition updates, publishes reads from confirmed state, and requires a durable promise before admitting log changes. The first promise records a reset so orphaned journal entries cannot reappear on restart. Recovery verifies the history before the latest confirmed reset without retaining its payloads.
 - The node-wide journal can persist independent monotonic replica promises and minimum witness points for each partition. Promise updates are checksummed and durably replaced under the journal lock.

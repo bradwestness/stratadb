@@ -80,13 +80,13 @@ struct StartArgs {
     #[arg(long, value_enum, default_value = "object")]
     profile: CliTierProfile,
 
-    /// Optional local directory for the `FormattedJournal` log device (`full` profile).
+    /// Optional directory for the full-profile log device.
     #[arg(long, env = "STRATA_LOG_DIR")]
     log_dir: Option<PathBuf>,
 
-    /// Durability adapter for `--log-dir` (`local-file` or `volume-file`).
-    #[arg(long, value_enum, default_value = "local-file")]
-    log_adapter: CliLogAdapter,
+    /// Legacy or shared durability adapter for `--log-dir`.
+    #[arg(long, value_enum)]
+    log_adapter: Option<CliLogAdapter>,
 
     /// gRPC listen address (`host:port`), overriding config file when set.
     #[arg(long, env = "STRATA_LISTEN_ADDR")]
@@ -158,8 +158,13 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
         cfg.node.multi_zone = true;
     }
     if let Some(log_dir) = args.log_dir {
+        let configured_adapter = cfg
+            .substrate
+            .log
+            .as_ref()
+            .map_or(LogAdapterKind::LocalFile, |log| log.adapter);
         cfg.substrate.log = Some(LogDeviceConfig {
-            adapter: LogAdapterKind::from(args.log_adapter),
+            adapter: args.log_adapter.map_or(configured_adapter, Into::into),
             path: log_dir,
         });
     }
@@ -240,12 +245,57 @@ mod tests {
             multi_zone: false,
             profile: CliTierProfile::Object,
             log_dir: None,
-            log_adapter: CliLogAdapter::LocalFile,
+            log_adapter: None,
             listen_addr: None,
             advertise_addr: None,
             peers: Vec::new(),
             partition_id: None,
         }
+    }
+
+    #[test]
+    fn journal_path_override_keeps_the_configured_adapter_by_default() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("node.toml");
+        let log_path = dir.path().join("volume").join("journal");
+        let mut cfg = dev_config("node-a".into(), "local".into(), dir.path(), false);
+        cfg.substrate.log.as_mut().unwrap().adapter = LogAdapterKind::SharedVolumeFile;
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let resolve = |extra_flags: &[&str]| {
+            let args = Cli::try_parse_from(
+                [
+                    "strata-node",
+                    "start",
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--store-url",
+                    "memory://",
+                    "--log-dir",
+                    log_path.to_str().unwrap(),
+                ]
+                .into_iter()
+                .chain(extra_flags.iter().copied()),
+            )
+            .unwrap();
+            let Command::Start(args) = args.command else {
+                panic!("expected the start command");
+            };
+            resolve_start_config(args).unwrap().substrate.log.unwrap()
+        };
+
+        let path_only = resolve(&[]);
+        assert_eq!(path_only.path, log_path);
+        assert_eq!(path_only.adapter, LogAdapterKind::SharedVolumeFile);
+        let explicit = resolve(&["--log-adapter", "shared-local-file"]);
+        assert_eq!(explicit.path, log_path);
+        assert_eq!(explicit.adapter, LogAdapterKind::SharedLocalFile);
+
+        cfg.substrate.log = None;
+        std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
+        let fallback = resolve(&[]);
+        assert_eq!(fallback.path, log_path);
+        assert_eq!(fallback.adapter, LogAdapterKind::LocalFile);
     }
 
     #[cfg_attr(not(unix), ignore = "requires the Unix filesystem object store")]
@@ -376,7 +426,7 @@ retention_classes = ["standard"]"#;
         args.zone = Some("z1".to_owned());
         args.profile = CliTierProfile::Full;
         args.log_dir = Some(journal_dir);
-        args.log_adapter = CliLogAdapter::VolumeFile;
+        args.log_adapter = Some(CliLogAdapter::VolumeFile);
 
         let cfg = resolve_start_config(args).expect("resolve config");
         let node = boot_node(&cfg).expect("full profile boots with volume journal");

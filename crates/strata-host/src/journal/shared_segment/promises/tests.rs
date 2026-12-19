@@ -56,7 +56,7 @@ fn promises_merge_monotonically_per_partition_and_survive_rotation() {
 fn corrupt_or_foreign_promises_never_authorize_a_merge() {
     let dir = TempDir::new().unwrap();
     let journal = LockedDirectory::open(dir.path()).unwrap();
-    let mut store = PromiseStore::open(&journal).unwrap();
+    let mut store = PromiseStore::open(&journal, PromiseDirectory::CreateIfMissing).unwrap();
     store.save(&journal, 15, &meta(3, 2, 1)).unwrap();
     let foreign = fs::read(store.path(15)).unwrap();
     fs::write(store.path(16), &foreign).unwrap();
@@ -79,7 +79,7 @@ fn corrupt_or_foreign_promises_never_authorize_a_merge() {
 fn an_uncertain_promise_fails_closed_until_reopen() {
     let dir = TempDir::new().unwrap();
     let journal = LockedDirectory::open(dir.path()).unwrap();
-    let mut store = PromiseStore::open(&journal).unwrap();
+    let mut store = PromiseStore::open(&journal, PromiseDirectory::CreateIfMissing).unwrap();
     store.save(&journal, 15, &meta(3, 2, 1)).unwrap();
     let result = store.save_with(&journal, 15, &meta(7, 6, 5), |store, journal, id, meta| {
         store.publish(journal, id, meta)?;
@@ -101,7 +101,23 @@ fn an_uncertain_promise_fails_closed_until_reopen() {
 fn promise_directory_is_never_opened_through_a_symlink() {
     let dir = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
-    symlink(target.path(), dir.path().join(DIRECTORY)).unwrap();
-    assert!(NodeJournal::open(dir.path(), 48).is_err());
+    let path = dir.path().join(DIRECTORY);
+    symlink(target.path(), &path).unwrap();
+    assert_invalid_promise_directory(dir.path(), &path);
     assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_file_in_place_of_the_promise_directory_is_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    fs::write(&path, b"not a promise directory").unwrap();
+    assert_invalid_promise_directory(dir.path(), &path);
+}
+
+fn assert_invalid_promise_directory(dir: &Path, path: &Path) {
+    assert!(matches!(
+        NodeJournal::open(dir, 48),
+        Err(LogError::Corrupt(message)) if message.contains(path.to_str().unwrap())
+    ));
 }

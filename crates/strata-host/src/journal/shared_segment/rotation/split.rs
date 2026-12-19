@@ -49,7 +49,7 @@ pub fn seal_active_segment_split(
 }
 
 pub(in crate::journal::shared_segment) fn require_no_split(dir: &Path) -> Result<(), LogError> {
-    if inspect(&dir.join(INTENT_NAME))?.is_some() {
+    if Intent::read(dir)?.is_some() {
         return Err(LogError::Io(
             "resume the interrupted shared journal split".into(),
         ));

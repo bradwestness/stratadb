@@ -1,6 +1,7 @@
 //! Node-wide ownership and sequencing for the shared journal.
 
-use std::fs::File;
+use std::fs::{self, File};
+use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
@@ -8,10 +9,13 @@ use std::sync::Arc;
 use strata_substrate::{LogError, ReplicaMeta};
 
 use crate::journal::segment_io::sync_dir;
+use crate::journal::segment_names::active_name;
 
 use super::active::{PrepareError, find_active_sequence};
 use super::directory::LockedDirectory;
-use super::promises::PromiseStore;
+use super::identity::{PartitionIdentity, has_partition_binding, has_published_bindings};
+use super::promises::{PromiseDirectory, PromiseStore};
+use super::provision::Ancestry;
 use super::rotation::{require_no_split, seal_locked};
 use super::staging::Staging;
 use super::{ActiveSegment, SealedSegment, SegmentRecord};
@@ -43,8 +47,37 @@ impl NodeJournal {
     /// creating the successor, even if the active byte limit has since decreased.
     pub fn open(dir: impl AsRef<Path>, max_record_bytes: u64) -> Result<Self, LogError> {
         let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
-        let (sealed, sequence) = recover_layout(&journal)?;
-        let promises = PromiseStore::open(&journal)?;
+        Self::open_locked(journal, max_record_bytes)
+    }
+
+    pub(super) fn open_bound(
+        journal: LockedDirectory,
+        ancestry: &Ancestry,
+        max_record_bytes: u64,
+        partition_id: u64,
+        name: &str,
+    ) -> Result<Self, LogError> {
+        let journal = Arc::new(journal);
+        let identity = PartitionIdentity::new(partition_id, name)?;
+        let has_identity = identity.confirm(&journal)?;
+        let mut node = Self::open_locked(Arc::clone(&journal), max_record_bytes)?;
+        if !has_identity {
+            node.require_unbound_empty(partition_id)?;
+            identity.publish(&journal, ancestry)?;
+        }
+        Ok(node)
+    }
+
+    fn open_locked(journal: Arc<LockedDirectory>, max_record_bytes: u64) -> Result<Self, LogError> {
+        let bound = has_published_bindings(&journal)?;
+        let existing_promises = bound
+            .then(|| PromiseStore::open(&journal, PromiseDirectory::RequireExisting))
+            .transpose()?;
+        let (sealed, sequence) = recover_layout(&journal, bound)?;
+        let promises = match existing_promises {
+            Some(promises) => promises,
+            None => PromiseStore::open(&journal, PromiseDirectory::CreateIfMissing)?,
+        };
         let segment = ActiveSegment::open_locked(Arc::clone(&journal), sequence, max_record_bytes)?;
         Ok(Self {
             journal,
@@ -53,6 +86,20 @@ impl NodeJournal {
             promises,
             max_record_bytes,
         })
+    }
+
+    fn require_unbound_empty(&mut self, partition_id: u64) -> Result<(), LogError> {
+        let mut has_records = false;
+        self.visit_partition(partition_id, |_| {
+            has_records = true;
+            Ok(())
+        })?;
+        if has_records || self.load_replica_meta(partition_id)?.is_some() {
+            return Err(LogError::Corrupt(format!(
+                "shared journal partition {partition_id} has state without a name binding"
+            )));
+        }
+        Ok(())
     }
 
     /// Appends one batch in physical order, rotating first if the active segment is full.
@@ -109,6 +156,10 @@ impl NodeJournal {
         self.promises.load(&self.journal, partition_id)
     }
 
+    pub(super) fn has_partition_binding(&self, partition_id: u64) -> Result<bool, LogError> {
+        has_partition_binding(&self.journal, partition_id)
+    }
+
     /// Monotonically advances the durable promise and witness point for a partition.
     ///
     /// If publication is uncertain, reopen the journal before serving other operations.
@@ -148,19 +199,49 @@ impl NodeJournal {
     }
 }
 
-fn recover_layout(journal: &LockedDirectory) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
+fn recover_layout(
+    journal: &LockedDirectory,
+    bound: bool,
+) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
     require_no_split(journal.path())?;
     let sealed = journal.shared_sequences()?;
     validate_sequences(&sealed)?;
     let active = find_active_sequence(journal)?;
+    if bound && sealed.is_empty() {
+        require_bound_active(journal, active)?;
+    }
     let sequence = next_active(journal, &sealed, active)?;
-    Staging::open(journal.path())?.reconcile()?;
+    Staging::open(journal.path())?.reconcile(journal)?;
     for &id in &sealed {
         SealedSegment::recover_locked(journal, id, |_| Ok(()))?;
     }
     sync_dir(journal.path())?;
     journal.verify_path()?;
     Ok((sealed, sequence))
+}
+
+fn require_bound_active(
+    journal: &LockedDirectory,
+    active: Option<NonZeroU64>,
+) -> Result<(), LogError> {
+    // A binding follows durable publication of the active file. A marker
+    // alone can occur before the first binding or after a sealed predecessor.
+    if let Some(sequence) = active {
+        match fs::symlink_metadata(journal.path().join(active_name(sequence))) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(LogError::Io(format!(
+                    "inspect active journal segment in {}: {error}",
+                    journal.original_path().display()
+                )));
+            }
+        }
+    }
+    Err(LogError::Corrupt(format!(
+        "bound shared journal has no segment files in {}",
+        journal.original_path().display()
+    )))
 }
 
 fn validate_sequences(sealed: &[NonZeroU64]) -> Result<(), LogError> {

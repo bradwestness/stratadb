@@ -69,7 +69,7 @@ impl Move {
 
     fn publish(self, journal: &LockedDirectory, source: &mut SealedCopy) -> Result<(), LogError> {
         let staging = Staging::open(journal.path())?;
-        staging.reconcile()?;
+        staging.reconcile(journal)?;
         let (file, ()) = write_temp(
             OpenOptions::new().write(true).create_new(true),
             staging.path(),
@@ -94,7 +94,7 @@ impl Move {
         )?;
         source.verify_path()?;
         journal.link(&file, self.destination)?;
-        staging.reconcile()
+        staging.reconcile(journal)
     }
 }
 

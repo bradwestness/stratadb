@@ -7,7 +7,7 @@ StrataDB treats every storage backend as a pluggable adapter implementing a smal
 | Seam | Trait | Production Adapters | Test / Sim Adapters |
 |---|---|---|---|
 | **Object Store** (L3 + coordination + stateless L2) | `ObjectStore` | `s3`, `azure-blob`, `gcs`, `s3-compatible`, `filesystem` | `memory`, `sim` |
-| **Log Device** (L2 in `full` profile) | `LogDevice` | `local-file` (NVMe), `volume-file` (EBS / Hyperdisk / Premium SSD v2) | `memory`, `sim` |
+| **Log Device** (L2 in `full` profile) | `LogDevice` | `local-file` and `shared-local-file` (NVMe), `volume-file` and `shared-volume-file` (EBS / Hyperdisk / Premium SSD v2) | `memory`, `sim` |
 | **Peer Transport** | `Transport` | `tonic` (gRPC over HTTP/2 + mTLS) | `sim` |
 | **Clock** | `Clock` | `system` | `manual`, `sim` |
 

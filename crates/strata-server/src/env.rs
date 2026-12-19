@@ -4,15 +4,16 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytes::Bytes;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use strata_cloud::CloudObjectStore;
 use strata_host::{
-    FilesystemObjectStore, FormattedJournal, SystemClock, TonicPeerTransport, TonicTransportConfig,
+    FilesystemObjectStore, FormattedJournal, PartitionJournal, SystemClock, TonicPeerTransport,
+    TonicTransportConfig,
 };
-use strata_node::StrataNode;
+use strata_node::{StrataNode, TierProfile};
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, Epoch, LogDevice, LogEntry,
@@ -21,7 +22,7 @@ use strata_substrate::{
 };
 use uuid::Uuid;
 
-use crate::config::{LogDeviceConfig, ServerConfig};
+use crate::config::ServerConfig;
 
 /// Static-dispatch enum over compiled-in [`ObjectStore`] adapters.
 pub enum ConfiguredObjectStore {
@@ -148,9 +149,10 @@ impl ObjectStore for ConfiguredObjectStore {
     }
 }
 
-/// Static-dispatch enum over durable [`FormattedJournal`] and volatile [`MemoryLogDevice`].
+/// Static-dispatch enum over the host journal and memory log adapters.
 pub enum ConfiguredLogDevice {
     Formatted(FormattedJournal),
+    Shared(PartitionJournal),
     Memory(MemoryLogDevice),
 }
 
@@ -158,6 +160,7 @@ impl LogDevice for ConfiguredLogDevice {
     fn durability(&self) -> DurabilityClass {
         match self {
             Self::Formatted(l) => l.durability(),
+            Self::Shared(l) => l.durability(),
             Self::Memory(l) => l.durability(),
         }
     }
@@ -169,6 +172,7 @@ impl LogDevice for ConfiguredLogDevice {
     ) -> Result<(), LogError> {
         match self {
             Self::Formatted(l) => l.append(truncate_after, entries).await,
+            Self::Shared(l) => l.append(truncate_after, entries).await,
             Self::Memory(l) => l.append(truncate_after, entries).await,
         }
     }
@@ -176,6 +180,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn reset(&self, base: LogPoint) -> Result<(), LogError> {
         match self {
             Self::Formatted(l) => l.reset(base).await,
+            Self::Shared(l) => l.reset(base).await,
             Self::Memory(l) => l.reset(base).await,
         }
     }
@@ -183,6 +188,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
         match self {
             Self::Formatted(l) => l.read(from, max).await,
+            Self::Shared(l) => l.read(from, max).await,
             Self::Memory(l) => l.read(from, max).await,
         }
     }
@@ -190,6 +196,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
         match self {
             Self::Formatted(l) => l.trim_before(position).await,
+            Self::Shared(l) => l.trim_before(position).await,
             Self::Memory(l) => l.trim_before(position).await,
         }
     }
@@ -197,6 +204,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
         match self {
             Self::Formatted(l) => l.save_meta(meta).await,
+            Self::Shared(l) => l.save_meta(meta).await,
             Self::Memory(l) => l.save_meta(meta).await,
         }
     }
@@ -204,6 +212,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
         match self {
             Self::Formatted(l) => l.load_meta().await,
+            Self::Shared(l) => l.load_meta().await,
             Self::Memory(l) => l.load_meta().await,
         }
     }
@@ -215,6 +224,7 @@ impl LogDevice for ConfiguredLogDevice {
     ) -> Result<Option<bool>, LogError> {
         match self {
             Self::Formatted(log) => log.with_promised_epoch(epoch, install),
+            Self::Shared(log) => log.with_promised_epoch(epoch, install),
             Self::Memory(log) => log.with_promised_epoch(epoch, install),
         }
     }
@@ -225,6 +235,7 @@ impl LogDevice for ConfiguredLogDevice {
     ) -> Result<(), LogError> {
         match self {
             Self::Formatted(l) => l.save_recovery_checkpoint(checkpoint).await,
+            Self::Shared(l) => l.save_recovery_checkpoint(checkpoint).await,
             Self::Memory(l) => l.save_recovery_checkpoint(checkpoint).await,
         }
     }
@@ -232,6 +243,7 @@ impl LogDevice for ConfiguredLogDevice {
     async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
         match self {
             Self::Formatted(l) => l.load_recovery_checkpoint().await,
+            Self::Shared(l) => l.load_recovery_checkpoint().await,
             Self::Memory(l) => l.load_recovery_checkpoint().await,
         }
     }
@@ -324,12 +336,21 @@ impl SharedPrimaryStore for ServerEnv {
 
 /// Instantiates substrate adapters and validates node startup invariants for `cfg`.
 pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
+    ensure!(
+        cfg.node.default_profile == TierProfile::Full
+            || cfg
+                .substrate
+                .log
+                .as_ref()
+                .is_none_or(|log| !log.adapter.shared()),
+        "the shared journal requires the full tier profile"
+    );
     let primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
     let log = cfg
         .substrate
         .log
         .as_ref()
-        .map(LogDeviceConfig::open)
+        .map(|log| log.open_for_partition(&cfg.network.partition_id))
         .transpose()?;
     let transport = TonicPeerTransport::with_peers(
         TonicTransportConfig::default(),

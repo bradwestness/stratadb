@@ -28,7 +28,8 @@ use crate::journal::shared_format::CHECKPOINT_RECORD_BYTES;
 use crate::journal::state::JournalState;
 
 use super::NodeJournal;
-use state::PublishedPartitions;
+use super::provision::provision;
+use state::{AttachedPartition, PublishedPartitions};
 use writer::{Command, Operation, PartitionWriter};
 
 /// Owns the writer and shared state for all partition log handles in a node journal.
@@ -42,25 +43,15 @@ impl PartitionJournals {
     ///
     /// The directory and filesystem requirements of [the node journal](NodeJournal::open)
     /// apply. This uses the configured segment size as the cap on record bytes.
-    pub fn open(dir: impl AsRef<Path>, mut config: JournalConfig) -> Result<Self, LogError> {
+    pub fn open(dir: impl AsRef<Path>, config: JournalConfig) -> Result<Self, LogError> {
         let journal = NodeJournal::open(dir, config.max_segment_bytes)?;
-        let segment_limit = usize::try_from(config.max_segment_bytes).unwrap_or(usize::MAX);
-        config.max_batch_bytes = config.max_batch_bytes.min(segment_limit);
-        let queue = Arc::new(WriteQueue::new());
-        let published = Arc::new(RwLock::new(PublishedPartitions::default()));
-        let writer = PartitionWriter::new(journal, Arc::clone(&published));
-        let writer_queue = Arc::clone(&queue);
-        let thread = thread::Builder::new()
-            .name("strata-node-journal-writer".into())
-            .spawn(move || writer.run(&writer_queue, &config))
-            .map_err(|error| LogError::Io(format!("spawn node journal writer: {error}")))?;
         Ok(Self {
-            runtime: Arc::new(Runtime {
-                queue,
-                published,
-                thread: Some(thread),
-                durability: config.durability.into(),
-            }),
+            runtime: Runtime::start(
+                journal,
+                config,
+                Arc::new(WriteQueue::new()),
+                PublishedPartitions::default(),
+            )?,
         })
     }
 
@@ -120,6 +111,29 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn start(
+        journal: NodeJournal,
+        mut config: JournalConfig,
+        queue: Arc<WriteQueue<Command>>,
+        published: PublishedPartitions,
+    ) -> Result<Arc<Self>, LogError> {
+        let segment_limit = usize::try_from(config.max_segment_bytes).unwrap_or(usize::MAX);
+        config.max_batch_bytes = config.max_batch_bytes.min(segment_limit);
+        let published = Arc::new(RwLock::new(published));
+        let writer = PartitionWriter::new(journal, Arc::clone(&published));
+        let writer_queue = Arc::clone(&queue);
+        let thread = thread::Builder::new()
+            .name("strata-node-journal-writer".into())
+            .spawn(move || writer.run(&writer_queue, &config))
+            .map_err(|error| LogError::Io(format!("spawn node journal writer: {error}")))?;
+        Ok(Arc::new(Self {
+            queue,
+            published,
+            thread: Some(thread),
+            durability: config.durability.into(),
+        }))
+    }
+
     async fn submit(
         &self,
         attachment: &Arc<Attachment>,
@@ -169,6 +183,52 @@ pub struct PartitionJournal {
 }
 
 impl PartitionJournal {
+    /// Durably provisions a journal directory and opens a named partition in it.
+    ///
+    /// The directory binds the numeric partition slot to the authoritative name
+    /// before the writer can accept operations. An existing binding must match.
+    /// Startup syncs the directory and its ancestry, including the directories
+    /// traversed through symlinks. Keep the configured path and aliases stable.
+    /// The same Linux filesystem guarantees as [the node journal](NodeJournal::open) apply.
+    pub fn open_bound(
+        dir: impl AsRef<Path>,
+        config: JournalConfig,
+        partition_id: u64,
+        name: &str,
+    ) -> Result<Self, LogError> {
+        if !cfg!(target_os = "linux") {
+            return Err(LogError::Io(
+                "shared partition journals require Linux with procfs".into(),
+            ));
+        }
+        let (directory, ancestry) = provision(dir.as_ref())?;
+        let mut journal = NodeJournal::open_bound(
+            directory,
+            &ancestry,
+            config.max_segment_bytes,
+            partition_id,
+            name,
+        )?;
+        let state = replay::recover(&mut journal, partition_id)?;
+        let mut published = PublishedPartitions::default();
+        published.partitions.insert(
+            partition_id,
+            AttachedPartition {
+                state,
+                attachments: 1,
+            },
+        );
+        let queue = Arc::new(WriteQueue::new());
+        let attachment = Arc::new(Attachment::new(partition_id, &queue));
+        attachment.attached.store(true, Ordering::Release);
+        ancestry.verify()?;
+        let runtime = Runtime::start(journal, config, queue, published)?;
+        Ok(Self {
+            attachment,
+            runtime,
+        })
+    }
+
     #[must_use]
     pub fn partition_id(&self) -> u64 {
         self.attachment.partition_id

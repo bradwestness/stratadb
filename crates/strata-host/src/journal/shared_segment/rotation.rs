@@ -124,7 +124,7 @@ impl ActiveSource {
     ) -> Result<Option<Self>, LogError> {
         // Removing a staging hard link can change the active or sealed inode's ctime.
         // Reconcile before capturing either file version, even if the active file is gone.
-        Staging::open(journal.path())?.reconcile()?;
+        Staging::open(journal.path())?.reconcile(journal)?;
         let path = journal.path().join(active_name(sequence));
         if inspect(&path)?.is_none() {
             return Ok(None);

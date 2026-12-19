@@ -33,21 +33,40 @@ pub(super) struct PromiseStore {
     faulted: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PromiseDirectory {
+    CreateIfMissing,
+    RequireExisting,
+}
+
 impl PromiseStore {
     #[cfg(target_os = "linux")]
-    pub(super) fn open(journal: &LockedDirectory) -> Result<Self, LogError> {
+    pub(super) fn open(
+        journal: &LockedDirectory,
+        policy: PromiseDirectory,
+    ) -> Result<Self, LogError> {
         use rustix::fs::{Mode, OFlags, open};
+        use rustix::io::Errno;
 
         let original = journal.path().join(DIRECTORY);
-        match fs::DirBuilder::new().mode(0o700).create(&original) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(promise_io(&error)),
+        if matches!(policy, PromiseDirectory::CreateIfMissing) {
+            match fs::DirBuilder::new().mode(0o700).create(&original) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(promise_io(&error)),
+            }
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let directory = File::from(
-            open(&original, flags, Mode::empty()).map_err(|error| promise_io(&error.into()))?,
-        );
+        let directory = match open(&original, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
+                return Err(LogError::Corrupt(format!(
+                    "expected a replica promise directory at {}",
+                    journal.original_path().join(DIRECTORY).display()
+                )));
+            }
+            Err(error) => return Err(promise_io(&error.into())),
+        };
         let store = Self {
             original,
             anchored: descriptor_path(&directory),
@@ -65,7 +84,10 @@ impl PromiseStore {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn open(_journal: &LockedDirectory) -> Result<Self, LogError> {
+    pub(super) fn open(
+        _journal: &LockedDirectory,
+        _policy: PromiseDirectory,
+    ) -> Result<Self, LogError> {
         Err(super::directory::unsupported())
     }
 
@@ -129,7 +151,7 @@ impl PromiseStore {
         metadata: &ReplicaMeta,
     ) -> Result<(), LogError> {
         let staging = Staging::open(journal.path())?;
-        staging.reconcile()?;
+        staging.reconcile(journal)?;
         let record = encode(partition_id, metadata);
         let (file, ()) = write_temp(
             OpenOptions::new().write(true).create_new(true),
