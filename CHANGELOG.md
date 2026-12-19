@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Shared journal rotation seals only confirmed records. A retry verifies the sealed copy before removing any remaining active files. Active batches are checked against the sealed index's extent limit before writing. An offline split migrates older active prefixes that exceed the extent limit and preserves replay order when it relocates sealed successors.
 - Added durable batch append and restart recovery for the active shared journal segment. Recovery checks every record through the durable confirmed-end marker and discards any unconfirmed batch beyond it. Active segments require a durably provisioned journal directory, crash-atomic marker replacement, and a storage stack that preserves the confirmed prefix across interrupted appends and tail truncation.
 - Added atomic publication and indexed reopen for sealed shared journal segments. Each segment carries STJC controls and STLE v3 entries for multiple partitions. Durable recovery confirms the segment name before replay reads and verifies the selected partition's extents.
 - Added the shared journal codecs for fixed-size `STJC` reset and truncate records and `STJX` sealed segment indexes. Index reads validate record coverage and checksums without scanning the journal records.

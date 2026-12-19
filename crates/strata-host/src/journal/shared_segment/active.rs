@@ -11,25 +11,55 @@ use strata_substrate::LogError;
 
 use crate::journal::segment_io::{sync_dir, write_temp};
 use crate::journal::segment_names::{active_name, confirmed_end_name, parse_active_sequence};
+use crate::journal::shared_format::MAX_CHECKED_EXTENTS;
 
 use super::active_scan::visit_prefix;
 use super::confirmed_end::ConfirmedEnd;
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_active_header, read_active_header};
+use super::rotation::require_no_split;
 use super::staging::Staging;
 use super::{SegmentRecord, open_segment, segment_path};
 
 /// A writable shared journal segment, held under the journal directory lock.
 pub struct ActiveSegment {
-    file: File,
     journal: LockedDirectory,
     path: PathBuf,
-    synced: Metadata,
     staging: Staging,
     boundary: ConfirmedEnd,
+    contents: ActiveContents,
     limit: u64,
-    discarded_tail_bytes: u64,
     faulted: bool,
+}
+
+struct ActiveContents {
+    file: File,
+    synced: Metadata,
+    discarded_tail_bytes: u64,
+    runs: RecordRuns,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecordRuns {
+    last_partition: Option<u64>,
+    count: usize,
+}
+
+impl RecordRuns {
+    fn observe(&mut self, partition: u64) {
+        if self.last_partition.replace(partition) != Some(partition) {
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    fn check_limit(self) -> Result<(), LogError> {
+        if self.count > MAX_CHECKED_EXTENTS {
+            return Err(LogError::Io(
+                "active journal segment has reached its extent limit".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ActiveSegment {
@@ -56,23 +86,21 @@ impl ActiveSegment {
             .checked_add(max_record_bytes)
             .ok_or_else(|| LogError::Io("active journal segment size limit overflow".into()))?;
         let journal = LockedDirectory::open(dir.as_ref())?;
+        require_no_split(journal.path())?;
         journal.require_shared_segments()?;
         require_current_sequence(&journal, sequence)?;
         let path = journal.path().join(active_name(sequence));
         let staging = Staging::open(journal.path())?;
         staging.reconcile()?;
         let boundary = ConfirmedEnd::new(journal.path(), sequence);
-        let (file, synced, discarded_tail_bytes) =
-            open_active_file(&journal, &staging, &path, sequence, &boundary, limit)?;
+        let contents = open_active_file(&journal, &staging, &path, sequence, &boundary, limit)?;
         Ok(Self {
-            file,
             journal,
             path,
-            synced,
             staging,
             boundary,
+            contents,
             limit,
-            discarded_tail_bytes,
             faulted: false,
         })
     }
@@ -80,13 +108,13 @@ impl ActiveSegment {
     /// Byte range containing the confirmed record prefix.
     #[must_use]
     pub fn record_bytes(&self) -> Range<u64> {
-        (HEADER_BYTES as u64)..self.synced.len()
+        (HEADER_BYTES as u64)..self.contents.synced.len()
     }
 
     /// Bytes removed from the unconfirmed tail when this segment was opened.
     #[must_use]
     pub const fn discarded_tail_bytes(&self) -> u64 {
-        self.discarded_tail_bytes
+        self.contents.discarded_tail_bytes
     }
 
     /// Syncs a batch of inline records and durably publishes its confirmed end.
@@ -109,20 +137,25 @@ impl ActiveSegment {
         if records.is_empty() {
             return Ok(());
         }
-        let (frames, end) = encode_batch(records, self.synced.len(), self.limit)?;
-        verify_version(&self.path, &self.synced)?;
+        let contents = &mut self.contents;
+        let start = contents.synced.len();
+        let batch = encode_batch(records, start, self.limit, contents.runs)?;
+        verify_version(&self.path, &contents.synced)?;
         self.journal.verify_path()?;
         self.faulted = true;
-        self.file
-            .seek(SeekFrom::Start(self.synced.len()))
+        contents
+            .file
+            .seek(SeekFrom::Start(start))
             .map_err(|err| active_io(&err))?;
-        write_batch(&mut self.file, &frames).map_err(|err| active_io(&err))?;
-        sync(&self.file).map_err(|err| active_io(&err))?;
-        let synced = self.file.metadata().map_err(|err| active_io(&err))?;
-        verify_length(&self.path, &synced, end)?;
-        self.boundary.publish(&self.journal, &self.staging, end)?;
+        write_batch(&mut contents.file, &batch.frames).map_err(|err| active_io(&err))?;
+        sync(&contents.file).map_err(|err| active_io(&err))?;
+        let synced = contents.file.metadata().map_err(|err| active_io(&err))?;
+        verify_length(&self.path, &synced, batch.end)?;
+        self.boundary
+            .publish(&self.journal, &self.staging, batch.end)?;
         verify_version(&self.path, &synced)?;
-        self.synced = synced;
+        contents.synced = synced;
+        contents.runs = batch.runs;
         self.faulted = false;
         Ok(())
     }
@@ -133,7 +166,7 @@ impl ActiveSegment {
         &mut self,
         visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
-        visit_prefix(&mut self.file, self.synced.len(), visit)
+        visit_prefix(&mut self.contents.file, self.contents.synced.len(), visit)
     }
 }
 
@@ -143,11 +176,11 @@ fn recover(
     sequence: NonZeroU64,
     confirmed: u64,
     limit: u64,
-) -> Result<(File, Metadata, u64), LogError> {
+) -> Result<ActiveContents, LogError> {
     let mut file = open_segment(path, true)?;
     let original = file.metadata().map_err(|err| active_io(&err))?;
     let len = original.len();
-    validate_prefix(&mut file, sequence, len, confirmed, limit)?;
+    let runs = validate_prefix(&mut file, sequence, len, confirmed, limit)?;
     verify_version(path, &original)?;
     journal.verify_path()?;
     if len > confirmed {
@@ -160,7 +193,12 @@ fn recover(
     sync_dir(journal.path())?;
     verify_length(path, &synced, confirmed)?;
     journal.verify_path()?;
-    Ok((file, synced, len - confirmed))
+    Ok(ActiveContents {
+        file,
+        synced,
+        discarded_tail_bytes: len - confirmed,
+        runs,
+    })
 }
 
 fn validate_prefix(
@@ -169,7 +207,7 @@ fn validate_prefix(
     len: u64,
     confirmed: u64,
     limit: u64,
-) -> Result<(), LogError> {
+) -> Result<RecordRuns, LogError> {
     if len < confirmed {
         return Err(LogError::Corrupt(
             "active journal is shorter than its confirmed end".into(),
@@ -181,7 +219,12 @@ fn validate_prefix(
         ));
     }
     read_active_header(file, sequence)?;
-    visit_prefix(file, confirmed, |_| Ok(()))
+    let mut runs = RecordRuns::default();
+    visit_prefix(file, confirmed, |record| {
+        runs.observe(record.partition_id());
+        Ok(())
+    })?;
+    Ok(runs)
 }
 
 fn require_current_sequence(
@@ -208,7 +251,9 @@ fn require_current_sequence(
     Ok(())
 }
 
-fn find_active_sequence(journal: &LockedDirectory) -> Result<Option<NonZeroU64>, LogError> {
+pub(super) fn find_active_sequence(
+    journal: &LockedDirectory,
+) -> Result<Option<NonZeroU64>, LogError> {
     let mut active = None;
     let entries = fs::read_dir(journal.path()).map_err(|err| active_io(&err))?;
     for entry in entries {
@@ -246,7 +291,7 @@ fn open_active_file(
     sequence: NonZeroU64,
     boundary: &ConfirmedEnd,
     limit: u64,
-) -> Result<(File, Metadata, u64), LogError> {
+) -> Result<ActiveContents, LogError> {
     let confirmed = boundary.read()?;
     match fs::symlink_metadata(path) {
         Ok(_) => {
@@ -268,7 +313,7 @@ fn create(
     staging: &Staging,
     path: &Path,
     sequence: NonZeroU64,
-) -> Result<(File, Metadata, u64), LogError> {
+) -> Result<ActiveContents, LogError> {
     let (file, ()) = write_temp(
         OpenOptions::new().read(true).write(true).create_new(true),
         staging.path(),
@@ -292,16 +337,30 @@ fn create(
     sync_dir(journal.path())?;
     verify_length(path, &synced, HEADER_BYTES as u64)?;
     journal.verify_path()?;
-    Ok((file, synced, 0))
+    Ok(ActiveContents {
+        file,
+        synced,
+        discarded_tail_bytes: 0,
+        runs: RecordRuns::default(),
+    })
+}
+
+struct EncodedBatch {
+    frames: Vec<Bytes>,
+    end: u64,
+    runs: RecordRuns,
 }
 
 fn encode_batch(
     records: &[SegmentRecord],
     mut end: u64,
     limit: u64,
-) -> Result<(Vec<Bytes>, u64), LogError> {
+    mut runs: RecordRuns,
+) -> Result<EncodedBatch, LogError> {
     let mut frames = Vec::new();
     for record in records {
+        runs.observe(record.partition_id());
+        runs.check_limit()?;
         let encoded = record.encode()?;
         end = end
             .checked_add(encoded.len() as u64)
@@ -311,7 +370,7 @@ fn encode_batch(
             })?;
         frames.push(encoded);
     }
-    Ok((frames, end))
+    Ok(EncodedBatch { frames, end, runs })
 }
 
 fn write_batch(file: &mut File, frames: &[Bytes]) -> io::Result<()> {
