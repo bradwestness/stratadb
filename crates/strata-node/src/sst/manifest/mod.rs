@@ -1,0 +1,44 @@
+//! Immutable table sets and epoch-fenced publication of the base-store prefix.
+
+mod attempts;
+mod io;
+mod model;
+mod scope;
+mod writer;
+
+#[cfg(test)]
+mod tests;
+
+pub use model::{CurrentManifest, SstManifest, SstRef};
+pub use scope::ManifestScope;
+pub use writer::{ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter};
+
+use strata_substrate::{Epoch, ObjectPath, StoreError};
+use thiserror::Error;
+
+/// Bound on an immutable manifest, independent of the total size of its table files.
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ManifestError {
+    #[error("invalid base-store metadata: {0}")]
+    Invalid(&'static str),
+    #[error("base-store metadata exceeds {0} bytes")]
+    TooLarge(usize),
+    #[error("base-store JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Coordination(#[from] crate::coord::CoordError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("partition owner epoch {0:?} no longer has manifest authority")]
+    Fenced(Epoch),
+    #[error("the manifest current pointer changed")]
+    Conflict,
+    #[error("different immutable manifest already exists at {0}")]
+    ImmutableConflict(ObjectPath),
+    #[error("immutable manifest checksum mismatch at {0}")]
+    Checksum(ObjectPath),
+    #[error("base-store metadata write outcome is unavailable at {0}")]
+    Ambiguous(ObjectPath),
+}

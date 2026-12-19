@@ -1,0 +1,136 @@
+//! Typed immutable table metadata and the small mutable visibility pointer.
+
+mod hex_key;
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use strata_substrate::{Epoch, LogPosition, ObjectPath};
+
+use crate::sst::MAX_SST_BYTES;
+
+use super::{ManifestError, ManifestScope};
+
+/// Immutable table reference. Bounds are inclusive stored keys in byte order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SstRef {
+    pub file_id: String,
+    pub path: ObjectPath,
+    pub size_bytes: u64,
+    #[serde(with = "hex_key")]
+    pub min_key: Bytes,
+    #[serde(with = "hex_key")]
+    pub max_key: Bytes,
+    pub key_count: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_expires_at_us: Option<u64>,
+    pub source_partition_id: String,
+}
+
+impl SstRef {
+    fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
+        if self.source_partition_id != scope.partition_id() {
+            return Err(ManifestError::Invalid(
+                "SST reference source is outside the manifest partition",
+            ));
+        }
+        if self.path != scope.table_path(&self.source_partition_id, &self.file_id)? {
+            return Err(ManifestError::Invalid(
+                "SST reference path does not match its source",
+            ));
+        }
+        if self.size_bytes == 0 || self.size_bytes > MAX_SST_BYTES as u64 {
+            return Err(ManifestError::Invalid(
+                "SST reference size is outside the object limit",
+            ));
+        }
+        if !hex_key::valid(&self.min_key)
+            || !hex_key::valid(&self.max_key)
+            || self.min_key > self.max_key
+            || (self.min_key == self.max_key) != (self.key_count.get() == 1)
+        {
+            return Err(ManifestError::Invalid("invalid SST key bounds"));
+        }
+        Ok(())
+    }
+}
+
+/// An immutable base-store prefix and the exact tables that cover it.
+///
+/// Level zero is ordered newest to oldest and can overlap. Higher levels are
+/// sorted by first key and non-overlapping within a level.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SstManifest {
+    pub generation: NonZeroU64,
+    pub partition_id: String,
+    pub manifest_version: NonZeroU64,
+    pub writer_epoch: Epoch,
+    pub applied_position: LogPosition,
+    pub applied_hlc_us: u64,
+    pub levels: Vec<Vec<SstRef>>,
+}
+
+impl SstManifest {
+    pub(super) fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
+        if self.generation != scope.generation() || self.partition_id != scope.partition_id() {
+            return Err(ManifestError::Invalid("manifest scope mismatch"));
+        }
+        if self.writer_epoch.0 == 0 || self.applied_position.0 == 0 {
+            return Err(ManifestError::Invalid(
+                "manifest needs an applied position and writer epoch",
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        for (level, tables) in self.levels.iter().enumerate() {
+            for table in tables {
+                table.validate(scope)?;
+                if !paths.insert(&table.path) {
+                    return Err(ManifestError::Invalid("duplicate SST reference"));
+                }
+            }
+            if level > 0
+                && tables
+                    .windows(2)
+                    .any(|pair| pair[0].max_key >= pair[1].min_key)
+            {
+                return Err(ManifestError::Invalid(
+                    "overlapping or unordered SSTs above level zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Current visibility and reservation boundary for one manifest namespace.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CurrentManifest {
+    pub generation: NonZeroU64,
+    pub partition_id: String,
+    /// Zero represents an empty base store before its first fold.
+    pub manifest_version: u64,
+    pub writer_epoch: Epoch,
+    pub applied_position: LogPosition,
+    pub updated_at_ms: u64,
+    /// Versions reserved by cancelled or failed folds stay allocated.
+    pub reserved_through: u64,
+    /// CRC32C of the exact immutable manifest bytes, absent before the first fold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_crc32c: Option<u32>,
+    pub(super) write_nonce: u64,
+}
+
+impl CurrentManifest {
+    pub(super) fn validate(&self) -> Result<(), ManifestError> {
+        if self.writer_epoch.0 == 0
+            || self.manifest_version > self.reserved_through
+            || (self.manifest_version == 0) != (self.applied_position.0 == 0)
+            || (self.manifest_version == 0) != self.manifest_crc32c.is_none()
+        {
+            return Err(ManifestError::Invalid("invalid current manifest pointer"));
+        }
+        Ok(())
+    }
+}
