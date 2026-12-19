@@ -225,6 +225,10 @@ impl CachedIdempotency {
 const IDEMPOTENCY_WINDOW_US: i64 = 5 * 60 * 1_000_000;
 const LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
+fn idempotency_cutoff(committed_hlc_us: i64) -> i64 {
+    committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US)
+}
+
 /// Durable positions and a deterministic, size-bounded FIFO response cache.
 #[derive(Clone, Debug)]
 pub(crate) struct IdempotencyTable {
@@ -258,7 +262,7 @@ impl IdempotencyTable {
 
     pub(super) fn expire_from_hlc(&mut self, committed_hlc_us: i64) {
         self.index
-            .expire_before(committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US));
+            .expire_before(idempotency_cutoff(committed_hlc_us));
     }
 
     pub(crate) fn record_from_log(
@@ -267,7 +271,7 @@ impl IdempotencyTable {
         rec: &DocLogRecord,
         committed_hlc_us: i64,
     ) {
-        let cutoff = committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US);
+        let cutoff = idempotency_cutoff(committed_hlc_us);
         self.index.expire_before(cutoff);
         let Some(key) = &rec.idempotency_key else {
             return;
@@ -283,13 +287,15 @@ impl IdempotencyTable {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
-        let entry = CachedIdempotency::from_record(version, rec);
-        let entry_bytes = entry.retained_bytes(key);
-
         if let Some(old) = self.entries.remove(key) {
             self.current_bytes = self.current_bytes.saturating_sub(old.retained_bytes(key));
             self.order.retain(|k| k != key);
         }
+        if rec.updated_at_micros < cutoff {
+            return;
+        }
+        let entry = CachedIdempotency::from_record(version, rec);
+        let entry_bytes = entry.retained_bytes(key);
         if entry_bytes > self.max_bytes {
             return;
         }
@@ -368,7 +374,10 @@ impl PartitionDocumentStore {
         env: &E,
         key: &str,
     ) -> Result<Option<CachedIdempotency>, DocError> {
-        if let Some(cached) = self.idempotency.entries.get(key) {
+        let cutoff = idempotency_cutoff(self.committed_hlc_us);
+        if let Some(cached) = self.idempotency.entries.get(key)
+            && cached.updated_at_micros >= cutoff
+        {
             return Ok(Some(cached.clone()));
         }
         let index = &self.idempotency.index;
@@ -384,7 +393,6 @@ impl PartitionDocumentStore {
                 match (commit, overflow) {
                     (Some(commit), _) => self.load_idempotency(key, commit).await.map(Some),
                     (None, Some(range)) => {
-                        let cutoff = self.committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US);
                         range
                             .find(self.owner.local_replica(), key, cutoff)
                             .await

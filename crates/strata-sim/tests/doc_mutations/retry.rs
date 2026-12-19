@@ -110,29 +110,32 @@ async fn fresh_idempotency_key_skips_unrelated_history_after_eviction_and_replay
 }
 
 #[tokio::test]
-async fn idempotency_index_expires_on_applied_unkeyed_commit() {
-    let config = DocStoreConfig {
-        max_idempotency_entries: 0,
-        ..DocStoreConfig::default()
-    };
-    let (cluster, owner, _follower, mut store) = boot_rf2_doc_store(9114, config).await;
-    let env = owner.env();
-    let key = Bytes::from_static(b"window");
-    let request = put_req(key.clone(), br#"{"v":1}"#, None, false, Some("window"));
-    let original = store.put(env, request.clone()).await.unwrap();
+async fn idempotency_expires_on_applied_unkeyed_commit_with_and_without_a_cache() {
+    for max_idempotency_entries in [0, 1] {
+        let config = DocStoreConfig {
+            max_idempotency_entries,
+            ..DocStoreConfig::default()
+        };
+        let (cluster, owner, _follower, mut store) = boot_rf2_doc_store(9114, config).await;
+        let env = owner.env();
+        let key = Bytes::from_static(b"window");
+        let request = put_req(key.clone(), br#"{"v":1}"#, None, false, Some("window"));
+        let original = store.put(env, request.clone()).await.unwrap();
+        assert_eq!(store.idempotency_count(), max_idempotency_entries);
 
-    cluster.world_clock().advance(Duration::from_secs(301));
-    let retry = store.put(env, request.clone()).await.unwrap();
-    assert!(retry.deduplicated);
-    assert_eq!(retry.version, original.version);
+        cluster.world_clock().advance(Duration::from_secs(301));
+        let retry = store.put(env, request.clone()).await.unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.version, original.version);
 
-    store
-        .put(env, put_req(key, br#"{"v":2}"#, None, false, None))
-        .await
-        .unwrap();
-    let reused = store.put(env, request).await.unwrap();
-    assert!(!reused.deduplicated);
-    assert!(reused.version > original.version);
+        store
+            .put(env, put_req(key, br#"{"v":2}"#, None, false, None))
+            .await
+            .unwrap();
+        let reused = store.put(env, request).await.unwrap();
+        assert!(!reused.deduplicated);
+        assert!(reused.version > original.version);
+    }
 }
 
 #[tokio::test]
