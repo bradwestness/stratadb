@@ -6,11 +6,14 @@ use std::io::{self, Write};
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use strata_substrate::{Object, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
+use strata_substrate::{
+    LogDevice, Object, ObjectPath, ObjectStore, PutMode, StoreError, Stored, VersionToken,
+};
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
 use crate::repl::crc32c;
 
+use super::admission::JournalAdmission;
 use super::attempts::{
     PublicationAttempt, PublicationAttempts, prevents_confirmation, prevents_readback,
 };
@@ -194,14 +197,39 @@ pub(super) async fn update_current(
     path: &ObjectPath,
     base: Option<&ObservedCurrent>,
     next: CurrentManifest,
+    admission: JournalAdmission<'_, impl LogDevice>,
 ) -> Result<ObservedCurrent, ManifestError> {
     let bytes = encode_current(base, &next)?;
     let mode = base.map_or(PutMode::Create, |base| PutMode::Update(base.token.clone()));
-    let conditional_rejection = match store.put(path, bytes.clone(), mode).await {
+    let guarded = admission.is_guarded();
+    let result = admission.put(store, path, bytes.clone(), mode, || {}).await;
+    if guarded
+        && matches!(
+            result,
+            Err(ManifestError::Store(
+                StoreError::AlreadyExists(_) | StoreError::Precondition(_)
+            ))
+        )
+    {
+        return Err(ManifestError::Conflict);
+    }
+    resolve_current_write(store, path, next, bytes, result).await
+}
+
+async fn resolve_current_write(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+    next: CurrentManifest,
+    bytes: Bytes,
+    result: Result<Stored, ManifestError>,
+) -> Result<ObservedCurrent, ManifestError> {
+    let conditional_rejection = match result {
         Ok(stored) => return Ok(ObservedCurrent::new(next, stored.token, bytes)),
-        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => true,
-        Err(StoreError::Indeterminate(_)) => false,
-        Err(err) => return Err(err.into()),
+        Err(ManifestError::Store(StoreError::AlreadyExists(_) | StoreError::Precondition(_))) => {
+            true
+        }
+        Err(ManifestError::Store(StoreError::Indeterminate(_))) => false,
+        Err(err) => return Err(err),
     };
     let observed = read_bytes(store, path, MAX_CURRENT_BYTES, MetadataRead::Direct).await;
     match observed {
@@ -213,6 +241,27 @@ pub(super) async fn update_current(
         }
         _ => Err(ManifestError::Ambiguous(path.clone())),
     }
+}
+
+pub(super) async fn invalidate_current(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+    base: &ObservedCurrent,
+) -> Result<(), ManifestError> {
+    let mut next = base.value.clone();
+    next.updated_at_ms = next
+        .updated_at_ms
+        .checked_add(1)
+        .ok_or(ManifestError::Invalid("current timestamp exhausted"))?;
+    let body = encode_current(Some(base), &next)?;
+    let mode = PutMode::Update(base.token.clone());
+    let result = store
+        .put(path, body.clone(), mode)
+        .await
+        .map_err(Into::into);
+    resolve_current_write(store, path, next, body, result)
+        .await
+        .map(|_| ())
 }
 
 pub(super) struct Publication<'a> {
@@ -247,29 +296,37 @@ impl<'a> Publication<'a> {
         base: &ObservedCurrent,
         next: CurrentManifest,
         mut attempt: PublicationAttempt<'_>,
+        admission: JournalAdmission<'_, impl LogDevice>,
     ) -> Result<CurrentManifest, ManifestError> {
         let bytes = encode_current(Some(base), &next)?;
-        attempt.submitted();
-        let result = store
-            .put(current_path, bytes, PutMode::Update(base.token.clone()))
+        let mode = PutMode::Update(base.token.clone());
+        let guarded = matches!(admission, JournalAdmission::Promised { .. });
+        let result = admission
+            .put(store, current_path, bytes, mode, || attempt.submitted())
             .await;
-        // A provider retry can return a precondition failure after applying the write.
         match result {
             Ok(_) => {
                 attempt.finish().confirm(&self.bytes, &next, &self.path)?;
                 Ok(next)
             }
-            Err(
+            Err(ManifestError::Store(
+                StoreError::AlreadyExists(_) | StoreError::Precondition(_),
+            )) if guarded => {
+                let attempts = attempt.reject();
+                self.recover(store, current_path, base, attempts).await
+            }
+            // An unguarded provider retry can report a conflict after applying the write.
+            Err(ManifestError::Store(
                 StoreError::Indeterminate(_)
                 | StoreError::AlreadyExists(_)
                 | StoreError::Precondition(_),
-            ) => {
+            )) => {
                 self.recover(store, current_path, base, attempt.finish())
                     .await
             }
             Err(error) => {
                 attempt.reject();
-                Err(error.into())
+                Err(error)
             }
         }
     }
@@ -315,8 +372,6 @@ impl<'a> Publication<'a> {
                 attempts.rule_out();
             }
         }
-        // This CAS was submitted, so only a ruled-out reservation can lack
-        // both a receipt and a possible commit.
         attempts
             .without_readback(&self.bytes, &self.path, current_path)?
             .ok_or(ManifestError::Conflict)

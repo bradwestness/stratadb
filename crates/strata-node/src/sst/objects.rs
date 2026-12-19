@@ -11,7 +11,7 @@ use thiserror::Error;
 use super::{
     SstError, SstReader, file_id,
     manifest::{
-        ManifestError, ManifestScope, SstManifest, SstRef,
+        ManifestError, ManifestScope, ManifestSnapshot, SstRef,
         io::{self, MetadataRead},
     },
 };
@@ -137,15 +137,16 @@ impl<'a, E: Env> SstStore<'a, E> {
         self.reader().open(reference).await
     }
 
-    pub(super) async fn load_visible_manifest(&self) -> Result<Option<SstManifest>, ManifestError> {
-        let snapshot = io::load_snapshot(
+    pub(super) async fn load_manifest_snapshot(
+        &self,
+    ) -> Result<Option<ManifestSnapshot>, ManifestError> {
+        io::load_snapshot(
             self.env.primary_store(),
             &self.scope,
             &self.scope.current_path()?,
             MetadataRead::Direct,
         )
-        .await?;
-        Ok(snapshot.and_then(|snapshot| snapshot.manifest))
+        .await
     }
 
     pub(super) fn reader(&self) -> TableReader<'_, E::PrimaryStore> {

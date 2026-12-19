@@ -11,13 +11,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::Notify;
 
-use crate::ChildObjectPage;
 use crate::traits::{Clock, LogDevice, ObjectStore, Transport};
 use crate::types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
     LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy,
     ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
 };
+use crate::{ChildObjectPage, PutAdmission, UnguardedPut};
 
 #[derive(Clone, Debug)]
 struct StoredEntry {
@@ -112,35 +112,49 @@ impl ObjectStore for MemoryObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        self.put_admitted(path, body, mode, UnguardedPut).await
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         let mut guard = self
             .entries
             .lock()
             .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        match mode {
-            PutMode::Create => {
-                if guard.contains_key(path) {
-                    return Err(StoreError::AlreadyExists(path.clone()));
+        admission
+            .dispatch(|| {
+                match mode {
+                    PutMode::Create => {
+                        if guard.contains_key(path) {
+                            return Err(StoreError::AlreadyExists(path.clone()));
+                        }
+                    }
+                    PutMode::Update(expected) => match guard.get(path) {
+                        Some(cur) if cur.token == expected => {}
+                        Some(_) | None => return Err(StoreError::Precondition(path.clone())),
+                    },
                 }
-            }
-            PutMode::Update(expected) => match guard.get(path) {
-                Some(cur) if cur.token == expected => {}
-                Some(_) | None => return Err(StoreError::Precondition(path.clone())),
-            },
-        }
-        let token = self.next_token();
-        let server_time = self.tick_wall();
-        guard.insert(
-            path.clone(),
-            StoredEntry {
-                bytes: body,
-                token: token.clone(),
-                server_time,
-            },
-        );
-        Ok(Stored {
-            token,
-            server_time: Some(server_time),
-        })
+                let token = self.next_token();
+                let server_time = self.tick_wall();
+                guard.insert(
+                    path.clone(),
+                    StoredEntry {
+                        bytes: body,
+                        token: token.clone(),
+                        server_time,
+                    },
+                );
+                Ok(Stored {
+                    token,
+                    server_time: Some(server_time),
+                })
+            })?
+            .map_err(Into::into)
     }
 
     async fn list(

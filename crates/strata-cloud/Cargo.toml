@@ -8,18 +8,21 @@ repository.workspace = true
 
 [features]
 default = []
-s3 = ["object_store/aws", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
+s3 = ["object_store/aws", "dep:async-trait", "dep:humantime", "dep:quick-xml", "dep:rand", "dep:reqwest", "dep:thiserror"]
 s3-compatible = ["s3"]
-azure = ["object_store/azure", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
-gcs = ["object_store/gcp", "dep:async-trait", "dep:quick-xml", "dep:thiserror"]
+azure = ["object_store/azure", "dep:async-trait", "dep:humantime", "dep:quick-xml", "dep:rand", "dep:reqwest", "dep:thiserror"]
+gcs = ["object_store/gcp", "dep:async-trait", "dep:humantime", "dep:quick-xml", "dep:rand", "dep:reqwest", "dep:thiserror"]
 all-clouds = ["s3", "s3-compatible", "azure", "gcs"]
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
 bytes.workspace = true
 futures.workspace = true
+humantime = { version = "2", optional = true }
 object_store.workspace = true
 quick-xml = { version = "0.41", features = ["serialize"], optional = true }
+rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"], optional = true }
 serde.workspace = true
 strata-substrate.workspace = true
 thiserror = { workspace = true, optional = true }

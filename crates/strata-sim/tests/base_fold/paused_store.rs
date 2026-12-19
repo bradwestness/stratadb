@@ -8,8 +8,8 @@ use bytes::Bytes;
 use strata_node::sst::manifest::CurrentManifest;
 use strata_sim::SimEnv;
 use strata_substrate::{
-    ByteRange, Env, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
-    SharedPrimaryStore, StoreError, Stored,
+    ByteRange, Env, Object, ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy,
+    SharedPrimaryStore, StoreError, Stored, UnguardedPut,
 };
 use tokio::sync::Notify;
 
@@ -24,19 +24,25 @@ pub(super) enum Pause {
     TableCreated,
     BeforeTableRead,
     HoldTableReadback,
-    BeforeReservation,
-    BeforeVisibility,
+    BeforeReservationDispatch,
+    BeforeVisibilityDispatch,
+    ReservationDispatched,
+    VisibilityDispatched,
     AfterVisibility,
     LoseVisibilityReply,
+    LoseFenceReply,
+    BeforeRetirement,
+    BeforeFencePointerRead,
 }
 
 pub(super) struct PausedEnv {
     sim: SimEnv,
+    log_partition: String,
     pub(super) store: Arc<PausedStore>,
 }
 
 impl PausedEnv {
-    pub(super) fn new(sim: SimEnv) -> Self {
+    pub(super) fn new(sim: SimEnv, log_partition: &str) -> Self {
         Self {
             store: Arc::new(PausedStore {
                 inner: sim.primary_store().clone(),
@@ -45,10 +51,11 @@ impl PausedEnv {
                 table_readback: tokio::sync::Mutex::new(()),
                 readback_busy: Notify::new(),
                 reached: Notify::new(),
-                release: Notify::new(),
-                release_reservation: Notify::new(),
+                release: Arc::default(),
+                release_reservation: Arc::default(),
             }),
             sim,
+            log_partition: log_partition.to_owned(),
         }
     }
 }
@@ -78,6 +85,12 @@ impl Env for PausedEnv {
         self.sim.log_device()
     }
 
+    fn log_device_for_partition(&self, partition_id: &str) -> Option<&Self::Log> {
+        self.sim
+            .log_device()
+            .filter(|_| self.log_partition == partition_id)
+    }
+
     fn transport(&self) -> &Self::PeerTransport {
         self.sim.transport()
     }
@@ -102,8 +115,8 @@ pub(super) struct PausedStore {
     table_readback: tokio::sync::Mutex<()>,
     pub(super) readback_busy: Notify,
     pub(super) reached: Notify,
-    pub(super) release: Notify,
-    pub(super) release_reservation: Notify,
+    pub(super) release: Arc<Notify>,
+    pub(super) release_reservation: Arc<Notify>,
 }
 
 impl PausedStore {
@@ -111,23 +124,37 @@ impl PausedStore {
         *self.next.lock().unwrap() = Some(point);
     }
 
+    pub(super) fn fail_next_current_read(&self) {
+        self.fail_current_readback.store(true, Ordering::Relaxed);
+    }
+
     fn take_pause(&self, path: &ObjectPath, body: &Bytes) -> Option<Pause> {
         let mut next = self.next.lock().unwrap();
         let matches = match *next {
             Some(Pause::TableCreated) => is_sst(path),
-            Some(Pause::BeforeReservation) => {
+            Some(Pause::LoseFenceReply) => path.as_str().ends_with("/manifests/current"),
+            Some(Pause::BeforeRetirement) => path.as_str().starts_with("cluster/nodes/"),
+            Some(Pause::BeforeReservationDispatch | Pause::ReservationDispatched) => {
                 path.as_str().ends_with("/current")
                     && serde_json::from_slice::<CurrentManifest>(body)
                         .is_ok_and(|current| current.manifest_version < current.reserved_through)
             }
-            Some(Pause::BeforeVisibility | Pause::AfterVisibility | Pause::LoseVisibilityReply) => {
+            Some(
+                Pause::BeforeVisibilityDispatch
+                | Pause::VisibilityDispatched
+                | Pause::AfterVisibility
+                | Pause::LoseVisibilityReply,
+            ) => {
                 path.as_str().ends_with("/current")
                     && serde_json::from_slice::<CurrentManifest>(body).is_ok_and(|current| {
                         current.manifest_version != 0
                             && current.manifest_version == current.reserved_through
                     })
             }
-            Some(Pause::BeforeTableRead | Pause::HoldTableReadback) | None => false,
+            Some(
+                Pause::BeforeTableRead | Pause::HoldTableReadback | Pause::BeforeFencePointerRead,
+            )
+            | None => false,
         };
         if matches { next.take() } else { None }
     }
@@ -146,11 +173,14 @@ impl ObjectStore for PausedStore {
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
         let pause = {
             let mut next = self.next.lock().unwrap();
-            if is_sst(path) && matches!(*next, Some(Pause::BeforeTableRead)) {
-                next.take()
-            } else {
-                None
-            }
+            let matches = match *next {
+                Some(Pause::BeforeTableRead) => is_sst(path),
+                Some(Pause::BeforeFencePointerRead) => {
+                    path.as_str().ends_with("/manifests/current")
+                }
+                _ => false,
+            };
+            if matches { next.take() } else { None }
         };
         if pause.is_some() {
             self.block().await;
@@ -199,19 +229,55 @@ impl ObjectStore for PausedStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        self.put_admitted(path, body, mode, UnguardedPut).await
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         let pause = self.take_pause(path, &body);
-        if matches!(pause, Some(Pause::LoseVisibilityReply)) {
-            self.fail_current_readback.store(true, Ordering::Relaxed);
-            return Err(StoreError::Indeterminate(path.to_string()));
-        }
-        if matches!(pause, Some(Pause::BeforeReservation)) {
-            self.reached.notify_one();
-            self.release_reservation.notified().await;
-        }
-        if matches!(pause, Some(Pause::BeforeVisibility)) {
+        if matches!(
+            pause,
+            Some(
+                Pause::BeforeReservationDispatch
+                    | Pause::BeforeVisibilityDispatch
+                    | Pause::BeforeRetirement
+            )
+        ) {
             self.block().await;
         }
-        let stored = self.inner.put(path, body, mode).await?;
+        if matches!(pause, Some(Pause::LoseVisibilityReply)) {
+            return admission.dispatch(|| {
+                self.fail_current_readback.store(true, Ordering::Relaxed);
+                Err(StoreError::Indeterminate(path.to_string()).into())
+            })?;
+        }
+        let deferred = match pause {
+            Some(Pause::ReservationDispatched) => Some(&self.release_reservation),
+            Some(Pause::VisibilityDispatched) => Some(&self.release),
+            _ => None,
+        };
+        if let Some(release) = deferred {
+            let release = Arc::clone(release);
+            let inner = self.inner.clone();
+            let path = path.clone();
+            let task = admission.dispatch(|| {
+                tokio::spawn(async move {
+                    release.notified().await;
+                    inner.put(&path, body, mode).await
+                })
+            })?;
+            self.reached.notify_one();
+            return Ok(task.await.unwrap()?);
+        }
+        let stored = self.inner.put_admitted(path, body, mode, admission).await?;
+        if matches!(pause, Some(Pause::LoseFenceReply)) {
+            return Err(StoreError::Indeterminate(path.to_string()).into());
+        }
         if matches!(pause, Some(Pause::TableCreated | Pause::AfterVisibility)) {
             self.block().await;
         }

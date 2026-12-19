@@ -13,6 +13,9 @@ mod error;
 mod gcs_range;
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 mod object_listing;
+mod put;
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+mod put_dispatch;
 mod range_body;
 #[cfg(feature = "s3")]
 mod s3_read;
@@ -25,9 +28,10 @@ use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as OsPath;
 use object_store::{
     Error as OsError, GetOptions, GetRange, ObjectStore as ArrowObjectStore, ObjectStoreExt,
-    PutMode as ArrowPutMode, PutPayload,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+use strata_substrate::PutAdmission;
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildObjectPageBuilder, ChildPrefixPage, Object, ObjectMeta,
     ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored, WallTime,
@@ -35,7 +39,7 @@ use strata_substrate::{
 
 use crate::builder::{build_azure, build_gcs, build_s3};
 use crate::error::{map_error, map_list_error, map_put_error};
-use crate::token::{TokenRequirement, decode_token, encode_token};
+use crate::token::{TokenRequirement, encode_token};
 
 /// Provider-neutral TOML configuration for any cloud PaaS object store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +103,8 @@ pub struct CloudObjectStore {
     /// response after a committed write is never retried into a false `AlreadyExists` or
     /// `Precondition` error (`OS1`, `OS2`, `OS10`).
     put_inner: Arc<dyn ArrowObjectStore>,
+    #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+    guarded_put: bool,
     redundancy: Redundancy,
     token_req: TokenRequirement,
     put_error: fn(&ObjectPath, bool, OsError) -> StoreError,
@@ -110,9 +116,26 @@ impl CloudObjectStore {
     /// Prefer [`CloudObjectStore::from_config`] for cloud backends, which configures a
     /// dedicated zero-retry client for conditional `put` operations while retaining retries
     /// for safe reads and deletes and enabling native shallow pagination.
+    /// Use [`CloudObjectStore::from_gcs_inner`] for GCS clients behind Arrow wrappers
+    /// such as `PrefixStore`.
     #[must_use]
     pub fn from_inner(inner: Arc<dyn ArrowObjectStore>, redundancy: Redundancy) -> Self {
-        Self::with_token_req(Arc::clone(&inner), inner, redundancy, TokenRequirement::Any)
+        let token_req = TokenRequirement::for_wrapped_store(inner.as_ref());
+        Self::with_token_req(Arc::clone(&inner), inner, redundancy, token_req)
+    }
+
+    /// Wraps an already-constructed GCS store, including a decorated Arrow client.
+    ///
+    /// Conditional updates require a positive GCS generation. The supplied store
+    /// determines the retry behavior, as with [`Self::from_inner`].
+    #[must_use]
+    pub fn from_gcs_inner(inner: Arc<dyn ArrowObjectStore>, redundancy: Redundancy) -> Self {
+        Self::with_token_req(
+            Arc::clone(&inner),
+            inner,
+            redundancy,
+            TokenRequirement::Version,
+        )
     }
 
     pub(crate) fn with_token_req(
@@ -125,6 +148,8 @@ impl CloudObjectStore {
             inner,
             paginated: None,
             put_inner,
+            #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+            guarded_put: false,
             redundancy,
             token_req,
             put_error: map_put_error,
@@ -274,22 +299,23 @@ impl ObjectStore for CloudObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        let os_path = to_os_path(path)?;
-        let is_update = matches!(mode, PutMode::Update(_));
-        let arrow_mode = match mode {
-            PutMode::Create => ArrowPutMode::Create,
-            PutMode::Update(token) => ArrowPutMode::Update(decode_token(&token, self.token_req)?),
-        };
-        let opts = object_store::PutOptions::from(arrow_mode);
-        let res = self
-            .put_inner
-            .put_opts(&os_path, PutPayload::from(body), opts)
+        // Some GCS-compatible endpoints omit the generation on upload. The
+        // receipt can acknowledge the write even if it cannot authorize an update.
+        let receipt_requirement =
+            (self.token_req != TokenRequirement::Version).then_some(self.token_req);
+        self.write(path, body, mode, receipt_requirement, |_| {})
             .await
-            .map_err(|e| (self.put_error)(path, is_update, e))?;
-        Ok(Stored {
-            token: encode_token(res.e_tag, res.version),
-            server_time: None,
-        })
+    }
+
+    #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        self.write_admitted(path, body, mode, admission).await
     }
 
     async fn list(

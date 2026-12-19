@@ -2,6 +2,10 @@
 
 #[path = "base_fold/adoption.rs"]
 mod adoption;
+#[path = "base_fold/compaction.rs"]
+mod compaction;
+#[path = "base_fold/fixture.rs"]
+mod fixture;
 #[path = "base_fold/overlay.rs"]
 mod overlay;
 #[path = "base_fold/paused_store.rs"]
@@ -32,31 +36,11 @@ use strata_node::sst::{
 use strata_sim::{SimEnv, SimObjectStore};
 use strata_substrate::{Env, Epoch, LogDevice, LogPosition, ObjectPath, ObjectStore, Redundancy};
 
+use fixture::{open, open_partition};
 use paused_store::{Pause, PausedEnv, is_sst};
 
 const PARTITION: &str = "p0";
 const OWNER: &str = "owner";
-
-async fn open() -> (PausedEnv, PartitionDocumentStore, ManifestScope) {
-    let primary = Arc::new(SimObjectStore::new(53, Redundancy::MultiZone));
-    let env = PausedEnv::new(
-        SimEnv::for_node(OWNER, "a", 91, &primary, true).with_boot_incarnation(NonZeroU64::MIN),
-    );
-    let head = PartitionHead::initial(PARTITION, OWNER, BTreeSet::from([OWNER.into()]), 1).unwrap();
-    let token = create_head(env.primary_store(), &head).await.unwrap();
-    let replica = Arc::new(
-        ReplicaState::open(PARTITION, env.log_device().unwrap())
-            .await
-            .unwrap(),
-    );
-    let owner = PartitionOwner::new(OWNER, head, token, replica).unwrap();
-    let documents =
-        PartitionDocumentStore::open_and_activate(owner, &env, DocStoreConfig::default())
-            .await
-            .unwrap();
-    let scope = ManifestScope::new(NonZeroU64::MIN, PARTITION).unwrap();
-    (env, documents, scope)
-}
 
 async fn replace_manifest(env: &PausedEnv, scope: &ManifestScope, mut snapshot: ManifestSnapshot) {
     let manifest = snapshot.manifest.as_ref().unwrap();
@@ -254,7 +238,7 @@ async fn stale_reservations_cannot_supersede_an_admitted_fold_after_a_replica_pr
     write_document(&env, &mut documents, "admitted").await;
     let admitted = documents.capture_fold().unwrap();
     let stale = documents.capture_fold().unwrap();
-    let publish = pause_fold(&env, &admitted, Pause::BeforeVisibility).await;
+    let publish = pause_fold(&env, &admitted, Pause::VisibilityDispatched).await;
     let metadata = ManifestStore::new(&env, scope.clone()).unwrap();
     let writer = metadata.fence(documents.owner().head()).await.unwrap();
     let reserved = metadata.load().await.unwrap().unwrap().current;
@@ -303,11 +287,11 @@ async fn concurrent_admitted_reservation_preserves_visibility_when_it_wins_the_t
     let (env, mut documents, scope) = open().await;
     write_document(&env, &mut documents, "admitted").await;
     let fold = documents.capture_fold().unwrap();
-    let publish = pause_fold(&env, &fold, Pause::BeforeVisibility).await;
+    let publish = pause_fold(&env, &fold, Pause::VisibilityDispatched).await;
     let store = ManifestStore::new(&env, scope.clone()).unwrap();
     let writer = store.fence(documents.owner().head()).await.unwrap();
 
-    env.store.pause(Pause::BeforeReservation);
+    env.store.pause(Pause::ReservationDispatched);
     let mut competing = std::pin::pin!(writer.reserve());
     tokio::select! {
         biased;
@@ -334,7 +318,7 @@ async fn successor_manifest_fence_rejects_a_fold_already_admitted_to_publish() {
     let (env, mut documents, scope) = open().await;
     write_document(&env, &mut documents, "admitted").await;
     let fold = documents.capture_fold().unwrap();
-    let publish = pause_fold(&env, &fold, Pause::BeforeVisibility).await;
+    let publish = pause_fold(&env, &fold, Pause::VisibilityDispatched).await;
 
     fence_local_promised_epoch(&env, Epoch(2)).await.unwrap();
     let owner = documents.owner();

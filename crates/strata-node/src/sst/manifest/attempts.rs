@@ -58,7 +58,6 @@ impl PublicationAttempts {
     }
 
     pub(super) fn begin(&self) -> PublicationAttempt<'_> {
-        self.state().in_flight += 1;
         PublicationAttempt {
             attempts: self,
             submitted: false,
@@ -136,6 +135,7 @@ pub(super) fn prevents_confirmation(error: &ManifestError) -> bool {
         }
         ManifestError::Fenced(_)
         | ManifestError::MissingFoldJournal
+        | ManifestError::PromiseBusy
         | ManifestError::ReplicaPromise(_)
         | ManifestError::Journal(_)
         | ManifestError::Coordination(
@@ -162,6 +162,7 @@ pub(super) struct PublicationAttempt<'a> {
 
 impl<'a> PublicationAttempt<'a> {
     pub(super) fn submitted(&mut self) {
+        self.attempts.state().in_flight += 1;
         self.submitted = true;
     }
 
@@ -169,16 +170,46 @@ impl<'a> PublicationAttempt<'a> {
         self.attempts
     }
 
-    pub(super) fn reject(mut self) {
-        self.submitted = false;
+    pub(super) fn reject(mut self) -> &'a PublicationAttempts {
+        if self.submitted {
+            self.attempts.state().in_flight -= 1;
+            self.submitted = false;
+        }
+        self.attempts
     }
 }
 
 impl Drop for PublicationAttempt<'_> {
     fn drop(&mut self) {
-        let mut state = self.attempts.state();
-        state.in_flight -= 1;
-        // Cancellation after submission leaves the write outcome unknown.
-        state.may_have_committed |= self.submitted;
+        if self.submitted {
+            let mut state = self.attempts.state();
+            state.in_flight -= 1;
+            // Cancellation after submission leaves the write outcome unknown.
+            state.may_have_committed = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definite_rejection_preserves_another_attempts_unknown_outcome() {
+        let attempts = PublicationAttempts::default();
+        let mut uncertain = attempts.begin();
+        uncertain.submitted();
+        drop(uncertain);
+
+        let mut rejected = attempts.begin();
+        rejected.submitted();
+        rejected.reject();
+
+        let manifest = ObjectPath::parse("manifests/m-1.json").unwrap();
+        let current = ObjectPath::parse("manifests/current").unwrap();
+        assert!(matches!(
+            attempts.without_readback(&Bytes::new(), &manifest, &current),
+            Err(ManifestError::Ambiguous(path)) if path == current
+        ));
     }
 }
