@@ -107,6 +107,40 @@ fn acknowledged_head() -> PartitionHead {
     head
 }
 
+#[tokio::test]
+async fn sealed_takeover_cannot_activate_a_cached_barrier_missing_from_the_journal() {
+    let env = stamped_env();
+    let head = acknowledged_head();
+    let token = create_head(&env.store, &head).await.unwrap();
+    let sealed = seal_acknowledged_prefix(&env, &head).await;
+    let mut next = next_claim(&head, SECOND, SECOND_STAMP);
+    next.sealed_recovery_required = true;
+    assert!(matches!(
+        cas_update_head(&env.store, &token, &next).await.unwrap(),
+        HeadCasOutcome::Committed { .. }
+    ));
+    let before = load_head(&env.store, PARTITION).await.unwrap();
+    let snapshot = TakeoverSnapshot::load(&env.store, PARTITION).await.unwrap();
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let sources = first_source(&sealed);
+    let staged =
+        restore_fenced_journal(&snapshot, &sources, &replica, &env.log, LogPoint::default())
+            .await
+            .unwrap();
+    env.log
+        .append(Some(staged.archived_through.position), &[])
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        take_over(&env, replica, &sources).await,
+        Err(FencedRestoreError::Replica(ReplError::ReplayEntryMismatch(position)))
+            if position == staged.barrier
+    ));
+    assert_eq!(load_head(&env.store, PARTITION).await.unwrap(), before);
+    assert_eq!(env.log.read(staged.barrier, 1).await.unwrap(), []);
+}
+
 async fn seal_acknowledged_prefix<'a>(
     env: &'a RecoveryEnv,
     head: &PartitionHead,

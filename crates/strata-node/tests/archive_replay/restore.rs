@@ -14,6 +14,8 @@ use super::*;
 
 #[path = "restore/activation.rs"]
 mod activation;
+#[path = "restore/committed_overlap.rs"]
+mod committed_overlap;
 #[path = "restore/fence_takeover.rs"]
 mod fence_takeover;
 #[path = "restore/interrupted.rs"]

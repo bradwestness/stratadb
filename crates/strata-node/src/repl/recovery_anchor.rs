@@ -72,7 +72,7 @@ pub(super) async fn capture(
     {
         return Ok(Some(pinned.clone()));
     }
-    let digest = journal_digest(log, snapshot.head(), point, &[], None)
+    let digest = journal_digest(log, snapshot.head(), point, &[], Some(local))
         .await?
         .ok_or(FencedRestoreError::Anchor(point))?;
     Ok(Some(SealedRecoveryAnchor { point, digest }))

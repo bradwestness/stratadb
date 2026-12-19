@@ -39,6 +39,10 @@ pub enum ReplError {
     MissingLogDevice,
     #[error("local journal replay anchor changed or is being replaced")]
     ReplayAnchorChanged,
+    #[error(
+        "confirmed journal entry at {0:?} disagrees with the replica cache during sealed replay"
+    )]
+    ReplayEntryMismatch(LogPosition),
     #[error("coordination error: {0}")]
     Coord(#[from] CoordError),
     #[error("local log device error: {0}")]

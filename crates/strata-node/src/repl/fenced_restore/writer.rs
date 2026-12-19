@@ -4,8 +4,9 @@ use strata_substrate::{LogDevice, LogEntry, LogPoint, ObjectStore};
 
 use crate::archive::{FencedReplayStep, TakeoverSnapshot};
 use crate::coord::PartitionHead;
+use crate::repl::quorum_recovery::epoch_barrier_entry;
 use crate::repl::{
-    MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ReplError, ReplicaState,
+    AppendRequest, MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ReplError, ReplicaState,
     estimated_entry_wire_bytes,
 };
 
@@ -93,6 +94,23 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
         Ok(())
     }
 
+    pub(super) async fn stage_barrier(&self) -> Result<LogPoint, FencedRestoreError> {
+        let barrier = epoch_barrier_entry(self.head, self.appended)?;
+        let req = AppendRequest {
+            partition_id: self.head.partition_id.clone(),
+            epoch: self.head.epoch,
+            prev: self.appended,
+            entries: vec![barrier.clone()],
+            leader_commit: self.local.commit_index().await,
+            catchup_target: None,
+        };
+        let tip = self.local.append_sealed_replay(self.log, &req).await?;
+        self.local
+            .verify_sealed_replay_tip(self.log, &barrier)
+            .await?;
+        Ok(tip)
+    }
+
     async fn queue(&mut self, entry: LogEntry) -> Result<(), FencedRestoreError> {
         let bytes = estimated_entry_wire_bytes(&entry);
         if self.pending.len() == MAX_ENTRIES_PER_RPC
@@ -109,19 +127,16 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
         let Some(last) = self.pending.last() else {
             return Ok(());
         };
-        let remaining = (last.position < self.target.position).then_some(self.target);
-        self.appended = self
-            .local
-            .append_as_owner_with_target(
-                self.log,
-                &self.head.partition_id,
-                self.head.epoch,
-                self.appended,
-                &self.pending,
-                remaining,
-            )
-            .await?;
-        self.pending.clear();
+        let catchup_target = (last.position < self.target.position).then_some(self.target);
+        let req = AppendRequest {
+            partition_id: self.head.partition_id.clone(),
+            epoch: self.head.epoch,
+            prev: self.appended,
+            entries: std::mem::take(&mut self.pending),
+            leader_commit: self.local.commit_index().await,
+            catchup_target,
+        };
+        self.appended = self.local.append_sealed_replay(self.log, &req).await?;
         self.pending_bytes = 0;
         Ok(())
     }

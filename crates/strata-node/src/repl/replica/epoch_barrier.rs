@@ -6,11 +6,10 @@ use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition};
 
 use crate::coord::PartitionHead;
 use crate::repl::quorum_recovery::epoch_barrier_entry;
+use crate::repl::rpc::{AppendRequest, AppendResponse, validate_append_request};
 
-use super::{
-    AppendRequest, AppendResponse, ReplError, ReplicaInner, ReplicaState, resync_from_log_inner,
-    sync_meta_inner, validate_append_request,
-};
+use super::append::AppendMode;
+use super::{ReplError, ReplicaInner, ReplicaState, resync_from_log_inner, sync_meta_inner};
 
 impl ReplicaState {
     pub(in crate::repl) async fn ensure_activation_barrier<L: LogDevice>(
@@ -43,7 +42,7 @@ impl ReplicaState {
             catchup_target: None,
         };
         validate_append_request(&req)?;
-        match Self::append_locked(log, &mut guard, &req, None).await? {
+        match Self::append_locked(log, &mut guard, &req, AppendMode::Regular).await? {
             AppendResponse::Accepted { .. } => Ok(position),
             AppendResponse::Fenced { promised_epoch } => Err(ReplError::Fenced { promised_epoch }),
             AppendResponse::LogMismatch { last_point, .. } => Err(ReplError::LogMismatch {

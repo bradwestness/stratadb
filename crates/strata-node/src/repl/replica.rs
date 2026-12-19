@@ -15,16 +15,16 @@ use crate::coord::error::validate_segment_id;
 
 use super::error::ReplError;
 use super::replica_log::{
-    JournalResync, ReplicaInner, apply_append_entries, ensure_promised_epoch,
-    handle_heartbeat_inner, read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
+    JournalResync, ReplicaInner, ensure_promised_epoch, handle_heartbeat_inner,
+    read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
 use super::replica_replay::{RecoveredReplicaLog, confirmed_anchor};
 use super::rpc::{
-    AppendRequest, AppendResponse, CommittedLogSlice, HeartbeatOutcome, LogRecord,
-    ReadIndexRequest, ReadIndexResponse, validate_append_request,
+    CommittedLogSlice, HeartbeatOutcome, LogRecord, ReadIndexRequest, ReadIndexResponse,
 };
 use super::transport::dispatch_replica_rpc;
 
+mod append;
 pub(super) mod archive_slice;
 mod commit_proof;
 pub use commit_proof::ArchiveCommitProof;
@@ -39,6 +39,7 @@ pub(super) use reclaimed_checkpoint::ReclaimedCheckpoint;
 pub(crate) use reclaimed_checkpoint::ReclaimedStartupCommit;
 mod reclaimed_owner;
 pub(super) use reclaimed_owner::ReclaimedOwnerStartup;
+mod replay_overlap;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
@@ -282,141 +283,6 @@ impl ReplicaState {
         let point = guard.point_at(index)?;
         guard.commit_index = guard.commit_index.max(index);
         Some(point)
-    }
-
-    /// Durably appends `entries` locally as the partition owner (matching `partition_id`,
-    /// `prev`, and fencing `epoch`).
-    pub async fn append_as_owner<L: LogDevice>(
-        &self,
-        log: &L,
-        partition_id: &str,
-        epoch: Epoch,
-        prev: LogPoint,
-        entries: &[LogEntry],
-    ) -> Result<LogPoint, ReplError> {
-        self.append_as_owner_with_target(log, partition_id, epoch, prev, entries, None)
-            .await
-    }
-
-    pub(crate) async fn append_as_owner_with_target<L: LogDevice>(
-        &self,
-        log: &L,
-        partition_id: &str,
-        epoch: Epoch,
-        prev: LogPoint,
-        entries: &[LogEntry],
-        catchup_target: Option<LogPoint>,
-    ) -> Result<LogPoint, ReplError> {
-        let req = AppendRequest {
-            partition_id: partition_id.to_owned(),
-            epoch,
-            prev,
-            entries: entries.to_vec(),
-            leader_commit: self.commit_index().await,
-            catchup_target,
-        };
-        self.append_locally(log, &req, None).await
-    }
-
-    pub(super) async fn append_locally<L: LogDevice>(
-        &self,
-        log: &L,
-        req: &AppendRequest,
-        recovery_generation: Option<u64>,
-    ) -> Result<LogPoint, ReplError> {
-        match self
-            .handle_append_with_generation(log, req, recovery_generation)
-            .await?
-        {
-            AppendResponse::Accepted { .. } => {
-                Ok(req.entries.last().map_or(req.prev, |entry| LogPoint {
-                    position: entry.position,
-                    epoch: entry.epoch,
-                }))
-            }
-            AppendResponse::Fenced { promised_epoch } => Err(ReplError::Fenced { promised_epoch }),
-            AppendResponse::LogMismatch { last_point, .. } => Err(ReplError::LogMismatch {
-                prev: req.prev,
-                replica_last: last_point,
-            }),
-        }
-    }
-
-    /// Processes an incoming [`AppendRequest`]: enforces `A1` fencing, `A2` prev-matching,
-    /// duplicate-safe conflict truncation, `I4` same-epoch conflict rejection, durable
-    /// `log.append`, and `commit_index` advancement.
-    pub async fn handle_append<L: LogDevice>(
-        &self,
-        log: &L,
-        req: &AppendRequest,
-    ) -> Result<AppendResponse, ReplError> {
-        self.handle_append_with_generation(log, req, None).await
-    }
-
-    async fn handle_append_with_generation<L: LogDevice>(
-        &self,
-        log: &L,
-        req: &AppendRequest,
-        recovery_generation: Option<u64>,
-    ) -> Result<AppendResponse, ReplError> {
-        validate_append_request(req)?;
-        self.check_partition_id(&req.partition_id)?;
-        let mut guard = self.inner.lock().await;
-        resync_from_log_inner(log, &mut guard).await?;
-        Self::append_locked(log, &mut guard, req, recovery_generation).await
-    }
-
-    async fn append_locked<L: LogDevice>(
-        log: &L,
-        guard: &mut ReplicaInner,
-        req: &AppendRequest,
-        recovery_generation: Option<u64>,
-    ) -> Result<AppendResponse, ReplError> {
-        if let Err(promised_epoch) = ensure_promised_epoch(log, guard, req.epoch).await? {
-            return Ok(AppendResponse::Fenced { promised_epoch });
-        }
-
-        if !guard.matches_prev(req.prev) {
-            return Ok(AppendResponse::LogMismatch {
-                promised_epoch: guard.promised_epoch(),
-                last_point: guard.last_point(),
-                conflict_position: guard.conflict_hint(req.prev),
-            });
-        }
-
-        let first_diff = req.entries.iter().position(|incoming| {
-            guard
-                .entries
-                .get(&incoming.position)
-                .is_none_or(|existing| {
-                    existing.epoch != incoming.epoch || existing.payload != incoming.payload
-                })
-        });
-
-        if let Some(idx) = first_diff
-            && let Err(promised_epoch) =
-                apply_append_entries(log, guard, req, &req.entries[idx..], recovery_generation)
-                    .await?
-        {
-            return Ok(AppendResponse::Fenced { promised_epoch });
-        }
-
-        let max_verified = req
-            .entries
-            .last()
-            .map_or(req.prev.position, |entry| entry.position);
-        let new_commit = req
-            .leader_commit
-            .min(max_verified)
-            .min(guard.last_point().position);
-        if new_commit > guard.commit_index {
-            guard.commit_index = new_commit;
-        }
-
-        Ok(AppendResponse::Accepted {
-            promised_epoch: guard.promised_epoch(),
-            durable_position: max_verified,
-        })
     }
 
     /// Processes an incoming [`ReadIndexRequest`] confirming the caller's epoch is unfenced (`A1`, `I5`).

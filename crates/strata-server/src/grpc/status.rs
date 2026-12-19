@@ -197,6 +197,7 @@ pub fn map_repl_error(err: &ReplError) -> Status {
         ReplError::Store(store_err) => map_store_error(store_err),
         ReplError::LogMismatch { .. }
         | ReplError::MissingLogDevice
+        | ReplError::ReplayEntryMismatch(_)
         | ReplError::Log(_)
         | ReplError::A5Gap { .. }
         | ReplError::Codec(_) => {
