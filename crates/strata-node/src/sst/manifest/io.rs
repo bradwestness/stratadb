@@ -1,0 +1,323 @@
+//! Bounded metadata I/O and exact recovery of uncertain object-store writes.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+
+use bytes::Bytes;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use strata_substrate::{Object, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
+
+use crate::coord::error::MAX_COORD_JSON_BYTES;
+use crate::repl::crc32c;
+
+use super::attempts::{
+    PublicationAttempt, PublicationAttempts, prevents_confirmation, prevents_readback,
+};
+use super::{CurrentManifest, MAX_MANIFEST_BYTES, ManifestError, ManifestScope, SstManifest};
+
+// Legacy pointers can use the full coordination limit. Leave room above their
+// extension payload for all known fields at their maximum serialized widths.
+const MAX_CURRENT_BYTES: usize = MAX_COORD_JSON_BYTES + 512;
+const CURRENT_FIELDS: &[&str] = &[
+    "generation",
+    "partition_id",
+    "manifest_version",
+    "writer_epoch",
+    "applied_position",
+    "updated_at_ms",
+    "reserved_through",
+    "manifest_crc32c",
+    "write_nonce",
+];
+
+pub(super) struct ObservedCurrent {
+    pub(super) value: CurrentManifest,
+    pub(super) token: VersionToken,
+    bytes: Bytes,
+}
+
+impl ObservedCurrent {
+    fn new(value: CurrentManifest, token: VersionToken, bytes: Bytes) -> Self {
+        Self {
+            value,
+            token,
+            bytes,
+        }
+    }
+}
+
+pub(super) async fn read_current(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+) -> Result<Option<ObservedCurrent>, ManifestError> {
+    let object = match read_bytes(store, path, MAX_CURRENT_BYTES).await {
+        Ok(found) => found,
+        Err(ManifestError::Store(StoreError::NotFound(_))) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    decode_current(object).map(Some)
+}
+
+fn decode_current(object: Object) -> Result<ObservedCurrent, ManifestError> {
+    let value: CurrentManifest = serde_json::from_slice(&object.bytes)?;
+    value.validate()?;
+    if object.bytes.len() > MAX_COORD_JSON_BYTES {
+        encode_json(&current_extensions(&object.bytes)?, MAX_COORD_JSON_BYTES)?;
+    }
+    Ok(ObservedCurrent::new(value, object.token, object.bytes))
+}
+
+async fn read_bytes(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+    limit: usize,
+) -> Result<Object, ManifestError> {
+    let object = store.get(path, Some(0..(limit as u64 + 1))).await?;
+    if object.bytes.len() > limit {
+        return Err(ManifestError::TooLarge(limit));
+    }
+    Ok(object)
+}
+
+pub(super) async fn read_visible_manifest(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    path: &ObjectPath,
+    current: &CurrentManifest,
+) -> Result<(Bytes, SstManifest), ManifestError> {
+    let object = read_bytes(store, path, MAX_MANIFEST_BYTES).await?;
+    if current.manifest_crc32c != Some(crc32c(&object.bytes)) {
+        return Err(ManifestError::Checksum(path.clone()));
+    }
+    let manifest: SstManifest = serde_json::from_slice(&object.bytes)?;
+    manifest.validate(scope)?;
+    if manifest.manifest_version.get() != current.manifest_version
+        || manifest.writer_epoch > current.writer_epoch
+        || manifest.applied_position != current.applied_position
+    {
+        return Err(ManifestError::Invalid(
+            "current pointer does not match its manifest",
+        ));
+    }
+    Ok((object.bytes, manifest))
+}
+
+pub(super) async fn create_manifest(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+    bytes: &Bytes,
+) -> Result<(), ManifestError> {
+    let ambiguous = match store.put(path, bytes.clone(), PutMode::Create).await {
+        Ok(_) => return Ok(()),
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => false,
+        Err(StoreError::Indeterminate(_)) => true,
+        Err(err) => return Err(err.into()),
+    };
+    match store
+        .get(path, Some(0..(MAX_MANIFEST_BYTES as u64 + 1)))
+        .await
+    {
+        Ok(object) if object.bytes == *bytes => Ok(()),
+        Ok(_) => Err(ManifestError::ImmutableConflict(path.clone())),
+        Err(err) if ambiguous && prevents_readback(&err) => {
+            Err(ManifestError::Ambiguous(path.clone()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) async fn update_current(
+    store: &impl ObjectStore,
+    path: &ObjectPath,
+    base: Option<&ObservedCurrent>,
+    next: CurrentManifest,
+) -> Result<ObservedCurrent, ManifestError> {
+    let bytes = encode_current(base, &next)?;
+    let mode = base.map_or(PutMode::Create, |base| PutMode::Update(base.token.clone()));
+    let conditional_rejection = match store.put(path, bytes.clone(), mode).await {
+        Ok(stored) => return Ok(ObservedCurrent::new(next, stored.token, bytes)),
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => true,
+        Err(StoreError::Indeterminate(_)) => false,
+        Err(err) => return Err(err.into()),
+    };
+    let observed = read_bytes(store, path, MAX_CURRENT_BYTES).await;
+    match observed {
+        Ok(object) if object.bytes == bytes => Ok(ObservedCurrent::new(next, object.token, bytes)),
+        Ok(_) | Err(ManifestError::TooLarge(_) | ManifestError::Store(StoreError::NotFound(_)))
+            if conditional_rejection =>
+        {
+            Err(ManifestError::Conflict)
+        }
+        _ => Err(ManifestError::Ambiguous(path.clone())),
+    }
+}
+
+pub(super) struct Publication<'a> {
+    pub(super) manifest: &'a SstManifest,
+    scope: &'a ManifestScope,
+    pub(super) path: ObjectPath,
+    pub(super) bytes: Bytes,
+    pub(super) checksum: u32,
+}
+
+impl<'a> Publication<'a> {
+    pub(super) fn new(
+        manifest: &'a SstManifest,
+        scope: &'a ManifestScope,
+    ) -> Result<Self, ManifestError> {
+        let path = scope.manifest_path(manifest.manifest_version)?;
+        let bytes = encode_json(manifest, MAX_MANIFEST_BYTES)?;
+        let checksum = crc32c(&bytes);
+        Ok(Self {
+            manifest,
+            scope,
+            path,
+            bytes,
+            checksum,
+        })
+    }
+
+    pub(super) async fn commit(
+        &self,
+        store: &impl ObjectStore,
+        current_path: &ObjectPath,
+        base: &ObservedCurrent,
+        next: CurrentManifest,
+        mut attempt: PublicationAttempt<'_>,
+    ) -> Result<CurrentManifest, ManifestError> {
+        let bytes = encode_current(Some(base), &next)?;
+        attempt.submitted();
+        let result = store
+            .put(current_path, bytes, PutMode::Update(base.token.clone()))
+            .await;
+        // A provider retry can return a precondition failure after applying the write.
+        match result {
+            Ok(_) => {
+                attempt.finish().confirm(&self.bytes, &next, &self.path)?;
+                Ok(next)
+            }
+            Err(
+                StoreError::Indeterminate(_)
+                | StoreError::AlreadyExists(_)
+                | StoreError::Precondition(_),
+            ) => {
+                self.recover(store, current_path, base, attempt.finish())
+                    .await
+            }
+            Err(error) => {
+                attempt.reject();
+                Err(error.into())
+            }
+        }
+    }
+
+    pub(super) async fn confirm_visible(
+        &self,
+        store: &impl ObjectStore,
+        current: &CurrentManifest,
+        attempts: &PublicationAttempts,
+    ) -> Result<(), ManifestError> {
+        let (bytes, _) = read_visible_manifest(store, self.scope, &self.path, current).await?;
+        if bytes != self.bytes {
+            return Err(ManifestError::ImmutableConflict(self.path.clone()));
+        }
+        attempts.confirm(&self.bytes, current, &self.path)
+    }
+
+    async fn recover(
+        &self,
+        store: &impl ObjectStore,
+        current_path: &ObjectPath,
+        base: &ObservedCurrent,
+        attempts: &PublicationAttempts,
+    ) -> Result<CurrentManifest, ManifestError> {
+        let version = self.manifest.manifest_version.get();
+        let observed = match read_current(store, current_path).await {
+            Ok(observed) => observed,
+            Err(error) if prevents_confirmation(&error) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(current) = observed {
+            if !self.matches_scope(&current.value) {
+                return Err(ManifestError::Invalid("current pointer scope mismatch"));
+            }
+            if current.value.manifest_version == version {
+                self.confirm_visible(store, &current.value, attempts)
+                    .await?;
+                return Ok(current.value);
+            }
+            if current.value.manifest_version < version && current.token != base.token {
+                attempts.rule_out();
+            }
+        }
+        // This CAS was submitted, so only a ruled-out reservation can lack
+        // both a receipt and a possible commit.
+        attempts
+            .without_readback(&self.bytes, &self.path, current_path)?
+            .ok_or(ManifestError::Conflict)
+    }
+
+    fn matches_scope(&self, current: &CurrentManifest) -> bool {
+        current.generation == self.manifest.generation
+            && current.partition_id == self.manifest.partition_id
+    }
+}
+
+fn current_extensions(bytes: &[u8]) -> Result<BTreeMap<String, &RawValue>, ManifestError> {
+    // Retain extension values without interpreting their JSON or rounding numbers.
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_slice(bytes)?;
+    fields.retain(|name, _| !CURRENT_FIELDS.contains(&name.as_str()));
+    Ok(fields)
+}
+
+fn encode_current(
+    base: Option<&ObservedCurrent>,
+    next: &CurrentManifest,
+) -> Result<Bytes, ManifestError> {
+    next.validate()?;
+    let bytes = encode_json(next, MAX_COORD_JSON_BYTES)?;
+    let Some(base) = base else {
+        return Ok(bytes);
+    };
+    let mut fields = current_extensions(&base.bytes)?;
+    fields.extend(serde_json::from_slice::<BTreeMap<String, &RawValue>>(
+        &bytes,
+    )?);
+    encode_json(&fields, MAX_CURRENT_BYTES)
+}
+
+pub(super) fn encode_json(value: &impl Serialize, limit: usize) -> Result<Bytes, ManifestError> {
+    let mut buffer = BoundedBuffer {
+        bytes: Vec::new(),
+        limit,
+        overflow: false,
+    };
+    let result = serde_json::to_writer(&mut buffer, value);
+    if buffer.overflow {
+        return Err(ManifestError::TooLarge(limit));
+    }
+    result?;
+    Ok(Bytes::from(buffer.bytes))
+}
+
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflow: bool,
+}
+
+impl Write for BoundedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.overflow = true;
+            return Err(io::Error::other("base-store JSON exceeds its size limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

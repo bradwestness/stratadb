@@ -1,0 +1,138 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct FaultedStore {
+    inner: MemoryObjectStore,
+    pub(super) fail_current_read: AtomicBool,
+    pub(super) fail_manifest_read: AtomicBool,
+    pub(super) corrupt_manifest_read: AtomicBool,
+    pub(super) hold_current_write: AtomicBool,
+    pub(super) hold_current_reply: AtomicBool,
+    pub(super) reject_current_write: AtomicBool,
+    pub(super) retry_current_write: AtomicBool,
+    pub(super) lose_current_reply: AtomicBool,
+    pub(super) lose_manifest_reply: AtomicBool,
+    pub(super) hold_manifest_write: AtomicBool,
+    pub(super) manifest_paused: Notify,
+    pub(super) continue_manifest: Notify,
+    pub(super) current_paused: Notify,
+    pub(super) continue_current: Notify,
+}
+
+impl FaultedStore {
+    async fn write_manifest(
+        &self,
+        path: &ObjectPath,
+        bytes: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        let lose_reply = self.lose_manifest_reply.swap(false, Ordering::AcqRel);
+        if self.hold_manifest_write.swap(false, Ordering::AcqRel) {
+            self.manifest_paused.notify_one();
+            self.continue_manifest.notified().await;
+        }
+        let result = self.inner.put(path, bytes, mode).await;
+        if lose_reply {
+            return Err(StoreError::Indeterminate(
+                "simulated dropped immutable manifest response".into(),
+            ));
+        }
+        result
+    }
+
+    async fn write_current(
+        &self,
+        path: &ObjectPath,
+        bytes: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        if self.hold_current_write.swap(false, Ordering::AcqRel) {
+            self.pause_current().await;
+        }
+        if self.reject_current_write.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "simulated current pointer outage".into(),
+            ));
+        }
+        let retry = self.retry_current_write.swap(false, Ordering::AcqRel);
+        let lose_reply = self.lose_current_reply.swap(false, Ordering::AcqRel);
+        let receipt = self.inner.put(path, bytes.clone(), mode.clone()).await?;
+        if self.hold_current_reply.swap(false, Ordering::AcqRel) {
+            self.pause_current().await;
+        }
+        if retry {
+            return self.inner.put(path, bytes, mode).await;
+        }
+        if lose_reply {
+            return Err(StoreError::Indeterminate(
+                "simulated dropped current pointer response".into(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    async fn pause_current(&self) {
+        self.current_paused.notify_one();
+        self.continue_current.notified().await;
+    }
+}
+
+impl ObjectStore for FaultedStore {
+    fn redundancy(&self) -> Redundancy {
+        self.inner.redundancy()
+    }
+
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        let name = path.as_str();
+        let fail = if name.ends_with("/manifests/current") {
+            self.fail_current_read.swap(false, Ordering::AcqRel)
+        } else if name.contains("/manifests/m-") {
+            if self.corrupt_manifest_read.swap(false, Ordering::AcqRel) {
+                return Err(StoreError::Corrupt {
+                    path: path.clone(),
+                    reason: "simulated corrupt immutable manifest".into(),
+                });
+            }
+            self.fail_manifest_read.swap(false, Ordering::AcqRel)
+        } else {
+            false
+        };
+        if fail {
+            return Err(StoreError::Unavailable(
+                "simulated metadata read outage".into(),
+            ));
+        }
+        self.inner.get(path, range).await
+    }
+
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(path).await
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        bytes: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        if path.as_str().ends_with("/manifests/current") {
+            return self.write_current(path, bytes, mode).await;
+        }
+        if path.as_str().contains("/manifests/m-") {
+            return self.write_manifest(path, bytes, mode).await;
+        }
+        self.inner.put(path, bytes, mode).await
+    }
+
+    async fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list(prefix, after).await
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.inner.delete(path).await
+    }
+}

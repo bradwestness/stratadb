@@ -5,6 +5,7 @@ mod bloom;
 mod builder;
 mod footer;
 mod index;
+pub mod manifest;
 mod reader;
 mod record;
 mod wire;

@@ -299,14 +299,23 @@ Immutable sorted runs flushed from memtables (every `5 min` or `64 MiB`) and com
 - **Current pointer path:** `gen-{g}/partitions/{partition_id}/manifests/current` (CAS-updated JSON):
   ```json
   {
+    "generation": 1,
+    "partition_id": "0000000000000001",
     "manifest_version": 12,
     "writer_epoch": 7,
     "applied_position": 48200,
-    "updated_at_ms": 1793664001234
+    "updated_at_ms": 1793664001234,
+    "reserved_through": 12,
+    "write_nonce": 9337,
+    "manifest_crc32c": 3653066748
   }
   ```
-- **Manifest fence:** After committing its epoch-start barrier, a new owner unconditionally rewrites `current` (via CAS against the observed token) stamped with its new `writer_epoch` so any deposed owner's in-flight flush fails its CAS cleanly.
-- **Manifest contents:** `manifest_version`, `partition_id`, `writer_epoch`, `applied_position`, `applied_hlc_us`, `levels: [[SstRef]]` where each `SstRef` holds `file_id`, `path`, `size_bytes`, `min_key`, `max_key`, `key_count`, `min_expires_at_us`, and `source_partition_id` (for zero-copy split children referencing parent SSTs).
+- **Manifest fence:** After activating its epoch-start barrier, a new owner CASes `current` against the observed token with its new `writer_epoch`. Once the fence commits, a deposed owner's in-flight flush fails its CAS. Fencing, reservation, and publication require a nonzero `owner_node_epoch` on the active head that matches the local boot and passes the liveness supersession check. A legacy unstamped head must activate a stamped successor epoch before granting publication authority.
+- **Reservation and publication:** The empty base uses version and position zero. Before creating an immutable manifest, the writer reserves the next version by incrementing `reserved_through` with an exact-token CAS. The reservation preserves the visible version and applied position. The writer checks the activated owner and its epoch, creates the reserved manifest, and publishes it by CAS against the reservation token. A new fence preserves the reservation high-water mark. An unreachable manifest can leave a gap in version numbers. Each CAS advances `updated_at_ms` and records a write nonce. A nonempty pointer records the CRC32C of the immutable manifest bytes.
+- **Write receipts:** On `Indeterminate`, `Precondition`, or `AlreadyExists`, fence and reservation receipts require an exact pointer match on bounded readback. Publication readback and retries can confirm a still-visible version after a reservation or fence rewrites the pointer. Confirmation validates the stored manifest and its checksum and checks the pointer's scope, version, applied position, and epoch before comparing the stored bytes with the requested bytes. The first successful publication CAS or confirmed readback records a receipt in memory for the lifetime of the reservation. Any later confirmation must match the exact bytes in that receipt. When a newer version is visible or readback is unavailable, retries and recovery return the recorded pointer snapshot for those bytes. This includes unavailable readback after an indeterminate immutable create. A different payload conflicts with the receipt. Observed corruption remains an error even when a receipt exists.
+- **Unknown publication outcomes:** Only an activated owner with the reservation token can write a new publication. Loss of authority while the token still matches leaves a pending publication ambiguous. A changed token and a lower visible version rule out the publication. Without a receipt, a newer visible version leaves a possible commit ambiguous because version gaps are allowed, and an unavailable readback preserves that ambiguity. If no pointer CAS could have committed, an indeterminate immutable create with unavailable readback reports ambiguity at the manifest path. A definite rejection resolves only its own CAS attempt.
+- **Pointer size and extensions:** Unknown fields may occupy up to 256 KiB when compactly encoded as a standalone JSON object with their raw values retained. The entire pointer is limited to 256 KiB plus 512 bytes, leaving room for all defined fields at their maximum widths. Rewrites retain extensions from pointers accepted under the original 256 KiB limit, including when the rewritten record needs the extra space. Readers with the original limit reject pointers larger than 256 KiB.
+- **Manifest contents:** `generation`, `manifest_version`, `partition_id`, `writer_epoch`, `applied_position`, `applied_hlc_us`, and `levels: [[SstRef]]`. Each `SstRef` holds `file_id`, `path`, `size_bytes`, `min_key`, `max_key`, `key_count`, optional `min_expires_at_us`, and `source_partition_id`. Key bounds are inclusive and serialized as lowercase hexadecimal. Publication and load require all references to use the manifest partition's canonical SST path. Inherited tables from parent partitions require durable split lineage validation. Level zero is newest first. Higher levels have sorted, nonoverlapping ranges.
 
 ---
 

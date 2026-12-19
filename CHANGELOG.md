@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Base-store metadata supports immutable, checksummed manifest references and epoch-fenced publication. Conditional version reservations keep a failed fold's unreachable manifest from blocking later publications.
 - Version-one `STST` SSTables encode ordered documents and tombstones in independently checksummed zstd blocks. A checked index and Bloom filter support point lookups without decoding other blocks. The codec preserves the full epoch and position of each document version.
 - Deterministic simulations verify shared A5 archive completeness (`I2`) across two owner failures with complete journal loss. Each replacement reads every acknowledged entry byte for byte from the shared archive after the legacy bootstrap copy is removed.
 - `network.shared_only_a5` enables the protected shared archive cutover on full-profile servers. The first degraded activation stages its barrier and verifies the prefix before publishing the cutover and serving writes. The server hands the uploader to the live owner and uses it for later degraded acknowledgements. The setting also covers a quorum owner's first shrink.

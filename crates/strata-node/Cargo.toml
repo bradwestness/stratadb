@@ -11,7 +11,7 @@ bytes.workspace = true
 chrono.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 strata-keys.workspace = true
 strata-substrate.workspace = true
