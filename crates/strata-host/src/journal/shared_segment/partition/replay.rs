@@ -12,8 +12,13 @@ pub(super) fn recover(
     journal: &mut NodeJournal,
     partition_id: u64,
 ) -> Result<JournalState, LogError> {
+    let saved = journal.load_replay_base(partition_id)?;
+    let base = saved.map_or_else(LogPoint::default, |saved| saved.point);
     let mut state = JournalState {
         meta: journal.load_replica_meta(partition_id)?,
+        base,
+        last_position: base.position,
+        checkpoint: saved.and_then(|saved| saved.checkpoint),
         ..JournalState::default()
     };
     if state.meta.is_some() {
@@ -21,6 +26,10 @@ pub(super) fn recover(
         replay_confirmed(&mut state, |visit| {
             journal.visit_partition(partition_id, visit)
         })?;
+    } else if saved.is_some() {
+        return Err(LogError::Corrupt(format!(
+            "missing replica promise for trimmed shared journal partition {partition_id}"
+        )));
     } else if journal.has_partition_binding(partition_id)? {
         journal.visit_partition(partition_id, |record| {
             require_bootstrap_reset(partition_id, &record)

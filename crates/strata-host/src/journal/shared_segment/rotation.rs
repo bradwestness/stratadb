@@ -13,12 +13,12 @@ use crate::journal::segment_names::{active_name, confirmed_end_name};
 
 use super::active::find_active_sequence;
 use super::active_scan::ActiveRecords;
-use super::bases::BaseStore;
+use super::bases::{BaseStore, Coverage};
 use super::confirmed_end::ConfirmedEnd;
 use super::directory::{LockedDirectory, same_file_version};
 use super::header::{HEADER_BYTES, read_active_header};
 use super::staging::Staging;
-use super::writer::write_locked;
+use super::writer::{SealedTarget, write_locked};
 use super::{SealedSegment, SealedWriteError, open_segment_file, segment_path, visit_extent};
 
 mod split;
@@ -45,8 +45,59 @@ pub fn seal_active_segment(
     max_record_bytes: u64,
 ) -> Result<(), LogError> {
     let journal = LockedDirectory::open(dir.as_ref())?;
-    let bases = BaseStore::open(&journal)?;
-    seal_locked(&journal, &bases, sequence, max_record_bytes, sync_dir)
+    let mut bases = BaseStore::open(&journal)?;
+    seal_locked(&journal, &mut bases, sequence, max_record_bytes, sync_dir)
+}
+
+pub(super) fn require_standalone_restore(
+    journal: &LockedDirectory,
+    bases: &BaseStore,
+    sequence: NonZeroU64,
+) -> Result<(), LogError> {
+    bases.require_restore_sequence(journal, sequence)?;
+    let Some(covered) = bases.load(journal)? else {
+        return Ok(());
+    };
+    let Coverage::Committed { suffix_through } = covered.coverage else {
+        return Ok(());
+    };
+    // Filling an already required sequence can repair an incomplete restore.
+    if sequence <= suffix_through {
+        return Ok(());
+    }
+    if let Some(active) = find_active_sequence(journal)?.filter(|id| *id < sequence) {
+        return Err(LogError::Io(format!(
+            "finish rotation of shared journal sequence {active} before extending the sealed suffix"
+        )));
+    }
+    let mut sealed = journal.shared_sequences(covered.trim_boundary())?;
+    sealed.truncate(sealed.partition_point(|id| *id <= sequence));
+    covered.validate_sealed_with(&mut sealed, sequence)
+}
+
+pub(super) fn restore_end(
+    journal: &LockedDirectory,
+    bases: &BaseStore,
+    sequence: NonZeroU64,
+    marker: &ConfirmedEnd,
+) -> Result<Option<u64>, LogError> {
+    if inspect(&journal.path().join(active_name(sequence)))?.is_some() {
+        return Err(LogError::Io(format!(
+            "shared journal sequence {sequence} already has an active file"
+        )));
+    }
+    let end = marker.read()?;
+    if end.is_some()
+        && !bases.load(journal)?.is_some_and(|table| {
+            matches!(table.coverage, Coverage::Committed { suffix_through }
+                if sequence > table.table.sealed_through() && sequence <= suffix_through)
+        })
+    {
+        return Err(LogError::Io(format!(
+            "shared journal sequence {sequence} already has a confirmed-end marker"
+        )));
+    }
+    Ok(end)
 }
 
 pub(super) fn require_sealed_recovery(
@@ -67,13 +118,14 @@ pub(super) fn require_sealed_recovery(
 
 pub(super) fn seal_locked(
     journal: &LockedDirectory,
-    bases: &BaseStore,
+    bases: &mut BaseStore,
     sequence: NonZeroU64,
     max_record_bytes: u64,
     sync_source: impl FnOnce(&Path) -> Result<(), LogError>,
 ) -> Result<(), LogError> {
     require_no_split(journal.path())?;
-    journal.require_shared_segments()?;
+    bases.require_restore_sequence(journal, sequence)?;
+    let cut = bases.trim_boundary(journal)?;
     let sealed_path = segment_path(journal.path(), sequence);
     let published = inspect(&sealed_path)?.is_some();
     require_rotation_sequence(journal, bases, sequence, published)?;
@@ -81,6 +133,7 @@ pub(super) fn seal_locked(
     let marker = ConfirmedEnd::new(journal.path(), sequence);
     let end = marker.read()?;
     let mut source = ActiveSource::prepare(journal, sequence, end)?;
+    validate_rotation_layout(journal, bases, source.as_ref().map(|_| sequence))?;
     if !published {
         let source = source
             .as_mut()
@@ -88,14 +141,34 @@ pub(super) fn seal_locked(
         source.confirm(journal, &marker, sync_source)?;
         source.publish(
             journal,
-            sequence,
+            SealedTarget { sequence, cut },
             RECORD_START..source.end,
             max_record_bytes,
             &marker,
         )?;
     }
     let sealed = SealedCopy::open(sealed_path, sequence, end, max_record_bytes)?;
-    retire(journal, sealed, source, &marker, sequence, end)
+    retire(journal, bases, sealed, source, &marker, sequence, end)
+}
+
+fn validate_rotation_layout(
+    journal: &LockedDirectory,
+    bases: &BaseStore,
+    replacement: Option<NonZeroU64>,
+) -> Result<(), LogError> {
+    let Some(covered) = bases
+        .load(journal)?
+        .filter(|table| table.trim_boundary().is_some())
+    else {
+        return journal.require_shared_segments(None);
+    };
+    let mut sealed = journal.shared_sequences(covered.trim_boundary())?;
+    if let Some(sequence) = replacement {
+        covered.validate_sealed_with(&mut sealed, sequence)?;
+    } else {
+        covered.validate_layout(&sealed)?;
+    }
+    covered.validate_suffix(journal, &sealed, find_active_sequence(journal)?)
 }
 
 fn require_rotation_sequence(
@@ -183,7 +256,7 @@ impl ActiveSource {
     fn publish(
         &mut self,
         journal: &LockedDirectory,
-        sequence: NonZeroU64,
+        target: SealedTarget,
         range: Range<u64>,
         max_record_bytes: u64,
         marker: &ConfirmedEnd,
@@ -195,18 +268,21 @@ impl ActiveSource {
             end,
         } = self;
         require_record_limit(*end, max_record_bytes)?;
+        let record_end = RECORD_START + (range.end - range.start);
         write_locked(
             journal,
-            sequence,
+            target,
             ActiveRecords::range(file, range.start, range.end)?,
             max_record_bytes,
             || {
                 verify_version(path, version)?;
-                verify_marker(marker, Some(*end))
+                verify_marker(marker, Some(*end))?;
+                Ok(Some(record_end))
             },
             sync_dir,
             LockedDirectory::link,
         )
+        .map(|_| ())
         .map_err(|error| match error {
             SealedWriteError::BeforePublication(source)
             | SealedWriteError::Indeterminate { source, .. } => source,
@@ -284,6 +360,7 @@ impl SealedCopy {
 
 fn retire(
     journal: &LockedDirectory,
+    bases: &mut BaseStore,
     mut sealed: SealedCopy,
     mut source: Option<ActiveSource>,
     marker: &ConfirmedEnd,
@@ -294,6 +371,7 @@ fn retire(
         source.compare(&mut sealed.segment.file, RECORD_START..source.end)?;
     }
     sealed.confirm(journal)?;
+    bases.advance_suffix(journal, sequence)?;
     retire_active(journal, source, marker, sequence, end)?;
     sealed.verify_path()?;
     journal.verify_path()
@@ -311,11 +389,22 @@ fn retire_active(
         source.retire(journal)?;
     }
     // The active file's removal must be durable before removing its marker.
-    if end.is_some() {
-        let marker_path = journal.path().join(confirmed_end_name(sequence));
-        fs::remove_file(marker_path).map_err(|err| rotation_io(&err))?;
-        sync_dir(journal.path())?;
+    if let Some(end) = end {
+        retire_marker(journal, marker, sequence, end)?;
     }
+    journal.verify_path()
+}
+
+pub(super) fn retire_marker(
+    journal: &LockedDirectory,
+    marker: &ConfirmedEnd,
+    sequence: NonZeroU64,
+    end: u64,
+) -> Result<(), LogError> {
+    verify_marker(marker, Some(end))?;
+    let path = journal.path().join(confirmed_end_name(sequence));
+    fs::remove_file(path).map_err(|err| rotation_io(&err))?;
+    sync_dir(journal.path())?;
     journal.verify_path()
 }
 
@@ -374,7 +463,7 @@ fn inspect(path: &Path) -> Result<Option<Metadata>, LogError> {
     }
 }
 
-fn rotation_mismatch() -> LogError {
+pub(super) fn rotation_mismatch() -> LogError {
     LogError::Corrupt("sealed journal does not match the active confirmed prefix".into())
 }
 

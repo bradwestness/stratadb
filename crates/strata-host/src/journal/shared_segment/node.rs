@@ -1,27 +1,32 @@
 //! Node-wide ownership and sequencing for the shared journal.
 
+mod layout;
+mod reclaim;
+
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io;
+use std::fs::File;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 
 use strata_substrate::{LogError, LogPoint, ReplicaMeta};
 
-use crate::journal::segment_io::sync_dir;
-use crate::journal::segment_names::active_name;
-
-use super::active::{PrepareError, find_active_sequence};
-use super::bases::{BaseStore, CoveredBases, JournalBases, SaveBasesError};
+use super::active::PrepareError;
+use super::bases::{
+    BaseStore, Coverage, CoveredBases, JournalBase, JournalBases, SaveBasesError,
+    confirm_trim_marker,
+};
 use super::directory::LockedDirectory;
 use super::identity::{PartitionIdentity, has_partition_binding, has_published_bindings};
 use super::promises::{PromiseDirectory, PromiseStore};
 use super::provision::Ancestry;
-use super::rotation::{require_no_split, seal_locked};
-use super::staging::Staging;
+use super::rotation::seal_locked;
 use super::trim::plan_oldest;
 use super::{ActiveSegment, SealedSegment, SegmentRecord};
+use crate::journal::segment_io::sync_dir;
+
+use layout::{recover_layout, successor};
+use reclaim::remove_retired_segment;
 
 /// Owns the shared journal directory and orders durable batches across partitions.
 ///
@@ -74,25 +79,34 @@ impl NodeJournal {
 
     fn open_locked(journal: Arc<LockedDirectory>, max_record_bytes: u64) -> Result<Self, LogError> {
         let bound = has_published_bindings(&journal)?;
-        let existing_promises = bound
-            .then(|| PromiseStore::open(&journal, PromiseDirectory::RequireExisting))
-            .transpose()?;
-        let bases = BaseStore::open(&journal)?;
-        let (sealed, sequence) = recover_layout(&journal, bound, &bases)?;
+        let mut bases = BaseStore::open(&journal)?;
+        let covered = bases.load(&journal)?;
+        let cut = covered.and_then(CoveredBases::trim_boundary);
+        let existing_promises = open_required_promises(&journal, bound, covered)?;
+        let (sealed, sequence) = recover_layout(&journal, bound, &mut bases)?;
         let promises = match existing_promises {
             Some(promises) => promises,
             None => PromiseStore::open(&journal, PromiseDirectory::CreateIfMissing)?,
         };
-        let segment =
-            ActiveSegment::open_locked(Arc::clone(&journal), &bases, sequence, max_record_bytes)?;
-        Ok(Self {
+        let segment = ActiveSegment::open_locked(
+            Arc::clone(&journal),
+            &mut bases,
+            sequence,
+            max_record_bytes,
+        )?;
+        let node = Self {
             journal,
             sealed,
             active: Some(CurrentSegment { sequence, segment }),
             bases,
             promises,
             max_record_bytes,
-        })
+        };
+        if let Some(cut) = cut {
+            confirm_trim_marker(&node.journal)?;
+            remove_retired_segment(&node.journal, cut)?;
+        }
+        Ok(node)
     }
 
     fn require_unbound_empty(&mut self, partition_id: u64) -> Result<(), LogError> {
@@ -101,7 +115,10 @@ impl NodeJournal {
             has_records = true;
             Ok(())
         })?;
-        if has_records || self.load_replica_meta(partition_id)?.is_some() {
+        if has_records
+            || self.load_replica_meta(partition_id)?.is_some()
+            || self.load_replay_base(partition_id)?.is_some()
+        {
             return Err(LogError::Corrupt(format!(
                 "shared journal partition {partition_id} has state without a name binding"
             )));
@@ -173,6 +190,22 @@ impl NodeJournal {
         Ok(self.bases.load(&self.journal)?.map(|bases| &bases.table))
     }
 
+    /// Returns the authoritative replay base installed when reclaiming sealed segments.
+    pub fn load_replay_base(&self, partition_id: u64) -> Result<Option<JournalBase>, LogError> {
+        self.check_writable()?;
+        Ok(self
+            .trimmed_bases()?
+            .and_then(|table| table.partitions().get(&partition_id).copied()))
+    }
+
+    fn trimmed_bases(&self) -> Result<Option<&JournalBases>, LogError> {
+        Ok(self
+            .bases
+            .load(&self.journal)?
+            .filter(|bases| bases.trim_boundary().is_some())
+            .map(|bases| &bases.table))
+    }
+
     /// Plans the replay bases for the oldest sealed segment.
     ///
     /// The caller supplies an authoritative point per partition below which
@@ -197,17 +230,23 @@ impl NodeJournal {
             sequence,
             &segment,
             frontiers,
+            self.trimmed_bases()?,
             |partition| self.load_replica_meta(partition),
-            |visit| {
-                for &sequence in &self.sealed[1..] {
-                    SealedSegment::open(self.journal.path(), sequence)?
-                        .visit_records(&mut *visit)?;
-                }
-                self.current()?.segment.visit_records_read_only(visit)
-            },
+            |visit| self.visit_trim_records(1, visit),
         )?;
         self.journal.verify_path()?;
         Ok(plan)
+    }
+
+    fn visit_trim_records(
+        &self,
+        skip_sealed: usize,
+        visit: &mut (impl FnMut(SegmentRecord) -> Result<(), LogError> + ?Sized),
+    ) -> Result<(), LogError> {
+        for &sequence in self.sealed.iter().skip(skip_sealed) {
+            SealedSegment::open(self.journal.path(), sequence)?.visit_records(&mut *visit)?;
+        }
+        self.current()?.segment.visit_records_read_only(visit)
     }
 
     /// Atomically records the partition bases for a sealed prefix.
@@ -230,8 +269,8 @@ impl NodeJournal {
         self.bases.save(
             &self.journal,
             CoveredBases {
-                first_sealed,
                 table,
+                coverage: Coverage::Prepared { first_sealed },
             },
         )?;
         Ok(())
@@ -267,14 +306,14 @@ impl NodeJournal {
         drop(self.active.take());
         seal_locked(
             &self.journal,
-            &self.bases,
+            &mut self.bases,
             sequence,
             self.max_record_bytes,
             sync_dir,
         )?;
         let segment = ActiveSegment::open_locked(
             Arc::clone(&self.journal),
-            &self.bases,
+            &mut self.bases,
             next,
             self.max_record_bytes,
         )?;
@@ -287,105 +326,31 @@ impl NodeJournal {
     }
 }
 
-fn recover_layout(
+fn open_required_promises(
     journal: &LockedDirectory,
     bound: bool,
-    bases: &BaseStore,
-) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
-    require_no_split(journal.path())?;
-    let sealed = journal.shared_sequences()?;
-    validate_sequences(&sealed)?;
-    if let Some(bases) = bases.load(journal)? {
-        bases.validate_layout(&sealed)?;
+    covered: Option<&CoveredBases>,
+) -> Result<Option<PromiseStore>, LogError> {
+    let trimmed = covered.filter(|covered| covered.trim_boundary().is_some());
+    if !bound && trimmed.is_none() {
+        return Ok(None);
     }
-    let active = find_active_sequence(journal)?;
-    if bound && sealed.is_empty() {
-        require_bound_active(journal, active)?;
-    }
-    let sequence = next_active(journal, bases, &sealed, active)?;
-    confirm_sealed_layout(journal, &sealed)?;
-    Ok((sealed, sequence))
-}
-
-fn confirm_sealed_layout(journal: &LockedDirectory, sealed: &[NonZeroU64]) -> Result<(), LogError> {
-    Staging::open(journal.path())?.reconcile(journal)?;
-    for &id in sealed {
-        SealedSegment::recover_locked(journal, id, |_| Ok(()))?;
-    }
-    sync_dir(journal.path())?;
-    journal.verify_path()
-}
-
-fn require_bound_active(
-    journal: &LockedDirectory,
-    active: Option<NonZeroU64>,
-) -> Result<(), LogError> {
-    // A binding follows durable publication of the active file. A marker
-    // alone can occur before the first binding or after a sealed predecessor.
-    if let Some(sequence) = active {
-        match fs::symlink_metadata(journal.path().join(active_name(sequence))) {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(LogError::Io(format!(
-                    "inspect active journal segment in {}: {error}",
-                    journal.original_path().display()
+    let promises = PromiseStore::open(journal, PromiseDirectory::RequireExisting)?;
+    if let Some(covered) = trimmed {
+        for (&partition_id, base) in covered.table.partitions() {
+            let promise = promises.load(journal, partition_id)?;
+            if promise.is_none_or(|promise| promise.promised_epoch < base.point.epoch) {
+                return Err(LogError::Corrupt(format!(
+                    "missing or older replica promise for trimmed partition {partition_id}"
                 )));
             }
         }
     }
-    Err(LogError::Corrupt(format!(
-        "bound shared journal has no segment files in {}",
-        journal.original_path().display()
-    )))
-}
-
-fn validate_sequences(sealed: &[NonZeroU64]) -> Result<(), LogError> {
-    for pair in sealed.windows(2) {
-        if successor(pair[0])? != pair[1] {
-            return Err(LogError::Corrupt(format!(
-                "shared journal sequence gap between {} and {}",
-                pair[0], pair[1]
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn next_active(
-    journal: &LockedDirectory,
-    bases: &BaseStore,
-    sealed: &[NonZeroU64],
-    active: Option<NonZeroU64>,
-) -> Result<NonZeroU64, LogError> {
-    let Some(&last) = sealed.last() else {
-        return Ok(active.unwrap_or(NonZeroU64::MIN));
-    };
-    let next = successor(last)?;
-    match active {
-        Some(current) if current == last => {
-            // The sealed copy was found under this lock. Finish validating it
-            // and retiring the active files regardless of the next active limit.
-            seal_locked(journal, bases, current, u64::MAX, sync_dir)?;
-        }
-        Some(current) if current != next => {
-            return Err(LogError::Corrupt(format!(
-                "active sequence {current} does not follow sealed sequence {last}"
-            )));
-        }
-        _ => {}
-    }
-    Ok(next)
-}
-
-fn successor(sequence: NonZeroU64) -> Result<NonZeroU64, LogError> {
-    sequence
-        .checked_add(1)
-        .ok_or_else(|| LogError::Io("shared journal sequence exhausted".into()))
+    Ok(Some(promises))
 }
 
 fn reopen_required() -> LogError {
-    LogError::Io("reopen node journal after an uncertain rotation".into())
+    LogError::Io("reopen node journal after an uncertain rotation or trim".into())
 }
 
 #[cfg(all(test, target_os = "linux"))]

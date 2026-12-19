@@ -4,6 +4,7 @@
 use std::num::NonZeroU64;
 
 pub(super) const BASES_FILE: &str = "bases.bin";
+pub(super) const TRIM_MARKER_FILE: &str = "trimmed";
 
 pub(super) fn parse_segment_id(name: &str) -> Option<u64> {
     let id = name.strip_prefix("seg-")?.strip_suffix(".log")?;
@@ -25,7 +26,9 @@ pub(super) fn is_partition_binding_name(name: &str) -> bool {
 }
 
 pub(super) fn is_shared_journal_artifact_name(name: &str) -> bool {
-    name == BASES_FILE || parse_active_sequence(name).is_some() || is_partition_binding_name(name)
+    matches!(name, BASES_FILE | TRIM_MARKER_FILE)
+        || parse_active_sequence(name).is_some()
+        || is_partition_binding_name(name)
 }
 
 #[cfg(feature = "shared-journal")]

@@ -87,21 +87,22 @@ impl ActiveSegment {
         max_record_bytes: u64,
     ) -> Result<Self, LogError> {
         let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
-        let bases = BaseStore::open(&journal)?;
-        Self::open_locked(journal, &bases, sequence, max_record_bytes)
+        let mut bases = BaseStore::open(&journal)?;
+        Self::open_locked(journal, &mut bases, sequence, max_record_bytes)
     }
 
     pub(super) fn open_locked(
         journal: Arc<LockedDirectory>,
-        bases: &BaseStore,
+        bases: &mut BaseStore,
         sequence: NonZeroU64,
         limit: u64,
     ) -> Result<Self, LogError> {
         require_no_split(journal.path())?;
         if let Some(covered) = bases.load(&journal)? {
-            covered.validate_layout(&journal.shared_sequences()?)?;
+            let sealed = journal.shared_sequences(covered.trim_boundary())?;
+            covered.validate_active(&journal, &sealed, sequence)?;
         } else {
-            journal.require_shared_segments()?;
+            journal.require_shared_segments(None)?;
         }
         require_current_sequence(&journal, sequence)?;
         bases.require_uncovered_sequence(&journal, sequence)?;
@@ -110,6 +111,7 @@ impl ActiveSegment {
         staging.reconcile(&journal)?;
         let boundary = ConfirmedEnd::new(journal.path(), sequence);
         let contents = open_active_file(&journal, &staging, &path, sequence, &boundary, limit)?;
+        bases.advance_suffix(&journal, sequence)?;
         Ok(Self {
             journal,
             path,

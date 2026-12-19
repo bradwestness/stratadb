@@ -14,8 +14,9 @@ use crate::journal::shared_format::MAX_CHECKED_EXTENTS;
 use super::super::bases::BaseStore;
 use super::{
     ActiveRecords, ActiveSource, ConfirmedEnd, LockedDirectory, RECORD_START, SealedCopy,
-    find_active_sequence, inspect, missing_active, require_record_limit, retire_active,
-    rotation_io, rotation_mismatch, segment_path,
+    SealedTarget, find_active_sequence, inspect, missing_active, require_record_limit,
+    require_standalone_restore, retire_active, rotation_io, rotation_mismatch, segment_path,
+    validate_rotation_layout,
 };
 
 mod intent;
@@ -87,7 +88,23 @@ impl<'a> Split<'a> {
                 "a split requires multiple output sequences".into(),
             ));
         }
-        self.journal.require_shared_segments()?;
+        let mut bases = BaseStore::open(self.journal)?;
+        let cut = bases.trim_boundary(self.journal)?;
+        if cut.is_some() {
+            bases.require_restore_sequence(self.journal, self.first)?;
+        }
+        self.seal_prefix(&bases, cut, &mut after_copy)?;
+        bases.advance_suffix(self.journal, self.last)?;
+        self.finish_intent()
+    }
+
+    fn seal_prefix(
+        &self,
+        bases: &BaseStore,
+        cut: Option<NonZeroU64>,
+        after_copy: &mut impl FnMut(NonZeroU64) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.journal.require_shared_segments(cut)?;
         let end = self.marker.read()?;
         let source = ActiveSource::prepare(self.journal, self.first, end)?;
         let intent = Intent::read(self.journal.path())?;
@@ -96,12 +113,14 @@ impl<'a> Split<'a> {
         }
         self.check_intent(intent, end)?;
         if let Some(mut source) = source {
-            self.copy_prefix(&mut source, intent, &mut after_copy)?;
-            retire_active(self.journal, Some(source), &self.marker, self.first, end)?;
+            self.copy_prefix(&mut source, intent, cut, after_copy)?;
+            if cut.is_some() && intent.is_some() {
+                self.verify_outputs(intent)?;
+            }
+            retire_active(self.journal, Some(source), &self.marker, self.first, end)
         } else {
-            self.resume_cleanup(intent, end)?;
+            self.resume_cleanup(bases, intent, end)
         }
-        self.finish_intent()
     }
 
     fn require_active_sequence(&self) -> Result<(), LogError> {
@@ -132,6 +151,7 @@ impl<'a> Split<'a> {
         &self,
         source: &mut ActiveSource,
         intent: Option<Intent>,
+        cut: Option<NonZeroU64>,
         after_copy: &mut impl FnMut(NonZeroU64) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         require_record_limit(source.end, self.limit)?;
@@ -147,7 +167,7 @@ impl<'a> Split<'a> {
         let mut start = RECORD_START;
         for (id, end) in (self.first.get()..=output_last).zip(ends) {
             let id = NonZeroU64::new(id).ok_or_else(rotation_mismatch)?;
-            self.copy_range(source, id, start..end)?;
+            self.copy_range(source, SealedTarget { sequence: id, cut }, start..end)?;
             after_copy(id)?;
             start = end;
         }
@@ -167,7 +187,11 @@ impl<'a> Split<'a> {
     }
 
     fn begin(&self, output_last: u64, end: u64) -> Result<Intent, LogError> {
-        BaseStore::open(self.journal)?.require_uncovered_sequence(self.journal, self.first)?;
+        let bases = BaseStore::open(self.journal)?;
+        bases.require_uncovered_sequence(self.journal, self.first)?;
+        if bases.trim_boundary(self.journal)?.is_some() {
+            validate_rotation_layout(self.journal, &bases, Some(self.first))?;
+        }
         let mut last = output_last;
         let mut next = None;
         // An occupied sequence inside the reserved range extends it by one.
@@ -229,12 +253,19 @@ impl<'a> Split<'a> {
     fn copy_range(
         &self,
         source: &mut ActiveSource,
-        id: NonZeroU64,
+        target: SealedTarget,
         range: Range<u64>,
     ) -> Result<(), LogError> {
+        let id = target.sequence;
         let path = segment_path(self.journal.path(), id);
         if inspect(&path)?.is_none() {
-            source.publish(self.journal, id, range.clone(), self.limit, &self.marker)?;
+            source.publish(
+                self.journal,
+                target,
+                range.clone(),
+                self.limit,
+                &self.marker,
+            )?;
         }
         let end = RECORD_START + (range.end - range.start);
         let mut sealed = SealedCopy::open(path, id, Some(end), self.limit)?;
@@ -267,13 +298,21 @@ impl<'a> Split<'a> {
         Ok(())
     }
 
-    fn resume_cleanup(&self, intent: Option<Intent>, end: Option<u64>) -> Result<(), LogError> {
+    fn resume_cleanup(
+        &self,
+        bases: &BaseStore,
+        intent: Option<Intent>,
+        end: Option<u64>,
+    ) -> Result<(), LogError> {
         if intent.is_some_and(|intent| intent.next.is_some()) || (intent.is_none() && end.is_some())
         {
             return Err(missing_active(
                 self.first,
                 end.or(intent.map(|intent| intent.end)),
             ));
+        }
+        if intent.is_none() {
+            require_standalone_restore(self.journal, bases, self.last)?;
         }
         self.verify_outputs(intent)?;
         retire_active(self.journal, None, &self.marker, self.first, end)
