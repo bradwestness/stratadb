@@ -116,9 +116,26 @@ impl CloudObjectStore {
     /// Prefer [`CloudObjectStore::from_config`] for cloud backends, which configures a
     /// dedicated zero-retry client for conditional `put` operations while retaining retries
     /// for safe reads and deletes and enabling native shallow pagination.
+    /// Use [`CloudObjectStore::from_gcs_inner`] for GCS clients behind Arrow wrappers
+    /// such as `PrefixStore`.
     #[must_use]
     pub fn from_inner(inner: Arc<dyn ArrowObjectStore>, redundancy: Redundancy) -> Self {
-        Self::with_token_req(Arc::clone(&inner), inner, redundancy, TokenRequirement::Any)
+        let token_req = TokenRequirement::for_wrapped_store(inner.as_ref());
+        Self::with_token_req(Arc::clone(&inner), inner, redundancy, token_req)
+    }
+
+    /// Wraps an already-constructed GCS store, including a decorated Arrow client.
+    ///
+    /// Conditional updates require a positive GCS generation. The supplied store
+    /// determines the retry behavior, as with [`Self::from_inner`].
+    #[must_use]
+    pub fn from_gcs_inner(inner: Arc<dyn ArrowObjectStore>, redundancy: Redundancy) -> Self {
+        Self::with_token_req(
+            Arc::clone(&inner),
+            inner,
+            redundancy,
+            TokenRequirement::Version,
+        )
     }
 
     pub(crate) fn with_token_req(
@@ -282,7 +299,12 @@ impl ObjectStore for CloudObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        self.write(path, body, mode, |_| {}).await
+        // Some GCS-compatible endpoints omit the generation on upload. The
+        // receipt can acknowledge the write even if it cannot authorize an update.
+        let receipt_requirement =
+            (self.token_req != TokenRequirement::Version).then_some(self.token_req);
+        self.write(path, body, mode, receipt_requirement, |_| {})
+            .await
     }
 
     #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]

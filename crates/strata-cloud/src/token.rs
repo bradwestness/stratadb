@@ -17,6 +17,17 @@ pub(crate) enum TokenRequirement {
 }
 
 impl TokenRequirement {
+    pub(super) fn for_wrapped_store(store: &dyn object_store::ObjectStore) -> Self {
+        // Arrow's erased ObjectStore has no downcast or provider identifier.
+        // Its GoogleCloudStorage implementation displays as GoogleCloudStorage(bucket).
+        let name = store.to_string();
+        if name.starts_with("GoogleCloudStorage(") && name.ends_with(')') {
+            Self::Version
+        } else {
+            Self::Any
+        }
+    }
+
     pub(super) fn validate(self, tag: &str, version: &str) -> Result<(), StoreError> {
         let message = match self {
             Self::Any if tag.is_empty() && version.is_empty() => {
@@ -28,10 +39,19 @@ impl TokenRequirement {
             Self::Version if version.is_empty() => {
                 "version token missing required generation/version for conditional update"
             }
+            // GCS reserves generation-match zero for writes that require an absent object.
+            Self::Version if !is_gcs_generation(version) => {
+                "GCS generation must be a positive decimal 64-bit integer"
+            }
             _ => return Ok(()),
         };
         Err(StoreError::Invalid(message.to_owned()))
     }
+}
+
+fn is_gcs_generation(version: &str) -> bool {
+    version.bytes().all(|byte| byte.is_ascii_digit())
+        && version.parse::<i64>().is_ok_and(|value| value > 0)
 }
 
 /// Encodes `(e_tag, version)` using a length-prefixed framing (`{e_tag_bytes}:{e_tag}:{version}`)
@@ -84,6 +104,7 @@ mod tests {
         let cases = [
             (Some("\"abc|def\"".to_owned()), None),
             (Some("\"a:b|c:é\"".to_owned()), Some("gen|1:2".to_owned())),
+            (None, Some("0".to_owned())),
             (None, Some("1700000000000000".to_owned())),
         ];
         for (e_tag, version) in cases {

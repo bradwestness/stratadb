@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Manifest boot fencing fails closed when a registry root is missing but its records survive, and a canceled retirement scan leaves reservations made after renewal intact.
-- Cloud conditional PUTs disable HTTP redirects and transport retries. A write response missing the provider's required version token is treated as indeterminate.
+- Cloud conditional PUTs disable HTTP redirects and transport retries. Guarded writes and ordinary S3 and Azure writes report unusable receipts as indeterminate. GCS updates require a positive generation. Use `CloudObjectStore::from_gcs_inner` to enforce this for decorated Arrow GCS clients. Ordinary GCS uploads can still succeed without a usable generation.
 - A newer boot or checked archive retirement fences affected SST manifest writes before superseding the owner. A definite guarded reservation rejection reports a conflict even when the pointer cannot be read.
 - Cached idempotency responses obey the same five-minute committed-HLC window as journal-backed lookups. An applied commit can expire a response even when it remains in the bounded cache.
 

@@ -46,7 +46,7 @@ impl CloudObjectStore {
             return Err(StoreError::Invalid("no guarded put support".into()).into());
         }
         let (prepare, prepared) = oneshot::channel();
-        let write = self.write(path, body, mode, |opts| {
+        let write = self.write(path, body, mode, Some(self.token_req), |opts| {
             opts.extensions
                 .insert(Dispatch(Arc::new(Mutex::new(Some(prepare)))));
         });

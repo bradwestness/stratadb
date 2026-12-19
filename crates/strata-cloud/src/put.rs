@@ -4,7 +4,7 @@ use bytes::Bytes;
 use object_store::{PutMode as ArrowPutMode, PutOptions, PutPayload};
 use strata_substrate::{ObjectPath, PutMode, StoreError, Stored};
 
-use crate::token::{decode_token, encode_token};
+use crate::token::{TokenRequirement, decode_token, encode_token};
 use crate::{CloudObjectStore, to_os_path};
 
 impl CloudObjectStore {
@@ -13,6 +13,7 @@ impl CloudObjectStore {
         path: &ObjectPath,
         body: Bytes,
         mode: PutMode,
+        receipt_requirement: Option<TokenRequirement>,
         configure: impl FnOnce(&mut PutOptions) + Send,
     ) -> Result<Stored, StoreError> {
         let os_path = to_os_path(path)?;
@@ -30,14 +31,16 @@ impl CloudObjectStore {
             .put_opts(&os_path, PutPayload::from(body), opts)
             .await
             .map_err(|e| (self.put_error)(path, is_update, e))?;
-        self.token_req
-            .validate(
-                res.e_tag.as_deref().unwrap_or_default(),
-                res.version.as_deref().unwrap_or_default(),
-            )
-            .map_err(|err| {
-                StoreError::Indeterminate(format!("unusable PUT receipt for {path}: {err}"))
-            })?;
+        if let Some(requirement) = receipt_requirement {
+            requirement
+                .validate(
+                    res.e_tag.as_deref().unwrap_or_default(),
+                    res.version.as_deref().unwrap_or_default(),
+                )
+                .map_err(|err| {
+                    StoreError::Indeterminate(format!("unusable PUT receipt for {path}: {err}"))
+                })?;
+        }
         Ok(Stored {
             token: encode_token(res.e_tag, res.version),
             server_time: None,

@@ -15,7 +15,7 @@ use crate::token::TokenRequirement;
 mod catalog_discovery;
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 mod object_listing;
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 mod put_receipts;
 #[cfg(feature = "s3")]
 mod ranged_reads;
@@ -417,7 +417,7 @@ mod azure_retry_tests {
     use crate::builder::build_azure_from_builder;
     use crate::token::encode_token;
 
-    fn azure_builder(endpoint: &str) -> MicrosoftAzureBuilder {
+    pub(super) fn azure_builder(endpoint: &str) -> MicrosoftAzureBuilder {
         MicrosoftAzureBuilder::new()
             .with_account("devstoreaccount1")
             .with_container_name("test-container")
