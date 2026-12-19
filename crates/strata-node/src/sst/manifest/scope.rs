@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use strata_substrate::ObjectPath;
 
 use crate::coord::error::validate_segment_id;
+use crate::sst::file_id;
 
 use super::ManifestError;
 
@@ -57,7 +58,7 @@ impl ManifestScope {
         file_id: &str,
     ) -> Result<ObjectPath, ManifestError> {
         validate_segment_id(source_partition)?;
-        if !valid_ulid(file_id) {
+        if !file_id::is_valid(file_id) {
             return Err(ManifestError::Invalid("invalid SST file ULID"));
         }
         self.partition_path(source_partition, &format!("sst/{file_id}.sst"))
@@ -70,13 +71,4 @@ impl ManifestScope {
         ))
         .map_err(|_| ManifestError::Invalid("invalid base-store object path"))
     }
-}
-
-fn valid_ulid(id: &str) -> bool {
-    id.len() == 26
-        && matches!(id.as_bytes().first(), Some(b'0'..=b'7'))
-        && id.bytes().all(|byte| {
-            matches!(byte,
-            b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z')
-        })
 }

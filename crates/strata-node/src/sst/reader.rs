@@ -3,6 +3,7 @@
 use std::ops::RangeInclusive;
 
 use bytes::Bytes;
+use strata_substrate::{Epoch, LogPosition};
 
 use super::{
     SstError, SstRecord, block,
@@ -16,6 +17,8 @@ pub struct SstReader {
     bytes: Bytes,
     index: BlockIndex,
     bloom: Bloom,
+    max_position: LogPosition,
+    max_epoch: Epoch,
 }
 
 impl SstReader {
@@ -32,15 +35,24 @@ impl SstReader {
             index.records,
             footer.filter.checksum,
         )?;
-        let reader = Self {
+        let mut reader = Self {
             bytes,
             index,
             bloom,
+            max_position: LogPosition(0),
+            max_epoch: Epoch(0),
         };
         for meta in &reader.index.blocks {
-            reader.validate_block(meta)?;
+            let (position, epoch) = reader.validate_block(meta)?;
+            reader.max_position = reader.max_position.max(position);
+            reader.max_epoch = reader.max_epoch.max(epoch);
         }
         Ok(reader)
+    }
+
+    /// Checks both version bounds for all records in the table.
+    pub(super) fn fits_prefix(&self, position: LogPosition, epoch: Epoch) -> bool {
+        self.max_position <= position && self.max_epoch <= epoch
     }
 
     /// Returns the record for a full stored key, including a tombstone when present.
@@ -70,6 +82,14 @@ impl SstReader {
         self.index.blocks.len()
     }
 
+    /// Inclusive bounds of the validated full stored keys in the table.
+    #[must_use]
+    pub fn key_bounds(&self) -> Option<RangeInclusive<&[u8]>> {
+        let first = self.index.blocks.first()?;
+        let last = self.index.blocks.last()?;
+        Some(first.first.as_ref()..=last.last.as_ref())
+    }
+
     /// Full stored-key range of the indicated block, with both endpoints included.
     #[must_use]
     pub fn block_keys(&self, index: usize) -> Option<RangeInclusive<&[u8]>> {
@@ -97,7 +117,7 @@ impl SstReader {
         )
     }
 
-    fn validate_block(&self, meta: &BlockMeta) -> Result<(), SstError> {
+    fn validate_block(&self, meta: &BlockMeta) -> Result<(LogPosition, Epoch), SstError> {
         let records = self.decode(meta)?;
         if records.first().map(|entry| &entry.key) != Some(&meta.first)
             || records.last().map(|entry| &entry.key) != Some(&meta.last)
@@ -106,12 +126,15 @@ impl SstReader {
                 "data block does not match the indexed key bounds",
             ));
         }
-        if records
-            .iter()
-            .any(|record| !self.bloom.may_contain(&record.key))
-        {
-            return Err(SstError::Format("filter excludes a stored key"));
+        let mut max_position = LogPosition(0);
+        let mut max_epoch = Epoch(0);
+        for record in &records {
+            if !self.bloom.may_contain(&record.key) {
+                return Err(SstError::Format("filter excludes a stored key"));
+            }
+            max_position = max_position.max(record.version.position);
+            max_epoch = max_epoch.max(record.version.epoch);
         }
-        Ok(())
+        Ok((max_position, max_epoch))
     }
 }

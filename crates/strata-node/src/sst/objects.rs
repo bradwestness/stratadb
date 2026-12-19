@@ -1,0 +1,190 @@
+//! Immutable table upload and verified object reads through the substrate.
+
+use std::num::NonZeroU64;
+
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use strata_substrate::{Env, Epoch, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError};
+use thiserror::Error;
+
+use super::{
+    SstError, SstReader, file_id,
+    manifest::{ManifestError, ManifestScope, SstRef},
+};
+
+#[derive(Debug, Error)]
+pub enum SstStoreError {
+    #[error(transparent)]
+    Metadata(#[from] ManifestError),
+    #[error(transparent)]
+    Table(#[from] SstError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("wall time is outside the SST file ID timestamp range")]
+    TimeOverflow,
+    #[error("different table bytes already exist at {0}")]
+    ImmutableConflict(ObjectPath),
+    #[error("SST creation could not be confirmed at {0}")]
+    Ambiguous(ObjectPath),
+    #[error("SST length, key bounds, or record count does not match reference at {0}")]
+    ReferenceMismatch(ObjectPath),
+    #[error("SST content checksum does not match reference at {0}")]
+    ContentMismatch(ObjectPath),
+    #[error("SST record exceeds the manifest's applied prefix at {0}")]
+    BeyondAppliedPrefix(ObjectPath),
+}
+
+/// Validated table bytes with a fixed object name for retries.
+pub struct PreparedTable {
+    reference: SstRef,
+    bytes: Bytes,
+}
+
+impl PreparedTable {
+    /// Stable object path used on every upload attempt.
+    #[must_use]
+    pub const fn path(&self) -> &ObjectPath {
+        &self.reference.path
+    }
+}
+
+/// Reads and writes tables in one partition's canonical base-store namespace.
+pub struct SstStore<'a, E: Env> {
+    env: &'a E,
+    scope: ManifestScope,
+}
+
+impl<'a, E: Env> SstStore<'a, E> {
+    #[must_use]
+    pub fn new(env: &'a E, scope: ManifestScope) -> Self {
+        Self { env, scope }
+    }
+
+    /// Validates a complete table and allocates its immutable name without writing.
+    pub fn prepare(&self, bytes: Bytes) -> Result<PreparedTable, SstStoreError> {
+        let reader = SstReader::open(bytes.clone())?;
+        let bounds = reader.key_bounds().ok_or(SstError::Format("empty table"))?;
+        let Some(key_count) = NonZeroU64::new(reader.record_count() as u64) else {
+            return Err(SstError::Format("empty table").into());
+        };
+        let file_id = file_id::allocate(self.env)?;
+        let source_partition_id = self.scope.partition_id().to_owned();
+        let reference = SstRef {
+            path: self.scope.table_path(&source_partition_id, &file_id)?,
+            file_id,
+            size_bytes: bytes.len() as u64,
+            content_sha256: Some(content_digest(&bytes)),
+            min_key: Bytes::copy_from_slice(bounds.start()),
+            max_key: Bytes::copy_from_slice(bounds.end()),
+            key_count,
+            min_expires_at_us: None,
+            source_partition_id,
+        };
+        Ok(PreparedTable { reference, bytes })
+    }
+
+    /// Creates a durable table or confirms an idempotent retry with exact byte readback.
+    pub async fn upload(&self, table: &PreparedTable) -> Result<SstRef, SstStoreError> {
+        let reference = &table.reference;
+        reference.validate(&self.scope)?;
+        let store = self.env.primary_store();
+        match store
+            .put(&reference.path, table.bytes.clone(), PutMode::Create)
+            .await
+        {
+            Ok(_) => {}
+            Err(
+                StoreError::AlreadyExists(_)
+                | StoreError::Precondition(_)
+                | StoreError::Indeterminate(_),
+            ) => verify_create(store, table).await?,
+            Err(err) => return Err(err.into()),
+        }
+        Ok(reference.clone())
+    }
+
+    /// Opens a bounded object read and verifies it against the manifest's reference.
+    pub async fn open(&self, reference: &SstRef) -> Result<SstReader, SstStoreError> {
+        let bytes = self.read_table(reference).await?;
+        if let Some(digest) = &reference.content_sha256 {
+            check_digest(reference, Some(digest), &content_digest(&bytes))?;
+        }
+        checked_reader(reference, bytes)
+    }
+
+    /// Verifies a durable table against a proposed prefix and returns its content digest.
+    pub(super) async fn verify_prefix(
+        &self,
+        reference: &SstRef,
+        position: LogPosition,
+        epoch: Epoch,
+        prior_digest: Option<&str>,
+    ) -> Result<String, SstStoreError> {
+        let bytes = self.read_table(reference).await?;
+        let digest = content_digest(&bytes);
+        check_digest(reference, reference.content_sha256.as_deref(), &digest)?;
+        check_digest(reference, prior_digest, &digest)?;
+        if !checked_reader(reference, bytes)?.fits_prefix(position, epoch) {
+            return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
+        }
+        Ok(digest)
+    }
+
+    async fn read_table(&self, reference: &SstRef) -> Result<Bytes, SstStoreError> {
+        reference.validate(&self.scope)?;
+        let object = self
+            .env
+            .primary_store()
+            .get(&reference.path, Some(0..reference.size_bytes + 1))
+            .await?;
+        if object.bytes.len() as u64 != reference.size_bytes {
+            return Err(SstStoreError::ReferenceMismatch(reference.path.clone()));
+        }
+        Ok(object.bytes)
+    }
+}
+
+fn checked_reader(reference: &SstRef, bytes: Bytes) -> Result<SstReader, SstStoreError> {
+    let reader = SstReader::open(bytes)?;
+    let bounds = reader.key_bounds();
+    if reader.record_count() as u64 != reference.key_count.get()
+        || bounds != Some(reference.min_key.as_ref()..=reference.max_key.as_ref())
+    {
+        return Err(SstStoreError::ReferenceMismatch(reference.path.clone()));
+    }
+    Ok(reader)
+}
+
+fn check_digest(
+    reference: &SstRef,
+    expected: Option<&str>,
+    actual: &str,
+) -> Result<(), SstStoreError> {
+    if expected.is_some_and(|expected| expected != actual) {
+        return Err(SstStoreError::ContentMismatch(reference.path.clone()));
+    }
+    Ok(())
+}
+
+async fn verify_create(
+    store: &impl ObjectStore,
+    table: &PreparedTable,
+) -> Result<(), SstStoreError> {
+    let path = &table.reference.path;
+    let range = Some(0..table.reference.size_bytes + 1);
+    match store.get_for_readback(path, range).await {
+        Ok(object) if object.bytes == table.bytes => Ok(()),
+        Ok(_) => Err(SstStoreError::ImmutableConflict(path.clone())),
+        Err(
+            StoreError::NotFound(_)
+            | StoreError::Unreadable { .. }
+            | StoreError::Unavailable(_)
+            | StoreError::Indeterminate(_),
+        ) => Err(SstStoreError::Ambiguous(path.clone())),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn content_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Bytes::copy_from_slice(&Sha256::digest(bytes)))
+}

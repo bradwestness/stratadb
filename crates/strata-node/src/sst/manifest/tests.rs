@@ -79,6 +79,7 @@ fn reference(scope: &ManifestScope, id: u64, key: &'static [u8]) -> SstRef {
         path: scope.table_path(scope.partition_id(), &file_id).unwrap(),
         file_id,
         size_bytes: 42,
+        content_sha256: None,
         min_key: Bytes::from_static(key),
         max_key: Bytes::from_static(key),
         key_count: NonZeroU64::MIN,
@@ -180,7 +181,11 @@ async fn reservations_preserve_visibility_and_ambiguous_creation_is_idempotent()
     assert_eq!(empty.current.manifest_version, 0);
     assert_eq!(empty.current.updated_at_ms, env.clock.wall().0 / 1000 + 1);
     assert!(empty.manifest.is_none());
-    let tables = vec![vec![reference(&scope, 1, b"a\0")]];
+    let table_store = crate::sst::SstStore::new(&env, scope);
+    let entry = table_lifecycle::record(b"a\0", 3, Some(b"42"));
+    let tables = vec![vec![
+        table_lifecycle::write_table(&table_store, &[entry]).await,
+    ]];
     env.objects
         .lose_manifest_reply
         .store(true, Ordering::Release);
@@ -396,3 +401,4 @@ impl Env for TestEnv {
 mod persisted;
 mod publication;
 mod store;
+mod table_lifecycle;

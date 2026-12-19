@@ -1,17 +1,19 @@
 //! Tracks the possible outcomes of CAS calls sharing one reservation token.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use strata_substrate::{ObjectPath, StoreError};
 
 use crate::coord::CoordError;
 
-use super::{CurrentManifest, ManifestError};
+use super::{CurrentManifest, ManifestError, SstManifest};
 
 #[derive(Default)]
 pub(super) struct PublicationAttempts {
     state: Mutex<AttemptState>,
+    created_table_digests: OnceLock<BTreeMap<ObjectPath, String>>,
 }
 
 #[derive(Default)]
@@ -34,6 +36,27 @@ struct ConfirmedPublication {
 }
 
 impl PublicationAttempts {
+    pub(super) fn remember_created_tables(&self, manifest: &SstManifest) {
+        // At most one manifest body can be created for this reservation.
+        self.created_table_digests.get_or_init(|| {
+            manifest
+                .table_digests()
+                .map(|(path, digest)| (path.clone(), digest.to_owned()))
+                .collect()
+        });
+    }
+
+    pub(super) fn restore_created_digests(&self, manifest: &mut SstManifest) {
+        // A replay can reconstruct the exact manifest even after its tables are gone.
+        if let Some(digests) = self.created_table_digests.get() {
+            for table in manifest.levels.iter_mut().flatten() {
+                if table.content_sha256.is_none() {
+                    table.content_sha256 = digests.get(&table.path).cloned();
+                }
+            }
+        }
+    }
+
     pub(super) fn begin(&self) -> PublicationAttempt<'_> {
         self.state().in_flight += 1;
         PublicationAttempt {
