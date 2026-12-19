@@ -247,7 +247,8 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         table: &SstRef,
     ) -> Result<SstReader, SstStoreError> {
         let reader = tables.open(table).await?;
-        if !reader.fits_prefix(manifest.applied_position, manifest.writer_epoch) {
+        let (position, epoch) = manifest.table_version_limits();
+        if !reader.fits_prefix(position, epoch) {
             return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
         }
         Ok(reader)
@@ -282,14 +283,13 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
         let Some(manifest) = &self.manifest else {
             return Ok(None);
         };
+        let (position, epoch) = manifest.table_version_limits();
         let mut newest: Option<SstRecord> = None;
         for table in candidates(manifest, key) {
             let Some(record) = self.read_record(table, key, admission).await? else {
                 continue;
             };
-            if record.version.position > manifest.applied_position
-                || record.version.epoch > manifest.writer_epoch
-            {
+            if record.version.position > position || record.version.epoch > epoch {
                 return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
             }
             if newest

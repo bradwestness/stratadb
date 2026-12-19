@@ -123,7 +123,13 @@ async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_i
         assert_eq!(found.json, doc);
     }
 
-    let current = metadata.load().await.unwrap().unwrap().current;
+    let published = metadata.load().await.unwrap().unwrap();
+    let manifest = published.manifest.unwrap();
+    let replay = manifest.folded_replay.unwrap();
+    assert_eq!(manifest.applied_position, version.position);
+    assert_eq!(replay.applied_epoch, version.epoch);
+    assert_eq!(replay.last_mutation_position, version.position);
+    let current = published.current;
     worker.tick(ctx, immediate).await.unwrap();
     assert_eq!(metadata.load().await.unwrap().unwrap().current, current);
     node.shutdown().await.unwrap();

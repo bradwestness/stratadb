@@ -5,8 +5,8 @@ use strata_substrate::{Env, LogPosition};
 use crate::sst::{
     PreparedTable, SstBuilder, SstError, SstRecord, SstStore,
     manifest::{
-        ManifestError, ManifestReservation, ManifestSnapshot, ManifestWriter, ReservedManifest,
-        SstManifest, SstRef,
+        ManifestError, ManifestPrefix, ManifestReservation, ManifestSnapshot, ManifestWriter,
+        ReservedManifest, SstManifest, SstRef,
     },
 };
 
@@ -14,8 +14,8 @@ use super::{CommittedFold, FoldBatch, FoldError};
 
 pub(super) struct FoldAttempt {
     reserved: ReservedManifest,
-    position: LogPosition,
-    hlc: u64,
+    prefix: ManifestPrefix,
+    legacy_hlc: u64,
     base_version: u64,
     rebuild_through: LogPosition,
     levels: Vec<Vec<SstRef>>,
@@ -30,13 +30,13 @@ impl FoldAttempt {
         previous: Option<SstManifest>,
         batch: FoldBatch,
     ) -> Result<Self, FoldError> {
-        let (position, hlc, records) = batch.finish();
+        let (prefix, records) = batch.finish();
         let tables = prepare_tables(store, records)?;
         let legacy = previous.as_ref().filter(|base| !base.is_content_bound());
         Ok(Self {
             reserved,
-            position,
-            hlc: legacy.map_or(hlc, |base| hlc.max(base.applied_hlc_us)),
+            prefix,
+            legacy_hlc: legacy.map_or(0, |base| base.applied_hlc_us),
             base_version: previous
                 .as_ref()
                 .map_or(0, |base| base.manifest_version.get()),
@@ -61,21 +61,20 @@ impl FoldAttempt {
             let levels = self.levels();
             self.upload_batch(&reservation, store, levels.clone())
                 .await?;
-            if self.position >= self.rebuild_through {
+            if self.prefix.applied_position >= self.rebuild_through {
                 return Ok(reservation
-                    .publish_fold(self.position, self.hlc, levels)
+                    .publish_fold(self.publication_prefix(), levels)
                     .await?);
             }
 
             // Keep the uploaded batch and its names until the next batch is ready.
             // Only the replacement covering the whole legacy prefix becomes visible.
-            let mut batch = FoldBatch::after(self.position, self.hlc);
+            let mut batch = FoldBatch::after(self.prefix);
             fold.collect_batch(env, &mut batch).await?;
-            let (position, hlc, records) = batch.finish();
+            let (prefix, records) = batch.finish();
             self.tables = prepare_tables(store, records)?;
             self.levels = levels;
-            self.position = position;
-            self.hlc = hlc;
+            self.prefix = prefix;
             self.uploaded = 0;
         }
     }
@@ -87,7 +86,7 @@ impl FoldAttempt {
         levels: Vec<Vec<SstRef>>,
     ) -> Result<(), FoldError> {
         reservation
-            .preflight_fold(self.position, self.hlc, levels)
+            .preflight_fold(self.publication_prefix(), levels)
             .map_err(|error| match error {
                 ManifestError::TooLarge(limit) => FoldError::ManifestPreflightTooLarge {
                     base_version: self.base_version,
@@ -103,6 +102,15 @@ impl FoldAttempt {
             self.uploaded += 1;
         }
         Ok(())
+    }
+
+    fn publication_prefix(&self) -> ManifestPrefix {
+        let mut prefix = self.prefix;
+        if prefix.applied_hlc_us < self.legacy_hlc {
+            prefix.applied_hlc_us = self.legacy_hlc;
+            prefix.folded_replay = None;
+        }
+        prefix
     }
 
     pub(super) async fn superseded<E: Env>(
