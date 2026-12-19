@@ -50,6 +50,50 @@ fn index_reads_interleaved_extents_without_reading_record_bytes() {
     assert_eq!(decoded.extents(), index.extents());
 }
 
+#[test]
+fn checked_index_rows_bind_record_digests_without_reading_records() {
+    let digests = vec![[1; 32], [2; 32], [3; 32]];
+    let index = SegmentIndex::with_digests(START..END, example().extents, digests.clone()).unwrap();
+    let mut bytes = encoded_segment(&index);
+    let table_start = usize::try_from(END).unwrap();
+    let footer_start = bytes.len() - SEGMENT_FOOTER_BYTES;
+    assert_eq!(
+        &bytes[table_start + EXTENT_BYTES..table_start + 72],
+        &digests[0]
+    );
+    assert_eq!(&bytes[footer_start..footer_start + 8], b"STJX\x02\0\0\0");
+    assert_eq!(footer_start - table_start, 72 * digests.len());
+    let mut reader = IndexOnly {
+        cursor: Cursor::new(bytes.clone()),
+    };
+    let decoded = SegmentIndex::read_from(&mut reader, START).unwrap();
+    assert_eq!(decoded, index);
+    assert_eq!(
+        decoded
+            .checked_extents()
+            .unwrap()
+            .map(|(_, digest)| *digest)
+            .collect::<Vec<_>>(),
+        digests
+    );
+
+    bytes[table_start + EXTENT_BYTES] ^= 1;
+    assert!(matches!(
+        SegmentIndex::read_from(&mut Cursor::new(bytes), START),
+        Err(LogError::Corrupt(message)) if message.contains("CRC32C")
+    ));
+}
+
+#[test]
+fn sealed_index_cannot_downgrade_to_the_extent_only_format() {
+    let bytes = encoded_segment(&example());
+    let checksum = (&bytes[bytes.len() - 4..]).get_u32_le();
+    assert!(matches!(
+        SegmentIndex::read_checked(&mut Cursor::new(bytes), START, Some(checksum)),
+        Err(LogError::Corrupt(message)) if message.contains("missing extent digests")
+    ));
+}
+
 struct IndexOnly {
     cursor: Cursor<Vec<u8>>,
 }
@@ -175,6 +219,7 @@ fn index_rejects_layout_errors_and_excessive_counts_before_allocating() {
     let invalid = IndexFooter {
         index_offset: END,
         entry_count: u32::try_from(MAX_INDEX_EXTENTS + 1).unwrap(),
+        has_digests: false,
     };
     assert!(matches!(
         IndexFooter::decode(&invalid.encode(0), START, invalid.footer_offset().unwrap()),
@@ -189,6 +234,7 @@ fn index_rejects_impossible_extent_counts_before_seeking_to_the_table() {
         let footer = IndexFooter {
             index_offset,
             entry_count: 2,
+            has_digests: false,
         };
         let mut segment = vec![0; usize::try_from(index_offset).unwrap()];
         let table = [0; 2 * EXTENT_BYTES];

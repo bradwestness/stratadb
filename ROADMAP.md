@@ -5,7 +5,7 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Now — Phase 2: Tiered Storage & Base Store
 
 - **Phase 2.3 — Shared `NodeJournal`, oldest-first trimming, lineage-aware GC & backpressure** ([specs/formats.md](specs/formats.md#32-node-wide-local-journal-formattedjournal--nodejournal), [docs/operations.md](docs/operations.md#2-graduated-backpressure))
-  - Wire the `STJC` control record and `STJX` index codecs into a node-wide shared `NodeJournal`. Add atomic `bases.bin` and oldest-first trimming past archive + fold + 5-minute idempotency window.
+  - Build the node-wide active journal and partition handles around the sealed segment reader and writer. Add atomic `bases.bin` and oldest-first trimming past archive + fold + 5-minute idempotency window.
   - Implement SST compaction, cluster-wide lineage-aware two-scan `1 h` grace garbage collection (`I10`), RF-2 regrow flap hysteresis, and graduated `RetryAfter` backpressure across upload lag, fold lag, replica lag, memtable memory, and retained journal disk (`I12`).
 - **Phase 2.4 — Stateless `object` & `memory-object` profiles** ([specs/protocol.md](specs/protocol.md#6-stateless-object-store-log-object--memory-object-profiles))
   - Wire the unified Phase 2.1 segment uploader for stateless nodes (`100 ms` default idle-silent flush tick tunable `25 ms`–`1000 ms`, `max_in_flight = 1..=4`, contiguous `seq` prefix commit, first-gap `STFN` fencing), coalesced owner read-index checks, and `Follow` streams for `memory-object` warm followers, verified by `O1`/`O2`.

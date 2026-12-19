@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Added atomic publication and indexed reopen for sealed shared journal segments. Each segment carries STJC controls and STLE v3 entries for multiple partitions. Durable recovery confirms the segment name before replay reads and verifies the selected partition's extents.
 - Added the shared journal codecs for fixed-size `STJC` reset and truncate records and `STJX` sealed segment indexes. Index reads validate record coverage and checksums without scanning the journal records.
 - Graceful full-profile owner shutdown attempts a final commit heartbeat after draining mutations. Eventual reads from an applied follower view can continue during owner publication, and followers reconcile interrupted journal appends locally so bounded suffix reads can resume without peer traffic.
 - Full-profile owners and passive replicas serve eventual point reads at their local applied position. Replica views apply only their confirmed journal prefix and can pin a verified SST base. Owner heartbeats advertise the latest committed point during idle periods, so replicas can apply the final write without waiting for another append. Fenced owners resume follower replay and reads even while an old owner request is stalled. A stalled append does not block heartbeats for earlier commits. Interrupted append recovery rereads only the affected journal tail. If the replica overlay fills, point reads scan a confirmed journal suffix in bounded pages while keeping only the requested key.
@@ -89,6 +90,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Construct manual fenced takeovers with `FencedTakeoverPlan::new` and the pinned snapshot. Create individual manual ranges with `FencedRecoverySource::new`, or use `SealedRecoveryPlan::for_takeover` with generated ranges.
 
 ### Fixed
+- Legacy journal recovery rejects duplicate segment sequences before choosing a snapshot or deleting any segment.
 - Batches stamp journal records after cold SST staging so slow reads preserve the idempotency window. gRPC responses include structured retry details for SST fill contention and transient store failures.
 - A terminal staged archive uploader failure clears node readiness, stops liveness renewal, and surfaces through runtime shutdown, including after protected takeover.
 - Same-boot replacement journal queues verify their landed archive prefix before accepting applied or staged frames, preventing duplicate frames from breaking sequential replay.

@@ -19,6 +19,7 @@ use super::replay::ValidatedSegment;
 use super::state::JournalState;
 
 const DIR_LOCK_FILE: &str = ".journal.lock";
+pub(crate) const SHARED_SEGMENT_MAGIC: [u8; 8] = *b"STNJSEG1";
 
 /// Distinguishes failures occurring before `fs::rename` (safe to ignore/retry on the old active
 /// segment) from post-rename failures where the new segment is already live on disk (writer must
@@ -68,24 +69,44 @@ pub(crate) fn acquire_dir_lock(dir: &Path) -> Result<File, LogError> {
     }
 }
 
-/// Reads and validates only the fixed-size [`SegmentHeader`] at the start of `path`.
-pub(crate) fn read_segment_header(path: &Path) -> Result<SegmentHeader, LogError> {
-    let mut file = File::open(path)
-        .map_err(|e| LogError::Io(format!("open segment {}: {e}", path.display())))?;
-    let mut buf = [0_u8; SEGMENT_HEADER_LEN];
-    if let Err(err) = file.read_exact(&mut buf) {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            return Err(LogError::Corrupt(format!(
-                "segment header truncated in {}",
-                path.display()
-            )));
-        }
-        return Err(LogError::Io(format!(
-            "read segment header {}: {err}",
+/// Identifies a legacy segment before replay or reclamation.
+pub(crate) fn read_segment_header(path: &Path, segment_id: u64) -> Result<SegmentHeader, LogError> {
+    let inspect = |err| LogError::Io(format!("inspect segment {}: {err}", path.display()));
+    if !fs::metadata(path).map_err(inspect)?.is_file() {
+        return Err(LogError::Corrupt(format!(
+            "expected a regular segment file at {}",
             path.display()
         )));
     }
-    SegmentHeader::decode(&buf)
+    let mut file = File::open(path).map_err(inspect)?;
+    let mut buf = [0; SEGMENT_HEADER_LEN];
+    let (magic, rest) = buf.split_at_mut(SHARED_SEGMENT_MAGIC.len());
+    read_header_bytes(&mut file, magic, path)?;
+    if magic == SHARED_SEGMENT_MAGIC {
+        return Err(LogError::Corrupt(format!(
+            "shared segment {} in legacy journal directory",
+            path.display()
+        )));
+    }
+    read_header_bytes(&mut file, rest, path)?;
+    let header = SegmentHeader::decode(&buf)?;
+    if header.segment_id != segment_id {
+        return Err(LogError::Corrupt(format!(
+            "segment {} header id mismatch: {}",
+            path.display(),
+            header.segment_id
+        )));
+    }
+    Ok(header)
+}
+
+fn read_header_bytes(file: &mut File, bytes: &mut [u8], path: &Path) -> Result<(), LogError> {
+    file.read_exact(bytes).map_err(|err| {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return LogError::Corrupt(format!("segment header truncated in {}", path.display()));
+        }
+        LogError::Io(format!("read segment header {}: {err}", path.display()))
+    })
 }
 
 /// Atomically creates and durably syncs a new segment file, returning it positioned at EOF.
@@ -172,30 +193,21 @@ fn write_segment_file(
     final_path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<u64>,
 ) -> Result<(File, u64), AtomicSegmentError> {
-    let mut tmp = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(tmp_path)
-        .map_err(|e| {
-            AtomicSegmentError::PreRename(LogError::Io(format!(
-                "create temp segment {}: {e}",
-                tmp_path.display()
-            )))
-        })?;
-
-    let len = match write(&mut tmp).and_then(|len| tmp.sync_data().map(|()| len)) {
-        Ok(len) => len,
-        Err(err) => {
-            drop(tmp);
-            let _ = fs::remove_file(tmp_path);
-            return Err(AtomicSegmentError::PreRename(LogError::Io(format!(
-                "write temp segment {}: {err}",
-                tmp_path.display()
-            ))));
-        }
-    };
+    let (tmp, len) = write_temp(
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true),
+        tmp_path,
+        |tmp| {
+            let len = write(tmp).map_err(|err| temp_write_error(tmp_path, &err))?;
+            tmp.sync_data()
+                .map_err(|err| temp_write_error(tmp_path, &err))?;
+            Ok(len)
+        },
+    )
+    .map_err(AtomicSegmentError::PreRename)?;
 
     #[cfg(unix)]
     {
@@ -244,7 +256,30 @@ fn write_segment_file(
     }
 }
 
-/// Persists directory metadata after atomic segment renames or unlinks.
+/// Runs a staging write, with the caller responsible for syncing before returning success.
+pub(crate) fn write_temp<T>(
+    options: &OpenOptions,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<T, LogError>,
+) -> Result<(File, T), LogError> {
+    let mut tmp = options
+        .open(path)
+        .map_err(|err| LogError::Io(format!("create temp segment {}: {err}", path.display())))?;
+    match write(&mut tmp) {
+        Ok(value) => Ok((tmp, value)),
+        Err(err) => {
+            drop(tmp);
+            let _ = fs::remove_file(path);
+            Err(err)
+        }
+    }
+}
+
+fn temp_write_error(path: &Path, err: &io::Error) -> LogError {
+    LogError::Io(format!("write temp segment {}: {err}", path.display()))
+}
+
+/// Persists directory metadata after atomic segment publication or removal.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), LogError> {
     #[cfg(unix)]
     {
