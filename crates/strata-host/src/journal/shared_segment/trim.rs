@@ -27,6 +27,7 @@ pub(super) fn plan_oldest(
     previous: Option<&JournalBases>,
     load_promise: impl FnMut(u64) -> Result<Option<ReplicaMeta>, LogError>,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
+    check: &dyn Fn() -> Result<(), LogError>,
 ) -> Result<Option<JournalBases>, LogError> {
     let Some(mut partitions) = eligible_partitions(segment, frontiers, load_promise)? else {
         return Ok(None);
@@ -44,6 +45,7 @@ pub(super) fn plan_oldest(
         partitions,
         ReplayBudget::default(),
         visit_suffix,
+        check,
     )?;
     match (plan, previous) {
         (Some(plan), Some(previous)) => plan.carry_forward(previous).map(Some),
@@ -57,8 +59,9 @@ fn replay_plan(
     mut partitions: BTreeMap<u64, PartitionPrefix>,
     budget: ReplayBudget,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
+    check: &dyn Fn() -> Result<(), LogError>,
 ) -> Result<Option<JournalBases>, LogError> {
-    replay_prefix(segment, &mut partitions, budget)?;
+    replay_prefix(segment, &mut partitions, budget, check)?;
     if partitions.values().any(PartitionPrefix::has_logical_error) {
         verify_suffix_resets(&mut partitions, visit_suffix)?;
     }
@@ -69,14 +72,16 @@ fn replay_prefix(
     segment: &SealedSegment,
     partitions: &mut BTreeMap<u64, PartitionPrefix>,
     mut budget: ReplayBudget,
+    check: &dyn Fn() -> Result<(), LogError>,
 ) -> Result<(), LogError> {
     segment.visit_records_with_offsets(|offset, record| {
+        check()?;
         let slot = record.partition_id();
         let partition = partitions.get_mut(&slot).ok_or_else(|| {
             LogError::Corrupt("sealed record is missing from its trim index".into())
         })?;
         partition.apply(&record, &mut budget, |position| {
-            segment.entry_point_before(slot, position, offset)
+            segment.entry_point_before(slot, position, offset, check)
         })
     })
 }

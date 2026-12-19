@@ -2,6 +2,7 @@
 
 pub(super) mod replay;
 mod state;
+mod trim;
 mod writer;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -19,7 +20,7 @@ use strata_substrate::{
     DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
     LogRecoveryCheckpoint, LogReplayBase, LogReplayPage, LogReplayView, ReplicaMeta,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::journal::JournalConfig;
 use crate::journal::codec::JournalOp;
@@ -30,6 +31,7 @@ use crate::journal::state::JournalState;
 use super::NodeJournal;
 use super::provision::provision;
 use state::{AttachedPartition, PublishedPartitions};
+pub use trim::JournalTrimmer;
 use writer::{Command, Operation, PartitionWriter};
 
 /// Owns the writer and shared state for all partition log handles in a node journal.
@@ -67,6 +69,12 @@ impl PartitionJournals {
             runtime: Arc::clone(&self.runtime),
             attachment,
         })
+    }
+
+    /// Returns a maintenance handle for this node's shared journal.
+    #[must_use]
+    pub fn trimmer(&self) -> JournalTrimmer {
+        JournalTrimmer::new(Arc::clone(&self.runtime))
     }
 }
 
@@ -108,6 +116,7 @@ struct Runtime {
     published: Arc<RwLock<PublishedPartitions>>,
     thread: Option<JoinHandle<()>>,
     durability: DurabilityClass,
+    trim_permit: Arc<Semaphore>,
 }
 
 impl Runtime {
@@ -131,6 +140,7 @@ impl Runtime {
             published,
             thread: Some(thread),
             durability: config.durability.into(),
+            trim_permit: Arc::new(Semaphore::new(1)),
         }))
     }
 
@@ -232,6 +242,12 @@ impl PartitionJournal {
     #[must_use]
     pub fn partition_id(&self) -> u64 {
         self.attachment.partition_id
+    }
+
+    /// Returns a maintenance handle for the journal containing this partition.
+    #[must_use]
+    pub fn trimmer(&self) -> JournalTrimmer {
+        JournalTrimmer::new(Arc::clone(&self.runtime))
     }
 
     async fn submit(&self, operation: Operation, approx_bytes: usize) -> Result<(), LogError> {

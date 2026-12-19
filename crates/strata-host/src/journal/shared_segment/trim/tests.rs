@@ -235,33 +235,32 @@ async fn bootstrap_reset_in_confirmed_active_suffix_blocks_the_cut() {
 #[test]
 fn a_sealed_suffix_reset_requires_valid_digests_in_both_segments() {
     let dir = TempDir::new().unwrap();
-    write_sealed_segment(dir.path(), FIRST, [barrier(7, 2, 2, 2)], LIMIT).unwrap();
-    write_sealed_segment(
-        dir.path(),
-        SECOND,
-        [control(7, ControlKind::Reset, LogPoint::default(), 4)],
-        LIMIT,
-    )
-    .unwrap();
+    let segments = [
+        (FIRST, barrier(7, 2, 2, 2), barrier(7, 2, 2, 1)),
+        (
+            SECOND,
+            control(7, ControlKind::Reset, LogPoint::default(), 4),
+            control(7, ControlKind::Reset, LogPoint::default(), 3),
+        ),
+    ];
+    for (sequence, original, _) in &segments {
+        write_sealed_segment(dir.path(), *sequence, [original.clone()], LIMIT).unwrap();
+    }
     let mut journal = NodeJournal::open(dir.path(), LIMIT).unwrap();
     promise(&mut journal, 7, 4);
     let frontiers = BTreeMap::from([(7, point(3, 4))]);
     assert_eq!(journal.plan_oldest_trim(&frontiers).unwrap(), None);
+    drop(journal);
 
-    overwrite_first_record(dir.path(), FIRST, &barrier(7, 2, 2, 1));
-    assert!(
-        matches!(journal.plan_oldest_trim(&frontiers), Err(LogError::Corrupt(message)) if message.contains("extent digest mismatch"))
-    );
-    overwrite_first_record(dir.path(), FIRST, &barrier(7, 2, 2, 2));
-
-    overwrite_first_record(
-        dir.path(),
-        SECOND,
-        &control(7, ControlKind::Reset, LogPoint::default(), 3),
-    );
-    assert!(
-        matches!(journal.plan_oldest_trim(&frontiers), Err(LogError::Corrupt(message)) if message.contains("extent digest mismatch"))
-    );
+    for (sequence, original, corrupt) in segments {
+        overwrite_first_record(dir.path(), sequence, &corrupt);
+        let journal = NodeJournal::open(dir.path(), LIMIT).unwrap();
+        assert!(
+            matches!(journal.plan_oldest_trim(&frontiers), Err(LogError::Corrupt(message)) if message.contains("extent digest mismatch"))
+        );
+        drop(journal);
+        overwrite_first_record(dir.path(), sequence, &original);
+    }
 }
 
 fn overwrite_first_record(dir: &std::path::Path, sequence: NonZeroU64, record: &SegmentRecord) {
@@ -351,7 +350,6 @@ fn plan_with_one_epoch_run(
         let reset = control(slot, ControlKind::Reset, LogPoint::default(), 4);
         write_sealed_segment(dir.path(), SECOND, [reset], LIMIT).unwrap();
     }
-
     replay_plan(
         FIRST,
         &oldest,
@@ -363,6 +361,7 @@ fn plan_with_one_epoch_run(
             }
             Ok(())
         },
+        &|| Ok(()),
     )
 }
 

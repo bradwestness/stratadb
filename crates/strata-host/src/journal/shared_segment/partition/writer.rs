@@ -17,6 +17,7 @@ use super::replay::recover;
 use super::state::{
     AttachedPartition, PartitionTail, PublishedPartitions, StageError, control, poisoned,
 };
+use super::trim::TrimCommand;
 
 pub(super) enum Command {
     Partition {
@@ -24,6 +25,7 @@ pub(super) enum Command {
         operation: Operation,
     },
     Detach(u64),
+    Trim(TrimCommand),
 }
 
 pub(super) enum Operation {
@@ -35,8 +37,8 @@ pub(super) enum Operation {
 type Request = WriteRequest<Command>;
 
 pub(super) struct PartitionWriter {
-    journal: NodeJournal,
-    published: Arc<RwLock<PublishedPartitions>>,
+    pub(super) journal: NodeJournal,
+    pub(super) published: Arc<RwLock<PublishedPartitions>>,
 }
 
 impl PartitionWriter {
@@ -74,6 +76,13 @@ impl PartitionWriter {
 
     fn process_control(&mut self, request: Request) {
         let result = match request.op {
+            Command::Trim(command) => {
+                if request.reply.is_closed() {
+                    return;
+                }
+                command(self);
+                Ok(())
+            }
             Command::Detach(id) => self.detach(id),
             Command::Partition {
                 attachment,
@@ -89,6 +98,9 @@ impl PartitionWriter {
                 }
             },
         };
+        if let Err(error) = &result {
+            self.publish_journal_fault(error);
+        }
         let _ = request.reply.send(result);
     }
 
@@ -136,10 +148,8 @@ impl PartitionWriter {
             }
         };
         let append = self.journal.append(&staged.records);
-        if let Err(error) = &append
-            && self.journal.check_writable().is_err()
-        {
-            self.fault(error);
+        if let Err(error) = &append {
+            self.publish_journal_fault(error);
         }
         let commit = append.and_then(|()| self.apply_group(&group, &staged.outcomes));
         for (request, outcome) in group.into_iter().zip(staged.outcomes) {
@@ -188,8 +198,7 @@ impl PartitionWriter {
             current.is_none()
         };
         if initialize {
-            // Recovery still checks the physical integrity of history discarded by the reset.
-            self.journal.visit_partition(partition_id, |_| Ok(()))?;
+            self.journal.verify_orphaned_history(partition_id)?;
         }
         self.published.write().map_err(|_| poisoned())?.writing_meta = Some(partition_id);
         let result = self
@@ -231,11 +240,18 @@ impl PartitionWriter {
         Ok(())
     }
 
-    fn fault(&self, error: &LogError) {
+    pub(super) fn publish_journal_fault(&mut self, error: &LogError) {
+        if self.journal.check_writable().is_err() {
+            self.fault(error);
+        }
+    }
+
+    pub(super) fn fault(&mut self, error: &LogError) {
         if let Ok(mut published) = self.published.write() {
-            published.fault = Some(error.to_string());
+            published.fault.get_or_insert_with(|| error.to_string());
             published.writing_meta = None;
         }
+        self.journal.fault();
     }
 }
 

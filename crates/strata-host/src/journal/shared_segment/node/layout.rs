@@ -1,5 +1,6 @@
 //! Discovers and validates the retained shared journal layout.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::num::NonZeroU64;
@@ -15,12 +16,13 @@ use super::super::bases::{BaseStore, CoveredBases};
 use super::super::directory::LockedDirectory;
 use super::super::rotation::{require_no_split, seal_locked};
 use super::super::staging::Staging;
+use super::SealedVersion;
 
 pub(super) fn recover_layout(
     journal: &LockedDirectory,
     bound: bool,
     bases: &mut BaseStore,
-) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
+) -> Result<(VecDeque<SealedVersion>, NonZeroU64), LogError> {
     require_no_split(journal.path())?;
     let covered = bases.load(journal)?;
     let cut = covered.and_then(CoveredBases::trim_boundary);
@@ -35,17 +37,22 @@ pub(super) fn recover_layout(
     }
     validate_sequences(&sealed)?;
     let sequence = next_active(journal, bases, &sealed, active, cut.is_some())?;
-    confirm_sealed_layout(journal, &sealed)?;
-    Ok((sealed, sequence))
+    Ok((confirm_sealed_layout(journal, &sealed)?, sequence))
 }
 
-fn confirm_sealed_layout(journal: &LockedDirectory, sealed: &[NonZeroU64]) -> Result<(), LogError> {
+fn confirm_sealed_layout(
+    journal: &LockedDirectory,
+    sealed: &[NonZeroU64],
+) -> Result<VecDeque<SealedVersion>, LogError> {
     Staging::open(journal.path())?.reconcile(journal)?;
-    for &id in sealed {
-        SealedSegment::recover_locked(journal, id, |_| Ok(()))?;
+    let mut confirmed = VecDeque::with_capacity(sealed.len());
+    for &sequence in sealed {
+        let (_, version) = SealedSegment::recover_locked(journal, sequence, |_| Ok(()))?;
+        confirmed.push_back(SealedVersion { sequence, version });
     }
     sync_dir(journal.path())?;
-    journal.verify_path()
+    journal.verify_path()?;
+    Ok(confirmed)
 }
 
 fn require_bound_active(
@@ -99,7 +106,7 @@ fn next_active(
         Some(current) if current == last || (trimmed && sealed.binary_search(&current).is_ok()) => {
             // The sealed copy was found under this lock. Finish validating it
             // and retiring the active files regardless of the next active limit.
-            seal_locked(journal, bases, current, u64::MAX, sync_dir)?;
+            seal_locked(journal, bases, current, u64::MAX, None, sync_dir)?;
         }
         Some(current) if current != next => {
             return Err(LogError::Corrupt(format!(

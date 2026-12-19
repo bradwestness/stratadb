@@ -235,7 +235,7 @@ fn marker_directory_sync_must_succeed_before_sealed_publication() {
     assert_ne!(previous, visible);
 
     let mut bases = BaseStore::open(&journal).unwrap();
-    let result = seal_locked(&journal, &mut bases, SEQUENCE, LIMIT, |_| {
+    let result = seal_locked(&journal, &mut bases, SEQUENCE, LIMIT, None, |_| {
         assert!(!segment_path(dir.path(), SEQUENCE).exists());
         Err(LogError::Io("injected directory sync failure".into()))
     });

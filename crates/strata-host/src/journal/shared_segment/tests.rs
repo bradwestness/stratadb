@@ -463,7 +463,7 @@ fn entry_lookup_reads_only_through_the_requested_prefix() {
 
     assert_eq!(
         sealed
-            .entry_point_before(7, LogPosition(1), before)
+            .entry_point_before(7, LogPosition(1), before, &|| Ok(()))
             .unwrap(),
         Some(LogPoint {
             position: LogPosition(1),
