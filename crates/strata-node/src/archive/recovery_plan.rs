@@ -133,7 +133,7 @@ impl<'a, S: ObjectStore> SealedRecoveryPlanner<'a, S> {
     ) -> Result<Self, SealedPlanError> {
         let head = snapshot.head();
         if head.tier_profile != TierProfile::Full
-            || !head.degraded
+            || !(head.degraded || head.requires_protected_a5_recovery())
             || head.state != PartitionState::Active
             || head.prev_quorum.is_some()
         {
@@ -264,13 +264,13 @@ impl Range {
     fn classes<S>(
         &self,
         final_class: RetentionClass,
-        historical_classes: &impl Fn(Epoch) -> Option<BTreeSet<RetentionClass>>,
+        historical_classes: Option<BTreeSet<RetentionClass>>,
         candidates: &BTreeMap<RetentionClass, SealBinding<'_, S>>,
     ) -> Result<BTreeSet<RetentionClass>, SealedPlanError> {
         if self.through.is_none() {
             return Ok(BTreeSet::from([final_class]));
         }
-        if let Some(classes) = historical_classes(self.epoch) {
+        if let Some(classes) = historical_classes {
             return Ok(classes);
         }
         if candidates.len() != 1 {
@@ -291,9 +291,13 @@ fn select_sources<'a, S: ObjectStore>(
     let mut slots = 0u64;
     let mut sources = Vec::with_capacity(ranges.len());
     for range in ranges.iter().rev() {
+        let classes = historical_classes(range.epoch);
+        if range.through.is_some() && classes.as_ref().is_some_and(BTreeSet::is_empty) {
+            continue;
+        }
         let missing = || SealedPlanError::MissingSeal(range.incarnation.clone());
         let candidates = bindings.get(&range.incarnation).ok_or_else(missing)?;
-        for class in range.classes(final_class, &historical_classes, candidates)? {
+        for class in range.classes(final_class, classes, candidates)? {
             let binding = candidates.get(&class).ok_or_else(missing)?;
             if binding.conflicting {
                 return Err(SealedPlanError::ConflictingSeals(range.incarnation.clone()));

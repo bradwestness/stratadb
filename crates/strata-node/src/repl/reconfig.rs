@@ -432,36 +432,57 @@ impl PartitionOwner {
         transition: EpochHeadTransition<'_>,
         proposed: &PartitionHead,
     ) -> Result<HeadCasOutcome, ReplError> {
-        let queue = self
-            .staged_archive
-            .as_ref()
-            .and_then(StagedArchive::protected_queue);
-        let pending = &mut self.pending_reconfig;
-        cas_update_head_checked(
+        let mut rejected = false;
+        let outcome = cas_update_head_checked(
             env.primary_store(),
             &self.head_token,
             proposed,
             async || {
-                if let (EpochHeadTransition::Restart(boot), Some(queue), true) =
-                    (transition, queue, proposed.degraded)
-                {
-                    let check = staged_authority::verify_admission(
-                        env,
-                        queue,
-                        proposed,
-                        &proposed.owner,
-                        boot,
-                        Some(proposed.epoch),
-                    )
-                    .await;
-                    if check.is_err() {
-                        *pending = None;
-                    }
-                    check?;
-                }
-                Ok(())
+                self.verify_epoch_reconfig(env, transition, proposed)
+                    .await
+                    .inspect_err(|_| rejected = true)
             },
         )
-        .await
+        .await;
+        if rejected {
+            self.pending_reconfig = None;
+        }
+        self.map_fenced(outcome)
+    }
+
+    async fn verify_epoch_reconfig<E: Env>(
+        &self,
+        env: &E,
+        transition: EpochHeadTransition<'_>,
+        proposed: &PartitionHead,
+    ) -> Result<(), ReplError> {
+        if proposed.degraded
+            && let Some(watermark) = self.head.shared_regrow_watermark()
+        {
+            return self
+                .verify_shared_regrow_fallback(env, proposed, watermark)
+                .await;
+        }
+        if proposed.uses_shared_a5() {
+            return self.verify_shared_successor(env, proposed).await;
+        }
+        let queue = self
+            .staged_archive
+            .as_ref()
+            .and_then(StagedArchive::protected_queue);
+        if let (EpochHeadTransition::Restart(boot), Some(queue), true) =
+            (transition, queue, proposed.degraded)
+        {
+            staged_authority::verify_admission(
+                env,
+                queue,
+                proposed,
+                &proposed.owner,
+                boot,
+                Some(proposed.epoch),
+            )
+            .await?;
+        }
+        Ok(())
     }
 }

@@ -58,7 +58,8 @@ impl PartitionHead {
             ));
         }
         let mut next = self.restart_owner(node_epoch, write_nonce)?;
-        if self.degraded
+        if self.shared_a5_since_epoch.is_none()
+            && self.degraded
             && self.tier_profile == TierProfile::Full
             && self.prev_quorum.is_none()
             && self.archive_fence.is_some()
@@ -74,6 +75,9 @@ impl PartitionHead {
     }
 
     fn restart_owner(&self, node_epoch: NonZeroU64, write_nonce: u64) -> Result<Self, CoordError> {
+        if self.requires_protected_a5_recovery() {
+            return Err(CoordError::SealedRecoveryRequired { epoch: self.epoch });
+        }
         if node_epoch.get() <= self.owner_node_epoch {
             return Err(CoordError::InvalidTransition(
                 "owner restart requires a newer boot incarnation".into(),
@@ -87,7 +91,7 @@ impl PartitionHead {
         next.activated = false;
         next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        Self::record_successor(&mut next);
+        self.record_successor(&mut next)?;
         next.validate()?;
         Ok(next)
     }

@@ -67,6 +67,8 @@ pub enum A5ArchiveMode {
     Legacy,
     /// A staged shared segment receipt and a synchronous legacy A5 copy.
     Staged,
+    /// A durable receipt from the continuously protected shared archive.
+    Shared,
 }
 
 impl A5ArchiveMode {
@@ -76,6 +78,12 @@ impl A5ArchiveMode {
     )]
     const fn is_legacy(&self) -> bool {
         matches!(self, Self::Legacy)
+    }
+
+    /// Whether this epoch requires a shared archive receipt before publishing A5.
+    #[must_use]
+    pub const fn requires_shared_receipt(self) -> bool {
+        !matches!(self, Self::Legacy)
     }
 }
 
@@ -186,7 +194,7 @@ impl OwnerHistoryEntry {
                 "abandoned owner history cannot record log positions".into(),
             ));
         }
-        if self.a5_archive_mode == A5ArchiveMode::Staged
+        if self.a5_archive_mode.requires_shared_receipt()
             && (self.node_epoch == 0
                 || self.first_position.is_none()
                 || self.last_position.is_none())

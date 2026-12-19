@@ -59,6 +59,8 @@ When shrunk to RF 1, the lone survivor achieves `RPO 0` by tying commit directly
 
 The full-profile rollout setting `network.require_degraded_archive` adds shared segment confirmation to the synchronous legacy A5 copy. The server releases the document-store lock before waiting for the verified segment. A two-second upload timeout makes the result ambiguous and pauses new degraded writes until the required position lands. Idempotent retries already covered by a segment can still complete.
 
+After a protected staged owner publishes the shared-only A5 cutover, a shared receipt covers the exact journal prefix before the owner advances the A5 watermark. The head keeps this cutover through quorum regrow. A replacement boot recovers a shared-only A5 prefix through protected seals, including when a crash interrupts regrow before its quorum barrier activates.
+
 ### 2.3 Linearizable Owner Reads & Eventual Reads
 
 - **`Consistency::Owner` (linearizable):**

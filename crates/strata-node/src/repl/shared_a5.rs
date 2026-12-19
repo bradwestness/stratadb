@@ -1,0 +1,207 @@
+//! Cuts over an activated protected owner to the shared archive for A5.
+
+use rand::RngCore;
+use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition};
+
+use crate::archive::previous_activation;
+use crate::coord::head_store::cas_update_head_checked;
+use crate::coord::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
+
+use super::archive_commit::StagedArchiveScope;
+use super::degraded::verify_authority;
+use super::{PartitionOwner, ReplError, staged_authority};
+
+impl PartitionOwner {
+    pub(super) async fn verify_shared_successor<E: Env>(
+        &self,
+        env: &E,
+        proposed: &PartitionHead,
+    ) -> Result<(), ReplError> {
+        let epoch = proposed.epoch;
+        let archive = self
+            .staged_archive
+            .as_ref()
+            .ok_or(ReplError::StagedArchiveRequired { epoch })?;
+        let boot = env
+            .local_node_epoch(&self.node_id)
+            .filter(|boot| {
+                proposed.owner_node_epoch == 0 || boot.get() == proposed.owner_node_epoch
+            })
+            .ok_or(ReplError::ActivationIncarnation { epoch })?;
+        staged_authority::verify_admission(
+            env,
+            archive.queue(),
+            proposed,
+            &self.node_id,
+            boot,
+            Some(epoch),
+        )
+        .await
+    }
+
+    pub(super) async fn verify_shared_regrow_fallback<E: Env>(
+        &self,
+        env: &E,
+        proposed: &PartitionHead,
+        watermark: LogPoint,
+    ) -> Result<(), ReplError> {
+        let epoch = self.head.epoch;
+        let boot = env
+            .local_node_epoch(&self.node_id)
+            .filter(|boot| boot.get() == self.head.owner_node_epoch)
+            .ok_or(ReplError::ActivationIncarnation { epoch })?;
+        let archive = self
+            .staged_archive
+            .as_ref()
+            .ok_or(ReplError::StagedArchiveRequired { epoch })?;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let promised_epoch = self.local_replica.fence_epoch(log, epoch).await?;
+        if promised_epoch > epoch {
+            return Err(ReplError::Fenced { promised_epoch });
+        }
+        require_durable_watermark(log, watermark, epoch).await?;
+        staged_authority::verify_admission(
+            env,
+            archive.queue(),
+            proposed,
+            &self.node_id,
+            boot,
+            Some(proposed.epoch),
+        )
+        .await
+    }
+
+    pub(super) async fn verify_pending_shared_regrow_prefix<E: Env>(
+        &self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<(), ReplError> {
+        let head = &self.head;
+        let missing = || CoordError::SealedRecoveryRequired { epoch: head.epoch };
+        let previous = previous_activation(env.primary_store(), head)
+            .await?
+            .filter(|entry| {
+                entry.a5_archive_mode == A5ArchiveMode::Shared
+                    && entry.node_id == head.owner
+                    && entry.node_epoch == head.owner_node_epoch
+            })
+            .ok_or_else(missing)?;
+        let position = previous
+            .last_position
+            .filter(|position| position.0.checked_add(1) == Some(head.pending_archive_next_seq()))
+            .ok_or_else(missing)?;
+        require_durable_watermark(
+            log,
+            LogPoint {
+                position,
+                epoch: previous.partition_epoch,
+            },
+            head.epoch,
+        )
+        .await
+    }
+
+    /// Irreversibly switches degraded A5 commits to verified shared receipts.
+    ///
+    /// The owner must have activated through protected staged takeover, and the
+    /// caller must keep the primary stream protected continuously. All eligible
+    /// readers and writers must understand the shared revision before enabling it.
+    /// Returns whether this call published the cutover.
+    pub async fn enable_shared_a5<E: Env>(&mut self, env: &E) -> Result<bool, ReplError> {
+        self.require_ready_not_fenced(env).await?;
+        let target = self.commit_index;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let latest =
+            verify_authority(env, &self.head, &self.node_id, target, self.store_check()).await;
+        let (head, token) = self.map_fenced(latest)?;
+        let archive = self
+            .staged_archive
+            .as_ref()
+            .filter(|archive| archive.requires_binding())
+            .ok_or(ReplError::StagedArchiveRequired { epoch: head.epoch })?;
+        verify_cutover_prefix(&head, target, self.local_replica.last_point().await)?;
+        let next = if head.uses_shared_a5() {
+            None
+        } else {
+            Some(head.next_enable_shared_a5(env.with_rng(RngCore::next_u64))?)
+        };
+        self.head = head;
+        self.head_token = token;
+        let verified = Box::pin(self.verify_staged_archive(env, archive, target)).await;
+        let scope = self.map_fenced(verified)?;
+        let Some(next) = next else {
+            StagedArchiveScope::verify_boot(Some(scope), env, &self.node_id).await?;
+            return Ok(false);
+        };
+        self.publish_shared_cutover(env, log, &next, scope).await
+    }
+
+    async fn publish_shared_cutover<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+        next: &PartitionHead,
+        scope: StagedArchiveScope,
+    ) -> Result<bool, ReplError> {
+        let token = self.head_token.clone();
+        let outcome = cas_update_head_checked(env.primary_store(), &token, next, async || {
+            self.check_local_not_fenced(log).await?;
+            StagedArchiveScope::verify_boot(Some(scope), env, &self.node_id).await?;
+            Ok::<(), ReplError>(())
+        })
+        .await;
+        match outcome {
+            Ok(HeadCasOutcome::Committed { head, token }) => {
+                self.head = head;
+                self.head_token = token;
+                Ok(true)
+            }
+            Ok(HeadCasOutcome::Conflict { current, .. }) => {
+                self.ready = false;
+                Err(CoordError::EpochConflict {
+                    current: current.epoch,
+                    current_owner: current.owner,
+                }
+                .into())
+            }
+            Err(err @ ReplError::Coord(CoordError::AmbiguousWrite(_))) => {
+                // Reconcile the authoritative mode before staging another mutation.
+                self.ready = false;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+async fn require_durable_watermark(
+    log: &impl LogDevice,
+    watermark: LogPoint,
+    epoch: Epoch,
+) -> Result<(), ReplError> {
+    if !log
+        .read(watermark.position, 1)
+        .await?
+        .first()
+        .is_some_and(|entry| entry.position == watermark.position && entry.epoch == watermark.epoch)
+    {
+        return Err(CoordError::SealedRecoveryRequired { epoch }.into());
+    }
+    Ok(())
+}
+
+fn verify_cutover_prefix(
+    head: &PartitionHead,
+    committed: LogPosition,
+    local: LogPoint,
+) -> Result<(), CoordError> {
+    if head.acknowledged_a5_position() != Some(committed)
+        || local.epoch != head.epoch
+        || local.position != committed
+    {
+        return Err(CoordError::InvalidTransition(
+            "shared archive cutover requires the exact committed local prefix".into(),
+        ));
+    }
+    Ok(())
+}

@@ -22,6 +22,17 @@ struct PreviousRevision {
     _revision: u64,
 }
 
+#[derive(Deserialize)]
+struct StagedRevision {
+    #[serde(
+        rename = "revision",
+        alias = "checkpoint_revision",
+        alias = "staged_a5_revision",
+        alias = "retirement_staged_a5_revision"
+    )]
+    _revision: u64,
+}
+
 fn initial() -> PartitionHead {
     PartitionHead::initial("p0", "node-a", BTreeSet::from(["node-a".to_owned()]), 1).unwrap()
 }
@@ -57,6 +68,67 @@ fn staged_a5_head_requires_the_staged_revision_alias() {
         PartitionHead::from_json_bytes(&misleading),
         Err(CoordError::Codec(_))
     ));
+}
+
+#[tokio::test]
+async fn shared_a5_cutover_survives_history_spill_and_fences_staged_readers() {
+    let store = MemoryObjectStore::default();
+    let head = staged(&initial());
+    assert!(serde_json::from_slice::<StagedRevision>(&head.to_json_bytes().unwrap()).is_ok());
+    let token = create_head(&store, &head).await.unwrap();
+    let next = head.next_enable_shared_a5(9).unwrap();
+    let HeadCasOutcome::Committed {
+        mut head,
+        mut token,
+    } = cas_update_head(&store, &token, &next).await.unwrap()
+    else {
+        panic!("expected the cutover to commit");
+    };
+    let shared_entry = head.owner_history[&1].clone();
+    let path = head_path("p0").unwrap();
+    assert!(
+        serde_json::from_slice::<StagedRevision>(&store.get(&path, None).await.unwrap().bytes)
+            .is_err()
+    );
+
+    for boot in 8..=8 + u64::try_from(MAX_OWNER_HISTORY).unwrap() {
+        let mut next = head
+            .next_takeover_with_node_epoch(
+                "node-a",
+                boot,
+                boot,
+                Some(super::super::super::ArchiveFenceRef {
+                    survivor_node: "node-a".into(),
+                    next_seq: 2,
+                }),
+            )
+            .unwrap();
+        next.sealed_recovery_required = true;
+        if !head.activated {
+            head.record_abandoned_predecessor(&mut next).unwrap();
+        }
+        let HeadCasOutcome::Committed {
+            head: committed,
+            token: version,
+        } = cas_update_head(&store, &token, &next).await.unwrap()
+        else {
+            panic!("expected the sealed claim to commit");
+        };
+        (head, token) = (committed, version);
+    }
+    assert!(!head.owner_history.contains_key(&1));
+    assert_eq!(
+        load_owner_history_entry(&store, &head, Epoch(1))
+            .await
+            .unwrap(),
+        Some(shared_entry)
+    );
+    let bytes = store.get(&path, None).await.unwrap().bytes;
+    assert!(serde_json::from_slice::<StagedRevision>(&bytes).is_err());
+    assert_eq!(PartitionHead::from_json_bytes(&bytes).unwrap(), head);
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    json["shared_a5_since_epoch"] = 2.into();
+    assert!(PartitionHead::from_json_bytes(&serde_json::to_vec(&json).unwrap()).is_err());
 }
 
 #[tokio::test]

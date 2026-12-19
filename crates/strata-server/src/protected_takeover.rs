@@ -102,7 +102,9 @@ impl TakeoverPolicy {
         if !self.allows_head(head) || head.owner_node_epoch == 0 {
             return false;
         }
-        if head.activated {
+        if head.requires_protected_a5_recovery() {
+            true
+        } else if head.activated {
             !replica.has_intact_barrier_for_epoch(head.epoch).await
         } else {
             head.sealed_recovery_required
@@ -130,7 +132,9 @@ impl TakeoverPolicy {
     }
 
     fn allows_head(&self, head: &PartitionHead) -> bool {
-        self.streams.includes(head) && head.degraded && head.prev_quorum.is_none()
+        self.streams.includes(head)
+            && (head.degraded || head.requires_protected_a5_recovery())
+            && head.prev_quorum.is_none()
     }
 }
 

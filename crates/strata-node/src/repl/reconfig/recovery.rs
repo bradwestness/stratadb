@@ -28,6 +28,12 @@ impl PartitionOwner {
             Some(_) => Some(Epoch(self.head.epoch.0.saturating_add(1))),
             None => (!self.head.activated).then_some(self.head.epoch),
         };
+        if restart_stamp.is_some() && self.head.requires_protected_a5_recovery() {
+            return Err(CoordError::SealedRecoveryRequired {
+                epoch: self.head.epoch,
+            }
+            .into());
+        }
         if let Some(queue) = self.protected_staged_queue().filter(|_| self.head.degraded) {
             let boot =
                 env.local_node_epoch(&self.node_id)

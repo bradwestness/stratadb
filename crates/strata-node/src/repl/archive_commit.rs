@@ -21,16 +21,19 @@ const STAGED_ARCHIVE_BUDGET: Duration = Duration::from_secs(2);
 pub(super) struct StagedArchiveScope {
     generation: u64,
     retention_class: RetentionClass,
+    shared_only: bool,
     boot: NonZeroU64,
     check_boot: bool,
 }
 
 impl StagedArchiveScope {
     pub(super) fn publication_mode(scope: Option<Self>) -> A5ArchiveMode {
-        if scope.is_some() {
-            A5ArchiveMode::Staged
-        } else {
-            A5ArchiveMode::Legacy
+        match scope {
+            Some(Self {
+                shared_only: true, ..
+            }) => A5ArchiveMode::Shared,
+            Some(_) => A5ArchiveMode::Staged,
+            None => A5ArchiveMode::Legacy,
         }
     }
 
@@ -45,6 +48,7 @@ impl StagedArchiveScope {
         let scope = Self {
             generation: head.generation,
             retention_class: head.retention_class,
+            shared_only: head.uses_shared_a5(),
             boot,
             check_boot,
         };
@@ -75,6 +79,7 @@ impl StagedArchiveScope {
         head.degraded
             && self.generation == head.generation
             && self.retention_class == head.retention_class
+            && self.shared_only == head.uses_shared_a5()
             && (head.owner_node_epoch == self.boot.get()
                 || !head.activated && head.owner_node_epoch == 0)
     }
@@ -82,12 +87,7 @@ impl StagedArchiveScope {
 
 impl PartitionOwner {
     pub(super) fn require_staged_archive_mode(&self) -> Result<(), ReplError> {
-        if self.head.a5_archive_mode() == A5ArchiveMode::Staged && self.staged_archive.is_none() {
-            return Err(ReplError::StagedArchiveRequired {
-                epoch: self.head.epoch,
-            });
-        }
-        Ok(())
+        require_archive_mode(&self.head, self.staged_archive.is_some())
     }
 
     pub(super) async fn degraded_read_index<E: Env>(
@@ -97,6 +97,7 @@ impl PartitionOwner {
         let target = self.commit_index;
         let result = verify_degraded_authority(env, &self.head, &self.node_id, target).await;
         let (current, _) = self.map_fenced(result)?;
+        require_archive_mode(&current, self.staged_archive.is_some())?;
         if self.staged_archive.is_some() && current.acknowledged_a5_position() > Some(target) {
             self.ready = false;
             return Err(ReplError::EpochNotActivated {
@@ -173,25 +174,16 @@ impl PartitionOwner {
             self.record_a5_attempt(env, position);
         }
         let node_id = self.node_id.clone();
+        let verify_receipt = |head: &PartitionHead| {
+            verify_a5_receipt_scope(head, generation, incarnation, stage_scope)
+        };
         self.cas_same_epoch_head_update(
             env,
             |head| {
-                head.generation == generation
-                    && head.owner_node_epoch == incarnation
-                    && stage_scope.is_none_or(|scope| scope.matches(head))
-                    && head.acknowledged_a5_position() >= Some(position)
+                verify_receipt(head).is_ok() && head.acknowledged_a5_position() >= Some(position)
             },
             |head, nonce| {
-                if head.generation != generation || head.owner_node_epoch != incarnation {
-                    return Err(CoordError::InvalidTransition(
-                        "A5 acknowledgement belongs to a different owner incarnation".into(),
-                    ));
-                }
-                if stage_scope.is_some_and(|scope| !scope.matches(head)) {
-                    return Err(CoordError::InvalidTransition(
-                        "A5 acknowledgement belongs to a different staged archive stream".into(),
-                    ));
-                }
+                verify_receipt(head)?;
                 head.next_acknowledge_a5(nonce, position)
             },
             || StagedArchiveScope::verify_boot(stage_scope, env, &node_id),
@@ -216,23 +208,26 @@ impl PartitionOwner {
             None
         };
         let check = self.store_check();
-        let upload_res = upload_degraded_range(
-            env,
-            &self.head.partition_id,
-            self.head.epoch,
-            &self.local_replica,
-            &mut self.degraded_uploaded_pos,
-            target_pos,
-            check,
-        )
-        .await;
-        self.map_fenced(upload_res)?;
+        if !self.head.uses_shared_a5() {
+            let upload_res = upload_degraded_range(
+                env,
+                &self.head.partition_id,
+                self.head.epoch,
+                &self.local_replica,
+                &mut self.degraded_uploaded_pos,
+                target_pos,
+                check,
+            )
+            .await;
+            self.map_fenced(upload_res)?;
+        }
         if stage_scope.is_some() {
             let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
             self.check_local_not_fenced(log).await?;
         }
         let post = verify_authority(env, &self.head, &self.node_id, target_pos, check).await;
         let (head, token) = self.map_fenced(post)?;
+        require_archive_mode(&head, stage_scope.is_some())?;
         Ok(VerifiedDegradedUpload {
             stage_scope,
             head,
@@ -255,14 +250,15 @@ impl PartitionOwner {
         Ok(upload.stage_scope)
     }
 
-    async fn verify_staged_archive<E: Env>(
+    pub(super) async fn verify_staged_archive<E: Env>(
         &self,
         env: &E,
         archive: &StagedArchive,
         target_pos: LogPosition,
     ) -> Result<StagedArchiveScope, ReplError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        let scope = StagedArchiveScope::for_head(env, &self.head, archive.requires_binding())?;
+        let binding = archive.requires_binding() || self.head.uses_shared_a5();
+        let scope = StagedArchiveScope::for_head(env, &self.head, binding)?;
         // Activation publishes the boot stamp along with the new barrier for an initial claim.
         let mut head = self.head.clone();
         head.owner_node_epoch = scope.boot.get();
@@ -282,7 +278,7 @@ impl PartitionOwner {
             .map_err(|err| map_archive_failure(target_pos, err.into()))?;
         let upload = async {
             let mut queue = archive.queue().lock().await;
-            if archive.requires_binding() {
+            if binding {
                 queue.verify_takeover_stream(env, &head, &head.owner, scope.boot.get())?;
             }
             if queue
@@ -304,6 +300,34 @@ impl PartitionOwner {
             result = upload => result.map(|()| scope).map_err(|err| map_archive_failure(target_pos, err)),
         }
     }
+}
+
+fn require_archive_mode(head: &PartitionHead, staged: bool) -> Result<(), ReplError> {
+    if !staged && (head.uses_shared_a5() || head.a5_archive_mode().requires_shared_receipt()) {
+        return Err(ReplError::StagedArchiveRequired { epoch: head.epoch });
+    }
+    Ok(())
+}
+
+fn verify_a5_receipt_scope(
+    head: &PartitionHead,
+    generation: u64,
+    incarnation: u64,
+    scope: Option<StagedArchiveScope>,
+) -> Result<(), CoordError> {
+    require_archive_mode(head, scope.is_some())
+        .map_err(|err| CoordError::InvalidTransition(err.to_string()))?;
+    if head.generation != generation || head.owner_node_epoch != incarnation {
+        return Err(CoordError::InvalidTransition(
+            "A5 acknowledgement belongs to a different owner incarnation".into(),
+        ));
+    }
+    if scope.is_some_and(|scope| !scope.matches(head)) {
+        return Err(CoordError::InvalidTransition(
+            "A5 acknowledgement belongs to a different staged archive stream".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) struct VerifiedDegradedUpload {

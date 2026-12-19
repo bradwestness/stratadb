@@ -20,6 +20,7 @@ pub mod regrow;
 pub mod replica;
 mod replica_log;
 pub mod rpc;
+mod shared_a5;
 pub mod shrink;
 pub mod staged_authority;
 mod stle;

@@ -88,6 +88,14 @@ pub(super) async fn activate_starting_owner(
     if head.owner != ctx.node_id {
         return Ok(Startup::Ready);
     }
+    if head.shared_a5_since_epoch.is_some() {
+        anyhow::ensure!(
+            ctx.staged_a5
+                .as_ref()
+                .is_some_and(|streams| streams.includes(&head)),
+            "shared A5 requires network.staged_a5 and matching protected archive settings"
+        );
+    }
     if let Some(policy) = takeover
         && policy.recovers_on_startup(&head, replica).await
     {

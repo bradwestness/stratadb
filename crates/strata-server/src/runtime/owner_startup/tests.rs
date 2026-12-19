@@ -1,4 +1,6 @@
-use strata_node::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head};
+use std::num::NonZeroU64;
+
+use strata_node::coord::{A5ArchiveMode, ArchiveFenceRef, HeadCasOutcome, cas_update_head};
 use strata_substrate::{Epoch, LogPosition};
 
 use super::super::tests::{staged_startup_config, startup_context};
@@ -25,6 +27,50 @@ async fn staged_context(
         (head, token),
         move |ctx: &Arc<ServerContext>| uploader.spawn(ctx),
     )
+}
+
+#[tokio::test]
+async fn pending_shared_shrink_opens_a_staged_worker_for_quorum_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = staged_startup_config(dir.path());
+    let (mut ctx, head, _) = startup_context(&cfg, 7).await;
+    let takeover = TakeoverPolicy::configured(&cfg).unwrap().unwrap();
+    ctx.staged_a5 = Some(takeover.streams().clone());
+    let mut shared = head.next_activate_at(2, Some(LogPosition(1))).unwrap();
+    shared.owner_node_epoch = 6;
+    shared.shared_a5_since_epoch = NonZeroU64::new(1);
+    let entry = shared.owner_history.get_mut(&1).unwrap();
+    entry.node_epoch = 6;
+    entry.last_position = Some(LogPosition(1));
+    entry.a5_archive_mode = A5ArchiveMode::Shared;
+    let pending = shared
+        .next_add_learner("node-b", 3)
+        .unwrap()
+        .next_promote_regrow("node-b", 4)
+        .unwrap()
+        .next_activate_at(5, Some(LogPosition(2)))
+        .unwrap()
+        .next_shrink_degraded("node-a", 6)
+        .unwrap();
+    assert!(pending.uses_shared_a5());
+    assert!(
+        !takeover
+            .recovers_on_startup(&pending, ctx.replica.as_ref().unwrap())
+            .await
+    );
+    assert!(
+        archive_runtime::prepare_bootstrap(&mut ctx, Some(&pending))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ctx.bootstrap_archive
+            .as_ref()
+            .unwrap()
+            .queue(&pending)
+            .is_ok()
+    );
 }
 
 async fn wait_for_archive(ctx: &ServerContext, head: HeadRecord) -> PendingActivation {

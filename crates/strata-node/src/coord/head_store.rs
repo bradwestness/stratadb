@@ -161,6 +161,7 @@ fn validate_head_transition(
         ));
     }
     validate_sealed_claim_transition(current, next)?;
+    current.validate_shared_a5_transition(next)?;
     if current.retention_class != next.retention_class
         && (current.acknowledged_a5_position().is_some()
             || current.pending_archive_next_seq() > 1

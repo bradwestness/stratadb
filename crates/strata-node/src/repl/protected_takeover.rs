@@ -168,6 +168,12 @@ where
         storm_guard: &mut StormGuard,
     ) -> Result<FailoverOutcome, ProtectedTakeoverError> {
         let snapshot = self.request.snapshot;
+        if snapshot.head().requires_protected_a5_recovery() && self.staged_archive.is_none() {
+            return Err(ReplError::StagedArchiveRequired {
+                epoch: snapshot.head().epoch,
+            }
+            .into());
+        }
         let env = self.env;
         let partition_id = &snapshot.head().partition_id;
         validate_fenced_takeover(
@@ -309,7 +315,10 @@ where
             && head.tier_profile == TierProfile::Full
             && head.prev_quorum.is_none()
             && head.archive_fence.is_some();
-        if head.activated || !eligible_claim {
+        let local_fallback = head.is_pending_shared_regrow_fallback()
+            && self.env.local_node_epoch(&head.owner).map(NonZeroU64::get)
+                == Some(head.owner_node_epoch);
+        if head.activated || !eligible_claim || local_fallback {
             self.verify_staged_candidate(&head.owner, None, guard)
                 .await?;
             return Ok(owner.recover_and_activate(self.env).await?);

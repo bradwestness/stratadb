@@ -70,6 +70,9 @@ pub async fn compute_archive_fence<S: ObjectStore>(
             head.tier_profile
         ))));
     }
+    if head.requires_protected_a5_recovery() {
+        return Err(CoordError::SealedRecoveryRequired { epoch: head.epoch }.into());
+    }
     if !head.degraded {
         return Ok(None);
     }
@@ -171,7 +174,10 @@ async fn sealed_claim_fence(
     store: &impl ObjectStore,
     head: &PartitionHead,
 ) -> Result<(ArchiveFenceRef, OwnerHistoryEntry), CoordError> {
-    if !head.degraded || head.tier_profile != TierProfile::Full || head.prev_quorum.is_some() {
+    if !(head.degraded || head.requires_protected_a5_recovery())
+        || head.tier_profile != TierProfile::Full
+        || head.prev_quorum.is_some()
+    {
         return Err(CoordError::InvalidTransition(
             "sealed recovery requires a degraded full-profile claim with no pending prior quorum"
                 .into(),
@@ -230,6 +236,12 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
     base_stagger: Duration,
     recovery: FencedTakeoverPlan<'_, E::PrimaryStore>,
 ) -> Result<FailoverOutcome, FencedRestoreError> {
+    if recovery.snapshot.head().requires_protected_a5_recovery() {
+        return Err(ReplError::StagedArchiveRequired {
+            epoch: recovery.snapshot.head().epoch,
+        }
+        .into());
+    }
     validate_fenced_takeover(
         env,
         self_node_id,

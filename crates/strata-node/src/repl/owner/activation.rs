@@ -24,6 +24,9 @@ impl PartitionOwner {
         log: &E::Log,
     ) -> Result<Option<LogPosition>, ReplError> {
         require_activation_incarnation(env, &self.node_id, &self.head)?;
+        if self.head.is_pending_shared_regrow_fallback() {
+            self.verify_pending_shared_regrow_prefix(env, log).await?;
+        }
         let prepared = self.prepared_activation(env, log).await?;
         let barrier_pos = prepared.barrier.position;
         let recovered_commit = prepared.recovered_commit;
@@ -78,19 +81,21 @@ impl PartitionOwner {
             self.map_fenced(res)?;
         }
         confirm_takeover_fence(env.primary_store(), &self.head).await?;
-        let res = recover_degraded_segments(
-            env,
-            log,
-            &self.head,
-            &self.local_replica,
-            self.store_check(),
-        )
-        .await;
-        let degraded_res = self.map_fenced(res)?;
-        recovered_commit = recovered_commit.max(degraded_res.recovered_pos);
-        self.degraded_uploaded_pos = self
-            .degraded_uploaded_pos
-            .max(degraded_res.verified_uploaded_pos);
+        if self.head.shared_a5_since_epoch.is_none() {
+            let res = recover_degraded_segments(
+                env,
+                log,
+                &self.head,
+                &self.local_replica,
+                self.store_check(),
+            )
+            .await;
+            let degraded_res = self.map_fenced(res)?;
+            recovered_commit = recovered_commit.max(degraded_res.recovered_pos);
+            self.degraded_uploaded_pos = self
+                .degraded_uploaded_pos
+                .max(degraded_res.verified_uploaded_pos);
+        }
 
         let prev_res = reconcile_prev_quorum_if_needed(
             env,

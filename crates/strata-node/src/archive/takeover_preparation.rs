@@ -79,6 +79,8 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
     /// Pins preparation to a head and an anchor. Explicit classes for an older
     /// activation take precedence over advisory catalogs. Each explicit set must
     /// be nonempty. The final activation uses the authoritative head's class.
+    /// After shared A5 cutover, a historical range without a class hint may
+    /// be supplied by recovered copies in later sealed streams.
     /// The first step verifies the pinned head and initializes discovery.
     pub fn new(
         snapshot: &'a TakeoverSnapshot<'a, S>,
@@ -235,17 +237,29 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             self.phase = PreparationPhase::Fence(0);
             return Ok(ArchiveTakeoverStep::Continue);
         };
+        let head = self.snapshot.head();
+        let next_range = PreparationPhase::Select {
+            range: range_index + 1,
+            class: 0,
+        };
+        let classes = self
+            .classes
+            .select(&requirement, head.shared_a5_since_epoch.is_some())?;
+        if classes.is_empty() {
+            self.classes.selected.insert(requirement.epoch, classes);
+            self.phase = next_range;
+            return Ok(ArchiveTakeoverStep::Continue);
+        }
         // Retirement covers the entire boot, including streams in other classes.
         if self.staged_successor.as_ref() == Some(requirement.incarnation) {
             return Err(TakeoverPreparationError::StagedSuccessorStream(
                 requirement.incarnation.clone(),
             ));
         }
-        let mut classes = self.classes.select(&requirement)?.into_iter();
+        let mut classes = classes.into_iter();
         let class = classes
             .nth(class_index)
             .ok_or(TakeoverPreparationError::Incomplete)?;
-        let head = self.snapshot.head();
         self.fences.add(&requirement, class, || {
             let proof = protection(requirement.incarnation, class);
             if let FenceRetention::Protected(store) = proof
@@ -269,10 +283,7 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             .or_default()
             .insert(class);
         self.phase = if classes.len() == 0 {
-            PreparationPhase::Select {
-                range: range_index + 1,
-                class: 0,
-            }
+            next_range
         } else {
             PreparationPhase::Select {
                 range: range_index,
@@ -332,6 +343,7 @@ impl RetentionSelection {
     fn select(
         &self,
         requirement: &ReplayUploadRequirement<'_>,
+        allow_recovered_copies: bool,
     ) -> Result<BTreeSet<RetentionClass>, TakeoverPreparationError> {
         let epoch = requirement.epoch;
         if let Some(class) = requirement.retention_class {
@@ -348,9 +360,9 @@ impl RetentionSelection {
             Some(classes) if classes.len() > 1 => {
                 Err(TakeoverPreparationError::AmbiguousRetentionClass(epoch))
             }
-            hint => hint
-                .cloned()
-                .ok_or(TakeoverPreparationError::UnknownRetentionClass(epoch)),
+            Some(classes) => Ok(classes.clone()),
+            None if allow_recovered_copies => Ok(BTreeSet::new()),
+            None => Err(TakeoverPreparationError::UnknownRetentionClass(epoch)),
         }
     }
 }

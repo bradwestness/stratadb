@@ -1,5 +1,5 @@
 use rand::rngs::SmallRng;
-use strata_substrate::memory::{ManualClock, NoopTransport};
+use strata_substrate::memory::ManualClock;
 
 use super::*;
 
@@ -11,7 +11,7 @@ struct SharedStoreEnv {
 impl Env for SharedStoreEnv {
     type PrimaryStore = PausedReadStore;
     type Log = MemoryLogDevice;
-    type PeerTransport = NoopTransport;
+    type PeerTransport = <RecoveryEnv<PausedReadStore> as Env>::PeerTransport;
     type EnvClock = ManualClock;
     type Rng = SmallRng;
 

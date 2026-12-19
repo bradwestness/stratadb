@@ -9,8 +9,7 @@ use strata_substrate::{
 
 use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::{
-    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef,
-    TierProfile,
+    CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
 };
 
 use super::archive_commit::StagedArchiveScope;
@@ -410,7 +409,7 @@ fn verify_activation_conflict<E: Env>(
         });
     }
     if stage_scope.is_some()
-        && (head.a5_archive_mode() != A5ArchiveMode::Staged
+        && (head.a5_archive_mode() != StagedArchiveScope::publication_mode(stage_scope)
             || head
                 .owner_history
                 .get(&head.epoch.0)

@@ -11,6 +11,7 @@ use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 
 mod activation;
 mod restart;
+mod shared_a5;
 
 impl PartitionHead {
     /// Rejects state transitions on terminal (`Split` / `Dropped`) partitions (`I7`).
@@ -75,7 +76,7 @@ impl PartitionHead {
         next.activated = false;
         next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        Self::record_successor(&mut next);
+        self.record_successor(&mut next)?;
         next.validate()?;
         Ok(next)
     }
@@ -135,7 +136,7 @@ impl PartitionHead {
         next.activated = false;
         next.archive_fence = archive_fence.or(carried_fence);
         next.prev_quorum = carry_prev_quorum(self);
-        Self::record_successor(&mut next);
+        self.record_successor(&mut next)?;
         next.validate()?;
         Ok(next)
     }
@@ -318,7 +319,7 @@ impl PartitionHead {
         next.activated = false;
         next.archive_fence = self.carry_archive_fence()?;
         next.prev_quorum = carry_prev_quorum(self);
-        Self::record_successor(&mut next);
+        self.record_successor(&mut next)?;
         next.validate()?;
         Ok(next)
     }
@@ -352,7 +353,7 @@ impl PartitionHead {
         Ok(())
     }
 
-    fn record_successor(next: &mut Self) {
+    fn record_successor(&self, next: &mut Self) -> Result<(), CoordError> {
         next.sealed_recovery_required = false;
         next.sealed_recovery_anchor = None;
         next.owner_history.insert(
@@ -362,6 +363,11 @@ impl PartitionHead {
         while next.owner_history.len() > MAX_OWNER_HISTORY {
             next.owner_history.pop_first();
         }
+        if self.shared_a5_since_epoch.is_some() && !self.activated {
+            // Sealed replay needs an explicit record for every skipped epoch after cutover.
+            self.record_abandoned_predecessor(next)?;
+        }
+        Ok(())
     }
 }
 
