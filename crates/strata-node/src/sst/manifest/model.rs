@@ -97,7 +97,7 @@ impl FoldedReplay {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ManifestPrefix {
     pub applied_position: LogPosition,
     pub applied_hlc_us: u64,

@@ -26,6 +26,8 @@ use crate::env::{ConfiguredLogDevice, ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
+mod base_adoption;
+mod compaction_runtime;
 mod fold_runtime;
 mod owner_startup;
 mod replica_reads;

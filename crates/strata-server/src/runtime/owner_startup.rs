@@ -94,7 +94,7 @@ pub(crate) async fn install_activated_store(
         ..DocStoreConfig::default()
     };
     let attempted = owner_head(&owner);
-    recover_and_publish_store(ctx, owner, doc_cfg, archive)
+    Box::pin(recover_and_publish_store(ctx, owner, doc_cfg, archive))
         .await
         .map_err(|err| with_install_fence(err, || attempted))
 }
@@ -349,7 +349,14 @@ async fn run_owner_tasks(
         protected_takeover::run_until_owner(ctx, policy, group_depth).await?;
     }
     if !ctx.is_shutting_down() {
-        tokio::try_join!(archive_runtime::run(ctx), super::fold_runtime::run(ctx))?;
+        // Poll fold first. The FIFO permit gives queued publications their turn.
+        let publication = tokio::sync::Mutex::new(());
+        tokio::try_join!(
+            biased;
+            archive_runtime::run(ctx),
+            super::fold_runtime::run(ctx, &publication),
+            super::compaction_runtime::run(ctx, &publication),
+        )?;
     }
     Ok(())
 }

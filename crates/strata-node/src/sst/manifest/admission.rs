@@ -3,6 +3,8 @@
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, ObjectPath, ObjectStore, PutAdmission, PutMode, Stored};
 
+use crate::object_io::MetadataIo;
+
 use super::ManifestError;
 
 pub(super) enum JournalAdmission<'a, L> {
@@ -43,11 +45,12 @@ impl<'a, L: LogDevice> JournalAdmission<'a, L> {
         path: &ObjectPath,
         bytes: Bytes,
         mode: PutMode,
+        io_mode: MetadataIo,
         on_dispatch: impl FnOnce() + Send,
     ) -> Result<Stored, ManifestError> {
         let Self::Promised { log, epoch } = self else {
             on_dispatch();
-            return Ok(store.put(path, bytes, mode).await?);
+            return Ok(io_mode.put(store, path, bytes, mode).await?);
         };
         let mut mismatch = false;
         let guard = JournalPut {
@@ -56,7 +59,7 @@ impl<'a, L: LogDevice> JournalAdmission<'a, L> {
             on_dispatch,
             mismatch: &mut mismatch,
         };
-        let result = store.put_admitted(path, bytes, mode, guard).await;
+        let result = io_mode.put_admitted(store, path, bytes, mode, guard).await;
         if mismatch {
             return reject_mismatch(log, epoch).await;
         }

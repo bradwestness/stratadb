@@ -1,21 +1,21 @@
 //! Point lookups at one published immutable base-store prefix.
 
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectStore, StoreError};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath, ObjectStore, StoreError};
 use tokio::runtime::{Handle, Id};
+
+use crate::object_io::MetadataIo;
 
 use super::{
     SstReader, SstRecord, SstStoreError, TABLE_READ_TIMEOUT,
     cache::{FillAdmission, ReadCache},
-    manifest::{
-        ManifestScope, ManifestSnapshot, SstManifest, SstRef,
-        io::{MetadataRead, load_snapshot},
-    },
+    manifest::{ManifestScope, ManifestSnapshot, SstManifest, SstRef, io::load_snapshot},
     objects::TableReader,
 };
 
@@ -63,7 +63,7 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
         Self::load_from(
             Self::cached_source(store, clock)?,
             scope,
-            MetadataRead::Direct,
+            MetadataIo::Direct,
         )
         .await
     }
@@ -76,7 +76,7 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
         Self::load_from(
             Self::cached_source(store, clock)?,
             scope,
-            MetadataRead::Readback,
+            MetadataIo::Background,
         )
         .await
     }
@@ -116,7 +116,7 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         Self::load_from(
             SnapshotSource::Fresh(env.primary_store()),
             scope,
-            MetadataRead::Direct,
+            MetadataIo::Direct,
         )
         .await
     }
@@ -124,7 +124,7 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
     async fn load_from(
         source: SnapshotSource<'a, S>,
         scope: ManifestScope,
-        metadata: MetadataRead,
+        metadata: MetadataIo,
     ) -> Result<Self, SstStoreError> {
         let pinned =
             load_snapshot(source.store(), &scope, &scope.current_path()?, metadata).await?;
@@ -175,12 +175,22 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         }
     }
 
-    pub(crate) async fn verify_tables(&self, clock: &impl Clock) -> Result<(), SstStoreError> {
+    /// Reuses a previously verified base's exact references when both snapshots
+    /// cover the same prefix in the same store without tightening the bounds.
+    pub(crate) async fn verify_tables(
+        &self,
+        clock: &impl Clock,
+        verified_base: Option<&Self>,
+    ) -> Result<(), SstStoreError> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
+        let inherited = self.inherited_references(manifest, verified_base);
         let tables = self.table_reader();
         for table in manifest.levels.iter().flatten() {
+            if inherited.get(&table.path) == Some(&table) {
+                continue;
+            }
             tokio::select! {
                 biased;
                 () = clock.sleep(TABLE_READ_TIMEOUT) => {
@@ -192,6 +202,33 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
             }
         }
         Ok(())
+    }
+
+    fn inherited_references<'b>(
+        &self,
+        manifest: &SstManifest,
+        verified_base: Option<&'b Self>,
+    ) -> BTreeMap<&'b ObjectPath, &'b SstRef> {
+        let Some(prior) = verified_base
+            .filter(|base| {
+                self.scope == base.scope && std::ptr::eq(self.source.store(), base.source.store())
+            })
+            .and_then(Self::manifest)
+            .filter(|prior| prior.is_content_bound() && prior.prefix() == manifest.prefix())
+        else {
+            return BTreeMap::new();
+        };
+        let (position, epoch) = manifest.table_version_limits();
+        let (prior_position, prior_epoch) = prior.table_version_limits();
+        if position < prior_position || epoch < prior_epoch {
+            return BTreeMap::new();
+        }
+        prior
+            .levels
+            .iter()
+            .flatten()
+            .map(|table| (&table.path, table))
+            .collect()
     }
 
     async fn verify_table(

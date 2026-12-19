@@ -41,6 +41,12 @@ pub struct PartitionDocumentStore {
 }
 
 impl PartitionDocumentStore {
+    /// Returns the installed immutable base version, or zero for an empty base.
+    #[must_use]
+    pub const fn base_manifest_version(&self) -> u64 {
+        self.state.base_version()
+    }
+
     /// Returns a shared reference to the underlying [`PartitionOwner`].
     #[must_use]
     pub const fn owner(&self) -> &PartitionOwner {

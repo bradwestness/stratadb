@@ -67,7 +67,7 @@ impl RecoveredBase {
         let Some(manifest) = usable_manifest(owner, &snapshot)? else {
             return Ok(None);
         };
-        snapshot.verify_tables(env.clock()).await?;
+        snapshot.verify_tables(env.clock(), None).await?;
         Ok(Some(RecoveredOverlay {
             prefix: manifest.prefix(),
             base: snapshot,

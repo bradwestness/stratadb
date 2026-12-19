@@ -7,6 +7,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
+use crate::object_io::MetadataIo;
+
 use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range, validate_segment_id};
 use super::head::{ArchiveFenceRef, PartitionHead, archive_fence_path, head_path};
 use super::head_retirement::HeadRecord;
@@ -61,7 +63,15 @@ pub async fn load_head<S: ObjectStore>(
     store: &S,
     partition_id: &str,
 ) -> Result<(PartitionHead, VersionToken), CoordError> {
-    let record = load_head_record(store, partition_id).await?;
+    load_head_with_mode(store, partition_id, MetadataIo::Direct).await
+}
+
+pub(crate) async fn load_head_with_mode(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    mode: MetadataIo,
+) -> Result<(PartitionHead, VersionToken), CoordError> {
+    let record = read_head_record(store, partition_id, mode).await?;
     let token = record.token().clone();
     Ok((record.head, token))
 }
@@ -70,9 +80,17 @@ pub(super) async fn load_head_record<S: ObjectStore>(
     store: &S,
     partition_id: &str,
 ) -> Result<HeadRecord, CoordError> {
+    read_head_record(store, partition_id, MetadataIo::Direct).await
+}
+
+async fn read_head_record(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    mode: MetadataIo,
+) -> Result<HeadRecord, CoordError> {
     let path = head_path(partition_id)?;
-    let obj = store
-        .get(&path, Some(coord_read_range()))
+    let obj = mode
+        .get(store, &path, Some(coord_read_range()))
         .await
         .map_err(|err| match err {
             StoreError::NotFound(_) => CoordError::HeadNotFound(partition_id.to_owned()),

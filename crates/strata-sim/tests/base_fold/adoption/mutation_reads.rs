@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use strata_node::doc::{ColdMutationRead, MutationReads};
 
@@ -95,10 +95,65 @@ async fn mutation_before_images_are_revalidated_against_overlay_and_replacement_
         Err(DocError::VersionMismatch { actual: Some(actual), .. }) if actual == newer
     ));
     assert!(adopt(&publish(&env, &store).await, &env, &mut store));
+    reads.retain_current(&store);
     let read = require_cold_read(&env, &mut store, &request, &reads).await;
     reads.resolve(read).await.unwrap();
     assert!(matches!(
         store.put_with_reads(&env, &request, Some(&reads), |_| true).await,
         Err(DocError::VersionMismatch { actual: Some(actual), .. }) if actual == newer
     ));
+}
+
+#[tokio::test]
+async fn a_paused_before_image_survives_compaction_but_not_owner_replacement() {
+    let (env, mut store) = overlay().await;
+    let doc = key("compacted");
+    let original = store.put(&env, put(&doc, OLD)).await.unwrap().version;
+    let folded = publish(&env, &store).await;
+    assert!(adopt(&folded, &env, &mut store));
+    let mut compaction = store
+        .capture_fold()
+        .unwrap()
+        .prepare_compaction_promotion(&env)
+        .await
+        .unwrap()
+        .unwrap()
+        .reserve()
+        .await
+        .unwrap();
+    let mut request = put(&doc, NEW);
+    request.if_version = Some(original);
+    let mut reads = MutationReads::default();
+    let read = require_cold_read(&env, &mut store, &request, &reads).await;
+    env.store.pause(Pause::HoldTableReadback);
+    {
+        let mut lookup = pin!(reads.resolve(read));
+        tokio::select! {
+            biased;
+            () = env.store.reached.notified() => {}
+            result = &mut lookup => panic!("before-image completed before the pause: {result:?}"),
+        }
+        let promoted = compaction.publish().await.unwrap();
+        assert_eq!(promoted.applied(), folded.applied());
+        assert!(adopt(&promoted, &env, &mut store));
+        env.store.release.notify_one();
+        lookup.await.unwrap();
+    }
+    reads.retain_current(&store);
+    // Validate staging against the retained before-image without appending a write.
+    assert!(matches!(
+        store
+            .put_with_reads(&env, &request, Some(&reads), |_| false)
+            .await,
+        Err(DocError::WriteAdmissionClosed)
+    ));
+    let mut replacement = PartitionDocumentStore::open_recovered_with_overlay(
+        store.into_owner(),
+        &env,
+        DocStoreConfig::default(),
+    )
+    .await
+    .unwrap();
+    reads.retain_current(&replacement);
+    require_cold_read(&env, &mut replacement, &request, &reads).await;
 }

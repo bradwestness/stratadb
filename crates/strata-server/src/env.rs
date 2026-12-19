@@ -95,6 +95,35 @@ impl ObjectStore for ConfiguredObjectStore {
         }
     }
 
+    async fn put_background(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        match self {
+            Self::Filesystem(store) => store.put_background(path, body, mode).await,
+            _ => self.put(path, body, mode).await,
+        }
+    }
+
+    async fn put_admitted_background<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        match self {
+            Self::Filesystem(store) => {
+                store
+                    .put_admitted_background(path, body, mode, admission)
+                    .await
+            }
+            _ => self.put_admitted(path, body, mode, admission).await,
+        }
+    }
+
     async fn list(
         &self,
         prefix: Option<&ObjectPath>,

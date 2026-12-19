@@ -280,6 +280,11 @@ impl strata_substrate::PutAdmission for PromiseGuard<'_> {
 
 #[tokio::test]
 async fn guarded_put_checks_the_durable_promise_after_the_file_lock_wait() {
+    verify_promise_after_lock_wait(false).await;
+    verify_promise_after_lock_wait(true).await;
+}
+
+async fn verify_promise_after_lock_wait(background: bool) {
     use strata_substrate::{Epoch, LogDevice, ReplicaMeta};
 
     use super::super::lock::{LOCK_FILE_NAME, open_lock_file};
@@ -302,12 +307,18 @@ async fn guarded_put_checks_the_durable_promise_after_the_file_lock_wait() {
 
     let lock = open_lock_file(&root.join(LOCK_FILE_NAME)).unwrap();
     lock.lock().unwrap();
-    let mut put = std::pin::pin!(store.put_admitted(
-        &path,
-        Bytes::from_static(b"stale update"),
-        PutMode::Update(original.token.clone()),
-        PromiseGuard(&journal),
-    ));
+    let mut put = std::pin::pin!(async {
+        let body = Bytes::from_static(b"stale update");
+        let mode = PutMode::Update(original.token.clone());
+        let guard = PromiseGuard(&journal);
+        if background {
+            store
+                .put_admitted_background(&path, body, mode, guard)
+                .await
+        } else {
+            store.put_admitted(&path, body, mode, guard).await
+        }
+    });
     tokio::time::timeout(DEADLINE, async {
         tokio::select! {
             biased;
@@ -328,4 +339,69 @@ async fn guarded_put_checks_the_durable_promise_after_the_file_lock_wait() {
     let after = store.get(&path, None).await.unwrap();
     assert_eq!(after.token, original.token);
     assert_eq!(after.bytes, bytes);
+}
+
+#[tokio::test]
+async fn cancelled_background_cas_keeps_the_lock_and_allows_runtime_teardown() {
+    use std::fs::TryLockError;
+
+    use strata_substrate::UnguardedPut;
+
+    use super::super::lock::{LOCK_FILE_NAME, open_lock_file};
+
+    let dir = TempDir::new().unwrap();
+    let store = FilesystemObjectStore::open(dir.path()).unwrap();
+    let path = ObjectPath::parse("manifests/current").unwrap();
+    let original = store
+        .put(&path, Bytes::new(), PutMode::Create)
+        .await
+        .unwrap();
+    let next = Bytes::from_static(b"reserved");
+    let (stall, entered, release) = PayloadStall::new();
+    *store.inner.cas_stall.lock().unwrap() = Some(stall);
+    let (cancel, cancelled) = oneshot::channel();
+    let (finished, shutdown) = oneshot::channel();
+    let runner_store = store.clone();
+    let (cas_path, body, token) = (path.clone(), next.clone(), original.token.clone());
+    let runner = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                result = runner_store.put_admitted_background(
+                    &cas_path, body, PutMode::Update(token), UnguardedPut
+                ) => panic!("CAS returned before cancellation: {result:?}"),
+                result = cancelled => result.unwrap(),
+            }
+        });
+        drop(runtime);
+        let _ = finished.send(());
+    });
+
+    let reached = tokio::time::timeout(DEADLINE, entered).await;
+    let _ = cancel.send(());
+    let stopped_while_stalled = tokio::time::timeout(DEADLINE, shutdown).await;
+    let lock = open_lock_file(&dir.path().join(LOCK_FILE_NAME)).unwrap();
+    let held = lock.try_lock();
+    drop(lock);
+    drop(release);
+    runner.join().unwrap();
+    reached.expect("CAS reached the header read").unwrap();
+    assert!(matches!(held, Err(TryLockError::WouldBlock)));
+    stopped_while_stalled
+        .expect("runtime shut down with CAS stalled")
+        .unwrap();
+
+    // A competing foreground CAS must still use its original token after the
+    // dispatched background CAS finishes and releases the exclusive lock.
+    let competing = tokio::time::timeout(
+        DEADLINE,
+        store.put(&path, Bytes::new(), PutMode::Update(original.token)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(competing, Err(StoreError::Precondition(_))));
+    assert_eq!(store.get(&path, None).await.unwrap().bytes, next);
 }

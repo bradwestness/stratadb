@@ -8,12 +8,11 @@ use sha2::{Digest, Sha256};
 use strata_substrate::{Env, Epoch, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError};
 use thiserror::Error;
 
+use crate::object_io::MetadataIo;
+
 use super::{
     SstError, SstReader, file_id,
-    manifest::{
-        ManifestError, ManifestScope, ManifestSnapshot, SstRef,
-        io::{self, MetadataRead},
-    },
+    manifest::{ManifestError, ManifestScope, ManifestSnapshot, SstRef, io},
 };
 
 #[derive(Debug, Error)]
@@ -114,11 +113,19 @@ impl<'a, E: Env> SstStore<'a, E> {
 
     /// Creates a durable table or confirms an idempotent retry with exact byte readback.
     pub async fn upload(&self, table: &PreparedTable) -> Result<SstRef, SstStoreError> {
+        self.upload_with_mode(table, MetadataIo::Direct).await
+    }
+
+    pub(super) async fn upload_with_mode(
+        &self,
+        table: &PreparedTable,
+        mode: MetadataIo,
+    ) -> Result<SstRef, SstStoreError> {
         let reference = &table.reference;
         reference.validate(&self.scope)?;
         let store = self.env.primary_store();
-        match store
-            .put(&reference.path, table.bytes.clone(), PutMode::Create)
+        match mode
+            .put(store, &reference.path, table.bytes.clone(), PutMode::Create)
             .await
         {
             Ok(_) => {}
@@ -144,7 +151,7 @@ impl<'a, E: Env> SstStore<'a, E> {
             self.env.primary_store(),
             &self.scope,
             &self.scope.current_path()?,
-            MetadataRead::Direct,
+            MetadataIo::Background,
         )
         .await
     }
@@ -153,6 +160,12 @@ impl<'a, E: Env> SstStore<'a, E> {
         TableReader::new(self.env.primary_store(), &self.scope)
     }
 
+    pub(super) fn readback_reader(&self) -> TableReader<'_, E::PrimaryStore> {
+        TableReader::pinned(self.env.primary_store(), &self.scope)
+    }
+}
+
+impl<S: ObjectStore> TableReader<'_, S> {
     /// Verifies a durable table against a proposed prefix and returns its content digest.
     pub(super) async fn verify_prefix(
         &self,
@@ -161,7 +174,7 @@ impl<'a, E: Env> SstStore<'a, E> {
         epoch: Epoch,
         prior_digest: Option<&str>,
     ) -> Result<String, SstStoreError> {
-        let bytes = self.reader().read_table(reference).await?;
+        let bytes = self.read_table(reference).await?;
         let digest = content_digest(&bytes);
         check_digest(reference, reference.content_sha256.as_deref(), &digest)?;
         check_digest(reference, prior_digest, &digest)?;

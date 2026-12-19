@@ -8,6 +8,7 @@ pub mod archive;
 pub mod coord;
 pub mod doc;
 pub mod hlc;
+mod object_io;
 pub mod repl;
 pub mod sst;
 

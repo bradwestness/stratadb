@@ -7,12 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- A stalled filesystem compaction write no longer holds Tokio runtime teardown open. Dispatched writes retain their conditional token and exclusive lock until the filesystem operation completes.
 - Manifest boot fencing fails closed when a registry root is missing but its records survive, and a canceled retirement scan leaves reservations made after renewal intact.
 - Cloud conditional PUTs disable HTTP redirects and transport retries. Guarded writes and ordinary S3 and Azure writes report unusable receipts as indeterminate. GCS updates require a positive generation. Use `CloudObjectStore::from_gcs_inner` to enforce this for decorated Arrow GCS clients. Ordinary GCS uploads can still succeed without a usable generation.
 - A newer boot or checked archive retirement fences affected SST manifest writes before superseding the owner. A definite guarded reservation rejection reports a conflict even when the pointer cannot be read.
 - Cached idempotency responses obey the same five-minute committed-HLC window as journal-backed lookups. An applied commit can expire a response even when it remains in the bounded cache.
 
 ### Added
+- Active full-profile owners check their authority before promoting disjoint SSTs without rewriting table objects. Promotions reuse verified SST references without taking a table read slot, and their authority reads use cancellable durable readback. Owners install the exact published base while retaining later document updates and in-flight before-image lookups of the same folded prefix. Folds and compactions share a publication queue with a five-second limit per compaction turn. Replicas refresh a compacted base by verifying replacement tables and reusing verification for unchanged references within the same folded prefix and compatible version bounds.
 - Activated owners can publish a reserved SST compaction through the same fenced manifest update as a fold. The object-store adapter dispatches each reservation and publication CAS under the manifest partition’s durable journal promise guard after preparing the write. Retries reuse the prepared table names and keep the folded position and replay metadata.
 - The SST store can prepare a bounded compaction of the oldest level-zero table and its overlapping level-one tables. It preserves tombstones and reuses the existing table when its key range is disjoint.
 - Owner recovery checks an SST fold's replay metadata against the journal before installing the document base.

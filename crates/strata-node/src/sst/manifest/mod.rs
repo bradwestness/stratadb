@@ -15,8 +15,8 @@ mod tests;
 pub use model::{CurrentManifest, FoldedReplay, SstManifest, SstRef};
 pub use scope::ManifestScope;
 pub use writer::{
-    CompactionError, ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter,
-    ReservedCompaction,
+    CompactionError, CompactionPlan, ManifestReservation, ManifestSnapshot, ManifestStore,
+    ManifestWriter, ReservedCompaction,
 };
 
 pub(crate) use {model::ManifestPrefix, writer::ReservedManifest};

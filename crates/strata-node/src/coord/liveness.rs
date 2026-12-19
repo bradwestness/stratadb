@@ -8,6 +8,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
+use crate::object_io::MetadataIo;
+
 use super::error::{
     CoordError, MAX_COORD_JSON_BYTES, coord_read_range, map_decode_validation_err,
     parse_coord_path, validate_advertise_addr, validate_segment_id,
@@ -32,7 +34,7 @@ pub(crate) async fn require_current_boot(
     node_id: &str,
     boot: NonZeroU64,
 ) -> Result<(), CoordError> {
-    current_boot_token(store, node_id, boot.get()).await?;
+    current_boot_token(store, node_id, boot.get(), MetadataIo::Direct).await?;
     Ok(())
 }
 
@@ -40,9 +42,10 @@ pub(crate) async fn current_boot_token(
     store: &impl ObjectStore,
     node_id: &str,
     boot: u64,
+    mode: MetadataIo,
 ) -> Result<Option<VersionToken>, CoordError> {
     let path = liveness_path(node_id)?;
-    match super::liveness_state::read(store, node_id, &path).await? {
+    match super::liveness_state::read_with_mode(store, node_id, &path, mode).await? {
         Some((state, _)) if state.supersedes(boot) => Err(CoordError::SupersededBoot {
             node_id: node_id.to_owned(),
             boot,

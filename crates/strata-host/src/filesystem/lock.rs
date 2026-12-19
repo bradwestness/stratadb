@@ -6,11 +6,68 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use strata_substrate::{PutAdmission, StoreError, UnguardedPut};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, oneshot};
+use tokio::sync::{
+    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore, SemaphorePermit, oneshot,
+};
 
 #[cfg(unix)]
 pub(super) const LOCK_FILE_NAME: &str = ".store.lock";
 const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+// A blocked syscall keeps its slot even when the caller gives up. Keep this
+// pool separate from advisory reads and from Tokio's blocking pool.
+static BACKGROUND_WRITE_SLOTS: Semaphore = Semaphore::const_new(8);
+
+#[derive(Clone, Copy)]
+pub(super) enum LockExecution {
+    Direct,
+    Background,
+}
+
+enum Worker {
+    Direct,
+    Background { _slot: SemaphorePermit<'static> },
+}
+
+impl Worker {
+    fn spawn(self, work: impl FnOnce(Self) + Send + 'static) -> Result<(), StoreError> {
+        match self {
+            Self::Direct => drop(tokio::task::spawn_blocking(move || work(self))),
+            Self::Background { .. } => {
+                std::thread::Builder::new()
+                    .name("strata-fs-background-write".into())
+                    .spawn(move || work(self))
+                    .map_err(|e| StoreError::Unavailable(format!("start background write: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_lock(
+        execution: LockExecution,
+        path: PathBuf,
+        mode: LockMode,
+    ) -> Result<Option<(File, Self)>, StoreError> {
+        let worker = match execution {
+            LockExecution::Direct => Self::Direct,
+            LockExecution::Background => Self::Background {
+                _slot: BACKGROUND_WRITE_SLOTS.try_acquire().map_err(|e| {
+                    StoreError::Unavailable(format!("acquire background write slot: {e}"))
+                })?,
+            },
+        };
+        let (done, result) = oneshot::channel();
+        worker.spawn(move |worker| {
+            if !done.is_closed() {
+                let found = try_lock_file(&path, mode).map(|file| file.map(|file| (file, worker)));
+                let _ = done.send(found);
+            }
+        })?;
+        result
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store lock task failed: {e}")))?
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum LockMode {
@@ -48,13 +105,20 @@ impl StoreLock {
         operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
         task_failed: impl FnOnce() -> StoreError + Send,
     ) -> Result<T, StoreError> {
-        self.run_admitted(mode, operation, task_failed, UnguardedPut)
-            .await
+        self.run_admitted(
+            mode,
+            LockExecution::Direct,
+            operation,
+            task_failed,
+            UnguardedPut,
+        )
+        .await
     }
 
     pub(super) async fn run_admitted<T: Send + 'static, A: PutAdmission>(
         &self,
         mode: LockMode,
+        execution: LockExecution,
         operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
         task_failed: impl FnOnce() -> StoreError + Send,
         admission: A,
@@ -67,29 +131,30 @@ impl StoreLock {
                 _guard: Arc::clone(&self.local).write_owned().await,
             },
         };
-        let file = self.acquire_file(mode).await?;
+        let (file, worker) = self.acquire_file(mode, execution).await?;
         let (done, result) = oneshot::channel();
         admission.dispatch(|| {
-            tokio::task::spawn_blocking(move || {
+            worker.spawn(move |worker| {
                 let outcome = (!done.is_closed()).then(operation);
                 drop(file);
                 drop(local);
+                drop(worker);
                 if let Some(outcome) = outcome {
                     let _ = done.send(outcome);
                 }
             })
-        })?;
+        })??;
         result.await.map_err(|_| task_failed())?.map_err(Into::into)
     }
 
-    async fn acquire_file(&self, mode: LockMode) -> Result<File, StoreError> {
+    async fn acquire_file(
+        &self,
+        mode: LockMode,
+        execution: LockExecution,
+    ) -> Result<(File, Worker), StoreError> {
         loop {
-            let path = self.path.clone();
-            let file = tokio::task::spawn_blocking(move || try_lock_file(&path, mode))
-                .await
-                .map_err(|e| StoreError::Unavailable(format!("store lock task failed: {e}")))??;
-            if let Some(file) = file {
-                return Ok(file);
+            if let Some(locked) = Worker::try_lock(execution, self.path.clone(), mode).await? {
+                return Ok(locked);
             }
             #[cfg(all(test, unix))]
             self.contended.notify_one();

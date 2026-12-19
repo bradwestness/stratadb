@@ -11,6 +11,7 @@ use strata_substrate::{
 };
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
+use crate::object_io::MetadataIo;
 use crate::repl::crc32c;
 
 use super::admission::JournalAdmission;
@@ -37,12 +38,6 @@ const CURRENT_FIELDS: &[&str] = &[
     "write_nonce",
 ];
 
-#[derive(Clone, Copy)]
-pub(in crate::sst) enum MetadataRead {
-    Direct,
-    Readback,
-}
-
 pub(super) struct ObservedCurrent {
     pub(super) value: CurrentManifest,
     pub(super) token: VersionToken,
@@ -62,7 +57,7 @@ impl ObservedCurrent {
 pub(super) async fn read_current(
     store: &impl ObjectStore,
     path: &ObjectPath,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<Option<ObservedCurrent>, ManifestError> {
     let object = match read_bytes(store, path, MAX_CURRENT_BYTES, mode).await {
         Ok(found) => found,
@@ -76,7 +71,7 @@ pub(in crate::sst) async fn load_snapshot(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     path: &ObjectPath,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<Option<ManifestSnapshot>, ManifestError> {
     let Some(current) = read_scoped_current(store, scope, path, mode).await? else {
         return Ok(None);
@@ -92,7 +87,7 @@ pub(super) async fn read_scoped_current(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     path: &ObjectPath,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<Option<ObservedCurrent>, ManifestError> {
     let current = read_current(store, path, mode).await?;
     if current.as_ref().is_some_and(|current| {
@@ -108,7 +103,7 @@ pub(super) async fn read_visible(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     current: &CurrentManifest,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<Option<SstManifest>, ManifestError> {
     let Some(version) = std::num::NonZeroU64::new(current.manifest_version) else {
         return Ok(None);
@@ -131,13 +126,10 @@ async fn read_bytes(
     store: &impl ObjectStore,
     path: &ObjectPath,
     limit: usize,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<Object, ManifestError> {
     let range = Some(0..(limit as u64 + 1));
-    let object = match mode {
-        MetadataRead::Direct => store.get(path, range).await?,
-        MetadataRead::Readback => store.get_for_readback(path, range).await?,
-    };
+    let object = mode.get(store, path, range).await?;
     if object.bytes.len() > limit {
         return Err(ManifestError::TooLarge(limit));
     }
@@ -149,7 +141,7 @@ pub(super) async fn read_visible_manifest(
     scope: &ManifestScope,
     path: &ObjectPath,
     current: &CurrentManifest,
-    mode: MetadataRead,
+    mode: MetadataIo,
 ) -> Result<(Bytes, SstManifest), ManifestError> {
     let object = read_bytes(store, path, MAX_MANIFEST_BYTES, mode).await?;
     if current.manifest_crc32c != Some(crc32c(&object.bytes)) {
@@ -168,19 +160,20 @@ pub(super) async fn read_visible_manifest(
     Ok((object.bytes, manifest))
 }
 
-pub(super) async fn create_manifest(
+async fn create_manifest(
     store: &impl ObjectStore,
     path: &ObjectPath,
     bytes: &Bytes,
+    mode: MetadataIo,
 ) -> Result<(), ManifestError> {
-    let ambiguous = match store.put(path, bytes.clone(), PutMode::Create).await {
+    let ambiguous = match mode.put(store, path, bytes.clone(), PutMode::Create).await {
         Ok(_) => return Ok(()),
         Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => false,
         Err(StoreError::Indeterminate(_)) => true,
         Err(err) => return Err(err.into()),
     };
-    match store
-        .get(path, Some(0..(MAX_MANIFEST_BYTES as u64 + 1)))
+    match mode
+        .get(store, path, Some(0..(MAX_MANIFEST_BYTES as u64 + 1)))
         .await
     {
         Ok(object) if object.bytes == *bytes => Ok(()),
@@ -198,11 +191,14 @@ pub(super) async fn update_current(
     base: Option<&ObservedCurrent>,
     next: CurrentManifest,
     admission: JournalAdmission<'_, impl LogDevice>,
+    io_mode: MetadataIo,
 ) -> Result<ObservedCurrent, ManifestError> {
     let bytes = encode_current(base, &next)?;
     let mode = base.map_or(PutMode::Create, |base| PutMode::Update(base.token.clone()));
     let guarded = admission.is_guarded();
-    let result = admission.put(store, path, bytes.clone(), mode, || {}).await;
+    let result = admission
+        .put(store, path, bytes.clone(), mode, io_mode, || {})
+        .await;
     if guarded
         && matches!(
             result,
@@ -213,7 +209,7 @@ pub(super) async fn update_current(
     {
         return Err(ManifestError::Conflict);
     }
-    resolve_current_write(store, path, next, bytes, result).await
+    resolve_current_write(store, path, next, bytes, result, io_mode).await
 }
 
 async fn resolve_current_write(
@@ -222,6 +218,7 @@ async fn resolve_current_write(
     next: CurrentManifest,
     bytes: Bytes,
     result: Result<Stored, ManifestError>,
+    io_mode: MetadataIo,
 ) -> Result<ObservedCurrent, ManifestError> {
     let conditional_rejection = match result {
         Ok(stored) => return Ok(ObservedCurrent::new(next, stored.token, bytes)),
@@ -231,7 +228,7 @@ async fn resolve_current_write(
         Err(ManifestError::Store(StoreError::Indeterminate(_))) => false,
         Err(err) => return Err(err),
     };
-    let observed = read_bytes(store, path, MAX_CURRENT_BYTES, MetadataRead::Direct).await;
+    let observed = read_bytes(store, path, MAX_CURRENT_BYTES, io_mode).await;
     match observed {
         Ok(object) if object.bytes == bytes => Ok(ObservedCurrent::new(next, object.token, bytes)),
         Ok(_) | Err(ManifestError::TooLarge(_) | ManifestError::Store(StoreError::NotFound(_)))
@@ -259,7 +256,7 @@ pub(super) async fn invalidate_current(
         .put(path, body.clone(), mode)
         .await
         .map_err(Into::into);
-    resolve_current_write(store, path, next, body, result)
+    resolve_current_write(store, path, next, body, result, MetadataIo::Direct)
         .await
         .map(|_| ())
 }
@@ -270,12 +267,14 @@ pub(super) struct Publication<'a> {
     pub(super) path: ObjectPath,
     pub(super) bytes: Bytes,
     pub(super) checksum: u32,
+    io_mode: MetadataIo,
 }
 
 impl<'a> Publication<'a> {
     pub(super) fn new(
         manifest: &'a SstManifest,
         scope: &'a ManifestScope,
+        io_mode: MetadataIo,
     ) -> Result<Self, ManifestError> {
         let path = scope.manifest_path(manifest.manifest_version)?;
         let bytes = encode_json(manifest, MAX_MANIFEST_BYTES)?;
@@ -286,7 +285,12 @@ impl<'a> Publication<'a> {
             path,
             bytes,
             checksum,
+            io_mode,
         })
+    }
+
+    pub(super) async fn create(&self, store: &impl ObjectStore) -> Result<(), ManifestError> {
+        create_manifest(store, &self.path, &self.bytes, self.io_mode).await
     }
 
     pub(super) async fn commit(
@@ -302,7 +306,9 @@ impl<'a> Publication<'a> {
         let mode = PutMode::Update(base.token.clone());
         let guarded = matches!(admission, JournalAdmission::Promised { .. });
         let result = admission
-            .put(store, current_path, bytes, mode, || attempt.submitted())
+            .put(store, current_path, bytes, mode, self.io_mode, || {
+                attempt.submitted();
+            })
             .await;
         match result {
             Ok(_) => {
@@ -338,8 +344,7 @@ impl<'a> Publication<'a> {
         attempts: &PublicationAttempts,
     ) -> Result<(), ManifestError> {
         let (bytes, _) =
-            read_visible_manifest(store, self.scope, &self.path, current, MetadataRead::Direct)
-                .await?;
+            read_visible_manifest(store, self.scope, &self.path, current, self.io_mode).await?;
         if bytes != self.bytes {
             return Err(ManifestError::ImmutableConflict(self.path.clone()));
         }
@@ -354,7 +359,7 @@ impl<'a> Publication<'a> {
         attempts: &PublicationAttempts,
     ) -> Result<CurrentManifest, ManifestError> {
         let version = self.manifest.manifest_version.get();
-        let observed = match read_current(store, current_path, MetadataRead::Direct).await {
+        let observed = match read_current(store, current_path, self.io_mode).await {
             Ok(observed) => observed,
             Err(error) if prevents_confirmation(&error) => None,
             Err(error) => return Err(error),

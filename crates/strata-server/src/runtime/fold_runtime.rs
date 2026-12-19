@@ -7,23 +7,22 @@ use std::time::Duration;
 
 use anyhow::Result;
 use strata_node::TierProfile;
-use strata_node::doc::{
-    CommittedFold, FoldAdoption, FoldError, PartitionDocumentStore, PublishedFold,
-};
+use strata_node::doc::{CommittedFold, FoldAdoption, FoldError, PartitionDocumentStore};
 use strata_node::repl::ReplError;
 use strata_node::sst::manifest::{ManifestError, ManifestScope, ManifestStore};
 use strata_substrate::{Clock, Env, Epoch, LogPosition};
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::env::{ConfiguredObjectStore, ServerEnv};
+use crate::env::ServerEnv;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+use super::base_adoption::{self, OwnerStore, PublishedBase};
 use schedule::{FoldBase, FoldSchedule, Limits};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
-pub(super) async fn run(ctx: &ServerContext) -> Result<()> {
+pub(super) async fn run(ctx: &ServerContext, publication: &Mutex<()>) -> Result<()> {
     if ctx.env.log_device().is_none() {
         return Ok(());
     }
@@ -31,15 +30,15 @@ pub(super) async fn run(ctx: &ServerContext) -> Result<()> {
     tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => {}
-        () = run_live(ctx, Limits::default()) => {}
+        () = run_live(ctx, publication, Limits::default()) => {}
     }
     Ok(())
 }
 
-async fn run_live(ctx: &ServerContext, limits: Limits) {
+async fn run_live(ctx: &ServerContext, publication: &Mutex<()>, limits: Limits) {
     let mut worker = Worker::default();
     loop {
-        let delay = match worker.tick(ctx, limits).await {
+        let delay = match worker.tick(ctx, publication, limits).await {
             Ok(()) if worker.blocked_base.is_some() => RETRY_DELAY,
             Ok(()) => POLL_INTERVAL,
             Err(error) => {
@@ -51,19 +50,22 @@ async fn run_live(ctx: &ServerContext, limits: Limits) {
     }
 }
 
-type OwnerStore = Arc<Mutex<PartitionDocumentStore>>;
-
 #[derive(Default)]
 struct Worker {
     owner: Option<(OwnerStore, Epoch)>,
     schedule: Option<FoldSchedule>,
     pending: Option<CommittedFold>,
-    pending_adoption: Option<PublishedFold<ConfiguredObjectStore>>,
+    pending_adoption: Option<PublishedBase>,
     blocked_base: Option<u64>,
 }
 
 impl Worker {
-    async fn tick(&mut self, ctx: &ServerContext, limits: Limits) -> Result<(), FoldError> {
+    async fn tick(
+        &mut self,
+        ctx: &ServerContext,
+        publication: &Mutex<()>,
+        limits: Limits,
+    ) -> Result<(), FoldError> {
         let Some((owner, fold)) = self.observe(ctx).await? else {
             *self = Self::default();
             return Ok(());
@@ -73,11 +75,29 @@ impl Worker {
         if self.pending.is_none() {
             self.capture_if_due(&ctx.env, &scope, fold, limits).await?;
         }
-        if self.publish_pending(ctx, through).await? {
+        if self.publish_turn(ctx, publication, &owner, through).await? {
             self.resume_adoption(ctx, &owner, owner.lock().await)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn publish_turn(
+        &mut self,
+        ctx: &ServerContext,
+        publication: &Mutex<()>,
+        owner: &OwnerStore,
+        through: LogPosition,
+    ) -> Result<bool, FoldError> {
+        if self.pending.is_none() {
+            return Ok(false);
+        }
+        let _permit = publication.lock().await;
+        if !base_adoption::is_active(ctx, owner).await {
+            *self = Self::default();
+            return Ok(false);
+        }
+        self.publish_pending(ctx, through).await
     }
 
     async fn observe(
@@ -89,7 +109,11 @@ impl Worker {
         };
         let documents = owner.lock().await;
         let head = documents.owner().head();
-        if head.tier_profile != TierProfile::Full || head.owner_node_epoch == 0 {
+        let promise = documents.owner().local_replica().watch_promise();
+        if head.tier_profile != TierProfile::Full
+            || head.owner_node_epoch == 0
+            || head.epoch != *promise.borrow()
+        {
             return Ok(None);
         }
         let Some(fold) = documents.capture_fold() else {
@@ -214,46 +238,19 @@ impl Worker {
         &mut self,
         ctx: &ServerContext,
         owner: &OwnerStore,
-        mut documents: MutexGuard<'_, PartitionDocumentStore>,
+        documents: MutexGuard<'_, PartitionDocumentStore>,
     ) -> Result<(), FoldError> {
-        if self.adopt_pending(ctx, owner, &mut documents)? != FoldAdoption::NeedsResync {
-            return Ok(());
-        }
-        drop(documents);
-        if let Some(folded) = &self.pending_adoption {
-            folded.resync_replica(ctx.env.as_ref()).await?;
-            self.adopt_pending(ctx, owner, &mut *owner.lock().await)?;
-        }
-        Ok(())
-    }
-
-    fn adopt_pending(
-        &mut self,
-        ctx: &ServerContext,
-        owner: &OwnerStore,
-        documents: &mut PartitionDocumentStore,
-    ) -> Result<FoldAdoption, FoldError> {
         let Some(folded) = &self.pending_adoption else {
-            return Ok(FoldAdoption::Retry);
+            return Ok(());
         };
-        let Ok(active) = ctx.store.try_read() else {
-            return Ok(FoldAdoption::Retry);
-        };
-        let outcome = if active
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, owner))
-        {
-            folded.try_adopt(ctx.env.as_ref(), documents)?
-        } else {
-            FoldAdoption::Rejected
-        };
+        let outcome = base_adoption::resume(ctx, owner, documents, folded).await?;
         if matches!(outcome, FoldAdoption::Installed | FoldAdoption::Rejected) {
             self.pending_adoption = None;
         }
         if outcome == FoldAdoption::Rejected {
             self.schedule = None;
         }
-        Ok(outcome)
+        Ok(())
     }
 
     async fn reconcile_failure(
@@ -291,4 +288,4 @@ async fn load_base(env: &ServerEnv, scope: &ManifestScope) -> Result<FoldBase, F
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
