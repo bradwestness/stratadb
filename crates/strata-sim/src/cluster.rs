@@ -1,6 +1,7 @@
 //! Multi-node deterministic [`SimCluster`] and [`SimEnv`] wiring all four virtual seams.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ pub struct SimEnv {
     transport: SimTransport,
     clock: SimClock,
     rng: Mutex<SmallRng>,
+    boot: Option<NonZeroU64>,
 }
 
 impl SimEnv {
@@ -53,6 +55,7 @@ impl SimEnv {
             transport: network.transport_for(node_id, clock.clone()),
             clock,
             rng: Mutex::new(SmallRng::seed_from_u64(seed)),
+            boot: None,
         }
     }
 
@@ -67,6 +70,13 @@ impl SimEnv {
     #[must_use]
     pub fn sim_log(&self) -> Option<&Arc<SimLogDevice>> {
         self.log.as_ref()
+    }
+
+    /// Sets the boot identity of this simulated process before sharing its environment.
+    #[must_use]
+    pub const fn with_boot_incarnation(mut self, boot: NonZeroU64) -> Self {
+        self.boot = Some(boot);
+        self
     }
 }
 
@@ -91,6 +101,12 @@ impl Env for SimEnv {
 
     fn clock(&self) -> &Self::EnvClock {
         &self.clock
+    }
+
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        (self.transport.node_id() == node_id)
+            .then_some(self.boot)
+            .flatten()
     }
 
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
@@ -193,6 +209,7 @@ impl SimCluster {
             transport: transport.clone(),
             clock: clock.clone(),
             rng: Mutex::new(SmallRng::seed_from_u64(node_seed)),
+            boot: None,
         };
 
         let node = StrataNode::start(
