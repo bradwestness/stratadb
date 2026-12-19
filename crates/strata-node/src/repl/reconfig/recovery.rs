@@ -70,7 +70,7 @@ impl PartitionOwner {
     ) -> Result<(), ReplError> {
         let promised_epoch = self.local_replica.fence_epoch(log, self.head.epoch).await?;
         if promised_epoch > self.head.epoch {
-            self.stepped_down = true;
+            self.step_down();
             return Err(ReplError::Fenced { promised_epoch });
         }
         Ok(())

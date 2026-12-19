@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, TransportError};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::coord::error::validate_segment_id;
 
 use super::error::ReplError;
 use super::replica_log::{
-    ReplicaInner, apply_append_entries, ensure_promised_epoch, handle_heartbeat_inner,
-    read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
+    JournalResync, ReplicaInner, apply_append_entries, ensure_promised_epoch,
+    handle_heartbeat_inner, read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
 use super::rpc::{
     AppendRequest, AppendResponse, CommittedLogSlice, HeartbeatOutcome, LogRecord,
@@ -26,12 +26,15 @@ use super::transport::dispatch_replica_rpc;
 pub(super) mod archive_slice;
 mod commit_proof;
 pub(crate) use commit_proof::CommitInstall;
+mod document_page;
 mod epoch_barrier;
+mod promise;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
     partition_id: String,
     inner: Mutex<ReplicaInner>,
+    promise: watch::Sender<Epoch>,
 }
 
 impl ReplicaState {
@@ -57,16 +60,18 @@ impl ReplicaState {
             }
         }
 
+        let promise = watch::Sender::new(meta.promised_epoch);
         Ok(Self {
             partition_id,
             inner: Mutex::new(ReplicaInner {
-                promised_epoch: meta.promised_epoch,
+                promise: promise.clone(),
                 min_witness_point: meta.min_witness_point,
                 base_point: LogPoint::default(),
                 commit_index: LogPosition(0),
                 entries,
-                needs_resync: false,
+                resync: JournalResync::Clean,
             }),
+            promise,
         })
     }
 
@@ -80,18 +85,6 @@ impl ReplicaState {
     pub async fn resync<L: LogDevice>(&self, log: &L) -> Result<(), ReplError> {
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await
-    }
-
-    /// Returns the replica's cached `promised_epoch`.
-    pub async fn promised_epoch(&self) -> Epoch {
-        self.inner.lock().await.promised_epoch
-    }
-
-    /// Synchronizes cached `promised_epoch` (and any interrupted write state) with durable `log`.
-    pub async fn sync_promised_epoch<L: LogDevice>(&self, log: &L) -> Result<Epoch, ReplError> {
-        let mut guard = self.inner.lock().await;
-        resync_from_log_inner(log, &mut guard).await?;
-        sync_meta_inner(log, &mut guard).await
     }
 
     /// Returns the replica's durable tip `(position, epoch)`.
@@ -196,9 +189,9 @@ impl ReplicaState {
     ) -> Result<(LogPoint, Vec<LogEntry>, LogPoint), ReplError> {
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
-        if guard.promised_epoch > epoch {
+        if guard.promised_epoch() > epoch {
             return Err(ReplError::Fenced {
-                promised_epoch: guard.promised_epoch,
+                promised_epoch: guard.promised_epoch(),
             });
         }
         let prev_pos = LogPosition(next_pos.0.saturating_sub(1));
@@ -229,9 +222,9 @@ impl ReplicaState {
     ) -> Result<Vec<LogEntry>, ReplError> {
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
-        if guard.promised_epoch > epoch {
+        if guard.promised_epoch() > epoch {
             return Err(ReplError::Fenced {
-                promised_epoch: guard.promised_epoch,
+                promised_epoch: guard.promised_epoch(),
             });
         }
         let entries =
@@ -247,21 +240,6 @@ impl ReplicaState {
         Ok(entries)
     }
 
-    /// Durably advances `promised_epoch` to at least `epoch` (`A1`), synchronizing against
-    /// durable [`LogDevice::load_meta`] so external updates (e.g. `coord::attempt_takeover`)
-    /// are never masked.
-    pub async fn fence_epoch<L: LogDevice>(
-        &self,
-        log: &L,
-        epoch: Epoch,
-    ) -> Result<Epoch, ReplError> {
-        let mut guard = self.inner.lock().await;
-        resync_from_log_inner(log, &mut guard).await?;
-        match ensure_promised_epoch(log, &mut guard, epoch).await? {
-            Ok(promised) | Err(promised) => Ok(promised),
-        }
-    }
-
     /// Advances the local `commit_index` (clamped to the durable log tip).
     pub async fn advance_commit_index(&self, commit_index: LogPosition) {
         let mut guard = self.inner.lock().await;
@@ -269,6 +247,20 @@ impl ReplicaState {
         if capped > guard.commit_index {
             guard.commit_index = capped;
         }
+    }
+
+    pub(super) async fn commit_as_owner(
+        &self,
+        epoch: Epoch,
+        index: LogPosition,
+    ) -> Option<LogPoint> {
+        let mut guard = self.inner.lock().await;
+        if guard.promised_epoch() != epoch || guard.needs_resync() {
+            return None;
+        }
+        let point = guard.point_at(index)?;
+        guard.commit_index = guard.commit_index.max(index);
+        Some(point)
     }
 
     /// Durably appends `entries` locally as the partition owner (matching `partition_id`,
@@ -341,7 +333,7 @@ impl ReplicaState {
 
         if !guard.matches_prev(req.prev) {
             return Ok(AppendResponse::LogMismatch {
-                promised_epoch: guard.promised_epoch,
+                promised_epoch: guard.promised_epoch(),
                 last_point: guard.last_point(),
                 conflict_position: guard.conflict_hint(req.prev),
             });
@@ -376,7 +368,7 @@ impl ReplicaState {
         }
 
         Ok(AppendResponse::Accepted {
-            promised_epoch: guard.promised_epoch,
+            promised_epoch: guard.promised_epoch(),
             durable_position: max_verified,
         })
     }
@@ -404,7 +396,7 @@ impl ReplicaState {
         let entries = guard.collect_bounded_range(start, None, max, MAX_RPC_ENTRIES_WIRE_BYTES)?;
 
         Ok(ProbeResponse::Ok {
-            promised_epoch: guard.promised_epoch,
+            promised_epoch: guard.promised_epoch(),
             last_point: guard.last_point(),
             commit_index: guard.commit_index,
             min_witness_point: guard.min_witness_point,
@@ -430,7 +422,7 @@ impl ReplicaState {
             return Ok(ReadIndexResponse::Fenced { promised_epoch });
         }
         Ok(ReadIndexResponse::Confirmed {
-            promised_epoch: guard.promised_epoch,
+            promised_epoch: guard.promised_epoch(),
         })
     }
 

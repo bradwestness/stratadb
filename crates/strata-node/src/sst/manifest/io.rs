@@ -34,6 +34,12 @@ const CURRENT_FIELDS: &[&str] = &[
     "write_nonce",
 ];
 
+#[derive(Clone, Copy)]
+pub(in crate::sst) enum MetadataRead {
+    Direct,
+    Readback,
+}
+
 pub(super) struct ObservedCurrent {
     pub(super) value: CurrentManifest,
     pub(super) token: VersionToken,
@@ -53,8 +59,9 @@ impl ObservedCurrent {
 pub(super) async fn read_current(
     store: &impl ObjectStore,
     path: &ObjectPath,
+    mode: MetadataRead,
 ) -> Result<Option<ObservedCurrent>, ManifestError> {
-    let object = match read_bytes(store, path, MAX_CURRENT_BYTES).await {
+    let object = match read_bytes(store, path, MAX_CURRENT_BYTES, mode).await {
         Ok(found) => found,
         Err(ManifestError::Store(StoreError::NotFound(_))) => return Ok(None),
         Err(err) => return Err(err),
@@ -66,11 +73,12 @@ pub(in crate::sst) async fn load_snapshot(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     path: &ObjectPath,
+    mode: MetadataRead,
 ) -> Result<Option<ManifestSnapshot>, ManifestError> {
-    let Some(current) = read_scoped_current(store, scope, path).await? else {
+    let Some(current) = read_scoped_current(store, scope, path, mode).await? else {
         return Ok(None);
     };
-    let manifest = read_visible(store, scope, &current.value).await?;
+    let manifest = read_visible(store, scope, &current.value, mode).await?;
     Ok(Some(ManifestSnapshot {
         current: current.value,
         manifest,
@@ -81,8 +89,9 @@ pub(super) async fn read_scoped_current(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     path: &ObjectPath,
+    mode: MetadataRead,
 ) -> Result<Option<ObservedCurrent>, ManifestError> {
-    let current = read_current(store, path).await?;
+    let current = read_current(store, path, mode).await?;
     if current.as_ref().is_some_and(|current| {
         current.value.generation != scope.generation()
             || current.value.partition_id != scope.partition_id()
@@ -96,12 +105,13 @@ pub(super) async fn read_visible(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     current: &CurrentManifest,
+    mode: MetadataRead,
 ) -> Result<Option<SstManifest>, ManifestError> {
     let Some(version) = std::num::NonZeroU64::new(current.manifest_version) else {
         return Ok(None);
     };
     let path = scope.manifest_path(version)?;
-    let (_, manifest) = read_visible_manifest(store, scope, &path, current).await?;
+    let (_, manifest) = read_visible_manifest(store, scope, &path, current, mode).await?;
     Ok(Some(manifest))
 }
 
@@ -118,8 +128,13 @@ async fn read_bytes(
     store: &impl ObjectStore,
     path: &ObjectPath,
     limit: usize,
+    mode: MetadataRead,
 ) -> Result<Object, ManifestError> {
-    let object = store.get(path, Some(0..(limit as u64 + 1))).await?;
+    let range = Some(0..(limit as u64 + 1));
+    let object = match mode {
+        MetadataRead::Direct => store.get(path, range).await?,
+        MetadataRead::Readback => store.get_for_readback(path, range).await?,
+    };
     if object.bytes.len() > limit {
         return Err(ManifestError::TooLarge(limit));
     }
@@ -131,8 +146,9 @@ pub(super) async fn read_visible_manifest(
     scope: &ManifestScope,
     path: &ObjectPath,
     current: &CurrentManifest,
+    mode: MetadataRead,
 ) -> Result<(Bytes, SstManifest), ManifestError> {
-    let object = read_bytes(store, path, MAX_MANIFEST_BYTES).await?;
+    let object = read_bytes(store, path, MAX_MANIFEST_BYTES, mode).await?;
     if current.manifest_crc32c != Some(crc32c(&object.bytes)) {
         return Err(ManifestError::Checksum(path.clone()));
     }
@@ -187,7 +203,7 @@ pub(super) async fn update_current(
         Err(StoreError::Indeterminate(_)) => false,
         Err(err) => return Err(err.into()),
     };
-    let observed = read_bytes(store, path, MAX_CURRENT_BYTES).await;
+    let observed = read_bytes(store, path, MAX_CURRENT_BYTES, MetadataRead::Direct).await;
     match observed {
         Ok(object) if object.bytes == bytes => Ok(ObservedCurrent::new(next, object.token, bytes)),
         Ok(_) | Err(ManifestError::TooLarge(_) | ManifestError::Store(StoreError::NotFound(_)))
@@ -264,7 +280,9 @@ impl<'a> Publication<'a> {
         current: &CurrentManifest,
         attempts: &PublicationAttempts,
     ) -> Result<(), ManifestError> {
-        let (bytes, _) = read_visible_manifest(store, self.scope, &self.path, current).await?;
+        let (bytes, _) =
+            read_visible_manifest(store, self.scope, &self.path, current, MetadataRead::Direct)
+                .await?;
         if bytes != self.bytes {
             return Err(ManifestError::ImmutableConflict(self.path.clone()));
         }
@@ -279,7 +297,7 @@ impl<'a> Publication<'a> {
         attempts: &PublicationAttempts,
     ) -> Result<CurrentManifest, ManifestError> {
         let version = self.manifest.manifest_version.get();
-        let observed = match read_current(store, current_path).await {
+        let observed = match read_current(store, current_path, MetadataRead::Direct).await {
             Ok(observed) => observed,
             Err(error) if prevents_confirmation(&error) => None,
             Err(error) => return Err(error),

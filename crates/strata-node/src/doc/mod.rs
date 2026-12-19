@@ -18,6 +18,7 @@ mod json_validate;
 mod lookup;
 pub mod record;
 mod replay;
+mod replica_view;
 mod state;
 pub mod store;
 pub mod types;
@@ -36,7 +37,8 @@ pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use lookup::OwnerReadView;
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
-pub use state::{ColdMutationRead, MutationReads, OwnerRead};
+pub use replica_view::ReplicaDocumentView;
+pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
 pub use store::PartitionDocumentStore;
 pub use types::{
     BatchMutation, BatchOpOutcome, BatchRequest, BatchResult, DEFAULT_MAX_IDEMPOTENCY_BYTES,

@@ -60,6 +60,8 @@ cargo run -p strata-server -- start --config /tmp/strata.toml
 
 ## 4. Zero-Seed Peer Discovery (VMs, Tailscale, Containers, Kubernetes)
 
+The current gRPC listener serves both data and peer replication traffic and assumes a trusted cluster network. Keep the listener within that network while peer mTLS is under development.
+
 Every StrataDB node publishes its reachable `advertise_addr` and `zone` inside its object-store liveness record (`cluster/nodes/{node_id}`). Nodes discover peers directly from object storage — no static seed lists and no Kubernetes-specific headless DNS required.
 
 ### Two-VM / Homelab Cluster (systemd + Any Object Store)

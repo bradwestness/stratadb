@@ -236,13 +236,7 @@ impl PartitionDocumentStore {
 
     pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
         self.observe_commit(version, rec.updated_at_micros);
-        for (key, value) in rec
-            .mutations
-            .iter()
-            .filter_map(super::CommittedMutation::effect)
-        {
-            self.state.apply(key, value, version, rec.updated_at_micros);
-        }
+        self.state.apply_record(version, rec);
         self.idempotency
             .record_from_log(version, rec, self.committed_hlc_us);
     }

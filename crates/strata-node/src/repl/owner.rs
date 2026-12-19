@@ -9,6 +9,7 @@ use bytes::Bytes;
 use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, MonoTime, VersionToken,
 };
+use tokio::sync::watch;
 
 use crate::coord::{CoordError, PartitionHead};
 
@@ -23,6 +24,8 @@ use super::staged_authority::StagedArchive;
 use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
 
 mod activation;
+mod progress;
+pub use progress::OwnerProgress;
 
 use self::activation::PreparedActivation;
 
@@ -45,6 +48,7 @@ pub struct PartitionOwner {
     prepared_activation: Option<PreparedActivation>,
     pub(super) ready: bool,
     pub(super) stepped_down: bool,
+    progress: watch::Sender<OwnerProgress>,
 }
 
 impl PartitionOwner {
@@ -67,6 +71,7 @@ impl PartitionOwner {
                 peer_next_pos.insert(replica.clone(), LogPosition(1));
             }
         }
+        let progress = watch::Sender::new(OwnerProgress::new(&head, &node_id));
         Ok(Self {
             node_id,
             head,
@@ -85,6 +90,7 @@ impl PartitionOwner {
             prepared_activation: None,
             ready: false,
             stepped_down: false,
+            progress,
         })
     }
 
@@ -205,9 +211,7 @@ impl PartitionOwner {
                 .degraded_committed_uploaded_pos
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
         }
-        self.local_replica
-            .advance_commit_index(self.commit_index)
-            .await;
+        self.publish_commit().await;
         Ok(positions)
     }
 
@@ -282,11 +286,9 @@ impl PartitionOwner {
                 .degraded_committed_uploaded_pos
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
         }
-        self.local_replica
-            .advance_commit_index(self.commit_index)
-            .await;
+        self.publish_commit().await;
         StagedArchiveScope::verify_boot(stage_scope, env, &self.node_id).await?;
-        self.ready = true;
+        self.set_ready(true);
         Ok(self.commit_index)
     }
 
@@ -328,10 +330,8 @@ impl PartitionOwner {
                 .degraded_committed_uploaded_pos
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
         }
-        self.local_replica
-            .advance_commit_index(self.commit_index)
-            .await;
-        self.ready = true;
+        self.publish_commit().await;
+        self.set_ready(true);
     }
 
     pub(super) fn peer_ids(&self) -> Vec<String> {
@@ -348,7 +348,7 @@ impl PartitionOwner {
             res,
             Err(ReplError::Fenced { .. } | ReplError::Coord(CoordError::SupersededBoot { .. }))
         ) {
-            self.stepped_down = true;
+            self.step_down();
         }
         res
     }
@@ -359,7 +359,7 @@ impl PartitionOwner {
     ) -> Result<(), ReplError> {
         let promised = self.local_replica.sync_promised_epoch(log).await?;
         if promised > self.head.epoch {
-            self.stepped_down = true;
+            self.step_down();
             return Err(ReplError::Fenced {
                 promised_epoch: promised,
             });
@@ -396,10 +396,9 @@ impl PartitionOwner {
         self.learner_next_pos.clear();
         self.learner_durable.clear();
         self.degraded_uploaded_pos = self.degraded_committed_uploaded_pos;
-        self.head = next_head;
-        self.head_token = next_token;
+        self.set_ready(false);
+        self.set_head(next_head, next_token);
         self.pending_reconfig = None;
-        self.ready = false;
     }
 
     pub(super) async fn replicate_all_peers<E: Env>(

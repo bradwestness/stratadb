@@ -5,6 +5,7 @@ pub mod admin_service;
 pub mod convert;
 pub mod data_service;
 mod mutation_durability;
+mod owner_route;
 pub mod peer_service;
 pub mod status;
 
@@ -14,7 +15,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use strata_node::repl::ReplicaState;
-use strata_node::{TierProfile, doc::PartitionDocumentStore};
+use strata_node::{
+    TierProfile,
+    doc::{PartitionDocumentStore, ReplicaDocumentView},
+};
 use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
 use strata_proto::v1::strata_admin_server::StrataAdminServer;
@@ -36,6 +40,7 @@ use crate::protected_takeover::ProtectedStreams;
 
 use self::admin_service::StrataAdminService;
 use self::data_service::StrataDataService;
+use self::owner_route::OwnerRoute;
 use self::peer_service::PeerReplicationService;
 
 /// Maximum serialized client data-plane gRPC message size (8 MiB).
@@ -100,6 +105,8 @@ pub struct ServerContext {
     pub replica: Option<Arc<ReplicaState>>,
     pub store: RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>,
     read_rounds: data_service::ReadRounds,
+    owner_route: watch::Sender<Option<Arc<OwnerRoute>>>,
+    pub(crate) replica_documents: Option<ReplicaDocumentView>,
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
     pub(crate) require_degraded_archive: bool,
@@ -142,6 +149,8 @@ impl ServerContext {
             replica,
             store: RwLock::new(None),
             read_rounds: data_service::ReadRounds::default(),
+            owner_route: watch::Sender::new(None),
+            replica_documents: None,
             archive_source: RwLock::new(None),
             archive_durability: ArchiveDurability::default(),
             require_degraded_archive: false,
@@ -282,8 +291,16 @@ impl ServerContext {
         mut slot: RwLockWriteGuard<'_, Option<Arc<Mutex<PartitionDocumentStore>>>>,
     ) {
         self.flush_pending_external_wall(&mut store);
+        let owner = store.owner();
+        let progress = owner.watch_progress();
+        let promise = owner.local_replica().watch_promise();
         let handle = Arc::new(Mutex::new(store));
         *slot = Some(Arc::clone(&handle));
+        self.owner_route.send_replace(Some(Arc::new(OwnerRoute::new(
+            Arc::clone(&handle),
+            progress,
+            promise,
+        ))));
         drop(slot);
         if let Ok(mut locked) = handle.try_lock() {
             self.flush_pending_external_wall(&mut locked);
@@ -293,6 +310,10 @@ impl ServerContext {
     /// Returns a cloned handle to the active owner [`PartitionDocumentStore`], if this node owns it.
     pub async fn owner_store(&self) -> Option<Arc<Mutex<PartitionDocumentStore>>> {
         self.store.read().await.clone()
+    }
+
+    pub(crate) fn owner_route(&self) -> Option<Arc<OwnerRoute>> {
+        self.owner_route.borrow().clone()
     }
 
     /// Records a validated external peer wall-clock sample for `H1` drift bounding without

@@ -13,8 +13,8 @@ use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 
 use super::state::DocumentState;
 use super::{
-    CommittedMutation, DocError, MutationReads, OwnerRead, PartitionDocumentStore, StoredDocument,
-    validate::validate_encoded_key,
+    CommittedMutation, DocError, MutationReads, OwnerRead, PartitionDocumentStore, PointRead,
+    StoredDocument, validate::validate_encoded_key,
 };
 
 type Evaluation<'a, T> = Pin<Box<dyn Future<Output = Result<T, DocError>> + Send + 'a>>;
@@ -64,6 +64,12 @@ pub(super) fn bound_staging<T>(
 }
 
 impl PartitionDocumentStore {
+    /// Captures the locally applied value without confirming owner authority.
+    pub fn capture_eventual(&self, key: &[u8]) -> Result<PointRead, DocError> {
+        validate_encoded_key(key)?;
+        Ok(self.state.capture(key, self.applied_position))
+    }
+
     /// Confirms owner read-index authority, applies the confirmed prefix, and
     /// captures the value or immutable base needed for this point read.
     pub async fn capture_get<E: Env>(

@@ -3,7 +3,9 @@ use std::time::Duration;
 use futures::poll;
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::coord::{HeadCasOutcome, cas_update_head, load_head};
-use strata_node::doc::{DocStoreConfig, PutRequest};
+use strata_node::doc::{
+    CommittedMutation, DocLogRecord, DocRecordKind, DocStoreConfig, PutRequest,
+};
 use strata_node::repl::ReconfigPolicy;
 use strata_proto::v1::{self, strata_data_server::StrataData};
 use tokio::time::timeout;
@@ -14,6 +16,43 @@ use crate::{RunningNode, dev_config, grpc::data_service::StrataDataService};
 use super::*;
 
 const PEER_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[tokio::test]
+async fn owner_eventual_read_applies_a_commit_left_before_document_replay() {
+    let (ctx, env) = setup_with_config(true, DocStoreConfig::default()).await;
+    let key = encode_tuple(&[KeyElement::str("committed")]).unwrap();
+    let json = Bytes::from_static(br#"{"value":42}"#);
+    let payload = DocLogRecord {
+        kind: DocRecordKind::Put,
+        updated_at_micros: 42,
+        request_fingerprint: 0,
+        idempotency_key: None,
+        mutations: vec![CommittedMutation::Put {
+            key: key.clone(),
+            new_json: json.clone(),
+            previous: None,
+        }],
+    }
+    .encode()
+    .unwrap();
+    let handle = ctx.owner_store().await.unwrap();
+    let expected = {
+        let mut store = handle.lock().await;
+        // Leave the journal in the state of a caller canceled after replication
+        // but before it applies the document locally.
+        let positions = store
+            .owner_mut()
+            .commit_batch(&env, vec![payload])
+            .await
+            .unwrap();
+        let committed = positions[0];
+        assert!(store.applied_position() < committed);
+        committed
+    };
+    let read = capture_eventual(&ctx, &key).await.unwrap();
+    assert_eq!(read.position(), expected);
+    assert_eq!(read.resolve().await.unwrap().unwrap().json, json);
+}
 
 fn shrink_config() -> DocStoreConfig {
     DocStoreConfig {

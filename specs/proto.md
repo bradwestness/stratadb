@@ -65,7 +65,7 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 
 | RPC | Kind | Semantics |
 |---|---|---|
-| `Get` | Unary | Point read by `(keyspace, key, consistency)`. Returns `found`, `document` (UTF-8 JSON bytes), `version`, `timestamp_us`, `read_position`. Missing or expired documents return `found = false` with `read_position` set to the owner's commit position at lookup. |
+| `Get` | Unary | Point read by `(keyspace, key, consistency)`. Returns the optional `document` (UTF-8 JSON bytes, version, and timestamp) and `read_position`. The position identifies the applied view even when the document is missing or expired. A linearizable request confirms owner authority. An eventual request uses the serving replica's local view. |
 | `GetMany` | Server stream | Per-partition batch read of up to `100` keys with optional CEL `filter`. Streams results tagged by original `request_index` so `2 MiB` documents stay under message limits with a single read-index check per partition. |
 | `Put` | Unary | Inserts or replaces a document. Supports `if_version`, `durability`, `idempotency_key`, `expiry`. Returns `WriteResponse(version, timestamp_us, existed)`. |
 | `Patch` | Unary | Applies an ordered list of JSON Patch ops (`SET`, `ADD`, `APPEND`, `REMOVE`, `REPLACE`, `INCREMENT`, `MOVE`) with optional CEL `condition` over `doc`. Missing document returns `NOT_FOUND` (`DOCUMENT_NOT_FOUND`). `INCREMENT` on an absent member starts from `0`. |

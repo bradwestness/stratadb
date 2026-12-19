@@ -7,7 +7,7 @@ use strata_substrate::{LogPosition, ObjectStore};
 
 use crate::sst::{BaseSnapshot, FillAdmission};
 
-use super::{DocError, DocumentVersion, PartitionDocumentStore, StoredDocument};
+use super::{DocError, DocLogRecord, DocumentVersion, PartitionDocumentStore, StoredDocument};
 
 type BaseLookup<'a> =
     Pin<Box<dyn Future<Output = Result<Option<StoredDocument>, DocError>> + Send + 'a>>;
@@ -43,6 +43,10 @@ pub(super) struct DocumentState {
 }
 
 impl DocumentState {
+    pub(super) const fn base_version(&self) -> u64 {
+        self.base_version
+    }
+
     pub(super) fn enable_overlay(&mut self) {
         self.keep_tombstones = true;
     }
@@ -78,6 +82,56 @@ impl DocumentState {
         true
     }
 
+    // Charge a fixed allowance for BTreeMap nodes and row/Bytes metadata in
+    // addition to the owned key and document buffers.
+    fn row_cost(key: &Bytes, json: Option<&Bytes>) -> usize {
+        256 + key.len() + json.map_or(0, Bytes::len)
+    }
+
+    pub(super) fn overlay_cost(&self) -> usize {
+        self.live
+            .iter()
+            .map(|(key, row)| Self::row_cost(key, Some(&row.json)))
+            .chain(self.deleted.keys().map(|key| Self::row_cost(key, None)))
+            .sum()
+    }
+
+    pub(super) fn apply_bounded(
+        &mut self,
+        version: DocumentVersion,
+        record: &DocLogRecord,
+        used: usize,
+        limit: usize,
+    ) -> Result<usize, DocError> {
+        // Only the final effect for each key survives this atomic journal record.
+        let effects: BTreeMap<_, _> = record
+            .mutations
+            .iter()
+            .filter_map(super::CommittedMutation::effect)
+            .collect();
+        let next = effects.iter().fold(used, |bytes, (&key, &value)| {
+            bytes - self.current_row_cost(key) + Self::row_cost(key, value)
+        });
+        if next > limit {
+            return Err(DocError::ReplicaOverlayFull { limit });
+        }
+        for (key, value) in effects {
+            self.apply(key, value, version, record.updated_at_micros);
+        }
+        Ok(next)
+    }
+
+    fn current_row_cost(&self, key: &Bytes) -> usize {
+        self.live.get(key).map_or_else(
+            || {
+                self.deleted
+                    .get(key)
+                    .map_or(0, |_| Self::row_cost(key, None))
+            },
+            |row| Self::row_cost(key, Some(&row.json)),
+        )
+    }
+
     pub(super) fn load_documents(&mut self, live: BTreeMap<Bytes, StoredDocument>) {
         self.live = live;
     }
@@ -90,7 +144,17 @@ impl DocumentState {
         self.base.is_some()
     }
 
-    pub(super) fn apply(
+    pub(super) fn apply_record(&mut self, version: DocumentVersion, record: &DocLogRecord) {
+        for (key, value) in record
+            .mutations
+            .iter()
+            .filter_map(super::CommittedMutation::effect)
+        {
+            self.apply(key, value, version, record.updated_at_micros);
+        }
+    }
+
+    fn apply(
         &mut self,
         key: &Bytes,
         value: Option<&Bytes>,
@@ -140,7 +204,7 @@ impl DocumentState {
         Ok(None)
     }
 
-    pub(super) fn capture(&self, key: &[u8], position: LogPosition) -> OwnerRead {
+    pub(super) fn capture(&self, key: &[u8], position: LogPosition) -> PointRead {
         let state = if let Some(document) = self.live.get(key) {
             ReadSource::Applied(Some(document.clone()))
         } else if let Some(base) = self.base_for_key(key) {
@@ -151,7 +215,7 @@ impl DocumentState {
         } else {
             ReadSource::Applied(None)
         };
-        OwnerRead { state, position }
+        PointRead { state, position }
     }
 }
 
@@ -232,27 +296,82 @@ enum ReadSource {
     },
 }
 
-/// A point lookup captured after owner read-index confirmation.
+/// A point lookup captured from an applied document view.
 ///
 /// The capture keeps the resolved overlay value or its immutable base alive so
 /// the caller can release the document-store lock before reading table objects.
-pub struct OwnerRead {
+pub struct PointRead {
     state: ReadSource,
-    position: LogPosition,
+    pub(super) position: LogPosition,
 }
 
-impl OwnerRead {
+/// A point lookup captured after owner read-index confirmation.
+pub type OwnerRead = PointRead;
+
+impl PointRead {
+    pub(super) const fn applied(document: Option<StoredDocument>, position: LogPosition) -> Self {
+        Self {
+            state: ReadSource::Applied(document),
+            position,
+        }
+    }
+
     /// Applied position represented by this point read, including misses.
     #[must_use]
     pub const fn position(&self) -> LogPosition {
         self.position
     }
 
-    /// Resolves the captured value at the confirmed committed prefix.
+    /// Resolves the captured value at its applied committed prefix.
     pub async fn resolve(self) -> Result<Option<StoredDocument>, DocError> {
         match self.state {
             ReadSource::Applied(document) => Ok(document),
             ReadSource::Base { key, base } => base.lookup(&key, FillAdmission::Wait).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_substrate::Epoch;
+
+    use super::*;
+    use crate::doc::{CommittedMutation, DocRecordKind};
+
+    #[test]
+    fn follower_overlay_budget_counts_final_batch_effects_atomically() {
+        let key = Bytes::from_static(b"key");
+        let small = Bytes::from_static(b"{}");
+        let large = Bytes::from_static(br#"{"value":42}"#);
+        let put = |json: &Bytes| CommittedMutation::Put {
+            key: key.clone(),
+            new_json: json.clone(),
+            previous: None,
+        };
+        let mut record = DocLogRecord {
+            kind: DocRecordKind::Batch,
+            updated_at_micros: 0,
+            request_fingerprint: 0,
+            idempotency_key: None,
+            mutations: vec![put(&large), put(&small)],
+        };
+        let version = DocumentVersion {
+            epoch: Epoch(1),
+            position: LogPosition(1),
+        };
+        let limit = DocumentState::row_cost(&key, Some(&small));
+        let mut state = DocumentState::default();
+        state.enable_overlay();
+        assert_eq!(
+            state.apply_bounded(version, &record, 0, limit).unwrap(),
+            limit
+        );
+        record.mutations.push(put(&large));
+        assert!(matches!(
+            state.apply_bounded(version, &record, limit, limit),
+            Err(DocError::ReplicaOverlayFull { .. })
+        ));
+        assert_eq!(state.live.get(&key).unwrap().json, small);
+        assert_eq!(state.overlay_cost(), limit);
     }
 }

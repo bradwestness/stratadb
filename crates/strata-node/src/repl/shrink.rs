@@ -111,9 +111,7 @@ impl PartitionOwner {
             self.degraded_committed_uploaded_pos = self
                 .degraded_committed_uploaded_pos
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
-            self.local_replica
-                .advance_commit_index(self.commit_index)
-                .await;
+            self.publish_commit().await;
             return Ok(CommitOutcome::Committed { positions });
         }
 
@@ -126,9 +124,7 @@ impl PartitionOwner {
         {
             PeerAckStatus::AllAcked => {
                 self.commit_index = self.commit_index.max(end_pos);
-                self.local_replica
-                    .advance_commit_index(self.commit_index)
-                    .await;
+                self.publish_commit().await;
                 Ok(CommitOutcome::Committed { positions })
             }
             PeerAckStatus::TimedOut => {
@@ -160,9 +156,7 @@ impl PartitionOwner {
         if local_tip <= self.commit_index {
             // A previous commit may have been canceled after quorum but before
             // publishing its index to the replica's committed readers.
-            self.local_replica
-                .advance_commit_index(self.commit_index)
-                .await;
+            self.publish_commit().await;
             return Ok(self.commit_index);
         }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
@@ -175,9 +169,7 @@ impl PartitionOwner {
             self.degraded_committed_uploaded_pos = self
                 .degraded_committed_uploaded_pos
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
-            self.local_replica
-                .advance_commit_index(self.commit_index)
-                .await;
+            self.publish_commit().await;
             return Ok(self.commit_index);
         }
 
@@ -189,9 +181,7 @@ impl PartitionOwner {
             {
                 PeerAckStatus::AllAcked => {
                     self.commit_index = self.commit_index.max(local_tip);
-                    self.local_replica
-                        .advance_commit_index(self.commit_index)
-                        .await;
+                    self.publish_commit().await;
                     Ok(self.commit_index)
                 }
                 PeerAckStatus::TimedOut => self.shrink_to_degraded(env).await,
@@ -199,9 +189,7 @@ impl PartitionOwner {
         } else {
             self.replicate_all_peers(env, &peers, local_tip).await?;
             self.commit_index = self.commit_index.max(local_tip);
-            self.local_replica
-                .advance_commit_index(self.commit_index)
-                .await;
+            self.publish_commit().await;
             Ok(self.commit_index)
         }
     }

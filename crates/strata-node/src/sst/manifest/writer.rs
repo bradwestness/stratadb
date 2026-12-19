@@ -14,7 +14,7 @@ use super::{
     CurrentManifest, ManifestError, ManifestScope, SstManifest, SstRef,
     attempts::PublicationAttempts,
     authority::OwnerStamp,
-    io::{self, ObservedCurrent, Publication},
+    io::{self, MetadataRead, ObservedCurrent, Publication},
 };
 
 /// Reads the current base and admits the activated owner to publish newer manifests.
@@ -42,7 +42,13 @@ impl<'a, E: Env> ManifestStore<'a, E> {
     }
 
     pub async fn load(&self) -> Result<Option<ManifestSnapshot>, ManifestError> {
-        io::load_snapshot(self.env.primary_store(), &self.scope, &self.current_path).await
+        io::load_snapshot(
+            self.env.primary_store(),
+            &self.scope,
+            &self.current_path,
+            MetadataRead::Direct,
+        )
+        .await
     }
 
     /// Reads the visibility pointer for scheduling without opening the immutable manifest.
@@ -91,14 +97,26 @@ impl<'a, E: Env> ManifestStore<'a, E> {
     }
 
     async fn read_current(&self) -> Result<Option<ObservedCurrent>, ManifestError> {
-        io::read_scoped_current(self.env.primary_store(), &self.scope, &self.current_path).await
+        io::read_scoped_current(
+            self.env.primary_store(),
+            &self.scope,
+            &self.current_path,
+            MetadataRead::Direct,
+        )
+        .await
     }
 
     async fn read_visible(
         &self,
         current: &CurrentManifest,
     ) -> Result<Option<SstManifest>, ManifestError> {
-        io::read_visible(self.env.primary_store(), &self.scope, current).await
+        io::read_visible(
+            self.env.primary_store(),
+            &self.scope,
+            current,
+            MetadataRead::Direct,
+        )
+        .await
     }
 
     async fn verify_tables(

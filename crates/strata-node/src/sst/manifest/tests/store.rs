@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicUsize;
+
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
@@ -18,6 +20,7 @@ pub(super) struct FaultedStore {
     pub(super) lose_manifest_reply: AtomicBool,
     pub(super) lose_table_reply: AtomicBool,
     pub(super) fail_table_readback: AtomicBool,
+    pub(super) metadata_readbacks: AtomicUsize,
     table_reads: Mutex<Option<mpsc::UnboundedSender<PausedRead>>>,
     pub(super) hold_manifest_write: AtomicBool,
     pub(super) manifest_paused: Notify,
@@ -140,6 +143,9 @@ impl ObjectStore for FaultedStore {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
+        if path.as_str().contains("/manifests/") {
+            self.metadata_readbacks.fetch_add(1, Ordering::AcqRel);
+        }
         if path.as_str().contains("/sst/") && self.fail_table_readback.swap(false, Ordering::AcqRel)
         {
             return Err(StoreError::Unavailable(
