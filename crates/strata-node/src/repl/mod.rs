@@ -49,8 +49,8 @@ pub use reconfig::{
     ReconfigAction, ReconfigPolicy,
 };
 pub use regrow::select_learner_candidate;
-pub use replica::ReplicaState;
 pub(crate) use replica::archive_slice::ArchiveReadLimit;
+pub use replica::{ArchiveCommitProof, ReplicaState};
 pub use rpc::{
     AppendRequest, AppendResponse, CommittedLogSlice, DegradedSegment, HeartbeatOutcome, LogRecord,
     MAX_ENTRIES_PER_RPC, MAX_LOG_RECORD_BYTES, MAX_REPL_RPC_BYTES, MAX_RPC_ENTRIES_WIRE_BYTES,

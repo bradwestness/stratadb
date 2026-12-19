@@ -190,13 +190,13 @@ impl DocumentReplayContext {
     }
 
     pub(super) async fn verify<E: Env>(
-        base: LogReplayBase,
+        base: &LogReplayBase,
         fold: RecoveredFold,
         owner: &PartitionOwner,
         env: &E,
     ) -> Result<Self, DocError> {
         let context =
-            Self::verify_coverage(&base, &scope(owner)?, fold, env.primary_store()).await?;
+            Self::verify_coverage(base, &scope(owner)?, fold, env.primary_store()).await?;
         context.verify_expiration(owner, env).await?;
         Ok(context)
     }

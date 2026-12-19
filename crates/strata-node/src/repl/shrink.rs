@@ -42,7 +42,7 @@ impl PartitionOwner {
         self.check_local_not_fenced(log).await?;
 
         if self.pending_reconfig.is_some() {
-            self.reconcile_head_from_store(env).await?;
+            self.reconcile_head_from_store(env, false).await?;
         }
 
         if self.head.degraded {

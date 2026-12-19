@@ -27,6 +27,7 @@ pub use head::{
     create_head, head_path, load_head,
 };
 pub(crate) use head_retirement::reserve_stream_fence;
+pub use head_store::load_head_for_readback;
 pub use liveness::{
     DEFAULT_LIVENESS_EXPIRY, LivenessRecord, LivenessRenewer, LivenessTracker, ObservedPeer,
     liveness_path, read_previous_liveness_incarnation,

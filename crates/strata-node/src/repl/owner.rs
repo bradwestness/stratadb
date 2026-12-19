@@ -145,7 +145,7 @@ impl PartitionOwner {
         }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         if self.pending_reconfig.is_some() || self.head.activated || self.staged_archive.is_some() {
-            self.reconcile_head_from_store(env).await?;
+            self.reconcile_head_from_store(env, true).await?;
         }
 
         self.prepare_recovery_epoch(env, log).await?;

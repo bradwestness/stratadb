@@ -1,7 +1,7 @@
 use std::future::pending;
 
 use futures::poll;
-use strata_node::coord::RetentionClass;
+use strata_node::coord::{PartitionHead, RetentionClass};
 use strata_node::doc::{CommittedMutation, DocLogRecord, DocRecordKind, DocumentVersion};
 use strata_node::repl::{LogRecord, ReplicaState};
 use strata_substrate::{
@@ -125,6 +125,40 @@ async fn local_journal(through: u64) -> (MemoryLogDevice, ReplicaState) {
     replica.fence_epoch(&log, BARRIER.epoch).await.unwrap();
     replica.advance_commit_index(LogPosition(through)).await;
     (log, replica)
+}
+
+#[tokio::test]
+async fn shutdown_during_a_proof_poll_leaves_coverage_untouched() {
+    let (log, replica) = local_journal(1).await;
+    let mut env = ServerEnv::new(
+        ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
+        Some(crate::ConfiguredLogDevice::Memory(log)),
+        TonicPeerTransport::new(TonicTransportConfig::default()),
+    );
+    let head = PartitionHead::initial("p0", "node-a", ["node-a".to_owned()].into(), 1).unwrap();
+    env.set_local_identity(head.owner.clone(), NonZeroU64::MIN);
+    let ctx = ServerContext::new(
+        head.owner.clone(),
+        "zone-a".into(),
+        String::new(),
+        head.partition_id.clone(),
+        "default".into(),
+        "default".into(),
+        Arc::new(env),
+        Some(Arc::new(replica)),
+    );
+    let resumed = resume::find(&ctx, &head, BARRIER.position, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = ArchiveWorker::open_committed(&ctx, &head, resumed, || async {
+        // Run after the biased select has already polled its shutdown branch.
+        ctx.trigger_shutdown();
+        Ok(())
+    })
+    .await;
+    assert!(matches!(result, Err(err) if err.is::<ProofCancelled>()));
+    assert!(ctx.archive_durability.accepts_new_writes());
 }
 
 fn prefix(config: &UploaderConfig, through: u64) -> ArchivePrefix {

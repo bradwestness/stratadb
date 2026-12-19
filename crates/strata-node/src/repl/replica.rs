@@ -27,6 +27,7 @@ use super::transport::dispatch_replica_rpc;
 
 pub(super) mod archive_slice;
 mod commit_proof;
+pub use commit_proof::ArchiveCommitProof;
 pub(crate) use commit_proof::CommitInstall;
 mod document_page;
 pub(crate) use document_page::DocumentBoundary;

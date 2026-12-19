@@ -289,6 +289,18 @@ pub trait LogDevice: Send + Sync {
         Ok(Some(false))
     }
 
+    /// Runs a short callback while both the promise and replay anchor are stable.
+    /// Devices exposing live replay anchors must check both in one guarded view.
+    /// The callback must neither reenter the device nor wait on other work.
+    /// Returns `None` while either check is temporarily unavailable.
+    fn with_promised_replay_anchor(
+        &self,
+        epoch: Epoch,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        self.with_promised_epoch(epoch, || inspect(None))
+    }
+
     /// Durably replaces the advisory recovery checkpoint without changing replica metadata.
     fn save_recovery_checkpoint(
         &self,

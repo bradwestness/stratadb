@@ -66,6 +66,14 @@ pub async fn load_head<S: ObjectStore>(
     load_head_with_mode(store, partition_id, MetadataIo::Direct).await
 }
 
+/// Loads the current head through the store's cancellable durable readback path.
+pub async fn load_head_for_readback(
+    store: &impl ObjectStore,
+    partition_id: &str,
+) -> Result<(PartitionHead, VersionToken), CoordError> {
+    load_head_with_mode(store, partition_id, MetadataIo::Background).await
+}
+
 pub(crate) async fn load_head_with_mode(
     store: &impl ObjectStore,
     partition_id: &str,

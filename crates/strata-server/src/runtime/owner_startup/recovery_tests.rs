@@ -145,7 +145,7 @@ async fn successor_during_archive_preparation_prevents_owner_publication() {
         .unwrap();
     claim_successor(&ctx, store.owner()).await;
     let err = ctx
-        .install_recovered_store(store, Ok(archive))
+        .install_recovered_store(store, archive)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -197,7 +197,7 @@ async fn hot_eventual_get_completes_during_the_final_owner_authority_check() {
 
     let coordination_gate = File::open(dir.path().join("store/.store.lock")).unwrap();
     coordination_gate.try_lock().unwrap();
-    let mut publish = pin!(ctx.install_recovered_store(store, Ok(archive)));
+    let mut publish = pin!(ctx.install_recovered_store(store, archive));
     assert!(futures::poll!(&mut publish).is_pending());
     assert!(ctx.store.try_read().is_err());
 

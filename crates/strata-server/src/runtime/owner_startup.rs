@@ -12,7 +12,9 @@ use strata_node::sst::{SstStoreError, manifest::ManifestError};
 use strata_substrate::{Env, StoreError, VersionToken};
 use tokio::task::JoinHandle;
 
-use crate::archive_runtime::{self, BootstrapArchive, PreparedOwnerArchive};
+use crate::archive_runtime::{
+    self, BootstrapArchive, PreparedOwnerArchive, ProofCancelled, ProofUnavailable,
+};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::{self, TakeoverPolicy};
 
@@ -35,6 +37,7 @@ impl fmt::Display for InstallFence {
 
 pub(super) enum Startup {
     Ready,
+    Cancelled,
     RecoverProtected,
     WaitForArchive(PendingActivation),
 }
@@ -127,7 +130,15 @@ async fn recover_and_publish_store(
         _ => PartitionDocumentStore::open_recovered(owner, doc_cfg).await,
     }
     .context("replay activated owner partition document store")?;
-    let prepared = Box::pin(PreparedOwnerArchive::prepare(ctx, &store, archive)).await;
+    prepare_and_install_store(ctx, store, archive).await
+}
+
+async fn prepare_and_install_store(
+    ctx: &ServerContext,
+    store: PartitionDocumentStore,
+    archive: Option<&BootstrapArchive>,
+) -> Result<()> {
+    let prepared = Box::pin(PreparedOwnerArchive::prepare(ctx, &store, archive)).await?;
     ctx.install_recovered_store(store, prepared).await
 }
 
@@ -177,7 +188,7 @@ pub(super) struct PendingActivation {
 
 enum StagedRetry {
     ReceiptTimeout,
-    ReloadAfterStoreError(anyhow::Error),
+    ReloadAfterTemporaryError(anyhow::Error),
     Fenced {
         attempted: Box<HeadRecord>,
         error: anyhow::Error,
@@ -192,7 +203,7 @@ fn staged_retry(err: ReplError, owner: &PartitionOwner) -> Result<StagedRetry, R
             CoordError::Store(StoreError::Unavailable(_))
             | CoordError::AmbiguousWrite(_)
             | CoordError::EpochConflict { .. },
-        ) => Ok(StagedRetry::ReloadAfterStoreError(err.into())),
+        ) => Ok(StagedRetry::ReloadAfterTemporaryError(err.into())),
         ReplError::Fenced { .. } => Ok(StagedRetry::Fenced {
             attempted: Box::new(owner_head(owner)),
             error: err.into(),
@@ -238,12 +249,19 @@ async fn activation_after_error(
                         Some(CoordError::Store(StoreError::Unavailable(_)))
                     ) =>
             {
-                return Ok(Activation::Pending(StagedRetry::ReloadAfterStoreError(err)));
+                return Ok(Activation::Pending(StagedRetry::ReloadAfterTemporaryError(
+                    err,
+                )));
             }
             Err(err) => return Err(err),
         }
     }
-    if staged {
+    let retry_without_uploader = ctx.staged_a5.is_some()
+        && matches!(
+            err,
+            ReplError::Fenced { .. } | ReplError::Store(StoreError::Unavailable(_))
+        );
+    if staged || retry_without_uploader {
         return staged_retry(err, owner)
             .map(Activation::Pending)
             .context("activate owner partition");
@@ -275,6 +293,9 @@ async fn finish_activation(
 }
 
 fn installation_after_error(ctx: &ServerContext, err: anyhow::Error) -> Result<Startup> {
+    if err.is::<ProofCancelled>() {
+        return Ok(Startup::Cancelled);
+    }
     if ctx.staged_a5.is_none() && ctx.bootstrap_archive.is_none() {
         return Err(err);
     }
@@ -283,8 +304,8 @@ fn installation_after_error(ctx: &ServerContext, err: anyhow::Error) -> Result<S
             attempted: Box::new(fence.0.clone()),
             error: err,
         }
-    } else if owner_recovery_unavailable(&err) {
-        StagedRetry::ReloadAfterStoreError(err)
+    } else if err.is::<ProofUnavailable>() || owner_recovery_unavailable(&err) {
+        StagedRetry::ReloadAfterTemporaryError(err)
     } else {
         return Err(err);
     };
@@ -331,6 +352,9 @@ async fn run_owner_tasks(
     group_depth: Option<usize>,
     startup: Startup,
 ) -> Result<()> {
+    if matches!(startup, Startup::Cancelled) {
+        return Ok(());
+    }
     if let Startup::WaitForArchive(pending) = startup {
         let load = || load_head(ctx.env.primary_store(), &ctx.partition_id);
         match retry_staged_startup(ctx, takeover.as_ref(), group_depth, pending, load).await {
@@ -371,8 +395,8 @@ pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, C
     let mut shutdown = ctx.subscribe_shutdown();
     let retry = async {
         loop {
-            if let StagedRetry::ReloadAfterStoreError(err) = &pending.retry {
-                tracing::warn!(error = %err, partition = %ctx.partition_id, "retrying staged startup after store error");
+            if let StagedRetry::ReloadAfterTemporaryError(err) = &pending.retry {
+                tracing::warn!(error = %err, partition = %ctx.partition_id, "retrying staged startup after a temporary error");
                 tokio::time::sleep(HEAD_RETRY_DELAY).await;
             }
             let (head, token) = reload_staged_head(ctx, &mut load).await?;
@@ -394,14 +418,15 @@ pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, C
             };
             match state {
                 Startup::WaitForArchive(next) => pending = next,
-                state => return Ok(state),
+                Startup::Cancelled => return Ok(None),
+                state => return Ok(Some(state)),
             }
         }
     };
     tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => Ok(None),
-        result = retry => result.map(Some),
+        result = retry => result,
     }
 }
 

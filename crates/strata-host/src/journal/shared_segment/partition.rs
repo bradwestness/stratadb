@@ -347,13 +347,7 @@ impl LogDevice for PartitionJournal {
         if published.changing_replay.contains(&id) {
             return Ok(None);
         }
-        Ok(Some(inspect(Some(LogReplayAnchor {
-            base: LogReplayBase {
-                point: partition.state.base,
-                context: partition.state.replay_context.clone(),
-            },
-            reset_count: partition.reset_count,
-        }))))
+        Ok(Some(inspect(Some(partition.replay_anchor()))))
     }
 
     fn trim_before(
@@ -416,6 +410,35 @@ impl LogDevice for PartitionJournal {
                 .as_ref()
                 .is_some_and(|meta| meta.promised_epoch == epoch)
                 && install(),
+        ))
+    }
+
+    fn with_promised_replay_anchor(
+        &self,
+        epoch: Epoch,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        let published = match self.runtime.published.try_read() {
+            Ok(published) => published,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(state::poisoned()),
+        };
+        let id = self.partition_id();
+        published.check_healthy()?;
+        let partition = published
+            .partitions
+            .get(&id)
+            .ok_or_else(|| state::missing_partition(id))?;
+        if published.writing_meta == Some(id) || published.changing_replay.contains(&id) {
+            return Ok(None);
+        }
+        Ok(Some(
+            partition
+                .state
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.promised_epoch == epoch)
+                && inspect(Some(partition.replay_anchor())),
         ))
     }
 }

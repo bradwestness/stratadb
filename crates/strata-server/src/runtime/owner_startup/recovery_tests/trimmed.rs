@@ -1,3 +1,4 @@
+mod archive_resume;
 mod fold_checkpoint;
 mod replica_base;
 
@@ -135,7 +136,15 @@ async fn successor_fence_wins_over_expiry_proof_after_interrupted_append() {
 }
 
 async fn interrupt_replica_append(log: &PartitionJournal, owner: &PartitionOwner, epoch: Epoch) {
-    let replica = owner.local_replica();
+    with_pending_replica_append(log, owner.local_replica(), epoch, std::future::ready(())).await;
+}
+
+async fn with_pending_replica_append<T>(
+    log: &PartitionJournal,
+    replica: &ReplicaState,
+    epoch: Epoch,
+    while_pending: impl Future<Output = T>,
+) -> T {
     let prev = replica.last_point().await;
     let entry = LogEntry {
         position: LogPosition(prev.position.0 + 1),
@@ -152,13 +161,16 @@ async fn interrupt_replica_append(log: &PartitionJournal, owner: &PartitionOwner
         log,
         confirmed: Mutex::new(Some(confirmed)),
     };
+    let mut append =
+        std::pin::pin!(replica.append_as_owner(&delayed, PARTITION, epoch, prev, &entries));
     tokio::select! {
         biased;
-        result = replica.append_as_owner(&delayed, PARTITION, epoch, prev, &entries) => {
+        result = &mut append => {
             panic!("append completed before cancellation: {result:?}");
         }
         result = written => result.unwrap(),
     }
+    while_pending.await
 }
 
 struct InterruptedAppend<'a> {

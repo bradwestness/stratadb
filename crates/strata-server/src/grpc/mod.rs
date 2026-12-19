@@ -194,6 +194,12 @@ impl ServerContext {
         let _ = self.shutdown_tx.send_replace(true);
     }
 
+    /// Serializes a synchronous publication with the shutdown signal.
+    pub(crate) fn publish_before_shutdown<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let shutdown = self.shutdown_tx.borrow();
+        if *shutdown { None } else { Some(publish()) }
+    }
+
     /// Subscribes to the post-drain force-cancellation signal used to cancel stalled
     /// in-flight mutations once the graceful shutdown grace period expires.
     #[must_use]
@@ -268,14 +274,14 @@ impl ServerContext {
     pub(crate) async fn install_recovered_store(
         &self,
         mut store: PartitionDocumentStore,
-        archive: anyhow::Result<PreparedOwnerArchive<'_>>,
+        archive: PreparedOwnerArchive<'_>,
     ) -> anyhow::Result<()> {
         let mut source_slot = self.archive_source.write().await;
         let store_slot = self.store.write().await;
         if store.owner().head().tier_profile == TierProfile::Full {
             store.verify_recovered_authority(self.env.as_ref()).await?;
         }
-        let (store, source) = archive?.attach(self, store)?;
+        let (store, source) = archive.attach(self, store).await?;
         if self.require_degraded_archive {
             self.archive_durability
                 .record_recovered_a5(store.owner().head(), store.last_mutation_position());

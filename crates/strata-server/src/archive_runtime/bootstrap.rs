@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result, ensure};
-use strata_node::coord::{PartitionHead, RetentionClass};
-use strata_node::doc::{ArchivePrefix, JournalUploadQueue, PartitionDocumentStore};
-use strata_substrate::{Env, Epoch};
+use strata_node::coord::{PartitionHead, RetentionClass, load_head_for_readback};
+use strata_node::doc::{ArchivePrefix, DocError, JournalUploadQueue, PartitionDocumentStore};
+use strata_node::repl::ReplError;
+use strata_substrate::{Env, Epoch, VersionToken};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -154,7 +155,7 @@ pub(crate) struct PreparedOwnerArchive<'a>(OwnerArchive<'a>);
 enum OwnerArchive<'a> {
     Deferred(Option<ArchiveSource>),
     Bootstrap(ArchiveSource, &'a BootstrapArchive),
-    Staged(ArchiveSource, resume::ResumePlan),
+    Staged(ArchiveSource, resume::CommittedResume),
 }
 
 impl<'a> PreparedOwnerArchive<'a> {
@@ -175,12 +176,12 @@ impl<'a> PreparedOwnerArchive<'a> {
         let source = source.context("staged A5 requires a full-profile owner")?;
         validate_staged_scope(ctx, &source.head)?;
         let plan = ArchiveWorker::resume(ctx, &source)
-            .await
+            .await?
             .context("staged A5 uploader did not start")?;
         Ok(Self(OwnerArchive::Staged(source, plan)))
     }
 
-    pub(crate) fn attach(
+    pub(crate) async fn attach(
         self,
         ctx: &ServerContext,
         store: PartitionDocumentStore,
@@ -193,7 +194,12 @@ impl<'a> PreparedOwnerArchive<'a> {
                 Ok((store, Some(source)))
             }
             OwnerArchive::Staged(mut source, plan) => {
-                let worker = ArchiveWorker::open(ctx, &source.head, plan)?;
+                let token = store.owner().head_token();
+                let worker = ArchiveWorker::open_committed(ctx, &source.head, plan, || {
+                    verify_head(ctx, &source.head, token)
+                })
+                .await?
+                .context("staged A5 archive resume proof no longer matches the journal")?;
                 let queue = Arc::clone(&worker.queue);
                 let store = if ctx.shared_only_a5 {
                     store.with_shared_a5_archive(queue)
@@ -205,4 +211,24 @@ impl<'a> PreparedOwnerArchive<'a> {
             }
         }
     }
+}
+
+async fn verify_head(
+    ctx: &ServerContext,
+    attempted: &PartitionHead,
+    token: &VersionToken,
+) -> Result<()> {
+    // Each guarded proof attempt follows a fresh authority read. A busy proof or
+    // journal resync must return here before it can publish coverage.
+    let (head, current_token) =
+        load_head_for_readback(ctx.env.primary_store(), &attempted.partition_id)
+            .await
+            .map_err(|err| DocError::from(ReplError::from(err)))?;
+    if &head != attempted || &current_token != token {
+        return Err(ReplError::Fenced {
+            promised_epoch: head.epoch.max(attempted.epoch),
+        }
+        .into());
+    }
+    Ok(())
 }
