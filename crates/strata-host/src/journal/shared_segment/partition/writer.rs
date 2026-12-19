@@ -13,8 +13,9 @@ use crate::journal::shared_format::ControlKind;
 
 use super::super::{NodeJournal, SegmentRecord};
 use super::Attachment;
+use super::replay::recover;
 use super::state::{
-    AttachedPartition, PartitionTail, PublishedPartitions, StageError, control, poisoned, recover,
+    AttachedPartition, PartitionTail, PublishedPartitions, StageError, control, poisoned,
 };
 
 pub(super) enum Command {

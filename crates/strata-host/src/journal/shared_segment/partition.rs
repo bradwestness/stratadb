@@ -1,8 +1,11 @@
 //! Partition log handles backed by one shared journal owner and writer queue.
 
+mod replay;
 mod state;
 mod writer;
 
+#[cfg(all(test, target_os = "linux"))]
+mod checkpoint_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -13,13 +16,15 @@ use std::sync::{Arc, RwLock, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 
 use strata_substrate::{
-    DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta,
+    DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, ReplicaMeta,
 };
 use tokio::sync::oneshot;
 
 use crate::journal::JournalConfig;
 use crate::journal::codec::JournalOp;
 use crate::journal::queue::{WriteQueue, WriteRequest};
+use crate::journal::shared_format::CHECKPOINT_RECORD_BYTES;
 use crate::journal::state::JournalState;
 
 use super::NodeJournal;
@@ -154,7 +159,9 @@ impl Drop for Runtime {
     }
 }
 
-/// A partition's durable log and replica metadata within a shared journal.
+/// A partition's durable full-profile log and replica metadata within a shared journal.
+///
+/// Save a replica promise before writing entries, resetting the log, or persisting a checkpoint.
 #[derive(Clone)]
 pub struct PartitionJournal {
     attachment: Arc<Attachment>,
@@ -230,6 +237,26 @@ impl LogDevice for PartitionJournal {
         ready(
             self.runtime
                 .read(self.partition_id(), |state| state.meta.clone()),
+        )
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        self.submit(
+            Operation::Write(JournalOp::RecoveryCheckpoint(checkpoint)),
+            CHECKPOINT_RECORD_BYTES,
+        )
+        .await
+    }
+
+    fn load_recovery_checkpoint(
+        &self,
+    ) -> impl Future<Output = Result<Option<LogRecoveryCheckpoint>, LogError>> + Send {
+        ready(
+            self.runtime
+                .read(self.partition_id(), |state| state.checkpoint),
         )
     }
 

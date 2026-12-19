@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Partition journal handles persist advisory recovery checkpoints alongside their records. Reopen restores the latest checkpoint after the partition's last reset, and sealed rotation preserves it.
 - Added partition `LogDevice` handles over the shared journal. One writer coalesces partition updates, publishes reads from confirmed state, and requires a durable promise before admitting log changes. The first promise records a reset so orphaned journal entries cannot reappear on restart. Recovery verifies the history before the latest confirmed reset without retaining its payloads.
 - The node-wide journal can persist independent monotonic replica promises and minimum witness points for each partition. Promise updates are checksummed and durably replaced under the journal lock.
 - Added a node-wide shared journal owner that holds its directory lock across rotation, rolls before a batch that needs a new segment, and visits one partition's records in sequence order. Reopen completes interrupted rotation before accepting another batch.
