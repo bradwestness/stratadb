@@ -14,10 +14,10 @@ pub mod transport;
 
 pub use clock::SystemClock;
 pub use filesystem::FilesystemObjectStore;
-#[cfg(feature = "shared-journal")]
-pub use journal::NodeJournal;
 pub use journal::{
     FormattedJournal, JournalConfig, JournalDurability, JournalMetricsSnapshot, RecoveryStats,
 };
+#[cfg(feature = "shared-journal")]
+pub use journal::{NodeJournal, PartitionJournal, PartitionJournals};
 #[cfg(feature = "grpc")]
 pub use transport::{TonicPeerTransport, TonicTransportConfig, normalize_peer_uri};

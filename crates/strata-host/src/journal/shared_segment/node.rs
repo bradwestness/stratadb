@@ -126,6 +126,10 @@ impl NodeJournal {
         self.active.as_ref().ok_or_else(reopen_required)
     }
 
+    pub(super) fn check_writable(&self) -> Result<(), LogError> {
+        self.current()?.segment.check_writable()
+    }
+
     fn rotate(&mut self) -> Result<(), LogError> {
         let sequence = self.current()?.sequence;
         let next = successor(sequence)?;

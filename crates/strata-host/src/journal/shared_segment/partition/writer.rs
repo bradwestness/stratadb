@@ -1,0 +1,330 @@
+//! Dedicated node-wide writer and durable publication of partition state.
+
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+
+use strata_substrate::{LogError, LogPoint, ReplicaMeta};
+
+use crate::journal::JournalConfig;
+use crate::journal::codec::JournalOp;
+use crate::journal::queue::{WriteQueue, WriteRequest};
+use crate::journal::shared_format::ControlKind;
+
+use super::super::{NodeJournal, SegmentRecord};
+use super::Attachment;
+use super::state::{
+    AttachedPartition, PartitionTail, PublishedPartitions, StageError, control, poisoned, recover,
+};
+
+pub(super) enum Command {
+    Partition {
+        attachment: Arc<Attachment>,
+        operation: Operation,
+    },
+    Detach(u64),
+}
+
+pub(super) enum Operation {
+    Attach,
+    Write(JournalOp),
+    SaveMeta(ReplicaMeta),
+}
+
+type Request = WriteRequest<Command>;
+
+pub(super) struct PartitionWriter {
+    journal: NodeJournal,
+    published: Arc<RwLock<PublishedPartitions>>,
+}
+
+impl PartitionWriter {
+    pub(super) const fn new(
+        journal: NodeJournal,
+        published: Arc<RwLock<PublishedPartitions>>,
+    ) -> Self {
+        Self { journal, published }
+    }
+
+    pub(super) fn run(mut self, queue: &WriteQueue<Command>, config: &JournalConfig) {
+        let _on_exit = WriterExit {
+            queue,
+            published: Arc::clone(&self.published),
+        };
+        while let Some(batch) = queue.next_batch(config) {
+            self.process_batch(batch);
+        }
+    }
+
+    fn process_batch(&mut self, batch: Vec<Request>) {
+        let mut requests = batch.into_iter().peekable();
+        while let Some(first) = requests.next() {
+            if is_write(&first) {
+                let mut group = vec![first];
+                while let Some(next) = requests.next_if(is_write) {
+                    group.push(next);
+                }
+                self.write_group(group);
+            } else {
+                self.process_control(first);
+            }
+        }
+    }
+
+    fn process_control(&mut self, request: Request) {
+        let result = match request.op {
+            Command::Detach(id) => self.detach(id),
+            Command::Partition {
+                attachment,
+                operation,
+            } => match operation {
+                Operation::Attach if request.reply.is_closed() => return,
+                Operation::Attach => self.attach(attachment.partition_id).inspect(|()| {
+                    attachment.attached.store(true, Ordering::Release);
+                }),
+                Operation::SaveMeta(metadata) => self.save_meta(attachment.partition_id, &metadata),
+                Operation::Write(_) => {
+                    Err(LogError::Io("expected journal control operation".into()))
+                }
+            },
+        };
+        let _ = request.reply.send(result);
+    }
+
+    fn attach(&mut self, partition_id: u64) -> Result<(), LogError> {
+        {
+            let mut published = self.published.write().map_err(|_| poisoned())?;
+            published.check_healthy()?;
+            if let Some(partition) = published.partitions.get_mut(&partition_id) {
+                partition.attachments += 1;
+                return Ok(());
+            }
+        }
+        let state = recover(&mut self.journal, partition_id)?;
+        self.published
+            .write()
+            .map_err(|_| poisoned())?
+            .partitions
+            .insert(
+                partition_id,
+                AttachedPartition {
+                    state,
+                    attachments: 1,
+                },
+            );
+        Ok(())
+    }
+
+    fn detach(&self, partition_id: u64) -> Result<(), LogError> {
+        let mut published = self.published.write().map_err(|_| poisoned())?;
+        if let Entry::Occupied(mut entry) = published.partitions.entry(partition_id) {
+            entry.get_mut().attachments -= 1;
+            if entry.get().attachments == 0 {
+                entry.remove();
+            }
+        }
+        Ok(())
+    }
+
+    fn write_group(&mut self, group: Vec<Request>) {
+        let staged = match self.stage_group(&group) {
+            Ok(staged) => staged,
+            Err(error) => {
+                fail_group(group, &error);
+                return;
+            }
+        };
+        let append = self.journal.append(&staged.records);
+        if let Err(error) = &append
+            && self.journal.check_writable().is_err()
+        {
+            self.fault(error);
+        }
+        let commit = append.and_then(|()| self.apply_group(&group, &staged.outcomes));
+        for (request, outcome) in group.into_iter().zip(staged.outcomes) {
+            let result = match (outcome, &commit) {
+                (Err(StageError::Independent(error)), _)
+                | (Err(StageError::TentativeSequence(error)), Ok(())) => Err(error),
+                (_, Err(error)) => Err(copy_error(error)),
+                (Ok(_), Ok(())) => Ok(()),
+            };
+            let _ = request.reply.send(result);
+        }
+    }
+
+    fn stage_group(&self, group: &[Request]) -> Result<StagedGroup, LogError> {
+        let published = self.published.read().map_err(|_| poisoned())?;
+        published.check_healthy()?;
+        let mut tails = BTreeMap::new();
+        let mut records = Vec::new();
+        let outcomes = group
+            .iter()
+            .map(|request| stage_one(&published, &mut tails, &request.op, &mut records))
+            .collect();
+        Ok(StagedGroup { records, outcomes })
+    }
+
+    fn apply_group(
+        &self,
+        group: &[Request],
+        outcomes: &[Result<bool, StageError>],
+    ) -> Result<(), LogError> {
+        let mut published = self.published.write().map_err(|_| poisoned())?;
+        let result = apply_confirmed(&mut published, group, outcomes);
+        if let Err(error) = &result {
+            published.fault = Some(error.to_string());
+        }
+        result
+    }
+
+    fn save_meta(&mut self, partition_id: u64, metadata: &ReplicaMeta) -> Result<(), LogError> {
+        let initialize = {
+            let published = self.published.read().map_err(|_| poisoned())?;
+            let current = published.partition(partition_id)?.meta.as_ref();
+            if ReplicaMeta::merge_monotonic(current, metadata).is_none() {
+                return Ok(());
+            }
+            current.is_none()
+        };
+        if initialize {
+            // Recovery still checks the physical integrity of history discarded by the reset.
+            self.journal.visit_partition(partition_id, |_| Ok(()))?;
+        }
+        self.published.write().map_err(|_| poisoned())?.writing_meta = Some(partition_id);
+        let result = self
+            .persist_meta(partition_id, metadata, initialize)
+            .and_then(|durable| self.publish_meta(partition_id, durable));
+        if let Err(error) = &result {
+            self.fault(error);
+        }
+        result
+    }
+
+    fn persist_meta(
+        &mut self,
+        partition_id: u64,
+        metadata: &ReplicaMeta,
+        initialize: bool,
+    ) -> Result<ReplicaMeta, LogError> {
+        if initialize {
+            // A promise-less replica may have orphaned records from a prior
+            // incarnation. A synced reset prevents the new promise reviving them.
+            self.journal.append(&[control(
+                ControlKind::Reset,
+                partition_id,
+                metadata.promised_epoch,
+                LogPoint::default(),
+            )])?;
+        }
+        self.journal.save_replica_meta(partition_id, metadata)?;
+        self.journal
+            .load_replica_meta(partition_id)?
+            .ok_or_else(|| LogError::Corrupt("confirmed replica promise is missing".into()))
+    }
+
+    fn publish_meta(&self, partition_id: u64, durable: ReplicaMeta) -> Result<(), LogError> {
+        let mut published = self.published.write().map_err(|_| poisoned())?;
+        let partition = published.partition_mut(partition_id)?;
+        partition.meta = Some(durable);
+        published.writing_meta = None;
+        Ok(())
+    }
+
+    fn fault(&self, error: &LogError) {
+        if let Ok(mut published) = self.published.write() {
+            published.fault = Some(error.to_string());
+            published.writing_meta = None;
+        }
+    }
+}
+
+struct StagedGroup {
+    records: Vec<SegmentRecord>,
+    outcomes: Vec<Result<bool, StageError>>,
+}
+
+fn apply_confirmed(
+    published: &mut PublishedPartitions,
+    group: &[Request],
+    outcomes: &[Result<bool, StageError>],
+) -> Result<(), LogError> {
+    for (request, outcome) in group.iter().zip(outcomes) {
+        if matches!(outcome, Ok(true)) {
+            let (id, op) = write_operation(&request.op)?;
+            published.partition_mut(id)?.apply_op(op)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_one<'a>(
+    published: &'a PublishedPartitions,
+    tails: &mut BTreeMap<u64, PartitionTail<'a>>,
+    command: &Command,
+    records: &mut Vec<SegmentRecord>,
+) -> Result<bool, StageError> {
+    let (id, op) = write_operation(command)?;
+    if matches!(op, JournalOp::Append { truncate_after: None, entries } if entries.is_empty()) {
+        // Replica resync drains earlier work even if its first promise did not persist.
+        published.partition(id)?;
+        return Ok(false);
+    }
+    let tail = match tails.entry(id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(PartitionTail::new(published.partition(id)?)?),
+    };
+    tail.stage(id, op, records)
+}
+
+fn is_write(request: &Request) -> bool {
+    matches!(
+        request.op,
+        Command::Partition {
+            operation: Operation::Write(_),
+            ..
+        }
+    )
+}
+
+fn write_operation(command: &Command) -> Result<(u64, &JournalOp), LogError> {
+    let Command::Partition {
+        attachment,
+        operation: Operation::Write(op),
+    } = command
+    else {
+        return Err(LogError::Io("expected node journal write operation".into()));
+    };
+    Ok((attachment.partition_id, op))
+}
+
+fn fail_group(group: Vec<Request>, error: &LogError) {
+    for request in group {
+        let _ = request.reply.send(Err(copy_error(error)));
+    }
+}
+
+fn copy_error(error: &LogError) -> LogError {
+    match error {
+        LogError::Corrupt(reason) => LogError::Corrupt(reason.clone()),
+        LogError::OutOfOrder { expected, actual } => LogError::OutOfOrder {
+            expected: *expected,
+            actual: *actual,
+        },
+        LogError::Io(reason) => LogError::Io(reason.clone()),
+    }
+}
+
+struct WriterExit<'a> {
+    queue: &'a WriteQueue<Command>,
+    published: Arc<RwLock<PublishedPartitions>>,
+}
+
+impl Drop for WriterExit<'_> {
+    fn drop(&mut self) {
+        let reason = "node journal writer exited";
+        if let Ok(mut published) = self.published.write() {
+            published.fault.get_or_insert_with(|| reason.to_owned());
+        }
+        self.queue.close_and_drain(reason);
+    }
+}
