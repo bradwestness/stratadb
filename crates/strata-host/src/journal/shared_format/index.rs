@@ -139,7 +139,8 @@ impl SegmentIndex {
     #[cfg(any(feature = "shared-journal", test))]
     pub(crate) fn checked_extents(
         &self,
-    ) -> Result<impl Iterator<Item = (&JournalExtent, &[u8; DIGEST_BYTES])>, LogError> {
+    ) -> Result<impl DoubleEndedIterator<Item = (&JournalExtent, &[u8; DIGEST_BYTES])>, LogError>
+    {
         let digests = self
             .digests
             .as_ref()

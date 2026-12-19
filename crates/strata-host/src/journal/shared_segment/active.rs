@@ -216,6 +216,19 @@ impl ActiveSegment {
     ) -> Result<(), LogError> {
         visit_prefix(&mut self.contents.file, self.contents.synced.len(), visit)
     }
+
+    pub(super) fn visit_records_read_only(
+        &self,
+        visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        let synced = &self.contents.synced;
+        let mut file = open_segment(&self.path, false)?;
+        if !same_file_version(synced, &file.metadata().map_err(|err| active_io(&err))?) {
+            return Err(segment_changed());
+        }
+        visit_prefix(&mut file, synced.len(), visit)?;
+        verify_version(&self.path, synced)
+    }
 }
 
 fn recover(

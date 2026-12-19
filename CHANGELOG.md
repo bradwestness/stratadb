@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Cached idempotency responses obey the same five-minute committed-HLC window as journal-backed lookups. An applied commit can expire a response even when it remains in the bounded cache.
 
 ### Added
+- The shared journal can plan replay bases for its oldest sealed segment from per-partition retention points. It verifies each candidate extent and applies its resets and truncations to recover the exact points and checkpoints.
 - Replica recovery can read the confirmed replay base alongside a shared journal page. This preserves the log tip after a reset with an empty suffix and lets the next append match the durable base.
 - Owner activation can confirm a barrier at a peer's reset base and retries skipped peers after active, archived, or prior-quorum catch-up supplies their missing replay boundary. Complete prior-quorum peers can prove the published barrier when a local reset removed it.
 - Full-profile server startup checks the shared journal's replay base before it can change the partition head or start serving.

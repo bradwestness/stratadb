@@ -38,6 +38,8 @@ pub struct JournalBases {
     partitions: BTreeMap<u64, JournalBase>,
 }
 
+pub(super) const MAX_BASE_PARTITIONS: usize = 65_536;
+
 /// Failure to prepare a shared journal base table.
 #[derive(Debug, Error)]
 pub enum SaveBasesError {
@@ -64,7 +66,7 @@ impl JournalBases {
         if sealed_through.get() == u64::MAX {
             return Err(codec::invalid("sealed sequence leaves no successor"));
         }
-        if partitions.len() > codec::MAX_PARTITIONS {
+        if partitions.len() > MAX_BASE_PARTITIONS {
             return Err(codec::invalid("too many partition rows"));
         }
         if partitions.values().any(|base| !valid_point(base.point)) {

@@ -1,6 +1,6 @@
 //! Partition log handles backed by one shared journal owner and writer queue.
 
-mod replay;
+pub(super) mod replay;
 mod state;
 mod writer;
 
