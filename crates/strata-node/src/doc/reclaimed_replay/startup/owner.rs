@@ -21,7 +21,7 @@ const REPLAY_PAGE_SIZE: usize = 512;
 
 impl ReclaimedJournalStartup {
     /// Checks the ordinary owner's serving fold before boot admission and
-    /// records any retained published barrier for restart recovery.
+    /// records the published barrier covered by the verified cut or suffix.
     pub async fn install_for_owner<E: SharedPrimaryStore>(
         mut self,
         env: &E,
@@ -54,11 +54,11 @@ impl ReclaimedJournalStartup {
         let (head, token) = self.install(env, replica).await?;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let intact = replica
-            .record_reclaimed_owner_startup(log, anchor, barrier)
+            .record_reclaimed_owner_startup(log, anchor, head.generation, barrier)
             .await?;
         if head.activated && !intact {
             return Err(ReplError::InvalidRequest(format!(
-                "restarting owner requires an intact activation barrier for epoch {}",
+                "restarting owner requires evidence of the published activation barrier for epoch {}",
                 head.epoch.0
             ))
             .into());

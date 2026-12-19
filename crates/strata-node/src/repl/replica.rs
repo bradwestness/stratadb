@@ -310,14 +310,28 @@ impl ReplicaState {
             leader_commit: self.commit_index().await,
             catchup_target,
         };
-        match self.handle_append(log, &req).await? {
-            AppendResponse::Accepted { .. } => Ok(entries.last().map_or(prev, |entry| LogPoint {
-                position: entry.position,
-                epoch: entry.epoch,
-            })),
+        self.append_locally(log, &req, None).await
+    }
+
+    pub(super) async fn append_locally<L: LogDevice>(
+        &self,
+        log: &L,
+        req: &AppendRequest,
+        recovery_generation: Option<u64>,
+    ) -> Result<LogPoint, ReplError> {
+        match self
+            .handle_append_with_generation(log, req, recovery_generation)
+            .await?
+        {
+            AppendResponse::Accepted { .. } => {
+                Ok(req.entries.last().map_or(req.prev, |entry| LogPoint {
+                    position: entry.position,
+                    epoch: entry.epoch,
+                }))
+            }
             AppendResponse::Fenced { promised_epoch } => Err(ReplError::Fenced { promised_epoch }),
             AppendResponse::LogMismatch { last_point, .. } => Err(ReplError::LogMismatch {
-                prev,
+                prev: req.prev,
                 replica_last: last_point,
             }),
         }
@@ -331,17 +345,27 @@ impl ReplicaState {
         log: &L,
         req: &AppendRequest,
     ) -> Result<AppendResponse, ReplError> {
+        self.handle_append_with_generation(log, req, None).await
+    }
+
+    async fn handle_append_with_generation<L: LogDevice>(
+        &self,
+        log: &L,
+        req: &AppendRequest,
+        recovery_generation: Option<u64>,
+    ) -> Result<AppendResponse, ReplError> {
         validate_append_request(req)?;
         self.check_partition_id(&req.partition_id)?;
         let mut guard = self.inner.lock().await;
         resync_from_log_inner(log, &mut guard).await?;
-        Self::append_locked(log, &mut guard, req).await
+        Self::append_locked(log, &mut guard, req, recovery_generation).await
     }
 
     async fn append_locked<L: LogDevice>(
         log: &L,
         guard: &mut ReplicaInner,
         req: &AppendRequest,
+        recovery_generation: Option<u64>,
     ) -> Result<AppendResponse, ReplError> {
         if let Err(promised_epoch) = ensure_promised_epoch(log, guard, req.epoch).await? {
             return Ok(AppendResponse::Fenced { promised_epoch });
@@ -366,7 +390,8 @@ impl ReplicaState {
 
         if let Some(idx) = first_diff
             && let Err(promised_epoch) =
-                apply_append_entries(log, guard, req, &req.entries[idx..]).await?
+                apply_append_entries(log, guard, req, &req.entries[idx..], recovery_generation)
+                    .await?
         {
             return Ok(AppendResponse::Fenced { promised_epoch });
         }

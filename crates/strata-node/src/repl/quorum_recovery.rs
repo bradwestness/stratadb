@@ -14,16 +14,13 @@ use strata_substrate::{
 
 use crate::coord::head_store::cas_update_head_checked;
 use crate::coord::liveness::require_current_boot;
-use crate::coord::{
-    CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
-};
+use crate::coord::{CoordError, HeadCasOutcome, PartitionHead, PartitionState, TierProfile};
 
 use super::archive_commit::StagedArchiveScope;
 use super::error::ReplError;
-use super::probe::{ProbeSummary, probe_peer_and_reconcile};
+use super::probe::{ProbeContext, ProbeSummary, probe_peer_and_reconcile};
 use super::replica::ReplicaState;
 use super::rpc::LogRecord;
-use super::transport::ReplicationContext;
 
 /// Maximum same-epoch head CAS retries during epoch activation (e.g. racing `next_add_learner`).
 const MAX_ACTIVATE_CAS_ATTEMPTS: usize = 4;
@@ -102,19 +99,21 @@ pub(crate) struct PeerProbeOutcome {
     pub skipped_peers: Vec<String>,
 }
 
-/// Probes every active peer in `peers`, fencing each at `ctx.epoch` and adopting any newer log
+/// Probes every active peer in `peers`, fencing each at `head.epoch` and adopting any newer log
 /// suffix into `local_replica` (deferring non-`prev_quorum` peers with `epoch <= prev_quorum.epoch`
 /// so a lagging learner cannot poison a wiped `prev_quorum` replica's disk before `prev_quorum`
 /// recovery completes).
 pub(crate) async fn probe_current_peers<E: Env>(
     env: &E,
     log: &E::Log,
-    ctx: ReplicationContext<'_>,
+    head: &PartitionHead,
     local_replica: &ReplicaState,
     peers: &[String],
-    prev_quorum: Option<&PrevQuorumRef>,
+    owner_commit: LogPosition,
     peer_next_pos: &mut BTreeMap<String, LogPosition>,
 ) -> Result<PeerProbeOutcome, ReplError> {
+    let ctx = ProbeContext::new(head, owner_commit);
+    let prev_quorum = head.prev_quorum.as_ref();
     let local_had_prev_barrier = match prev_quorum {
         // A reset-backed log can contain the old barrier after catching up only
         // part of the prior quorum's history.

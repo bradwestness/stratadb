@@ -8,26 +8,35 @@ use crate::coord::{CoordError, PartitionHead};
 use crate::repl::quorum_recovery::{
     local_reclaimed_quorum_witness, probe_current_peers, reconcile_prev_quorum_if_needed,
 };
-use crate::repl::transport::ReplicationContext;
 use crate::repl::{PartitionOwner, ReplError, staged_authority};
 
 use super::EpochHeadTransition;
 
 impl PartitionOwner {
-    async fn verify_reclaimed_restart<E: Env>(
+    async fn verify_restart_witness<E: Env>(
         &self,
         env: &E,
         proposed: &PartitionHead,
     ) -> Result<(), ReplError> {
-        let Some(prior) = &proposed.prev_quorum else {
+        if !self.local_replica.has_reclaimed_owner_startup().await {
+            return if self.head.activated {
+                self.require_restart_barrier().await
+            } else {
+                Ok(())
+            };
+        }
+        let prior = proposed.prev_quorum.as_ref();
+        let Some(epoch) = self
+            .head
+            .activated
+            .then_some(self.head.epoch)
+            .or_else(|| prior.map(|prior| prior.epoch))
+        else {
             return Ok(());
         };
-        if !self.local_replica.has_reclaimed_owner_startup().await {
-            return Ok(());
-        }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        if prior.replicas.contains(&self.node_id)
-            && local_reclaimed_quorum_witness(env, log, proposed, &self.local_replica, prior.epoch)
+        if prior.is_none_or(|prior| prior.replicas.contains(&self.node_id))
+            && local_reclaimed_quorum_witness(env, log, &self.head, &self.local_replica, epoch)
                 .await?
         {
             return Ok(());
@@ -39,7 +48,7 @@ impl PartitionOwner {
         }
         Err(ReplError::InvalidRequest(format!(
             "reclaimed owner cannot witness prior quorum epoch {} before restart",
-            prior.epoch.0
+            epoch.0
         )))
     }
 
@@ -47,14 +56,10 @@ impl PartitionOwner {
         let probed = probe_current_peers(
             env,
             log,
-            ReplicationContext {
-                partition_id: &self.head.partition_id,
-                epoch: self.head.epoch,
-                commit_index: self.commit_index,
-            },
+            &self.head,
             &self.local_replica,
             &self.peer_ids(),
-            self.head.prev_quorum.as_ref(),
+            self.commit_index,
             &mut BTreeMap::new(),
         )
         .await?;
@@ -157,17 +162,15 @@ impl PartitionOwner {
         nonce: u64,
     ) -> Result<PartitionHead, ReplError> {
         let next = if self.head.activated {
-            let next = self.head.next_restart_owner(node_epoch, nonce)?;
-            self.require_restart_barrier().await?;
-            if self.head.degraded {
-                self.verify_recovery_authority(env).await?;
-            }
-            next
+            self.head.next_restart_owner(node_epoch, nonce)?
         } else {
             self.head
                 .next_restart_unactivated_owner(node_epoch, nonce)?
         };
-        self.verify_reclaimed_restart(env, &next).await?;
+        self.verify_restart_witness(env, &next).await?;
+        if self.head.activated && self.head.degraded {
+            self.verify_recovery_authority(env).await?;
+        }
         Ok(next)
     }
 }

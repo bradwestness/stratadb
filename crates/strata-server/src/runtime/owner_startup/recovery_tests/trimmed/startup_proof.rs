@@ -246,6 +246,30 @@ async fn reclaimed_startup_cannot_install_a_proof_after_a_same_point_reset() {
 }
 
 #[tokio::test]
+async fn reclaimed_owner_cannot_reuse_a_covered_barrier_proof_after_a_same_point_reset() {
+    let fixture = Fixture::with_epoch_restart(Duration::from_secs(301), true, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = fixture
+        .reopen_without_activation(dir.path(), &fixture.context.encode())
+        .await;
+    env.boot = NonZeroU64::MIN.saturating_add(1);
+    let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
+    let proof = ReclaimedJournalStartup::prepare(&env, &replica)
+        .await
+        .unwrap()
+        .unwrap();
+    let (head, token) = proof.install_for_owner(&env, &replica).await.unwrap();
+    env.log.reset(fixture.cut).await.unwrap();
+    let mut owner = PartitionOwner::new(OWNER, head.clone(), token.clone(), replica).unwrap();
+
+    assert!(owner.recover_and_activate(&env).await.is_err());
+    assert_eq!(
+        load_head(env.primary_store(), PARTITION).await.unwrap(),
+        (head, token)
+    );
+}
+
+#[tokio::test]
 async fn reclaimed_startup_cannot_install_a_proof_after_the_head_changes() {
     let fixture = Fixture::new(Duration::from_secs(301), false).await;
     let dir = tempfile::tempdir().unwrap();

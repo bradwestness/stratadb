@@ -9,14 +9,16 @@ use crate::coord::{
 };
 use crate::object_io::MetadataIo;
 use crate::repl::ReplError;
-use crate::repl::probe::{ProbeSummary, probe_peer_and_reconcile, probe_witness_barrier};
+use crate::repl::probe::{
+    ProbeContext, ProbeSummary, probe_peer_and_reconcile, probe_witness_barrier,
+};
 use crate::repl::replica::ReplicaState;
 use crate::repl::transport::ReplicationContext;
 
 use super::PeerProbeOutcome;
 
-/// A reclaimed member may witness the prior quorum through its verified
-/// startup anchor and the exact published barrier retained above that cut.
+/// A reclaimed member may witness the prior quorum through its verified startup
+/// anchor and the published barrier covered by the cut or retained in the suffix.
 pub(crate) async fn local_reclaimed_quorum_witness<E: Env>(
     env: &E,
     log: &E::Log,
@@ -38,7 +40,7 @@ pub(crate) async fn local_reclaimed_quorum_witness<E: Env>(
         return Ok(false);
     };
     local
-        .confirms_reclaimed_owner_barrier(log, LogPoint { position, epoch })
+        .confirms_reclaimed_owner_barrier(log, head.generation, LogPoint { position, epoch })
         .await
 }
 
@@ -189,7 +191,7 @@ async fn recover_from_remaining_prior_peers<E: Env>(
         match probe_peer_and_reconcile(
             env,
             log,
-            ctx,
+            ProbeContext::new(head, commit_index),
             local_replica,
             candidate,
             None,
