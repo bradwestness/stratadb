@@ -10,11 +10,11 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use model::{CurrentManifest, SstManifest, SstRef};
+pub use model::{CurrentManifest, FoldedReplay, SstManifest, SstRef};
 pub use scope::ManifestScope;
 pub use writer::{ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter};
 
-pub(crate) use writer::ReservedManifest;
+pub(crate) use {model::ManifestPrefix, writer::ReservedManifest};
 
 use strata_substrate::{Epoch, LogError, ObjectPath, StoreError};
 use thiserror::Error;

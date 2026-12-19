@@ -11,7 +11,7 @@ use crate::coord::PartitionHead;
 use crate::sst::{SstStore, SstStoreError};
 
 use super::{
-    CurrentManifest, ManifestError, ManifestScope, SstManifest, SstRef,
+    CurrentManifest, ManifestError, ManifestPrefix, ManifestScope, SstManifest, SstRef,
     attempts::PublicationAttempts,
     authority::OwnerStamp,
     io::{self, MetadataRead, ObservedCurrent, Publication},
@@ -129,12 +129,13 @@ impl<'a, E: Env> ManifestStore<'a, E> {
             .into_iter()
             .flat_map(SstManifest::table_digests)
             .collect();
+        let (position, epoch) = manifest.table_version_limits();
         for reference in manifest.levels.iter_mut().flatten() {
             let digest = tables
                 .verify_prefix(
                     reference,
-                    manifest.applied_position,
-                    manifest.writer_epoch,
+                    position,
+                    epoch,
                     prior_digests.get(&reference.path).copied(),
                 )
                 .await
@@ -324,17 +325,16 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         applied_hlc_us: u64,
         levels: Vec<Vec<SstRef>>,
     ) -> Result<ManifestSnapshot, ManifestError> {
-        self.publish_with(applied_position, applied_hlc_us, levels, false)
-            .await
+        let prefix = ManifestPrefix::new(applied_position, applied_hlc_us);
+        self.publish_with(prefix, levels, false).await
     }
 
     pub(crate) fn preflight_fold(
         &self,
-        applied_position: LogPosition,
-        applied_hlc_us: u64,
+        prefix: ManifestPrefix,
         levels: Vec<Vec<SstRef>>,
     ) -> Result<(), ManifestError> {
-        self.candidate(applied_position, applied_hlc_us, levels)
+        self.candidate(prefix, levels)
             .check_verified_size(&self.writer.store.scope)
     }
 
@@ -348,25 +348,22 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
 
     pub(crate) async fn publish_fold(
         &self,
-        applied_position: LogPosition,
-        applied_hlc_us: u64,
+        prefix: ManifestPrefix,
         levels: Vec<Vec<SstRef>>,
     ) -> Result<ManifestSnapshot, ManifestError> {
-        self.publish_with(applied_position, applied_hlc_us, levels, true)
-            .await
+        self.publish_with(prefix, levels, true).await
     }
 
     async fn publish_with(
         &self,
-        applied_position: LogPosition,
-        applied_hlc_us: u64,
+        prefix: ManifestPrefix,
         levels: Vec<Vec<SstRef>>,
         is_fold: bool,
     ) -> Result<ManifestSnapshot, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
         let attempts = &self.reserved.attempts;
-        let mut manifest = self.candidate(applied_position, applied_hlc_us, levels);
+        let mut manifest = self.candidate(prefix, levels);
         manifest.validate(&store.scope)?;
         let observed = store.read_current().await;
         attempts.restore_created_digests(&mut manifest);
@@ -391,19 +388,15 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         })
     }
 
-    fn candidate(
-        &self,
-        applied_position: LogPosition,
-        applied_hlc_us: u64,
-        levels: Vec<Vec<SstRef>>,
-    ) -> SstManifest {
+    fn candidate(&self, prefix: ManifestPrefix, levels: Vec<Vec<SstRef>>) -> SstManifest {
         SstManifest {
             generation: self.writer.store.scope.generation(),
             partition_id: self.writer.store.scope.partition_id().to_owned(),
             manifest_version: self.reserved.version,
             writer_epoch: self.writer.authority.epoch,
-            applied_position,
-            applied_hlc_us,
+            applied_position: prefix.applied_position,
+            applied_hlc_us: prefix.applied_hlc_us,
+            folded_replay: prefix.folded_replay,
             table_refs_verified: true,
             levels,
         }
@@ -486,7 +479,7 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         if next.applied_position < current.value.applied_position
             || previous
                 .as_ref()
-                .is_some_and(|prior| next.applied_hlc_us < prior.applied_hlc_us)
+                .is_some_and(|prior| next.prefix().regresses(prior.prefix()))
         {
             return Err(ManifestError::Invalid(
                 "manifest publication regresses the applied prefix",

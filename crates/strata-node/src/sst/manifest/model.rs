@@ -68,6 +68,69 @@ impl SstRef {
     }
 }
 
+/// Journal metadata measured through the manifest's applied position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FoldedReplay {
+    /// Epoch of the exact applied log entry, which can precede the writer epoch.
+    pub applied_epoch: Epoch,
+    /// Last document log position, including logged no-ops. Zero means none.
+    pub last_mutation_position: LogPosition,
+}
+
+impl FoldedReplay {
+    fn validate(
+        self,
+        applied_position: LogPosition,
+        applied_hlc_us: u64,
+        writer_epoch: Epoch,
+    ) -> Result<(), ManifestError> {
+        if self.applied_epoch.0 == 0
+            || self.applied_epoch > writer_epoch
+            || self.last_mutation_position > applied_position
+            || (self.last_mutation_position.0 == 0 && applied_hlc_us != 0)
+        {
+            return Err(ManifestError::Invalid(
+                "folded replay metadata is outside the applied prefix",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ManifestPrefix {
+    pub applied_position: LogPosition,
+    pub applied_hlc_us: u64,
+    pub folded_replay: Option<FoldedReplay>,
+}
+
+impl ManifestPrefix {
+    pub(crate) const fn new(applied_position: LogPosition, applied_hlc_us: u64) -> Self {
+        Self {
+            applied_position,
+            applied_hlc_us,
+            folded_replay: None,
+        }
+    }
+
+    pub(super) fn regresses(self, previous: Self) -> bool {
+        self.applied_position < previous.applied_position
+            || self.applied_hlc_us < previous.applied_hlc_us
+            || self
+                .folded_replay
+                .zip(previous.folded_replay)
+                .is_some_and(|(next, prior)| {
+                    next.applied_epoch < prior.applied_epoch
+                        || next.last_mutation_position < prior.last_mutation_position
+                        || (self.applied_position == previous.applied_position && next != prior)
+                        || (next.last_mutation_position != prior.last_mutation_position
+                            && next.last_mutation_position <= previous.applied_position)
+                        || (next.last_mutation_position == prior.last_mutation_position
+                            && self.applied_hlc_us != previous.applied_hlc_us)
+                })
+    }
+}
+
 /// An immutable base-store prefix and the exact tables that cover it.
 ///
 /// Level zero is ordered newest to oldest and can overlap. Higher levels are
@@ -80,6 +143,9 @@ pub struct SstManifest {
     pub writer_epoch: Epoch,
     pub applied_position: LogPosition,
     pub applied_hlc_us: u64,
+    /// Present when the fold can account for the journal metadata of this prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded_replay: Option<FoldedReplay>,
     /// Whether publication verified all table references against durable objects.
     #[serde(default)]
     pub(in crate::sst) table_refs_verified: bool,
@@ -87,6 +153,21 @@ pub struct SstManifest {
 }
 
 impl SstManifest {
+    pub(crate) const fn prefix(&self) -> ManifestPrefix {
+        ManifestPrefix {
+            applied_position: self.applied_position,
+            applied_hlc_us: self.applied_hlc_us,
+            folded_replay: self.folded_replay,
+        }
+    }
+
+    pub(in crate::sst) fn table_version_limits(&self) -> (LogPosition, Epoch) {
+        self.folded_replay
+            .map_or((self.applied_position, self.writer_epoch), |replay| {
+                (replay.last_mutation_position, replay.applied_epoch)
+            })
+    }
+
     pub(crate) fn is_content_bound(&self) -> bool {
         self.table_refs_verified
             && self
@@ -128,6 +209,13 @@ impl SstManifest {
             return Err(ManifestError::Invalid(
                 "manifest needs an applied position and writer epoch",
             ));
+        }
+        if let Some(replay) = self.folded_replay {
+            replay.validate(
+                self.applied_position,
+                self.applied_hlc_us,
+                self.writer_epoch,
+            )?;
         }
         let mut paths = BTreeSet::new();
         for (level, tables) in self.levels.iter().enumerate() {

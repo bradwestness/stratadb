@@ -29,6 +29,10 @@ fn fold_preflight_accounts_for_digests_added_by_publication() {
         writer_epoch: Epoch(1),
         applied_position: LogPosition(1),
         applied_hlc_us: 1,
+        folded_replay: Some(FoldedReplay {
+            applied_epoch: Epoch(1),
+            last_mutation_position: LogPosition(1),
+        }),
         table_refs_verified: true,
         levels: vec![vec![]],
     };
@@ -71,6 +75,27 @@ pub(super) async fn publish_base(
         .publish(LogPosition(10), 900, vec![vec![table]])
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn folded_metadata_bounds_the_documents_in_published_tables() {
+    let (env, scope, head) = fixture().await;
+    let store = TestManifestStore::new(&env, scope.clone()).unwrap();
+    let published = publish_base(&env, &store, &scope, &head).await;
+    let mut manifest = published.manifest.unwrap();
+    manifest.folded_replay = Some(FoldedReplay {
+        applied_epoch: Epoch(1),
+        last_mutation_position: LogPosition(2),
+    });
+    let mut current = published.current;
+    let path = scope.manifest_path(manifest.manifest_version).unwrap();
+    current.manifest_crc32c = Some(replace(&env, &path, &manifest).await);
+    replace(&env, &scope.current_path().unwrap(), &current).await;
+    let snapshot = BaseSnapshot::load(&env, scope).await.unwrap();
+    assert!(matches!(
+        snapshot.get(b"a").await,
+        Err(SstStoreError::BeyondAppliedPrefix(_))
+    ));
 }
 
 #[tokio::test]
