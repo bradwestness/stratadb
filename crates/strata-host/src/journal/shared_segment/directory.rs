@@ -1,0 +1,186 @@
+//! Pins the journal namespace while publishing or recovering sealed segments.
+
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::num::NonZeroU64;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use strata_substrate::LogError;
+
+use crate::journal::recovery::parse_segment_id;
+#[cfg(target_os = "linux")]
+use crate::journal::segment_io::acquire_dir_lock;
+
+use super::header::read_header;
+use super::{open_segment_file, segment_path};
+
+pub(super) struct LockedDirectory {
+    original: PathBuf,
+    anchored: PathBuf,
+    directory: File,
+    _lock: File,
+}
+
+impl LockedDirectory {
+    #[cfg(target_os = "linux")]
+    pub(super) fn open(path: &Path) -> Result<Self, LogError> {
+        let directory = File::from(
+            rustix::fs::open(
+                path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|err| journal_io(path, &err.into()))?,
+        );
+        let anchored = descriptor_path(&directory);
+        let lock = acquire_dir_lock(&anchored)?;
+        let journal = Self {
+            original: path.to_owned(),
+            anchored,
+            directory,
+            _lock: lock,
+        };
+        journal.verify_path()?;
+        Ok(journal)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn open(_path: &Path) -> Result<Self, LogError> {
+        Err(unsupported())
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.anchored
+    }
+
+    pub(super) fn pin(&self) -> Result<File, LogError> {
+        self.directory
+            .try_clone()
+            .map_err(|err| journal_io(&self.original, &err))
+    }
+
+    pub(super) fn matches(&self, other: &File) -> Result<bool, LogError> {
+        let metadata = other
+            .metadata()
+            .map_err(|err| journal_io(&self.original, &err))?;
+        self.matches_metadata(&metadata)
+    }
+
+    pub(super) fn verify_path(&self) -> Result<(), LogError> {
+        let current =
+            fs::metadata(&self.original).map_err(|err| journal_io(&self.original, &err))?;
+        if !self.matches_metadata(&current)? {
+            return Err(LogError::Corrupt(
+                "shared journal directory was replaced".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches_metadata(&self, metadata: &Metadata) -> Result<bool, LogError> {
+        let original = self
+            .directory
+            .metadata()
+            .map_err(|err| journal_io(&self.original, &err))?;
+        Ok(same_inode(&original, metadata))
+    }
+
+    pub(super) fn require_shared_segments(&self) -> Result<(), LogError> {
+        let entries = fs::read_dir(self.path()).map_err(|err| journal_io(&self.original, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| journal_io(&self.original, &err))?;
+            let Some(sequence) = entry.file_name().to_str().and_then(parse_segment_id) else {
+                continue;
+            };
+            let sequence = NonZeroU64::new(sequence).ok_or_else(|| {
+                LogError::Corrupt("zero sequence in shared segment directory".into())
+            })?;
+            let path = entry.path();
+            if path != segment_path(self.path(), sequence) {
+                return Err(LogError::Corrupt(format!(
+                    "noncanonical shared segment filename {}",
+                    self.original.join(entry.file_name()).display()
+                )));
+            }
+            let mut file = open_segment_file(&path)?;
+            read_header(&mut file, sequence)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn link(&self, file: &File, sequence: NonZeroU64) -> Result<(), LogError> {
+        use rustix::fs::{AtFlags, CWD, linkat};
+
+        let name = super::segment_name(sequence);
+        // procfs follows the open descriptor without the capability required by AT_EMPTY_PATH.
+        linkat(
+            CWD,
+            descriptor_path(file),
+            &self.directory,
+            &name,
+            AtFlags::SYMLINK_FOLLOW,
+        )
+        .map_err(|err| {
+            LogError::Io(format!(
+                "publish shared segment {}: {err}",
+                self.original.join(name).display()
+            ))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn link(&self, _file: &File, _sequence: NonZeroU64) -> Result<(), LogError> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn descriptor_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn unsupported() -> LogError {
+    LogError::Io(
+        "durable sealed segment I/O requires Linux descriptor-bound directory operations".into(),
+    )
+}
+
+pub(super) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+pub(super) fn same_file_version(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        b.is_file()
+            && same_inode(a, b)
+            && a.len() == b.len()
+            && (a.mtime(), a.mtime_nsec(), a.ctime(), a.ctime_nsec())
+                == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn journal_io(path: &Path, err: &io::Error) -> LogError {
+    LogError::Io(format!("access shared journal {}: {err}", path.display()))
+}

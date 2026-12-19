@@ -151,6 +151,27 @@ A single shared append-only segmented journal per node serves all hosted partiti
   - `promises/{partition_id}.json` (or packed promise store) — durable `promised_epoch` per partition, fsynced before answering `Promise` / `Append`. A partition with no valid promise record has **no state**, even if journal entries exist for it (prevents a wiped node from rejoining a quorum and violating `I3`).
   - `node.json` — persisted `node_id` (if generated) and strictly monotonic `node_epoch` bumped on every boot.
 
+#### Shared Segment Header
+
+A 32-byte header starts each shared segment.
+
+```text
+Offset  Size  Field
+0       8     magic          "STNJSEG1"
+8       2     version        1 (u16 LE)
+10      2     flags          bit 0: sealed (u16 LE)
+12      8     sequence       nonzero u64 LE, matches the segment filename
+20      4     index_crc32c   u32 LE (copy of the sealed STJX footer checksum)
+24      4     reserved       0
+28      4     crc32c         u32 LE (over bytes 0..28)
+```
+
+The record area begins at offset 32 and interleaves `STJC` controls and unflagged `STLE` v3 entries. Under the journal directory lock, the writer streams the segment into a private staging directory, makes the file read-only, and syncs its data and metadata. It checks the namespace again, then creates the canonical name by linking the synced file descriptor. Durable publication and recovery require Linux with procfs and a filesystem that supports hard links and directory sync. Restore tools that modify a live journal use the same directory lock and treat sealed files as immutable.
+
+If a link reports an error and the canonical name resolves to the synced inode, the writer proceeds with finalization. An uncertain link result preserves staging and returns a confirmation handle. Finalization removes the staging link and syncs the pinned staging directory. It verifies the final file's length, bytes, and identity, syncs the file and journal directory, and rechecks the namespace and verified file version. A confirmation handle repeats finalization under the original directory lock. A new write reconciles leftover staging before checking for an existing sequence.
+
+Legacy recovery rejects duplicate sequences and checks each segment header against its filename before reclaiming files. Shared recovery validates the namespace and the `STJX` v2 index under the directory lock. It reconciles staging, syncs the file and directory, and checks that the canonical name still refers to the validated file. Partition replay checks each selected record's checksum and partition identity and each extent's position bounds and digest. Replay publishes the recovered state after the visit succeeds.
+
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
 Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:
@@ -173,12 +194,12 @@ Position zero denotes the empty boundary and requires `prev_epoch = 0`. A positi
 
 #### Sealed Segment Index Trailer (`STJX`)
 
-When rolling a segment, the writer appends the extent table after the last record and finishes with this 32-byte footer:
+When rolling a segment, the writer appends the extent table after the last record and finishes with a 32-byte footer.
 
 ```text
 Offset  Size  Field
 0       4     magic          "STJX"
-4       1     version        1
+4       1     version        1 or 2
 5       3     reserved       0
 8       8     index_offset   u64 LE (absolute, from the start of the segment file)
 16      8     index_len      u64 LE
@@ -186,9 +207,9 @@ Offset  Size  Field
 28      4     crc32c         u32 LE (extent table bytes followed by footer bytes 0..28)
 ```
 
-Each extent is five little-endian `u64` fields in order: `partition_id`, `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control records, so a reset or truncate to an empty boundary can contribute position zero.
+Each extent starts with `partition_id`, followed by `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. All five fields are little-endian `u64` values. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control records, so a reset or truncate to an empty boundary can contribute position zero.
 
-The table length is exactly `40 * entry_count` and is at most 64 MiB. Before seeking to the table or allocating extent storage, the reader rejects an `entry_count` greater than the record area length in bytes. A sealed segment reader checks these bounds, extent coverage, and CRC32C using only the footer and table. An unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
+In v1 the table length is exactly `40 * entry_count`. In v2 each row ends with a 32-byte SHA-256 digest of that extent's exact encoded record bytes, including record checksums. The v2 table length is exactly `72 * entry_count`, and the footer checksum covers the digests along with the extent fields. Both versions limit the table to 64 MiB. Before seeking to the table or allocating extent storage, the sealed reader requires at least 48 record bytes per claimed extent in aggregate and verifies that the footer checksum matches `index_crc32c` in the header. The reader then validates the table's extent coverage and recalculates the footer checksum. It verifies each selected extent's digest while streaming its records. An unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
 
 #### Trimming & Disk Headroom
 

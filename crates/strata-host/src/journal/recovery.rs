@@ -91,6 +91,9 @@ fn open_with_recovery_sync(
     }
 
     let (start_idx, start_header) = locate_latest_snapshot(&segments)?;
+    for (id, path) in &segments[..start_idx] {
+        read_segment_header(path, *id)?;
+    }
     let live_segments = &segments[start_idx..];
     let ReplayedSegments {
         state,
@@ -248,6 +251,13 @@ fn discover_segments(dir: &Path) -> Result<DiscoveredFiles, LogError> {
         }
     }
     segments.sort_by_key(|(id, _)| *id);
+    if let Some(pair) = segments.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(LogError::Corrupt(format!(
+            "duplicate segment sequence {} in {}",
+            pair[0].0,
+            dir.display()
+        )));
+    }
     Ok(DiscoveredFiles {
         segments,
         stale_tmps,
@@ -279,21 +289,14 @@ fn remove_obsolete_files(
     Ok(())
 }
 
-fn parse_segment_id(name: &str) -> Option<u64> {
+pub(crate) fn parse_segment_id(name: &str) -> Option<u64> {
     let middle = name.strip_prefix("seg-")?.strip_suffix(".log")?;
     middle.parse::<u64>().ok()
 }
 
 fn locate_latest_snapshot(segments: &[(u64, PathBuf)]) -> Result<(usize, SegmentHeader), LogError> {
     for (idx, (segment_id, path)) in segments.iter().enumerate().rev() {
-        let header = read_segment_header(path)?;
-        if header.segment_id != *segment_id {
-            return Err(LogError::Corrupt(format!(
-                "segment {} header id mismatch: {}",
-                path.display(),
-                header.segment_id
-            )));
-        }
+        let header = read_segment_header(path, *segment_id)?;
         if header.is_snapshot {
             return Ok((idx, header));
         }
@@ -317,23 +320,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duplicate_snapshot_sequences_preserve_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut original, lock) = open_and_recover(dir.path(), 1024).unwrap();
+        let canonical = segment_path(dir.path(), 1);
+        let alternate = dir.path().join("seg-1.log");
+        fs::copy(&canonical, &alternate).unwrap();
+        let entry = committed_entry_frame(1024);
+        original.active_file.write_all(&entry).unwrap();
+        original.active_file.sync_data().unwrap();
+        drop((original, lock));
+        let before = [&canonical, &alternate].map(|path| fs::read(path).unwrap());
+        assert!(matches!(
+            open_and_recover(dir.path(), 1024),
+            Err(LogError::Corrupt(message)) if message.contains("duplicate segment sequence 1")
+        ));
+        assert_eq!(
+            [&canonical, &alternate].map(|path| fs::read(path).unwrap()),
+            before
+        );
+    }
+
+    #[test]
     fn checkpoint_written_before_sync_is_not_exposed_when_recovery_sync_fails() {
         let dir = tempfile::tempdir().unwrap();
         let max_frame_bytes = 1024;
         let (mut original, lock) = open_and_recover(dir.path(), max_frame_bytes).unwrap();
         let original_inode = original.active_file.metadata().unwrap().ino();
-        let entry = encode_batch_frame(
-            &[JournalOp::Append {
-                truncate_after: None,
-                entries: vec![LogEntry {
-                    position: LogPosition(1),
-                    epoch: Epoch(1),
-                    payload: Bytes::from_static(b"committed"),
-                }],
-            }],
-            max_frame_bytes,
-        )
-        .unwrap();
+        let entry = committed_entry_frame(max_frame_bytes);
         original.active_file.write_all(&entry).unwrap();
         original.active_file.sync_data().unwrap();
         let checkpoint = LogRecoveryCheckpoint {
@@ -451,6 +465,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(recovered.active_file.metadata().unwrap().ino(), inode);
+    }
+
+    fn committed_entry_frame(max_frame_bytes: usize) -> Vec<u8> {
+        encode_batch_frame(
+            &[JournalOp::Append {
+                truncate_after: None,
+                entries: vec![LogEntry {
+                    position: LogPosition(1),
+                    epoch: Epoch(1),
+                    payload: Bytes::from_static(b"committed"),
+                }],
+            }],
+            max_frame_bytes,
+        )
+        .unwrap()
     }
 
     fn checkpoint_frame() -> Vec<u8> {

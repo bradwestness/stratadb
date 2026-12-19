@@ -9,6 +9,8 @@ mod recovery;
 mod replay;
 mod segment_io;
 pub mod shared_format;
+#[cfg(feature = "shared-journal")]
+pub mod shared_segment;
 mod state;
 mod writer;
 

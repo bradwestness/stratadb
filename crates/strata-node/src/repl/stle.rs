@@ -187,7 +187,37 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
             raw.len()
         )));
     }
-    if raw[0..4] != STLE_MAGIC {
+    let (header, payload_len) = decode_stle_header(&raw[..STLE_HEADER_LEN])?;
+    let expected_total = STLE_HEADER_LEN + payload_len + STLE_TRAILER_LEN;
+    if raw.len() != expected_total {
+        return Err(ReplError::Codec(format!(
+            "STLE frame length {} does not match expected {expected_total}",
+            raw.len()
+        )));
+    }
+    let payload_end = STLE_HEADER_LEN + payload_len;
+    let payload = raw.slice(STLE_HEADER_LEN..payload_end);
+    let expected_payload_crc = read_u32_le(&raw[payload_end..payload_end + STLE_TRAILER_LEN]);
+    let actual_payload_crc = crc32c(&payload);
+    if expected_payload_crc != actual_payload_crc {
+        return Err(ReplError::Codec(format!(
+            "STLE payload CRC32C mismatch: expected 0x{expected_payload_crc:08x}, got 0x{actual_payload_crc:08x}"
+        )));
+    }
+    let frame = StleFrame { header, payload };
+    if header.version == STLE_VERSION_JOURNAL {
+        validate_journal_frame(&frame)?;
+    }
+    Ok(frame)
+}
+
+/// Checks a fixed-size STLE header and returns its bounded payload length.
+/// The caller must still validate the complete frame with [`decode_stle`].
+pub fn decode_stle_header(raw: &[u8]) -> Result<(StleHeader, usize), ReplError> {
+    if raw.len() != STLE_HEADER_LEN {
+        return Err(ReplError::Codec("invalid STLE header length".to_owned()));
+    }
+    if raw[..4] != STLE_MAGIC {
         return Err(ReplError::Codec("invalid STLE magic".to_owned()));
     }
     let expected_header_crc = read_u32_le(&raw[52..56]);
@@ -223,24 +253,8 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
             "STLE payload_len ({payload_len}) exceeds limit {MAX_LOG_RECORD_BYTES}"
         )));
     }
-    let expected_total = STLE_HEADER_LEN + payload_len + STLE_TRAILER_LEN;
-    if raw.len() != expected_total {
-        return Err(ReplError::Codec(format!(
-            "STLE frame length {} does not match expected {expected_total}",
-            raw.len()
-        )));
-    }
-    let payload_end = STLE_HEADER_LEN + payload_len;
-    let payload = raw.slice(STLE_HEADER_LEN..payload_end);
-    let expected_payload_crc = read_u32_le(&raw[payload_end..payload_end + STLE_TRAILER_LEN]);
-    let actual_payload_crc = crc32c(&payload);
-    if expected_payload_crc != actual_payload_crc {
-        return Err(ReplError::Codec(format!(
-            "STLE payload CRC32C mismatch: expected 0x{expected_payload_crc:08x}, got 0x{actual_payload_crc:08x}"
-        )));
-    }
-    let frame = StleFrame {
-        header: StleHeader {
+    Ok((
+        StleHeader {
             version,
             kind,
             flags,
@@ -250,12 +264,8 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
             hlc_us,
             prev_epoch,
         },
-        payload,
-    };
-    if version == STLE_VERSION_JOURNAL {
-        validate_journal_frame(&frame)?;
-    }
-    Ok(frame)
+        payload_len,
+    ))
 }
 
 fn validate_journal_frame(frame: &StleFrame) -> Result<(), ReplError> {
@@ -293,7 +303,8 @@ pub(super) fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), Repl
     }
 }
 
-pub(crate) fn journal_frame_header(
+/// Builds an STLE v3 header for an existing full-profile journal entry.
+pub fn journal_frame_header(
     entry: &LogEntry,
     partition_id: u64,
     prev_epoch: Epoch,
