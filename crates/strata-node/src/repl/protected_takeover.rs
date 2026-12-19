@@ -205,7 +205,7 @@ where
             async |proposed, readiness: ClaimReadiness, guard| {
                 self.verify_staged_claim(proposed, guard).await?;
                 readiness
-                    .fence(log, local, snapshot.head(), proposed.epoch)
+                    .fence(log, local, snapshot, proposed.epoch)
                     .await?;
                 Ok(())
             },
@@ -432,14 +432,12 @@ where
         let result = async {
             let checkpoint = recovery_anchor::select(log, local, snapshot).await?;
             if let Some(selected) = checkpoint.as_ref() {
-                recovery_anchor::verify_durable(log, local, snapshot.head(), Some(selected))
-                    .await?;
+                recovery_anchor::verify_durable(log, local, snapshot, Some(selected)).await?;
                 if let Some(pinned) = snapshot.head().sealed_recovery_anchor.as_deref()
                     && pinned.point.position <= selected.point.position
                     && pinned != selected
                 {
-                    recovery_anchor::verify_durable(log, local, snapshot.head(), Some(pinned))
-                        .await?;
+                    recovery_anchor::verify_durable(log, local, snapshot, Some(pinned)).await?;
                 }
             }
             snapshot.verify_current().await?;

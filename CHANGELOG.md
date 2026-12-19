@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reclaimed staged startup reuses an ambiguous activation proposal against the same head token and retries temporary passive-proof reads before making the replica ready.
 
 ### Added
+- Protected recovery can verify a checkpoint below the reclaimed journal cut by streaming archived entries through the installed cut digest. Verification requires the original journal transcript at both points and the same live journal attachment.
 - Reclaimed startup installs the sealed checkpoint together with its verified commit. Protected recovery can verify a checkpoint at the exact cut against that proof while the same journal attachment and promise remain live.
 - Journal reclamation can retain a sealed recovery digest alongside the exact document cut. Capture checks the committed local prefix and binds the digest to the observed head token and journal incarnation. Startup exposes the digest after verifying the retained document replay evidence.
 - Staged dual-write A5 owners can restart after journal reclamation, including when an interrupted claim was published before the local journal promise advanced. Startup checks the serving fold and published legacy upload prefix before opening the staged uploader. Liveness is published after archive preparation.

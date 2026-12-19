@@ -41,11 +41,29 @@ impl ReplicaState {
         log: &impl LogDevice,
         anchor: LogPoint,
     ) -> Result<(), FencedRestoreError> {
+        self.visit_retained_replay_prefix(log, anchor, |_| {}).await
+    }
+
+    /// Visits retained journal bytes after the replay base while verifying them
+    /// against the replica cache and the attached durable replay view.
+    pub(in crate::repl) async fn visit_retained_replay_prefix(
+        &self,
+        log: &impl LogDevice,
+        anchor: LogPoint,
+        visit: impl FnMut(&LogEntry) + Send,
+    ) -> Result<(), FencedRestoreError> {
         let state = self.inner.lock().await;
         if state.needs_resync() || state.point_at(anchor.position) != Some(anchor) {
             return Err(FencedRestoreError::Anchor(anchor));
         }
-        verify_durable_overlap(log, &state, state.replay_point().position, anchor.position).await?;
+        visit_durable_overlap(
+            log,
+            &state,
+            state.replay_point().position,
+            anchor.position,
+            visit,
+        )
+        .await?;
         Ok(())
     }
 
@@ -92,8 +110,18 @@ impl ReplicaState {
 pub(super) async fn verify_durable_overlap(
     log: &impl LogDevice,
     state: &ReplicaInner,
+    after: LogPosition,
+    through: LogPosition,
+) -> Result<(), ReplError> {
+    visit_durable_overlap(log, state, after, through, |_| {}).await
+}
+
+async fn visit_durable_overlap(
+    log: &impl LogDevice,
+    state: &ReplicaInner,
     mut after: LogPosition,
     through: LogPosition,
+    mut visit: impl FnMut(&LogEntry) + Send,
 ) -> Result<(), ReplError> {
     while after < through {
         let start = LogPosition(after.0 + 1);
@@ -109,6 +137,7 @@ pub(super) async fn verify_durable_overlap(
             if durable.position != expected || state.entries.get(&expected) != Some(&durable) {
                 return Err(ReplError::ReplayEntryMismatch(expected));
             }
+            visit(&durable);
             after = expected;
         }
     }

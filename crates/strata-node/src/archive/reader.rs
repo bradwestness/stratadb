@@ -157,6 +157,37 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         let partition =
             ArchivePartition::parse(partition_id).ok_or(ArchiveReadError::PartitionId)?;
         let (head, head_token) = load_head(store, partition_id).await?;
+        let reader = Self::with_head(store, head, partition, retention_class, node_id, node_epoch)?;
+        Ok((reader, head_token))
+    }
+
+    pub(super) fn open_pinned(
+        store: &'a S,
+        head: &PartitionHead,
+        retention_class: RetentionClass,
+        node_id: &str,
+        node_epoch: u64,
+    ) -> Result<Self, ArchiveReadError> {
+        let partition =
+            ArchivePartition::parse(&head.partition_id).ok_or(ArchiveReadError::PartitionId)?;
+        Self::with_head(
+            store,
+            head.clone(),
+            partition,
+            retention_class,
+            node_id,
+            node_epoch,
+        )
+    }
+
+    fn with_head(
+        store: &'a S,
+        head: PartitionHead,
+        partition: ArchivePartition,
+        retention_class: RetentionClass,
+        node_id: &str,
+        node_epoch: u64,
+    ) -> Result<Self, ArchiveReadError> {
         segment_path_in(
             Some(&partition),
             head.generation,
@@ -166,7 +197,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             1,
         )?;
         let history = CheckpointHistory::new(&head)?;
-        let reader = Self {
+        Ok(Self {
             store,
             head,
             partition,
@@ -179,8 +210,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             pending: None,
             activation_lookup: None,
             awaiting_publication: false,
-        };
-        Ok((reader, head_token))
+        })
     }
 
     pub(super) const fn partition_epoch(&self) -> Epoch {

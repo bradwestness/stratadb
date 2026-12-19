@@ -1,8 +1,8 @@
 //! Local epoch, witness, and journal checks for claim and restore.
 
-use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition};
+use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition, ObjectStore};
 
-use crate::coord::PartitionHead;
+use crate::archive::TakeoverSnapshot;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::recovery_anchor;
 use crate::repl::{ReplError, ReplicaState};
@@ -28,13 +28,13 @@ impl VerifiedPrefix {
         &self,
         log: &impl LogDevice,
         local: &ReplicaState,
-        head: &PartitionHead,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         target: Epoch,
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         fence_replica_epoch(log, local, target).await?;
         self.verify_claim_replica(log, local, target).await?;
-        self.verify_checkpoint(log, local, head, anchor).await?;
+        self.verify_checkpoint(log, local, snapshot, anchor).await?;
         verify_claim_anchor(local, self.anchor).await
     }
 
@@ -65,26 +65,27 @@ impl VerifiedPrefix {
         &self,
         log: &impl LogDevice,
         local: &ReplicaState,
-        head: &PartitionHead,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         target: Epoch,
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         self.fence_replica(log, local, target).await?;
-        self.verify_checkpoint(log, local, head, anchor).await
+        self.verify_checkpoint(log, local, snapshot, anchor).await
     }
 
     async fn verify_checkpoint(
         &self,
         log: &impl LogDevice,
         local: &ReplicaState,
-        head: &PartitionHead,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         local
             .verify_retained_replay_prefix(log, self.anchor)
             .await?;
-        recovery_anchor::verify_durable(log, local, head, anchor).await?;
-        recovery_anchor::verify_pinned(log, head, anchor, self.through, &self.entries).await
+        recovery_anchor::verify_durable(log, local, snapshot, anchor).await?;
+        recovery_anchor::verify_pinned(log, local, snapshot, anchor, self.through, &self.entries)
+            .await
     }
 }
 

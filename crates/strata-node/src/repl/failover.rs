@@ -288,12 +288,7 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
         },
         async |head, readiness: ClaimReadiness, _| {
             readiness
-                .fence(
-                    log,
-                    &recovery.local_replica,
-                    recovery.snapshot.head(),
-                    head.epoch,
-                )
+                .fence(log, &recovery.local_replica, recovery.snapshot, head.epoch)
                 .await
         },
         async |_, _| Ok(()),
@@ -332,11 +327,11 @@ impl ClaimReadiness {
         self,
         log: &impl strata_substrate::LogDevice,
         local: &ReplicaState,
-        head: &PartitionHead,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         target: strata_substrate::Epoch,
     ) -> Result<(), FencedRestoreError> {
         self.prefix
-            .fence_claim_checkpoint(log, local, head, target, self.checkpoint.as_ref())
+            .fence_claim_checkpoint(log, local, snapshot, target, self.checkpoint.as_ref())
             .await
     }
 }

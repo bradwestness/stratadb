@@ -179,7 +179,7 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     let prefix = preflight_restore(snapshot, sources, local, anchor, false, None).await?;
     let head = snapshot.head();
     prefix
-        .fence_checkpoint(log, local, head, head.epoch, None)
+        .fence_checkpoint(log, local, snapshot, head.epoch, None)
         .await?;
     write_restore(snapshot, sources, local, log, &prefix).await
 }

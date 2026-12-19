@@ -1,0 +1,345 @@
+use std::collections::BTreeSet;
+use std::future::ready;
+
+use bytes::Bytes;
+use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
+use strata_substrate::{
+    DurabilityClass, Epoch, LogError, LogPosition, LogRecoveryCheckpoint, LogReplayAnchor,
+    LogReplayBase, LogReplayIncarnation, LogReplayView, ObjectPath, PutMode, ReplicaMeta,
+};
+
+use crate::archive::{
+    ArchiveProgress, CatalogBuilder, SegmentBuilder, SegmentHeader, UploadedSegment,
+    publish_catalog, segment_path,
+};
+use crate::coord::{OwnerHistoryEntry, PartitionHead, RetentionClass, create_head};
+use crate::doc::{CommittedMutation, DocLogRecord, DocRecordKind};
+use crate::repl::{
+    LogRecord, ReclaimedStartupCommit, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle,
+};
+
+use super::*;
+use crate::repl::recovery_anchor::journal_digest;
+
+pub(super) const PARTITION: &str = "0000000000000005";
+pub(super) const NODE: &str = "node-a";
+const BOOT: u64 = 9;
+
+pub(super) struct Fixture {
+    pub(super) store: MemoryObjectStore,
+    pub(super) head: PartitionHead,
+    pub(super) entries: Vec<LogEntry>,
+    pub(super) older: SealedRecoveryAnchor,
+    pub(super) cut: SealedRecoveryAnchor,
+    pub(super) log: CutLog,
+    pub(super) local: ReplicaState,
+}
+
+impl Fixture {
+    pub(super) async fn new() -> Self {
+        let entries = vec![
+            barrier(1, 1),
+            write(2, b"a"),
+            write(3, b"b"),
+            write(4, b"retained"),
+        ];
+        let mut head = initial_head();
+        head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(4));
+        Self::with_history(head, entries).await
+    }
+
+    pub(super) async fn with_history(head: PartitionHead, entries: Vec<LogEntry>) -> Self {
+        let store = MemoryObjectStore::default();
+        create_head(&store, &head).await.unwrap();
+        Self::with_existing_head(store, head, entries).await
+    }
+
+    pub(super) async fn with_existing_head(
+        store: MemoryObjectStore,
+        head: PartitionHead,
+        entries: Vec<LogEntry>,
+    ) -> Self {
+        let cut_index = entries.len() - 2;
+        let before_trim = MemoryLogDevice::default();
+        before_trim.append(None, &entries).await.unwrap();
+        let older = checkpoint(&before_trim, &head, point(&entries[0])).await;
+        let cut = checkpoint(&before_trim, &head, point(&entries[cut_index])).await;
+        let log = CutLog {
+            journal: MemoryLogDevice::default(),
+            anchor: LogReplayAnchor {
+                base: LogReplayBase {
+                    point: cut.point,
+                    context: None,
+                },
+                reset_count: 0,
+                incarnation: LogReplayIncarnation::default(),
+            },
+        };
+        log.reset(cut.point).await.unwrap();
+        log.save_meta(&ReplicaMeta {
+            promised_epoch: head.epoch,
+            ..ReplicaMeta::default()
+        })
+        .await
+        .unwrap();
+        log.append(None, &entries[cut_index + 1..]).await.unwrap();
+        let local = ReplicaState::open(PARTITION, &log).await.unwrap();
+        Self {
+            store,
+            head,
+            entries,
+            older,
+            cut,
+            log,
+            local,
+        }
+    }
+
+    pub(super) async fn install(&self) {
+        let witness = self.entries.last().unwrap();
+        self.local
+            .install_reclaimed_startup_commit::<ReplError>(
+                &self.log,
+                ReclaimedStartupCommit {
+                    head: &self.head,
+                    anchor: &self.log.anchor,
+                    expiration: witness,
+                    witness,
+                    sealed_digest: Some(self.cut.digest),
+                },
+                ready(Ok(())),
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn publish(&self, entries: &[LogEntry]) {
+        self.publish_for(&self.head, entries).await;
+    }
+
+    pub(super) async fn publish_for(
+        &self,
+        owner: &PartitionHead,
+        entries: &[LogEntry],
+    ) -> ObjectPath {
+        self.publish_windows(owner, 60_000, &[(owner.retention_class, 1, entries)])
+            .await
+    }
+
+    pub(super) async fn publish_windows(
+        &self,
+        owner: &PartitionHead,
+        minute: u64,
+        windows: &[(RetentionClass, u64, &[LogEntry])],
+    ) -> ObjectPath {
+        let mut catalog = CatalogBuilder::new(
+            owner.generation,
+            &owner.owner,
+            owner.owner_node_epoch,
+            minute,
+        )
+        .unwrap();
+        for &(class, sequence, entries) in windows {
+            catalog
+                .record(&self.persist_slot(owner, class, sequence, entries).await)
+                .unwrap();
+        }
+        let draft = catalog
+            .finish(&ArchiveProgress::new(self.head.generation))
+            .unwrap();
+        publish_catalog(&self.store, owner.generation, &draft)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn persist_slot(
+        &self,
+        owner: &PartitionHead,
+        class: RetentionClass,
+        sequence: u64,
+        entries: &[LogEntry],
+    ) -> UploadedSegment {
+        let header = SegmentHeader {
+            sequence,
+            node_epoch: owner.owner_node_epoch,
+            created_at_ms: 60_000,
+        };
+        let mut segment = SegmentBuilder::new(header).unwrap();
+        for entry in entries {
+            let (kind, prior, hlc_us) = match LogRecord::decode(&entry.payload).unwrap() {
+                LogRecord::Barrier { .. } => (StleKind::Barrier, Epoch(entry.epoch.0 - 1), 0),
+                LogRecord::Data { .. } => (StleKind::Write, entry.epoch, 42),
+            };
+            let frame = encode_stle(
+                &StleHeader {
+                    version: STLE_VERSION_JOURNAL,
+                    kind,
+                    flags: 0,
+                    partition_id: 5,
+                    epoch: entry.epoch,
+                    position: entry.position,
+                    hlc_us,
+                    prev_epoch: prior,
+                },
+                &entry.payload,
+            )
+            .unwrap();
+            segment.push(owner.epoch, &frame).unwrap();
+        }
+        let receipt = UploadedSegment {
+            header,
+            retention_class: class,
+            runs: segment.index().to_vec(),
+            path: segment_path(
+                owner.generation,
+                class,
+                &owner.owner,
+                owner.owner_node_epoch,
+                sequence,
+            )
+            .unwrap(),
+        };
+        self.store
+            .put(&receipt.path, segment.finish(), PutMode::Create)
+            .await
+            .unwrap();
+        receipt
+    }
+}
+
+pub(super) fn initial_head() -> PartitionHead {
+    let mut head =
+        PartitionHead::initial(PARTITION, NODE, BTreeSet::from([NODE.to_owned()]), 1).unwrap();
+    head.owner_node_epoch = BOOT;
+    head.owner_history
+        .insert(1, OwnerHistoryEntry::with_node_epoch(Epoch(1), NODE, BOOT));
+    head.next_activate_at(2, Some(LogPosition(1))).unwrap()
+}
+
+pub(super) fn point(entry: &LogEntry) -> LogPoint {
+    LogPoint {
+        position: entry.position,
+        epoch: entry.epoch,
+    }
+}
+
+pub(super) async fn checkpoint(
+    log: &impl LogDevice,
+    head: &PartitionHead,
+    point: LogPoint,
+) -> SealedRecoveryAnchor {
+    SealedRecoveryAnchor {
+        point,
+        digest: journal_digest(log, head, point, &[], None)
+            .await
+            .unwrap()
+            .unwrap(),
+    }
+}
+
+fn entry(position: u64, epoch: Epoch, record: &LogRecord) -> LogEntry {
+    LogEntry {
+        position: LogPosition(position),
+        epoch,
+        payload: record.encode().unwrap(),
+    }
+}
+
+pub(super) fn barrier(position: u64, epoch: u64) -> LogEntry {
+    let epoch = Epoch(epoch);
+    entry(position, epoch, &LogRecord::Barrier { epoch })
+}
+
+pub(super) fn write(position: u64, key: &'static [u8]) -> LogEntry {
+    let payload = DocLogRecord {
+        kind: DocRecordKind::Delete,
+        updated_at_micros: 42,
+        request_fingerprint: 0,
+        idempotency_key: None,
+        mutations: vec![CommittedMutation::NoopDelete {
+            key: Bytes::from_static(key),
+        }],
+    }
+    .encode()
+    .unwrap();
+    entry(position, Epoch(1), &LogRecord::Data { payload })
+}
+
+pub(super) struct CutLog {
+    journal: MemoryLogDevice,
+    anchor: LogReplayAnchor,
+}
+
+impl LogDevice for CutLog {
+    fn durability(&self) -> DurabilityClass {
+        self.journal.durability()
+    }
+
+    async fn append(
+        &self,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<(), LogError> {
+        self.journal.append(truncate_after, entries).await
+    }
+
+    async fn reset(&self, base: LogPoint) -> Result<(), LogError> {
+        assert_eq!(base, self.anchor.base.point);
+        self.journal.reset(base).await
+    }
+
+    async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
+        self.journal.read(from, max).await
+    }
+
+    async fn read_replay_view(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> Result<LogReplayView, LogError> {
+        Ok(LogReplayView {
+            base: Some(self.anchor.base.clone()),
+            entries: self.read(from, max).await?,
+        })
+    }
+
+    fn with_replay_anchor<T>(
+        &self,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> T,
+    ) -> Result<Option<T>, LogError> {
+        Ok(Some(inspect(Some(self.anchor.clone()))))
+    }
+
+    fn with_promised_replay_anchor(
+        &self,
+        epoch: Epoch,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        self.journal
+            .with_promised_epoch(epoch, || inspect(Some(self.anchor.clone())))
+    }
+
+    async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
+        self.journal.trim_before(position).await
+    }
+
+    async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
+        self.journal.save_meta(meta).await
+    }
+
+    async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
+        self.journal.load_meta().await
+    }
+
+    async fn save_recovery_checkpoint(
+        &self,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        self.journal.save_recovery_checkpoint(checkpoint).await
+    }
+
+    async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
+        self.journal.load_recovery_checkpoint().await
+    }
+}
