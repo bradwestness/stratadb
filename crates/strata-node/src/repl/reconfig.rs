@@ -185,7 +185,7 @@ impl PartitionOwner {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         self.check_local_not_fenced(log).await?;
         if self.pending_reconfig.is_some() {
-            self.reconcile_head_from_store(env).await?;
+            self.reconcile_head_from_store(env, false).await?;
             if self.head.activated && self.ready {
                 return Ok(());
             }
@@ -280,9 +280,13 @@ impl PartitionOwner {
     pub(super) async fn reconcile_head_from_store<E: Env>(
         &mut self,
         env: &E,
+        activating: bool,
     ) -> Result<(), ReplError> {
         let (current, token) = match load_head(env.primary_store(), &self.head.partition_id).await {
             Ok(loaded) => loaded,
+            Err(CoordError::Store(err @ StoreError::Unavailable(_))) if activating => {
+                return Err(err.into());
+            }
             Err(CoordError::Store(err)) => {
                 return Err(self.store_check().store_error(
                     err,

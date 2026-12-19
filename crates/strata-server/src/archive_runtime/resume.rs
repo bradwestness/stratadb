@@ -3,10 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use strata_node::archive::{ArchiveCandidate, ArchiveRecovery, RecoveryError, RecoveryStep};
 use strata_node::coord::PartitionHead;
-use strata_node::repl::ReplicaState;
-use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
+use strata_node::repl::{ArchiveCommitProof, ReplError, ReplicaState};
+use strata_substrate::{
+    Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
+};
 
 use crate::env::ConfiguredObjectStore;
 use crate::grpc::{ServerContext, wait_for_shutdown};
@@ -15,8 +18,33 @@ use super::slot::{SlotStream, VerifiedSlot};
 
 const RESUME_BUDGET: Duration = Duration::from_secs(2);
 const MAX_RESUMED_SLOTS: usize = 4096;
+const PROOF_BUDGET: Duration = Duration::from_secs(2);
+const PROOF_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Startup only skips entries for which it can keep a direct read location.
+#[derive(Debug)]
+pub(crate) struct ProofUnavailable;
+
+impl std::fmt::Display for ProofUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive resume proof remained temporarily unavailable")
+    }
+}
+
+impl std::error::Error for ProofUnavailable {}
+
+#[derive(Debug)]
+pub(crate) struct ProofCancelled;
+
+impl std::fmt::Display for ProofCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive resume proof cancelled by shutdown")
+    }
+}
+
+impl std::error::Error for ProofCancelled {}
+
+/// The cut publisher establishes coverage through the recovered base.
+/// Startup keeps a direct read location for each additional skipped entry.
 #[derive(Default)]
 pub(super) struct ResumePlan {
     slots: Vec<VerifiedSlot>,
@@ -70,7 +98,37 @@ impl ResumePlan {
 
     pub(super) fn slot(&self, position: LogPosition) -> Option<VerifiedSlot> {
         let index = self.slots.partition_point(|slot| slot.through < position);
-        self.slots.get(index).cloned()
+        self.slots
+            .get(index)
+            .filter(|slot| slot.after.position < position)
+            .cloned()
+    }
+}
+
+pub(super) struct CommittedResume {
+    anchor: Option<LogReplayAnchor>,
+    plan: ResumePlan,
+}
+
+impl CommittedResume {
+    pub(super) async fn install<T, F: Future<Output = Result<()>> + Send>(
+        self,
+        ctx: &ServerContext,
+        epoch: Epoch,
+        before_attempt: impl FnMut() -> F + Send,
+        install: impl FnOnce(ResumePlan) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Self { anchor, plan } = self;
+        let point = plan.point();
+        let mut pending = Some((plan, install));
+        retry_proof(ctx, epoch, point, before_attempt, |live| {
+            if live != anchor {
+                return None;
+            }
+            pending.take().map(|(plan, install)| install(plan))
+        })
+        .await?
+        .transpose()
     }
 }
 
@@ -78,8 +136,32 @@ pub(super) async fn find(
     ctx: &ServerContext,
     head: &PartitionHead,
     applied: LogPosition,
-) -> Option<ResumePlan> {
-    search(ctx, head, applied, Proof::Committed).await
+    recovered_base: Option<&LogReplayBase>,
+) -> Result<Option<CommittedResume>> {
+    let point = recovered_base.map_or_else(LogPoint::default, |base| base.point);
+    if point.position > applied {
+        return Ok(None);
+    }
+    let anchor = retry_proof(
+        ctx,
+        head.epoch,
+        point,
+        || std::future::ready(Ok(())),
+        |anchor| {
+            let live_cut = anchor
+                .as_ref()
+                .map(|anchor| &anchor.base)
+                .filter(|base| base.point.position.0 != 0);
+            (live_cut == recovered_base).then_some(anchor)
+        },
+    )
+    .await?;
+    let Some(anchor) = anchor else {
+        return Ok(None);
+    };
+    Ok(search(ctx, head, applied, Proof::Committed, point)
+        .await
+        .map(|plan| CommittedResume { anchor, plan }))
 }
 
 pub(super) async fn find_for_restart(
@@ -91,7 +173,50 @@ pub(super) async fn find_for_restart(
         .get(&head.epoch.0)
         .and_then(|entry| entry.last_position.or(entry.first_position))
         .unwrap_or(LogPosition(0));
-    search(ctx, head, published, Proof::Restart).await
+    search(ctx, head, published, Proof::Restart, LogPoint::default()).await
+}
+
+async fn retry_proof<T, F: Future<Output = Result<()>> + Send>(
+    ctx: &ServerContext,
+    epoch: Epoch,
+    point: LogPoint,
+    mut before_attempt: impl FnMut() -> F + Send,
+    mut inspect: impl FnMut(Option<LogReplayAnchor>) -> Option<T>,
+) -> Result<Option<T>> {
+    let replica = ctx
+        .replica
+        .as_deref()
+        .context("archive owner has no replica")?;
+    let log = ctx
+        .env
+        .log_device()
+        .context("archive owner has no journal")?;
+    let mut shutdown = ctx.subscribe_shutdown();
+    let check = async {
+        loop {
+            before_attempt().await?;
+            match replica
+                .try_with_archive_commit(log, epoch, point, &mut inspect)
+                .await?
+            {
+                ArchiveCommitProof::Verified(proof) => return Ok(Some(proof)),
+                ArchiveCommitProof::Rejected => return Ok(None),
+                ArchiveCommitProof::NeedsResync => match replica.resync(log).await {
+                    Ok(()) => continue,
+                    Err(ReplError::ReplayAnchorChanged) => {}
+                    Err(err) => return Err(err.into()),
+                },
+                ArchiveCommitProof::Unavailable => {}
+            }
+            ctx.env.clock().sleep(PROOF_RETRY_DELAY).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => Err(ProofCancelled.into()),
+        () = ctx.env.clock().sleep(PROOF_BUDGET) => Err(ProofUnavailable.into()),
+        result = check => result,
+    }
 }
 
 async fn search(
@@ -99,6 +224,7 @@ async fn search(
     head: &PartitionHead,
     published: LogPosition,
     proof: Proof,
+    point: LogPoint,
 ) -> Option<ResumePlan> {
     let replica = ctx.replica.as_deref()?;
     let store = ctx.env.primary_store();
@@ -110,7 +236,10 @@ async fn search(
         head,
         published,
         proof,
-        plan: ResumePlan::default(),
+        plan: ResumePlan {
+            point,
+            ..ResumePlan::default()
+        },
     };
     let mut shutdown = ctx.subscribe_shutdown();
     let result = tokio::select! {

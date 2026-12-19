@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use strata_substrate::{Epoch, LogPosition};
+use strata_substrate::{Epoch, LogPosition, LogReplayBase};
 use tokio::sync::{Mutex, watch};
 
 use crate::TierProfile;
@@ -69,6 +69,15 @@ impl ArchivePrefix {
 }
 
 impl PartitionDocumentStore {
+    /// Returns the archived cut whose replay context was verified during owner recovery.
+    ///
+    /// The context publisher established archive coverage before committing the cut.
+    /// The uploader must check that this remains the local replay base before using it.
+    #[must_use]
+    pub const fn recovered_archive_base(&self) -> Option<&LogReplayBase> {
+        self.recovered_archive_base.as_ref()
+    }
+
     /// Requires shared segment confirmation for subsequent degraded commits and shrinks.
     #[must_use]
     pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {

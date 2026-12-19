@@ -2,7 +2,7 @@
 //! transaction-group `Batch`, optimistic concurrency (`if_version`), and durable
 //! idempotency (`I1`–`I6`, `I13`, `I14`).
 
-use strata_substrate::{Clock, Env, LogPosition, MonoTime};
+use strata_substrate::{Clock, Env, LogPosition, LogReplayBase, MonoTime};
 
 use crate::hlc::BoundedHlc;
 use crate::repl::{CommitOutcome, PartitionOwner};
@@ -37,6 +37,7 @@ pub struct PartitionDocumentStore {
     pub(super) idempotency: IdempotencyTable,
     pub(super) hlc: BoundedHlc,
     pub(super) committed_hlc_us: i64,
+    pub(super) recovered_archive_base: Option<LogReplayBase>,
     pub(super) archive_prefix: tokio::sync::watch::Sender<Option<ArchivePrefix>>,
 }
 

@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle as TaskHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::archive_runtime::BootstrapArchive;
+use crate::archive_runtime::{BootstrapArchive, ProofCancelled};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::runtime::{install_activated_store, owner_recovery_unavailable};
 
@@ -159,6 +159,7 @@ async fn install_recovered_owner(
                     ctx.set_ready(true);
                     Ok(true)
                 }
+                Err(err) if err.is::<ProofCancelled>() => Ok(true),
                 Err(err) if fatal_document_recovery(&err) => {
                     Err(err.context(DocumentRecoveryFailed))
                 }

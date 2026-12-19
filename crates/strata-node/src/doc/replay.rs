@@ -116,6 +116,7 @@ impl PartitionDocumentStore {
             last_mutation_position: LogPosition(0),
             hlc: BoundedHlc::default(),
             committed_hlc_us: 0,
+            recovered_archive_base: None,
             archive_prefix: tokio::sync::watch::Sender::new(None),
         })
     }
@@ -185,13 +186,14 @@ impl PartitionDocumentStore {
             return Ok(None);
         };
         let fold = fold.ok_or(ReclaimedReplayError::BaseCoverage(base.point))?;
-        let context = DocumentReplayContext::verify(base, fold, &self.owner, env).await?;
+        let context = DocumentReplayContext::verify(&base, fold, &self.owner, env).await?;
         self.applied_position = context.base.position;
         self.last_mutation_position = context.last_mutation_position;
         self.committed_hlc_us = context.committed_hlc_us;
         let hlc = u64::try_from(context.committed_hlc_us)
             .map_err(|_| ReclaimedReplayError::Invalid("negative committed HLC"))?;
         self.hlc.observe_committed_hlc(hlc);
+        self.recovered_archive_base = Some(base);
         Ok(Some(context.base.epoch))
     }
 

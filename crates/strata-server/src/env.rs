@@ -308,6 +308,18 @@ impl LogDevice for ConfiguredLogDevice {
         }
     }
 
+    fn with_promised_replay_anchor(
+        &self,
+        epoch: Epoch,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        match self {
+            Self::Formatted(log) => log.with_promised_replay_anchor(epoch, inspect),
+            Self::Shared(log) => log.with_promised_replay_anchor(epoch, inspect),
+            Self::Memory(log) => log.with_promised_replay_anchor(epoch, inspect),
+        }
+    }
+
     async fn save_recovery_checkpoint(
         &self,
         checkpoint: LogRecoveryCheckpoint,

@@ -15,7 +15,7 @@ use strata_node::doc::{
     JournalUploadQueue, PartitionDocumentStore,
 };
 use strata_node::repl::ReplError;
-use strata_substrate::{Clock, Env, LogPosition};
+use strata_substrate::{Clock, Env, LogPosition, LogReplayBase};
 use tokio::sync::{Mutex, watch};
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
@@ -30,6 +30,7 @@ mod slot;
 mod tests;
 
 pub(crate) use bootstrap::{BootstrapArchive, PreparedOwnerArchive, prepare_bootstrap};
+pub(crate) use resume::{ProofCancelled, ProofUnavailable};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
@@ -50,6 +51,7 @@ pub(crate) fn advisory_filesystem_store(
 pub(crate) struct ArchiveSource {
     head: Arc<PartitionHead>,
     prefix: watch::Receiver<Option<ArchivePrefix>>,
+    recovered_base: Option<LogReplayBase>,
     drive: ArchiveDrive,
 }
 
@@ -66,16 +68,34 @@ impl ArchiveSource {
         (head.tier_profile == TierProfile::Full).then(|| Self {
             head: Arc::new(head.clone()),
             prefix: store.subscribe_archive_prefix(),
+            recovered_base: store.recovered_archive_base().cloned(),
             drive: ArchiveDrive::Deferred,
         })
     }
 
     async fn worker(&self, ctx: &ServerContext) -> Result<Option<ArchiveWorker>> {
         match &self.drive {
-            ArchiveDrive::Deferred => ArchiveWorker::prepare(ctx, self).await,
+            ArchiveDrive::Deferred => self.start_deferred(ctx).await,
             ArchiveDrive::Prepared(worker) => Ok(worker.lock().await.take()),
             ArchiveDrive::Attached => Ok(None),
         }
+    }
+
+    async fn start_deferred(&self, ctx: &ServerContext) -> Result<Option<ArchiveWorker>> {
+        while self.prefix.has_changed().is_ok()
+            && self
+                .prefix
+                .borrow()
+                .as_ref()
+                .is_some_and(|prefix| prefix.epoch == self.head.epoch)
+        {
+            match ArchiveWorker::prepare(ctx, self).await {
+                Err(err) if err.is::<ProofUnavailable>() => {}
+                Err(err) if err.is::<ProofCancelled>() => return Ok(None),
+                result => return result,
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -124,23 +144,42 @@ struct ArchiveWorker {
 
 impl ArchiveWorker {
     async fn prepare(ctx: &ServerContext, source: &ArchiveSource) -> Result<Option<Self>> {
-        Self::resume(ctx, source)
-            .await
-            .map(|plan| Self::open(ctx, &source.head, plan))
-            .transpose()
+        let Some(resumed) = Self::resume(ctx, source).await? else {
+            return Ok(None);
+        };
+        Self::open_committed(ctx, &source.head, resumed, || std::future::ready(Ok(()))).await
     }
 
-    async fn resume(ctx: &ServerContext, source: &ArchiveSource) -> Option<resume::ResumePlan> {
-        if source.head.owner != ctx.node_id || ctx.is_shutting_down() {
-            return None;
+    async fn resume(
+        ctx: &ServerContext,
+        source: &ArchiveSource,
+    ) -> Result<Option<resume::CommittedResume>> {
+        if ctx.is_shutting_down() {
+            return Err(ProofCancelled.into());
+        }
+        if source.head.owner != ctx.node_id {
+            return Ok(None);
         }
         let applied = source
             .prefix
             .borrow()
             .as_ref()
             .map_or(LogPosition(0), |prefix| prefix.applied);
-        let resumed = resume::find(ctx, &source.head, applied).await?;
-        (!ctx.is_shutting_down()).then_some(resumed)
+        resume::find(ctx, &source.head, applied, source.recovered_base.as_ref()).await
+    }
+
+    async fn open_committed<F: Future<Output = Result<()>> + Send>(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+        resumed: resume::CommittedResume,
+        before_attempt: impl FnMut() -> F + Send,
+    ) -> Result<Option<Self>> {
+        resumed
+            .install(ctx, head.epoch, before_attempt, |plan| {
+                ctx.publish_before_shutdown(|| Self::open(ctx, head, plan))
+                    .ok_or(ProofCancelled)?
+            })
+            .await
     }
 
     fn open(

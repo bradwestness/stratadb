@@ -1,6 +1,6 @@
 //! Exact committed-entry proofs for archive coverage.
 
-use strata_substrate::{Epoch, LogDevice, LogEntry, LogPosition};
+use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor};
 
 use super::{ReplError, ReplicaInner, ReplicaState};
 
@@ -10,7 +10,60 @@ pub(crate) enum CommitInstall {
     NeedsResync,
 }
 
+/// Result of a bounded check of the live journal and replica commit.
+pub enum ArchiveCommitProof<T> {
+    /// The proof was valid and the guarded callback returned a value.
+    Verified(T),
+    /// A concurrent operation prevented the check.
+    Unavailable,
+    /// An interrupted journal operation must be reconciled before checking again.
+    NeedsResync,
+    /// The promise, journal history, or committed point did not match.
+    Rejected,
+}
+
 impl ReplicaState {
+    /// Checks the local commit and runs a short callback under the live replay
+    /// anchor and durable promise. The callback may reject the anchor by returning
+    /// `None`. It must neither reenter the log nor wait on other work.
+    pub async fn try_with_archive_commit<L: LogDevice, T>(
+        &self,
+        log: &L,
+        epoch: Epoch,
+        through: LogPoint,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> Option<T>,
+    ) -> Result<ArchiveCommitProof<T>, ReplError> {
+        let Ok(guard) = self.inner.try_lock() else {
+            return Ok(ArchiveCommitProof::Unavailable);
+        };
+        let promised_epoch = guard.promised_epoch();
+        if promised_epoch > epoch {
+            return Err(ReplError::Fenced { promised_epoch });
+        }
+        let mut proof = None;
+        let checked = log.with_promised_replay_anchor(epoch, |anchor| {
+            proof = Some(check_archive_commit(
+                &guard, epoch, through, anchor, inspect,
+            ));
+            true
+        })?;
+        drop(guard);
+        // Only the promise guard can return false. Read back the monotonic
+        // promise to distinguish a successor from other rejected proofs.
+        if checked == Some(false)
+            && let Some(meta) = log.load_meta().await?
+            && meta.promised_epoch > epoch
+        {
+            return Err(ReplError::Fenced {
+                promised_epoch: meta.promised_epoch,
+            });
+        }
+        Ok(match checked {
+            Some(_) => proof.unwrap_or(ArchiveCommitProof::Rejected),
+            None => ArchiveCommitProof::Unavailable,
+        })
+    }
+
     /// Installs a committed view while replica transitions and durable promise writes are excluded.
     pub(crate) fn try_with_committed_epoch<L: LogDevice>(
         &self,
@@ -69,12 +122,42 @@ impl ReplicaState {
                 return Ok(false);
             }
         }
-        // The coordinator can advance the durable promise without taking the replica lock.
+        // Both a promise write and a reset can invalidate the cache without taking the replica lock.
         Ok(log
-            .load_meta()
-            .await?
-            .is_some_and(|meta| meta.promised_epoch == expected_epoch))
+            .with_promised_replay_anchor(expected_epoch, |anchor| {
+                anchor
+                    .as_ref()
+                    .is_none_or(|anchor| guard.matches_replay_anchor(anchor))
+            })?
+            .unwrap_or(false))
     }
+}
+
+fn check_archive_commit<T>(
+    guard: &ReplicaInner,
+    epoch: Epoch,
+    through: LogPoint,
+    anchor: Option<LogReplayAnchor>,
+    inspect: impl FnOnce(Option<LogReplayAnchor>) -> Option<T>,
+) -> ArchiveCommitProof<T> {
+    let matches_anchor = anchor.as_ref().map_or_else(
+        || guard.replay_point() == LogPoint::default(),
+        |anchor| guard.matches_replay_anchor(anchor),
+    );
+    if !matches_anchor {
+        return ArchiveCommitProof::Rejected;
+    }
+    if guard.needs_resync() {
+        return ArchiveCommitProof::NeedsResync;
+    }
+    if guard.promised_epoch() == epoch
+        && guard.commit_index >= through.position
+        && guard.point_at(through.position) == Some(through)
+        && let Some(value) = inspect(anchor)
+    {
+        return ArchiveCommitProof::Verified(value);
+    }
+    ArchiveCommitProof::Rejected
 }
 
 fn matches_commit(guard: &ReplicaInner, expected_epoch: Epoch, entry: &LogEntry) -> bool {
