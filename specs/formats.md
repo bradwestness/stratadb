@@ -150,7 +150,7 @@ A single shared append-only segmented journal per node serves all hosted partiti
   - `journal/seg-{seq:012}.end` — the active segment's durable confirmed-end marker.
   - `journal/seg-{seq:012}.log` — sealed shared segments (target roll size `64 MiB`).
   - `journal/bases.bin` — durable per-partition base & truncation table, replaced atomically via write → `fsync` → rename → dir-`fsync` before the trimmer deletes any old segment.
-  - `promises/{partition_id}.json` (or packed promise store) — durable `promised_epoch` per partition, fsynced before answering `Promise` / `Append`. A partition with no valid promise record has **no state**, even if journal entries exist for it (prevents a wiped node from rejoining a quorum and violating `I3`).
+  - `journal/promises/{partition_id:020}.bin` — durable per-partition promise and minimum witness point. Persist the promise before answering `Promise` / `Append`. A partition with no valid promise record has **no state**, even if journal entries exist for it (prevents a wiped node from rejoining a quorum and violating `I3`).
   - `node.json` — persisted `node_id` (if generated) and strictly monotonic `node_epoch` bumped on every boot.
 
 #### Shared Segment Header
@@ -217,6 +217,12 @@ Shared journal entry points refuse access while the intent exists. Retry with th
 `NodeJournal` holds the directory lock from startup through append and rotation. It accepts batches spanning multiple partitions and rolls before writing a batch that would exceed the active byte or extent limit. A batch that cannot fit in an empty segment fails before rotation. If rotation fails after it starts changing files, reopen before continuing.
 
 Reopen checks the retained sealed sequences for gaps, completes rotation if the last sealed sequence still has active artifacts, and opens the active successor. Recovery validates the already published sealed copy even if its record area exceeds the current active byte limit. The configured limit applies when opening the active segment. An active sequence without a sealed copy must immediately follow the retained sealed segments when any are present. Partition replay visits sealed extents in sequence order and then projects the confirmed active records for that partition.
+
+#### Replica Promise Record
+
+Each 44-byte `STNJPM01` file starts with the eight-byte magic and four little-endian `u64` fields. The fields hold the partition ID, promised epoch, witness position, and witness epoch in that order. A little-endian CRC32C covers the first 40 bytes. Readers reject malformed records and partition IDs that differ from the filename.
+
+The journal directory lock protects the monotonic merge with the current promise. The writer syncs a fresh staging file, atomically renames it into the promise directory, and syncs both directories before confirming the update. Reopen syncs the promise directory and its parent. A failed publication requires reopen before accepting any more operations. A missing record provides no promise, regardless of the contents of the journal segments.
 
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 

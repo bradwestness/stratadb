@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The node-wide journal can persist independent monotonic replica promises and minimum witness points for each partition. Promise updates are checksummed and durably replaced under the journal lock.
 - Added a node-wide shared journal owner that holds its directory lock across rotation, rolls before a batch that needs a new segment, and visits one partition's records in sequence order. Reopen completes interrupted rotation before accepting another batch.
 - Shared journal rotation seals only confirmed records. A retry verifies the sealed copy before removing any remaining active files. Active batches are checked against the sealed index's extent limit before writing. An offline split migrates older active prefixes that exceed the extent limit and preserves replay order when it relocates sealed successors.
 - Added durable batch append and restart recovery for the active shared journal segment. Recovery checks every record through the durable confirmed-end marker and discards any unconfirmed batch beyond it. Active segments require a durably provisioned journal directory, crash-atomic marker replacement, and a storage stack that preserves the confirmed prefix across interrupted appends and tail truncation.

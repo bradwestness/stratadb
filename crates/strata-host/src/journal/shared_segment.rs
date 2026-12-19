@@ -6,6 +6,7 @@ mod confirmed_end;
 mod directory;
 mod header;
 mod node;
+mod promises;
 mod record;
 mod rotation;
 mod staging;
