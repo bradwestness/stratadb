@@ -199,10 +199,10 @@ async fn recover_prior(
     let probed = probe_current_peers(
         env,
         &local.log,
-        CONTEXT,
+        &head,
         &local.state,
         &[],
-        head.prev_quorum.as_ref(),
+        CONTEXT.commit_index,
         &mut BTreeMap::new(),
     )
     .await?;
@@ -289,7 +289,10 @@ async fn probe(env: &TestEnv, local: &TestReplica) -> Option<ProbeSummary> {
     probe_peer_and_reconcile(
         env,
         &local.log,
-        CONTEXT,
+        ProbeContext {
+            rpc: CONTEXT,
+            generation: 1,
+        },
         &local.state,
         "peer",
         None,

@@ -43,7 +43,7 @@ impl ReplicaState {
             catchup_target: None,
         };
         validate_append_request(&req)?;
-        match Self::append_locked(log, &mut guard, &req).await? {
+        match Self::append_locked(log, &mut guard, &req, None).await? {
             AppendResponse::Accepted { .. } => Ok(position),
             AppendResponse::Fenced { promised_epoch } => Err(ReplError::Fenced { promised_epoch }),
             AppendResponse::LogMismatch { last_point, .. } => Err(ReplError::LogMismatch {

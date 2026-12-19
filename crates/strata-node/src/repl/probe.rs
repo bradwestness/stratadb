@@ -9,16 +9,37 @@ use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ReplicaMeta, Transport,
 };
 
+use crate::coord::PartitionHead;
+
 use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
-    LogRecord, MAX_ENTRIES_PER_RPC, METHOD_PROBE, ProbeLog, ProbeRequest, ProbeResponse,
-    decode_rpc, encode_rpc, validate_log_entry_record,
+    AppendRequest, LogRecord, MAX_ENTRIES_PER_RPC, METHOD_PROBE, ProbeLog, ProbeRequest,
+    ProbeResponse, decode_rpc, encode_rpc, validate_log_entry_record,
 };
 use super::transport::{ReplicationContext, fenced_response_error, validate_response_epoch};
 
 /// Upper bound on probe pagination RPCs during a single epoch recovery.
 const MAX_PROBE_PAGES: usize = 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct ProbeContext<'a> {
+    rpc: ReplicationContext<'a>,
+    generation: u64,
+}
+
+impl<'a> ProbeContext<'a> {
+    pub(super) fn new(head: &'a PartitionHead, commit_index: LogPosition) -> Self {
+        Self {
+            rpc: ReplicationContext {
+                partition_id: &head.partition_id,
+                epoch: head.epoch,
+                commit_index,
+            },
+            generation: head.generation,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProbeSummary {
@@ -45,19 +66,20 @@ impl ProbeReply {
 /// its available suffix whenever `peer` holds a newer `(epoch, position)` than `local_replica` (`A2`, `A4`)
 /// and satisfies `min_adopt_epoch` (when set). A peer without a matching replay boundary
 /// is fenced and skipped.
-pub(crate) async fn probe_peer_and_reconcile<E: Env>(
+pub(super) async fn probe_peer_and_reconcile<E: Env>(
     env: &E,
     log: &E::Log,
-    ctx: ReplicationContext<'_>,
+    ctx: ProbeContext<'_>,
     local_replica: &ReplicaState,
     peer: &str,
     min_adopt_epoch: Option<Epoch>,
     peer_next_pos: &mut BTreeMap<String, LogPosition>,
 ) -> Result<Option<ProbeSummary>, ReplError> {
-    let reply = send_probe_rpc(env, ctx, peer, LogPosition(0), 0).await?;
-    validate_probe_metadata(peer, ctx.epoch, &reply, 0)?;
+    let reply = send_probe_rpc(env, ctx.rpc, peer, LogPosition(0), 0).await?;
+    validate_probe_metadata(peer, ctx.rpc.epoch, &reply, 0)?;
     local_replica.resync(log).await?;
-    let Some(start) = matching_replay_boundary(env, ctx, local_replica, peer, &reply).await? else {
+    let Some(start) = matching_replay_boundary(env, ctx.rpc, local_replica, peer, &reply).await?
+    else {
         return Ok(None);
     };
 
@@ -215,7 +237,7 @@ async fn matching_replay_boundary<E: Env>(
 async fn paginate_and_reconcile<E: Env>(
     env: &E,
     log: &E::Log,
-    ctx: ReplicationContext<'_>,
+    ctx: ProbeContext<'_>,
     local_replica: &ReplicaState,
     peer: &str,
     reply: &ProbeReply,
@@ -228,7 +250,8 @@ async fn paginate_and_reconcile<E: Env>(
         if cursor >= target_last.position {
             break;
         }
-        let page_entries = probe_page(env, ctx, peer, reply, cursor, MAX_ENTRIES_PER_RPC).await?;
+        let page_entries =
+            probe_page(env, ctx.rpc, peer, reply, cursor, MAX_ENTRIES_PER_RPC).await?;
         if page_entries.is_empty() {
             return Err(ReplError::Codec(format!(
                 "peer {peer} returned empty probe page at cursor {} before target {}",
@@ -236,17 +259,9 @@ async fn paginate_and_reconcile<E: Env>(
             )));
         }
         let (page_end, page_epoch) =
-            validate_probe_page(&page_entries, cursor, min_epoch, ctx.epoch, target_last)?;
+            validate_probe_page(&page_entries, cursor, min_epoch, ctx.rpc.epoch, target_last)?;
         let catchup_target = (page_end < target_last.position).then_some(target_last);
-        reconcile_page(
-            log,
-            local_replica,
-            ctx.partition_id,
-            ctx.epoch,
-            &page_entries,
-            catchup_target,
-        )
-        .await?;
+        reconcile_page(log, local_replica, ctx, &page_entries, catchup_target).await?;
         cursor = page_end;
         min_epoch = page_epoch;
     }
@@ -385,8 +400,7 @@ fn validate_probe_page(
 async fn reconcile_page<L: LogDevice>(
     log: &L,
     local_replica: &ReplicaState,
-    partition_id: &str,
-    recovery_epoch: Epoch,
+    ctx: ProbeContext<'_>,
     page_entries: &[LogEntry],
     catchup_target: Option<LogPoint>,
 ) -> Result<(), ReplError> {
@@ -406,15 +420,16 @@ async fn reconcile_page<L: LogDevice>(
                 prev_pos.0, diff_pos.0
             ))
         })?;
+        let req = AppendRequest {
+            partition_id: ctx.rpc.partition_id.to_owned(),
+            epoch: ctx.rpc.epoch,
+            prev,
+            entries: page_entries[idx..].to_vec(),
+            leader_commit: local_replica.commit_index().await,
+            catchup_target,
+        };
         local_replica
-            .append_as_owner_with_target(
-                log,
-                partition_id,
-                recovery_epoch,
-                prev,
-                &page_entries[idx..],
-                catchup_target,
-            )
+            .append_locally(log, &req, Some(ctx.generation))
             .await?;
     }
     Ok(())

@@ -34,25 +34,56 @@ async fn passive_runtime_reads_the_reclaimed_prefix_and_retained_suffix() {
 
 #[tokio::test]
 async fn quorum_owner_restarts_from_a_reclaimed_journal_with_a_retained_barrier() {
-    for reclaimed_peer in [false, true] {
-        assert_quorum_restart(reclaimed_peer).await;
+    for peer in [PeerJournal::Full, PeerJournal::Reclaimed] {
+        assert_quorum_restart(peer, true).await;
     }
 }
 
-async fn assert_quorum_restart(reclaimed_peer: bool) {
-    let fixture = Fixture::new(Duration::from_secs(301), reclaimed_peer).await;
+#[tokio::test]
+async fn quorum_owner_restarts_when_the_verified_cut_covers_its_barrier() {
+    assert_quorum_restart(PeerJournal::Reclaimed, false).await;
+}
+
+#[tokio::test]
+async fn quorum_owner_restarts_with_a_covered_barrier_and_an_ahead_reclaimed_peer() {
+    assert_quorum_restart(PeerJournal::ReclaimedAhead, false).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerJournal {
+    Full,
+    Reclaimed,
+    ReclaimedAhead,
+}
+
+async fn assert_quorum_restart(peer: PeerJournal, retained_barrier: bool) {
+    let fixture = Fixture::with_epoch_restart(
+        Duration::from_secs(301),
+        peer != PeerJournal::Full || !retained_barrier,
+        retained_barrier,
+    )
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let store = copy_store(&fixture, dir.path()).await;
     let (before, _) = load_head(&store, PARTITION).await.unwrap();
-    fixture
-        .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
-        .await;
+    let prior_barrier = before.owner_history[&before.epoch.0]
+        .first_position
+        .unwrap();
+    assert_eq!(prior_barrier > fixture.cut.position, retained_barrier);
+    let owner_journal = journal_path(dir.path(), OWNER);
+    fixture.reclaim_bound_journal(&owner_journal).await;
     let peer_journal = journal_path(dir.path(), PEER);
-    if reclaimed_peer {
-        fixture.reclaim_bound_journal(&peer_journal).await;
-    } else {
+    if peer == PeerJournal::Full {
         fixture.write_bound_journal(&peer_journal).await;
+    } else {
+        fixture.reclaim_bound_journal(&peer_journal).await;
     }
+    let ahead = if peer == PeerJournal::ReclaimedAhead {
+        save_witness_floor(&owner_journal, fixture.expiration);
+        Some(append_peer_tail(&fixture, &peer_journal).await)
+    } else {
+        None
+    };
     let peer = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
 
     let owner = RunningNode::start(owner_config(dir.path(), &peer))
@@ -65,6 +96,9 @@ async fn assert_quorum_restart(reclaimed_peer: bool) {
     assert_eq!(head.owner, OWNER);
     assert!(head.owner_node_epoch > before.owner_node_epoch);
     let published_barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+    if let Some(ahead) = ahead {
+        assert_eq!(published_barrier, LogPosition(ahead.position.0 + 1));
+    }
     assert_eq!(
         peer.context().replica.as_ref().unwrap().last_point().await,
         LogPoint {
@@ -79,6 +113,40 @@ async fn assert_quorum_restart(reclaimed_peer: bool) {
 
     owner.shutdown().await.unwrap();
     peer.shutdown().await.unwrap();
+    if ahead.is_some() {
+        let meta = NodeJournal::open(&owner_journal, SEGMENT_LIMIT)
+            .unwrap()
+            .load_replica_meta(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.min_witness_point, fixture.expiration);
+    }
+}
+
+async fn append_peer_tail(fixture: &Fixture, path: &Path) -> LogPoint {
+    let env = &fixture.env;
+    let owner = activate(env).await;
+    let mut documents =
+        PartitionDocumentStore::open_recovered_with_overlay(owner, env, DocStoreConfig::default())
+            .await
+            .unwrap();
+    let point = put_point(
+        documents
+            .put(env, put_request("ahead"))
+            .await
+            .unwrap()
+            .version,
+    );
+    assert_eq!(point.epoch, fixture.expiration.epoch);
+    assert_eq!(
+        point.position,
+        LogPosition(fixture.expiration.position.0 + 1)
+    );
+    let log = fixture.open_trimmed_log(path).await.log;
+    log.append(None, &env.log.read(point.position, 1).await.unwrap())
+        .await
+        .unwrap();
+    point
 }
 
 #[tokio::test]
@@ -117,12 +185,17 @@ async fn reclaimed_owner_requires_current_before_boot_admission() {
 
 #[tokio::test]
 async fn pending_reclaimed_owner_proves_prior_quorum_before_replacing_its_claim() {
-    for reclaimed_peer in [false, true] {
-        assert_pending_quorum_restart(reclaimed_peer).await;
+    for (peer, owner_incomplete) in [
+        (PeerJournal::Full, false),
+        (PeerJournal::Reclaimed, false),
+        (PeerJournal::Reclaimed, true),
+        (PeerJournal::ReclaimedAhead, true),
+    ] {
+        assert_pending_quorum_restart(peer, owner_incomplete).await;
     }
 }
 
-async fn assert_pending_quorum_restart(reclaimed_peer: bool) {
+async fn assert_pending_quorum_restart(peer_journal: PeerJournal, owner_incomplete: bool) {
     // The serving fold covers the expiry entry, but both reclaimed journals
     // lost the prior quorum's barrier in the cut.
     let fixture = Fixture::with_epoch_restart(Duration::from_secs(301), true, false).await;
@@ -140,18 +213,25 @@ async fn assert_pending_quorum_restart(reclaimed_peer: bool) {
         HeadCasOutcome::Committed { .. }
     ));
     let before = load_head(&store, PARTITION).await.unwrap();
-    fixture
-        .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
-        .await;
-    let peer_path = journal_path(dir.path(), PEER);
-    if reclaimed_peer {
-        fixture.reclaim_bound_journal(&peer_path).await;
-    } else {
-        fixture.write_bound_journal(&peer_path).await;
+    let owner_path = journal_path(dir.path(), OWNER);
+    fixture.reclaim_bound_journal(&owner_path).await;
+    if owner_incomplete {
+        set_witness_floor(&owner_path, fixture.expiration);
     }
+    let peer_path = journal_path(dir.path(), PEER);
+    if peer_journal == PeerJournal::Full {
+        fixture.write_bound_journal(&peer_path).await;
+    } else {
+        fixture.reclaim_bound_journal(&peer_path).await;
+    }
+    let recovered = if peer_journal == PeerJournal::ReclaimedAhead {
+        Some(append_peer_tail(&fixture, &peer_path).await)
+    } else {
+        None
+    };
     let peer = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
     let result = RunningNode::start(owner_config(dir.path(), &peer)).await;
-    if reclaimed_peer {
+    if owner_incomplete && recovered.is_none() {
         let Err(error) = result else {
             panic!("pending owner started without a prior-quorum witness");
         };
@@ -162,7 +242,25 @@ async fn assert_pending_quorum_restart(reclaimed_peer: bool) {
         let (head, _) = load_head(&store, PARTITION).await.unwrap();
         assert!(head.activated);
         assert_eq!(head.epoch, Epoch(before.0.epoch.0 + 1));
+        if let Some(recovered) = recovered {
+            let barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+            assert_eq!(barrier, LogPosition(recovered.position.0 + 1));
+        }
         owner.shutdown().await.unwrap();
+    }
+    if owner_incomplete {
+        let meta = NodeJournal::open(&owner_path, SEGMENT_LIMIT)
+            .unwrap()
+            .load_replica_meta(0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            meta.min_witness_point,
+            LogPoint {
+                position: LogPosition(fixture.expiration.position.0 + 1),
+                epoch: fixture.expiration.epoch,
+            }
+        );
     }
     peer.shutdown().await.unwrap();
 }
@@ -195,58 +293,47 @@ async fn reclaimed_runtime_cannot_create_a_head_for_an_existing_cut() {
 }
 
 #[tokio::test]
-async fn owner_recovery_before_liveness_requires_its_activation_barrier() {
-    let fixture = Fixture::with_epoch_restart(Duration::from_secs(301), true, false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let store = copy_store(&fixture, dir.path()).await;
-    let before = load_head(&store, PARTITION).await.unwrap();
-    fixture
-        .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
-        .await;
-
-    let Err(error) = RunningNode::start(config(dir.path(), OWNER)).await else {
-        panic!("owner started without its activated epoch's barrier");
-    };
-    assert!(
-        format!("{error:#}").contains("restarting owner requires an intact activation barrier")
-    );
-    assert_not_admitted(&store, OWNER).await;
-    assert_eq!(load_head(&store, PARTITION).await.unwrap(), before);
-}
-
-#[tokio::test]
 async fn reclaimed_owner_with_an_incomplete_suffix_cannot_witness_its_prior_quorum() {
-    let fixture = Fixture::new(Duration::from_secs(301), false).await;
+    let fixture = Fixture::with_epoch_restart(Duration::from_secs(301), true, false).await;
     let dir = tempfile::tempdir().unwrap();
     let store = copy_store(&fixture, dir.path()).await;
     let before = load_head(&store, PARTITION).await.unwrap();
     let path = journal_path(dir.path(), OWNER);
     fixture.reclaim_bound_journal(&path).await;
-    let barrier = before.0.owner_history[&before.0.epoch.0]
-        .first_position
-        .unwrap();
-    NodeJournal::open(&path, SEGMENT_LIMIT)
-        .unwrap()
-        .save_replica_meta(
-            0,
-            &ReplicaMeta {
-                promised_epoch: before.0.epoch,
-                min_witness_point: LogPoint {
-                    position: LogPosition(barrier.0 + 1),
-                    epoch: before.0.epoch,
-                },
-            },
-        )
-        .unwrap();
+    set_witness_floor(&path, fixture.expiration);
 
     let Err(error) = RunningNode::start(config(dir.path(), OWNER)).await else {
         panic!("owner started with a suffix below its durable witness floor");
     };
     assert!(
-        format!("{error:#}").contains("restarting owner requires an intact activation barrier")
+        format!("{error:#}")
+            .contains("restarting owner requires evidence of the published activation barrier")
     );
     assert_eq!(load_head(&store, PARTITION).await.unwrap(), before);
     assert_not_admitted(&store, OWNER).await;
+}
+
+fn set_witness_floor(path: &Path, tip: LogPoint) {
+    save_witness_floor(
+        path,
+        LogPoint {
+            position: LogPosition(tip.position.0 + 1),
+            epoch: tip.epoch,
+        },
+    );
+}
+
+fn save_witness_floor(path: &Path, floor: LogPoint) {
+    NodeJournal::open(path, SEGMENT_LIMIT)
+        .unwrap()
+        .save_replica_meta(
+            0,
+            &ReplicaMeta {
+                promised_epoch: floor.epoch,
+                min_witness_point: floor,
+            },
+        )
+        .unwrap();
 }
 
 async fn copy_store(fixture: &Fixture, dir: &Path) -> FilesystemObjectStore {

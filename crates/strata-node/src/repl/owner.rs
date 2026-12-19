@@ -298,18 +298,13 @@ impl PartitionOwner {
         log: &E::Log,
         peers: &[String],
     ) -> Result<PeerProbeOutcome, ReplError> {
-        let ctx = ReplicationContext {
-            partition_id: &self.head.partition_id,
-            epoch: self.head.epoch,
-            commit_index: self.commit_index,
-        };
         let res = probe_current_peers(
             env,
             log,
-            ctx,
+            &self.head,
             &self.local_replica,
             peers,
-            self.head.prev_quorum.as_ref(),
+            self.commit_index,
             &mut self.peer_next_pos,
         )
         .await;

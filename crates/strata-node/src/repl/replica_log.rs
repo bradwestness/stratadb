@@ -287,6 +287,7 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
     guard: &mut ReplicaInner,
     req: &AppendRequest,
     to_append: &[LogEntry],
+    recovery_generation: Option<u64>,
 ) -> Result<Result<(), Epoch>, ReplError> {
     let diff_pos = to_append[0].position;
     if diff_pos <= guard.commit_index {
@@ -300,11 +301,10 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
         validate_conflict_truncation(guard, req.epoch, diff_pos, to_append)?;
     }
     let truncate_after = has_conflict.then(|| LogPosition(diff_pos.0.saturating_sub(1)));
+    let last = to_append.last().expect("non-empty to_append");
     if let Some(required) = required_witness_point(req, to_append)
-        && !guard.has_intact_barrier_surviving(
-            to_append.last().expect("non-empty to_append").epoch,
-            truncate_after,
-        )
+        && !guard.has_intact_barrier_surviving(last.epoch, truncate_after)
+        && !guard.preserves_covered_owner_barrier(log, recovery_generation, last)?
         && let Err(promised_epoch) =
             ensure_min_witness_point(log, guard, req.epoch, required).await?
     {
