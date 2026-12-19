@@ -125,6 +125,12 @@ impl PartitionOwner {
         &mut self,
         env: &E,
     ) -> Result<LogPosition, ReplError> {
+        let position = self.recover_activation(env).await?;
+        self.enable_configured_shared_a5(env).await?;
+        Ok(position)
+    }
+
+    async fn recover_activation<E: Env>(&mut self, env: &E) -> Result<LogPosition, ReplError> {
         if self.stepped_down {
             return Err(ReplError::SteppedDown);
         }

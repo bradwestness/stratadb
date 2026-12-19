@@ -13,13 +13,16 @@ use super::{PartitionOwner, ReplError};
 
 pub(super) enum StagedArchive {
     Configured(Arc<Mutex<JournalUploadQueue>>),
-    ProtectedTakeover(Arc<Mutex<JournalUploadQueue>>),
+    Protected {
+        queue: Arc<Mutex<JournalUploadQueue>>,
+        enable_shared_a5: bool,
+    },
 }
 
 impl StagedArchive {
     pub(super) fn queue(&self) -> &Mutex<JournalUploadQueue> {
         match self {
-            Self::Configured(queue) | Self::ProtectedTakeover(queue) => queue,
+            Self::Configured(queue) | Self::Protected { queue, .. } => queue,
         }
     }
 
@@ -28,7 +31,17 @@ impl StagedArchive {
     }
 
     pub(super) const fn requires_binding(&self) -> bool {
-        matches!(self, Self::ProtectedTakeover(_))
+        matches!(self, Self::Protected { .. })
+    }
+
+    pub(super) const fn enables_shared_a5(&self) -> bool {
+        matches!(
+            self,
+            Self::Protected {
+                enable_shared_a5: true,
+                ..
+            }
+        )
     }
 }
 

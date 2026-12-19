@@ -306,10 +306,13 @@ where
         tracker: &mut LivenessTracker,
         guard: &mut StormGuard,
     ) -> Result<LogPosition, ProtectedTakeoverError> {
-        owner.staged_archive = self
-            .staged_archive
-            .as_ref()
-            .map(|queue| staged_authority::StagedArchive::ProtectedTakeover(Arc::clone(queue)));
+        owner.staged_archive =
+            self.staged_archive
+                .as_ref()
+                .map(|queue| staged_authority::StagedArchive::Protected {
+                    queue: Arc::clone(queue),
+                    enable_shared_a5: false,
+                });
         let head = owner.head();
         let eligible_claim = head.degraded
             && head.tier_profile == TierProfile::Full

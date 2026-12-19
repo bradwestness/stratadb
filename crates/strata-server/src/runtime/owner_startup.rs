@@ -34,7 +34,11 @@ fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<Partit
     archive_runtime::validate_staged_scope(ctx, owner.head())?;
     if let Some(bootstrap) = &ctx.bootstrap_archive {
         let queue = bootstrap.queue(owner.head())?;
-        Ok(owner.with_staged_archive(queue))
+        if ctx.shared_only_a5 {
+            Ok(owner.with_shared_a5_archive(queue))
+        } else {
+            Ok(owner.with_staged_archive(queue))
+        }
     } else {
         Ok(owner)
     }
@@ -56,10 +60,19 @@ pub(super) async fn install_owner_store(
 
 pub(crate) async fn install_activated_store(
     ctx: &ServerContext,
-    owner: PartitionOwner,
+    mut owner: PartitionOwner,
     group_depth: Option<usize>,
     archive: Option<&BootstrapArchive>,
 ) -> Result<()> {
+    if ctx.shared_only_a5 && owner.head().degraded && !owner.head().uses_shared_a5() {
+        let queue = archive
+            .context("shared A5 cutover requires the running journal uploader")?
+            .queue(owner.head())?;
+        owner = owner.with_shared_a5_archive(queue);
+        Box::pin(owner.recover_and_activate(ctx.env.as_ref()))
+            .await
+            .context("publish shared A5 cutover before installing recovered owner")?;
+    }
     let doc_cfg = DocStoreConfig {
         group_depth,
         ..DocStoreConfig::default()
@@ -93,7 +106,7 @@ pub(super) async fn activate_starting_owner(
             ctx.staged_a5
                 .as_ref()
                 .is_some_and(|streams| streams.includes(&head)),
-            "shared A5 requires network.staged_a5 and matching protected archive settings"
+            "shared A5 requires staged uploads and matching protected archive settings"
         );
     }
     if let Some(policy) = takeover
@@ -131,7 +144,9 @@ fn staged_retry(err: ReplError) -> Result<StagedRetry, ReplError> {
         ReplError::StagedArchiveTimeout { .. } => Ok(StagedRetry::ReceiptTimeout),
         ReplError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
         | ReplError::Coord(
-            CoordError::Store(StoreError::Unavailable(_)) | CoordError::AmbiguousWrite(_),
+            CoordError::Store(StoreError::Unavailable(_))
+            | CoordError::AmbiguousWrite(_)
+            | CoordError::EpochConflict { .. },
         ) => Ok(StagedRetry::ReloadAfterStoreError(err.into())),
         ReplError::Fenced { .. } => Ok(StagedRetry::Fenced(err)),
         err => Err(err),

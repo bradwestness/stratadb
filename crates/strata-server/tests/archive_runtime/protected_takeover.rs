@@ -12,6 +12,8 @@ use strata_substrate::{Clock, PutMode};
 
 use super::*;
 
+#[path = "protected_takeover/shared.rs"]
+mod shared;
 #[path = "protected_takeover/staged.rs"]
 mod staged;
 

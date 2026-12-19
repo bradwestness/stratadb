@@ -76,6 +76,13 @@ impl PartitionDocumentStore {
         self
     }
 
+    /// Enables shared-only A5 with the partition owner's protected staged uploader.
+    #[must_use]
+    pub fn with_shared_a5_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
+        self.owner = self.owner.with_shared_a5_archive(queue);
+        self
+    }
+
     /// Subscribes to applied activation snapshots. Readers must still check the replica promise.
     #[must_use]
     pub fn subscribe_archive_prefix(&self) -> watch::Receiver<Option<ArchivePrefix>> {

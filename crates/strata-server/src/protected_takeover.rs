@@ -78,8 +78,8 @@ impl TakeoverPolicy {
     pub(crate) fn configured(config: &ServerConfig) -> Result<Option<Self>> {
         let Some(protected) = &config.network.protected_archive else {
             ensure!(
-                !config.network.staged_a5,
-                "network.staged_a5 requires network.protected_archive"
+                !config.network.stages_a5(),
+                "network.staged_a5 and network.shared_only_a5 require network.protected_archive"
             );
             return Ok(None);
         };
