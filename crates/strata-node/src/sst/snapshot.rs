@@ -5,54 +5,60 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 
-use strata_substrate::{Env, Epoch, LogPosition};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectStore, StoreError};
 use tokio::runtime::{Handle, Id};
 
 use super::{
-    SstRecord, SstStore, SstStoreError,
-    cache::ReadCache,
-    manifest::{ManifestScope, ManifestStore, SstManifest, SstRef},
+    SstReader, SstRecord, SstStoreError, TABLE_READ_TIMEOUT,
+    cache::{FillAdmission, ReadCache},
+    manifest::{ManifestScope, SstManifest, SstRef, io::load_snapshot},
+    objects::TableReader,
 };
 
 /// A pinned manifest for reading the folded prefix.
-pub struct BaseSnapshot<'a, E: Env> {
-    source: SnapshotSource<'a, E>,
+pub struct BaseSnapshot<'a, S: ObjectStore> {
+    source: SnapshotSource<'a, S>,
     scope: ManifestScope,
     pointer_epoch: Option<Epoch>,
     manifest: Option<SstManifest>,
 }
 
-enum SnapshotSource<'a, E: Env> {
-    Fresh(&'a E),
+enum SnapshotSource<'a, S> {
+    Fresh(&'a S),
     Cached {
-        env: Arc<E>,
+        store: Arc<S>,
         cache: ReadCache,
         runtime: Id,
     },
 }
 
-impl<E: Env> SnapshotSource<'_, E> {
-    fn env(&self) -> &E {
+impl<S> SnapshotSource<'_, S> {
+    fn store(&self) -> &S {
         match self {
-            Self::Fresh(env) => env,
-            Self::Cached { env, .. } => env,
+            Self::Fresh(store) => store,
+            Self::Cached { store, .. } => store,
         }
     }
 }
 
-impl<E: Env> BaseSnapshot<'static, E> {
+impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
     /// Pins the published base and enables bounded reader and block reuse.
     ///
     /// Load and perform point lookups on the same Tokio runtime. A fill can
     /// finish verifying the pinned digest even if its initiating lookup is cancelled.
+    /// Cold fills have a ten-second I/O deadline on the supplied clock.
     /// When a fill has too many distinct pending keys, extra keys return
     /// [`SstStoreError::ReaderFillBusy`] and can be retried.
-    pub async fn load_cached(env: Arc<E>, scope: ManifestScope) -> Result<Self, SstStoreError> {
+    pub async fn load_cached(
+        store: Arc<S>,
+        scope: ManifestScope,
+        clock: Arc<impl Clock + 'static>,
+    ) -> Result<Self, SstStoreError> {
         let runtime = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
         Self::load_from(
             SnapshotSource::Cached {
-                env,
-                cache: ReadCache::new(),
+                store,
+                cache: ReadCache::new(clock),
                 runtime: runtime.id(),
             },
             scope,
@@ -61,18 +67,20 @@ impl<E: Env> BaseSnapshot<'static, E> {
     }
 }
 
-impl<'a, E: Env> BaseSnapshot<'a, E> {
+impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
     /// Opens the currently published base without changing the pointer or writer epoch.
-    pub async fn load(env: &'a E, scope: ManifestScope) -> Result<Self, SstStoreError> {
-        Self::load_from(SnapshotSource::Fresh(env), scope).await
+    pub async fn load<E: Env<PrimaryStore = S>>(
+        env: &'a E,
+        scope: ManifestScope,
+    ) -> Result<Self, SstStoreError> {
+        Self::load_from(SnapshotSource::Fresh(env.primary_store()), scope).await
     }
 
     async fn load_from(
-        source: SnapshotSource<'a, E>,
+        source: SnapshotSource<'a, S>,
         scope: ManifestScope,
     ) -> Result<Self, SstStoreError> {
-        let manifests = ManifestStore::new(source.env(), scope.clone())?;
-        let pinned = manifests.load().await?;
+        let pinned = load_snapshot(source.store(), &scope, &scope.current_path()?).await?;
         Ok(Self {
             source,
             scope,
@@ -108,6 +116,36 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         })
     }
 
+    fn table_reader(&self) -> TableReader<'_, S> {
+        match &self.source {
+            SnapshotSource::Fresh(store) => TableReader::new(*store, &self.scope),
+            SnapshotSource::Cached { store, .. } => {
+                TableReader::pinned(store.as_ref(), &self.scope)
+            }
+        }
+    }
+
+    pub(crate) async fn verify_tables(&self, clock: &impl Clock) -> Result<(), SstStoreError> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(());
+        };
+        let tables = self.table_reader();
+        for table in manifest.levels.iter().flatten() {
+            tokio::select! {
+                biased;
+                () = clock.sleep(TABLE_READ_TIMEOUT) => {
+                    return Err(StoreError::Unavailable(
+                        format!("SST startup verification timed out for {}", table.path)
+                    ).into());
+                }
+                opened = Self::open_at_prefix(&tables, manifest, table) => {
+                    opened?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Visits records in manifest order while holding at most one decoded block.
     /// After the visitor stops, still opens and verifies all remaining tables.
     pub(crate) async fn visit_records(
@@ -117,13 +155,10 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
-        let tables = SstStore::new(self.source.env(), self.scope.clone());
+        let tables = self.table_reader();
         let mut visiting = true;
         'tables: for table in manifest.levels.iter().flatten() {
-            let reader = tables.open(table).await?;
-            if !reader.fits_prefix(manifest.applied_position, manifest.writer_epoch) {
-                return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
-            }
+            let reader = Self::open_at_prefix(&tables, manifest, table).await?;
             if !visiting {
                 continue;
             }
@@ -139,9 +174,31 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         Ok(())
     }
 
+    async fn open_at_prefix(
+        tables: &TableReader<'_, S>,
+        manifest: &SstManifest,
+        table: &SstRef,
+    ) -> Result<SstReader, SstStoreError> {
+        let reader = tables.open(table).await?;
+        if !reader.fits_prefix(manifest.applied_position, manifest.writer_epoch) {
+            return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
+        }
+        Ok(reader)
+    }
+}
+
+impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
     /// Returns the newest record for a full stored key, including a tombstone.
     pub async fn get(&self, key: &[u8]) -> Result<Option<SstRecord>, SstStoreError> {
-        let mut lookup = pin!(self.find_record(key));
+        self.lookup(key, FillAdmission::Wait).await
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        key: &[u8],
+        admission: FillAdmission,
+    ) -> Result<Option<SstRecord>, SstStoreError> {
+        let mut lookup = pin!(self.find_record(key, admission));
         poll_fn(|cx| {
             // A pending lookup may be moved to a different executor before its next poll.
             self.check_lookup_runtime()?;
@@ -150,13 +207,17 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         .await
     }
 
-    async fn find_record(&self, key: &[u8]) -> Result<Option<SstRecord>, SstStoreError> {
+    async fn find_record(
+        &self,
+        key: &[u8],
+        admission: FillAdmission,
+    ) -> Result<Option<SstRecord>, SstStoreError> {
         let Some(manifest) = &self.manifest else {
             return Ok(None);
         };
         let mut newest: Option<SstRecord> = None;
         for table in candidates(manifest, key) {
-            let Some(record) = self.read_record(table, key).await? else {
+            let Some(record) = self.read_record(table, key, admission).await? else {
                 continue;
             };
             if record.version.position > manifest.applied_position
@@ -188,12 +249,13 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         &self,
         table: &SstRef,
         key: &[u8],
+        admission: FillAdmission,
     ) -> Result<Option<SstRecord>, SstStoreError> {
         match &self.source {
-            SnapshotSource::Cached { env, cache, .. } => {
-                cache.get(env, &self.scope, table, key).await
+            SnapshotSource::Cached { store, cache, .. } => {
+                cache.get(store, &self.scope, table, key, admission).await
             }
-            SnapshotSource::Fresh(env) => Ok(SstStore::new(*env, self.scope.clone())
+            SnapshotSource::Fresh(store) => Ok(TableReader::new(*store, &self.scope)
                 .open(table)
                 .await?
                 .get(key)?),

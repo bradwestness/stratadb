@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -286,7 +287,7 @@ async fn server_restarts_with_a_published_base_and_committed_suffix() {
     {
         let owner = node.context().owner_store().await.unwrap();
         let mut owner = owner.lock().await;
-        assert_eq!(owner.doc_count(), 2);
+        assert_eq!(owner.doc_count(), 1);
         for (key, version) in [(&folded_key, folded_version), (&suffix_key, suffix_version)] {
             let result = owner.get(node.env().as_ref(), key).await.unwrap().unwrap();
             assert_eq!(result.version, version);
@@ -294,6 +295,56 @@ async fn server_restarts_with_a_published_base_and_committed_suffix() {
         }
     }
     node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_cold_read_bypasses_filesystem_coordination_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut config = dev_config("owner".into(), "zone".into(), directory.path(), false);
+        "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
+        config
+    };
+    let node = RunningNode::start(config()).await.unwrap();
+    let key = encode_tuple(&[KeyElement::str("folded")]).unwrap();
+    let version = write(&node, &key).await;
+    let fold = node
+        .context()
+        .owner_store()
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .capture_fold()
+        .unwrap();
+    fold.publish(node.env().as_ref()).await.unwrap().unwrap();
+    node.shutdown().await.unwrap();
+
+    let node = RunningNode::start(config()).await.unwrap();
+    let captured = node
+        .context()
+        .owner_store()
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .capture_get(node.env().as_ref(), &key)
+        .await
+        .unwrap();
+    // Hold the normal store lock after read-index confirmation.
+    let lock = File::open(directory.path().join("store/.store.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), captured.resolve())
+        .await
+        .expect("pinned payload read bypasses the filesystem coordination lock")
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.version, version);
+    drop(lock);
+    node.shutdown().await.unwrap();
+    let journal = strata_host::FormattedJournal::open_local(directory.path().join("journal"))
+        .expect("shutdown releases the journal");
+    drop(journal);
 }
 
 async fn write(node: &RunningNode, key: &Bytes) -> strata_node::doc::DocumentVersion {

@@ -1,9 +1,7 @@
 //! Committed log replay into [`PartitionDocumentStore`]'s memtable, idempotency table,
 //! and bounded HLC floor.
 
-use std::collections::BTreeMap;
-
-use strata_substrate::{Env, LogEntry, LogPosition};
+use strata_substrate::{Env, LogEntry, LogPosition, SharedPrimaryStore};
 
 use crate::hlc::BoundedHlc;
 
@@ -14,7 +12,7 @@ use super::error::DocError;
 use super::idempotency::IdempotencyTable;
 use super::record::DocLogRecord;
 use super::store::PartitionDocumentStore;
-use super::types::{DocStoreConfig, DocumentVersion, StoredDocument};
+use super::types::{DocStoreConfig, DocumentVersion};
 
 const REPLAY_PAGE_SIZE: usize = 512;
 
@@ -51,7 +49,26 @@ impl PartitionDocumentStore {
         let mut store = Self::new_recovered(owner, config)?;
         if let Some(base) = RecoveredBase::load(&store.owner, env).await? {
             store.replay_through(base.through, Replay::Metadata).await?;
-            store.memtable = base.documents;
+            store.state.load_documents(base.documents);
+        }
+        store.sync_applied_log().await?;
+        store.verify_recovered_authority(env).await?;
+        Ok(store)
+    }
+
+    /// Opens an activated owner with a verified immutable base and a journal overlay.
+    pub async fn open_recovered_with_overlay<E: SharedPrimaryStore>(
+        owner: PartitionOwner,
+        env: &E,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        validate_config(&config)?;
+        let mut store = Self::new_recovered(owner, config)?;
+        if let Some(base) = RecoveredBase::pin(&store.owner, env).await? {
+            store
+                .replay_through(base.applied_position(), Replay::Metadata)
+                .await?;
+            store.state.install_base(base);
         }
         store.sync_applied_log().await?;
         store.verify_recovered_authority(env).await?;
@@ -87,7 +104,7 @@ impl PartitionDocumentStore {
                 config.max_idempotency_bytes,
             ),
             config,
-            memtable: BTreeMap::new(),
+            state: super::state::DocumentState::default(),
             applied_position: LogPosition(0),
             last_mutation_position: LogPosition(0),
             hlc: BoundedHlc::default(),
@@ -221,22 +238,7 @@ impl PartitionDocumentStore {
             .iter()
             .filter_map(super::CommittedMutation::effect)
         {
-            match value {
-                Some(new_json) => {
-                    self.memtable.insert(
-                        key.clone(),
-                        StoredDocument {
-                            key: key.clone(),
-                            json: new_json.clone(),
-                            version,
-                            updated_at_micros: rec.updated_at_micros,
-                        },
-                    );
-                }
-                None => {
-                    self.memtable.remove(key);
-                }
-            }
+            self.state.apply(key, value, version, rec.updated_at_micros);
         }
         self.idempotency
             .record_from_log(version, rec, self.committed_hlc_us);

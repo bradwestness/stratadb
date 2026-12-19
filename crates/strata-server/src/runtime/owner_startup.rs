@@ -121,7 +121,8 @@ async fn recover_and_publish_store(
 ) -> Result<()> {
     let store = match owner.head().tier_profile {
         TierProfile::Full => {
-            PartitionDocumentStore::open_recovered_from_base(owner, ctx.env.as_ref(), doc_cfg).await
+            PartitionDocumentStore::open_recovered_with_overlay(owner, ctx.env.as_ref(), doc_cfg)
+                .await
         }
         _ => PartitionDocumentStore::open_recovered(owner, doc_cfg).await,
     }

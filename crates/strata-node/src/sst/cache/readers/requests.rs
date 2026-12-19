@@ -15,6 +15,16 @@ use crate::sst::{SstRecord, SstStoreError};
 type ResultSlot = Option<Result<Option<SstRecord>, Arc<SstStoreError>>>;
 type Waiters = BTreeMap<Bytes, watch::Sender<ResultSlot>>;
 
+pub(super) struct Completed(Vec<(watch::Sender<ResultSlot>, ResultSlot)>);
+
+impl Completed {
+    pub(super) fn send(self) {
+        for (sender, result) in self.0 {
+            let _ = sender.send(result);
+        }
+    }
+}
+
 // Each key is at most MAX_ENCODED_KEY_BYTES, bounding owned keys to 128 KiB
 // and limiting the number of channels and map entries as well.
 pub(super) const MAX_PENDING_KEYS: usize = 128;
@@ -69,20 +79,27 @@ impl Requests {
     pub(super) fn finish(
         &self,
         mut lookup: impl FnMut(&[u8]) -> Result<Option<SstRecord>, SstStoreError>,
-    ) {
-        for (key, sender) in self.take() {
-            if sender.receiver_count() != 0 {
-                let result = lookup(&key).map(|record| record.map(owned_record));
-                let _ = sender.send(Some(result.map_err(Arc::new)));
-            }
-        }
+    ) -> Completed {
+        Completed(
+            self.take()
+                .into_iter()
+                .filter(|(_, sender)| sender.receiver_count() != 0)
+                .map(|(key, sender)| {
+                    let result = lookup(&key).map(|record| record.map(owned_record));
+                    (sender, Some(result.map_err(Arc::new)))
+                })
+                .collect(),
+        )
     }
 
-    pub(super) fn fail(&self, error: SstStoreError) {
+    pub(super) fn fail(&self, error: SstStoreError) -> Completed {
         let error = Arc::new(error);
-        for sender in self.take().into_values() {
-            let _ = sender.send(Some(Err(Arc::clone(&error))));
-        }
+        Completed(
+            self.take()
+                .into_values()
+                .map(|sender| (sender, Some(Err(Arc::clone(&error)))))
+                .collect(),
+        )
     }
 
     pub(super) fn close(&self) {

@@ -116,7 +116,7 @@ async fn a_historical_digestless_manifest_loads_and_is_bound_on_republication() 
 
     let loaded = store.load().await.unwrap().unwrap().manifest.unwrap();
     assert_eq!(loaded, legacy);
-    let pinned = BaseSnapshot::load_cached(Arc::clone(&env), scope)
+    let pinned = BaseSnapshot::load_cached(Arc::clone(&env.objects), scope, Arc::clone(&env.clock))
         .await
         .unwrap();
     assert_eq!(

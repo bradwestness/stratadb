@@ -1,15 +1,15 @@
 //! One-shot pauses around object writes using the simulator's normal durable store.
 
 use std::num::NonZeroU64;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use strata_node::sst::manifest::CurrentManifest;
 use strata_sim::SimEnv;
 use strata_substrate::{
-    ByteRange, Env, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
-    Stored,
+    ByteRange, Env, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
+    SharedPrimaryStore, StoreError, Stored,
 };
 use tokio::sync::Notify;
 
@@ -31,22 +31,32 @@ pub(super) enum Pause {
 
 pub(super) struct PausedEnv {
     sim: SimEnv,
-    pub(super) store: PausedStore,
+    pub(super) store: Arc<PausedStore>,
 }
 
 impl PausedEnv {
     pub(super) fn new(sim: SimEnv) -> Self {
         Self {
-            store: PausedStore {
+            store: Arc::new(PausedStore {
                 inner: sim.primary_store().clone(),
                 next: Mutex::new(None),
                 fail_current_readback: AtomicBool::new(false),
                 reached: Notify::new(),
                 release: Notify::new(),
                 release_reservation: Notify::new(),
-            },
+            }),
             sim,
         }
+    }
+}
+
+impl SharedPrimaryStore for PausedEnv {
+    fn shared_primary_store(&self) -> Arc<Self::PrimaryStore> {
+        Arc::clone(&self.store)
+    }
+
+    fn shared_clock(&self) -> Arc<Self::EnvClock> {
+        Arc::new(self.sim.clock().clone())
     }
 }
 

@@ -2,7 +2,7 @@
 
 mod attempts;
 mod authority;
-mod io;
+pub(super) mod io;
 mod model;
 mod scope;
 mod writer;

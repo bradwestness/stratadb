@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
-use strata_substrate::{Env, LogPosition};
+use strata_substrate::{Env, LogPosition, ObjectStore, SharedPrimaryStore};
 
 use crate::repl::{PartitionOwner, ReplError};
 use crate::sst::{BaseSnapshot, MAX_SST_BYTES, SstRecord, SstStoreError, manifest::ManifestScope};
@@ -24,27 +24,8 @@ impl RecoveredBase {
         owner: &PartitionOwner,
         env: &E,
     ) -> Result<Option<Self>, DocError> {
-        let head = owner.head();
-        let generation = NonZeroU64::new(head.generation)
-            .ok_or_else(|| DocError::Codec("zero generation during base recovery".into()))?;
-        let scope =
-            ManifestScope::new(generation, &head.partition_id).map_err(SstStoreError::from)?;
-        let snapshot = BaseSnapshot::load(env, scope).await?;
-        if let Some(epoch) = snapshot.pointer_epoch().filter(|epoch| *epoch > head.epoch) {
-            return Err(ReplError::Fenced {
-                promised_epoch: epoch,
-            }
-            .into());
-        }
-        let Some(manifest) = snapshot.manifest() else {
-            return Ok(None);
-        };
-        if manifest.writer_epoch > head.epoch || manifest.applied_position > owner.commit_index() {
-            return Err(DocError::Codec(
-                "SST base is ahead of the recovered owner prefix".into(),
-            ));
-        }
-        if !snapshot.is_content_bound() {
+        let snapshot = BaseSnapshot::load(env, scope(owner)?).await?;
+        if !usable(owner, &snapshot)? {
             return Ok(None);
         }
 
@@ -64,6 +45,53 @@ impl RecoveredBase {
             documents: merge.into_documents(),
         }))
     }
+
+    pub(super) async fn pin<E: SharedPrimaryStore>(
+        owner: &PartitionOwner,
+        env: &E,
+    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+        let snapshot = BaseSnapshot::load_cached(
+            env.shared_primary_store(),
+            scope(owner)?,
+            env.shared_clock(),
+        )
+        .await?;
+        if !usable(owner, &snapshot)? {
+            return Ok(None);
+        }
+        snapshot.verify_tables(env.clock()).await?;
+        Ok(Some(snapshot))
+    }
+}
+
+fn scope(owner: &PartitionOwner) -> Result<ManifestScope, DocError> {
+    let head = owner.head();
+    let generation = NonZeroU64::new(head.generation)
+        .ok_or_else(|| DocError::Codec("zero generation during base recovery".into()))?;
+    ManifestScope::new(generation, &head.partition_id)
+        .map_err(SstStoreError::from)
+        .map_err(DocError::from)
+}
+
+fn usable<S: ObjectStore>(
+    owner: &PartitionOwner,
+    snapshot: &BaseSnapshot<'_, S>,
+) -> Result<bool, DocError> {
+    let head = owner.head();
+    if let Some(epoch) = snapshot.pointer_epoch().filter(|epoch| *epoch > head.epoch) {
+        return Err(ReplError::Fenced {
+            promised_epoch: epoch,
+        }
+        .into());
+    }
+    if snapshot.manifest().is_some_and(|manifest| {
+        manifest.writer_epoch > head.epoch || manifest.applied_position > owner.commit_index()
+    }) {
+        return Err(DocError::Codec(
+            "SST base is ahead of the recovered owner prefix".into(),
+        ));
+    }
+    Ok(snapshot.is_content_bound())
 }
 
 #[derive(Default)]

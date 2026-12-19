@@ -18,9 +18,13 @@ async fn cached_snapshot_coalesces_reader_fills_and_reuses_decoded_blocks() {
     let store = TestManifestStore::new(&env, scope.clone()).unwrap();
     let published = publish_base(&env, &store, &scope, &head).await;
     let path = &published.manifest.unwrap().levels[0][0].path;
-    let pinned = BaseSnapshot::load_cached(Arc::clone(&env), scope.clone())
-        .await
-        .unwrap();
+    let pinned = BaseSnapshot::load_cached(
+        Arc::clone(&env.objects),
+        scope.clone(),
+        Arc::clone(&env.clock),
+    )
+    .await
+    .unwrap();
     let mut reads = env.objects.pause_table_reads();
     let mut first = pin!(pinned.get(b"a"));
     let mut second = pin!(pinned.get(b"a"));
@@ -46,7 +50,7 @@ async fn cached_snapshot_coalesces_reader_fills_and_reuses_decoded_blocks() {
         pinned.visit_records(|_| std::ops::ControlFlow::Continue(())).await,
         Err(SstStoreError::Store(StoreError::NotFound(missing))) if missing == *path
     ));
-    let cold = BaseSnapshot::load_cached(Arc::clone(&env), scope)
+    let cold = BaseSnapshot::load_cached(Arc::clone(&env.objects), scope, Arc::clone(&env.clock))
         .await
         .unwrap();
     assert!(matches!(
@@ -57,7 +61,7 @@ async fn cached_snapshot_coalesces_reader_fills_and_reuses_decoded_blocks() {
 
 async fn cached_pair() -> (
     Arc<TestEnv>,
-    BaseSnapshot<'static, TestEnv>,
+    BaseSnapshot<'static, super::store::FaultedStore>,
     ObjectPath,
     ObjectPath,
 ) {
@@ -82,9 +86,10 @@ async fn cached_pair() -> (
         .publish(LogPosition(10), 900, vec![vec![b, a]])
         .await
         .unwrap();
-    let snapshot = BaseSnapshot::load_cached(Arc::clone(&env), scope)
-        .await
-        .unwrap();
+    let snapshot =
+        BaseSnapshot::load_cached(Arc::clone(&env.objects), scope, Arc::clone(&env.clock))
+            .await
+            .unwrap();
     (env, snapshot, a_path, b_path)
 }
 
@@ -266,6 +271,48 @@ async fn cancelled_lookup_leaves_its_reader_fill_running_and_joinable() {
 }
 
 #[tokio::test]
+async fn abandoned_fill_times_out_and_admits_an_unrelated_table() {
+    let (env, snapshot, a, b) = cached_pair().await;
+    let mut reads = env.objects.pause_table_reads();
+    let mut first = Box::pin(snapshot.get(b"a"));
+    let mut joined = pin!(snapshot.get(b"a"));
+    let mut other = pin!(snapshot.get(b"b"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let limit = Duration::from_secs(5);
+    let (started, resume_a) = tokio::time::timeout(limit, reads.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started, a);
+    drop(first);
+    assert!(joined.as_mut().poll(&mut cx).is_pending());
+    assert!(other.as_mut().poll(&mut cx).is_pending());
+
+    env.clock.advance(Duration::from_secs(10));
+    let joined = tokio::time::timeout(limit, joined).await.unwrap();
+    assert!(matches!(
+        joined,
+        Err(SstStoreError::Store(StoreError::Unavailable(message)))
+            if message.contains("SST reader fill timed out")
+    ));
+    let (started, resume_b) = tokio::time::timeout(
+        limit,
+        poll_fn(|cx| {
+            assert!(other.as_mut().poll(cx).is_pending());
+            reads.poll_recv(cx)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(started, b);
+    assert!(resume_a.is_closed());
+    resume_b.send(()).unwrap();
+    assert_eq!(other.await.unwrap(), Some(record(b"b", 4, None)));
+}
+
+#[tokio::test]
 async fn joined_lookups_share_one_failed_fill_and_later_lookup_can_retry() {
     let (env, snapshot, a, _) = cached_pair().await;
     let object = env.objects.get(&a, None).await.unwrap();
@@ -345,9 +392,10 @@ async fn fill_delivers_to_initiator_and_joiner_after_reader_eviction() {
     let (env, scope, head) = fixture().await;
     let env = Arc::new(env);
     let path = publish_disjoint_tables(&env, &scope, &head).await;
-    let snapshot = BaseSnapshot::load_cached(Arc::clone(&env), scope)
-        .await
-        .unwrap();
+    let snapshot =
+        BaseSnapshot::load_cached(Arc::clone(&env.objects), scope, Arc::clone(&env.clock))
+            .await
+            .unwrap();
     let mut reads = env.objects.pause_table_reads();
     let mut first = pin!(snapshot.get(b"a"));
     let mut joined = pin!(snapshot.get(b"a"));

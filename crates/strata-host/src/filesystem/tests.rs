@@ -19,6 +19,7 @@ mod upload_shutdown;
 
 #[path = "advisory_tests.rs"]
 mod advisory_tests;
+pub(super) use advisory_tests::PayloadStall;
 
 #[test]
 fn open_requires_durable_root_ancestry_even_after_a_failed_open() {

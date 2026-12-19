@@ -144,13 +144,18 @@ impl StrataData for StrataDataService {
             &tracked.ctx,
             lock_owner_store_or_shutdown(&tracked.ctx).await?,
         );
-        let doc = run_store_op_or_cancel(
+        let read = run_store_op_or_cancel(
             &mut shutdown_rx,
-            owner.store.get(tracked.ctx.env.as_ref(), &encoded_key),
+            owner
+                .store
+                .capture_get(tracked.ctx.env.as_ref(), &encoded_key),
         )
         .await?
         .map_err(|err| map_doc_error(&err))?;
         drop(owner);
+        let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
+            .await?
+            .map_err(|err| map_doc_error(&err))?;
         let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
         Ok(Response::new(v1::GetResponse {
             document: proto_doc,

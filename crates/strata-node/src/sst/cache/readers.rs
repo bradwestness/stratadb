@@ -1,17 +1,19 @@
 //! Single-flight fills for verified SST readers.
 
 use std::{
-    pin::pin,
+    future::Future,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, Weak},
 };
 
-use strata_substrate::{Env, ObjectPath};
+use strata_substrate::{Clock, ObjectPath, ObjectStore, StoreError};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use super::{Blocks, Lru, locked};
+use super::{Blocks, FillAdmission, Lru, locked};
 use crate::sst::{
-    SstReader, SstRecord, SstStore, SstStoreError,
+    SstReader, SstRecord, SstStoreError, TABLE_READ_TIMEOUT,
     manifest::{ManifestScope, SstRef},
+    objects::TableReader,
 };
 
 mod requests;
@@ -19,6 +21,8 @@ mod signals;
 
 use requests::{Pending, Requests};
 use signals::Signals;
+
+type Deadline = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 enum Access {
     Hit(Arc<SstReader>),
@@ -30,24 +34,30 @@ pub(super) struct Readers {
     retained: Mutex<Lru<ObjectPath, SstReader>>,
     slot: Arc<AsyncMutex<()>>,
     signals: Signals,
+    deadline: Box<dyn Fn() -> Deadline + Send + Sync>,
 }
 
 impl Readers {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(clock: Arc<impl Clock + 'static>) -> Self {
         Self {
             retained: Mutex::new(Lru::new(128, 128 * 1024 * 1024)),
             slot: Arc::new(AsyncMutex::new(())),
             signals: Signals::default(),
+            deadline: Box::new(move || {
+                let clock = Arc::clone(&clock);
+                Box::pin(async move { clock.sleep(TABLE_READ_TIMEOUT).await })
+            }),
         }
     }
 
-    pub(super) async fn get<E: Env>(
+    pub(super) async fn get<S: ObjectStore + 'static>(
         self: &Arc<Self>,
-        env: &Arc<E>,
+        store: &Arc<S>,
         scope: &ManifestScope,
         table: &SstRef,
         key: &[u8],
         blocks: &Arc<Blocks>,
+        admission: FillAdmission,
     ) -> Result<Option<SstRecord>, SstStoreError> {
         // An overlong key cannot occur in a validated table. Use the equally
         // unmatchable empty key to bound the worker's copy while still verifying.
@@ -56,7 +66,11 @@ impl Readers {
         } else {
             key
         };
-        match self.access(&table.path, key).await? {
+        let access = match admission {
+            FillAdmission::Wait => self.access(&table.path, key).await?,
+            FillAdmission::Immediate => self.try_access(&table.path)?,
+        };
+        match access {
             Access::Hit(reader) => blocks.get(&reader, &table.path, key),
             Access::Join(pending) => pending.wait().await,
             Access::Fill(slot) => {
@@ -69,10 +83,11 @@ impl Readers {
                     _slot: slot,
                 };
                 tokio::spawn(fill.run(
-                    Arc::clone(env),
+                    Arc::clone(store),
                     scope.clone(),
                     table.clone(),
                     Arc::downgrade(blocks),
+                    (self.deadline)(),
                 ));
                 pending.wait().await
             }
@@ -81,6 +96,26 @@ impl Readers {
 
     fn cached(&self, path: &ObjectPath) -> Option<Arc<SstReader>> {
         locked(&self.retained, |cache| cache.get(path))
+    }
+
+    fn retain(&self, path: &ObjectPath, reader: &Arc<SstReader>) {
+        let weight = reader.retained_bytes() + path.as_str().len();
+        locked(&self.retained, |cache| {
+            cache.insert(path.clone(), Arc::clone(reader), weight);
+        });
+    }
+
+    fn try_access(&self, path: &ObjectPath) -> Result<Access, SstStoreError> {
+        if let Some(reader) = self.cached(path) {
+            return Ok(Access::Hit(reader));
+        }
+        let slot = Arc::clone(&self.slot).try_lock_owned();
+        // The preceding fill may have published a reader during admission.
+        if let Some(reader) = self.cached(path) {
+            return Ok(Access::Hit(reader));
+        }
+        slot.map(Access::Fill)
+            .map_err(|_| SstStoreError::ReaderFillBusy)
     }
 
     async fn access(&self, path: &ObjectPath, key: &[u8]) -> Result<Access, SstStoreError> {
@@ -120,35 +155,40 @@ struct Fill {
 }
 
 impl Fill {
-    async fn run<E: Env>(
+    async fn run<S: ObjectStore>(
         self,
-        env: Arc<E>,
+        store: Arc<S>,
         scope: ManifestScope,
         table: SstRef,
         blocks: Weak<Blocks>,
+        deadline: Deadline,
     ) {
-        // The worker owns admission through verification and result delivery.
-        match SstStore::new(env.as_ref(), scope)
-            .open_retained(&table)
-            .await
-        {
-            Ok(reader) => self.deliver(reader, &blocks),
-            Err(error) => self.requests.fail(error),
-        }
+        // The worker owns admission until the read finishes or times out.
+        let source = TableReader::pinned(store.as_ref(), &scope);
+        let opened = tokio::select! {
+            biased;
+            () = deadline => Err(StoreError::Unavailable(
+                format!("SST reader fill timed out for {}", self.path)
+            ).into()),
+            result = source.open_retained(&table) => result,
+        };
+        let completed = match (opened, blocks.upgrade()) {
+            (Ok(reader), Some(blocks)) => self.resolve(reader, &blocks),
+            (Err(error), _) => self.requests.fail(error),
+            (Ok(_), None) => return,
+        };
+        // An awakened mutation may immediately need to fill the next table.
+        drop(self);
+        completed.send();
     }
 
-    fn deliver(&self, reader: SstReader, blocks: &Weak<Blocks>) {
+    fn resolve(&self, reader: SstReader, blocks: &Blocks) -> requests::Completed {
         let path = &self.path;
         let reader = Arc::new(reader);
         if let Some(readers) = self.readers.upgrade() {
-            let weight = reader.retained_bytes() + path.as_str().len();
-            locked(&readers.retained, |cache| {
-                cache.insert(path.clone(), Arc::clone(&reader), weight);
-            });
+            readers.retain(path, &reader);
         }
-        if let Some(blocks) = blocks.upgrade() {
-            self.requests.finish(|key| blocks.get(&reader, path, key));
-        }
+        self.requests.finish(|key| blocks.get(&reader, path, key))
     }
 }
 
@@ -182,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn fill_transitions_wake_only_same_table_lookups() {
-        let readers = Readers::new();
+        let readers = Readers::new(Arc::new(strata_substrate::memory::ManualClock::default()));
         let previous = readers.slot.lock().await;
         let path = ObjectPath::parse("next").unwrap();
         let unrelated_path = ObjectPath::parse("unrelated").unwrap();
