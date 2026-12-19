@@ -3,6 +3,7 @@
 mod block;
 mod bloom;
 mod builder;
+mod cache;
 mod file_id;
 mod footer;
 mod index;

@@ -1,28 +1,81 @@
 //! Point lookups at one published immutable base-store prefix.
 
+use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
+use std::pin::pin;
+use std::sync::Arc;
 
 use strata_substrate::{Env, Epoch, LogPosition};
+use tokio::runtime::{Handle, Id};
 
 use super::{
     SstRecord, SstStore, SstStoreError,
+    cache::ReadCache,
     manifest::{ManifestScope, ManifestStore, SstManifest, SstRef},
 };
 
 /// A pinned manifest for reading the folded prefix.
 pub struct BaseSnapshot<'a, E: Env> {
-    tables: SstStore<'a, E>,
+    source: SnapshotSource<'a, E>,
+    scope: ManifestScope,
     pointer_epoch: Option<Epoch>,
     manifest: Option<SstManifest>,
+}
+
+enum SnapshotSource<'a, E: Env> {
+    Fresh(&'a E),
+    Cached {
+        env: Arc<E>,
+        cache: ReadCache,
+        runtime: Id,
+    },
+}
+
+impl<E: Env> SnapshotSource<'_, E> {
+    fn env(&self) -> &E {
+        match self {
+            Self::Fresh(env) => env,
+            Self::Cached { env, .. } => env,
+        }
+    }
+}
+
+impl<E: Env> BaseSnapshot<'static, E> {
+    /// Pins the published base and enables bounded reader and block reuse.
+    ///
+    /// Load and perform point lookups on the same Tokio runtime. A fill can
+    /// finish verifying the pinned digest even if its initiating lookup is cancelled.
+    /// When a fill has too many distinct pending keys, extra keys return
+    /// [`SstStoreError::ReaderFillBusy`] and can be retried.
+    pub async fn load_cached(env: Arc<E>, scope: ManifestScope) -> Result<Self, SstStoreError> {
+        let runtime = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
+        Self::load_from(
+            SnapshotSource::Cached {
+                env,
+                cache: ReadCache::new(),
+                runtime: runtime.id(),
+            },
+            scope,
+        )
+        .await
+    }
 }
 
 impl<'a, E: Env> BaseSnapshot<'a, E> {
     /// Opens the currently published base without changing the pointer or writer epoch.
     pub async fn load(env: &'a E, scope: ManifestScope) -> Result<Self, SstStoreError> {
-        let manifests = ManifestStore::new(env, scope.clone())?;
+        Self::load_from(SnapshotSource::Fresh(env), scope).await
+    }
+
+    async fn load_from(
+        source: SnapshotSource<'a, E>,
+        scope: ManifestScope,
+    ) -> Result<Self, SstStoreError> {
+        let manifests = ManifestStore::new(source.env(), scope.clone())?;
         let pinned = manifests.load().await?;
         Ok(Self {
-            tables: SstStore::new(env, scope),
+            source,
+            scope,
             pointer_epoch: pinned.as_ref().map(|state| state.current.writer_epoch),
             manifest: pinned.and_then(|state| state.manifest),
         })
@@ -64,9 +117,10 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
+        let tables = SstStore::new(self.source.env(), self.scope.clone());
         let mut visiting = true;
         'tables: for table in manifest.levels.iter().flatten() {
-            let reader = self.tables.open(table).await?;
+            let reader = tables.open(table).await?;
             if !reader.fits_prefix(manifest.applied_position, manifest.writer_epoch) {
                 return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
             }
@@ -87,12 +141,22 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
 
     /// Returns the newest record for a full stored key, including a tombstone.
     pub async fn get(&self, key: &[u8]) -> Result<Option<SstRecord>, SstStoreError> {
+        let mut lookup = pin!(self.find_record(key));
+        poll_fn(|cx| {
+            // A pending lookup may be moved to a different executor before its next poll.
+            self.check_lookup_runtime()?;
+            lookup.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn find_record(&self, key: &[u8]) -> Result<Option<SstRecord>, SstStoreError> {
         let Some(manifest) = &self.manifest else {
             return Ok(None);
         };
         let mut newest: Option<SstRecord> = None;
         for table in candidates(manifest, key) {
-            let Some(record) = self.tables.open(table).await?.get(key)? else {
+            let Some(record) = self.read_record(table, key).await? else {
                 continue;
             };
             if record.version.position > manifest.applied_position
@@ -108,6 +172,32 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
             }
         }
         Ok(newest)
+    }
+
+    fn check_lookup_runtime(&self) -> Result<(), SstStoreError> {
+        if let SnapshotSource::Cached { runtime, .. } = &self.source {
+            let current = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
+            if current.id() != *runtime {
+                return Err(SstStoreError::CacheRuntimeMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_record(
+        &self,
+        table: &SstRef,
+        key: &[u8],
+    ) -> Result<Option<SstRecord>, SstStoreError> {
+        match &self.source {
+            SnapshotSource::Cached { env, cache, .. } => {
+                cache.get(env, &self.scope, table, key).await
+            }
+            SnapshotSource::Fresh(env) => Ok(SstStore::new(*env, self.scope.clone())
+                .open(table)
+                .await?
+                .get(key)?),
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Immutable table upload and verified object reads through the substrate.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -32,6 +33,27 @@ pub enum SstStoreError {
     ContentMismatch(ObjectPath),
     #[error("SST record exceeds the manifest's applied prefix at {0}")]
     BeyondAppliedPrefix(ObjectPath),
+    #[error("cached SST snapshots require a Tokio runtime")]
+    CacheRuntimeRequired,
+    #[error("cached SST point lookups require the Tokio runtime that loaded the snapshot")]
+    CacheRuntimeMismatch,
+    #[error("SST reader fill has too many pending keys; retry the lookup")]
+    ReaderFillBusy,
+    #[error("SST reader fill failed: {0}")]
+    SharedFill(#[source] Arc<Self>),
+}
+
+impl SstStoreError {
+    pub(super) fn from_shared_fill(error: Arc<Self>) -> Self {
+        // Keep storage and reference errors directly matchable. Other
+        // failures can contain non-cloneable codec or metadata sources.
+        match error.as_ref() {
+            Self::Store(source) => Self::Store(source.clone()),
+            Self::ReferenceMismatch(path) => Self::ReferenceMismatch(path.clone()),
+            Self::ContentMismatch(path) => Self::ContentMismatch(path.clone()),
+            _ => Self::SharedFill(error),
+        }
+    }
 }
 
 /// Validated table bytes with a fixed object name for retries.
@@ -109,11 +131,24 @@ impl<'a, E: Env> SstStore<'a, E> {
 
     /// Opens a bounded object read and verifies it against the manifest's reference.
     pub async fn open(&self, reference: &SstRef) -> Result<SstReader, SstStoreError> {
+        checked_reader(reference, self.read_verified(reference).await?)
+    }
+
+    pub(super) async fn open_retained(
+        &self,
+        reference: &SstRef,
+    ) -> Result<SstReader, SstStoreError> {
+        let bytes = self.read_verified(reference).await?;
+        // The returned object range may share a larger allocation with the adapter.
+        checked_reader(reference, Bytes::copy_from_slice(&bytes))
+    }
+
+    async fn read_verified(&self, reference: &SstRef) -> Result<Bytes, SstStoreError> {
         let bytes = self.read_table(reference).await?;
         if let Some(digest) = &reference.content_sha256 {
             check_digest(reference, Some(digest), &content_digest(&bytes))?;
         }
-        checked_reader(reference, bytes)
+        Ok(bytes)
     }
 
     /// Verifies a durable table against a proposed prefix and returns its content digest.

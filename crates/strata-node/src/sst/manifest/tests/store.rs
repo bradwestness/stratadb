@@ -1,4 +1,8 @@
+use tokio::sync::{mpsc, oneshot};
+
 use super::*;
+
+type PausedRead = (ObjectPath, oneshot::Sender<()>);
 
 #[derive(Default)]
 pub(super) struct FaultedStore {
@@ -14,6 +18,7 @@ pub(super) struct FaultedStore {
     pub(super) lose_manifest_reply: AtomicBool,
     pub(super) lose_table_reply: AtomicBool,
     pub(super) fail_table_readback: AtomicBool,
+    table_reads: Mutex<Option<mpsc::UnboundedSender<PausedRead>>>,
     pub(super) hold_manifest_write: AtomicBool,
     pub(super) manifest_paused: Notify,
     pub(super) continue_manifest: Notify,
@@ -22,6 +27,22 @@ pub(super) struct FaultedStore {
 }
 
 impl FaultedStore {
+    pub(super) fn pause_table_reads(&self) -> mpsc::UnboundedReceiver<PausedRead> {
+        let (started, reads) = mpsc::unbounded_channel();
+        *self.table_reads.lock().unwrap() = Some(started);
+        reads
+    }
+
+    async fn pause_table_read(&self, path: &ObjectPath) {
+        let started = self.table_reads.lock().unwrap().clone();
+        if let Some(started) = started {
+            let (resume, paused) = oneshot::channel();
+            if started.send((path.clone(), resume)).is_ok() {
+                let _ = paused.await;
+            }
+        }
+    }
+
     async fn write_manifest(
         &self,
         path: &ObjectPath,
@@ -103,6 +124,9 @@ impl ObjectStore for FaultedStore {
             return Err(StoreError::Unavailable(
                 "simulated metadata read outage".into(),
             ));
+        }
+        if name.contains("/sst/") {
+            self.pause_table_read(path).await;
         }
         self.inner.get(path, range).await
     }

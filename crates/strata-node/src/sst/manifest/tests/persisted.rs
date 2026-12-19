@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::Serialize;
 use serde_json::{
@@ -54,7 +54,7 @@ async fn replace(env: &TestEnv, path: &ObjectPath, value: &impl Serialize) -> u3
     crc
 }
 
-async fn publish_base(
+pub(super) async fn publish_base(
     env: &TestEnv,
     base: &TestManifestStore<'_>,
     scope: &ManifestScope,
@@ -104,6 +104,7 @@ async fn a_legacy_manifest_cannot_prune_an_unverified_table() {
 #[tokio::test]
 async fn a_historical_digestless_manifest_loads_and_is_bound_on_republication() {
     let (env, scope, head) = fixture().await;
+    let env = Arc::new(env);
     let store = TestManifestStore::new(&env, scope.clone()).unwrap();
     let published = publish_base(&env, &store, &scope, &head).await;
     let mut legacy = published.manifest.unwrap();
@@ -115,7 +116,9 @@ async fn a_historical_digestless_manifest_loads_and_is_bound_on_republication() 
 
     let loaded = store.load().await.unwrap().unwrap().manifest.unwrap();
     assert_eq!(loaded, legacy);
-    let pinned = BaseSnapshot::load(&env, scope).await.unwrap();
+    let pinned = BaseSnapshot::load_cached(Arc::clone(&env), scope)
+        .await
+        .unwrap();
     assert_eq!(
         pinned.get(b"a").await.unwrap(),
         Some(record(b"a", 3, Some(b"42")))
@@ -134,6 +137,12 @@ async fn a_historical_digestless_manifest_loads_and_is_bound_on_republication() 
         next.manifest.unwrap().levels[0][0].content_sha256,
         Some(digest)
     );
+    let path = &legacy.levels[0][0].path;
+    env.objects.delete(path).await.unwrap();
+    assert!(matches!(
+        pinned.get(b"a").await,
+        Err(SstStoreError::Store(StoreError::NotFound(missing))) if missing == *path
+    ));
 }
 
 #[tokio::test]
