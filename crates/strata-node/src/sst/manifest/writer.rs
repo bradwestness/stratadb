@@ -1,11 +1,13 @@
 //! Reserves immutable versions and publishes them through an exact epoch-fenced CAS.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use rand::RngCore;
 use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath};
 
 use crate::coord::{PartitionHead, PartitionState, liveness::require_current_boot, load_head};
+use crate::sst::{SstStore, SstStoreError};
 
 use super::{
     CurrentManifest, ManifestError, ManifestScope, SstManifest, SstRef,
@@ -109,6 +111,37 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         Ok(Some(manifest))
     }
 
+    async fn verify_tables(
+        &self,
+        manifest: &mut SstManifest,
+        previous: Option<&SstManifest>,
+    ) -> Result<(), ManifestError> {
+        let tables = SstStore::new(self.env, self.scope.clone());
+        let prior_digests: BTreeMap<_, _> = previous
+            .into_iter()
+            .flat_map(SstManifest::table_digests)
+            .collect();
+        for reference in manifest.levels.iter_mut().flatten() {
+            let digest = tables
+                .verify_prefix(
+                    reference,
+                    manifest.applied_position,
+                    manifest.writer_epoch,
+                    prior_digests.get(&reference.path).copied(),
+                )
+                .await
+                .map_err(|error| match error {
+                    SstStoreError::Store(error) => ManifestError::Store(error),
+                    source => ManifestError::TableVerification {
+                        path: reference.path.clone(),
+                        source: Box::new(source),
+                    },
+                })?;
+            reference.content_sha256 = Some(digest);
+        }
+        Ok(())
+    }
+
     fn updated(&self, mut current: CurrentManifest) -> Result<CurrentManifest, ManifestError> {
         let next = current
             .updated_at_ms
@@ -208,7 +241,7 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         self.version
     }
 
-    /// Publishes a set of durable SSTs covering a caller-verified committed prefix.
+    /// Verifies the durable SST references and publishes the caller-verified committed prefix.
     /// A retry must supply the same prefix and table set.
     /// If readback is unavailable or a newer version becomes visible, a
     /// confirmed retry returns the pointer snapshot recorded for this reservation.
@@ -220,23 +253,27 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
     ) -> Result<ManifestSnapshot, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
-        let manifest = SstManifest {
+        let mut manifest = SstManifest {
             generation: store.scope.generation(),
             partition_id: store.scope.partition_id().to_owned(),
             manifest_version: self.version,
             writer_epoch: writer.authority.epoch,
             applied_position,
             applied_hlc_us,
+            table_refs_verified: true,
             levels,
         };
         manifest.validate(&store.scope)?;
-        let publication = Publication::new(&manifest, &store.scope)?;
-        let result = match store.read_current().await {
-            Ok(Some(current)) => self.publish_from(current, &publication).await,
+        let observed = store.read_current().await;
+        self.attempts.restore_created_digests(&mut manifest);
+        let result = match observed {
+            Ok(Some(current)) => self.publish_from(current, &mut manifest).await,
             Ok(None) => Err(ManifestError::Fenced(writer.authority.epoch)),
             Err(error) => Err(error),
         };
         let current = result.or_else(|error| {
+            self.attempts.restore_created_digests(&mut manifest);
+            let publication = Publication::new(&manifest, &store.scope)?;
             self.attempts.after_confirmation_failure(
                 &publication.bytes,
                 &publication.path,
@@ -253,9 +290,10 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
     async fn publish_from(
         &self,
         current: ObservedCurrent,
-        publication: &Publication<'_>,
+        manifest: &mut SstManifest,
     ) -> Result<CurrentManifest, ManifestError> {
         let store = self.writer.store;
+        let publication = Publication::new(manifest, &store.scope)?;
         match current.value.manifest_version.cmp(&self.version.get()) {
             std::cmp::Ordering::Equal => {
                 publication
@@ -277,23 +315,26 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             }
             std::cmp::Ordering::Less => {}
         }
-        self.commit_publication(&current, publication).await
+        self.commit_publication(&current, manifest).await
     }
 
     async fn commit_publication(
         &self,
         current: &ObservedCurrent,
-        publication: &Publication<'_>,
+        manifest: &mut SstManifest,
     ) -> Result<CurrentManifest, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
         if current.value.writer_epoch != writer.authority.epoch {
             return Err(ManifestError::Fenced(writer.authority.epoch));
         }
-        self.verify_base(current, publication.manifest).await?;
+        let previous = self.verify_base(current, manifest).await?;
+        store.verify_tables(manifest, previous.as_ref()).await?;
+        let publication = Publication::new(manifest, &store.scope)?;
         writer.verify_owner().await?;
         let objects = store.env.primary_store();
         io::create_manifest(objects, &publication.path, &publication.bytes).await?;
+        self.attempts.remember_created_tables(manifest);
         let next = CurrentManifest {
             manifest_version: self.version.get(),
             applied_position: publication.manifest.applied_position,
@@ -312,19 +353,21 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         &self,
         current: &ObservedCurrent,
         next: &SstManifest,
-    ) -> Result<(), ManifestError> {
+    ) -> Result<Option<SstManifest>, ManifestError> {
         if current.token != self.base.token {
             return Err(ManifestError::Conflict);
         }
         let previous = self.writer.store.read_visible(&current.value).await?;
         if next.applied_position < current.value.applied_position
-            || previous.is_some_and(|prior| next.applied_hlc_us < prior.applied_hlc_us)
+            || previous
+                .as_ref()
+                .is_some_and(|prior| next.applied_hlc_us < prior.applied_hlc_us)
         {
             return Err(ManifestError::Invalid(
                 "manifest publication regresses the applied prefix",
             ));
         }
-        Ok(())
+        Ok(previous)
     }
 }
 

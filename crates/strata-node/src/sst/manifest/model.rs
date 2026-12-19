@@ -19,6 +19,9 @@ pub struct SstRef {
     pub file_id: String,
     pub path: ObjectPath,
     pub size_bytes: u64,
+    /// Whole-object SHA-256, which may be absent in historical manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     #[serde(with = "hex_key")]
     pub min_key: Bytes,
     #[serde(with = "hex_key")]
@@ -30,7 +33,7 @@ pub struct SstRef {
 }
 
 impl SstRef {
-    fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
+    pub(in crate::sst) fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
         if self.source_partition_id != scope.partition_id() {
             return Err(ManifestError::Invalid(
                 "SST reference source is outside the manifest partition",
@@ -45,6 +48,14 @@ impl SstRef {
             return Err(ManifestError::Invalid(
                 "SST reference size is outside the object limit",
             ));
+        }
+        if self.content_sha256.as_ref().is_some_and(|digest| {
+            digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(ManifestError::Invalid("invalid SST content digest"));
         }
         if !hex_key::valid(&self.min_key)
             || !hex_key::valid(&self.max_key)
@@ -69,10 +80,22 @@ pub struct SstManifest {
     pub writer_epoch: Epoch,
     pub applied_position: LogPosition,
     pub applied_hlc_us: u64,
+    /// Whether publication verified all table references against durable objects.
+    #[serde(default)]
+    pub(in crate::sst) table_refs_verified: bool,
     pub levels: Vec<Vec<SstRef>>,
 }
 
 impl SstManifest {
+    pub(super) fn table_digests(&self) -> impl Iterator<Item = (&ObjectPath, &str)> {
+        self.levels.iter().flatten().filter_map(|table| {
+            table
+                .content_sha256
+                .as_deref()
+                .map(|digest| (&table.path, digest))
+        })
+    }
+
     pub(super) fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
         if self.generation != scope.generation() || self.partition_id != scope.partition_id() {
             return Err(ManifestError::Invalid("manifest scope mismatch"));

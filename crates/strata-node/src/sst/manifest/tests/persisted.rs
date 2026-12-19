@@ -8,7 +8,9 @@ use serde_json::{
 
 use crate::coord::error::MAX_COORD_JSON_BYTES;
 use crate::repl::crc32c;
+use crate::sst::{BaseSnapshot, SstStore, SstStoreError};
 
+use super::table_lifecycle::{record, write_table};
 use super::*;
 
 async fn replace(env: &TestEnv, path: &ObjectPath, value: &impl Serialize) -> u32 {
@@ -23,26 +25,166 @@ async fn replace(env: &TestEnv, path: &ObjectPath, value: &impl Serialize) -> u3
 }
 
 async fn publish_base(
+    env: &TestEnv,
     base: &TestManifestStore<'_>,
     scope: &ManifestScope,
     head: &PartitionHead,
 ) -> ManifestSnapshot {
+    let tables = SstStore::new(env, scope.clone());
+    let table = write_table(&tables, &[record(b"a", 3, Some(b"42"))]).await;
     base.fence(head)
         .await
         .unwrap()
         .reserve()
         .await
         .unwrap()
-        .publish(LogPosition(10), 900, vec![vec![reference(scope, 1, b"a")]])
+        .publish(LogPosition(10), 900, vec![vec![table]])
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_legacy_manifest_cannot_prune_an_unverified_table() {
+    let (env, scope, head) = fixture().await;
+    let store = TestManifestStore::new(&env, scope.clone()).unwrap();
+    let published = publish_base(&env, &store, &scope, &head).await;
+    let mut manifest = serde_json::to_value(published.manifest.unwrap()).unwrap();
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("table_refs_verified");
+    manifest["levels"][0][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("content_sha256");
+    manifest["levels"][0][0]["min_key"] = json!("7a");
+    manifest["levels"][0][0]["max_key"] = json!("7a");
+    let path = scope.manifest_path(NonZeroU64::MIN).unwrap();
+    let mut current = published.current;
+    current.manifest_crc32c = Some(replace(&env, &path, &manifest).await);
+    replace(&env, &scope.current_path().unwrap(), &current).await;
+
+    let snapshot = BaseSnapshot::load(&env, scope).await.unwrap();
+    assert!(matches!(
+        snapshot.get(b"a").await,
+        Err(SstStoreError::ReferenceMismatch(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_historical_digestless_manifest_loads_and_is_bound_on_republication() {
+    let (env, scope, head) = fixture().await;
+    let store = TestManifestStore::new(&env, scope.clone()).unwrap();
+    let published = publish_base(&env, &store, &scope, &head).await;
+    let mut legacy = published.manifest.unwrap();
+    let digest = legacy.levels[0][0].content_sha256.take().unwrap();
+    let mut current = published.current;
+    let path = scope.manifest_path(legacy.manifest_version).unwrap();
+    current.manifest_crc32c = Some(replace(&env, &path, &legacy).await);
+    replace(&env, &scope.current_path().unwrap(), &current).await;
+
+    let loaded = store.load().await.unwrap().unwrap().manifest.unwrap();
+    assert_eq!(loaded, legacy);
+    let pinned = BaseSnapshot::load(&env, scope).await.unwrap();
+    assert_eq!(
+        pinned.get(b"a").await.unwrap(),
+        Some(record(b"a", 3, Some(b"42")))
+    );
+    let next = store
+        .fence(&head)
+        .await
+        .unwrap()
+        .reserve()
+        .await
+        .unwrap()
+        .publish(LogPosition(11), 901, loaded.levels)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.manifest.unwrap().levels[0][0].content_sha256,
+        Some(digest)
+    );
+}
+
+#[tokio::test]
+async fn snapshot_rejects_a_record_beyond_an_existing_manifest_prefix() {
+    let (env, scope, head) = fixture().await;
+    let store = TestManifestStore::new(&env, scope.clone()).unwrap();
+    let published = publish_base(&env, &store, &scope, &head).await;
+    let mut manifest = published.manifest.unwrap();
+    // Simulate a manifest from a writer that verified references without checking versions.
+    manifest.applied_position = LogPosition(2);
+    let path = scope.manifest_path(manifest.manifest_version).unwrap();
+    let mut current = published.current;
+    current.applied_position = manifest.applied_position;
+    current.manifest_crc32c = Some(replace(&env, &path, &manifest).await);
+    replace(&env, &scope.current_path().unwrap(), &current).await;
+
+    let snapshot = BaseSnapshot::load(&env, scope).await.unwrap();
+    assert!(matches!(
+        snapshot.get(b"a").await,
+        Err(SstStoreError::BeyondAppliedPrefix(path)) if path == manifest.levels[0][0].path
+    ));
+}
+
+#[tokio::test]
+async fn publication_rechecks_corrupt_and_missing_carried_tables() {
+    let (env, scope, head) = fixture().await;
+    let store = TestManifestStore::new(&env, scope.clone()).unwrap();
+    let published = publish_base(&env, &store, &scope, &head).await;
+    let manifest = published.manifest.unwrap();
+    assert!(manifest.table_refs_verified);
+    let table_path = &manifest.levels[0][0].path;
+    let object = env.objects.get(table_path, None).await.unwrap();
+
+    let writer = store.fence(&head).await.unwrap();
+    let reservation = writer.reserve().await.unwrap();
+    let before = store.load().await.unwrap().unwrap();
+    let next_path = scope.manifest_path(reservation.version()).unwrap();
+
+    env.objects
+        .put(
+            table_path,
+            Bytes::from(vec![0; object.bytes.len()]),
+            PutMode::Update(object.token),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reservation.publish(LogPosition(11), 901, manifest.levels.clone()).await,
+        Err(ManifestError::TableVerification { path, source })
+            if path == *table_path && matches!(source.as_ref(), SstStoreError::ContentMismatch(_))
+    ));
+
+    env.objects.delete(table_path).await.unwrap();
+    assert!(matches!(
+        reservation.publish(LogPosition(11), 901, manifest.levels.clone()).await,
+        Err(ManifestError::Store(StoreError::NotFound(path))) if path == *table_path
+    ));
+    let after = store.load().await.unwrap().unwrap();
+    assert_eq!(after.current, before.current);
+    assert_eq!(after.manifest, before.manifest);
+    assert!(matches!(
+        env.objects.head(&next_path).await,
+        Err(StoreError::NotFound(_))
+    ));
+
+    env.objects
+        .put(table_path, object.bytes, PutMode::Create)
+        .await
+        .unwrap();
+    let published = reservation
+        .publish(LogPosition(11), 901, manifest.levels)
+        .await
+        .unwrap();
+    assert_eq!(published.current.applied_position, LogPosition(11));
 }
 
 #[tokio::test]
 async fn load_and_fence_accept_additive_fields_and_keep_pointer_extensions() {
     let (env, scope, head) = fixture().await;
     let base = TestManifestStore::new(&env, scope.clone()).unwrap();
-    let published = publish_base(&base, &scope, &head).await;
+    let published = publish_base(&env, &base, &scope, &head).await;
     let mut manifest = serde_json::to_value(published.manifest.as_ref().unwrap()).unwrap();
     manifest["future_manifest_field"] = json!(true);
     manifest["levels"][0][0]["future_table_field"] = json!("codec");
@@ -81,7 +223,7 @@ async fn load_and_fence_reject_a_checksummed_manifest_with_a_foreign_table() {
 
     let (env, scope, head) = fixture().await;
     let base = TestManifestStore::new(&env, scope.clone()).unwrap();
-    let published = publish_base(&base, &scope, &head).await;
+    let published = publish_base(&env, &base, &scope, &head).await;
     let mut manifest = published.manifest.unwrap();
     let mut current = published.current;
     let foreign_scope = ManifestScope::new(scope.generation(), "unrelated").unwrap();
@@ -147,7 +289,7 @@ async fn full_legacy_pointer_survives_epoch_handoff_and_publication() {
 async fn pointer_extensions_are_subject_to_the_metadata_limit() {
     let (env, scope, head) = fixture().await;
     let base = TestManifestStore::new(&env, scope.clone()).unwrap();
-    let published = publish_base(&base, &scope, &head).await;
+    let published = publish_base(&env, &base, &scope, &head).await;
     let mut pointer: Value = serde_json::to_value(published.current).unwrap();
     let extension_len = MAX_COORD_JSON_BYTES
         - serde_json::to_vec(&json!({"future_pointer_field": ""}))

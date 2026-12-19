@@ -3,19 +3,24 @@
 mod block;
 mod bloom;
 mod builder;
+mod file_id;
 mod footer;
 mod index;
 pub mod manifest;
+mod objects;
 mod reader;
 mod record;
+mod snapshot;
 mod wire;
 
 #[cfg(test)]
 mod tests;
 
 pub use builder::SstBuilder;
+pub use objects::{PreparedTable, SstStore, SstStoreError};
 pub use reader::SstReader;
 pub use record::SstRecord;
+pub use snapshot::BaseSnapshot;
 
 use thiserror::Error;
 

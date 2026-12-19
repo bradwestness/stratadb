@@ -31,6 +31,11 @@ pub enum ManifestError {
     Coordination(#[from] crate::coord::CoordError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("could not verify SST reference at {path}: {source}")]
+    TableVerification {
+        path: ObjectPath,
+        source: Box<super::SstStoreError>,
+    },
     #[error("partition owner epoch {0:?} no longer has manifest authority")]
     Fenced(Epoch),
     #[error("the manifest current pointer changed")]

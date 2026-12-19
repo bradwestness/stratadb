@@ -12,6 +12,8 @@ pub(super) struct FaultedStore {
     pub(super) retry_current_write: AtomicBool,
     pub(super) lose_current_reply: AtomicBool,
     pub(super) lose_manifest_reply: AtomicBool,
+    pub(super) lose_table_reply: AtomicBool,
+    pub(super) fail_table_readback: AtomicBool,
     pub(super) hold_manifest_write: AtomicBool,
     pub(super) manifest_paused: Notify,
     pub(super) continue_manifest: Notify,
@@ -109,6 +111,20 @@ impl ObjectStore for FaultedStore {
         self.inner.head(path).await
     }
 
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        if path.as_str().contains("/sst/") && self.fail_table_readback.swap(false, Ordering::AcqRel)
+        {
+            return Err(StoreError::Unavailable(
+                "simulated table readback outage".into(),
+            ));
+        }
+        self.get(path, range).await
+    }
+
     async fn put(
         &self,
         path: &ObjectPath,
@@ -121,7 +137,13 @@ impl ObjectStore for FaultedStore {
         if path.as_str().contains("/manifests/m-") {
             return self.write_manifest(path, bytes, mode).await;
         }
-        self.inner.put(path, bytes, mode).await
+        let stored = self.inner.put(path, bytes, mode).await?;
+        if path.as_str().contains("/sst/") && self.lose_table_reply.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Indeterminate(
+                "simulated dropped table write response".into(),
+            ));
+        }
+        Ok(stored)
     }
 
     async fn list(
