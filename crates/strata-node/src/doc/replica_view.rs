@@ -1,20 +1,26 @@
 //! Applies the local replica's confirmed prefix for eventual point reads.
 
+use std::future::Future;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::Semaphore;
 
-use strata_substrate::{Clock, LogDevice, LogEntry, LogPosition, SharedPrimaryStore, StoreError};
+use strata_substrate::{
+    Clock, LogDevice, LogEntry, LogPosition, LogReplayBase, SharedPrimaryStore, StoreError,
+};
 
-use crate::repl::{LogRecord, ReplicaState};
-use crate::sst::{BaseSnapshot, SstStoreError, manifest::ManifestScope};
+use crate::repl::{LogRecord, ReplError, ReplicaState, replica::DocumentBoundary};
+use crate::sst::{
+    BaseSnapshot, SstStoreError,
+    manifest::{ManifestScope, ManifestSnapshot, ManifestStore},
+};
 
 use super::{
-    CommittedMutation, DocError, DocLogRecord, DocumentVersion, PointRead, StoredDocument,
-    state::DocumentState, validate::validate_encoded_key,
+    CommittedMutation, DocError, DocLogRecord, DocumentReplayContext, DocumentVersion, PointRead,
+    StoredDocument, state::DocumentState, validate::validate_encoded_key,
 };
 
 const MAX_SUFFIX_READS: usize = 4;
@@ -31,6 +37,7 @@ pub struct ReplicaDocumentView {
 
 #[derive(Default)]
 struct AppliedPrefix {
+    reset_count: u64,
     state: DocumentState,
     position: LogPosition,
     overlay_bytes: usize,
@@ -56,29 +63,57 @@ impl ReplicaDocumentView {
     /// Captures one key from the applied prefix, or scans the confirmed
     /// suffix when the overlay cannot fit the next record.
     /// Returns `None` before any confirmed prefix exists.
-    pub async fn capture(&self, key: &[u8]) -> Result<Option<PointRead>, DocError> {
+    pub async fn capture(
+        &self,
+        log: &impl LogDevice,
+        key: &[u8],
+    ) -> Result<Option<PointRead>, DocError> {
         validate_encoded_key(key)?;
-        {
-            let applied = self.applied();
-            if !applied.needs_suffix() {
-                return Ok((applied.position != LogPosition(0))
-                    .then(|| applied.state.capture(key, applied.position)));
-            }
+        let (read, suffix, reset_count) = {
+            let mut applied = self.applied();
+            log.with_replay_anchor(|anchor| {
+                if let Some(anchor) = anchor {
+                    applied.reset_to(anchor.reset_count);
+                }
+                (
+                    applied.state.capture(key, applied.position),
+                    applied.needs_suffix(),
+                    applied.reset_count,
+                )
+            })
+            .map_err(ReplError::from)?
+            .ok_or(ReplError::ReplayAnchorChanged)?
+        };
+        if !suffix {
+            return Ok((read.position() != LogPosition(0)).then_some(read));
         }
-        self.capture_from_suffix(key).await.map(Some)
+        self.capture_from_suffix(log, key, reset_count)
+            .await
+            .map(Some)
     }
 
-    async fn capture_from_suffix(&self, key: &[u8]) -> Result<PointRead, DocError> {
+    async fn capture_from_suffix(
+        &self,
+        log: &impl LogDevice,
+        key: &[u8],
+        reset_count: u64,
+    ) -> Result<PointRead, DocError> {
         let _permit = self
             .suffix_reads
             .try_acquire()
             .map_err(|_| DocError::ReplicaSuffixUnavailable)?;
-        let target = self.replica.document_commit_index().await;
-        let mut read = {
+        let boundary = self.replica.document_boundary(log).await?;
+        if boundary.reset_count != reset_count {
+            return Err(DocError::ReplicaSuffixUnavailable);
+        }
+        let target = boundary.committed;
+        let read = {
             let mut applied = self.applied();
-            let read = applied.state.capture(key, applied.position);
+            if applied.reset_count != reset_count {
+                return Err(DocError::ReplicaSuffixUnavailable);
+            }
             if !applied.needs_suffix() {
-                return Ok(read);
+                return Ok(applied.state.capture(key, applied.position));
             }
             if target < applied.position.max(applied.suffix_target) {
                 return Err(DocError::ReplicaSuffixUnavailable);
@@ -86,13 +121,28 @@ impl ReplicaDocumentView {
             // A partial fold can free overlay space before the worker catches
             // up. Keep scanning until it reaches the position reads could see.
             applied.suffix_target = target;
-            read
+            applied.state.capture(key, applied.position)
         };
+        let read = self.read_suffix(key, read, target, reset_count).await?;
+        let current = self.replica.document_boundary(log).await?;
+        if current.reset_count != reset_count || current.committed < target {
+            return Err(DocError::ReplicaSuffixUnavailable);
+        }
+        Ok(read)
+    }
+
+    async fn read_suffix(
+        &self,
+        key: &[u8],
+        mut read: PointRead,
+        target: LogPosition,
+        reset_count: u64,
+    ) -> Result<PointRead, DocError> {
         let mut cursor = read.position();
         while cursor < target {
             let page = self
                 .replica
-                .committed_document_page(cursor, Some(target))
+                .committed_document_page(cursor, Some(target), reset_count)
                 .await?;
             if page.is_empty() {
                 return Err(DocError::ReplicaSuffixUnavailable);
@@ -115,15 +165,26 @@ impl ReplicaDocumentView {
     pub async fn apply_page(&self, log: &impl LogDevice) -> Result<bool, DocError> {
         // Suffix reads still need the reconciled journal when overlay admission stops.
         self.replica.resync(log).await?;
+        let boundary = self.replica.document_boundary(log).await?;
         let start = {
-            let applied = self.applied();
+            let mut applied = self.applied();
+            if applied.reset_count > boundary.reset_count {
+                return Ok(false);
+            }
+            applied.reset_to(boundary.reset_count);
             if applied.overflowed {
                 return Ok(false);
             }
             applied.position
         };
-        let entries = self.replica.committed_document_page(start, None).await?;
+        let entries = self
+            .replica
+            .committed_document_page(start, None, boundary.reset_count)
+            .await?;
         let mut applied = self.applied();
+        if applied.reset_count != boundary.reset_count {
+            return Ok(false);
+        }
         let before = applied.position;
         for entry in entries {
             match applied.apply_entry(&entry) {
@@ -140,57 +201,176 @@ impl ReplicaDocumentView {
     /// Reconciles interrupted journal I/O before checking for a confirmed prefix.
     pub async fn has_committed_prefix(&self, log: &impl LogDevice) -> Result<bool, DocError> {
         self.replica.resync(log).await?;
-        Ok(self.replica.document_commit_index().await != LogPosition(0))
+        Ok(self.replica.document_boundary(log).await?.committed != LogPosition(0))
     }
 
     /// Pins a newer content-bound SST base covered by this replica's commit index.
-    /// Object reads and verification complete before updating the applied view.
-    pub async fn refresh_base<E: SharedPrimaryStore>(&self, env: &E) -> Result<bool, DocError> {
-        let committed = self.replica.document_commit_index().await;
-        if committed == LogPosition(0) {
+    /// Reclaimed journals also verify the immutable fold named by the local cut.
+    /// Object reads complete before the final check of the local replay and commit boundary.
+    pub async fn refresh_base<E: SharedPrimaryStore>(
+        &self,
+        log: &impl LogDevice,
+        env: &E,
+    ) -> Result<bool, DocError> {
+        self.replica.resync(log).await?;
+        let boundary = self.replica.document_boundary(log).await?;
+        if boundary.committed == LogPosition(0) {
             return Ok(false);
         }
-        let base = self.load_base(env).await?;
-        if !base.is_content_bound() || base.applied_position() > committed {
-            return Ok(false);
-        }
-        let previous = {
-            let applied = self.applied();
-            if base.manifest().is_none_or(|manifest| {
-                manifest.manifest_version.get() <= applied.state.base_version()
-            }) {
+        let (previous_version, previous) = {
+            let mut applied = self.applied();
+            if applied.reset_count > boundary.reset_count {
                 return Ok(false);
             }
+            applied.reset_to(boundary.reset_count);
             // Only verified snapshots enter the replica view.
-            applied.state.base_snapshot::<E::PrimaryStore>()
+            (
+                applied.state.base_version(),
+                applied.state.base_snapshot::<E::PrimaryStore>(),
+            )
         };
-        base.verify_tables(env.clock(), previous.as_deref()).await?;
+        let Some(base) = self
+            .load_base(env, &boundary, previous_version, previous.as_deref())
+            .await?
+        else {
+            return Ok(false);
+        };
         let covered = base.applied_position();
-        if covered > self.replica.document_commit_index().await {
-            return Ok(false);
+        let epoch = base
+            .manifest()
+            .and_then(|manifest| manifest.folded_replay)
+            .map(|replay| replay.applied_epoch);
+        let installed = self
+            .replica
+            .install_committed_document_base(log, &boundary, covered, epoch, || {
+                // Capture can hold the overlay mutex while acquiring the journal read guard.
+                let Some(mut applied) = self.try_applied() else {
+                    return false;
+                };
+                applied.reset_to(boundary.reset_count);
+                if !applied.state.advance_base(Arc::new(base)) {
+                    return false;
+                }
+                applied.overlay_bytes = applied.state.overlay_cost();
+                applied.overflowed = false;
+                applied.position = applied.position.max(covered);
+                true
+            })
+            .await?;
+        if !installed {
+            self.replica.resync(log).await?;
         }
-        let mut applied = self.applied();
-        if !applied.state.advance_base(Arc::new(base)) {
-            return Ok(false);
-        }
-        applied.overlay_bytes = applied.state.overlay_cost();
-        applied.overflowed = false;
-        applied.position = applied.position.max(covered);
-        Ok(true)
+        Ok(installed)
     }
 
     async fn load_base<E: SharedPrimaryStore>(
         &self,
         env: &E,
-    ) -> Result<BaseSnapshot<'static, E::PrimaryStore>, SstStoreError> {
-        tokio::select! {
-            biased;
-            () = env.clock().sleep(MANIFEST_READ_TIMEOUT) => {
-                Err(SstStoreError::Store(StoreError::Unavailable("replica SST manifest read timed out".into())))
+        boundary: &DocumentBoundary,
+        previous_version: u64,
+        previous: Option<&BaseSnapshot<'static, E::PrimaryStore>>,
+    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+        let reclaimed = boundary.base.as_ref().filter(|base| base.context.is_some());
+        let committed_cut = reclaimed.filter(|base| base.point.position <= boundary.committed);
+        let preferred = manifest_read(
+            env.clock(),
+            self.load_current_base(env, boundary.committed, reclaimed, previous_version),
+        )
+        .await;
+        let preferred = match preferred {
+            Ok(Some(base)) => match base.verify_tables(env.clock(), previous).await {
+                Ok(()) => return Ok(Some(base)),
+                Err(error) => Err(error.into()),
+            },
+            other => other,
+        };
+        // The local cut names an independent checkpoint. Give it a fresh
+        // deadline even if reading CURRENT used its entire budget.
+        if let Some(cut) = committed_cut {
+            let checkpoint =
+                manifest_read(env.clock(), self.load_cut_base(env, cut, previous_version)).await?;
+            if let Some(base) = checkpoint {
+                base.verify_tables(env.clock(), previous).await?;
+                return Ok(Some(base));
             }
-            base = BaseSnapshot::load_cached_with_readback(
-                env.shared_primary_store(), self.scope.clone(), env.shared_clock()
-            ) => base,
+        }
+        preferred
+    }
+
+    async fn load_current_base<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+        committed: LogPosition,
+        reclaimed: Option<&LogReplayBase>,
+        previous_version: u64,
+    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+        let manifests = ManifestStore::new(env, self.scope.clone())
+            .map_err(SstStoreError::from)?
+            .with_background_readback();
+        let Some(current) = manifests
+            .load_current()
+            .await
+            .map_err(SstStoreError::from)?
+        else {
+            return Ok(None);
+        };
+        if current.applied_position > committed {
+            return Ok(None);
+        }
+        let Some(manifest) = manifests
+            .read_visible(&current)
+            .await
+            .map_err(SstStoreError::from)?
+        else {
+            return Ok(None);
+        };
+        if manifest.manifest_version.get() <= previous_version || !manifest.is_content_bound() {
+            return Ok(None);
+        }
+        if let Some(replay) = reclaimed {
+            DocumentReplayContext::verify_coverage(
+                replay,
+                &self.scope,
+                (&manifest).into(),
+                env.primary_store(),
+            )
+            .await?;
+        }
+        Ok(Some(BaseSnapshot::pin_published(
+            env.shared_primary_store(),
+            self.scope.clone(),
+            env.shared_clock(),
+            ManifestSnapshot {
+                current,
+                manifest: Some(manifest),
+            },
+        )?))
+    }
+
+    async fn load_cut_base<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+        cut: &LogReplayBase,
+        previous_version: u64,
+    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+        let context = DocumentReplayContext::from_base(cut, &self.scope)?;
+        if context.checkpoint_version().get() <= previous_version {
+            return Ok(None);
+        }
+        let checkpoint = context.load_checkpoint(env.primary_store()).await?;
+        Ok(Some(BaseSnapshot::pin_checkpoint(
+            env.shared_primary_store(),
+            self.scope.clone(),
+            env.shared_clock(),
+            checkpoint,
+        )?))
+    }
+
+    fn try_applied(&self) -> Option<MutexGuard<'_, AppliedPrefix>> {
+        match self.applied.try_lock() {
+            Ok(applied) => Some(applied),
+            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
     }
 
@@ -199,7 +379,30 @@ impl ReplicaDocumentView {
     }
 }
 
+async fn manifest_read<T>(
+    clock: &impl Clock,
+    read: impl Future<Output = Result<T, DocError>>,
+) -> Result<T, DocError> {
+    tokio::select! {
+        biased;
+        () = clock.sleep(MANIFEST_READ_TIMEOUT) => {
+            Err(SstStoreError::Store(StoreError::Unavailable("replica SST manifest read timed out".into())).into())
+        }
+        result = read => result,
+    }
+}
+
 impl AppliedPrefix {
+    fn reset_to(&mut self, reset_count: u64) {
+        if self.reset_count != reset_count {
+            *self = Self {
+                reset_count,
+                ..Self::default()
+            };
+            self.state.enable_overlay();
+        }
+    }
+
     fn needs_suffix(&self) -> bool {
         self.overflowed || self.position < self.suffix_target
     }

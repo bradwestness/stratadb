@@ -264,6 +264,15 @@ pub struct LogReplayBase {
     pub context: Option<Bytes>,
 }
 
+/// A replay base paired with the identity of the live history it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogReplayAnchor {
+    /// Confirmed replay boundary and its context.
+    pub base: LogReplayBase,
+    /// Process-local counter advanced by every published reset, even at the same point.
+    pub reset_count: u64,
+}
+
 /// Confirmed journal entries and their replay boundary from the same view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogReplayView {

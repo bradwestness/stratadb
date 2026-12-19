@@ -192,6 +192,7 @@ async fn tail_reconciliation_checks_the_base_before_discarding_entries() {
         promise: watch::Sender::new(Epoch(1)),
         min_witness_point: LogPoint::default(),
         replay_base: original.base,
+        reset_count: 0,
         commit_index: LogPosition(20),
         entries: original
             .entries

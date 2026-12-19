@@ -23,17 +23,12 @@ async fn replica_refresh_reads_only_replacement_ssts_after_same_prefix_compactio
     let capture = owner.capture_fold().unwrap();
     let folded = capture.publish(&env).await.unwrap().unwrap();
     let (replica, follower) = copy_to_follower(owner.owner()).await;
-    confirm_commit(
-        &replica,
-        follower.log_device().unwrap(),
-        write.version.epoch,
-        write.version.position,
-    )
-    .await;
+    let log = follower.log_device().unwrap();
+    confirm_commit(&replica, log, write.version.epoch, write.version.position).await;
 
     let view = ReplicaDocumentView::new(scope.generation(), replica).unwrap();
     let before = env.store.sst_reads();
-    assert!(view.refresh_base(&env).await.unwrap());
+    assert!(view.refresh_base(log, &env).await.unwrap());
     assert_eq!(env.store.sst_reads() - before, 3);
 
     let manifests = ManifestStore::new(&env, scope.clone()).unwrap();
@@ -55,19 +50,19 @@ async fn replica_refresh_reads_only_replacement_ssts_after_same_prefix_compactio
     unchanged.content_sha256 = Some("0".repeat(64));
     replace_manifest(&env, &scope, changed).await;
     assert!(matches!(
-        view.refresh_base(&env).await,
+        view.refresh_base(log, &env).await,
         Err(DocError::BaseStore(SstStoreError::ContentMismatch(actual))) if actual == path
     ));
 
     replace_manifest(&env, &scope, replacement).await;
     let before = env.store.sst_reads();
-    assert!(view.refresh_base(&env).await.unwrap());
+    assert!(view.refresh_base(log, &env).await.unwrap());
     assert_eq!(env.store.sst_reads() - before, 1);
 
-    let removed = view.capture(&key("overlap")).await.unwrap().unwrap();
+    let removed = view.capture(log, &key("overlap")).await.unwrap().unwrap();
     assert_eq!(removed.position(), write.version.position);
     assert!(removed.resolve().await.unwrap().is_none());
-    let kept = view.capture(&key("unrelated")).await.unwrap().unwrap();
+    let kept = view.capture(log, &key("unrelated")).await.unwrap().unwrap();
     assert_eq!(
         kept.resolve().await.unwrap().unwrap().json.as_ref(),
         ORIGINAL
@@ -112,13 +107,13 @@ async fn replica_base_and_committed_suffix_match_full_journal_replay() {
     let log = follower.log_device().unwrap();
     let view = ReplicaDocumentView::new(scope.generation(), Arc::clone(&replica)).unwrap();
     let epoch = owner.owner().head().epoch;
-    assert!(!view.refresh_base(&env).await.unwrap());
+    assert!(!view.refresh_base(log, &env).await.unwrap());
     assert!(!view.apply_page(log).await.unwrap());
-    assert!(view.capture(&updated_key).await.unwrap().is_none());
+    assert!(view.capture(log, &updated_key).await.unwrap().is_none());
 
     confirm_commit(&replica, log, epoch, folded_at).await;
-    assert!(view.refresh_base(&env).await.unwrap());
-    let before = view.capture(&updated_key).await.unwrap().unwrap();
+    assert!(view.refresh_base(log, &env).await.unwrap());
+    let before = view.capture(log, &updated_key).await.unwrap().unwrap();
     assert_eq!(before.position(), folded_at);
     assert_eq!(
         before.resolve().await.unwrap().unwrap().json.as_ref(),
@@ -133,7 +128,7 @@ async fn replica_base_and_committed_suffix_match_full_journal_replay() {
             .await
             .unwrap();
     for key in [live_key, removed_key, updated_key, key("missing")] {
-        let local = view.capture(&key).await.unwrap().unwrap();
+        let local = view.capture(log, &key).await.unwrap().unwrap();
         let journal = replay.capture_eventual(&key).unwrap();
         assert_eq!(local.position(), journal.position());
         assert_eq!(
@@ -156,17 +151,12 @@ async fn owner_recovery_retries_while_a_follower_verifies_the_same_table() {
         .unwrap()
         .unwrap();
     let (replica, follower) = copy_to_follower(owner.owner()).await;
-    confirm_commit(
-        &replica,
-        follower.log_device().unwrap(),
-        write.version.epoch,
-        write.version.position,
-    )
-    .await;
+    let log = follower.log_device().unwrap();
+    confirm_commit(&replica, log, write.version.epoch, write.version.position).await;
 
     let view = ReplicaDocumentView::new(scope.generation(), replica).unwrap();
     env.store.pause(Pause::HoldTableReadback);
-    let refresh = view.refresh_base(&env);
+    let refresh = view.refresh_base(log, &env);
     tokio::pin!(refresh);
     tokio::select! {
         biased;
@@ -243,8 +233,8 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
     let view = ReplicaDocumentView::new(scope.generation(), Arc::clone(&replica)).unwrap();
     let version = write.version;
     confirm_commit(&replica, log, version.epoch, version.position).await;
-    assert!(view.refresh_base(&env).await.unwrap());
-    assert!(!view.refresh_base(&env).await.unwrap());
+    assert!(view.refresh_base(log, &env).await.unwrap());
+    assert!(!view.refresh_base(log, &env).await.unwrap());
     while view.apply_page(log).await.unwrap() {}
     assert!(version.position > fold.current.applied_position);
     for (key, expected) in [
@@ -253,7 +243,7 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
         (removed, None),
         (key("missing"), None),
     ] {
-        let read = view.capture(&key).await.unwrap().unwrap();
+        let read = view.capture(log, &key).await.unwrap().unwrap();
         assert_eq!(read.position(), version.position);
         let row = read.resolve().await.unwrap();
         assert_eq!(row.as_ref().map(|doc| doc.json.as_ref()), expected);
@@ -271,7 +261,7 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
     };
     cancel_after_durable_append(&replica, &gate, interrupted.clone()).await;
     assert!(matches!(
-        view.capture(&updated).await,
+        view.capture(log, &updated).await,
         Err(DocError::ReplicaSuffixUnavailable)
     ));
     // The worker must reconcile even when the overlay cannot admit another record.
@@ -290,7 +280,7 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
             LogPosition(interrupted.position.0 + 1)
         ]
     );
-    let read = view.capture(&updated).await.unwrap().unwrap();
+    let read = view.capture(log, &updated).await.unwrap().unwrap();
     assert_eq!(read.position(), version.position);
     assert_eq!(
         read.resolve().await.unwrap().unwrap().json.as_ref(),
@@ -298,8 +288,8 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
     );
 
     partial_fold.publish(&env).await.unwrap().unwrap();
-    assert!(view.refresh_base(&env).await.unwrap());
-    let read = view.capture(&updated).await.unwrap().unwrap();
+    assert!(view.refresh_base(log, &env).await.unwrap());
+    let read = view.capture(log, &updated).await.unwrap().unwrap();
     assert_eq!(read.position(), version.position);
     assert_eq!(
         read.resolve().await.unwrap().unwrap().json.as_ref(),

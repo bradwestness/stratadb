@@ -18,7 +18,8 @@ use std::thread::{self, JoinHandle};
 
 use strata_substrate::{
     DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, LogReplayBase, LogReplayPage, LogReplayView, ReplicaMeta,
+    LogRecoveryCheckpoint, LogReplayAnchor, LogReplayBase, LogReplayPage, LogReplayView,
+    ReplicaMeta,
 };
 use tokio::sync::{Semaphore, oneshot};
 
@@ -226,6 +227,7 @@ impl PartitionJournal {
             AttachedPartition {
                 state,
                 attachments: 1,
+                reset_count: 0,
             },
         );
         let queue = Arc::new(WriteQueue::new());
@@ -325,6 +327,33 @@ impl LogDevice for PartitionJournal {
         max: usize,
     ) -> impl Future<Output = Result<LogReplayView, LogError>> + Send {
         ready(self.confirmed_replay_view(from, max))
+    }
+
+    fn with_replay_anchor<T>(
+        &self,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> T,
+    ) -> Result<Option<T>, LogError> {
+        let published = self
+            .runtime
+            .published
+            .read()
+            .map_err(|_| state::poisoned())?;
+        let id = self.partition_id();
+        published.check_healthy()?;
+        let partition = published
+            .partitions
+            .get(&id)
+            .ok_or_else(|| state::missing_partition(id))?;
+        if published.changing_replay.contains(&id) {
+            return Ok(None);
+        }
+        Ok(Some(inspect(Some(LogReplayAnchor {
+            base: LogReplayBase {
+                point: partition.state.base,
+                context: partition.state.replay_context.clone(),
+            },
+            reset_count: partition.reset_count,
+        }))))
     }
 
     fn trim_before(

@@ -90,12 +90,12 @@ async fn follow_replica(ctx: &ServerContext, view: &ReplicaDocumentView, log: &i
     tokio::select! {
         biased;
         () = ctx.env.clock().sleep(INITIAL_BASE_BUDGET) => {}
-        () = refresh_base(ctx, view) => {}
+        () = refresh_base(ctx, view, log) => {}
     }
     tokio::select! {
         biased;
         () = apply(ctx, view, log) => {}
-        () = refresh_bases(ctx, view) => {}
+        () = refresh_bases(ctx, view, log) => {}
     }
 }
 
@@ -116,15 +116,15 @@ async fn apply(ctx: &ServerContext, view: &ReplicaDocumentView, log: &impl LogDe
     }
 }
 
-async fn refresh_bases(ctx: &ServerContext, view: &ReplicaDocumentView) {
+async fn refresh_bases(ctx: &ServerContext, view: &ReplicaDocumentView, log: &impl LogDevice) {
     loop {
         ctx.env.clock().sleep(BASE_REFRESH_INTERVAL).await;
-        refresh_base(ctx, view).await;
+        refresh_base(ctx, view, log).await;
     }
 }
 
-async fn refresh_base(ctx: &ServerContext, view: &ReplicaDocumentView) {
-    if let Err(error) = view.refresh_base(ctx.env.as_ref()).await {
+async fn refresh_base(ctx: &ServerContext, view: &ReplicaDocumentView, log: &impl LogDevice) {
+    if let Err(error) = view.refresh_base(log, ctx.env.as_ref()).await {
         tracing::warn!(%error, partition = %ctx.partition_id, "replica SST refresh will retry");
     }
 }

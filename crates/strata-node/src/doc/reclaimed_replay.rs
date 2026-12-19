@@ -4,17 +4,19 @@ use std::num::NonZeroU64;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_substrate::{
-    Env, Epoch, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
+    Env, Epoch, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES, ObjectStore,
 };
 use thiserror::Error;
 
 use crate::repl::{LogRecord, PartitionOwner, ReplError};
 use crate::sst::{
     SstStoreError,
-    manifest::{ManifestPrefix, ManifestScope, ManifestSnapshot, read_manifest_checkpoint},
+    manifest::{
+        ManifestPrefix, ManifestScope, ManifestSnapshot, SstManifest, read_manifest_checkpoint,
+    },
 };
 
-use super::base_recovery::RecoveredFold;
+use super::base_recovery::{RecoveredFold, scope};
 use super::idempotency::idempotency_cutoff;
 use super::{DocError, DocLogRecord};
 
@@ -193,23 +195,38 @@ impl DocumentReplayContext {
         owner: &PartitionOwner,
         env: &E,
     ) -> Result<Self, DocError> {
+        let context =
+            Self::verify_coverage(&base, &scope(owner)?, fold, env.primary_store()).await?;
+        context.verify_expiration(owner, env).await?;
+        Ok(context)
+    }
+
+    pub(super) async fn verify_coverage(
+        base: &LogReplayBase,
+        scope: &ManifestScope,
+        fold: RecoveredFold,
+        store: &impl ObjectStore,
+    ) -> Result<Self, DocError> {
+        let context = Self::from_base(base, scope)?;
+        context.verify_folded_coverage(fold.prefix)?;
+        context.verify_checkpoint(fold, store).await?;
+        Ok(context)
+    }
+
+    pub(super) fn from_base(
+        base: &LogReplayBase,
+        scope: &ManifestScope,
+    ) -> Result<Self, ReclaimedReplayError> {
         let bytes = base
             .context
+            .as_deref()
             .ok_or(ReclaimedReplayError::MissingContext(base.point))?;
-        let context = Self::decode(&bytes)?;
-        let head = owner.head();
-        if context.base != base.point
-            || context.scope.generation().get() != head.generation
-            || context.scope.partition_id() != head.partition_id
-        {
+        let context = Self::decode(bytes)?;
+        if context.base != base.point || &context.scope != scope {
             return Err(ReclaimedReplayError::Invalid(
                 "context does not match the recovered partition and cut",
-            )
-            .into());
+            ));
         }
-        context.verify_folded_coverage(fold.prefix)?;
-        context.verify_checkpoint(fold, env).await?;
-        context.verify_expiration(owner, env).await?;
         Ok(context)
     }
 
@@ -240,10 +257,10 @@ impl DocumentReplayContext {
         Ok(())
     }
 
-    async fn verify_checkpoint<E: Env>(
+    async fn verify_checkpoint(
         &self,
         fold: RecoveredFold,
-        env: &E,
+        store: &impl ObjectStore,
     ) -> Result<(), DocError> {
         let at_cut = fold.prefix.applied_position == self.base.position;
         if at_cut {
@@ -253,18 +270,28 @@ impl DocumentReplayContext {
         if checkpoint.version > fold.version || (!at_cut && checkpoint.version == fold.version) {
             return Err(ReclaimedReplayError::BaseCoverage(self.base).into());
         }
-        let manifest = read_manifest_checkpoint(
-            env.primary_store(),
-            &self.scope,
-            checkpoint.version,
-            checkpoint.checksum,
-        )
-        .await
-        .map_err(SstStoreError::from)?;
+        self.load_checkpoint(store).await?;
+        Ok(())
+    }
+
+    pub(super) const fn checkpoint_version(&self) -> NonZeroU64 {
+        self.checkpoint.version
+    }
+
+    pub(super) async fn load_checkpoint(
+        &self,
+        store: &impl ObjectStore,
+    ) -> Result<SstManifest, DocError> {
+        let checkpoint = self.checkpoint;
+        let manifest =
+            read_manifest_checkpoint(store, &self.scope, checkpoint.version, checkpoint.checksum)
+                .await
+                .map_err(SstStoreError::from)?;
         if !manifest.is_content_bound() {
             return Err(ReclaimedReplayError::BaseCoverage(self.base).into());
         }
-        Ok(self.verify_exact_cut(manifest.prefix())?)
+        self.verify_exact_cut(manifest.prefix())?;
+        Ok(manifest)
     }
 
     async fn verify_expiration<E: Env>(

@@ -60,25 +60,7 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
         scope: ManifestScope,
         clock: Arc<impl Clock + 'static>,
     ) -> Result<Self, SstStoreError> {
-        Self::load_from(
-            Self::cached_source(store, clock)?,
-            scope,
-            MetadataIo::Direct,
-        )
-        .await
-    }
-
-    pub(crate) async fn load_cached_with_readback(
-        store: Arc<S>,
-        scope: ManifestScope,
-        clock: Arc<impl Clock + 'static>,
-    ) -> Result<Self, SstStoreError> {
-        Self::load_from(
-            Self::cached_source(store, clock)?,
-            scope,
-            MetadataIo::Background,
-        )
-        .await
+        Self::load_from(Self::cached_source(store, clock)?, scope).await
     }
 
     pub(crate) fn pin_published(
@@ -92,6 +74,20 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
             scope,
             Some(published),
         ))
+    }
+
+    pub(crate) fn pin_checkpoint(
+        store: Arc<S>,
+        scope: ManifestScope,
+        clock: Arc<impl Clock + 'static>,
+        manifest: SstManifest,
+    ) -> Result<Self, SstStoreError> {
+        Ok(Self {
+            source: Self::cached_source(store, clock)?,
+            scope,
+            pointer_epoch: None,
+            manifest: Some(manifest),
+        })
     }
 
     fn cached_source(
@@ -113,21 +109,20 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         env: &'a E,
         scope: ManifestScope,
     ) -> Result<Self, SstStoreError> {
-        Self::load_from(
-            SnapshotSource::Fresh(env.primary_store()),
-            scope,
-            MetadataIo::Direct,
-        )
-        .await
+        Self::load_from(SnapshotSource::Fresh(env.primary_store()), scope).await
     }
 
     async fn load_from(
         source: SnapshotSource<'a, S>,
         scope: ManifestScope,
-        metadata: MetadataIo,
     ) -> Result<Self, SstStoreError> {
-        let pinned =
-            load_snapshot(source.store(), &scope, &scope.current_path()?, metadata).await?;
+        let pinned = load_snapshot(
+            source.store(),
+            &scope,
+            &scope.current_path()?,
+            MetadataIo::Direct,
+        )
+        .await?;
         Ok(Self::from_snapshot(source, scope, pinned))
     }
 
@@ -158,12 +153,6 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
 
     pub(crate) fn manifest(&self) -> Option<&SstManifest> {
         self.manifest.as_ref()
-    }
-
-    pub(crate) fn is_content_bound(&self) -> bool {
-        self.manifest
-            .as_ref()
-            .is_some_and(SstManifest::is_content_bound)
     }
 
     fn table_reader(&self) -> TableReader<'_, S> {

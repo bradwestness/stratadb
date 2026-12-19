@@ -123,6 +123,7 @@ impl PartitionWriter {
                 AttachedPartition {
                     state,
                     attachments: 1,
+                    reset_count: 0,
                 },
             );
         Ok(())
@@ -147,11 +148,7 @@ impl PartitionWriter {
                 return;
             }
         };
-        let append = self.journal.append(&staged.records);
-        if let Err(error) = &append {
-            self.publish_journal_fault(error);
-        }
-        let commit = append.and_then(|()| self.apply_group(&group, &staged.outcomes));
+        let commit = self.commit_group(&group, &staged);
         for (request, outcome) in group.into_iter().zip(staged.outcomes) {
             let result = match (outcome, &commit) {
                 (Err(StageError::Independent(error)), _)
@@ -161,6 +158,42 @@ impl PartitionWriter {
             };
             let _ = request.reply.send(result);
         }
+    }
+
+    fn commit_group(&mut self, group: &[Request], staged: &StagedGroup) -> Result<(), LogError> {
+        let mut resets = staged
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                SegmentRecord::Control(control) if control.kind == ControlKind::Reset => {
+                    Some(control.partition_id)
+                }
+                _ => None,
+            })
+            .peekable();
+        let resets_history = resets.peek().is_some();
+        if resets_history {
+            self.mark_replay_changes(resets)?;
+        }
+        let append = self.journal.append(&staged.records);
+        if let Err(error) = &append {
+            self.publish_journal_fault(error);
+        }
+        let result = append.and_then(|()| self.apply_group(group, &staged.outcomes));
+        if resets_history {
+            self.mark_replay_changes(std::iter::empty())?;
+        }
+        result
+    }
+
+    pub(super) fn mark_replay_changes(
+        &self,
+        slots: impl IntoIterator<Item = u64>,
+    ) -> Result<(), LogError> {
+        let mut published = self.published.write().map_err(|_| poisoned())?;
+        published.changing_replay.clear();
+        published.changing_replay.extend(slots);
+        Ok(())
     }
 
     fn stage_group(&self, group: &[Request]) -> Result<StagedGroup, LogError> {
@@ -268,7 +301,16 @@ fn apply_confirmed(
     for (request, outcome) in group.iter().zip(outcomes) {
         if matches!(outcome, Ok(true)) {
             let (id, op) = write_operation(&request.op)?;
-            published.partition_mut(id)?.apply_op(op)?;
+            let partition = published
+                .partitions
+                .get_mut(&id)
+                .ok_or_else(|| super::state::missing_partition(id))?;
+            partition.state.apply_op(op)?;
+            if matches!(op, JournalOp::Reset(_)) {
+                partition.reset_count = partition.reset_count.checked_add(1).ok_or_else(|| {
+                    LogError::Io("shared partition reset counter exhausted".into())
+                })?;
+            }
         }
     }
     Ok(())

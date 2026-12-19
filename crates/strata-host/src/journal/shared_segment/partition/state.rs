@@ -1,6 +1,6 @@
 //! Publishes confirmed partition state and stages updates against its log tail.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use strata_substrate::{Epoch, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint};
 
@@ -14,12 +14,14 @@ use super::super::{JournalEntry, SegmentRecord};
 pub(super) struct PublishedPartitions {
     pub(super) partitions: BTreeMap<u64, AttachedPartition>,
     pub(super) writing_meta: Option<u64>,
+    pub(super) changing_replay: BTreeSet<u64>,
     pub(super) fault: Option<String>,
 }
 
 pub(super) struct AttachedPartition {
     pub(super) state: JournalState,
     pub(super) attachments: usize,
+    pub(super) reset_count: u64,
 }
 
 impl PublishedPartitions {

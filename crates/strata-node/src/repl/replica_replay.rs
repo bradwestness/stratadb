@@ -6,13 +6,62 @@ mod tests;
 use std::collections::BTreeMap;
 
 use strata_substrate::{
-    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
+    MAX_LOG_REPLAY_CONTEXT_BYTES,
 };
 
 use super::error::ReplError;
 use super::replica_log::{JournalResync, ReplicaInner};
 
 const PAGE_SIZE: usize = 1024;
+
+pub(super) fn confirmed_anchor(log: &impl LogDevice) -> Result<Option<LogReplayAnchor>, ReplError> {
+    log.with_replay_anchor(std::convert::identity)?
+        .ok_or(ReplError::ReplayAnchorChanged)
+}
+
+pub(super) async fn reconcile_replay_anchor(
+    log: &impl LogDevice,
+    replica: &mut ReplicaInner,
+) -> Result<(), ReplError> {
+    let Some(anchor) = confirmed_anchor(log)? else {
+        return Ok(());
+    };
+    if replica.matches_replay_anchor(&anchor) {
+        return Ok(());
+    }
+    if replica.reset_count != anchor.reset_count {
+        // A reset can reuse the point and epoch. None of the old suffix or
+        // commit evidence speaks for the new history.
+        replica.commit_index = LogPosition(0);
+        replica.entries.clear();
+    } else if !replica.needs_resync()
+        && replica.point_at(anchor.base.point.position) == Some(anchor.base.point)
+    {
+        // A live cut preserves the retained suffix and existing commit evidence.
+        replica.entries = successor(anchor.base.point.position)
+            .map_or_else(BTreeMap::new, |from| replica.entries.split_off(&from));
+        replica.replay_base = Some(anchor.base);
+        return Ok(());
+    }
+    super::replica_log::sync_meta_inner(log, replica).await?;
+    let recovered = RecoveredReplicaLog::open(log, replica.promised_epoch()).await?;
+    require_same_base(Some(&anchor.base), recovered.base.as_ref())?;
+    if confirmed_anchor(log)?.as_ref() != Some(&anchor) {
+        return Err(ReplError::ReplayAnchorChanged);
+    }
+    replica.replay_base = recovered.base;
+    replica.entries = recovered.entries;
+    replica.reset_count = anchor.reset_count;
+    replica.resync = JournalResync::Clean;
+    Ok(())
+}
+
+impl ReplicaInner {
+    pub(super) fn matches_replay_anchor(&self, anchor: &LogReplayAnchor) -> bool {
+        self.reset_count == anchor.reset_count && self.replay_base.as_ref() == Some(&anchor.base)
+    }
+}
 
 pub(super) struct RecoveredReplicaLog {
     pub(super) base: Option<LogReplayBase>,

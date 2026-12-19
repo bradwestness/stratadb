@@ -127,20 +127,17 @@ async fn a_legacy_manifest_cannot_prune_an_unverified_table() {
 }
 
 #[tokio::test]
-async fn snapshot_reads_both_metadata_objects_through_bounded_readback() {
+async fn pointer_and_visible_manifest_use_bounded_readback() {
     let (env, scope, head) = fixture().await;
     let store = TestManifestStore::new(&env, scope.clone()).unwrap();
     publish_base(&env, &store, &scope, &head).await;
     let reads = &env.primary_store().metadata_readbacks;
     let before = reads.load(Ordering::Acquire);
-    let snapshot = BaseSnapshot::load_cached_with_readback(
-        Arc::clone(&env.objects),
-        scope,
-        Arc::clone(&env.clock),
-    )
-    .await
-    .unwrap();
-    assert_eq!(snapshot.applied_position(), LogPosition(10));
+    let store = store.with_background_readback();
+    let current = store.load_current().await.unwrap().unwrap();
+    assert_eq!(reads.load(Ordering::Acquire), before + 1);
+    let manifest = store.read_visible(&current).await.unwrap().unwrap();
+    assert_eq!(manifest.applied_position, LogPosition(10));
     assert_eq!(reads.load(Ordering::Acquire), before + 2);
 }
 

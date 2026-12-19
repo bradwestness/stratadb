@@ -49,6 +49,11 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         })
     }
 
+    pub(crate) fn with_background_readback(mut self) -> Self {
+        self.io_mode = MetadataIo::Background;
+        self
+    }
+
     pub async fn load(&self) -> Result<Option<ManifestSnapshot>, ManifestError> {
         io::load_snapshot(
             self.env.primary_store(),
@@ -117,7 +122,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         .await
     }
 
-    async fn read_visible(
+    pub(crate) async fn read_visible(
         &self,
         current: &CurrentManifest,
     ) -> Result<Option<SstManifest>, ManifestError> {

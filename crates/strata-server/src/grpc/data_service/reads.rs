@@ -47,7 +47,11 @@ pub(super) async fn capture_eventual(ctx: &ServerContext, key: &[u8]) -> Result<
         .replica_documents
         .as_ref()
         .ok_or_else(|| Status::unavailable("full-profile read view is unavailable"))?;
-    view.capture(key)
+    let log = ctx
+        .env
+        .log_device()
+        .ok_or_else(|| Status::unavailable("replica journal is unavailable"))?;
+    view.capture(log, key)
         .await
         .map_err(|err| map_doc_error(&err))?
         .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))

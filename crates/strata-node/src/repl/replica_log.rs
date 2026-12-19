@@ -10,7 +10,7 @@ use strata_substrate::{
 };
 
 use super::error::ReplError;
-use super::replica_replay::reconcile_tail;
+use super::replica_replay::{reconcile_replay_anchor, reconcile_tail};
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
     estimated_entry_wire_bytes,
@@ -20,6 +20,7 @@ pub(crate) struct ReplicaInner {
     pub promise: watch::Sender<Epoch>,
     pub min_witness_point: LogPoint,
     pub replay_base: Option<LogReplayBase>,
+    pub reset_count: u64,
     pub commit_index: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
     pub resync: JournalResync,
@@ -259,11 +260,14 @@ pub(crate) async fn resync_from_log_inner<L: LogDevice>(
     log: &L,
     guard: &mut ReplicaInner,
 ) -> Result<(), ReplError> {
+    if guard.needs_resync() {
+        // Serialize behind any queued append or metadata write from the cancelled operation.
+        log.append(None, &[]).await?;
+    }
+    reconcile_replay_anchor(log, guard).await?;
     if !guard.needs_resync() {
         return Ok(());
     }
-    // Serialize behind any queued append or metadata write from the cancelled operation.
-    log.append(None, &[]).await?;
     if let JournalResync::Tail(from) = guard.resync {
         reconcile_tail(log, guard, from).await?;
         guard.resync = JournalResync::Metadata;
@@ -380,16 +384,24 @@ pub(crate) async fn handle_heartbeat_inner<L: LogDevice>(
             });
         }
     };
-    if commit_point.position.0 > 0 && guard.point_at(commit_point.position) == Some(commit_point) {
-        let capped = commit_point.position.min(guard.last_point().position);
-        if capped > guard.commit_index {
-            guard.commit_index = capped;
+    log.with_replay_anchor(|anchor| {
+        if anchor
+            .as_ref()
+            .is_some_and(|anchor| !guard.matches_replay_anchor(anchor))
+        {
+            return Err(ReplError::ReplayAnchorChanged);
         }
-    }
-    Ok(HeartbeatOutcome::Ack {
-        promised_epoch,
-        durable_position: guard.last_point().position,
-    })
+        if commit_point.position.0 > 0
+            && guard.point_at(commit_point.position) == Some(commit_point)
+        {
+            guard.commit_index = guard.commit_index.max(commit_point.position);
+        }
+        Ok(HeartbeatOutcome::Ack {
+            promised_epoch,
+            durable_position: guard.last_point().position,
+        })
+    })?
+    .ok_or(ReplError::ReplayAnchorChanged)?
 }
 
 pub(crate) async fn read_committed_slice_inner<L: LogDevice>(

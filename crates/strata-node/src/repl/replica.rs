@@ -18,7 +18,7 @@ use super::replica_log::{
     JournalResync, ReplicaInner, apply_append_entries, ensure_promised_epoch,
     handle_heartbeat_inner, read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
-use super::replica_replay::RecoveredReplicaLog;
+use super::replica_replay::{RecoveredReplicaLog, confirmed_anchor};
 use super::rpc::{
     AppendRequest, AppendResponse, CommittedLogSlice, HeartbeatOutcome, LogRecord,
     ReadIndexRequest, ReadIndexResponse, validate_append_request,
@@ -29,6 +29,7 @@ pub(super) mod archive_slice;
 mod commit_proof;
 pub(crate) use commit_proof::CommitInstall;
 mod document_page;
+pub(crate) use document_page::DocumentBoundary;
 mod epoch_barrier;
 mod probe_reply;
 mod promise;
@@ -50,9 +51,14 @@ impl ReplicaState {
     ) -> Result<Self, ReplError> {
         let partition_id = partition_id.into();
         validate_segment_id(&partition_id)?;
+        let anchor = confirmed_anchor(log)?;
         let meta = log.load_meta().await?.unwrap_or_default();
 
         let recovered = RecoveredReplicaLog::open(log, meta.promised_epoch).await?;
+        if confirmed_anchor(log)? != anchor {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        let reset_count = anchor.map_or(0, |anchor| anchor.reset_count);
 
         let promise = watch::Sender::new(meta.promised_epoch);
         Ok(Self {
@@ -61,6 +67,7 @@ impl ReplicaState {
                 promise: promise.clone(),
                 min_witness_point: meta.min_witness_point,
                 replay_base: recovered.base,
+                reset_count,
                 commit_index: LogPosition(0),
                 entries: recovered.entries,
                 resync: JournalResync::Clean,
