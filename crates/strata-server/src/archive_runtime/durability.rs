@@ -1,15 +1,13 @@
 //! Post-commit acknowledgement from the live archive uploader.
 
 use std::collections::VecDeque;
-use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::time::Duration;
 
 use strata_node::TierProfile;
 use strata_node::archive::UploadAdmission;
 use strata_node::coord::PartitionHead;
 use strata_node::doc::DocumentVersion;
-use strata_substrate::{LogPoint, LogPosition};
+use strata_substrate::LogPosition;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 use tonic::Status;
@@ -18,7 +16,12 @@ use crate::grpc::status::{archive_backpressure, archive_timeout, degraded_archiv
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use super::resume;
-use super::slot::{SlotStream, VerifiedSlot};
+use super::slot::VerifiedSlot;
+
+mod reporter;
+
+pub(super) use reporter::PendingCoverage;
+pub(crate) use reporter::Reporter;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) const DEGRADED_WAIT_LIMIT: Duration = Duration::from_secs(2);
@@ -200,7 +203,7 @@ impl ArchiveDurability {
     }
 
     pub(crate) fn reporter(&self) -> Reporter {
-        Reporter(self.coverage.clone())
+        Reporter::new(self.coverage.clone())
     }
 
     #[cfg(test)]
@@ -210,6 +213,10 @@ impl ArchiveDurability {
         version: DocumentVersion,
     ) -> Result<(), Status> {
         self.wait_from(ctx, version, Instant::now(), false).await
+    }
+
+    pub(super) fn stage_reporter(&self) -> (Reporter, PendingCoverage) {
+        Reporter::stage(self.coverage.clone())
     }
 
     pub(crate) async fn wait_from(
@@ -302,63 +309,16 @@ pub(crate) async fn confirm_within<T>(
     }
 }
 
-/// Publishes only receipts for the live uploader, keeping the startup hint separate.
-pub(crate) struct Reporter(watch::Sender<Coverage>);
-
-impl Reporter {
-    pub(super) fn start(&self, resumed: resume::ResumePlan, uploader: UploadAdmission) {
-        self.0.send_modify(|state| {
-            state.caught_up(resumed.point().position);
-            state.resumed = Some(resumed);
-            state.uploader = Some(uploader);
-        });
-    }
-
-    pub(super) fn land(
-        &self,
-        stream: &Arc<SlotStream>,
-        sequence: NonZeroU64,
-        after: LogPoint,
-        position: LogPosition,
-    ) {
-        self.0.send_modify(|state| {
-            state.caught_up(position);
-            // A successor can upload entries again when the prior epoch never published them.
-            state.rewind_live(after.position);
-            if let Some(last) = state
-                .live
-                .back_mut()
-                .filter(|last| last.sequence == sequence)
-            {
-                last.through = position;
-                return;
-            }
-            if state.live.len() == MAX_LIVE_SLOTS {
-                state.live.pop_front();
-            }
-            state.live.push_back(VerifiedSlot {
-                stream: Arc::clone(stream),
-                sequence,
-                after,
-                through: position,
-            });
-        });
-    }
-}
-
-impl Drop for Reporter {
-    fn drop(&mut self) {
-        self.0.send_modify(|state| state.stopped = true);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
     use futures::poll;
-    use strata_substrate::Epoch;
+    use strata_substrate::{Epoch, LogPoint};
     use tonic::Code;
 
-    use super::super::tests::test_context;
+    use super::super::{slot::SlotStream, tests::test_context};
     use super::*;
 
     const TARGET: DocumentVersion = DocumentVersion {
@@ -433,6 +393,42 @@ mod tests {
         assert!(!ctx.archive_durability.accepts_degraded_writes());
         reporter.land(&stream, NonZeroU64::new(2).unwrap(), first, newer);
         assert!(ctx.archive_durability.accepts_degraded_writes());
+    }
+
+    #[tokio::test]
+    async fn staged_receipts_clear_pending_commits_only_on_successful_attachment() {
+        use strata_node::archive::ArchiveIncarnation;
+        use strata_node::coord::RetentionClass;
+
+        let ctx = test_context();
+        let (reporter, pending) = ctx.archive_durability.stage_reporter();
+        ctx.archive_durability
+            .record_degraded_commit(TARGET.position, Instant::now());
+        let stream = Arc::new(SlotStream {
+            generation: 1,
+            retention_class: RetentionClass::Standard,
+            incarnation: ArchiveIncarnation {
+                node_id: ctx.node_id.clone(),
+                node_epoch: 1,
+            },
+        });
+        reporter.land(
+            &stream,
+            NonZeroU64::MIN,
+            LogPoint::default(),
+            TARGET.position,
+        );
+        assert!(
+            pending
+                .publish(|| anyhow::bail!("attachment failed"))
+                .is_err()
+        );
+        assert!(!ctx.archive_durability.accepts_degraded_writes());
+        assert!(!ctx.archive_durability.has_slot(TARGET.position));
+
+        pending.publish(|| Ok(())).unwrap();
+        assert!(ctx.archive_durability.accepts_degraded_writes());
+        assert!(ctx.archive_durability.has_slot(TARGET.position));
     }
 
     #[tokio::test]

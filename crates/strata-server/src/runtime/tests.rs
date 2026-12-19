@@ -52,7 +52,7 @@ async fn occupied_bootstrap_slot_prevents_first_a5_activation() {
         .unwrap()
         .map(|policy| policy.streams().clone());
     let replica = Arc::clone(ctx.replica.as_ref().unwrap());
-    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();
@@ -96,7 +96,7 @@ async fn timed_out_startup_uses_the_same_queue_and_barrier() {
     let takeover = TakeoverPolicy::configured(&cfg).unwrap().unwrap();
     ctx.staged_a5 = Some(takeover.streams().clone());
     // Hold the worker until the activation's queued barrier has exceeded its deadline.
-    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();
@@ -149,7 +149,7 @@ async fn staged_restart_retries_transient_head_reads_without_rescanning_legacy_a
     let takeover = TakeoverPolicy::configured(&cfg).unwrap().unwrap();
     ctx.staged_a5 = Some(takeover.streams().clone());
     let (head, token) = load_head(ctx.env.primary_store(), "p0").await.unwrap();
-    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();
@@ -264,7 +264,7 @@ async fn permanent_staged_startup_failure_stops_liveness() {
     let (mut ctx, head, token) = startup_context(&cfg, 1).await;
     let takeover = TakeoverPolicy::configured(&cfg).unwrap().unwrap();
     ctx.staged_a5 = Some(takeover.streams().clone());
-    let _archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let _archive = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();

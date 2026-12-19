@@ -22,7 +22,7 @@ pub(super) async fn staged_context(
     ctx.staged_a5 = TakeoverPolicy::configured(&cfg)
         .unwrap()
         .map(|policy| policy.streams().clone());
-    let uploader = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let uploader = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();
@@ -63,7 +63,7 @@ async fn pending_shared_shrink_opens_a_staged_worker_for_quorum_recovery() {
             .await
     );
     assert!(
-        archive_runtime::prepare_bootstrap(&mut ctx, Some(&pending))
+        archive_runtime::prepare_bootstrap(&mut ctx, Some(&pending), None)
             .await
             .unwrap()
             .is_some()

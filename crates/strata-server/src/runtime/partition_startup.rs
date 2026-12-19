@@ -8,7 +8,7 @@ use rand::RngCore;
 use strata_node::coord::{CoordError, PartitionHead, create_head, load_head};
 use strata_node::doc::ReclaimedJournalStartup;
 use strata_node::repl::ReplicaState;
-use strata_substrate::{Env, VersionToken};
+use strata_substrate::{Env, LogReplayAnchor, VersionToken};
 
 use crate::config::NetworkConfig;
 use crate::env::ServerEnv;
@@ -16,6 +16,7 @@ use crate::env::ServerEnv;
 pub(super) struct StartupPartition {
     pub(super) replica: Arc<ReplicaState>,
     pub(super) head: (PartitionHead, VersionToken),
+    pub(super) reclaimed: Option<LogReplayAnchor>,
 }
 
 impl StartupPartition {
@@ -31,10 +32,13 @@ impl StartupPartition {
             .await
             .context("open partition replica state")?;
         let base = replica.replay_base().await;
-        let head = if base.position.0 == 0 {
-            ensure_partition_head(env, node_id, network, &replica).await?
+        let (head, reclaimed) = if base.position.0 == 0 {
+            (
+                ensure_partition_head(env, node_id, network, &replica).await?,
+                None,
+            )
         } else {
-            recover_reclaimed_partition(env, node_id, network, &replica)
+            let (head, anchor) = recover_reclaimed_partition(env, node_id, network, &replica)
                 .await
                 .with_context(|| {
                     format!(
@@ -42,10 +46,13 @@ impl StartupPartition {
                         base.position.0, base.epoch.0
                     )
                 })?
+            ;
+            (head, Some(anchor))
         };
         Ok(Some(Self {
             replica: Arc::new(replica),
             head,
+            reclaimed,
         }))
     }
 }
@@ -55,7 +62,7 @@ async fn recover_reclaimed_partition(
     node_id: &str,
     network: &NetworkConfig,
     replica: &ReplicaState,
-) -> Result<(PartitionHead, VersionToken)> {
+) -> Result<((PartitionHead, VersionToken), LogReplayAnchor)> {
     ensure!(
         network.protected_archive.is_none(),
         "protected archive startup requires a complete local journal prefix"
@@ -63,12 +70,13 @@ async fn recover_reclaimed_partition(
     let proof = ReclaimedJournalStartup::prepare(env, replica)
         .await?
         .context("reclaimed journal changed during startup")?;
+    let anchor = proof.replay_anchor().clone();
     let installed = if proof.head().owner == node_id {
         proof.install_for_owner(env, replica).await?
     } else {
         proof.install(env, replica).await?
     };
-    Ok(installed)
+    Ok((installed, anchor))
 }
 
 pub(super) async fn ensure_partition_head(

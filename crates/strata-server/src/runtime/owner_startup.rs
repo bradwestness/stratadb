@@ -230,6 +230,11 @@ async fn activation_after_error(
     err: ReplError,
 ) -> Result<Activation> {
     let staged = ctx.bootstrap_archive.is_some();
+    if matches!(err, ReplError::Fenced { .. })
+        && let Some(bootstrap) = &ctx.bootstrap_archive
+    {
+        bootstrap.discard_reclaimed_coverage();
+    }
     if let (
         Some(policy),
         ReplError::A5Gap { epoch, .. }
@@ -300,6 +305,9 @@ fn installation_after_error(ctx: &ServerContext, err: anyhow::Error) -> Result<S
         return Err(err);
     }
     let retry = if let Some(fence) = err.downcast_ref::<InstallFence>() {
+        if let Some(bootstrap) = &ctx.bootstrap_archive {
+            bootstrap.discard_reclaimed_coverage();
+        }
         StagedRetry::Fenced {
             attempted: Box::new(fence.0.clone()),
             error: err,

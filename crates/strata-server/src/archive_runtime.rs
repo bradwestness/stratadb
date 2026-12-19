@@ -29,6 +29,8 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use bootstrap::prepare_bootstrap_with_readback;
 pub(crate) use bootstrap::{BootstrapArchive, PreparedOwnerArchive, prepare_bootstrap};
 pub(crate) use resume::{ProofCancelled, ProofUnavailable};
 
@@ -187,6 +189,15 @@ impl ArchiveWorker {
         head: &PartitionHead,
         resumed: resume::ResumePlan,
     ) -> Result<Self> {
+        Self::open_with_reporter(ctx, head, resumed, || ctx.archive_durability.reporter())
+    }
+
+    fn open_with_reporter(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+        resumed: resume::ResumePlan,
+        reporter: impl FnOnce() -> durability::Reporter,
+    ) -> Result<Self> {
         let node_epoch = ctx
             .env
             .local_node_epoch(&ctx.node_id)
@@ -209,7 +220,7 @@ impl ArchiveWorker {
         let after = resumed.point();
         let (queue, pending) =
             JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS)?;
-        let reporter = ctx.archive_durability.reporter();
+        let reporter = reporter();
         reporter.start(resumed, queue.admission());
         Ok(Self {
             config,

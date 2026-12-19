@@ -199,14 +199,7 @@ impl TestEnv<PartitionJournal> {
         read_number: usize,
     ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore> {
         TestEnv {
-            store: Arc::new(PausedReadbackStore {
-                inner: self.store,
-                path,
-                reads: AtomicUsize::new(0),
-                read_number,
-                captured: Notify::new(),
-                resume: Notify::new(),
-            }),
+            store: Arc::new(PausedReadbackStore::new(self.store, path, read_number)),
             clock: self.clock,
             rng: self.rng,
             log: self.log,
@@ -217,8 +210,8 @@ impl TestEnv<PartitionJournal> {
     }
 }
 
-pub(super) struct PausedReadbackStore {
-    inner: Arc<MemoryObjectStore>,
+pub(super) struct PausedReadbackStore<S = MemoryObjectStore> {
+    inner: Arc<S>,
     path: ObjectPath,
     reads: AtomicUsize,
     read_number: usize,
@@ -226,7 +219,20 @@ pub(super) struct PausedReadbackStore {
     pub(super) resume: Notify,
 }
 
-impl ObjectStore for PausedReadbackStore {
+impl<S> PausedReadbackStore<S> {
+    pub(super) fn new(inner: Arc<S>, path: ObjectPath, read_number: usize) -> Self {
+        Self {
+            inner,
+            path,
+            reads: AtomicUsize::new(0),
+            read_number,
+            captured: Notify::new(),
+            resume: Notify::new(),
+        }
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for PausedReadbackStore<S> {
     fn redundancy(&self) -> Redundancy {
         self.inner.redundancy()
     }

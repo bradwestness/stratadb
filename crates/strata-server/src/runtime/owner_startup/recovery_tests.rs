@@ -246,7 +246,7 @@ async fn start_with_unavailable_manifest(
             .streams()
             .clone(),
     );
-    let worker = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head))
+    let worker = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
         .await
         .unwrap()
         .unwrap();

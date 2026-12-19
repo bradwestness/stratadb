@@ -1,3 +1,4 @@
+mod bootstrap;
 mod proof_contention;
 mod startup;
 
@@ -371,6 +372,10 @@ fn serving_context(
     env: TestEnv<PartitionJournal>,
     store: &PartitionDocumentStore,
 ) -> ServerContext {
+    archive_context(env, Arc::clone(store.owner().local_replica()))
+}
+
+fn archive_context(env: TestEnv<PartitionJournal>, replica: Arc<ReplicaState>) -> ServerContext {
     let mut server = ServerEnv::new(
         ConfiguredObjectStore::Memory(Arc::try_unwrap(env.store).ok().unwrap()),
         Some(ConfiguredLogDevice::Shared(env.log)),
@@ -385,7 +390,7 @@ fn serving_context(
         "default".into(),
         "default".into(),
         Arc::new(server),
-        Some(Arc::clone(store.owner().local_replica())),
+        Some(replica),
     )
 }
 

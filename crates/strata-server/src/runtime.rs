@@ -78,11 +78,11 @@ impl RunningNode {
         let node = boot_node(&cfg)?;
         let (node_cfg, mut env) = node.into_parts();
 
-        let (replica, partition_head) =
+        let (replica, partition_head, reclaimed) =
             StartupPartition::open(&env, &node_cfg.node_id, &cfg.network)
                 .await?
-                .map_or((None, None), |startup| {
-                    (Some(startup.replica), Some(startup.head))
+                .map_or((None, None, None), |startup| {
+                    (Some(startup.replica), Some(startup.head), startup.reclaimed)
                 });
 
         let incarnation =
@@ -121,6 +121,9 @@ impl RunningNode {
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
             partition_head.as_ref().map(|(head, _)| head),
+            reclaimed
+                .as_ref()
+                .zip(partition_head.as_ref().map(|(_, token)| token)),
         )
         .await?;
         let ctx = Arc::new(ctx);
