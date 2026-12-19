@@ -92,6 +92,17 @@ impl LockedDirectory {
     }
 
     pub(super) fn require_shared_segments(&self) -> Result<(), LogError> {
+        self.visit_sequences(|_| {})
+    }
+
+    pub(super) fn shared_sequences(&self) -> Result<Vec<NonZeroU64>, LogError> {
+        let mut sequences = Vec::new();
+        self.visit_sequences(|sequence| sequences.push(sequence))?;
+        sequences.sort_unstable();
+        Ok(sequences)
+    }
+
+    fn visit_sequences(&self, mut visit: impl FnMut(NonZeroU64)) -> Result<(), LogError> {
         let entries = fs::read_dir(self.path()).map_err(|err| journal_io(&self.original, &err))?;
         for entry in entries {
             let entry = entry.map_err(|err| journal_io(&self.original, &err))?;
@@ -110,6 +121,7 @@ impl LockedDirectory {
             }
             let mut file = open_segment_file(&path)?;
             read_header(&mut file, sequence)?;
+            visit(sequence);
         }
         Ok(())
     }

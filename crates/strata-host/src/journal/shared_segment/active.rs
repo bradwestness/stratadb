@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use strata_substrate::LogError;
@@ -23,7 +24,7 @@ use super::{SegmentRecord, open_segment, segment_path};
 
 /// A writable shared journal segment, held under the journal directory lock.
 pub struct ActiveSegment {
-    journal: LockedDirectory,
+    journal: Arc<LockedDirectory>,
     path: PathBuf,
     staging: Staging,
     boundary: ConfirmedEnd,
@@ -52,10 +53,10 @@ impl RecordRuns {
         }
     }
 
-    fn check_limit(self) -> Result<(), LogError> {
+    fn check_limit(self) -> Result<(), PrepareError> {
         if self.count > MAX_CHECKED_EXTENTS {
-            return Err(LogError::Io(
-                "active journal segment has reached its extent limit".into(),
+            return Err(PrepareError::Capacity(
+                "active journal segment has reached its extent limit",
             ));
         }
         Ok(())
@@ -82,10 +83,15 @@ impl ActiveSegment {
         sequence: NonZeroU64,
         max_record_bytes: u64,
     ) -> Result<Self, LogError> {
-        let limit = (HEADER_BYTES as u64)
-            .checked_add(max_record_bytes)
-            .ok_or_else(|| LogError::Io("active journal segment size limit overflow".into()))?;
-        let journal = LockedDirectory::open(dir.as_ref())?;
+        let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
+        Self::open_locked(journal, sequence, max_record_bytes)
+    }
+
+    pub(super) fn open_locked(
+        journal: Arc<LockedDirectory>,
+        sequence: NonZeroU64,
+        limit: u64,
+    ) -> Result<Self, LogError> {
         require_no_split(journal.path())?;
         journal.require_shared_segments()?;
         require_current_sequence(&journal, sequence)?;
@@ -129,17 +135,49 @@ impl ActiveSegment {
         records: &[SegmentRecord],
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<(), LogError> {
+        let batch = self.prepare(records)?;
+        self.write_prepared(&batch, sync)
+    }
+
+    pub(super) fn check_writable(&self) -> Result<(), LogError> {
         if self.faulted {
             return Err(LogError::Io(
                 "reopen active journal after an uncertain append".into(),
             ));
         }
-        if records.is_empty() {
+        Ok(())
+    }
+
+    pub(super) fn prepare(&self, records: &[SegmentRecord]) -> Result<EncodedBatch, PrepareError> {
+        self.check_writable()?;
+        encode_batch(
+            records,
+            self.contents.synced.len(),
+            self.limit,
+            self.contents.runs,
+        )
+    }
+
+    pub(super) fn prepare_empty(
+        records: &[SegmentRecord],
+        limit: u64,
+    ) -> Result<EncodedBatch, PrepareError> {
+        encode_batch(records, HEADER_BYTES as u64, limit, RecordRuns::default())
+    }
+
+    pub(super) fn write_prepared(
+        &mut self,
+        batch: &EncodedBatch,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), LogError> {
+        if batch.frames.is_empty() {
             return Ok(());
         }
         let contents = &mut self.contents;
         let start = contents.synced.len();
-        let batch = encode_batch(records, start, self.limit, contents.runs)?;
+        if start != batch.start {
+            return Err(segment_changed());
+        }
         verify_version(&self.path, &contents.synced)?;
         self.journal.verify_path()?;
         self.faulted = true;
@@ -213,7 +251,7 @@ fn validate_prefix(
             "active journal is shorter than its confirmed end".into(),
         ));
     }
-    if confirmed > limit {
+    if confirmed.saturating_sub(HEADER_BYTES as u64) > limit {
         return Err(LogError::Io(
             "confirmed active journal prefix exceeds its configured limit".into(),
         ));
@@ -345,18 +383,40 @@ fn create(
     })
 }
 
-struct EncodedBatch {
+pub(super) struct EncodedBatch {
     frames: Vec<Bytes>,
+    start: u64,
     end: u64,
     runs: RecordRuns,
 }
 
+pub(super) enum PrepareError {
+    Capacity(&'static str),
+    Log(LogError),
+}
+
+impl From<LogError> for PrepareError {
+    fn from(error: LogError) -> Self {
+        Self::Log(error)
+    }
+}
+
+impl From<PrepareError> for LogError {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Capacity(message) => Self::Io(message.into()),
+            PrepareError::Log(error) => error,
+        }
+    }
+}
+
 fn encode_batch(
     records: &[SegmentRecord],
-    mut end: u64,
+    start: u64,
     limit: u64,
     mut runs: RecordRuns,
-) -> Result<EncodedBatch, LogError> {
+) -> Result<EncodedBatch, PrepareError> {
+    let mut end = start;
     let mut frames = Vec::new();
     for record in records {
         runs.observe(record.partition_id());
@@ -364,13 +424,18 @@ fn encode_batch(
         let encoded = record.encode()?;
         end = end
             .checked_add(encoded.len() as u64)
-            .filter(|end| *end <= limit)
-            .ok_or_else(|| {
-                LogError::Io("active journal segment has reached its size limit".into())
-            })?;
+            .filter(|end| *end - HEADER_BYTES as u64 <= limit)
+            .ok_or(PrepareError::Capacity(
+                "active journal segment has reached its size limit",
+            ))?;
         frames.push(encoded);
     }
-    Ok(EncodedBatch { frames, end, runs })
+    Ok(EncodedBatch {
+        frames,
+        start,
+        end,
+        runs,
+    })
 }
 
 fn write_batch(file: &mut File, frames: &[Bytes]) -> io::Result<()> {

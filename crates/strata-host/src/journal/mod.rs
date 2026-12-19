@@ -12,6 +12,8 @@ mod segment_names;
 pub mod shared_format;
 #[cfg(feature = "shared-journal")]
 pub mod shared_segment;
+#[cfg(feature = "shared-journal")]
+pub use shared_segment::NodeJournal;
 mod state;
 mod writer;
 
