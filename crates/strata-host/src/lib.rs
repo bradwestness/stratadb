@@ -14,6 +14,8 @@ pub mod transport;
 
 pub use clock::SystemClock;
 pub use filesystem::FilesystemObjectStore;
+#[cfg(feature = "shared-journal")]
+pub use journal::NodeJournal;
 pub use journal::{
     FormattedJournal, JournalConfig, JournalDurability, JournalMetricsSnapshot, RecoveryStats,
 };

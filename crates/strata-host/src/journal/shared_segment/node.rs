@@ -1,0 +1,185 @@
+//! Node-wide ownership and sequencing for the shared journal.
+
+use std::fs::File;
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::sync::Arc;
+
+use strata_substrate::LogError;
+
+use crate::journal::segment_io::sync_dir;
+
+use super::active::{PrepareError, find_active_sequence};
+use super::directory::LockedDirectory;
+use super::rotation::{require_no_split, seal_locked};
+use super::staging::Staging;
+use super::{ActiveSegment, SealedSegment, SegmentRecord};
+
+/// Owns the shared journal directory and orders durable batches across partitions.
+///
+/// The caller serializes use through this handle. The journal directory lock
+/// stays held across append, rotation, and successor creation.
+pub struct NodeJournal {
+    journal: Arc<LockedDirectory>,
+    sealed: Vec<NonZeroU64>,
+    active: Option<CurrentSegment>,
+    max_record_bytes: u64,
+}
+
+struct CurrentSegment {
+    sequence: NonZeroU64,
+    segment: ActiveSegment,
+}
+
+impl NodeJournal {
+    /// Reopens the current journal or creates its first segment.
+    ///
+    /// Requires a durably provisioned directory and the same filesystem
+    /// guarantees as [the active writer](super::ActiveSegment::open).
+    /// Existing sealed sequences must be consecutive within the retained range.
+    /// An interrupted rotation with a published sealed copy is completed before
+    /// creating the successor, even if the active byte limit has since decreased.
+    pub fn open(dir: impl AsRef<Path>, max_record_bytes: u64) -> Result<Self, LogError> {
+        let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
+        let (sealed, sequence) = recover_layout(&journal)?;
+        let segment = ActiveSegment::open_locked(Arc::clone(&journal), sequence, max_record_bytes)?;
+        Ok(Self {
+            journal,
+            sealed,
+            active: Some(CurrentSegment { sequence, segment }),
+            max_record_bytes,
+        })
+    }
+
+    /// Appends one batch in physical order, rotating first if the active segment is full.
+    ///
+    /// The entire batch must fit in an empty segment. Invalid and oversized batches
+    /// leave the journal unchanged. Reopen after an uncertain write or rotation.
+    pub fn append(&mut self, records: &[SegmentRecord]) -> Result<(), LogError> {
+        let current = self.current()?;
+        let batch = match current.segment.prepare(records) {
+            Ok(batch) => batch,
+            Err(PrepareError::Capacity(_)) if !current.segment.record_bytes().is_empty() => {
+                let batch = ActiveSegment::prepare_empty(records, self.max_record_bytes)?;
+                self.rotate()?;
+                batch
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.active
+            .as_mut()
+            .ok_or_else(reopen_required)?
+            .segment
+            .write_prepared(&batch, File::sync_data)
+    }
+
+    /// Visits a partition's records in journal order from sealed runs and the active segment.
+    ///
+    /// Publish replayed state only after the visit succeeds.
+    pub fn visit_partition(
+        &mut self,
+        partition_id: u64,
+        mut visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.current()?.segment.check_writable()?;
+        self.journal.verify_path()?;
+        for &sequence in &self.sealed {
+            let mut segment = SealedSegment::open(self.journal.path(), sequence)?;
+            segment.visit_partition(partition_id, &mut visit)?;
+        }
+        let current = self.active.as_mut().ok_or_else(reopen_required)?;
+        current.segment.visit_records(|record| {
+            if record.partition_id() == partition_id {
+                visit(record)?;
+            }
+            Ok(())
+        })?;
+        self.journal.verify_path()
+    }
+
+    fn current(&self) -> Result<&CurrentSegment, LogError> {
+        self.active.as_ref().ok_or_else(reopen_required)
+    }
+
+    fn rotate(&mut self) -> Result<(), LogError> {
+        let sequence = self.current()?.sequence;
+        let next = successor(sequence)?;
+        // Keep the directory lock but make all operations fail closed if any
+        // later step is uncertain. Reopen reconciles the on-disk sequence.
+        drop(self.active.take());
+        seal_locked(&self.journal, sequence, self.max_record_bytes, sync_dir)?;
+        let segment =
+            ActiveSegment::open_locked(Arc::clone(&self.journal), next, self.max_record_bytes)?;
+        self.sealed.push(sequence);
+        self.active = Some(CurrentSegment {
+            sequence: next,
+            segment,
+        });
+        Ok(())
+    }
+}
+
+fn recover_layout(journal: &LockedDirectory) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
+    require_no_split(journal.path())?;
+    let sealed = journal.shared_sequences()?;
+    validate_sequences(&sealed)?;
+    let active = find_active_sequence(journal)?;
+    let sequence = next_active(journal, &sealed, active)?;
+    Staging::open(journal.path())?.reconcile()?;
+    for &id in &sealed {
+        SealedSegment::recover_locked(journal, id, |_| Ok(()))?;
+    }
+    sync_dir(journal.path())?;
+    journal.verify_path()?;
+    Ok((sealed, sequence))
+}
+
+fn validate_sequences(sealed: &[NonZeroU64]) -> Result<(), LogError> {
+    for pair in sealed.windows(2) {
+        if successor(pair[0])? != pair[1] {
+            return Err(LogError::Corrupt(format!(
+                "shared journal sequence gap between {} and {}",
+                pair[0], pair[1]
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn next_active(
+    journal: &LockedDirectory,
+    sealed: &[NonZeroU64],
+    active: Option<NonZeroU64>,
+) -> Result<NonZeroU64, LogError> {
+    let Some(&last) = sealed.last() else {
+        return Ok(active.unwrap_or(NonZeroU64::MIN));
+    };
+    let next = successor(last)?;
+    match active {
+        Some(current) if current == last => {
+            // The sealed copy was found under this lock. Finish validating it
+            // and retiring the active files regardless of the next active limit.
+            seal_locked(journal, current, u64::MAX, sync_dir)?;
+        }
+        Some(current) if current != next => {
+            return Err(LogError::Corrupt(format!(
+                "active sequence {current} does not follow sealed sequence {last}"
+            )));
+        }
+        _ => {}
+    }
+    Ok(next)
+}
+
+fn successor(sequence: NonZeroU64) -> Result<NonZeroU64, LogError> {
+    sequence
+        .checked_add(1)
+        .ok_or_else(|| LogError::Io("shared journal sequence exhausted".into()))
+}
+
+fn reopen_required() -> LogError {
+    LogError::Io("reopen node journal after an uncertain rotation".into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

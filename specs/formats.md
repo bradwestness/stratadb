@@ -212,6 +212,12 @@ The split persists the intent before changing sealed files and moves displaced s
 
 Shared journal entry points refuse access while the intent exists. Retry with the same range and byte limit after an interruption. The split removes and syncs the intent after retiring the active files. Resume journal use with an unused sequence after the existing sealed segments.
 
+#### Node-Wide Segment Ownership
+
+`NodeJournal` holds the directory lock from startup through append and rotation. It accepts batches spanning multiple partitions and rolls before writing a batch that would exceed the active byte or extent limit. A batch that cannot fit in an empty segment fails before rotation. If rotation fails after it starts changing files, reopen before continuing.
+
+Reopen checks the retained sealed sequences for gaps, completes rotation if the last sealed sequence still has active artifacts, and opens the active successor. Recovery validates the already published sealed copy even if its record area exceeds the current active byte limit. The configured limit applies when opening the active segment. An active sequence without a sealed copy must immediately follow the retained sealed segments when any are present. Partition replay visits sealed extents in sequence order and then projects the confirmed active records for that partition.
+
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
 Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:

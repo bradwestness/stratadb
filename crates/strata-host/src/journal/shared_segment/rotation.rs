@@ -62,7 +62,7 @@ pub(super) fn require_sealed_recovery(
     Ok(())
 }
 
-fn seal_locked(
+pub(super) fn seal_locked(
     journal: &LockedDirectory,
     sequence: NonZeroU64,
     max_record_bytes: u64,

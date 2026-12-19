@@ -5,6 +5,7 @@ mod active_scan;
 mod confirmed_end;
 mod directory;
 mod header;
+mod node;
 mod record;
 mod rotation;
 mod staging;
@@ -27,6 +28,7 @@ use directory::{LockedDirectory, same_file_version};
 use staging::Staging;
 
 pub use active::ActiveSegment;
+pub use node::NodeJournal;
 pub use record::{JournalEntry, SegmentRecord};
 pub use rotation::{seal_active_segment, seal_active_segment_split};
 pub use writer::{PendingSealedSegment, SealedWriteError, write_sealed_segment};
@@ -72,16 +74,26 @@ impl SealedSegment {
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<Self, LogError> {
         let journal = LockedDirectory::open(dir)?;
-        rotation::require_sealed_recovery(&journal, sequence)?;
         journal.require_shared_segments()?;
+        rotation::require_sealed_recovery(&journal, sequence)?;
+        Staging::open(journal.path())?.reconcile()?;
+        let segment = Self::recover_locked(&journal, sequence, sync)?;
+        journal.require_shared_segments()?;
+        Ok(segment)
+    }
+
+    fn recover_locked(
+        journal: &LockedDirectory,
+        sequence: NonZeroU64,
+        sync: impl FnOnce(&Path) -> Result<(), LogError>,
+    ) -> Result<Self, LogError> {
+        rotation::require_sealed_recovery(journal, sequence)?;
         let path = segment_path(journal.path(), sequence);
         let file = open_segment_file(&path)?;
-        Staging::open(journal.path())?.reconcile()?;
         let before = file.metadata().map_err(|err| segment_io(&err))?;
         let segment = Self::read_index(file, sequence)?;
         segment.file.sync_all().map_err(|err| segment_io(&err))?;
         sync(journal.path())?;
-        journal.require_shared_segments()?;
         if !same_file_version(
             &before,
             &fs::symlink_metadata(path).map_err(|err| segment_io(&err))?,
