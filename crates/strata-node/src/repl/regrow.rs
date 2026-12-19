@@ -213,9 +213,11 @@ impl PartitionOwner {
             self.map_fenced(auth)?;
         }
 
-        self.cas_epoch_reconfig_head(env, |head, nonce| {
-            head.next_promote_regrow(learner_node, nonce)
-        })
+        self.cas_epoch_reconfig_head(
+            env,
+            |head, nonce| head.next_promote_regrow(learner_node, nonce),
+            |_| async {},
+        )
         .await?;
         self.recover_and_activate(env).await
     }

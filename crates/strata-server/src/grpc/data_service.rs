@@ -25,7 +25,9 @@ use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
 mod mutation;
+mod reads;
 use mutation::mutate_with_reads;
+pub(super) use reads::ReadRounds;
 
 /// `strata.v1.StrataData` tonic service adapter.
 pub struct StrataDataService {
@@ -139,25 +141,19 @@ impl StrataData for StrataDataService {
         }
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let mut owner = OwnerStore::new(
-            &tracked.ctx,
-            lock_owner_store_or_shutdown(&tracked.ctx).await?,
-        );
-        let read = run_store_op_or_cancel(
-            &mut shutdown_rx,
-            owner
-                .store
-                .capture_get(tracked.ctx.env.as_ref(), &encoded_key),
-        )
-        .await?
-        .map_err(|err| map_doc_error(&err))?;
-        drop(owner);
+        let read = tracked
+            .ctx
+            .read_rounds
+            .capture(&tracked.ctx, encoded_key)
+            .await?;
+        let read_position = read.position().0;
         let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
             .await?
             .map_err(|err| map_doc_error(&err))?;
         let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
         Ok(Response::new(v1::GetResponse {
             document: proto_doc,
+            read_position,
         }))
     }
 

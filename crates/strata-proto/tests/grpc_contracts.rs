@@ -802,7 +802,7 @@ mod grpc_loopback {
             &self,
             _request: Request<v1::GetRequest>,
         ) -> Result<Response<v1::GetResponse>, Status> {
-            Ok(Response::new(v1::GetResponse { document: None }))
+            Ok(Response::new(v1::GetResponse::default()))
         }
 
         async fn put(

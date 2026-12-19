@@ -384,4 +384,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "mutation_durability/cancellation.rs"]
-mod cancellation;
+pub(super) mod cancellation;

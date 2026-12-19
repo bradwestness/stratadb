@@ -10,7 +10,7 @@ use strata_node::doc::{DocError, DocStoreConfig, PutRequest};
 use strata_node::repl::ReplicaState;
 use strata_proto::v1::strata_data_server::StrataData;
 use strata_proto::v1::{GetRequest, KeyValue, KeyspaceRef, TupleKey, key_value};
-use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
+use strata_substrate::memory::{ManualClock, MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, LogPosition, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
     StoreError, Stored, Transport, TransportError,
@@ -23,21 +23,58 @@ use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore, ServerEnv};
 
 use super::*;
 
-struct HeldHeadResponse {
+pub(in crate::grpc) struct HeldHeadResponse {
     env: Arc<ServerEnv>,
     head: ObjectPath,
     peer: TestPeer,
+    clock: ManualClock,
     hold_cas_after: AtomicUsize,
-    hold_head_reads: AtomicBool,
+    hold_head_read_after: AtomicUsize,
+    hold_activated_liveness: AtomicBool,
     read_started: Notify,
     persisted: Notify,
+    deferred_update: Option<Arc<DeferredHeadUpdate>>,
+}
+
+#[derive(Default)]
+pub(in crate::grpc) struct DeferredHeadUpdate {
+    pub(in crate::grpc) submitted: Notify,
+    pub(in crate::grpc) release: Notify,
+    consumed: AtomicBool,
+}
+
+impl HeldHeadResponse {
+    pub(in crate::grpc) fn defer_next_head_update(&mut self) -> Arc<DeferredHeadUpdate> {
+        let update = Arc::new(DeferredHeadUpdate::default());
+        self.deferred_update = Some(Arc::clone(&update));
+        update
+    }
+
+    pub(in crate::grpc) fn disconnect_peer(&self) {
+        self.peer.available.store(false, Ordering::Relaxed);
+    }
+
+    pub(in crate::grpc) fn hold_head_read_after(&self, reads: usize) -> &Notify {
+        self.hold_head_read_after.store(reads, Ordering::Relaxed);
+        &self.read_started
+    }
+
+    pub(in crate::grpc) fn hold_activated_liveness(&self) -> &Notify {
+        self.hold_activated_liveness.store(true, Ordering::Relaxed);
+        &self.read_started
+    }
+
+    pub(in crate::grpc) fn hold_peer_read_index(&self) -> &Notify {
+        self.peer.hold_read_index.store(true, Ordering::Relaxed);
+        &self.peer.read_index_started
+    }
 }
 
 impl Env for HeldHeadResponse {
     type PrimaryStore = Self;
     type Log = <ServerEnv as Env>::Log;
     type PeerTransport = TestPeer;
-    type EnvClock = <ServerEnv as Env>::EnvClock;
+    type EnvClock = ManualClock;
     type Rng = <ServerEnv as Env>::Rng;
 
     fn primary_store(&self) -> &Self {
@@ -53,7 +90,7 @@ impl Env for HeldHeadResponse {
     }
 
     fn clock(&self) -> &Self::EnvClock {
-        self.env.clock()
+        &self.clock
     }
 
     fn local_node_epoch(&self, node_id: &str) -> Option<std::num::NonZeroU64> {
@@ -71,7 +108,18 @@ impl ObjectStore for HeldHeadResponse {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        if *path == self.head && self.hold_head_reads.load(Ordering::Relaxed) {
+        let hold_head = *path == self.head
+            && self
+                .hold_head_read_after
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                == Ok(1);
+        let hold_liveness = path.as_str() == "cluster/nodes/node-a"
+            && self.hold_activated_liveness.load(Ordering::Relaxed)
+            && load_head(self.env.primary_store(), "p0")
+                .await
+                .is_ok_and(|(head, _)| head.degraded && head.activated)
+            && self.hold_activated_liveness.swap(false, Ordering::Relaxed);
+        if hold_head || hold_liveness {
             self.read_started.notify_one();
             pending::<()>().await;
         }
@@ -88,6 +136,22 @@ impl ObjectStore for HeldHeadResponse {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        if *path == self.head
+            && matches!(mode, PutMode::Update(_))
+            && let Some(update) = &self.deferred_update
+            && !update.consumed.swap(true, Ordering::Relaxed)
+        {
+            let update = Arc::clone(update);
+            let env = Arc::clone(&self.env);
+            let path = path.clone();
+            update.submitted.notify_one();
+            return tokio::spawn(async move {
+                update.release.notified().await;
+                env.primary_store().put(&path, body, mode).await
+            })
+            .await
+            .unwrap();
+        }
         let result = self.env.primary_store().put(path, body, mode).await?;
         if *path == self.head
             && self
@@ -114,10 +178,12 @@ impl ObjectStore for HeldHeadResponse {
     }
 }
 
-struct TestPeer {
+pub(in crate::grpc) struct TestPeer {
     replica: ReplicaState,
     log: MemoryLogDevice,
     available: AtomicBool,
+    hold_read_index: AtomicBool,
+    read_index_started: Notify,
 }
 
 impl Transport for TestPeer {
@@ -130,11 +196,24 @@ impl Transport for TestPeer {
         if !self.available.load(Ordering::Relaxed) {
             return Err(TransportError::Unreachable(peer_id.to_owned()));
         }
+        if method == strata_node::repl::METHOD_READ_INDEX
+            && self.hold_read_index.load(Ordering::Relaxed)
+        {
+            self.read_index_started.notify_one();
+            pending::<()>().await;
+        }
         self.replica.dispatch_rpc(&self.log, method, &payload).await
     }
 }
 
 async fn setup(rf2: bool) -> (Arc<ServerContext>, HeldHeadResponse) {
+    setup_with_config(rf2, DocStoreConfig::default()).await
+}
+
+pub(in crate::grpc) async fn setup_with_config(
+    rf2: bool,
+    config: DocStoreConfig,
+) -> (Arc<ServerContext>, HeldHeadResponse) {
     let mut env = ServerEnv::new(
         ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
         Some(ConfiguredLogDevice::Memory(MemoryLogDevice::new())),
@@ -168,24 +247,25 @@ async fn setup(rf2: bool) -> (Arc<ServerContext>, HeldHeadResponse) {
     let peer_log = MemoryLogDevice::new();
     let delayed_response = HeldHeadResponse {
         env,
+        clock: ManualClock::default(),
         head: head_path("p0").unwrap(),
         peer: TestPeer {
             replica: ReplicaState::open("p0", &peer_log).await.unwrap(),
             log: peer_log,
             available: AtomicBool::new(true),
+            hold_read_index: AtomicBool::new(false),
+            read_index_started: Notify::new(),
         },
         hold_cas_after: AtomicUsize::new(0),
-        hold_head_reads: AtomicBool::new(false),
+        hold_head_read_after: AtomicUsize::new(0),
+        hold_activated_liveness: AtomicBool::new(false),
         persisted: Notify::new(),
         read_started: Notify::new(),
+        deferred_update: None,
     };
-    let store = PartitionDocumentStore::open_and_activate(
-        owner,
-        &delayed_response,
-        DocStoreConfig::default(),
-    )
-    .await
-    .unwrap();
+    let store = PartitionDocumentStore::open_and_activate(owner, &delayed_response, config)
+        .await
+        .unwrap();
     ctx.set_owner_store(store).await;
     (Arc::new(ctx), delayed_response)
 }
@@ -223,16 +303,11 @@ async fn cancelled_a5_cas_stalls_fresh_append_after_pending_tail_recovery() {
     }
 
     expire_stall_budget().await;
-    delayed_response
-        .hold_head_reads
-        .store(true, Ordering::Relaxed);
+    delayed_response.hold_head_read_after(1);
     assert_unkeyed_rejected(&ctx).await;
     assert!(handle.try_lock().is_ok());
     assert_stalled_keyed_retry_is_bounded(&ctx, &delayed_response).await;
     assert!(handle.try_lock().is_ok());
-    delayed_response
-        .hold_head_reads
-        .store(false, Ordering::Relaxed);
     let mut owner = handle.lock().await;
     let mut archive = MutationArchive::new(&ctx, Durability::Replicated)
         .await

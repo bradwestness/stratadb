@@ -70,6 +70,15 @@ pub(crate) fn degraded_archive_unavailable() -> Status {
     no_quorum("write cannot confirm durable archive coverage", 0)
 }
 
+pub(super) fn owner_read_overloaded() -> Status {
+    status_with_detail(
+        Code::Unavailable,
+        "too many queued owner reads for this node",
+        "OVERLOADED",
+        Some(unavailable_detail(v1::UnavailableReason::Overloaded, 10)),
+    )
+}
+
 fn no_quorum(message: impl Into<String>, retry_after_ms: u64) -> Status {
     status_with_detail(
         Code::Unavailable,

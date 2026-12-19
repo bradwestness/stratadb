@@ -331,16 +331,21 @@ impl PartitionOwner {
         Ok(())
     }
 
-    pub(super) async fn cas_epoch_reconfig_head<E: Env, B>(
+    pub(super) async fn cas_epoch_reconfig_head<E: Env, B, F: Future<Output = ()> + Send>(
         &mut self,
         env: &E,
         build_next: B,
+        set_protected: impl Fn(bool) -> F + Sync,
     ) -> Result<(), ReplError>
     where
         B: Fn(&PartitionHead, u64) -> Result<PartitionHead, CoordError> + Sync,
     {
         match self
-            .try_epoch_reconfig_head(env, EpochHeadTransition::Membership(&build_next))
+            .try_epoch_reconfig_head(
+                env,
+                EpochHeadTransition::Membership(&build_next),
+                set_protected,
+            )
             .await
         {
             Ok(true) => Ok(()),
@@ -361,13 +366,13 @@ impl PartitionOwner {
     }
 
     /// Returns false after exhausting retries against concurrent updates by the same epoch owner.
-    async fn try_epoch_reconfig_head<E: Env>(
+    async fn try_epoch_reconfig_head<E: Env, F: Future<Output = ()> + Send>(
         &mut self,
         env: &E,
         transition: EpochHeadTransition<'_>,
+        set_protected: impl Fn(bool) -> F + Sync,
     ) -> Result<bool, ReplError> {
         let was_ready = self.ready;
-        self.ready = false;
         for _ in 0..MAX_RECONFIG_CAS_ATTEMPTS {
             let nonce = env.with_rng(RngCore::next_u64);
             let proposed = match transition {
@@ -386,12 +391,10 @@ impl PartitionOwner {
                     return self.map_fenced(Err(err));
                 }
             };
-            self.pending_reconfig = Some(PendingReconfig {
-                epoch: proposed.epoch,
-                write_nonce: proposed.write_nonce,
-                was_ready,
-            });
-            match self.submit_epoch_reconfig(env, transition, &proposed).await {
+            match self
+                .submit_epoch_reconfig(env, transition, &proposed, was_ready, &set_protected)
+                .await
+            {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
                     self.transition_to_reconfig_head(head, token);
                     return Ok(true);
@@ -401,6 +404,8 @@ impl PartitionOwner {
                     if is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id) {
                         self.head = current;
                         self.head_token = token;
+                        self.ready = was_ready;
+                        set_protected(false).await;
                         continue;
                     }
                     self.stepped_down = true;
@@ -426,27 +431,34 @@ impl PartitionOwner {
         Ok(false)
     }
 
-    async fn submit_epoch_reconfig<E: Env>(
+    async fn submit_epoch_reconfig<E: Env, F: Future<Output = ()> + Send>(
         &mut self,
         env: &E,
         transition: EpochHeadTransition<'_>,
         proposed: &PartitionHead,
+        was_ready: bool,
+        set_protected: impl Fn(bool) -> F + Sync,
     ) -> Result<HeadCasOutcome, ReplError> {
-        let mut rejected = false;
-        let outcome = cas_update_head_checked(
-            env.primary_store(),
-            &self.head_token,
-            proposed,
-            async || {
+        let expected = self.head_token.clone();
+        let outcome =
+            cas_update_head_checked(env.primary_store(), &expected, proposed, async || {
                 self.verify_epoch_reconfig(env, transition, proposed)
-                    .await
-                    .inspect_err(|_| rejected = true)
-            },
-        )
-        .await;
-        if rejected {
-            self.pending_reconfig = None;
-        }
+                    .await?;
+                if proposed.degraded && !self.head.degraded {
+                    self.verify_owner_boot(env, proposed.owner_node_epoch)
+                        .await?;
+                }
+                // Preflight can be dropped without leaving an unsubmitted CAS pending.
+                set_protected(true).await;
+                self.ready = false;
+                self.pending_reconfig = Some(PendingReconfig {
+                    epoch: proposed.epoch,
+                    write_nonce: proposed.write_nonce,
+                    was_ready,
+                });
+                Ok(())
+            })
+            .await;
         self.map_fenced(outcome)
     }
 

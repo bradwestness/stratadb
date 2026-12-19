@@ -398,22 +398,6 @@ impl PartitionDocumentStore {
         Ok(())
     }
 
-    pub(super) async fn confirm_read_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
-        let result = self.read_index(env).await;
-        self.finish_owner_operation(result).await
-    }
-
-    async fn read_index<E: Env>(&mut self, env: &E) -> Result<(), crate::repl::ReplError> {
-        self.owner
-            .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
-            .await?;
-        match &self.config.reconfig_policy {
-            Some(policy) => self.owner.read_index_with_shrink(env, policy).await?,
-            None => self.owner.read_index(env).await?,
-        };
-        Ok(())
-    }
-
     async fn commit_and_apply_record<E: Env>(
         &mut self,
         env: &E,

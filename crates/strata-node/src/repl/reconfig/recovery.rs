@@ -52,7 +52,7 @@ impl PartitionOwner {
             };
         };
         let committed = self
-            .try_epoch_reconfig_head(env, EpochHeadTransition::Restart(node_epoch))
+            .try_epoch_reconfig_head(env, EpochHeadTransition::Restart(node_epoch), |_| async {})
             .await?;
         if !committed {
             return Err(CoordError::EpochConflict {

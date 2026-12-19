@@ -14,6 +14,8 @@ message GetRequest {
 // Point read response (document is absent when not found or expired).
 message GetResponse {
   optional Document document = 1;
+  // Applied position of the read view, including when the key is absent.
+  uint64 read_position = 2;
 }
 
 // Upsert or conditional insert request for a single UTF-8 JSON document.
