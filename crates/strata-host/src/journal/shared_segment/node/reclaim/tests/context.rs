@@ -1,8 +1,68 @@
 use bytes::Bytes;
+use strata_node::repl::ReplicaState;
+use strata_substrate::LogReplayBase;
 
 use crate::journal::segment_names::BASES_FILE;
 
 use super::*;
+
+#[tokio::test]
+async fn replay_reads_confirmed_context_and_clears_it_on_a_reset_to_the_same_point() {
+    let dir = TempDir::new().unwrap();
+    write_sealed_segment(dir.path(), FIRST, [entry(7, 1, 1, 0)], LIMIT).unwrap();
+    write_sealed_segment(dir.path(), SECOND, [entry(7, 2, 2, 1)], LIMIT).unwrap();
+    let mut journal = NodeJournal::open(dir.path(), LIMIT).unwrap();
+    promise(&mut journal, 7);
+    let sealed_base = point(1, 1);
+    let frontier = BTreeMap::from([(7, point(2, 2))]);
+    let mut plan = journal
+        .plan_oldest_trim_with_context(&frontier)
+        .unwrap()
+        .unwrap();
+    plan.set_replay_context(7, sealed_base, b"replay context")
+        .unwrap();
+    assert_eq!(
+        journal
+            .reclaim_oldest_with_context(&frontier, &plan)
+            .unwrap(),
+        Some(FIRST)
+    );
+    drop(journal);
+
+    let config = JournalConfig {
+        max_segment_bytes: LIMIT,
+        ..JournalConfig::default()
+    };
+    let journals = PartitionJournals::open(dir.path(), config).unwrap();
+    let log = journals.partition(7).await.unwrap();
+    let base = LogReplayBase {
+        point: sealed_base,
+        context: Some(Bytes::from_static(b"replay context")),
+    };
+    let page = log.read_replay_view(LogPosition(1), 1).await.unwrap();
+    assert_eq!(page.base.as_ref(), Some(&base));
+    assert_eq!(page.entries[0].position, LogPosition(2));
+    let empty = log.read_replay_view(LogPosition(3), 1).await.unwrap();
+    assert_eq!(empty.base.as_ref(), Some(&base));
+    assert_eq!(empty.entries, []);
+    let replica = ReplicaState::open("p7", &log).await.unwrap();
+    assert_eq!(replica.replay_base_with_context().await, Some(base));
+
+    log.reset(sealed_base).await.unwrap();
+    let cleared = Some(LogReplayBase {
+        point: sealed_base,
+        context: None,
+    });
+    let after = log.read_replay_view(LogPosition(1), 1).await.unwrap();
+    assert_eq!(after.base, cleared);
+    assert_eq!(after.entries, []);
+    drop(log);
+    drop(journals);
+    let journals = PartitionJournals::open(dir.path(), config).unwrap();
+    let log = journals.partition(7).await.unwrap();
+    let replica = ReplicaState::open("p7", &log).await.unwrap();
+    assert_eq!(replica.replay_base_with_context().await, cleared);
+}
 
 #[test]
 fn confirmed_cut_restores_context_after_interrupted_unlink_and_carries_idle_slots() {

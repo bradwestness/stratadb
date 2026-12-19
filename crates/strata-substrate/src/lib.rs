@@ -18,6 +18,7 @@ pub use traits::{
 };
 pub use types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, LogReplayPage, MonoTime, Object, ObjectMeta, ObjectPath, PathError,
-    PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
+    LogRecoveryCheckpoint, LogReplayBase, LogReplayPage, LogReplayView,
+    MAX_LOG_REPLAY_CONTEXT_BYTES, MonoTime, Object, ObjectMeta, ObjectPath, PathError, PutMode,
+    Redundancy, ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
 };

@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 
 use strata_substrate::{
     DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, LogReplayPage, ReplicaMeta,
+    LogRecoveryCheckpoint, LogReplayBase, LogReplayPage, LogReplayView, ReplicaMeta,
 };
 use tokio::sync::oneshot;
 
@@ -239,6 +239,21 @@ impl PartitionJournal {
             .submit(&self.attachment, operation, approx_bytes)
             .await
     }
+
+    fn confirmed_replay_view(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> Result<LogReplayView, LogError> {
+        self.runtime
+            .read(self.partition_id(), |state| LogReplayView {
+                base: Some(LogReplayBase {
+                    point: state.base,
+                    context: state.replay_context.clone(),
+                }),
+                entries: state.read(from, max),
+            })
+    }
 }
 
 impl LogDevice for PartitionJournal {
@@ -285,13 +300,15 @@ impl LogDevice for PartitionJournal {
         from: LogPosition,
         max: usize,
     ) -> impl Future<Output = Result<LogReplayPage, LogError>> + Send {
-        ready(
-            self.runtime
-                .read(self.partition_id(), |state| LogReplayPage {
-                    base: Some(state.base),
-                    entries: state.read(from, max),
-                }),
-        )
+        ready(self.confirmed_replay_view(from, max).map(Into::into))
+    }
+
+    fn read_replay_view(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> impl Future<Output = Result<LogReplayView, LogError>> + Send {
+        ready(self.confirmed_replay_view(from, max))
     }
 
     fn trim_before(

@@ -2,8 +2,9 @@
 
 use strata_substrate::{LogEntry, LogPosition};
 
-use super::{MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ReplicaState};
+use super::ReplicaState;
 use crate::repl::ReplError;
+use crate::repl::rpc::{MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES};
 
 impl ReplicaState {
     pub(crate) async fn committed_document_page(

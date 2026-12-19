@@ -10,8 +10,8 @@ use rand::RngCore;
 
 use crate::types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, LogReplayPage, MonoTime, Object, ObjectMeta, ObjectPath, PutMode,
-    Redundancy, ReplicaMeta, StoreError, Stored, TransportError, WallTime,
+    LogRecoveryCheckpoint, LogReplayPage, LogReplayView, MonoTime, Object, ObjectMeta, ObjectPath,
+    PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError, WallTime,
 };
 use crate::{ChildObjectPage, PutAdmission};
 
@@ -232,6 +232,18 @@ pub trait LogDevice: Send + Sync {
                 entries: self.read(from, max).await?,
             })
         }
+    }
+
+    /// Reads confirmed entries with their exact replay base and optional context.
+    /// A context-aware device returns both from one view even on an empty page.
+    /// Context belongs to a nonzero base and must be discarded on reset, even
+    /// when the replacement base has the same position and epoch.
+    fn read_replay_view(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> impl Future<Output = Result<LogReplayView, LogError>> + Send {
+        async move { Ok(self.read_for_replay(from, max).await?.into()) }
     }
 
     /// Advises the device that entries strictly before `position` are archived and may be reclaimed.

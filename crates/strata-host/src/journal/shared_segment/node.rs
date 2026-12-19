@@ -218,10 +218,7 @@ impl NodeJournal {
 
     /// Returns the authoritative replay base installed when reclaiming sealed segments.
     pub fn load_replay_base(&self, partition_id: u64) -> Result<Option<JournalBase>, LogError> {
-        self.check_writable()?;
-        Ok(self
-            .trimmed_bases()?
-            .and_then(|table| table.partitions().get(&partition_id).copied()))
+        Ok(self.load_trimmed_base(partition_id)?.map(|(base, _)| base))
     }
 
     /// Loads opaque replay state with the exact base in the committed trim table.
@@ -230,10 +227,19 @@ impl NodeJournal {
         &self,
         partition_id: u64,
     ) -> Result<Option<(JournalBase, &Bytes)>, LogError> {
+        Ok(self
+            .load_trimmed_base(partition_id)?
+            .and_then(|(base, context)| Some((base, context?))))
+    }
+
+    pub(super) fn load_trimmed_base(
+        &self,
+        partition_id: u64,
+    ) -> Result<Option<(JournalBase, Option<&Bytes>)>, LogError> {
         self.check_writable()?;
         Ok(self.trimmed_bases()?.and_then(|table| {
             let base = *table.partitions().get(&partition_id)?;
-            Some((base, table.replay_context(partition_id)?))
+            Some((base, table.replay_context(partition_id)))
         }))
     }
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
-use strata_substrate::{LogError, LogPoint, LogRecoveryCheckpoint};
+use strata_substrate::{LogError, LogPoint, LogRecoveryCheckpoint, MAX_LOG_REPLAY_CONTEXT_BYTES};
 
 use super::codec;
 
@@ -27,7 +27,6 @@ pub struct JournalBases {
 }
 
 pub(in crate::journal::shared_segment) const MAX_BASE_PARTITIONS: usize = 65_536;
-pub(super) const MAX_REPLAY_CONTEXT_BYTES: usize = 256;
 
 impl JournalBases {
     /// Builds a table for a sealed sequence and its preceding segments.
@@ -75,7 +74,7 @@ impl JournalBases {
         point: LogPoint,
         context: &[u8],
     ) -> Result<(), LogError> {
-        if context.is_empty() || context.len() > MAX_REPLAY_CONTEXT_BYTES {
+        if context.is_empty() || context.len() > MAX_LOG_REPLAY_CONTEXT_BYTES {
             return Err(codec::invalid("invalid replay context size"));
         }
         if point.position.0 == 0

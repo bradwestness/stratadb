@@ -3,17 +3,17 @@ use std::future::{Future, ready};
 use std::sync::Mutex;
 
 use bytes::Bytes;
-use strata_substrate::{DurabilityClass, LogError, LogReplayPage, ReplicaMeta};
+use strata_substrate::{DurabilityClass, LogError, LogReplayView, ReplicaMeta};
 use tokio::sync::watch;
 
 use super::*;
 
 struct PagedLog {
-    pages: Mutex<VecDeque<(LogPosition, LogReplayPage)>>,
+    pages: Mutex<VecDeque<(LogPosition, LogReplayView)>>,
 }
 
 impl PagedLog {
-    fn new(pages: impl IntoIterator<Item = (u64, LogReplayPage)>) -> Self {
+    fn new(pages: impl IntoIterator<Item = (u64, LogReplayView)>) -> Self {
         Self {
             pages: Mutex::new(
                 pages
@@ -54,11 +54,11 @@ impl LogDevice for PagedLog {
         unsupported()
     }
 
-    fn read_for_replay(
+    fn read_replay_view(
         &self,
         from: LogPosition,
         max: usize,
-    ) -> impl Future<Output = Result<LogReplayPage, LogError>> + Send {
+    ) -> impl Future<Output = Result<LogReplayView, LogError>> + Send {
         let (expected, page) = self
             .pages
             .lock()
@@ -86,11 +86,14 @@ impl LogDevice for PagedLog {
     }
 }
 
-fn page(base: Option<u64>, positions: &[u64]) -> LogReplayPage {
-    LogReplayPage {
-        base: base.map(|position| LogPoint {
-            position: LogPosition(position),
-            epoch: Epoch(1),
+fn page(base: Option<u64>, positions: &[u64]) -> LogReplayView {
+    LogReplayView {
+        base: base.map(|position| LogReplayBase {
+            point: LogPoint {
+                position: LogPosition(position),
+                epoch: Epoch(u64::from(position != 0)),
+            },
+            context: None,
         }),
         entries: positions
             .iter()
@@ -101,6 +104,12 @@ fn page(base: Option<u64>, positions: &[u64]) -> LogReplayPage {
             })
             .collect(),
     }
+}
+
+fn contextual_page(base: u64, positions: &[u64], context: Bytes) -> LogReplayView {
+    let mut page = page(Some(base), positions);
+    page.base.as_mut().unwrap().context = Some(context);
+    page
 }
 
 #[tokio::test]
@@ -119,6 +128,42 @@ async fn rejects_a_changed_base_even_on_an_empty_page() {
         RecoveredReplicaLog::open(&log, Epoch(1)).await,
         Err(ReplError::Codec(message)) if message.contains("base changed")
     ));
+}
+
+#[tokio::test]
+async fn rejects_removed_or_replaced_context_at_the_same_replay_point() {
+    let original = contextual_page(20, &[21], Bytes::from_static(b"original"));
+    let old_base = original.base.clone();
+    for replacement in [
+        page(Some(20), &[]),
+        contextual_page(20, &[], Bytes::from_static(b"replacement")),
+    ] {
+        let log = PagedLog::new([(1, original.clone()), (22, replacement)]);
+        assert!(matches!(
+            RecoveredReplicaLog::open(&log, Epoch(1)).await,
+            Err(ReplError::Codec(message)) if message.contains("base changed")
+        ));
+    }
+    let unchanged = contextual_page(20, &[], Bytes::from_static(b"original"));
+    let log = PagedLog::new([(1, original), (22, unchanged)]);
+    let recovered = RecoveredReplicaLog::open(&log, Epoch(1)).await.unwrap();
+    assert_eq!(recovered.base, old_base);
+    assert!(recovered.entries.contains_key(&LogPosition(21)));
+}
+
+#[tokio::test]
+async fn replay_context_requires_a_nonzero_point_and_bounded_nonempty_bytes() {
+    for (point, context) in [
+        (0, Bytes::from_static(b"invalid zero base")),
+        (20, Bytes::new()),
+        (20, Bytes::from(vec![0; MAX_LOG_REPLAY_CONTEXT_BYTES + 1])),
+    ] {
+        let log = PagedLog::new([(1, contextual_page(point, &[], context))]);
+        assert!(matches!(
+            RecoveredReplicaLog::open(&log, Epoch(1)).await,
+            Err(ReplError::Codec(message)) if message.contains("invalid local journal replay context")
+        ));
+    }
 }
 
 #[tokio::test]
@@ -141,8 +186,8 @@ async fn replay_stops_at_the_maximum_log_position() {
 
 #[tokio::test]
 async fn tail_reconciliation_checks_the_base_before_discarding_entries() {
-    let log = PagedLog::new([(21, page(Some(21), &[]))]);
-    let original = page(Some(20), &[21]);
+    let log = PagedLog::new([(21, page(Some(20), &[]))]);
+    let original = contextual_page(20, &[21], Bytes::from_static(b"original"));
     let mut replica = ReplicaInner {
         promise: watch::Sender::new(Epoch(1)),
         min_witness_point: LogPoint::default(),

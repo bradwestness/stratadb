@@ -12,13 +12,16 @@ pub(super) fn recover(
     journal: &mut NodeJournal,
     partition_id: u64,
 ) -> Result<JournalState, LogError> {
-    let saved = journal.load_replay_base(partition_id)?;
+    let saved = journal.load_trimmed_base(partition_id)?;
+    let replay_context = saved.and_then(|(_, context)| context.cloned());
+    let saved = saved.map(|(base, _)| base);
     let base = saved.map_or_else(LogPoint::default, |saved| saved.point);
     let mut state = JournalState {
         meta: journal.load_replica_meta(partition_id)?,
         base,
         last_position: base.position,
         checkpoint: saved.and_then(|saved| saved.checkpoint),
+        replay_context,
         ..JournalState::default()
     };
     if state.meta.is_some() {
