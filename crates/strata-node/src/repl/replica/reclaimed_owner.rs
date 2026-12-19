@@ -14,6 +14,32 @@ pub(in crate::repl) struct ReclaimedOwnerStartup {
 }
 
 impl ReplicaState {
+    /// Rechecks the admitted reclaimed prefix before archive reconciliation.
+    pub(in crate::repl) async fn verified_owner_replay_cut(
+        &self,
+        log: &impl LogDevice,
+        generation: u64,
+    ) -> Result<LogPoint, ReplError> {
+        let mut state = self.inner.lock().await;
+        resync_from_log_inner(log, &mut state).await?;
+        let cut = state.replay_point();
+        if cut.position.0 == 0 {
+            return Ok(cut);
+        }
+        let proof = state
+            .reclaimed_owner_startup
+            .as_ref()
+            .filter(|proof| proof.generation == generation)
+            .ok_or(ReplError::ReplayAnchorChanged)?;
+        if state.commit_index < cut.position
+            || !state.matches_replay_anchor(&proof.anchor)
+            || !proof.matches_live_anchor(log, &state)?
+        {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        Ok(cut)
+    }
+
     /// Records the published barrier identified in the verified startup head.
     /// The caller has verified the exact cut and installed a commit beyond it.
     pub(crate) async fn record_reclaimed_owner_startup(

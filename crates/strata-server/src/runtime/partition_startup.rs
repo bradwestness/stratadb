@@ -67,7 +67,7 @@ async fn recover_reclaimed_partition(
         network.protected_archive.is_none(),
         "protected archive startup requires a complete local journal prefix"
     );
-    let proof = ReclaimedJournalStartup::prepare(env, replica)
+    let proof = ReclaimedJournalStartup::prepare_for_node(env, replica, node_id)
         .await?
         .context("reclaimed journal changed during startup")?;
     let anchor = proof.replay_anchor().clone();

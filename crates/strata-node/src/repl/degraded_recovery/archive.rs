@@ -15,6 +15,9 @@ use super::super::degraded::{
 use super::super::error::ReplError;
 use super::super::rpc::{DegradedSegment, LogRecord, MAX_REPL_RPC_BYTES, decode_rpc};
 
+mod published;
+
+#[derive(Clone)]
 struct Segment {
     path: ObjectPath,
     read_token: Option<VersionToken>,
@@ -22,6 +25,7 @@ struct Segment {
     start: LogPosition,
     end: LogPosition,
     retained_end: LogPosition,
+    published_end: Option<LogPosition>,
     copied_only: bool,
 }
 
@@ -96,6 +100,7 @@ impl Archive {
         prefix: &str,
         listed: Vec<ObjectMeta>,
         check: StoreCheck,
+        through: LogPosition,
     ) -> Result<Self, ReplError> {
         let mut segments = Vec::new();
         let mut history = DegradedHistory::default();
@@ -106,10 +111,13 @@ impl Archive {
                     promised_epoch: epoch,
                 });
             }
+            if start > through {
+                continue;
+            }
             let limit = history.upload_limit(store, head, epoch).await?;
-            let retained = limit.retained_end(end);
+            let retained = limit.retained_end(end.min(through));
             let Some(retained_end) = retained
-                .or_else(|| limit.copied_end(head, end))
+                .or_else(|| limit.copied_end(head, end.min(through)))
                 .filter(|&limit| limit >= start)
             else {
                 continue;
@@ -121,6 +129,12 @@ impl Archive {
                 start,
                 end,
                 retained_end,
+                // An activation also publishes any preceding entries copied
+                // into its upload. The barrier is only a lower bound for
+                // entries written in that epoch, not for the upload itself.
+                published_end: retained
+                    .zip(limit.committed_range())
+                    .map(|(end, committed)| end.min(*committed.end())),
                 copied_only: retained.is_none(),
             });
         }

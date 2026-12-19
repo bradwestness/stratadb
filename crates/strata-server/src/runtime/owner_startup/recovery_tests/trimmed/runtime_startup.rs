@@ -8,6 +8,9 @@ use crate::{LogAdapterKind, RunningNode, ServerConfig, dev_config};
 
 use super::*;
 
+#[path = "runtime_startup/legacy_a5.rs"]
+mod legacy_a5;
+
 #[tokio::test]
 async fn passive_runtime_reads_the_reclaimed_prefix_and_retained_suffix() {
     for folded_suffix in [false, true] {
