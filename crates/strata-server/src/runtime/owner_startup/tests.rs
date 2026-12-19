@@ -1,6 +1,8 @@
 use std::num::NonZeroU64;
 
-use strata_node::coord::{A5ArchiveMode, ArchiveFenceRef, HeadCasOutcome, cas_update_head};
+use strata_node::coord::{
+    A5ArchiveMode, ArchiveFenceRef, HeadCasOutcome, LivenessRenewer, cas_update_head,
+};
 use strata_substrate::{Epoch, LogPosition};
 
 use super::super::tests::{staged_startup_config, startup_context};
@@ -8,6 +10,7 @@ use super::*;
 
 async fn staged_context(
     dir: &std::path::Path,
+    shared_only_a5: bool,
 ) -> (
     Arc<ServerContext>,
     HeadRecord,
@@ -15,6 +18,7 @@ async fn staged_context(
 ) {
     let cfg = staged_startup_config(dir);
     let (mut ctx, head, token) = startup_context(&cfg, 1).await;
+    ctx.shared_only_a5 = shared_only_a5;
     ctx.staged_a5 = TakeoverPolicy::configured(&cfg)
         .unwrap()
         .map(|policy| policy.streams().clone());
@@ -86,7 +90,7 @@ async fn wait_for_archive(ctx: &ServerContext, head: HeadRecord) -> PendingActiv
 #[tokio::test(start_paused = true)]
 async fn takeover_between_pending_head_reads_keeps_the_former_owner_online() {
     let dir = tempfile::tempdir().unwrap();
-    let (ctx, old, _uploader) = staged_context(dir.path()).await;
+    let (ctx, old, _uploader) = staged_context(dir.path(), false).await;
     let pending = wait_for_archive(&ctx, old.clone()).await;
     let successor = old
         .0
@@ -126,7 +130,7 @@ async fn takeover_between_pending_head_reads_keeps_the_former_owner_online() {
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_head_preserves_fencing_by_the_durable_local_promise() {
     let dir = tempfile::tempdir().unwrap();
-    let (ctx, head, _uploader) = staged_context(dir.path()).await;
+    let (ctx, head, _uploader) = staged_context(dir.path(), false).await;
     let pending = wait_for_archive(&ctx, head).await;
     ctx.replica
         .as_ref()
@@ -151,7 +155,7 @@ async fn an_unchanged_head_preserves_fencing_by_the_durable_local_promise() {
 #[tokio::test(start_paused = true)]
 async fn first_staged_store_error_defers_startup_with_backoff() {
     let dir = tempfile::tempdir().unwrap();
-    let (ctx, (head, token), _uploader) = staged_context(dir.path()).await;
+    let (ctx, (head, token), _uploader) = staged_context(dir.path(), false).await;
     let owner = PartitionOwner::new(
         ctx.node_id.clone(),
         head,
@@ -183,10 +187,77 @@ async fn first_staged_store_error_defers_startup_with_backoff() {
     );
 }
 
+#[tokio::test]
+async fn shared_cutover_store_error_retries_startup_with_the_bootstrap_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, (head, token), spawn_uploader) = staged_context(dir.path(), true).await;
+    let boot = ctx.env.local_node_epoch(&ctx.node_id).unwrap().get();
+    LivenessRenewer::new(&ctx.node_id, &ctx.zone, &ctx.advertise_addr, boot)
+        .unwrap()
+        .renew(ctx.env.as_ref())
+        .await
+        .unwrap();
+    let replica = ctx.replica.as_ref().unwrap();
+    let queue = ctx
+        .bootstrap_archive
+        .as_ref()
+        .unwrap()
+        .queue(&head)
+        .unwrap();
+    let mut publisher = PartitionOwner::new(ctx.node_id.clone(), head, token, Arc::clone(replica))
+        .unwrap()
+        .with_staged_archive(queue);
+    let uploader = spawn_uploader(&ctx);
+    let barrier = publisher
+        .recover_and_activate(ctx.env.as_ref())
+        .await
+        .unwrap();
+    let staged = publisher.head();
+    assert_eq!(staged.a5_archive_mode(), A5ArchiveMode::Staged);
+
+    // Inject the store error at the startup boundary after staged publication.
+    let owner = PartitionOwner::new(
+        ctx.node_id.clone(),
+        staged.clone(),
+        publisher.head_token().clone(),
+        Arc::clone(replica),
+    )
+    .unwrap();
+    let owner = attach_bootstrap(&ctx, owner).unwrap();
+    let error = ReplError::Store(StoreError::Unavailable("cutover head read".into()));
+    let activation = activation_after_error(&ctx, None, error).await.unwrap();
+    let Startup::WaitForArchive(pending) =
+        finish_activation(&ctx, Box::new(owner), None, activation)
+            .await
+            .unwrap()
+    else {
+        panic!("expected startup to defer the cutover");
+    };
+    assert!(!ctx.is_ready());
+    assert!(ctx.owner_store().await.is_none());
+
+    let load = || load_head(ctx.env.primary_store(), "p0");
+    let state = retry_staged_startup(&ctx, None, None, pending, load)
+        .await
+        .unwrap();
+    assert!(matches!(state, Some(Startup::Ready)));
+    let installed = ctx.owner_store().await.unwrap();
+    let installed = installed.lock().await;
+    assert_eq!(
+        installed.owner().head().a5_archive_mode(),
+        A5ArchiveMode::Shared
+    );
+    assert_eq!(installed.owner().head().owner_node_epoch, boot);
+    assert_eq!(installed.owner().commit_index(), barrier);
+    drop(installed);
+    ctx.trigger_shutdown();
+    uploader.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn ambiguous_staged_cas_reloads_and_rehydrates_the_committed_head() {
     let dir = tempfile::tempdir().unwrap();
-    let (ctx, head, uploader) = staged_context(dir.path()).await;
+    let (ctx, head, uploader) = staged_context(dir.path(), false).await;
     let mut pending = wait_for_archive(&ctx, head.clone()).await;
     tokio::time::resume();
     let uploader = uploader(&ctx);

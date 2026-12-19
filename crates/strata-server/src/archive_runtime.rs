@@ -79,7 +79,12 @@ impl ArchiveSource {
         let worker = ArchiveWorker::prepare(ctx, &source)
             .await?
             .context("staged A5 uploader did not start")?;
-        let store = store.with_staged_archive(Arc::clone(&worker.queue));
+        let queue = Arc::clone(&worker.queue);
+        let store = if ctx.shared_only_a5 {
+            store.with_shared_a5_archive(queue)
+        } else {
+            store.with_staged_archive(queue)
+        };
         source.drive = ArchiveDrive::Prepared(Arc::new(Mutex::new(Some(worker))));
         Ok((store, source))
     }

@@ -109,6 +109,9 @@ pub struct NetworkConfig {
     /// Make live degraded owners wait for a protected shared segment before publishing A5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub staged_a5: bool,
+    /// Cut over to the continuously protected shared archive for synchronous A5.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_only_a5: bool,
     /// Enable automatic takeover for archive streams that the operator verifies
     /// have been continuously protected against deletion and replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,8 +150,15 @@ impl Default for NetworkConfig {
             group_depth: None,
             require_degraded_archive: false,
             staged_a5: false,
+            shared_only_a5: false,
             protected_archive: None,
         }
+    }
+}
+
+impl NetworkConfig {
+    pub(crate) const fn stages_a5(&self) -> bool {
+        self.staged_a5 || self.shared_only_a5
     }
 }
 

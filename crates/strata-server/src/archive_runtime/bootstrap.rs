@@ -100,9 +100,7 @@ pub(crate) async fn prepare_bootstrap(
         return Ok(None);
     };
     let restart = should_stage_restart(ctx, head).await;
-    let recovering_shared_shrink =
-        head.uses_shared_a5() && !head.activated && head.prev_quorum.is_some();
-    if !restart && !recovering_shared_shrink && !should_stage_initial_barrier(head) {
+    if !restart && !should_stage_startup(ctx, head) {
         return Ok(None);
     }
     validate_staged_scope(ctx, head)?;
@@ -121,6 +119,13 @@ pub(crate) async fn prepare_bootstrap(
     let (archive, worker) = BootstrapArchive::open(ctx, head, resumed)?;
     ctx.bootstrap_archive = Some(archive);
     Ok(Some(worker))
+}
+
+fn should_stage_startup(ctx: &ServerContext, head: &PartitionHead) -> bool {
+    let recovering_shared_shrink =
+        head.uses_shared_a5() && !head.activated && head.prev_quorum.is_some();
+    let cutting_over = ctx.shared_only_a5 && !head.requires_protected_a5_recovery();
+    recovering_shared_shrink || cutting_over || should_stage_initial_barrier(head)
 }
 
 fn should_stage_initial_barrier(head: &PartitionHead) -> bool {

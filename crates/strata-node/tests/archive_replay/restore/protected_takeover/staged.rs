@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "staged/admission.rs"]
 mod admission;
+#[path = "staged/configured.rs"]
+mod configured;
 #[path = "staged/log_binding.rs"]
 mod log_binding;
 #[path = "staged/publication.rs"]
@@ -346,6 +348,7 @@ fn paused_env(path: ObjectPath) -> Arc<RecoveryEnv<PausedReadStore>> {
         hold_reads: AtomicBool::new(false),
         lose_write_reply: AtomicBool::new(false),
         fail_readback: AtomicBool::new(false),
+        staged_activation_read: std::sync::Mutex::new(None),
         reading: Notify::new(),
         release: Semaphore::new(0),
     });
@@ -359,8 +362,32 @@ struct PausedReadStore {
     hold_reads: AtomicBool,
     lose_write_reply: AtomicBool,
     fail_readback: AtomicBool,
+    staged_activation_read: std::sync::Mutex<Option<ActivationReadFault>>,
     reading: Notify,
     release: Semaphore,
+}
+
+enum ActivationReadFault {
+    Pause,
+    Unavailable,
+}
+
+impl PausedReadStore {
+    fn take_activation_read_fault(
+        &self,
+        path: &ObjectPath,
+        obj: &Object,
+    ) -> Option<ActivationReadFault> {
+        let mut fault = self.staged_activation_read.lock().unwrap();
+        if path == &self.path && fault.is_some() {
+            let head = PartitionHead::from_json_bytes(&obj.bytes).unwrap();
+            if head.activated && head.a5_archive_mode() == strata_node::coord::A5ArchiveMode::Staged
+            {
+                return fault.take();
+            }
+        }
+        None
+    }
 }
 
 impl ObjectStore for PausedReadStore {
@@ -376,7 +403,20 @@ impl ObjectStore for PausedReadStore {
             self.reading.notify_one();
             self.release.acquire().await.unwrap().forget();
         }
-        self.inner.get(path, range).await
+        let obj = self.inner.get(path, range).await?;
+        match self.take_activation_read_fault(path, &obj) {
+            Some(ActivationReadFault::Pause) => {
+                self.reading.notify_one();
+                self.release.acquire().await.unwrap().forget();
+            }
+            Some(ActivationReadFault::Unavailable) => {
+                return Err(StoreError::Unavailable(
+                    "first read after staged activation".into(),
+                ));
+            }
+            None => {}
+        }
+        Ok(obj)
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {

@@ -1,7 +1,12 @@
 //! Cuts over an activated protected owner to the shared archive for A5.
 
+use std::sync::Arc;
+
 use rand::RngCore;
 use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition};
+use tokio::sync::Mutex;
+
+use crate::doc::JournalUploadQueue;
 
 use crate::archive::previous_activation;
 use crate::coord::head_store::cas_update_head_checked;
@@ -12,6 +17,42 @@ use super::degraded::verify_authority;
 use super::{PartitionOwner, ReplError, staged_authority};
 
 impl PartitionOwner {
+    /// Enables shared-only A5 after the first staged activation proves the journal prefix.
+    ///
+    /// Run this queue independently of the owner, with a continuously protected
+    /// primary store and matching journal and boot. Every eligible reader and writer
+    /// must support the shared A5 head format before using this option.
+    #[must_use]
+    pub fn with_shared_a5_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
+        self.staged_archive = Some(staged_authority::StagedArchive::Protected {
+            queue,
+            enable_shared_a5: true,
+        });
+        self
+    }
+
+    pub(super) async fn enable_configured_shared_a5<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<(), ReplError> {
+        if self.head.degraded
+            && !self.head.uses_shared_a5()
+            && self
+                .staged_archive
+                .as_ref()
+                .is_some_and(staged_authority::StagedArchive::enables_shared_a5)
+        {
+            // A staged head is already durable, but serving must wait for
+            // cutover even if this recovery attempt errors or is cancelled.
+            self.ready = false;
+            let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+            self.check_local_not_fenced(log).await?;
+            Box::pin(self.cut_over_shared_a5(env, log)).await?;
+            self.ready = true;
+        }
+        Ok(())
+    }
+
     pub(super) async fn verify_shared_successor<E: Env>(
         &self,
         env: &E,
@@ -103,14 +144,22 @@ impl PartitionOwner {
 
     /// Irreversibly switches degraded A5 commits to verified shared receipts.
     ///
-    /// The owner must have activated through protected staged takeover, and the
-    /// caller must keep the primary stream protected continuously. All eligible
+    /// The owner must have a protected staged uploader, and the caller must
+    /// keep the primary stream protected continuously. All eligible
     /// readers and writers must understand the shared revision before enabling it.
     /// Returns whether this call published the cutover.
     pub async fn enable_shared_a5<E: Env>(&mut self, env: &E) -> Result<bool, ReplError> {
         self.require_ready_not_fenced(env).await?;
-        let target = self.commit_index;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        self.cut_over_shared_a5(env, log).await
+    }
+
+    async fn cut_over_shared_a5<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<bool, ReplError> {
+        let target = self.commit_index;
         let latest =
             verify_authority(env, &self.head, &self.node_id, target, self.store_check()).await;
         let (head, token) = self.map_fenced(latest)?;

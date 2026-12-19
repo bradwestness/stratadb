@@ -130,7 +130,8 @@ impl RunningNode {
             replica,
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
-        if cfg.network.staged_a5 {
+        ctx.shared_only_a5 = cfg.network.shared_only_a5;
+        if cfg.network.stages_a5() {
             ctx.staged_a5 = takeover.as_ref().map(TakeoverPolicy::streams).cloned();
         }
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
