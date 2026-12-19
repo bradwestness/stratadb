@@ -143,10 +143,12 @@ Replay v3 in position order using the journal codec. After validating the frame,
 
 ### 3.2 Node-Wide Local Journal (`FormattedJournal` / `NodeJournal`)
 
-A single shared append-only segmented journal per node serves all hosted partitions so one group-commit `fdatasync` persists batches across every active partition.
+A single shared append-only segmented journal per node serves all hosted partitions. Each active batch uses one group-commit `fdatasync` for the record data, followed by durable publication of the confirmed end.
 
 - **Directory layout:**
-  - `journal/seg-{seq:012}.log` — active and sealed segments (target roll size `64 MiB`).
+  - `journal/seg-{seq:012}.open` — the active shared segment.
+  - `journal/seg-{seq:012}.end` — the active segment's durable confirmed-end marker.
+  - `journal/seg-{seq:012}.log` — sealed shared segments (target roll size `64 MiB`).
   - `journal/bases.bin` — durable per-partition base & truncation table, replaced atomically via write → `fsync` → rename → dir-`fsync` before the trimmer deletes any old segment.
   - `promises/{partition_id}.json` (or packed promise store) — durable `promised_epoch` per partition, fsynced before answering `Promise` / `Append`. A partition with no valid promise record has **no state**, even if journal entries exist for it (prevents a wiped node from rejoining a quorum and violating `I3`).
   - `node.json` — persisted `node_id` (if generated) and strictly monotonic `node_epoch` bumped on every boot.
@@ -171,6 +173,28 @@ The record area begins at offset 32 and interleaves `STJC` controls and unflagge
 If a link reports an error and the canonical name resolves to the synced inode, the writer proceeds with finalization. An uncertain link result preserves staging and returns a confirmation handle. Finalization removes the staging link and syncs the pinned staging directory. It verifies the final file's length, bytes, and identity, syncs the file and journal directory, and rechecks the namespace and verified file version. A confirmation handle repeats finalization under the original directory lock. A new write reconciles leftover staging before checking for an existing sequence.
 
 Legacy recovery rejects duplicate sequences and checks each segment header against its filename before reclaiming files. Shared recovery validates the namespace and the `STJX` v2 index under the directory lock. It reconciles staging, syncs the file and directory, and checks that the canonical name still refers to the validated file. Partition replay checks each selected record's checksum and partition identity and each extent's position bounds and digest. Replay publishes the recovered state after the visit succeeds.
+
+#### Active Segment Confirmed End
+
+An active segment has zero flags and a zero `index_crc32c`. The directory lock covers active creation, append and recovery. The standalone sealed writer refuses a sequence with an active file or marker. Creation publishes a marker at offset 32 before publishing the empty active segment so recovery can finish an interrupted creation.
+
+Provision the journal directory before opening an active segment. For the journal directory and each newly created ancestor, sync its parent directory to persist the new entry before any active open or append acknowledgment. Syncing the journal directory persists entries inside it. Durability of the journal directory's own name depends on its parent.
+
+```text
+Offset  Size  Field
+0       8     magic          "STNJEND1"
+8       8     sequence       nonzero u64 LE, matches the segment filename
+16      8     confirmed_end  u64 LE, exclusive byte offset in the active file
+24      4     crc32c         u32 LE (over bytes 0..24)
+```
+
+After syncing the appended records, the writer syncs a fresh marker in the private staging directory, renames it over the previous marker and syncs both directories before acknowledging the batch. An uncertain append faults the handle until reopen.
+
+The active format additionally requires a filesystem configuration with crash-atomic rename from the private staging directory into the journal directory. A crash during replacement, including before either directory sync completes, must leave the canonical `.end` name referring to either the previous durable marker or the newly synced marker. A crash during initial marker publication may leave the name absent or referring to the synced empty marker.
+
+The filesystem and storage stack must keep all synced bytes below the confirmed end readable and unchanged if a crash or power loss interrupts an append or the truncation of an unconfirmed tail. The confirmed end can fall within a sector, so either operation can touch a sector that also holds confirmed bytes.
+
+Reopen validates the active header and every record through the confirmed end before modifying the file. A missing or invalid marker for an existing file, a truncated confirmed prefix, or any invalid record within that prefix prevents recovery. Bytes beyond the confirmed end belong to an unconfirmed append and are discarded even if some frames are complete. This keeps failed writeback from turning cache-visible bytes into confirmed records. Reopen syncs the file and directory before exposing the confirmed prefix. Legacy recovery refuses directories with an active file or confirmed-end marker.
 
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
@@ -209,7 +233,7 @@ Offset  Size  Field
 
 Each extent starts with `partition_id`, followed by `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. All five fields are little-endian `u64` values. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control records, so a reset or truncate to an empty boundary can contribute position zero.
 
-In v1 the table length is exactly `40 * entry_count`. In v2 each row ends with a 32-byte SHA-256 digest of that extent's exact encoded record bytes, including record checksums. The v2 table length is exactly `72 * entry_count`, and the footer checksum covers the digests along with the extent fields. Both versions limit the table to 64 MiB. Before seeking to the table or allocating extent storage, the sealed reader requires at least 48 record bytes per claimed extent in aggregate and verifies that the footer checksum matches `index_crc32c` in the header. The reader then validates the table's extent coverage and recalculates the footer checksum. It verifies each selected extent's digest while streaming its records. An unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
+In v1 the table length is exactly `40 * entry_count`. In v2 each row ends with a 32-byte SHA-256 digest of that extent's exact encoded record bytes, including record checksums. The v2 table length is exactly `72 * entry_count`, and the footer checksum covers the digests along with the extent fields. Both versions limit the table to 64 MiB. Before seeking to the table or allocating extent storage, the sealed reader requires at least 48 record bytes per claimed extent in aggregate and verifies that the footer checksum matches `index_crc32c` in the header. The reader then validates the table's extent coverage and recalculates the footer checksum. It verifies each selected extent's digest while streaming its records. Active recovery validates records up to the durable confirmed end and discards any torn append beyond it (`LD1`–`LD4`).
 
 #### Trimming & Disk Headroom
 

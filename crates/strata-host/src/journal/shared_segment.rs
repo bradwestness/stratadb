@@ -1,5 +1,8 @@
-//! Immutable segments of the node-wide journal.
+//! Active and sealed segments of the node-wide journal.
 
+mod active;
+mod active_scan;
+mod confirmed_end;
 mod directory;
 mod header;
 mod record;
@@ -22,6 +25,7 @@ use super::shared_format::{JournalExtent, SegmentIndex};
 use directory::{LockedDirectory, same_file_version};
 use staging::Staging;
 
+pub use active::ActiveSegment;
 pub use record::{JournalEntry, SegmentRecord};
 pub use writer::{PendingSealedSegment, SealedWriteError, write_sealed_segment};
 
@@ -177,6 +181,10 @@ fn segment_name(sequence: NonZeroU64) -> String {
 }
 
 fn open_segment_file(path: &Path) -> Result<File, LogError> {
+    open_segment(path, false)
+}
+
+fn open_segment(path: &Path, writable: bool) -> Result<File, LogError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|err| LogError::Io(format!("inspect shared segment {}: {err}", path.display())))?;
     if !metadata.is_file() {
@@ -188,16 +196,21 @@ fn open_segment_file(path: &Path) -> Result<File, LogError> {
     #[cfg(target_os = "linux")]
     let opened = {
         use rustix::fs::{Mode, OFlags, open};
+        let access = if writable {
+            OFlags::RDWR
+        } else {
+            OFlags::RDONLY
+        };
         open(
             path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         )
         .map(File::from)
         .map_err(io::Error::from)
     };
     #[cfg(not(target_os = "linux"))]
-    let opened = File::open(path);
+    let opened = fs::OpenOptions::new().read(true).write(writable).open(path);
     let file = opened
         .map_err(|err| LogError::Io(format!("open shared segment {}: {err}", path.display())))?;
     if !file.metadata().map_err(|err| segment_io(&err))?.is_file() {

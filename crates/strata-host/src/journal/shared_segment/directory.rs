@@ -1,4 +1,4 @@
-//! Pins the journal namespace while publishing or recovering sealed segments.
+//! Pins the journal namespace while publishing or recovering shared segments.
 
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use strata_substrate::LogError;
 
-use crate::journal::recovery::parse_segment_id;
 #[cfg(target_os = "linux")]
 use crate::journal::segment_io::acquire_dir_lock;
+use crate::journal::segment_names::parse_segment_id;
 
 use super::header::read_header;
 use super::{open_segment_file, segment_path};
@@ -114,17 +114,20 @@ impl LockedDirectory {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn link(&self, file: &File, sequence: NonZeroU64) -> Result<(), LogError> {
+        self.link_name(file, &super::segment_name(sequence))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn link_name(&self, file: &File, name: &str) -> Result<(), LogError> {
         use rustix::fs::{AtFlags, CWD, linkat};
 
-        let name = super::segment_name(sequence);
         // procfs follows the open descriptor without the capability required by AT_EMPTY_PATH.
         linkat(
             CWD,
             descriptor_path(file),
             &self.directory,
-            &name,
+            name,
             AtFlags::SYMLINK_FOLLOW,
         )
         .map_err(|err| {
@@ -136,7 +139,7 @@ impl LockedDirectory {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn link(&self, _file: &File, _sequence: NonZeroU64) -> Result<(), LogError> {
+    pub(super) fn link_name(&self, _file: &File, _name: &str) -> Result<(), LogError> {
         Err(unsupported())
     }
 }
