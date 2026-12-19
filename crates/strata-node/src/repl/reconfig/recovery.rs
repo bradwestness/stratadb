@@ -19,11 +19,22 @@ impl PartitionOwner {
         proposed: &PartitionHead,
     ) -> Result<(), ReplError> {
         if !self.local_replica.has_reclaimed_owner_startup().await {
+            if self.head.degraded && self.local_replica.replay_base().await.position.0 != 0 {
+                return Err(ReplError::InvalidRequest(
+                    "legacy A5 restart requires a verified reclaimed journal prefix".into(),
+                ));
+            }
             return if self.head.activated {
                 self.require_restart_barrier().await
             } else {
                 Ok(())
             };
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        if self.head.degraded {
+            self.local_replica
+                .verified_owner_replay_cut(log, self.head.generation)
+                .await?;
         }
         let prior = proposed.prev_quorum.as_ref();
         let Some(epoch) = self
@@ -34,7 +45,6 @@ impl PartitionOwner {
         else {
             return Ok(());
         };
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         if prior.is_none_or(|prior| prior.replicas.contains(&self.node_id))
             && local_reclaimed_quorum_witness(env, log, &self.head, &self.local_replica, epoch)
                 .await?

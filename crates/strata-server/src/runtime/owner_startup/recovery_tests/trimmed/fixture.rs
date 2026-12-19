@@ -19,14 +19,33 @@ impl Fixture {
         fold_through_expiration: bool,
         restart: bool,
     ) -> Self {
-        let mut env = TestEnv::new(MemoryLogDevice::new()).await;
-        let head = PartitionHead::initial(
-            PARTITION,
-            OWNER,
+        Self::with_replicas(
             [OWNER.to_owned(), PEER.to_owned()].into(),
-            1,
+            elapsed,
+            fold_through_expiration,
+            restart,
         )
-        .unwrap();
+        .await
+    }
+
+    pub(super) async fn legacy_a5() -> Self {
+        Self::with_replicas(
+            [OWNER.to_owned()].into(),
+            Duration::from_secs(301),
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn with_replicas(
+        replicas: std::collections::BTreeSet<String>,
+        elapsed: Duration,
+        fold_through_expiration: bool,
+        restart: bool,
+    ) -> Self {
+        let mut env = TestEnv::new(MemoryLogDevice::new()).await;
+        let head = PartitionHead::initial(PARTITION, OWNER, replicas, 1).unwrap();
         create_head(env.primary_store(), &head).await.unwrap();
         let owner = activate(&env).await;
         let mut documents = PartitionDocumentStore::open_recovered_with_overlay(

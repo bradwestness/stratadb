@@ -35,6 +35,7 @@ pub struct ReclaimedJournalStartup {
     anchor: LogReplayAnchor,
     expiration: LogEntry,
     witness: LogEntry,
+    legacy_archive_verified: bool,
 }
 
 impl ReclaimedJournalStartup {
@@ -53,6 +54,27 @@ impl ReclaimedJournalStartup {
         env: &E,
         replica: &ReplicaState,
     ) -> Result<Option<Self>, DocError> {
+        Self::prepare_startup(env, replica, None).await
+    }
+
+    /// Prepares a reclaimed startup proof for the local node. An ordinary degraded
+    /// owner can also prove the expiration entry using its acknowledged legacy archive.
+    ///
+    /// # Errors
+    /// Returns an error if the reclaimed journal or its published evidence fails verification.
+    pub async fn prepare_for_node<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: &str,
+    ) -> Result<Option<Self>, DocError> {
+        Self::prepare_startup(env, replica, Some(node_id)).await
+    }
+
+    async fn prepare_startup<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: Option<&str>,
+    ) -> Result<Option<Self>, DocError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let Some(anchor) = startup_anchor(replica, log).await? else {
             return Ok(None);
@@ -65,25 +87,15 @@ impl ReclaimedJournalStartup {
             .ok_or(ReclaimedReplayError::ExpiryProof(context.expiration_entry))?;
         context.verify_expiration_entry(&expiration)?;
         verify_cut_tables(env, &context).await?;
-        let witness = match activation_witness(env, replica, &head, context.expiration_entry).await
-        {
-            Ok(Some(witness)) => witness,
-            // A covering fold can prove the commit independently of owner history.
-            history => read_fold_witness(env, replica, scope, &head, &context)
-                .await
-                .map_err(|error| match error {
-                    DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)) => {
-                        history.err().unwrap_or(error)
-                    }
-                    other => other,
-                })?,
-        };
+        let (witness, legacy_archive_verified) =
+            startup_witness(env, replica, &head, &context, &expiration, node_id).await?;
         Ok(Some(Self {
             head,
             token,
             anchor,
             expiration,
             witness,
+            legacy_archive_verified,
         }))
     }
 
@@ -129,6 +141,34 @@ impl ReclaimedJournalStartup {
             .into());
         }
         Ok(())
+    }
+}
+
+async fn startup_witness<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    head: &PartitionHead,
+    context: &DocumentReplayContext,
+    expiration: &LogEntry,
+    node_id: Option<&str>,
+) -> Result<(LogEntry, bool), DocError> {
+    let history = activation_witness(env, replica, head, context.expiration_entry).await;
+    if let Ok(Some(witness)) = history {
+        return Ok((witness, false));
+    }
+    // A covering fold can prove the commit independently of owner history.
+    match read_fold_witness(env, replica, context.scope.clone(), head, context).await {
+        Ok(witness) => Ok((witness, false)),
+        Err(DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)))
+            if owner::can_use_legacy_archive(head, node_id) =>
+        {
+            owner::verify_legacy_archive(env, head, context.base, Some(expiration)).await?;
+            Ok((expiration.clone(), true))
+        }
+        Err(error @ DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_))) => {
+            Err(history.err().unwrap_or(error))
+        }
+        Err(error) => Err(error),
     }
 }
 

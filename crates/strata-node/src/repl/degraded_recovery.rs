@@ -1,14 +1,18 @@
 //! Degraded RF-1 segment recovery (`A5`, `A6`, `I1`).
 
 mod archive;
+mod readback;
+
+use std::time::Duration;
 
 use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectPath, ObjectStore,
 };
 
-use crate::coord::PartitionHead;
+use crate::coord::{PartitionHead, load_owner_history_entry};
 
 use self::archive::Archive;
+use self::readback::ArchiveReadback;
 use super::degraded::StoreCheck;
 use super::error::ReplError;
 use super::replica::ReplicaState;
@@ -33,41 +37,101 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     local_replica: &ReplicaState,
     check: StoreCheck,
 ) -> Result<DegradedRecoveryResult, ReplError> {
-    let partition = &head.partition_id;
     let store = env.primary_store();
+    let cut = if head.degraded {
+        local_replica
+            .verified_owner_replay_cut(log, head.generation)
+            .await?
+    } else {
+        LogPoint::default()
+    };
+    let archive = load_archive(store, head, check, LogPosition(u64::MAX)).await?;
+    if cut.position.0 != 0 {
+        archive
+            .verify_published_prefix(store, head, cut, None)
+            .await?;
+    }
+    let summary = summarize_archive(store, head, local_replica, &archive, cut).await?;
+    if cut.position.0 != 0
+        && local_replica
+            .verified_owner_replay_cut(log, head.generation)
+            .await?
+            != cut
+    {
+        return Err(ReplError::ReplayAnchorChanged);
+    }
+    let decision = recovery_decision(head, local_replica, &archive, &summary).await?;
+    if let RecoveryDecision::Reconcile = decision {
+        reconcile_archive(store, log, head, local_replica, &archive, &summary).await?;
+    }
+    if let RecoveryDecision::Ignore = decision {
+        return Ok(DegradedRecoveryResult {
+            recovered_pos: cut.position,
+            verified_uploaded_pos: cut.position,
+        });
+    }
+    Ok(DegradedRecoveryResult {
+        recovered_pos: summary.last.position,
+        verified_uploaded_pos: summary.reusable_upload_prefix(&archive, head, cut, &decision),
+    })
+}
+
+/// Verifies legacy coverage before a reclaimed owner can reserve a boot or publish liveness.
+pub(crate) async fn verify_legacy_archive_startup<E: Env>(
+    env: &E,
+    head: &PartitionHead,
+    cut: LogPoint,
+    expiration: Option<&LogEntry>,
+    io_timeout: Duration,
+) -> Result<(), ReplError> {
+    let store = ArchiveReadback::new(env.primary_store(), env.clock(), io_timeout);
+    if let Some(entry) = expiration {
+        require_acknowledged_expiration(&store, head, entry).await?;
+    }
+    let through = expiration.map_or(cut.position, |entry| entry.position);
+    load_archive(&store, head, StoreCheck::StagedRecovery, through)
+        .await?
+        .verify_published_prefix(&store, head, cut, expiration)
+        .await
+}
+
+async fn require_acknowledged_expiration(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+    entry: &LogEntry,
+) -> Result<(), ReplError> {
+    let activation = load_owner_history_entry(store, head, entry.epoch).await?;
+    if activation.is_some_and(|activation| {
+        !activation.is_abandoned()
+            && activation
+                .first_position
+                .is_some_and(|first| first <= entry.position)
+            && activation
+                .last_position
+                .is_some_and(|last| last >= entry.position)
+    }) {
+        return Ok(());
+    }
+    Err(ReplError::InvalidRequest(format!(
+        "legacy A5 owner history does not acknowledge expiration entry at {} in epoch {}",
+        entry.position.0, entry.epoch.0
+    )))
+}
+
+async fn load_archive(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+    check: StoreCheck,
+    through: LogPosition,
+) -> Result<Archive, ReplError> {
+    let partition = &head.partition_id;
     let prefix = ObjectPath::parse(format!("partitions/{partition}/degraded"))
         .map_err(|e| ReplError::Codec(format!("invalid degraded prefix: {e}")))?;
     let listed = store
         .list(Some(&prefix), None)
         .await
         .map_err(|err| check.store_error(err, LogPosition(0), "degraded segment list failed"))?;
-    let archive = Archive::load(store, head, &format!("{prefix}/"), listed, check).await?;
-    let summary = summarize_archive(store, head, local_replica, &archive).await?;
-    let decision = recovery_decision(head, local_replica, &archive, &summary).await?;
-    if let RecoveryDecision::Reconcile = decision {
-        reconcile_archive(store, log, head, local_replica, &archive, &summary).await?;
-    }
-    if let RecoveryDecision::Ignore = decision {
-        return Ok(DegradedRecoveryResult::default());
-    }
-    let verified_uploaded_pos = if head.prev_quorum.is_some() {
-        LogPosition(0)
-    } else if matches!(decision, RecoveryDecision::Reconcile) {
-        summary.last.position
-    } else {
-        summary.matched_prefix
-    };
-    // Activation must republish any recovered entries that would disappear
-    // from the archive when a later head no longer carries the A5 floor.
-    let verified_uploaded_pos = archive
-        .first_copied_position()
-        .map_or(verified_uploaded_pos, |first| {
-            verified_uploaded_pos.min(LogPosition(first.0 - 1))
-        });
-    Ok(DegradedRecoveryResult {
-        recovered_pos: summary.last.position,
-        verified_uploaded_pos,
-    })
+    Archive::load(store, head, &format!("{prefix}/"), listed, check, through).await
 }
 
 #[derive(Default)]
@@ -81,6 +145,27 @@ struct ArchiveSummary {
 }
 
 impl ArchiveSummary {
+    fn reusable_upload_prefix(
+        &self,
+        archive: &Archive,
+        head: &PartitionHead,
+        cut: LogPoint,
+        decision: &RecoveryDecision,
+    ) -> LogPosition {
+        let verified = if head.prev_quorum.is_some() {
+            cut.position
+        } else if matches!(decision, RecoveryDecision::Reconcile) {
+            self.last.position
+        } else {
+            self.matched_prefix
+        };
+        // Activation must republish any recovered entries that would disappear
+        // from the archive when a later head no longer carries the A5 floor.
+        archive
+            .first_copied_position()
+            .map_or(verified, |first| verified.min(LogPosition(first.0 - 1)))
+    }
+
     fn record(
         &mut self,
         entry: &LogEntry,
@@ -128,9 +213,15 @@ async fn summarize_archive<S: ObjectStore>(
     head: &PartitionHead,
     local: &ReplicaState,
     archive: &Archive,
+    cut: LogPoint,
 ) -> Result<ArchiveSummary, ReplError> {
-    let mut summary = ArchiveSummary::default();
-    for (start, span) in archive.spans() {
+    let mut summary = ArchiveSummary {
+        last: cut,
+        matched_prefix: cut.position,
+        ..ArchiveSummary::default()
+    };
+    for (start, span) in archive.spans().filter(|(_, span)| span.end > cut.position) {
+        let start = start.max(LogPosition(cut.position.0 + 1));
         let (epoch, entries) = archive
             .read_span(store, &head.partition_id, start, span)
             .await?;

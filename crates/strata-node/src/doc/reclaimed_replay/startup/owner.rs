@@ -8,7 +8,7 @@ use crate::coord::{PartitionHead, load_owner_history_entry_with_mode};
 use crate::doc::DocError;
 use crate::doc::record::DocLogRecord;
 use crate::object_io::MetadataIo;
-use crate::repl::{LogRecord, ReplError, ReplicaState};
+use crate::repl::{LogRecord, ReplError, ReplicaState, verify_legacy_archive_startup};
 use crate::sst::manifest::{ManifestStore, SstManifest};
 use crate::sst::{BaseSnapshot, SstStoreError};
 
@@ -19,24 +19,42 @@ use super::{
 
 const REPLAY_PAGE_SIZE: usize = 512;
 
+pub(super) fn can_use_legacy_archive(head: &PartitionHead, node_id: Option<&str>) -> bool {
+    node_id == Some(head.owner.as_str())
+        && head.degraded
+        && !head.sealed_recovery_required
+        && head.shared_a5_since_epoch.is_none()
+}
+
+pub(super) async fn verify_legacy_archive<E: SharedPrimaryStore>(
+    env: &E,
+    head: &PartitionHead,
+    cut: LogPoint,
+    expiration: Option<&LogEntry>,
+) -> Result<(), DocError> {
+    verify_legacy_archive_startup(env, head, cut, expiration, super::METADATA_READ_TIMEOUT)
+        .await
+        .map_err(DocError::from)
+}
+
 impl ReclaimedJournalStartup {
-    /// Checks the ordinary owner's serving fold before boot admission and
+    /// Checks the owner's serving fold before boot admission and
     /// records the published barrier covered by the verified cut or suffix.
     pub async fn install_for_owner<E: SharedPrimaryStore>(
         mut self,
         env: &E,
         replica: &ReplicaState,
     ) -> Result<(PartitionHead, VersionToken), DocError> {
-        if self.head.degraded
-            || self.head.sealed_recovery_required
-            || self.head.shared_a5_since_epoch.is_some()
-        {
+        if self.head.sealed_recovery_required || self.head.shared_a5_since_epoch.is_some() {
             return Err(ReclaimedReplayError::Invalid(
-                "protected or degraded owner startup requires a complete local journal prefix",
+                "sealed or shared-only owner startup requires a complete local journal prefix",
             )
             .into());
         }
         self.verify_serving_fold(env, replica).await?;
+        if self.head.degraded && !self.legacy_archive_verified {
+            verify_legacy_archive(env, &self.head, self.anchor.base.point, None).await?;
+        }
         let prior_epoch = if self.head.activated {
             Some(self.head.epoch)
         } else {

@@ -6,6 +6,7 @@ mod archive_commit;
 mod codec;
 mod degraded;
 mod degraded_recovery;
+pub(crate) use degraded_recovery::verify_legacy_archive_startup;
 pub mod error;
 pub mod failover;
 mod fenced_activation;
