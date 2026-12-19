@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::future::{Future, ready};
 use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,9 +14,9 @@ use tokio::sync::Notify;
 use crate::ChildObjectPage;
 use crate::traits::{Clock, LogDevice, ObjectStore, Transport};
 use crate::types::{
-    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
-    MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
-    TransportError, VersionToken, WallTime,
+    ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy,
+    ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
 };
 
 #[derive(Clone, Debug)]
@@ -359,6 +359,25 @@ impl LogDevice for MemoryLogDevice {
     async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
         let guard = self.state.lock().map_err(|e| LogError::Io(e.to_string()))?;
         Ok(guard.meta.clone())
+    }
+
+    fn with_promised_epoch(
+        &self,
+        epoch: Epoch,
+        install: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        let guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => return Err(LogError::Io(error.to_string())),
+        };
+        Ok(Some(
+            guard
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.promised_epoch == epoch)
+                && install(),
+        ))
     }
 
     async fn save_recovery_checkpoint(

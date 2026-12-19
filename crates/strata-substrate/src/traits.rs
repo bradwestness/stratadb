@@ -10,9 +10,9 @@ use rand::RngCore;
 
 use crate::ChildObjectPage;
 use crate::types::{
-    ByteRange, DurabilityClass, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
-    MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
-    TransportError, WallTime,
+    ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy,
+    ReplicaMeta, StoreError, Stored, TransportError, WallTime,
 };
 
 /// One shallow listing page and its opaque continuation, if more pages may follow.
@@ -183,6 +183,18 @@ pub trait LogDevice: Send + Sync {
 
     /// Loads durable replica metadata if previously saved.
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
+
+    /// Runs a short in-memory installation while the durable promise equals `epoch`.
+    /// The callback must neither reenter the log device nor block on other work.
+    /// Returns `None` while the promise cannot be checked without waiting.
+    /// A different promise or an unsupported device returns `Some(false)`.
+    fn with_promised_epoch(
+        &self,
+        _epoch: Epoch,
+        _install: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        Ok(Some(false))
+    }
 
     /// Durably replaces the advisory recovery checkpoint without changing replica metadata.
     fn save_recovery_checkpoint(

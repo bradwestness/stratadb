@@ -87,6 +87,15 @@ pub struct SstManifest {
 }
 
 impl SstManifest {
+    pub(crate) fn is_content_bound(&self) -> bool {
+        self.table_refs_verified
+            && self
+                .levels
+                .iter()
+                .flatten()
+                .all(|table| table.content_sha256.is_some())
+    }
+
     pub(super) fn check_verified_size(
         mut self,
         scope: &ManifestScope,

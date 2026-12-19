@@ -1,6 +1,8 @@
 //! Committed log replay into [`PartitionDocumentStore`]'s memtable, idempotency table,
 //! and bounded HLC floor.
 
+use std::sync::Arc;
+
 use strata_substrate::{Env, LogEntry, LogPosition, SharedPrimaryStore};
 
 use crate::hlc::BoundedHlc;
@@ -64,11 +66,12 @@ impl PartitionDocumentStore {
     ) -> Result<Self, DocError> {
         validate_config(&config)?;
         let mut store = Self::new_recovered(owner, config)?;
+        store.state.enable_overlay();
         if let Some(base) = RecoveredBase::pin(&store.owner, env).await? {
             store
                 .replay_through(base.applied_position(), Replay::Metadata)
                 .await?;
-            store.state.install_base(base);
+            store.state.install_base(Arc::new(base));
         }
         store.sync_applied_log().await?;
         store.verify_recovered_authority(env).await?;

@@ -5,17 +5,20 @@ use strata_substrate::{Env, LogPosition};
 use crate::sst::{
     PreparedTable, SstBuilder, SstError, SstRecord, SstStore,
     manifest::{
-        ManifestError, ManifestSnapshot, ManifestWriter, ReservedManifest, SstManifest, SstRef,
+        ManifestError, ManifestReservation, ManifestSnapshot, ManifestWriter, ReservedManifest,
+        SstManifest, SstRef,
     },
 };
 
-use super::{FoldBatch, FoldError};
+use super::{CommittedFold, FoldBatch, FoldError};
 
 pub(super) struct FoldAttempt {
     reserved: ReservedManifest,
     position: LogPosition,
     hlc: u64,
-    previous: Option<SstManifest>,
+    base_version: u64,
+    rebuild_through: LogPosition,
+    levels: Vec<Vec<SstRef>>,
     tables: Vec<PreparedTable>,
     uploaded: usize,
 }
@@ -29,11 +32,18 @@ impl FoldAttempt {
     ) -> Result<Self, FoldError> {
         let (position, hlc, records) = batch.finish();
         let tables = prepare_tables(store, records)?;
+        let legacy = previous.as_ref().filter(|base| !base.is_content_bound());
         Ok(Self {
             reserved,
             position,
-            hlc,
-            previous,
+            hlc: legacy.map_or(hlc, |base| hlc.max(base.applied_hlc_us)),
+            base_version: previous
+                .as_ref()
+                .map_or(0, |base| base.manifest_version.get()),
+            rebuild_through: legacy.map_or(LogPosition(0), |base| base.applied_position),
+            levels: previous
+                .filter(SstManifest::is_content_bound)
+                .map_or_else(Vec::new, |base| base.levels),
             tables,
             uploaded: 0,
         })
@@ -41,19 +51,46 @@ impl FoldAttempt {
 
     pub(super) async fn publish<E: Env>(
         &mut self,
+        fold: &CommittedFold,
+        env: &E,
         writer: &ManifestWriter<'_, '_, E>,
         store: &SstStore<'_, E>,
     ) -> Result<ManifestSnapshot, FoldError> {
         let reservation = writer.resume_fold(self.reserved.clone());
-        let levels = self.levels();
+        loop {
+            let levels = self.levels();
+            self.upload_batch(&reservation, store, levels.clone())
+                .await?;
+            if self.position >= self.rebuild_through {
+                return Ok(reservation
+                    .publish_fold(self.position, self.hlc, levels)
+                    .await?);
+            }
+
+            // Keep the uploaded batch and its names until the next batch is ready.
+            // Only the replacement covering the whole legacy prefix becomes visible.
+            let mut batch = FoldBatch::after(self.position, self.hlc);
+            fold.collect_batch(env, &mut batch).await?;
+            let (position, hlc, records) = batch.finish();
+            self.tables = prepare_tables(store, records)?;
+            self.levels = levels;
+            self.position = position;
+            self.hlc = hlc;
+            self.uploaded = 0;
+        }
+    }
+
+    async fn upload_batch<E: Env>(
+        &mut self,
+        reservation: &ManifestReservation<'_, '_, '_, E>,
+        store: &SstStore<'_, E>,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<(), FoldError> {
         reservation
-            .preflight_fold(self.position, self.hlc, levels.clone())
+            .preflight_fold(self.position, self.hlc, levels)
             .map_err(|error| match error {
                 ManifestError::TooLarge(limit) => FoldError::ManifestPreflightTooLarge {
-                    base_version: self
-                        .previous
-                        .as_ref()
-                        .map_or(0, |base| base.manifest_version.get()),
+                    base_version: self.base_version,
                     limit,
                 },
                 error => error.into(),
@@ -65,9 +102,7 @@ impl FoldAttempt {
             store.upload(table).await?;
             self.uploaded += 1;
         }
-        Ok(reservation
-            .publish_fold(self.position, self.hlc, levels)
-            .await?)
+        Ok(())
     }
 
     pub(super) async fn superseded<E: Env>(
@@ -81,10 +116,7 @@ impl FoldAttempt {
     }
 
     fn levels(&self) -> Vec<Vec<SstRef>> {
-        let mut levels = self
-            .previous
-            .as_ref()
-            .map_or_else(Vec::new, |base| base.levels.clone());
+        let mut levels = self.levels.clone();
         if self.tables.is_empty() {
             return levels;
         }

@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
-use serde::{Deserialize, Serialize};
 use strata_substrate::{
-    Clock, DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
+    Clock, DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
     LogRecoveryCheckpoint, ReplicaMeta,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -17,32 +16,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use crate::clock::SimClock;
 use crate::object_store::next_unit_f64;
 
-/// Fault-injection parameters for [`SimLogDevice`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LogFaults {
-    /// Virtual `fdatasync` stall duration injected on durable write calls (`append`, `reset`, `save_meta`).
-    #[serde(default)]
-    pub sync_delay_ms: u64,
-    /// Probability (`0.0..=1.0`) that a durable write fails with `LogError::Io` before committing.
-    #[serde(default)]
-    pub io_error_prob: f64,
-    /// When true, marks the durable log as corrupted (`LogError::Corrupt` until wiped/reset).
-    #[serde(default)]
-    pub corrupt: bool,
-}
+mod faults;
 
-/// Statistics tracked by a [`SimLogDevice`] for assertions and trace inspection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SimLogStats {
-    /// Total process crashes injected on this device.
-    pub crashes: u64,
-    /// Total disk wipes injected on this device.
-    pub wipes: u64,
-    /// Total in-flight unsynced appends discarded as torn tails during crashes.
-    pub torn_tails_discarded: u64,
-    /// Total `fdatasync` operations completed durably.
-    pub fsyncs_completed: u64,
-}
+pub use faults::{LogFaults, SimLogStats};
 
 #[derive(Default)]
 struct DurableLog {
@@ -464,6 +440,21 @@ impl LogDevice for SimLogDevice {
         self.wait_sync_or_crash(start_epoch, Duration::ZERO).await?;
         let guard = self.lock_in_epoch(start_epoch)?;
         Ok(guard.durable.meta.clone())
+    }
+
+    fn with_promised_epoch(
+        &self,
+        epoch: Epoch,
+        install: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        let Ok(_write) = self.write_gate.try_lock() else {
+            return Ok(None);
+        };
+        let guard = self.lock_in_epoch(self.capture_entry_epoch(false)?)?;
+        let meta = guard.durable.meta.as_ref();
+        Ok(Some(
+            meta.is_some_and(|meta| meta.promised_epoch == epoch) && install(),
+        ))
     }
 
     async fn save_recovery_checkpoint(

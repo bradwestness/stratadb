@@ -23,9 +23,16 @@ pub(super) struct FoldBatch {
 
 impl FoldBatch {
     pub(super) fn new(previous: Option<&SstManifest>) -> Self {
+        Self::after(
+            previous.map_or(LogPosition(0), |base| base.applied_position),
+            previous.map_or(0, |base| base.applied_hlc_us),
+        )
+    }
+
+    pub(super) fn after(applied: LogPosition, hlc: u64) -> Self {
         Self {
-            applied: previous.map_or(LogPosition(0), |base| base.applied_position),
-            hlc: previous.map_or(0, |base| base.applied_hlc_us),
+            applied,
+            hlc,
             input_bytes: 0,
             entry_count: 0,
             records: BTreeMap::new(),

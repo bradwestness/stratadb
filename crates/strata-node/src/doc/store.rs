@@ -12,7 +12,7 @@ use super::error::DocError;
 use super::idempotency::{CachedIdempotency, IdempotencyTable};
 use super::lookup::bound_staging;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
-use super::state::DocumentState;
+use super::state::{DocumentState, MutationReads};
 use super::types::{
     BatchMutation, BatchRequest, BatchResult, DeleteRequest, DeleteResult, DocStoreConfig,
     DocumentVersion, MAX_DOC_LOG_RECORD_BYTES, PatchRequest, PatchResult, PutRequest, PutResult,
@@ -108,8 +108,20 @@ impl PartitionDocumentStore {
         req: PutRequest,
         admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<PutResult, DocError> {
-        validate_put_request(&req)?;
-        let fp = fingerprint_put(&req);
+        self.put_with_reads(env, &req, None, admit).await
+    }
+
+    /// Stages Put with request-local before-images. Missing images can be resolved outside
+    /// the owner lock when `reads` is supplied. With `None`, staging uses bounded inline I/O.
+    pub async fn put_with_reads<E: Env>(
+        &mut self,
+        env: &E,
+        req: &PutRequest,
+        reads: Option<&MutationReads>,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
+    ) -> Result<PutResult, DocError> {
+        validate_put_request(req)?;
+        let fp = fingerprint_put(req);
         if let Some(cached) = self
             .prepare_and_check_idempotency(
                 env,
@@ -125,14 +137,14 @@ impl PartitionDocumentStore {
         let mutation = bound_staging(
             env.clock(),
             self.state.has_base(),
-            self.evaluate_single(env, &req, &req.key, evaluate_put),
+            self.evaluate_single(env, req, &req.key, reads, evaluate_put),
         )
         .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Put,
             updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
-            idempotency_key: req.idempotency_key,
+            idempotency_key: req.idempotency_key.clone(),
             mutations: vec![mutation],
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
@@ -156,8 +168,20 @@ impl PartitionDocumentStore {
         req: PatchRequest,
         admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<PatchResult, DocError> {
-        validate_patch_request(&req)?;
-        let fp = fingerprint_patch(&req);
+        self.patch_with_reads(env, &req, None, admit).await
+    }
+
+    /// Stages Patch with request-local before-images. Missing images can be resolved outside
+    /// the owner lock when `reads` is supplied. With `None`, staging uses bounded inline I/O.
+    pub async fn patch_with_reads<E: Env>(
+        &mut self,
+        env: &E,
+        req: &PatchRequest,
+        reads: Option<&MutationReads>,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
+    ) -> Result<PatchResult, DocError> {
+        validate_patch_request(req)?;
+        let fp = fingerprint_patch(req);
         if let Some(cached) = self
             .prepare_and_check_idempotency(
                 env,
@@ -173,14 +197,14 @@ impl PartitionDocumentStore {
         let mutation = bound_staging(
             env.clock(),
             self.state.has_base(),
-            self.evaluate_single(env, &req, &req.key, evaluate_patch),
+            self.evaluate_single(env, req, &req.key, reads, evaluate_patch),
         )
         .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Patch,
             updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
-            idempotency_key: req.idempotency_key,
+            idempotency_key: req.idempotency_key.clone(),
             mutations: vec![mutation],
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
@@ -203,8 +227,20 @@ impl PartitionDocumentStore {
         req: DeleteRequest,
         admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<DeleteResult, DocError> {
-        validate_delete_request(&req)?;
-        let fp = fingerprint_delete(&req);
+        self.delete_with_reads(env, &req, None, admit).await
+    }
+
+    /// Stages Delete with request-local before-images. Missing images can be resolved outside
+    /// the owner lock when `reads` is supplied. With `None`, staging uses bounded inline I/O.
+    pub async fn delete_with_reads<E: Env>(
+        &mut self,
+        env: &E,
+        req: &DeleteRequest,
+        reads: Option<&MutationReads>,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
+    ) -> Result<DeleteResult, DocError> {
+        validate_delete_request(req)?;
+        let fp = fingerprint_delete(req);
         if let Some(cached) = self
             .prepare_and_check_idempotency(
                 env,
@@ -220,7 +256,7 @@ impl PartitionDocumentStore {
         let Some(mutation) = bound_staging(
             env.clock(),
             self.state.has_base(),
-            self.stage_delete(env, &req),
+            self.stage_delete(env, req, reads),
         )
         .await?
         else {
@@ -237,7 +273,7 @@ impl PartitionDocumentStore {
             kind: DocRecordKind::Delete,
             updated_at_micros: self.next_hlc_micros(env),
             request_fingerprint: fp,
-            idempotency_key: req.idempotency_key,
+            idempotency_key: req.idempotency_key.clone(),
             mutations: vec![mutation],
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
@@ -261,8 +297,20 @@ impl PartitionDocumentStore {
         req: BatchRequest,
         admit: impl FnOnce(&PartitionOwner) -> bool + Send,
     ) -> Result<BatchResult, DocError> {
-        validate_batch_request(&req, self.config.group_depth)?;
-        let fp = fingerprint_batch(&req);
+        self.batch_with_reads(env, &req, None, admit).await
+    }
+
+    /// Stages Batch with request-local before-images. Missing images can be resolved outside
+    /// the owner lock when `reads` is supplied. With `None`, staging uses bounded inline I/O.
+    pub async fn batch_with_reads<E: Env>(
+        &mut self,
+        env: &E,
+        req: &BatchRequest,
+        reads: Option<&MutationReads>,
+        admit: impl FnOnce(&PartitionOwner) -> bool + Send,
+    ) -> Result<BatchResult, DocError> {
+        validate_batch_request(req, self.config.group_depth)?;
+        let fp = fingerprint_batch(req);
         let return_patch_docs: Vec<bool> = req
             .ops
             .iter()
@@ -287,13 +335,13 @@ impl PartitionDocumentStore {
         let staged = bound_staging(
             env.clock(),
             self.state.has_base(),
-            self.evaluate_with_authority(env, &req, |s, req| {
+            self.evaluate_with_authority(env, &(req, reads), |s, &(req, reads)| {
                 Box::pin(async move {
                     let provisional_version = DocumentVersion {
                         epoch: s.owner.head().epoch,
                         position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
                     };
-                    stage_batch_mutations(&s.state, req, provisional_version).await
+                    stage_batch_mutations(&s.state, req, provisional_version, reads).await
                 })
             }),
         )
@@ -303,7 +351,7 @@ impl PartitionDocumentStore {
             kind: DocRecordKind::Batch,
             updated_at_micros,
             request_fingerprint: fp,
-            idempotency_key: req.idempotency_key,
+            idempotency_key: req.idempotency_key.clone(),
             mutations: staged.into_mutations(updated_at_micros),
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
@@ -319,15 +367,21 @@ impl PartitionDocumentStore {
         &mut self,
         env: &E,
         req: &DeleteRequest,
+        reads: Option<&MutationReads>,
     ) -> Result<Option<CommittedMutation>, DocError> {
         let mutation = self
-            .evaluate_single(env, req, &req.key, evaluate_delete)
+            .evaluate_single(env, req, &req.key, reads, evaluate_delete)
             .await?;
         if matches!(mutation, CommittedMutation::NoopDelete { .. }) && req.idempotency_key.is_none()
         {
             // Confirm linearizable authority before reporting a non-existent key delete (`I5`).
             self.confirm_read_authority(env).await?;
-            if self.state.mutation_before_image(&req.key).await?.is_some() {
+            if self
+                .state
+                .mutation_before_image(&req.key, reads)
+                .await?
+                .is_some()
+            {
                 return Err(DocError::InvalidRequest(
                     "concurrent state change during delete; retry".to_owned(),
                 ));

@@ -1,18 +1,13 @@
 //! Committed document state layered over an optional immutable base.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
-use strata_substrate::ObjectStore;
+use strata_substrate::{LogPosition, ObjectStore};
 
 use crate::sst::{BaseSnapshot, FillAdmission};
 
-use super::{DocError, DocumentVersion, StoredDocument};
+use super::{DocError, DocumentVersion, PartitionDocumentStore, StoredDocument};
 
 type BaseLookup<'a> =
     Pin<Box<dyn Future<Output = Result<Option<StoredDocument>, DocError>> + Send + 'a>>;
@@ -40,16 +35,47 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
 #[derive(Default)]
 pub(super) struct DocumentState {
     live: BTreeMap<Bytes, StoredDocument>,
-    deleted: BTreeSet<Bytes>,
+    deleted: BTreeMap<Bytes, LogPosition>,
     base: Option<Arc<dyn DocumentBase>>,
+    base_version: u64,
+    base_applied: LogPosition,
+    keep_tombstones: bool,
 }
 
 impl DocumentState {
+    pub(super) fn enable_overlay(&mut self) {
+        self.keep_tombstones = true;
+    }
+
     pub(super) fn install_base<S: ObjectStore + 'static>(
         &mut self,
-        base: BaseSnapshot<'static, S>,
+        base: Arc<BaseSnapshot<'static, S>>,
     ) {
-        self.base = Some(Arc::new(base));
+        if let Some(manifest) = base.manifest() {
+            self.base_version = manifest.manifest_version.get();
+            self.base_applied = manifest.applied_position;
+        }
+        self.base = Some(base);
+    }
+
+    pub(super) fn advance_base<S: ObjectStore + 'static>(
+        &mut self,
+        base: Arc<BaseSnapshot<'static, S>>,
+    ) -> bool {
+        let Some(manifest) = base.manifest() else {
+            return false;
+        };
+        let covered = manifest.applied_position;
+        if !self.keep_tombstones
+            || manifest.manifest_version.get() <= self.base_version
+            || covered < self.base_applied
+        {
+            return false;
+        }
+        self.live.retain(|_, row| row.version.position > covered);
+        self.deleted.retain(|_, position| *position > covered);
+        self.install_base(base);
+        true
     }
 
     pub(super) fn load_documents(&mut self, live: BTreeMap<Bytes, StoredDocument>) {
@@ -84,24 +110,30 @@ impl DocumentState {
             );
         } else {
             self.live.remove(key);
-            if self.base.is_some() {
-                self.deleted.insert(key.clone());
+            if self.keep_tombstones {
+                self.deleted.insert(key.clone(), version.position);
             }
         }
     }
 
     fn base_for_key(&self, key: &[u8]) -> Option<&Arc<dyn DocumentBase>> {
-        self.base.as_ref().filter(|_| !self.deleted.contains(key))
+        self.base
+            .as_ref()
+            .filter(|_| !self.deleted.contains_key(key))
     }
 
     pub(super) async fn mutation_before_image(
         &self,
         key: &[u8],
+        reads: Option<&MutationReads>,
     ) -> Result<Option<StoredDocument>, DocError> {
         if let Some(document) = self.live.get(key) {
             return Ok(Some(document.clone()));
         }
         if let Some(base) = self.base_for_key(key) {
+            if let Some(reads) = reads {
+                return reads.before_image(base, key);
+            }
             // A cold read already in flight must not stall the owner lock.
             return base.lookup(key, FillAdmission::Immediate).await;
         }
@@ -120,6 +152,75 @@ impl DocumentState {
             ReadSource::Applied(None)
         };
         OwnerRead(state)
+    }
+}
+
+/// Request-local before-images resolved while the caller is outside the owner lock.
+#[derive(Default)]
+pub struct MutationReads {
+    base: Option<Arc<dyn DocumentBase>>,
+    documents: BTreeMap<Bytes, Option<StoredDocument>>,
+}
+
+impl MutationReads {
+    /// Discards reads whose base changed or whose key is now masked by the overlay.
+    pub fn retain_current(&mut self, store: &PartitionDocumentStore) {
+        let state = &store.state;
+        if !self
+            .base
+            .as_ref()
+            .zip(state.base.as_ref())
+            .is_some_and(|(old, current)| Arc::ptr_eq(old, current))
+        {
+            *self = Self::default();
+            return;
+        }
+        self.documents
+            .retain(|key, _| !state.live.contains_key(key) && !state.deleted.contains_key(key));
+    }
+
+    /// Resolves the entire before-image before reacquiring the owner lock.
+    pub async fn resolve(&mut self, read: ColdMutationRead) -> Result<(), DocError> {
+        let ColdMutationRead { base, key } = read;
+        let document = base.lookup(&key, FillAdmission::Wait).await?;
+        if self
+            .base
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &base))
+        {
+            self.documents.clear();
+            self.base = Some(base);
+        }
+        self.documents.insert(key, document);
+        Ok(())
+    }
+
+    fn before_image(
+        &self,
+        base: &Arc<dyn DocumentBase>,
+        key: &[u8],
+    ) -> Result<Option<StoredDocument>, DocError> {
+        if self.base.as_ref().is_some_and(|old| Arc::ptr_eq(old, base))
+            && let Some(document) = self.documents.get(key)
+        {
+            return Ok(document.clone());
+        }
+        Err(DocError::MutationReadRequired(ColdMutationRead {
+            base: Arc::clone(base),
+            key: Bytes::copy_from_slice(key),
+        }))
+    }
+}
+
+/// A before-image lookup pinned to the immutable base used during staging.
+pub struct ColdMutationRead {
+    base: Arc<dyn DocumentBase>,
+    key: Bytes,
+}
+
+impl std::fmt::Debug for ColdMutationRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdMutationRead").finish_non_exhaustive()
     }
 }
 

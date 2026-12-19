@@ -123,11 +123,7 @@ impl JournalWriter {
             return;
         }
 
-        let commit_res = if staged.saw_reset {
-            self.commit_via_snapshot(&staged.disk_ops)
-        } else {
-            self.commit_to_active_segment(&staged.disk_ops, staged.saw_trim)
-        };
+        let commit_res = self.commit_staged(&staged);
 
         for reply in staged.independent_noop_replies {
             let _ = reply.send(Ok(()));
@@ -161,6 +157,37 @@ impl JournalWriter {
                 }
             }
         }
+    }
+
+    fn commit_staged(&mut self, staged: &StagedBatch) -> Result<(), LogError> {
+        let promised = self
+            .local_state
+            .meta
+            .as_ref()
+            .map(|meta| meta.promised_epoch);
+        let writes_meta = staged.disk_ops.iter().any(
+            |op| matches!(op, JournalOp::SaveMeta(meta) if Some(meta.promised_epoch) > promised),
+        );
+        if writes_meta {
+            self.set_writing_meta(true)?;
+        }
+        let result = if staged.saw_reset {
+            self.commit_via_snapshot(&staged.disk_ops)
+        } else {
+            self.commit_to_active_segment(&staged.disk_ops, staged.saw_trim)
+        };
+        if writes_meta {
+            self.set_writing_meta(false)?;
+        }
+        result
+    }
+
+    fn set_writing_meta(&self, writing: bool) -> Result<(), LogError> {
+        self.shared_state
+            .write()
+            .map_err(|e| LogError::Io(format!("shared journal state lock poisoned: {e}")))?
+            .writing_meta = writing;
+        Ok(())
     }
 
     fn stage_batch(&self, batch: Vec<WriteRequest>) -> StagedBatch {

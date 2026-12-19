@@ -20,8 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use strata_substrate::{
-    DurabilityClass, LogDevice, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint,
-    ReplicaMeta,
+    DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
+    LogRecoveryCheckpoint, ReplicaMeta,
 };
 use tokio::sync::oneshot;
 
@@ -266,6 +266,32 @@ impl LogDevice for FormattedJournal {
                 Ok(guard.state.meta.clone())
             });
         ready(res)
+    }
+
+    fn with_promised_epoch(
+        &self,
+        epoch: Epoch,
+        install: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        let guard = match self.shared_state.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => return Err(LogError::Io(format!("journal read lock poisoned: {error}"))),
+        };
+        guard.check_healthy()?;
+        // The writer marks metadata batches before any disk writes and clears the
+        // marker after updating the shared state. Hold the read lock through install.
+        if guard.writing_meta {
+            return Ok(None);
+        }
+        Ok(Some(
+            guard
+                .state
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.promised_epoch == epoch)
+                && install(),
+        ))
     }
 
     async fn save_recovery_checkpoint(

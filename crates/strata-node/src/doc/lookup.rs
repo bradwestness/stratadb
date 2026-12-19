@@ -6,7 +6,7 @@ use strata_keys::{KeyTuple, encode_tuple};
 use strata_substrate::{Clock, Env, MonoTime};
 
 use super::{
-    CommittedMutation, DocError, OwnerRead, PartitionDocumentStore, StoredDocument,
+    CommittedMutation, DocError, MutationReads, OwnerRead, PartitionDocumentStore, StoredDocument,
     validate::validate_encoded_key,
 };
 
@@ -79,11 +79,12 @@ impl PartitionDocumentStore {
         env: &E,
         request: &R,
         key: &[u8],
+        reads: Option<&MutationReads>,
         evaluate: fn(&R, Option<&StoredDocument>) -> Result<CommittedMutation, DocError>,
     ) -> Result<CommittedMutation, DocError> {
-        self.evaluate_with_authority(env, &(request, key), |store, &(req, key)| {
+        self.evaluate_with_authority(env, &(request, key, reads), |store, &(req, key, reads)| {
             Box::pin(async move {
-                let previous = store.state.mutation_before_image(key).await?;
+                let previous = store.state.mutation_before_image(key, reads).await?;
                 evaluate(req, previous.as_ref())
             })
         })

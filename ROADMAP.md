@@ -5,7 +5,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Now — Phase 2: Tiered Storage & Base Store
 
 - **Phase 2.2 — SST-backed reads & coalesced/eventual reads** ([specs/formats.md](specs/formats.md#4-base-store-sstables--manifests), [specs/protocol.md](specs/protocol.md#23-linearizable-owner-reads--eventual-reads))
-  - Adopt newly published folds into the live owner's SST view and release covered memtable entries. Prefetch mutation base keys before sequencing and recheck the pinned view when the owner lock is acquired.
   - Add coalesced RF-1/object `Consistency::Owner` read-index `GET`s and `Consistency::Eventual` reads, verified by `I9`.
 - **Phase 2.3 — Shared `NodeJournal`, oldest-first trimming, lineage-aware GC & backpressure** ([specs/formats.md](specs/formats.md#32-node-wide-local-journal-formattedjournal--nodejournal), [docs/operations.md](docs/operations.md#2-graduated-backpressure))
   - Upgrade local journal to node-wide shared `NodeJournal` with `STJC` control records (`Reset`/`Truncate`), `STJX` sealed segment index trailers, atomic `bases.bin`, and oldest-first trimming past archive + fold + 5-minute idempotency window.

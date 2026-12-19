@@ -24,6 +24,9 @@ use super::mutation_durability::{MutationArchive, OwnerStore};
 use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
+mod mutation;
+use mutation::mutate_with_reads;
+
 /// `strata.v1.StrataData` tonic service adapter.
 pub struct StrataDataService {
     ctx: Weak<ServerContext>,
@@ -92,11 +95,7 @@ pub(super) async fn lock_mutation_store(
     may_replay: bool,
 ) -> Result<(OwnerStore<'_>, MutationArchive<'_>), Status> {
     let mut archive = MutationArchive::new(ctx, durability).await?;
-    let mut owner = OwnerStore::new(ctx, lock_owner_store_or_shutdown(ctx).await?);
-    archive.admit_owner(owner.store.owner())?;
-    archive
-        .reject_fresh_if_closed(&mut owner.store, may_replay)
-        .await?;
+    let owner = mutation::admit_mutation_store(ctx, &mut archive, may_replay).await?;
     Ok((owner, archive))
 }
 
@@ -176,23 +175,18 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
-        let (mut mutation, mut archive) = lock_mutation_store(
+        let (result, mutation, mut archive) = mutate_with_reads(
             &tracked.ctx,
             durability,
             domain_req.idempotency_key.is_some(),
+            &domain_req,
+            |store, env, req, reads, archive| {
+                Box::pin(
+                    store.put_with_reads(env, req, Some(reads), |owner| archive.admit_write(owner)),
+                )
+            },
         )
         .await?;
-        let result = run_mutation_op(
-            &tracked.ctx,
-            archive.bounds_recovery(mutation.store.owner()),
-            mutation.store.put_with_owner_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                |owner| archive.admit_write(owner),
-            ),
-        )
-        .await?
-        .map_err(|err| archive.map_write_error(&err))?;
         let version = Some(result.version);
         archive.classify_commit(mutation.store.owner().head(), version);
         drop(mutation);
@@ -215,23 +209,19 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
-        let (mut mutation, mut archive) = lock_mutation_store(
-            &tracked.ctx,
-            durability,
-            domain_req.idempotency_key.is_some(),
-        )
-        .await?;
-        let result = run_mutation_op(
-            &tracked.ctx,
-            archive.bounds_recovery(mutation.store.owner()),
-            mutation.store.patch_with_owner_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                |owner| archive.admit_write(owner),
-            ),
-        )
-        .await?
-        .map_err(|err| archive.map_write_error(&err))?;
+        let (result, mutation, mut archive) =
+            mutate_with_reads(
+                &tracked.ctx,
+                durability,
+                domain_req.idempotency_key.is_some(),
+                &domain_req,
+                |store, env, req, reads, archive| {
+                    Box::pin(store.patch_with_reads(env, req, Some(reads), |owner| {
+                        archive.admit_write(owner)
+                    }))
+                },
+            )
+            .await?;
         let version = Some(result.version);
         archive.classify_commit(mutation.store.owner().head(), version);
         drop(mutation);
@@ -254,23 +244,19 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
-        let (mut mutation, mut archive) = lock_mutation_store(
-            &tracked.ctx,
-            durability,
-            domain_req.idempotency_key.is_some(),
-        )
-        .await?;
-        let result = run_mutation_op(
-            &tracked.ctx,
-            archive.bounds_recovery(mutation.store.owner()),
-            mutation.store.delete_with_owner_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                |owner| archive.admit_write(owner),
-            ),
-        )
-        .await?
-        .map_err(|err| archive.map_write_error(&err))?;
+        let (result, mutation, mut archive) =
+            mutate_with_reads(
+                &tracked.ctx,
+                durability,
+                domain_req.idempotency_key.is_some(),
+                &domain_req,
+                |store, env, req, reads, archive| {
+                    Box::pin(store.delete_with_reads(env, req, Some(reads), |owner| {
+                        archive.admit_write(owner)
+                    }))
+                },
+            )
+            .await?;
         let version = result.commit_version;
         archive.classify_commit(mutation.store.owner().head(), version);
         drop(mutation);
@@ -293,23 +279,19 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
-        let (mut mutation, mut archive) = lock_mutation_store(
-            &tracked.ctx,
-            durability,
-            domain_req.idempotency_key.is_some(),
-        )
-        .await?;
-        let result = run_mutation_op(
-            &tracked.ctx,
-            archive.bounds_recovery(mutation.store.owner()),
-            mutation.store.batch_with_owner_admission(
-                tracked.ctx.env.as_ref(),
-                domain_req,
-                |owner| archive.admit_write(owner),
-            ),
-        )
-        .await?
-        .map_err(|err| archive.map_write_error(&err))?;
+        let (result, mutation, mut archive) =
+            mutate_with_reads(
+                &tracked.ctx,
+                durability,
+                domain_req.idempotency_key.is_some(),
+                &domain_req,
+                |store, env, req, reads, archive| {
+                    Box::pin(store.batch_with_reads(env, req, Some(reads), |owner| {
+                        archive.admit_write(owner)
+                    }))
+                },
+            )
+            .await?;
         let version = Some(result.version);
         archive.classify_commit(mutation.store.owner().head(), version);
         drop(mutation);
