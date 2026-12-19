@@ -345,6 +345,8 @@ pub(crate) fn build_gcs_from_builder(
     builder: object_store::gcp::GoogleCloudStorageBuilder,
     redundancy: Redundancy,
 ) -> Result<CloudObjectStore, StoreError> {
+    // StrataDB deletes one object at a time through the GCS XML API.
+    let builder = builder.with_disable_bulk_delete(true);
     let put_store = builder
         .clone()
         .with_retry(no_retry_config())

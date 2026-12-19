@@ -47,7 +47,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 strata-substrate = { path = "crates/strata-substrate" }
 strata-keys = { path = "crates/strata-keys" }

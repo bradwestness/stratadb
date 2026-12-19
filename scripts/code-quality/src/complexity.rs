@@ -58,7 +58,7 @@ impl<'ast> Visit<'ast> for Scanner {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         let ty = node.self_ty.to_token_stream();
         let scope = match &node.trait_ {
-            Some((_, trait_path, _)) => {
+            Some((trait_path, _)) => {
                 format!("<{ty} as {}>", trait_path.to_token_stream())
             }
             None => ty.to_string(),
@@ -111,15 +111,15 @@ impl<'ast> Visit<'ast> for Decisions {
             }
             Expr::Match(matched) => {
                 self.count += matched.arms.len().saturating_sub(1);
-                self.count += matched
-                    .arms
-                    .iter()
-                    .filter(|arm| arm.guard.is_some())
-                    .count();
             }
             _ => {}
         }
         visit::visit_expr(self, node);
+    }
+
+    fn visit_pat_guard(&mut self, node: &'ast syn::PatGuard) {
+        self.count += 1;
+        visit::visit_pat_guard(self, node);
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {

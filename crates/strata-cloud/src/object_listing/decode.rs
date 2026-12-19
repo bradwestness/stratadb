@@ -27,9 +27,9 @@ pub(super) fn page(
         .ok_or_else(|| invalid("missing listing root"))?;
     let continuation = match root.name().as_ref() {
         #[cfg(any(feature = "s3", feature = "gcs"))]
-        b"ListBucketResult" => s3_page(&mut xml, &root, &mut entries)?,
+        "ListBucketResult" => s3_page(&mut xml, &root, &mut entries)?,
         #[cfg(feature = "azure")]
-        b"EnumerationResults" => azure_page(&mut xml, &root, &mut entries)?,
+        "EnumerationResults" => azure_page(&mut xml, &root, &mut entries)?,
         _ => return Err(invalid("unexpected listing root")),
     };
     Ok(ChildObjectPage {
@@ -71,20 +71,20 @@ fn s3_page(
     let mut continuation = None;
     let mut truncated = None;
     xml.children(root, |xml, tag| match tag.name().as_ref() {
-        b"Contents" => {
+        "Contents" => {
             entries.count()?;
             let name = xml
-                .field(tag, b"Key", true)?
+                .field(tag, "Key", true)?
                 .ok_or_else(|| invalid("missing object key"))?;
             entries.push(name);
             Ok(())
         }
-        b"CommonPrefixes" => {
+        "CommonPrefixes" => {
             entries.count()?;
             xml.skip(tag)
         }
-        b"IsTruncated" => set_once(&mut truncated, xml.text(tag, false)?),
-        b"NextContinuationToken" => set_once(&mut continuation, xml.text(tag, false)?),
+        "IsTruncated" => set_once(&mut truncated, xml.text(tag, false)?),
+        "NextContinuationToken" => set_once(&mut continuation, xml.text(tag, false)?),
         _ => xml.skip(tag),
     })?;
     let continuation = continuation.filter(|token| !token.is_empty());
@@ -104,12 +104,12 @@ fn azure_page(
     let mut continuation = None;
     let mut seen_blobs = false;
     xml.children(root, |xml, tag| match tag.name().as_ref() {
-        b"Blobs" if !seen_blobs => {
+        "Blobs" if !seen_blobs => {
             seen_blobs = true;
             xml.children(tag, |xml, entry| azure_entry(xml, entry, entries))
         }
-        b"Blobs" => Err(invalid("duplicate blob container")),
-        b"NextMarker" => set_once(&mut continuation, xml.text(tag, false)?),
+        "Blobs" => Err(invalid("duplicate blob container")),
+        "NextMarker" => set_once(&mut continuation, xml.text(tag, false)?),
         _ => xml.skip(tag),
     })?;
     if !seen_blobs {
@@ -125,18 +125,18 @@ fn azure_entry(
     entries: &mut Entries<'_>,
 ) -> Result<(), ListPageError> {
     match entry.name().as_ref() {
-        b"BlobPrefix" => {
+        "BlobPrefix" => {
             entries.count()?;
             xml.skip(entry)
         }
-        b"Blob" => {
+        "Blob" => {
             entries.count()?;
             let mut name = None;
             let mut resource_type = None;
             xml.children(entry, |xml, tag| match tag.name().as_ref() {
-                b"Name" => set_once(&mut name, xml.text(tag, false)?),
-                b"Properties" => {
-                    resource_type = xml.field(tag, b"ResourceType", false)?;
+                "Name" => set_once(&mut name, xml.text(tag, false)?),
+                "Properties" => {
+                    resource_type = xml.field(tag, "ResourceType", false)?;
                     Ok(())
                 }
                 _ => xml.skip(tag),
@@ -234,7 +234,7 @@ impl<'a> Xml<'a> {
     fn field(
         &mut self,
         parent: &Tag<'_>,
-        name: &[u8],
+        name: &str,
         skip_invalid_name: bool,
     ) -> Result<Option<String>, ListPageError> {
         let mut value = None;
@@ -255,8 +255,8 @@ impl<'a> Xml<'a> {
         }
         loop {
             match self.read()? {
-                Event::Text(text) => value.push_str(&text.xml10_content().map_err(DeError::from)?),
-                Event::CData(text) => value.push_str(&text.xml10_content().map_err(DeError::from)?),
+                Event::Text(text) => value.push_str(&text.xml10_content()),
+                Event::CData(text) => value.push_str(&text.xml10_content()),
                 Event::GeneralRef(reference) => {
                     append_reference(&mut value, &reference, skip_invalid_name)?;
                 }
@@ -275,12 +275,9 @@ fn append_reference(
 ) -> Result<(), ListPageError> {
     match reference.resolve_char_ref() {
         Ok(Some(character)) => value.push(character),
-        Ok(None) => {
-            let entity = reference.decode().map_err(DeError::from)?;
-            value.push_str(
-                resolve_xml_entity(&entity).ok_or_else(|| invalid("unknown XML entity"))?,
-            );
-        }
+        Ok(None) => value.push_str(
+            resolve_xml_entity(reference.as_ref()).ok_or_else(|| invalid("unknown XML entity"))?,
+        ),
         // Some gateways emit invalid numeric references in object keys.
         // Mark the key with a character ObjectPath rejects.
         Err(_) if skip_invalid_name => value.push('!'),
