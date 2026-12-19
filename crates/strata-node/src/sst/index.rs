@@ -103,13 +103,14 @@ impl BlockIndex {
         Ok(Self { blocks, records })
     }
 
-    pub(super) fn candidate(&self, key: &[u8]) -> Option<&BlockMeta> {
+    pub(super) fn candidate(&self, key: &[u8]) -> Option<(usize, &BlockMeta)> {
         let index = self
             .blocks
             .partition_point(|block| block.last.as_ref() < key);
         self.blocks
             .get(index)
             .filter(|block| block.first.as_ref() <= key)
+            .map(|block| (index, block))
     }
 }
 

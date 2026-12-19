@@ -185,7 +185,7 @@ pub struct Stored {
 }
 
 /// Semantic error classes across all `ObjectStore` implementations (`OS10`).
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum StoreError {
     #[error("object already exists at {0}")]
     AlreadyExists(ObjectPath),

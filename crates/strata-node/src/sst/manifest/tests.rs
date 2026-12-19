@@ -400,5 +400,6 @@ impl Env for TestEnv {
 
 mod persisted;
 mod publication;
+mod read_cache;
 mod store;
 mod table_lifecycle;

@@ -57,17 +57,20 @@ impl SstReader {
 
     /// Returns the record for a full stored key, including a tombstone when present.
     pub fn get(&self, key: &[u8]) -> Result<Option<SstRecord>, SstError> {
-        let Some(block) = self.index.candidate(key) else {
+        let Some((_, block)) = self.lookup_block(key) else {
             return Ok(None);
         };
-        if !self.bloom.may_contain(key) {
-            return Ok(None);
-        }
-        let records = self.decode(block)?;
-        Ok(records
-            .binary_search_by(|record| record.key.as_ref().cmp(key))
-            .ok()
-            .and_then(|found| records.into_iter().nth(found)))
+        Ok(find(&self.decode(block)?, key))
+    }
+
+    pub(super) fn lookup_block(&self, key: &[u8]) -> Option<(usize, &BlockMeta)> {
+        self.index
+            .candidate(key)
+            .filter(|_| self.bloom.may_contain(key))
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + self.bytes.len() + self.index.blocks.capacity() * size_of::<BlockMeta>()
     }
 
     /// Number of indexed records, including tombstones.
@@ -108,7 +111,7 @@ impl SstReader {
             .transpose()
     }
 
-    fn decode(&self, meta: &BlockMeta) -> Result<Vec<SstRecord>, SstError> {
+    pub(super) fn decode(&self, meta: &BlockMeta) -> Result<Vec<SstRecord>, SstError> {
         block::decode(
             self.bytes.slice(meta.range.clone()),
             meta.raw_len,
@@ -137,4 +140,11 @@ impl SstReader {
         }
         Ok((max_position, max_epoch))
     }
+}
+
+pub(super) fn find(records: &[SstRecord], key: &[u8]) -> Option<SstRecord> {
+    let found = records
+        .binary_search_by(|record| record.key.as_ref().cmp(key))
+        .ok()?;
+    Some(records[found].clone())
 }
