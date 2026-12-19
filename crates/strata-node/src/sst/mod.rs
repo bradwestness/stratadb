@@ -1,0 +1,50 @@
+//! Version-one immutable sorted tables for the document base store.
+
+mod block;
+mod bloom;
+mod builder;
+mod footer;
+mod index;
+mod reader;
+mod record;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use builder::SstBuilder;
+pub use reader::SstReader;
+pub use record::SstRecord;
+
+use thiserror::Error;
+
+/// Data-block target before zstd compression. A single large record can exceed it.
+pub const SST_BLOCK_TARGET: usize = 64 * 1024;
+
+/// Maximum encoded SST size covered by the substrate's atomic create contract.
+pub const MAX_SST_BYTES: usize = 64 * 1024 * 1024;
+
+/// A rejected input, damaged table, or failed compression operation.
+#[derive(Debug, Error)]
+pub enum SstError {
+    #[error("invalid SST record: {0}")]
+    InvalidRecord(&'static str),
+    #[error("SST keys must be strictly increasing")]
+    KeyOrder,
+    #[error("SST exceeds the {limit}-byte {section} limit")]
+    SizeLimit { section: &'static str, limit: usize },
+    #[error("invalid SST format: {0}")]
+    Format(&'static str),
+    #[error("SST {0} checksum mismatch")]
+    Checksum(&'static str),
+    #[error("unsupported SST version {0}")]
+    Version(u16),
+    #[error("SST compression: {0}")]
+    Compression(#[from] std::io::Error),
+}
+
+impl From<bytes::TryGetError> for SstError {
+    fn from(_: bytes::TryGetError) -> Self {
+        Self::Format("truncated field")
+    }
+}

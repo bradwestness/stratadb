@@ -284,13 +284,14 @@ Catalog paths use the same portable node-ID encoding as segments. Catalog spans 
 Immutable sorted runs flushed from memtables (every `5 min` or `64 MiB`) and compacted in background.
 
 - **Path:** `gen-{g}/partitions/{partition_id}/sst/{ulid}.sst` (immutable, `PutMode::Create`).
-- **Format:**
-  - Data blocks (`64 KiB` uncompressed target, zstd compressed; no prefix compression — zstd captures shared prefixes cleanly).
-  - Record layout (v1): `key_len (u16) || key || version (u64) || timestamp_us (u64) || flags (u8: bit 0 tombstone) || value_len (u32) || value_bytes`.
+- **Format:** Integers are little-endian. Data blocks start at byte zero, followed by the index, filter, and footer. The encoded object and total raw record bytes are each capped at `64 MiB`. The writer validates the record and its key order before checking either size limit. On a size-limit error, callers can finalize the accepted prefix and retry the rejected record in the next table. The data blocks, index, and filter each end with a four-byte CRC32C over their preceding section bytes. Handles include those checksums.
+  - Data blocks contain one zstd frame each with a `64 KiB` uncompressed target. A single larger record gets its own block. Keys are strictly increasing across the file.
+  - Record layout (v1): `key_len (u16) || key || position (u64) || epoch (u64) || timestamp_us (i64) || flags (u8) || value_len (u32) || value_bytes`. The position and epoch preserve the document commit version. Bit 0 marks a tombstone with zero value bytes. All other flag bits are zero.
   - Record layout (v2, TTL-enabled): adds `ttl_mode (u8)`, `ttl_s (u32)`, `expires_at_us (u64)`.
-  - Per-block metadata in index block: `first_key`, `last_key`, `offset`, `compressed_len`, `uncompressed_len`, and *(v2)* `min_expires_at_us` (lets the TTL sweeper skip blocks with no expired documents).
-  - Filter block: 10 bits/key Bloom filter with 7 hash probes over full stored keys.
-  - Footer (48 bytes): magic `"STST"`, version (`1` or `2`), index block handle, filter block handle, footer CRC32C.
+  - The v1 index starts with a `u32` block count. Each block entry stores, in order, its first and last keys with `u16` lengths, a `u64` byte offset, and four `u32` fields for stored length, uncompressed length, record count, and expected block CRC32C. Stored length includes the CRC32C trailer. Before decompressing a block, the reader verifies its CRC32C against both the trailer and the index entry. The v2 index adds `min_expires_at_us` so expiry sweeps can skip unaffected blocks.
+  - The Bloom filter uses `10 * record_count` bits and seven probes over each full stored key, including tombstones. Read the first two little-endian `u64` words of the key's SHA-256 digest and set the low bit of the second word to obtain the stride. For probe numbers zero through six, add the probe number times the stride to the first word with 64-bit wraparound, then reduce modulo the bit count. Within a byte, bit zero is the least significant bit.
+  - The 48-byte v1 footer stores `"STST"`, a `u16` version, a zero `u16` reserved field, the index and filter handles in that order as `(u64 offset, u32 length, u32 expected CRC32C)` tuples, a zero `u32` reserved field, and a `u32` CRC32C over its first 44 bytes. Opening a table verifies the index and filter CRC32C against both their trailers and the footer before either section can affect a lookup.
+  - Opening also decodes one data block at a time to verify its first and last keys against the indexed bounds and to check every key against the Bloom filter. After validation, an index or Bloom miss requires no block decompression.
 
 ### 4.2 Manifest & `current` Pointer
 
