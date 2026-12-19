@@ -79,11 +79,18 @@ message ProbeOk {
   repeated LogEntry entries = 5;
 }
 
+message ProbeWithReplayBase {
+  LogPoint replay_base = 1;
+  ProbeOk log = 2;
+}
+
 // Reply from a replica to a ProbeRequest.
 message ProbeResponse {
   oneof result {
     ProbeOk ok = 1;
     PeerFenced fenced = 2;
+    // Separate result so peers that lack replay-base support fail closed.
+    ProbeWithReplayBase with_replay_base = 3;
   }
 }
 

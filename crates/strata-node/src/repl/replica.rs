@@ -16,10 +16,11 @@ use super::replica_log::{
     JournalResync, ReplicaInner, apply_append_entries, ensure_promised_epoch,
     handle_heartbeat_inner, read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
+use super::replica_replay::RecoveredReplicaLog;
 use super::rpc::{
     AppendRequest, AppendResponse, CommittedLogSlice, HeartbeatOutcome, LogRecord,
-    MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ProbeRequest, ProbeResponse, ReadIndexRequest,
-    ReadIndexResponse, validate_append_request,
+    MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ProbeLog, ProbeRequest, ProbeResponse,
+    ReadIndexRequest, ReadIndexResponse, validate_append_request,
 };
 use super::transport::dispatch_replica_rpc;
 
@@ -38,7 +39,9 @@ pub struct ReplicaState {
 }
 
 impl ReplicaState {
-    /// Opens and recovers replica state (`promised_epoch` and durable entries) from `log`.
+    /// Opens replica state from the durable promise, replay base, and entries.
+    ///
+    /// Open during exclusive recovery, before accepting operations on the log.
     pub async fn open<L: LogDevice>(
         partition_id: impl Into<String>,
         log: &L,
@@ -47,18 +50,7 @@ impl ReplicaState {
         validate_segment_id(&partition_id)?;
         let meta = log.load_meta().await?.unwrap_or_default();
 
-        let mut entries = BTreeMap::new();
-        let mut cursor = LogPosition(1);
-        loop {
-            let chunk = log.read(cursor, 1024).await?;
-            if chunk.is_empty() {
-                break;
-            }
-            for entry in chunk {
-                cursor = LogPosition(entry.position.0.saturating_add(1));
-                entries.insert(entry.position, entry);
-            }
-        }
+        let recovered = RecoveredReplicaLog::open(log, meta.promised_epoch).await?;
 
         let promise = watch::Sender::new(meta.promised_epoch);
         Ok(Self {
@@ -66,9 +58,9 @@ impl ReplicaState {
             inner: Mutex::new(ReplicaInner {
                 promise: promise.clone(),
                 min_witness_point: meta.min_witness_point,
-                base_point: LogPoint::default(),
+                replay_base: recovered.base,
                 commit_index: LogPosition(0),
-                entries,
+                entries: recovered.entries,
                 resync: JournalResync::Clean,
             }),
             promise,
@@ -90,6 +82,11 @@ impl ReplicaState {
     /// Returns the replica's durable tip `(position, epoch)`.
     pub async fn last_point(&self) -> LogPoint {
         self.inner.lock().await.last_point()
+    }
+
+    /// Returns the durable replay boundary, or the zero point for a log with no removed prefix.
+    pub async fn replay_base(&self) -> LogPoint {
+        self.inner.lock().await.replay_base.unwrap_or_default()
     }
 
     /// Returns the replica's last durable [`LogEntry`], if any.
@@ -392,16 +389,29 @@ impl ReplicaState {
         }
 
         let max = req.max_entries.min(MAX_ENTRIES_PER_RPC);
-        let start = LogPosition(req.entries_after.0.saturating_add(1));
-        let entries = guard.collect_bounded_range(start, None, max, MAX_RPC_ENTRIES_WIRE_BYTES)?;
+        let entries = match req.entries_after.0.checked_add(1) {
+            Some(start) => guard.collect_bounded_range(
+                LogPosition(start),
+                None,
+                max,
+                MAX_RPC_ENTRIES_WIRE_BYTES,
+            )?,
+            None => Vec::new(),
+        };
 
-        Ok(ProbeResponse::Ok {
+        let log = ProbeLog {
             promised_epoch: guard.promised_epoch(),
             last_point: guard.last_point(),
             commit_index: guard.commit_index,
             min_witness_point: guard.min_witness_point,
             entries,
-        })
+        };
+        Ok(
+            match guard.replay_base.filter(|base| base.position.0 != 0) {
+                Some(replay_base) => ProbeResponse::WithReplayBase { replay_base, log },
+                None => ProbeResponse::Ok(log),
+            },
+        )
     }
 
     /// Processes an incoming [`ReadIndexRequest`] confirming the caller's epoch is unfenced (`A1`, `I5`).

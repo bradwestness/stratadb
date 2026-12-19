@@ -233,18 +233,27 @@ pub struct ProbeRequest {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ProbeResponse {
     /// Replica fenced `promised_epoch >= req.epoch` and reports its durable log state.
-    Ok {
-        promised_epoch: Epoch,
-        last_point: LogPoint,
-        commit_index: LogPosition,
-        /// Minimum durable `(epoch, position)` tip required before acting as an intact witness.
-        #[serde(default)]
-        min_witness_point: LogPoint,
-        #[serde(with = "wire_entries")]
-        entries: Vec<LogEntry>,
+    Ok(ProbeLog),
+    /// The replica retains only entries strictly after this nonzero replay base.
+    WithReplayBase {
+        replay_base: LogPoint,
+        log: ProbeLog,
     },
     /// Replica already promised a higher epoch (`A1`).
     Fenced { promised_epoch: Epoch },
+}
+
+/// Durable log state reported after successfully fencing a replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeLog {
+    pub promised_epoch: Epoch,
+    pub last_point: LogPoint,
+    pub commit_index: LogPosition,
+    /// Minimum durable `(epoch, position)` tip required before acting as an intact witness.
+    #[serde(default)]
+    pub min_witness_point: LogPoint,
+    #[serde(with = "wire_entries")]
+    pub entries: Vec<LogEntry>,
 }
 
 /// Quorum liveness/authority check for linearizable owner reads (`I5`).

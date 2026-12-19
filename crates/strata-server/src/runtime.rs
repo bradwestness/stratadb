@@ -22,7 +22,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
-use crate::env::{ServerEnv, boot_node};
+use crate::env::{ConfiguredLogDevice, ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
@@ -82,11 +82,7 @@ impl RunningNode {
         let (node_cfg, mut env) = node.into_parts();
 
         let replica = match env.log_device() {
-            Some(log) => Some(Arc::new(
-                ReplicaState::open(&cfg.network.partition_id, log)
-                    .await
-                    .context("open partition replica state")?,
-            )),
+            Some(log) => Some(open_runtime_replica(&cfg.network.partition_id, log).await?),
             None => None,
         };
 
@@ -355,6 +351,23 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
             }
         }
     })
+}
+
+async fn open_runtime_replica(
+    partition_id: &str,
+    log: &ConfiguredLogDevice,
+) -> Result<Arc<ReplicaState>> {
+    let replica = ReplicaState::open(partition_id, log)
+        .await
+        .context("open partition replica state")?;
+    let base = replica.replay_base().await;
+    anyhow::ensure!(
+        base.position.0 == 0,
+        "server startup requires document and metadata history through journal replay base ({}, {})",
+        base.position.0,
+        base.epoch.0
+    );
+    Ok(Arc::new(replica))
 }
 
 async fn ensure_partition_head(

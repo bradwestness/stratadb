@@ -23,7 +23,6 @@ complexity	crates/strata-node/src/coord/head.rs	PartitionHead::validate_membersh
 complexity	crates/strata-node/src/doc/validate.rs	validate_batch_request	16
 complexity	crates/strata-node/src/doc/validate.rs	validate_patch_op	19
 complexity	crates/strata-node/src/repl/owner.rs	PartitionOwner::commit_batch	16
-complexity	crates/strata-node/src/repl/quorum_recovery.rs	reconcile_prev_quorum_if_needed	16
 complexity	crates/strata-node/src/repl/reconfig.rs	PartitionOwner::resume_reconfig_if_needed	19
 complexity	crates/strata-node/src/repl/rpc.rs	validate_append_request	18
 complexity	crates/strata-proto/src/validate.rs	validate_patch_op	20

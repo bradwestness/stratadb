@@ -16,6 +16,6 @@ pub use traits::{
 };
 pub use types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PathError, PutMode,
-    Redundancy, ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
+    LogRecoveryCheckpoint, LogReplayPage, MonoTime, Object, ObjectMeta, ObjectPath, PathError,
+    PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError, VersionToken, WallTime,
 };

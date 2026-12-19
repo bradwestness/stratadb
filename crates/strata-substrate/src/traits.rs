@@ -11,8 +11,8 @@ use rand::RngCore;
 use crate::ChildObjectPage;
 use crate::types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PutMode, Redundancy,
-    ReplicaMeta, StoreError, Stored, TransportError, WallTime,
+    LogRecoveryCheckpoint, LogReplayPage, MonoTime, Object, ObjectMeta, ObjectPath, PutMode,
+    Redundancy, ReplicaMeta, StoreError, Stored, TransportError, WallTime,
 };
 
 /// One shallow listing page and its opaque continuation, if more pages may follow.
@@ -168,6 +168,25 @@ pub trait LogDevice: Send + Sync {
         from: LogPosition,
         max: usize,
     ) -> impl Future<Output = Result<Vec<LogEntry>, LogError>> + Send;
+
+    /// Reads one confirmed replay page.
+    ///
+    /// Devices that expose a base return it from the same view as the entries,
+    /// including on an empty page. The retained suffix after that base is
+    /// contiguous. A caller replaying several pages serializes replay with
+    /// operations that change the log and verifies that the base agrees across pages.
+    fn read_for_replay(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> impl Future<Output = Result<LogReplayPage, LogError>> + Send {
+        async move {
+            Ok(LogReplayPage {
+                base: None,
+                entries: self.read(from, max).await?,
+            })
+        }
+    }
 
     /// Advises the device that entries strictly before `position` are archived and may be reclaimed.
     fn trim_before(

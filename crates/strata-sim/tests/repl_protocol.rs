@@ -16,7 +16,7 @@ use strata_node::coord::{
 };
 use strata_node::repl::{
     AppendRequest, AppendResponse, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC,
-    MAX_LOG_RECORD_BYTES, METHOD_APPEND, METHOD_PROBE, METHOD_READ_INDEX, PartitionOwner,
+    MAX_LOG_RECORD_BYTES, METHOD_APPEND, METHOD_PROBE, METHOD_READ_INDEX, PartitionOwner, ProbeLog,
     ProbeRequest, ProbeResponse, ReadIndexResponse, ReplError, ReplicaState, decode_rpc,
     degraded_segment_path, encode_rpc,
 };
@@ -1156,7 +1156,7 @@ impl PeerHandler for BogusPeerHandler {
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let encoded = match (mode, method.as_str()) {
-                ("bad_probe_commit", METHOD_PROBE) => encode_rpc(&ProbeResponse::Ok {
+                ("bad_probe_commit", METHOD_PROBE) => encode_rpc(&ProbeResponse::Ok(ProbeLog {
                     promised_epoch: Epoch(1),
                     last_point: LogPoint {
                         position: LogPosition(1),
@@ -1165,15 +1165,15 @@ impl PeerHandler for BogusPeerHandler {
                     commit_index: LogPosition(u64::MAX),
                     min_witness_point: LogPoint::default(),
                     entries: Vec::new(),
-                }),
+                })),
                 ("mismatch_at_base" | "non_advancing_accept", METHOD_PROBE) => {
-                    encode_rpc(&ProbeResponse::Ok {
+                    encode_rpc(&ProbeResponse::Ok(ProbeLog {
                         promised_epoch: Epoch(1),
                         last_point: LogPoint::default(),
                         commit_index: LogPosition(0),
                         min_witness_point: LogPoint::default(),
                         entries: Vec::new(),
-                    })
+                    }))
                 }
                 ("mismatch_at_base", METHOD_APPEND) => encode_rpc(&AppendResponse::LogMismatch {
                     promised_epoch: Epoch(1),
@@ -1814,7 +1814,7 @@ impl PeerHandler for PoisonProbePeerHandler {
             } else {
                 vec![entry.clone()]
             };
-            let resp = ProbeResponse::Ok {
+            let resp = ProbeResponse::Ok(ProbeLog {
                 promised_epoch: req.epoch,
                 last_point: LogPoint {
                     position: entry.position,
@@ -1823,7 +1823,7 @@ impl PeerHandler for PoisonProbePeerHandler {
                 commit_index: LogPosition(0),
                 min_witness_point: LogPoint::default(),
                 entries,
-            };
+            });
             Ok(encode_rpc(&resp).expect("encode probe resp"))
         })
     }
@@ -2167,11 +2167,11 @@ async fn handle_append_is_cancel_safe_when_background_log_write_completes_after_
         .await
         .expect("probe after cancelled truncation");
     match probe {
-        ProbeResponse::Ok {
+        ProbeResponse::Ok(ProbeLog {
             last_point,
             entries,
             ..
-        } => {
+        }) => {
             assert_eq!(
                 last_point,
                 LogPoint {
@@ -2182,7 +2182,7 @@ async fn handle_append_is_cancel_safe_when_background_log_write_completes_after_
             assert_eq!(entries.len(), 2);
             assert_eq!(entries[1].epoch, Epoch(2));
         }
-        other @ ProbeResponse::Fenced { .. } => {
+        other => {
             panic!("expected ProbeResponse::Ok, got {other:?}")
         }
     }
@@ -3640,16 +3640,16 @@ async fn interrupted_same_epoch_multichunk_catchup_rejects_partial_and_heals_on_
         .await
         .expect("probe n2")
     {
-        ProbeResponse::Ok {
+        ProbeResponse::Ok(ProbeLog {
             last_point,
             min_witness_point,
             ..
-        } => {
+        }) => {
             assert_eq!(last_point.position, LogPosition(4096));
             assert_eq!(min_witness_point.position, LogPosition(4101));
             assert!(!ReplicaMeta::point_ge(last_point, min_witness_point));
         }
-        other @ ProbeResponse::Fenced { .. } => {
+        other => {
             panic!("expected ProbeResponse::Ok, got {other:?}")
         }
     }

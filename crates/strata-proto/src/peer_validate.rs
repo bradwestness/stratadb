@@ -127,7 +127,36 @@ pub fn validate_probe_response(resp: &v1::ProbeResponse) -> Result<(), ProtoErro
             require_nonzero_epoch("fenced.promised_epoch", fenced.promised_epoch)
         }
         Some(v1::probe_response::Result::Ok(ok)) => validate_probe_ok(ok),
+        Some(v1::probe_response::Result::WithReplayBase(reply)) => {
+            validate_probe_with_replay_base(reply)
+        }
     }
+}
+
+fn validate_probe_with_replay_base(reply: &v1::ProbeWithReplayBase) -> Result<(), ProtoError> {
+    let log = reply
+        .log
+        .as_ref()
+        .ok_or(ProtoError::MissingField { field: "log" })?;
+    validate_probe_ok(log)?;
+    let last = log_point_from_proto(log.last_point, "log.last_point")?;
+    let base = log_point_from_proto(reply.replay_base, "replay_base")?;
+    if base.position.0 == 0
+        || base.position > last.position
+        || base.epoch > last.epoch
+        || (base.position == last.position && base != last)
+        || log
+            .entries
+            .first()
+            .is_some_and(|entry| entry.position <= base.position.0 || entry.epoch < base.epoch.0)
+    {
+        return Err(ProtoError::InvalidField {
+            field: "replay_base",
+            reason: "replay base must precede retained entries and be consistent with the tip"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_probe_ok(ok: &v1::ProbeOk) -> Result<(), ProtoError> {
