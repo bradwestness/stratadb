@@ -56,7 +56,8 @@ impl ObjectStore for ConfiguredObjectStore {
     ) -> Result<Object, StoreError> {
         match self {
             Self::Filesystem(store) => store.get_for_readback(path, range).await,
-            _ => self.get(path, range).await,
+            Self::Cloud(store) => store.get_for_readback(path, range).await,
+            Self::Memory(store) => store.get_for_readback(path, range).await,
         }
     }
 

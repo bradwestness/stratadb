@@ -36,7 +36,8 @@ pub(super) async fn select(
         .filter(|saved| saved.point.position >= position)
     {
         if matches_history(local, snapshot, saved.point).await?
-            && journal_digest(log, snapshot.head(), saved.point, &[]).await? == Some(saved.digest)
+            && journal_digest(log, snapshot.head(), saved.point, &[], None).await?
+                == Some(saved.digest)
         {
             return Ok(Some(saved));
         }
@@ -71,7 +72,7 @@ pub(super) async fn capture(
     {
         return Ok(Some(pinned.clone()));
     }
-    let digest = journal_digest(log, snapshot.head(), point, &[])
+    let digest = journal_digest(log, snapshot.head(), point, &[], None)
         .await?
         .ok_or(FencedRestoreError::Anchor(point))?;
     Ok(Some(SealedRecoveryAnchor { point, digest }))
@@ -110,7 +111,7 @@ pub(super) async fn verify_durable(
     anchor: Option<&SealedRecoveryAnchor>,
 ) -> Result<(), FencedRestoreError> {
     if let Some(anchor) = anchor
-        && journal_digest(log, head, anchor.point, &[]).await? != Some(anchor.digest)
+        && journal_digest(log, head, anchor.point, &[], None).await? != Some(anchor.digest)
     {
         return Err(FencedRestoreError::Anchor(anchor.point));
     }
@@ -128,18 +129,19 @@ pub(super) async fn verify_pinned(
     if let Some(pinned) = head.sealed_recovery_anchor.as_deref()
         && Some(pinned) != selected
         && (pinned.point.position > through.position
-            || journal_digest(log, head, pinned.point, replay).await? != Some(pinned.digest))
+            || journal_digest(log, head, pinned.point, replay, None).await? != Some(pinned.digest))
     {
         return Err(FencedRestoreError::Anchor(pinned.point));
     }
     Ok(())
 }
 
-async fn journal_digest(
+pub(crate) async fn journal_digest(
     log: &impl LogDevice,
     head: &PartitionHead,
     anchor: LogPoint,
     replay: &[LogEntry],
+    committed: Option<&ReplicaState>,
 ) -> Result<Option<[u8; 32]>, ReplError> {
     let mut digest = Sha256::new();
     digest.update(b"stratadb sealed recovery anchor v1");
@@ -156,6 +158,14 @@ async fn journal_digest(
         let entries = log.read(next, usize::try_from(count).unwrap_or(32)).await?;
         if entries.is_empty() {
             return Ok(None);
+        }
+        if let Some(replica) = committed {
+            // A live replay anchor describes the boundary, but independent journals
+            // can share it. Compare the exact bytes that will enter the digest.
+            let through_cut = entries.partition_point(|entry| entry.position <= anchor.position);
+            if replica.entries_from(next, through_cut).await != entries[..through_cut] {
+                return Ok(None);
+            }
         }
         for entry in entries {
             if entry.position != next {
@@ -229,7 +239,7 @@ mod tests {
             epoch: Epoch(1),
         };
         log.append(None, &entries).await.unwrap();
-        let digest = journal_digest(&log, &head, point, &[])
+        let digest = journal_digest(&log, &head, point, &[], None)
             .await
             .unwrap()
             .unwrap();

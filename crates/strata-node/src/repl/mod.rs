@@ -17,6 +17,7 @@ mod protected_takeover;
 mod quorum_recovery;
 pub mod reconfig;
 mod recovery_anchor;
+pub(crate) use recovery_anchor::journal_digest;
 pub mod regrow;
 pub mod replica;
 mod replica_log;

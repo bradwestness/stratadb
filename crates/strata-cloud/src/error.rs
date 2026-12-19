@@ -4,6 +4,18 @@
 use object_store::Error as OsError;
 use strata_substrate::{ObjectPath, StoreError};
 
+pub(crate) fn map_readback_error(path: &ObjectPath, err: OsError) -> StoreError {
+    match err {
+        OsError::PermissionDenied { .. } | OsError::Unauthenticated { .. } => {
+            StoreError::Unreadable {
+                path: path.clone(),
+                reason: err.to_string(),
+            }
+        }
+        other => map_error(path, other),
+    }
+}
+
 /// Maps errors from read/head/delete operations (`OS10`).
 pub(crate) fn map_error(path: &ObjectPath, err: OsError) -> StoreError {
     #[cfg(feature = "gcs")]
@@ -135,7 +147,29 @@ mod tests {
     use object_store::Error as OsError;
     use strata_substrate::{ObjectPath, StoreError};
 
-    use super::{map_error, map_list_error, map_put_error};
+    use super::{map_error, map_list_error, map_put_error, map_readback_error};
+
+    #[test]
+    fn readback_access_errors_preserve_path_and_cause() {
+        let path = ObjectPath::parse("p/CURRENT").expect("path");
+        for error in [
+            OsError::PermissionDenied {
+                path: path.to_string(),
+                source: "403".into(),
+            },
+            OsError::Unauthenticated {
+                path: path.to_string(),
+                source: "401".into(),
+            },
+        ] {
+            let expected_reason = error.to_string();
+            assert!(matches!(
+                map_readback_error(&path, error),
+                StoreError::Unreadable { path: found, reason }
+                    if found == path && reason == expected_reason
+            ));
+        }
+    }
 
     #[test]
     fn os10_error_mapping_distinguishes_indeterminate_invalid_and_unavailable() {

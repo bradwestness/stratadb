@@ -13,8 +13,8 @@ use crate::sst::manifest::{ManifestStore, SstManifest};
 use crate::sst::{BaseSnapshot, SstStoreError};
 
 use super::{
-    DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError, startup_scope,
-    with_metadata_deadline,
+    DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError, read_startup_manifest,
+    retry_startup_metadata, startup_scope, with_metadata_deadline,
 };
 
 const REPLAY_PAGE_SIZE: usize = 512;
@@ -123,22 +123,14 @@ impl ReclaimedJournalStartup {
         let manifests = ManifestStore::new(env, scope.clone())
             .map_err(SstStoreError::from)?
             .with_background_readback();
-        let published = with_metadata_deadline(env, async {
-            manifests
-                .load()
-                .await
-                .map_err(SstStoreError::from)
-                .map_err(DocError::from)
-        })
+        // A successor can claim the head before it fences CURRENT.
+        let published = retry_startup_metadata(
+            env,
+            || read_startup_manifest(&manifests, self.head.epoch),
+            Some((&self.head, &self.token)),
+        )
         .await?
         .ok_or_else(missing)?;
-        let epoch = published.current.writer_epoch;
-        if epoch > self.head.epoch {
-            return Err(ReplError::Fenced {
-                promised_epoch: epoch,
-            }
-            .into());
-        }
         let snapshot = BaseSnapshot::pin_published(
             env.shared_primary_store(),
             scope,

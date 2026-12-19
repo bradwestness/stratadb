@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -196,7 +197,7 @@ pub enum StoreError {
     /// Stored object data or metadata is malformed. Retrying the same version will fail.
     #[error("corrupt object at {path}: {reason}")]
     Corrupt { path: ObjectPath, reason: String },
-    /// The stored representation or storage tier prevents the requested read.
+    /// Access restrictions, the stored representation, or the storage tier prevent the read.
     #[error("unreadable object at {path}: {reason}")]
     Unreadable { path: ObjectPath, reason: String },
     #[error("object store temporarily unavailable: {0}")]
@@ -264,11 +265,29 @@ pub struct LogReplayBase {
     pub context: Option<Bytes>,
 }
 
+/// Process-local identity of one open partition journal.
+///
+/// Use a fresh default value when opening or reattaching a partition and clone
+/// it for observations of that attachment. Identity remains distinct from
+/// other attachments as long as any observation holds a clone.
+#[derive(Clone, Debug, Default)]
+pub struct LogReplayIncarnation(Arc<()>);
+
+impl PartialEq for LogReplayIncarnation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LogReplayIncarnation {}
+
 /// A replay base paired with the identity of the live history it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogReplayAnchor {
     /// Confirmed replay boundary and its context.
     pub base: LogReplayBase,
+    /// Identity of the open partition journal.
+    pub incarnation: LogReplayIncarnation,
     /// Process-local counter advanced by every published reset, even at the same point.
     pub reset_count: u64,
 }

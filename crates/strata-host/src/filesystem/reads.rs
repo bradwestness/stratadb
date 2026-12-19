@@ -57,6 +57,27 @@ pub(super) enum ReadMode {
 }
 
 impl ReadMode {
+    pub(super) fn object_error(
+        self,
+        path: &ObjectPath,
+        operation: &str,
+        err: &io::Error,
+    ) -> StoreError {
+        match (self, err.kind()) {
+            (Self::Readback, io::ErrorKind::PermissionDenied) => StoreError::Unreadable {
+                path: path.clone(),
+                reason: format!("{operation}: {err}"),
+            },
+            (Self::Readback, io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory) => {
+                StoreError::Corrupt {
+                    path: path.clone(),
+                    reason: format!("{operation}: {err}"),
+                }
+            }
+            _ => StoreError::Unavailable(format!("{operation} {path}: {err}")),
+        }
+    }
+
     pub(super) async fn run<T: Send + 'static>(
         self,
         read: impl FnOnce(&dyn Fn() -> io::Result<()>) -> Result<T, StoreError> + Send + 'static,
@@ -116,6 +137,7 @@ impl FilesystemObjectStore {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
+        let mode = self.read_mode;
         #[cfg(all(test, unix))]
         let stall = self.inner.payload_stall.lock().unwrap().take();
         let read_payload = move |file: &mut File,
@@ -126,9 +148,9 @@ impl FilesystemObjectStore {
             if let Some(mut stall) = stall {
                 stall.wait_once();
             }
-            read_payload_range(file, path, header, range)
+            read_payload_range(file, path, header, range, mode)
         };
-        if !matches!(self.read_mode, ReadMode::Normal) {
+        if !matches!(mode, ReadMode::Normal) {
             return self
                 .read_advisory_with(path, range, sync_dir, read_payload)
                 .await;
@@ -143,11 +165,11 @@ impl FilesystemObjectStore {
                 LockMode::Shared,
                 move || {
                     let obj_path = object_file_path(&inner.objects_root, &open_path)?;
-                    let mut file = open_object(&obj_path, &open_path)?;
-                    let header = read_header(&mut file, &open_path)?;
+                    let mut file = open_object(&obj_path, &open_path, mode)?;
+                    let header = read_header(&mut file, &open_path, mode)?;
                     inner
                         .sync_object_dirs(&obj_path)
-                        .map_err(|err| dir_sync_error(&open_path, &err))?;
+                        .map_err(|err| dir_sync_error(mode, &open_path, &err))?;
                     Ok((file, header))
                 },
                 || StoreError::Unavailable("filesystem object open task failed".to_owned()),
@@ -177,7 +199,8 @@ impl FilesystemObjectStore {
         + Send
         + 'static,
     ) -> Result<Object, StoreError> {
-        let admission = matches!(self.read_mode, ReadMode::Readback)
+        let mode = self.read_mode;
+        let admission = matches!(mode, ReadMode::Readback)
             .then(|| AdvisoryObject::acquire(&self.inner.objects_root, path))
             .transpose()?;
         let inner = Arc::clone(&self.inner);
@@ -188,7 +211,7 @@ impl FilesystemObjectStore {
                 let _admission = admission;
                 let cancelled = |err: io::Error| StoreError::Unavailable(err.to_string());
                 let obj_path = object_file_path(&inner.objects_root, &path)?;
-                let mut file = open_object(&obj_path, &path)?;
+                let mut file = open_object(&obj_path, &path, mode)?;
                 // A prior rename may be visible before the write syncs the tree.
                 // Store writes always install fresh inodes and never relink old
                 // ones. Checking the open inode is still linked after syncing
@@ -198,11 +221,11 @@ impl FilesystemObjectStore {
                         check_cancelled()?;
                         sync(dir)
                     })
-                    .map_err(|err| dir_sync_error(&path, &err))?;
+                    .map_err(|err| dir_sync_error(mode, &path, &err))?;
                 check_cancelled().map_err(cancelled)?;
-                verify_object_link(&file, &obj_path, &path)?;
+                verify_object_link(&file, &obj_path, &path, mode)?;
                 check_cancelled().map_err(cancelled)?;
-                let header = read_header(&mut file, &path)?;
+                let header = read_header(&mut file, &path, mode)?;
                 check_cancelled().map_err(cancelled)?;
                 let bytes = read_payload(&mut file, &path, &header, range)?;
                 Ok(read_result(header, bytes))
@@ -211,10 +234,8 @@ impl FilesystemObjectStore {
     }
 }
 
-fn dir_sync_error(path: &ObjectPath, err: &io::Error) -> StoreError {
-    StoreError::Unavailable(format!(
-        "confirm object directory durability for {path}: {err}"
-    ))
+fn dir_sync_error(mode: ReadMode, path: &ObjectPath, err: &io::Error) -> StoreError {
+    mode.object_error(path, "confirm object directory durability", err)
 }
 
 fn read_result(header: ObjectHeader, bytes: Bytes) -> Object {

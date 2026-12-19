@@ -206,11 +206,11 @@ impl Fixture {
     }
 }
 
-impl TestEnv<PartitionJournal> {
+impl<S: ObjectStore + 'static> TestEnv<PartitionJournal, MemoryLogDevice, S> {
     pub(super) fn pause_head_readback(
         self,
         read_number: usize,
-    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore> {
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
         self.pause_readback(head_path(PARTITION).unwrap(), read_number)
     }
 
@@ -218,9 +218,49 @@ impl TestEnv<PartitionJournal> {
         self,
         path: ObjectPath,
         read_number: usize,
-    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore> {
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        self.control_readback(path, read_number, None)
+    }
+
+    pub(super) fn busy_readback(
+        self,
+        path: ObjectPath,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        self.fail_readback(path, StoreError::Unavailable("object readback busy".into()))
+    }
+
+    pub(super) fn always_busy_readback(
+        self,
+        path: ObjectPath,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        let mut store = PausedReadbackStore::new(self.shared_primary_store(), path, 1);
+        store.trigger.read_number = None;
+        store.trigger.error = Some(StoreError::Unavailable("object readback busy".into()));
+        self.with_store(store)
+    }
+
+    pub(super) fn fail_readback(
+        self,
+        path: ObjectPath,
+        error: StoreError,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        self.control_readback(path, 1, Some(error))
+    }
+
+    fn control_readback(
+        self,
+        path: ObjectPath,
+        read_number: usize,
+        error: Option<StoreError>,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        let mut store = PausedReadbackStore::new(self.shared_primary_store(), path, read_number);
+        store.trigger.error = error;
+        self.with_store(store)
+    }
+
+    pub(super) fn with_store<T>(self, store: T) -> TestEnv<PartitionJournal, MemoryLogDevice, T> {
         TestEnv {
-            store: Arc::new(PausedReadbackStore::new(self.store, path, read_number)),
+            store: Arc::new(store),
             clock: self.clock,
             rng: self.rng,
             log: self.log,
@@ -233,20 +273,37 @@ impl TestEnv<PartitionJournal> {
 
 pub(super) struct PausedReadbackStore<S = MemoryObjectStore> {
     inner: Arc<S>,
-    path: ObjectPath,
-    reads: AtomicUsize,
-    read_number: usize,
+    trigger: Box<ReadbackTrigger>,
     pub(super) captured: Notify,
     pub(super) resume: Notify,
+}
+
+struct ReadbackTrigger {
+    path: ObjectPath,
+    reads: AtomicUsize,
+    read_number: Option<usize>,
+    error: Option<StoreError>,
+}
+
+impl ReadbackTrigger {
+    fn matches(&self, path: &ObjectPath) -> bool {
+        *path == self.path
+            && self
+                .read_number
+                .is_none_or(|number| self.reads.fetch_add(1, Ordering::Relaxed) + 1 == number)
+    }
 }
 
 impl<S> PausedReadbackStore<S> {
     pub(super) fn new(inner: Arc<S>, path: ObjectPath, read_number: usize) -> Self {
         Self {
             inner,
-            path,
-            reads: AtomicUsize::new(0),
-            read_number,
+            trigger: Box::new(ReadbackTrigger {
+                path,
+                reads: AtomicUsize::new(0),
+                read_number: Some(read_number),
+                error: None,
+            }),
             captured: Notify::new(),
             resume: Notify::new(),
         }
@@ -268,9 +325,11 @@ impl<S: ObjectStore> ObjectStore for PausedReadbackStore<S> {
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
         let object = self.inner.get_for_readback(path, range).await?;
-        if *path == self.path && self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.read_number
-        {
+        if self.trigger.matches(path) {
             self.captured.notify_one();
+            if let Some(error) = &self.trigger.error {
+                return Err(error.clone());
+            }
             self.resume.notified().await;
         }
         Ok(object)

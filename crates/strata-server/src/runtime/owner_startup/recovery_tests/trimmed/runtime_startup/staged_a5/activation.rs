@@ -74,7 +74,7 @@ async fn reclaimed_staged_owner_recognizes_the_first_ambiguous_activation_after_
 }
 
 #[tokio::test]
-async fn reclaimed_staged_startup_retries_an_unavailable_passive_proof_head() {
+async fn reclaimed_staged_startup_rejects_a_corrupt_passive_proof_head_layout() {
     let fixture = Fixture::legacy_a5().await;
     let dir = tempfile::tempdir().unwrap();
     let store = copy_store(&fixture, dir.path()).await;
@@ -107,40 +107,33 @@ async fn reclaimed_staged_startup_retries_an_unavailable_passive_proof_head() {
     let backup = head_file.with_extension("backup");
     let loads = Cell::new(0);
     let result = retry_staged_startup(&ctx, None, None, pending, || async {
-        let read = loads.get() + 1;
-        loads.set(read);
-        if read == 2 {
-            assert!(!ctx.is_ready());
-            assert!(ctx.owner_store().await.is_none());
-            assert!(ctx.archive_source.read().await.is_none());
-            assert!(
-                ctx.bootstrap_archive
-                    .as_ref()
-                    .unwrap()
-                    .queue(&head)
-                    .is_err()
-            );
-            std::fs::remove_dir(&head_file).unwrap();
-            std::fs::rename(&backup, &head_file).unwrap();
-        }
+        loads.set(loads.get() + 1);
+        assert_eq!(loads.get(), 1, "startup retried a corrupt head");
         let record = load_head(&store, PARTITION).await?;
-        if read == 1 {
-            std::fs::rename(&head_file, &backup).unwrap();
-            std::fs::create_dir(&head_file).unwrap();
-            assert!(matches!(
-                load_head_for_readback(&store, PARTITION).await,
-                Err(CoordError::Store(StoreError::Unavailable(_)))
-            ));
-        }
+        std::fs::rename(&head_file, &backup).unwrap();
+        std::fs::create_dir(&head_file).unwrap();
+        assert!(matches!(
+            load_head_for_readback(&store, PARTITION).await,
+            Err(CoordError::Store(StoreError::Corrupt { path: failed, .. })) if failed == path
+        ));
         Ok(record)
     })
-    .await
-    .unwrap();
-    assert!(matches!(result, Some(Startup::Ready)));
-    assert_eq!(loads.get(), 2);
+    .await;
+    let Err(error) = result else {
+        panic!("startup accepted a corrupt head");
+    };
+    assert!(matches!(
+        error.downcast_ref::<DocError>(),
+        Some(DocError::Repl(ReplError::Coord(CoordError::Store(StoreError::Corrupt { path: failed, .. }))))
+            if failed == &path
+    ));
+    assert!(!ctx.is_ready());
     assert!(ctx.owner_store().await.is_none());
-    assert!(!ctx.is_shutting_down());
+    assert!(ctx.archive_source.read().await.is_none());
+    std::fs::remove_dir(&head_file).unwrap();
+    std::fs::rename(&backup, &head_file).unwrap();
     assert_eq!(load_head(&store, PARTITION).await.unwrap().0, successor);
+    ctx.trigger_shutdown();
     tokio::time::timeout(Duration::from_secs(5), worker)
         .await
         .unwrap()

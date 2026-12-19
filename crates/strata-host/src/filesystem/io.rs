@@ -12,6 +12,8 @@ use strata_substrate::{
 };
 use uuid::Uuid;
 
+use super::reads::ReadMode;
+
 /// 8-byte file header magic for framed filesystem objects (`magic || token_len || token || body`).
 pub(super) const OBJECT_MAGIC: &[u8; 8] = b"STFS0001";
 const HEADER_FIXED_LEN: usize = 12;
@@ -58,10 +60,14 @@ pub(super) fn object_file_path(
     Ok(out)
 }
 
-pub(super) fn open_object(file: &Path, path: &ObjectPath) -> Result<File, StoreError> {
+pub(super) fn open_object(
+    file: &Path,
+    path: &ObjectPath,
+    mode: ReadMode,
+) -> Result<File, StoreError> {
     File::open(file).map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => StoreError::NotFound(path.clone()),
-        _ => StoreError::Unavailable(format!("open object {path}: {err}")),
+        _ => mode.object_error(path, "open object", &err),
     })
 }
 
@@ -71,12 +77,13 @@ pub(super) fn verify_object_link(
     file: &File,
     file_path: &Path,
     path: &ObjectPath,
+    mode: ReadMode,
 ) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt;
 
     let stat_error = |err: io::Error| match err.kind() {
         io::ErrorKind::NotFound => StoreError::NotFound(path.clone()),
-        _ => StoreError::Unavailable(format!("stat object {path}: {err}")),
+        _ => mode.object_error(path, "stat object", &err),
     };
     let opened = file.metadata().map_err(stat_error)?;
     let linked = fs::metadata(file_path).map_err(stat_error)?;
@@ -93,6 +100,7 @@ pub(super) fn verify_object_link(
     _file: &File,
     _file_path: &Path,
     _path: &ObjectPath,
+    _mode: ReadMode,
 ) -> Result<(), StoreError> {
     Err(StoreError::Invalid(
         "filesystem object store requires Unix directory sync support".to_owned(),
@@ -100,17 +108,21 @@ pub(super) fn verify_object_link(
 }
 
 /// Reads and validates only the framed object header without reading the payload bytes.
-pub(super) fn read_header(file: &mut File, path: &ObjectPath) -> Result<ObjectHeader, StoreError> {
+pub(super) fn read_header(
+    file: &mut File,
+    path: &ObjectPath,
+    mode: ReadMode,
+) -> Result<ObjectHeader, StoreError> {
     let corrupt = |reason| StoreError::Corrupt {
         path: path.clone(),
         reason,
     };
     let file_len = file
         .metadata()
-        .map_err(|e| StoreError::Unavailable(format!("stat object {path}: {e}")))?
+        .map_err(|err| mode.object_error(path, "stat object", &err))?
         .len();
     let mut fixed = [0_u8; HEADER_FIXED_LEN];
-    read_header_part(file, path, &mut fixed)?;
+    read_header_part(file, path, &mut fixed, mode)?;
     if &fixed[..8] != OBJECT_MAGIC {
         return Err(corrupt("invalid header magic".into()));
     }
@@ -123,7 +135,7 @@ pub(super) fn read_header(file: &mut File, path: &ObjectPath) -> Result<ObjectHe
         return Err(corrupt("truncated header".into()));
     }
     let mut tok_bytes = vec![0_u8; token_len];
-    read_header_part(file, path, &mut tok_bytes)?;
+    read_header_part(file, path, &mut tok_bytes, mode)?;
     let token_str =
         String::from_utf8(tok_bytes).map_err(|e| corrupt(format!("invalid token UTF-8: {e}")))?;
     Ok(ObjectHeader {
@@ -137,6 +149,7 @@ fn read_header_part(
     file: &mut File,
     path: &ObjectPath,
     bytes: &mut [u8],
+    mode: ReadMode,
 ) -> Result<(), StoreError> {
     file.read_exact(bytes).map_err(|err| {
         if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -145,7 +158,7 @@ fn read_header_part(
                 reason: "truncated header".into(),
             }
         } else {
-            StoreError::Unavailable(format!("read object header {path}: {err}"))
+            mode.object_error(path, "read object header", &err)
         }
     })
 }
@@ -158,6 +171,7 @@ pub(super) fn read_payload_range(
     path: &ObjectPath,
     header: &ObjectHeader,
     range: Option<ByteRange>,
+    mode: ReadMode,
 ) -> Result<Bytes, StoreError> {
     let (start, end) = match range {
         None => (0, header.payload_len),
@@ -175,13 +189,13 @@ pub(super) fn read_payload_range(
             .checked_add(start)
             .ok_or_else(|| StoreError::Invalid("byte range offset overflow".to_owned()))?;
         file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StoreError::Unavailable(format!("seek object {path}: {e}")))?;
+            .map_err(|err| mode.object_error(path, "seek object", &err))?;
     }
     let to_read = usize::try_from(end - start)
         .map_err(|_| StoreError::Invalid("requested byte range exceeds memory limit".to_owned()))?;
     let mut buf = vec![0_u8; to_read];
     file.read_exact(&mut buf)
-        .map_err(|e| StoreError::Unavailable(format!("read object payload {path}: {e}")))?;
+        .map_err(|err| mode.object_error(path, "read object payload", &err))?;
     Ok(Bytes::from(buf))
 }
 

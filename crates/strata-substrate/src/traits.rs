@@ -251,6 +251,7 @@ pub trait LogDevice: Send + Sync {
     ///
     /// Devices supporting live history replacement must serialize the callback
     /// with reset and cut publication and return `Ok(None)` while one is in flight.
+    /// Live anchors carry the identity of the journal attachment that supplied them.
     /// The callback must not reenter the device or wait on other work.
     /// The default passes no anchor. On these devices resets and reclamation
     /// must be coordinated externally with users caching journal history.

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Reclaimed startup retries temporary contention on current and checkpoint manifests within its metadata read deadline. A successor's CURRENT pointer fences startup before the checkpoint read. Manifest access denials and invalid filesystem layouts return immediately with the object path and cause.
 - A stalled filesystem compaction write no longer holds Tokio runtime teardown open. Dispatched writes retain their conditional token and exclusive lock until the filesystem operation completes.
 - Manifest boot fencing fails closed when a registry root is missing but its records survive, and a canceled retirement scan leaves reservations made after renewal intact.
 - Cloud conditional PUTs disable HTTP redirects and transport retries. Guarded writes and ordinary S3 and Azure writes report unusable receipts as indeterminate. GCS updates require a positive generation. Use `CloudObjectStore::from_gcs_inner` to enforce this for decorated Arrow GCS clients. Ordinary GCS uploads can still succeed without a usable generation.
@@ -18,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reclaimed staged startup reuses an ambiguous activation proposal against the same head token and retries temporary passive-proof reads before making the replica ready.
 
 ### Added
+- Journal reclamation can retain a sealed recovery digest alongside the exact document cut. Capture checks the committed local prefix and binds the digest to the observed head token and journal incarnation. Startup exposes the digest after verifying the retained document replay evidence.
 - Staged dual-write A5 owners can restart after journal reclamation, including when an interrupted claim was published before the local journal promise advanced. Startup checks the serving fold and published legacy upload prefix before opening the staged uploader. Liveness is published after archive preparation.
 - A legacy A5 owner can restart from a verified journal cut when activated legacy uploads still cover that prefix. A matching archive entry and the head's acknowledgment can prove a retained expiration entry newer than the serving fold. Preflight reads only the required archive prefix with a deadline per storage request. Recovery appends and uploads the suffix from the verified coverage boundary.
 - Archive startup planning can begin at a verified journal cut and reuse matching retained commits from the outgoing owner's catalog. It publishes coverage only after fenced activation and a fresh check of the live journal cut.
