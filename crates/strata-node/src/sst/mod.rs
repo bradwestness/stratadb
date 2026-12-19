@@ -4,6 +4,7 @@ mod block;
 mod bloom;
 mod builder;
 mod cache;
+mod compaction;
 mod file_id;
 mod footer;
 mod index;
@@ -19,6 +20,7 @@ mod tests;
 
 pub use builder::SstBuilder;
 pub(crate) use cache::FillAdmission;
+pub use compaction::PreparedCompaction;
 pub use objects::{PreparedTable, SstStore, SstStoreError};
 pub use reader::SstReader;
 pub use record::SstRecord;

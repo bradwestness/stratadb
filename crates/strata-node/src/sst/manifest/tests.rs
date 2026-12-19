@@ -398,6 +398,7 @@ impl Env for TestEnv {
     }
 }
 
+mod compaction;
 mod persisted;
 mod publication;
 mod read_cache;

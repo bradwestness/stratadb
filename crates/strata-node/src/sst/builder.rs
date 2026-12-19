@@ -27,6 +27,10 @@ impl SstBuilder {
         Self::default()
     }
 
+    pub(super) const fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
     /// Adds a sorted record. Size limits apply after verifying the record and key order.
     /// A size rejection leaves the accepted prefix ready to finalize.
     pub fn add(&mut self, record: &SstRecord) -> Result<(), SstError> {
