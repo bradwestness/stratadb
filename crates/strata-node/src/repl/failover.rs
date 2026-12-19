@@ -267,6 +267,7 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
                 .await
         },
         async |head, _, guard| {
+            recovery.local_replica.sync_promised_epoch(log).await?;
             let anchor = recovery_anchor::capture(
                 log,
                 &recovery.local_replica,
@@ -335,7 +336,7 @@ impl ClaimReadiness {
         target: strata_substrate::Epoch,
     ) -> Result<(), FencedRestoreError> {
         self.prefix
-            .fence_checkpoint(log, local, head, target, self.checkpoint.as_ref())
+            .fence_claim_checkpoint(log, local, head, target, self.checkpoint.as_ref())
             .await
     }
 }

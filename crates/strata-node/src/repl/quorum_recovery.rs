@@ -180,26 +180,6 @@ pub(crate) async fn ensure_epoch_barrier<L: LogDevice>(
         .await
 }
 
-/// Appends the activation barrier immediately after a verified journal point.
-pub(super) async fn append_epoch_barrier<L: LogDevice>(
-    log: &L,
-    head: &PartitionHead,
-    local_replica: &ReplicaState,
-    prev: LogPoint,
-) -> Result<LogPosition, ReplError> {
-    let barrier_entry = epoch_barrier_entry(head, prev)?;
-    local_replica
-        .append_as_owner(
-            log,
-            &head.partition_id,
-            head.epoch,
-            prev,
-            std::slice::from_ref(&barrier_entry),
-        )
-        .await?;
-    Ok(barrier_entry.position)
-}
-
 pub(super) fn epoch_barrier_entry(
     head: &PartitionHead,
     prev: LogPoint,

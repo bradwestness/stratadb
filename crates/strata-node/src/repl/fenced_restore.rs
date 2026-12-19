@@ -13,7 +13,7 @@ use crate::archive::{
 use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{CoordError, OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
 
-use super::quorum_recovery::{append_epoch_barrier, epoch_barrier_entry};
+use super::quorum_recovery::epoch_barrier_entry;
 use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 
 mod degraded_coverage;
@@ -29,7 +29,7 @@ pub(crate) use replay_budget::{
 
 use degraded_coverage::{UploadCheck, verify_replay_uploads};
 use replay_budget::ReplayBudget;
-use replica_readiness::{ReplicaReadiness, verify_local_anchor, verify_restore_replica};
+use replica_readiness::verify_claim_anchor;
 use writer::RestoreWriter;
 
 /// A journal range from a sealed stream selected by the caller's takeover plan.
@@ -110,6 +110,8 @@ pub enum FencedRestoreError {
     Witness(LogPoint),
     #[error("journal anchor {0:?} disagrees with the local committed prefix")]
     Anchor(LogPoint),
+    #[error("sealed replay disagrees with the committed journal at {0:?}")]
+    CommittedOverlap(LogPosition),
     #[error("archive replay changed during journal restore")]
     ReplayChanged,
     #[error(
@@ -173,6 +175,7 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     log: &L,
     anchor: LogPoint,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
+    local.resync(log).await?;
     let prefix = preflight_restore(snapshot, sources, local, anchor, false, None).await?;
     let head = snapshot.head();
     prefix
@@ -198,11 +201,11 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
 ) -> Result<VerifiedPrefix, FencedRestoreError> {
     let head = snapshot.head();
     let activation = final_activation(head, sources.last(), previous)?;
-    verify_local_anchor(local, anchor).await?;
+    verify_claim_anchor(local, anchor).await?;
     let prefix = verify_prefix(snapshot, sources, local, anchor).await?;
     verify_restore_boundary(head, previous, activation, prefix.through)?;
     let target = strata_substrate::Epoch(head.epoch.0.saturating_add(1));
-    verify_restore_replica(log, local, target, anchor, prefix.through).await?;
+    prefix.verify_claim_replica(log, local, target).await?;
     verify_replay_uploads(
         snapshot,
         activation.epoch,
@@ -216,13 +219,6 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
 }
 
 impl VerifiedPrefix {
-    const fn readiness(&self) -> ReplicaReadiness {
-        ReplicaReadiness {
-            anchor: self.anchor,
-            through: self.through,
-        }
-    }
-
     async fn matches_entry(&self, entry: &LogEntry, local: &ReplicaState) -> bool {
         if entry.position <= self.anchor.position {
             return local.matches_entry(entry).await;
@@ -301,7 +297,7 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
     let head = snapshot.head();
     snapshot.verify_current().await?;
     // Check again after fencing appends from older epochs.
-    prefix.readiness().fence(log, local, head.epoch).await?;
+    prefix.fence_replica(log, local, head.epoch).await?;
     let VerifiedPrefix {
         anchor,
         through,
@@ -318,14 +314,7 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
             .await?;
     }
     snapshot.verify_current().await?;
-    let barrier = append_epoch_barrier(log, head, local, through).await?;
-    let tip = LogPoint {
-        position: barrier,
-        epoch: head.epoch,
-    };
-    if local.last_point().await != tip {
-        return Err(FencedRestoreError::TipChanged);
-    }
+    let barrier = writer.stage_barrier().await?.position;
     snapshot.verify_current().await?;
     Ok(FencedRestoreOutcome {
         archived_through: through,
