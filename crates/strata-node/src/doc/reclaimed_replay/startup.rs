@@ -1,0 +1,315 @@
+//! Establishes a committed document replay floor before startup can publish liveness.
+
+use std::future::Future;
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use strata_substrate::{
+    Clock, Env, LogDevice, LogEntry, LogPoint, LogReplayAnchor, SharedPrimaryStore, StoreError,
+    VersionToken,
+};
+
+use crate::TierProfile;
+use crate::coord::{
+    OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState, load_head_for_readback,
+};
+use crate::doc::DocError;
+use crate::object_io::MetadataIo;
+use crate::repl::{LogRecord, ReplError, ReplicaState};
+use crate::sst::{
+    BaseSnapshot, SstStoreError,
+    manifest::{ManifestScope, ManifestStore},
+};
+
+use super::{DocumentReplayContext, ReclaimedReplayError};
+
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Local and authoritative evidence needed to seed a reclaimed replica at startup.
+/// The proof is tied to a partition head and a live journal incarnation.
+pub struct ReclaimedJournalStartup {
+    head: PartitionHead,
+    token: VersionToken,
+    anchor: LogReplayAnchor,
+    expiration: LogEntry,
+    witness: LogEntry,
+}
+
+impl ReclaimedJournalStartup {
+    /// Verifies the immutable cut and retained expiration entry without publishing any state.
+    /// A published activation barrier or fold must prove a local commit through that entry.
+    /// Returns `None` when the replica has a complete journal prefix.
+    /// Prepare and install while the recovering replica and log are exclusively open for startup.
+    pub async fn prepare<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+    ) -> Result<Option<Self>, DocError> {
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let Some(anchor) = startup_anchor(replica, log).await? else {
+            return Ok(None);
+        };
+        let (head, token) = read_head(env, replica.partition_id()).await?;
+        let scope = startup_scope(&head)?;
+        let context = DocumentReplayContext::from_base(&anchor.base, &scope)?;
+        let expiration = entry_at(replica, context.expiration_entry)
+            .await
+            .ok_or(ReclaimedReplayError::ExpiryProof(context.expiration_entry))?;
+        context.verify_expiration_entry(&expiration)?;
+        verify_cut_tables(env, &context).await?;
+        let witness = match activation_witness(env, replica, &head, context.expiration_entry).await
+        {
+            Ok(Some(witness)) => witness,
+            // A covering fold can prove the commit independently of owner history.
+            history => read_fold_witness(env, replica, scope, &head, &context)
+                .await
+                .map_err(|error| match error {
+                    DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)) => {
+                        history.err().unwrap_or(error)
+                    }
+                    other => other,
+                })?,
+        };
+        Ok(Some(Self {
+            head,
+            token,
+            anchor,
+            expiration,
+            witness,
+        }))
+    }
+
+    /// Installs the proved local commit floor and returns the latest verified head and token.
+    /// The server must do this before accepting peer operations on the recovering replica.
+    /// Any later operation requiring ownership must establish authority independently.
+    pub async fn install<E: Env>(
+        self,
+        env: &E,
+        replica: &ReplicaState,
+    ) -> Result<(PartitionHead, VersionToken), DocError> {
+        if replica.partition_id() != self.head.partition_id {
+            return Err(ReclaimedReplayError::Invalid(
+                "startup replica changed during verification",
+            )
+            .into());
+        }
+        self.verify_head(env).await?;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        replica
+            .install_reclaimed_startup_commit(
+                log,
+                &self.anchor,
+                self.head.epoch,
+                &self.expiration,
+                &self.witness,
+                async {
+                    self.verify_head(env).await?;
+                    // Refresh the observation after the first response has been delivered.
+                    self.verify_head(env).await
+                },
+            )
+            .await?;
+        Ok((self.head, self.token))
+    }
+
+    async fn verify_head<E: Env>(&self, env: &E) -> Result<(), DocError> {
+        let (head, token) = read_head(env, &self.head.partition_id).await?;
+        if head != self.head || token != self.token {
+            return Err(ReplError::Fenced {
+                promised_epoch: head.epoch.max(self.head.epoch),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+async fn startup_anchor(
+    replica: &ReplicaState,
+    log: &impl LogDevice,
+) -> Result<Option<LogReplayAnchor>, ReplError> {
+    let local = replica.replay_base_with_context().await;
+    let anchor = log
+        .with_replay_anchor(std::convert::identity)?
+        .ok_or(ReplError::ReplayAnchorChanged)?;
+    if local.as_ref().is_none_or(|base| base.point.position.0 == 0)
+        && anchor
+            .as_ref()
+            .is_none_or(|anchor| anchor.base.point.position.0 == 0)
+    {
+        return Ok(None);
+    }
+    anchor
+        .filter(|anchor| Some(&anchor.base) == local.as_ref())
+        .map(Some)
+        .ok_or(ReplError::ReplayAnchorChanged)
+}
+
+fn startup_scope(head: &PartitionHead) -> Result<ManifestScope, DocError> {
+    if head.tier_profile != TierProfile::Full || head.state != PartitionState::Active {
+        return Err(
+            ReclaimedReplayError::Invalid("startup requires an active full-profile head").into(),
+        );
+    }
+    let generation = NonZeroU64::new(head.generation)
+        .ok_or(ReclaimedReplayError::Invalid("zero startup generation"))?;
+    ManifestScope::new(generation, &head.partition_id)
+        .map_err(SstStoreError::from)
+        .map_err(DocError::from)
+}
+
+async fn verify_cut_tables<E: SharedPrimaryStore>(
+    env: &E,
+    context: &DocumentReplayContext,
+) -> Result<(), DocError> {
+    let manifest =
+        with_metadata_deadline(env, context.load_checkpoint(env.primary_store())).await?;
+    BaseSnapshot::pin_checkpoint(
+        env.shared_primary_store(),
+        context.scope.clone(),
+        env.shared_clock(),
+        manifest,
+    )?
+    .verify_tables(env.clock(), None)
+    .await?;
+    Ok(())
+}
+
+async fn activation_witness<E: Env>(
+    env: &E,
+    replica: &ReplicaState,
+    head: &PartitionHead,
+    required: LogPoint,
+) -> Result<Option<LogEntry>, DocError> {
+    if let Some(barrier) =
+        retained_barrier(replica, head.owner_history.values().rev(), required).await
+    {
+        return Ok(Some(barrier));
+    }
+    with_metadata_deadline(env, async {
+        let mut history = OwnerHistoryCursor::new(head).map_err(ReplError::from)?;
+        while let Some(entries) = history
+            .read_through_with_mode(
+                env.primary_store(),
+                head,
+                required.epoch,
+                MetadataIo::Background,
+            )
+            .await
+            .map_err(ReplError::from)?
+        {
+            if let Some(barrier) = retained_barrier(replica, entries.iter().rev(), required).await {
+                return Ok(Some(barrier));
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(None)
+    })
+    .await
+}
+
+async fn retained_barrier<'a>(
+    replica: &ReplicaState,
+    newest_first: impl Iterator<Item = &'a OwnerHistoryEntry>,
+    required: LogPoint,
+) -> Option<LogEntry> {
+    // A published barrier remains commit evidence after a successor claims the head.
+    for activation in newest_first.take_while(|entry| entry.partition_epoch >= required.epoch) {
+        let Some(position) = activation
+            .first_position
+            .filter(|position| *position >= required.position)
+        else {
+            continue;
+        };
+        let epoch = activation.partition_epoch;
+        let entry = entry_at(replica, LogPoint { position, epoch }).await;
+        if let Some(barrier) = entry.filter(|entry| {
+            LogRecord::decode(&entry.payload)
+                .is_ok_and(|record| record == LogRecord::Barrier { epoch })
+        }) {
+            return Some(barrier);
+        }
+    }
+    None
+}
+
+async fn read_fold_witness<E: Env>(
+    env: &E,
+    replica: &ReplicaState,
+    scope: ManifestScope,
+    head: &PartitionHead,
+    context: &DocumentReplayContext,
+) -> Result<LogEntry, DocError> {
+    let required = context.expiration_entry;
+    let absent = || ReclaimedReplayError::StartupCommitProof(required);
+    let manifests = ManifestStore::new(env, scope)
+        .map_err(SstStoreError::from)?
+        .with_background_readback();
+    let snapshot = with_metadata_deadline(env, async {
+        manifests
+            .load()
+            .await
+            .map_err(SstStoreError::from)
+            .map_err(DocError::from)
+    })
+    .await?
+    .ok_or_else(absent)?;
+    if snapshot.current.writer_epoch > head.epoch {
+        return Err(ReplError::Fenced {
+            promised_epoch: snapshot.current.writer_epoch,
+        }
+        .into());
+    }
+    let manifest = snapshot
+        .manifest
+        .filter(|manifest| {
+            manifest.is_content_bound() && manifest.applied_position >= required.position
+        })
+        .ok_or_else(absent)?;
+    context.verify_folded_coverage(manifest.prefix())?;
+    context.verify_checkpoint_order((&manifest).into())?;
+    let replay = manifest.folded_replay.ok_or_else(absent)?;
+    entry_at(
+        replica,
+        LogPoint {
+            position: manifest.applied_position,
+            epoch: replay.applied_epoch,
+        },
+    )
+    .await
+    .ok_or_else(|| absent().into())
+}
+
+async fn entry_at(replica: &ReplicaState, point: LogPoint) -> Option<LogEntry> {
+    replica
+        .entries_from(point.position, 1)
+        .await
+        .into_iter()
+        .next()
+        .filter(|entry| entry.position == point.position && entry.epoch == point.epoch)
+}
+
+async fn read_head<E: Env>(
+    env: &E,
+    partition: &str,
+) -> Result<(PartitionHead, VersionToken), DocError> {
+    with_metadata_deadline(env, async {
+        load_head_for_readback(env.primary_store(), partition)
+            .await
+            .map_err(ReplError::from)
+            .map_err(DocError::from)
+    })
+    .await
+}
+
+async fn with_metadata_deadline<E: Env, T>(
+    env: &E,
+    operation: impl Future<Output = Result<T, DocError>>,
+) -> Result<T, DocError> {
+    tokio::select! {
+        biased;
+        () = env.clock().sleep(METADATA_READ_TIMEOUT) => {
+            Err(ReplError::Store(StoreError::Unavailable("reclaimed startup metadata operation timed out".into())).into())
+        }
+        result = operation => result,
+    }
+}
