@@ -46,6 +46,10 @@ impl PreparedTable {
     pub const fn path(&self) -> &ObjectPath {
         &self.reference.path
     }
+
+    pub(crate) const fn reference(&self) -> &SstRef {
+        &self.reference
+    }
 }
 
 /// Reads and writes tables in one partition's canonical base-store namespace.

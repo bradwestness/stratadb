@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The document engine can capture an applied commit position and fold a bounded journal suffix into level-zero SSTs. It publishes complete committed entries, including deletes, through the epoch-fenced manifest while preserving earlier tables. Reservation and publication each check the durable replica promise at CAS admission. Retrying a capture reuses its reservation and prepared SST paths.
 - Immutable SST uploads keep a stable object name across retries and confirm uncertain creates by reading back the exact bytes. Each new manifest publication checks all referenced durable SSTs, records their SHA-256 digests, and enforces any recorded digest for a table carried from the previous fold. Every record's commit position and epoch must fit the proposed prefix. Published base snapshots verify table digests, use verified key bounds to prune point lookups, and resolve versions across SST levels, including tombstones.
 - Base-store metadata supports immutable, checksummed manifest references and epoch-fenced publication. Conditional version reservations keep a failed fold's unreachable manifest from blocking later publications.
 - Version-one `STST` SSTables encode ordered documents and tombstones in independently checksummed zstd blocks. A checked index and Bloom filter support point lookups without decoding other blocks. The codec preserves the full epoch and position of each document version.

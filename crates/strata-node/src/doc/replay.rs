@@ -11,7 +11,7 @@ use crate::repl::{LogRecord, PartitionOwner, ReplError};
 
 use super::error::DocError;
 use super::idempotency::IdempotencyTable;
-use super::record::{CommittedMutation, DocLogRecord};
+use super::record::DocLogRecord;
 use super::store::PartitionDocumentStore;
 use super::types::{DocStoreConfig, DocumentVersion, StoredDocument};
 
@@ -159,10 +159,13 @@ impl PartitionDocumentStore {
         if let Ok(ts) = u64::try_from(rec.updated_at_micros) {
             self.hlc.observe_committed_hlc(ts);
         }
-        for mutation in &rec.mutations {
-            match mutation {
-                CommittedMutation::Put { key, new_json, .. }
-                | CommittedMutation::Patch { key, new_json, .. } => {
+        for (key, value) in rec
+            .mutations
+            .iter()
+            .filter_map(super::CommittedMutation::effect)
+        {
+            match value {
+                Some(new_json) => {
                     self.memtable.insert(
                         key.clone(),
                         StoredDocument {
@@ -173,10 +176,9 @@ impl PartitionDocumentStore {
                         },
                     );
                 }
-                CommittedMutation::Delete { key, .. } => {
+                None => {
                     self.memtable.remove(key);
                 }
-                CommittedMutation::NoopDelete { .. } => {}
             }
         }
         self.idempotency

@@ -7,6 +7,7 @@ mod archive_journal;
 mod archive_prefix;
 mod archive_queue;
 pub mod error;
+mod fold;
 mod idempotency;
 mod json_lexer;
 mod json_pointer;
@@ -27,6 +28,7 @@ pub use archive_queue::{
 };
 pub(crate) use archive_queue::{ResumeRequest, ResumedCoverage};
 pub use error::{DocError, PatchError};
+pub use fold::{CommittedFold, FoldError};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};

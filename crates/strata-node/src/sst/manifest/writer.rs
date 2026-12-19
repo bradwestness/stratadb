@@ -2,16 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use rand::RngCore;
-use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath};
+use strata_substrate::{Clock, Env, Epoch, LogDevice, LogPosition, ObjectPath};
 
-use crate::coord::{PartitionHead, PartitionState, liveness::require_current_boot, load_head};
+use crate::coord::PartitionHead;
 use crate::sst::{SstStore, SstStoreError};
 
 use super::{
     CurrentManifest, ManifestError, ManifestScope, SstManifest, SstRef,
     attempts::PublicationAttempts,
+    authority::OwnerStamp,
     io::{self, ObservedCurrent, Publication},
 };
 
@@ -56,10 +58,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         &self,
         head: &PartitionHead,
     ) -> Result<ManifestWriter<'_, 'a, E>, ManifestError> {
-        let writer = ManifestWriter {
-            store: self,
-            authority: OwnerStamp::new(head),
-        };
+        let writer = self.writer(head);
         let prior = self.read_current().await?;
         if let Some(current) = &prior {
             self.read_visible(&current.value).await?;
@@ -84,6 +83,13 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         )
         .await?;
         Ok(writer)
+    }
+
+    pub(crate) fn writer(&self, head: &PartitionHead) -> ManifestWriter<'_, 'a, E> {
+        ManifestWriter {
+            store: self,
+            authority: OwnerStamp::new(head),
+        }
     }
 
     async fn read_current(&self) -> Result<Option<ObservedCurrent>, ManifestError> {
@@ -178,6 +184,35 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
     /// The reservation keeps the existing visible snapshot in place.
     pub async fn reserve(&self) -> Result<ManifestReservation<'_, 's, 'a, E>, ManifestError> {
         let current = self.read_fenced().await?;
+        self.reserve_current(current, false).await
+    }
+
+    pub(crate) async fn reserve_fold(
+        &self,
+        through: LogPosition,
+    ) -> Result<Option<ManifestReservation<'_, 's, 'a, E>>, ManifestError> {
+        let current = self.read_fenced().await?;
+        if current.value.applied_position >= through {
+            return Ok(None);
+        }
+        self.reserve_current(current, true).await.map(Some)
+    }
+
+    pub(crate) fn resume_fold(
+        &self,
+        reserved: ReservedManifest,
+    ) -> ManifestReservation<'_, 's, 'a, E> {
+        ManifestReservation {
+            writer: self,
+            reserved,
+        }
+    }
+
+    async fn reserve_current(
+        &self,
+        current: ObservedCurrent,
+        is_fold: bool,
+    ) -> Result<ManifestReservation<'_, 's, 'a, E>, ManifestError> {
         let version = current
             .value
             .reserved_through
@@ -188,7 +223,7 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
             reserved_through: version.get(),
             ..self.store.updated(current.value.clone())?
         };
-        self.verify_owner().await?;
+        self.verify_admission(is_fold).await?;
         let base = io::update_current(
             self.store.env.primary_store(),
             &self.store.current_path,
@@ -198,9 +233,11 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
         .await?;
         Ok(ManifestReservation {
             writer: self,
-            base,
-            version,
-            attempts: PublicationAttempts::default(),
+            reserved: ReservedManifest {
+                base: Arc::new(base),
+                version,
+                attempts: Arc::default(),
+            },
         })
     }
 
@@ -211,34 +248,58 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
             .ok_or(ManifestError::Fenced(self.authority.epoch))
     }
 
-    async fn verify_owner(&self) -> Result<(), ManifestError> {
-        let env = self.store.env;
-        let scope = &self.store.scope;
-        let (head, _) = load_head(env.primary_store(), scope.partition_id()).await?;
-        let boot = env
-            .local_node_epoch(&head.owner)
-            .filter(|boot| boot.get() == head.owner_node_epoch)
-            .filter(|_| {
-                head.generation == scope.generation().get() && self.authority.matches(&head)
-            })
-            .ok_or(ManifestError::Fenced(self.authority.epoch))?;
-        require_current_boot(env.primary_store(), &head.owner, boot).await?;
+    async fn verify_admission(&self, require_journal: bool) -> Result<(), ManifestError> {
+        self.verify_owner().await?;
+        let Some(log) = self.store.env.log_device() else {
+            return if require_journal {
+                Err(ManifestError::MissingFoldJournal)
+            } else {
+                Ok(())
+            };
+        };
+        // Check the durable promise after the object-store reads, before the write.
+        let promised = log.load_meta().await?.unwrap_or_default().promised_epoch;
+        if promised != self.authority.epoch {
+            return Err(ManifestError::ReplicaPromise(promised));
+        }
         Ok(())
+    }
+
+    async fn verify_owner(&self) -> Result<(), ManifestError> {
+        self.authority
+            .verify(self.store.env, &self.store.scope)
+            .await
     }
 }
 
 /// An allocated version tied to the current pointer token that reserved it.
 pub struct ManifestReservation<'w, 's, 'a, E: Env> {
     writer: &'w ManifestWriter<'s, 'a, E>,
-    base: ObservedCurrent,
+    reserved: ReservedManifest,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReservedManifest {
+    base: Arc<ObservedCurrent>,
     version: NonZeroU64,
-    attempts: PublicationAttempts,
+    attempts: Arc<PublicationAttempts>,
 }
 
 impl<E: Env> ManifestReservation<'_, '_, '_, E> {
     #[must_use]
     pub const fn version(&self) -> NonZeroU64 {
-        self.version
+        self.reserved.version
+    }
+
+    pub(crate) fn reserved(&self) -> ReservedManifest {
+        self.reserved.clone()
+    }
+
+    pub(crate) async fn base_manifest(&self) -> Result<Option<SstManifest>, ManifestError> {
+        self.writer
+            .store
+            .read_visible(&self.reserved.base.value)
+            .await
     }
 
     /// Verifies the durable SST references and publishes the caller-verified committed prefix.
@@ -251,30 +312,61 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         applied_hlc_us: u64,
         levels: Vec<Vec<SstRef>>,
     ) -> Result<ManifestSnapshot, ManifestError> {
+        self.publish_with(applied_position, applied_hlc_us, levels, false)
+            .await
+    }
+
+    pub(crate) fn preflight_fold(
+        &self,
+        applied_position: LogPosition,
+        applied_hlc_us: u64,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<(), ManifestError> {
+        self.candidate(applied_position, applied_hlc_us, levels)
+            .check_verified_size(&self.writer.store.scope)
+    }
+
+    pub(crate) async fn verify_fold_upload(&self) -> Result<(), ManifestError> {
+        let current = self.writer.read_fenced().await?;
+        if current.token != self.reserved.base.token {
+            return Err(ManifestError::Conflict);
+        }
+        self.writer.verify_admission(true).await
+    }
+
+    pub(crate) async fn publish_fold(
+        &self,
+        applied_position: LogPosition,
+        applied_hlc_us: u64,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<ManifestSnapshot, ManifestError> {
+        self.publish_with(applied_position, applied_hlc_us, levels, true)
+            .await
+    }
+
+    async fn publish_with(
+        &self,
+        applied_position: LogPosition,
+        applied_hlc_us: u64,
+        levels: Vec<Vec<SstRef>>,
+        is_fold: bool,
+    ) -> Result<ManifestSnapshot, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
-        let mut manifest = SstManifest {
-            generation: store.scope.generation(),
-            partition_id: store.scope.partition_id().to_owned(),
-            manifest_version: self.version,
-            writer_epoch: writer.authority.epoch,
-            applied_position,
-            applied_hlc_us,
-            table_refs_verified: true,
-            levels,
-        };
+        let attempts = &self.reserved.attempts;
+        let mut manifest = self.candidate(applied_position, applied_hlc_us, levels);
         manifest.validate(&store.scope)?;
         let observed = store.read_current().await;
-        self.attempts.restore_created_digests(&mut manifest);
+        attempts.restore_created_digests(&mut manifest);
         let result = match observed {
-            Ok(Some(current)) => self.publish_from(current, &mut manifest).await,
+            Ok(Some(current)) => self.publish_from(current, &mut manifest, is_fold).await,
             Ok(None) => Err(ManifestError::Fenced(writer.authority.epoch)),
             Err(error) => Err(error),
         };
         let current = result.or_else(|error| {
-            self.attempts.restore_created_digests(&mut manifest);
+            attempts.restore_created_digests(&mut manifest);
             let publication = Publication::new(&manifest, &store.scope)?;
-            self.attempts.after_confirmation_failure(
+            attempts.after_confirmation_failure(
                 &publication.bytes,
                 &publication.path,
                 &store.current_path,
@@ -287,22 +379,42 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         })
     }
 
+    fn candidate(
+        &self,
+        applied_position: LogPosition,
+        applied_hlc_us: u64,
+        levels: Vec<Vec<SstRef>>,
+    ) -> SstManifest {
+        SstManifest {
+            generation: self.writer.store.scope.generation(),
+            partition_id: self.writer.store.scope.partition_id().to_owned(),
+            manifest_version: self.reserved.version,
+            writer_epoch: self.writer.authority.epoch,
+            applied_position,
+            applied_hlc_us,
+            table_refs_verified: true,
+            levels,
+        }
+    }
+
     async fn publish_from(
         &self,
         current: ObservedCurrent,
         manifest: &mut SstManifest,
+        is_fold: bool,
     ) -> Result<CurrentManifest, ManifestError> {
         let store = self.writer.store;
         let publication = Publication::new(manifest, &store.scope)?;
-        match current.value.manifest_version.cmp(&self.version.get()) {
+        let attempts = &self.reserved.attempts;
+        match current.value.manifest_version.cmp(&self.version().get()) {
             std::cmp::Ordering::Equal => {
                 publication
-                    .confirm_visible(store.env.primary_store(), &current.value, &self.attempts)
+                    .confirm_visible(store.env.primary_store(), &current.value, attempts)
                     .await?;
                 return Ok(current.value);
             }
             std::cmp::Ordering::Greater => {
-                if let Some(receipt) = self.attempts.without_readback(
+                if let Some(receipt) = attempts.without_readback(
                     &publication.bytes,
                     &publication.path,
                     &store.current_path,
@@ -310,42 +422,43 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
                     return Ok(receipt);
                 }
             }
-            std::cmp::Ordering::Less if current.token != self.base.token => {
-                self.attempts.rule_out();
+            std::cmp::Ordering::Less if current.token != self.reserved.base.token => {
+                attempts.rule_out();
             }
             std::cmp::Ordering::Less => {}
         }
-        self.commit_publication(&current, manifest).await
+        self.commit_publication(current, manifest, is_fold).await
     }
 
     async fn commit_publication(
         &self,
-        current: &ObservedCurrent,
+        current: ObservedCurrent,
         manifest: &mut SstManifest,
+        is_fold: bool,
     ) -> Result<CurrentManifest, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
         if current.value.writer_epoch != writer.authority.epoch {
             return Err(ManifestError::Fenced(writer.authority.epoch));
         }
-        let previous = self.verify_base(current, manifest).await?;
+        let previous = self.verify_base(&current, manifest).await?;
         store.verify_tables(manifest, previous.as_ref()).await?;
         let publication = Publication::new(manifest, &store.scope)?;
         writer.verify_owner().await?;
         let objects = store.env.primary_store();
         io::create_manifest(objects, &publication.path, &publication.bytes).await?;
-        self.attempts.remember_created_tables(manifest);
+        self.reserved.attempts.remember_created_tables(manifest);
         let next = CurrentManifest {
-            manifest_version: self.version.get(),
-            applied_position: publication.manifest.applied_position,
+            manifest_version: self.reserved.version.get(),
+            applied_position: manifest.applied_position,
             manifest_crc32c: Some(publication.checksum),
             ..store.updated(current.value.clone())?
         };
-        // Register before the final authority check, which can race a successor.
-        let attempt = self.attempts.begin();
-        writer.verify_owner().await?;
+        // Track the attempt before checking authority, which can race with a successor.
+        let attempt = self.reserved.attempts.begin();
+        writer.verify_admission(is_fold).await?;
         publication
-            .commit(objects, &store.current_path, current, next, attempt)
+            .commit(objects, &store.current_path, &current, next, attempt)
             .await
     }
 
@@ -354,7 +467,7 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         current: &ObservedCurrent,
         next: &SstManifest,
     ) -> Result<Option<SstManifest>, ManifestError> {
-        if current.token != self.base.token {
+        if current.token != self.reserved.base.token {
             return Err(ManifestError::Conflict);
         }
         let previous = self.writer.store.read_visible(&current.value).await?;
@@ -368,35 +481,5 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             ));
         }
         Ok(previous)
-    }
-}
-
-struct OwnerStamp {
-    epoch: Epoch,
-    owner: String,
-    boot: u64,
-    generation: u64,
-    partition_id: String,
-}
-
-impl OwnerStamp {
-    fn new(head: &PartitionHead) -> Self {
-        Self {
-            epoch: head.epoch,
-            owner: head.owner.clone(),
-            boot: head.owner_node_epoch,
-            generation: head.generation,
-            partition_id: head.partition_id.clone(),
-        }
-    }
-
-    fn matches(&self, head: &PartitionHead) -> bool {
-        head.state == PartitionState::Active
-            && head.activated
-            && head.epoch == self.epoch
-            && head.owner == self.owner
-            && head.owner_node_epoch == self.boot
-            && head.generation == self.generation
-            && head.partition_id == self.partition_id
     }
 }

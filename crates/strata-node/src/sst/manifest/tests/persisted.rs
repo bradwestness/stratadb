@@ -13,6 +13,36 @@ use crate::sst::{BaseSnapshot, SstStore, SstStoreError};
 use super::table_lifecycle::{record, write_table};
 use super::*;
 
+#[test]
+fn fold_preflight_accounts_for_digests_added_by_publication() {
+    let scope = ManifestScope::new(NonZeroU64::MIN, PARTITION).unwrap();
+    let key = Bytes::from(vec![b'a'; strata_keys::MAX_ENCODED_KEY_BYTES]);
+    let table = |id| SstRef {
+        min_key: key.clone(),
+        max_key: key.clone(),
+        ..reference(&scope, id, b"a")
+    };
+    let mut manifest = SstManifest {
+        generation: scope.generation(),
+        partition_id: scope.partition_id().to_owned(),
+        manifest_version: NonZeroU64::MIN,
+        writer_epoch: Epoch(1),
+        applied_position: LogPosition(1),
+        applied_hlc_us: 1,
+        table_refs_verified: true,
+        levels: vec![vec![]],
+    };
+    let header_size = serde_json::to_vec(&manifest).unwrap().len();
+    let reference_size = serde_json::to_vec(&table(1)).unwrap().len() + 1;
+    let count = (MAX_MANIFEST_BYTES - header_size) / reference_size;
+    manifest.levels[0] = (1..=count as u64).map(table).collect();
+    assert!(serde_json::to_vec(&manifest).unwrap().len() <= MAX_MANIFEST_BYTES);
+    assert!(matches!(
+        manifest.check_verified_size(&scope),
+        Err(ManifestError::TooLarge(MAX_MANIFEST_BYTES))
+    ));
+}
+
 async fn replace(env: &TestEnv, path: &ObjectPath, value: &impl Serialize) -> u32 {
     let bytes = Bytes::from(serde_json::to_vec(value).unwrap());
     let crc = crc32c(&bytes);
