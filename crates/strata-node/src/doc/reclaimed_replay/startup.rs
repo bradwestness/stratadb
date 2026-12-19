@@ -5,21 +5,22 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use strata_substrate::{
-    Clock, Env, LogDevice, LogEntry, LogPoint, LogReplayAnchor, SharedPrimaryStore, StoreError,
-    VersionToken,
+    Clock, Env, Epoch, LogDevice, LogEntry, LogPoint, LogReplayAnchor, SharedPrimaryStore,
+    StoreError, VersionToken,
 };
 
 use crate::TierProfile;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{
-    OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState, load_head_for_readback,
+    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
+    load_head_for_readback,
 };
 use crate::doc::DocError;
 use crate::object_io::MetadataIo;
 use crate::repl::{LogRecord, ReplError, ReplicaState};
 use crate::sst::{
     BaseSnapshot, SstStoreError,
-    manifest::{ManifestScope, ManifestStore},
+    manifest::{ManifestError, ManifestScope, ManifestSnapshot, ManifestStore},
 };
 
 use super::{DocumentReplayContext, ReclaimedReplayError};
@@ -27,6 +28,7 @@ use super::{DocumentReplayContext, ReclaimedReplayError};
 mod owner;
 
 const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Local and authoritative evidence needed to seed a reclaimed replica at startup.
 /// The proof is tied to a partition head and a live journal incarnation.
@@ -90,7 +92,7 @@ impl ReclaimedJournalStartup {
         let Some(anchor) = startup_anchor(replica, log).await? else {
             return Ok(None);
         };
-        let record = read_head(env, replica.partition_id()).await?;
+        let record = with_metadata_deadline(env, read_head(env, replica.partition_id())).await?;
         Self::prepare_with_anchor(env, replica, node_id, record, anchor)
             .await
             .map(Some)
@@ -128,7 +130,7 @@ impl ReclaimedJournalStartup {
         context.verify_expiration_entry(&expiration)?;
         verify_cut_tables(env, &context).await?;
         let (witness, legacy_archive_verified) =
-            startup_witness(env, replica, &head, &context, &expiration, node_id).await?;
+            startup_witness(env, replica, &head, &token, &context, &expiration, node_id).await?;
         Ok(Self {
             head,
             token,
@@ -178,6 +180,7 @@ async fn startup_witness<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,
+    token: &VersionToken,
     context: &DocumentReplayContext,
     expiration: &LogEntry,
     node_id: Option<&str>,
@@ -187,7 +190,7 @@ async fn startup_witness<E: SharedPrimaryStore>(
         return Ok((witness, false));
     }
     // A covering fold can prove the commit independently of owner history.
-    match read_fold_witness(env, replica, context.scope.clone(), head, context).await {
+    match read_fold_witness(env, replica, head, token, context).await {
         Ok(witness) => Ok((witness, false)),
         Err(DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)))
             if owner::can_use_legacy_archive(head, node_id) =>
@@ -241,7 +244,7 @@ async fn verify_cut_tables<E: SharedPrimaryStore>(
     context: &DocumentReplayContext,
 ) -> Result<(), DocError> {
     let manifest =
-        with_metadata_deadline(env, context.load_checkpoint(env.primary_store())).await?;
+        retry_startup_metadata(env, || context.load_checkpoint(env.primary_store()), None).await?;
     BaseSnapshot::pin_checkpoint(
         env.shared_primary_store(),
         context.scope.clone(),
@@ -314,30 +317,22 @@ async fn retained_barrier<'a>(
 async fn read_fold_witness<E: Env>(
     env: &E,
     replica: &ReplicaState,
-    scope: ManifestScope,
     head: &PartitionHead,
+    token: &VersionToken,
     context: &DocumentReplayContext,
 ) -> Result<LogEntry, DocError> {
     let required = context.expiration_entry;
     let absent = || ReclaimedReplayError::StartupCommitProof(required);
-    let manifests = ManifestStore::new(env, scope)
+    let manifests = ManifestStore::new(env, context.scope.clone())
         .map_err(SstStoreError::from)?
         .with_background_readback();
-    let snapshot = with_metadata_deadline(env, async {
-        manifests
-            .load()
-            .await
-            .map_err(SstStoreError::from)
-            .map_err(DocError::from)
-    })
+    let snapshot = retry_startup_metadata(
+        env,
+        || read_startup_manifest(&manifests, head.epoch),
+        Some((head, token)),
+    )
     .await?
     .ok_or_else(absent)?;
-    if snapshot.current.writer_epoch > head.epoch {
-        return Err(ReplError::Fenced {
-            promised_epoch: snapshot.current.writer_epoch,
-        }
-        .into());
-    }
     let manifest = snapshot
         .manifest
         .filter(|manifest| {
@@ -372,6 +367,14 @@ pub(super) async fn verify_head<E: Env>(
     expected_head: &PartitionHead,
     expected_token: &VersionToken,
 ) -> Result<(), DocError> {
+    with_metadata_deadline(env, check_head(env, expected_head, expected_token)).await
+}
+
+async fn check_head<E: Env>(
+    env: &E,
+    expected_head: &PartitionHead,
+    expected_token: &VersionToken,
+) -> Result<(), DocError> {
     let (head, token) = read_head(env, &expected_head.partition_id).await?;
     if &head != expected_head || &token != expected_token {
         return Err(ReplError::Fenced {
@@ -386,13 +389,10 @@ async fn read_head<E: Env>(
     env: &E,
     partition: &str,
 ) -> Result<(PartitionHead, VersionToken), DocError> {
-    with_metadata_deadline(env, async {
-        load_head_for_readback(env.primary_store(), partition)
-            .await
-            .map_err(ReplError::from)
-            .map_err(DocError::from)
-    })
-    .await
+    load_head_for_readback(env.primary_store(), partition)
+        .await
+        .map_err(ReplError::from)
+        .map_err(DocError::from)
 }
 
 async fn with_metadata_deadline<E: Env, T>(
@@ -405,5 +405,74 @@ async fn with_metadata_deadline<E: Env, T>(
             Err(ReplError::Store(StoreError::Unavailable("reclaimed startup metadata operation timed out".into())).into())
         }
         result = operation => result,
+    }
+}
+
+async fn read_startup_manifest<E: Env>(
+    manifests: &ManifestStore<'_, E>,
+    expected_epoch: Epoch,
+) -> Result<Option<ManifestSnapshot>, DocError> {
+    let Some(current) = manifests
+        .load_current()
+        .await
+        .map_err(SstStoreError::from)?
+    else {
+        return Ok(None);
+    };
+    if current.writer_epoch > expected_epoch {
+        return Err(ReplError::Fenced {
+            promised_epoch: current.writer_epoch,
+        }
+        .into());
+    }
+    let manifest = manifests
+        .read_visible(&current)
+        .await
+        .map_err(SstStoreError::from)?;
+    Ok(Some(ManifestSnapshot { current, manifest }))
+}
+
+async fn retry_startup_metadata<E, T, Read>(
+    env: &E,
+    mut read: impl FnMut() -> Read,
+    observed_head: Option<(&PartitionHead, &VersionToken)>,
+) -> Result<T, DocError>
+where
+    E: Env,
+    Read: Future<Output = Result<T, DocError>> + Send,
+{
+    with_metadata_deadline(env, async {
+        loop {
+            match read().await {
+                // Filesystem readback can be occupied by another replica
+                // reading the same object during startup or refresh.
+                Err(DocError::BaseStore(SstStoreError::Metadata(ManifestError::Store(
+                    StoreError::Unavailable(_),
+                )))) => {
+                    wait_to_retry_manifest(env, observed_head).await?;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+}
+
+async fn wait_to_retry_manifest<E: Env>(
+    env: &E,
+    observed_head: Option<(&PartitionHead, &VersionToken)>,
+) -> Result<(), DocError> {
+    loop {
+        env.clock().sleep(METADATA_RETRY_DELAY).await;
+        let Some((head, token)) = observed_head else {
+            return Ok(());
+        };
+        match check_head(env, head, token).await {
+            // The head uses the same durable readback path as the manifests.
+            Err(DocError::Repl(ReplError::Coord(CoordError::Store(StoreError::Unavailable(
+                _,
+            ))))) => {}
+            result => return result,
+        }
     }
 }

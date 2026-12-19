@@ -197,7 +197,7 @@ pub enum StoreError {
     /// Stored object data or metadata is malformed. Retrying the same version will fail.
     #[error("corrupt object at {path}: {reason}")]
     Corrupt { path: ObjectPath, reason: String },
-    /// The stored representation or storage tier prevents the requested read.
+    /// Access restrictions, the stored representation, or the storage tier prevent the read.
     #[error("unreadable object at {path}: {reason}")]
     Unreadable { path: ObjectPath, reason: String },
     #[error("object store temporarily unavailable: {0}")]

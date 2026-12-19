@@ -17,6 +17,7 @@ mod put;
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 mod put_dispatch;
 mod range_body;
+mod read;
 #[cfg(feature = "s3")]
 mod s3_read;
 mod token;
@@ -26,9 +27,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as OsPath;
-use object_store::{
-    Error as OsError, GetOptions, GetRange, ObjectStore as ArrowObjectStore, ObjectStoreExt,
-};
+use object_store::{Error as OsError, ObjectStore as ArrowObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "s3", feature = "azure", feature = "gcs"))]
 use strata_substrate::PutAdmission;
@@ -38,7 +37,7 @@ use strata_substrate::{
 };
 
 use crate::builder::{build_azure, build_gcs, build_s3};
-use crate::error::{map_error, map_list_error, map_put_error};
+use crate::error::{map_error, map_list_error, map_put_error, map_readback_error};
 use crate::token::{TokenRequirement, encode_token};
 
 /// Provider-neutral TOML configuration for any cloud PaaS object store.
@@ -226,71 +225,19 @@ impl ObjectStore for CloudObjectStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let os_path = to_os_path(path)?;
-        if let Some(ref r) = range
-            && r.start >= r.end
-        {
-            let meta = self.head(path).await?;
-            return Ok(Object {
-                bytes: Bytes::new(),
-                token: meta.token,
-                server_time: meta.server_time,
-            });
-        }
-        let opts = GetOptions {
-            range: range.clone().map(GetRange::Bounded),
-            ..GetOptions::default()
-        };
-        let res = match self.inner.get_opts(&os_path, opts).await {
-            Ok(res) => res,
-            Err(err) => {
-                let generic = matches!(err, OsError::Generic { .. });
-                let error = map_error(path, err);
-                if let Some(ref r) = range
-                    && generic
-                    && matches!(error, StoreError::Unavailable(_))
-                {
-                    match self.head(path).await {
-                        Ok(meta) if r.start >= meta.size => {
-                            return Ok(Object {
-                                bytes: Bytes::new(),
-                                token: meta.token,
-                                server_time: meta.server_time,
-                            });
-                        }
-                        Err(StoreError::NotFound(p)) => return Err(StoreError::NotFound(p)),
-                        Ok(_) | Err(_) => {}
-                    }
-                }
-                return Err(error);
-            }
-        };
-        let token = encode_token(res.meta.e_tag.clone(), res.meta.version.clone());
-        let server_time = meta_wall_time(&res.meta);
-        let bytes = match range {
-            Some(requested) => range_body::collect(path, requested, res).await?,
-            None => res.bytes().await.map_err(|e| map_error(path, e))?,
-        };
-        Ok(Object {
-            bytes,
-            token,
-            server_time,
-        })
+        self.read_object(path, range, map_error).await
+    }
+
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        self.read_object(path, range, map_readback_error).await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
-        let os_path = to_os_path(path)?;
-        let meta = self
-            .inner
-            .head(&os_path)
-            .await
-            .map_err(|e| map_error(path, e))?;
-        Ok(ObjectMeta {
-            path: path.clone(),
-            size: meta.size,
-            token: encode_token(meta.e_tag.clone(), meta.version.clone()),
-            server_time: meta_wall_time(&meta),
-        })
+        self.read_head(path, map_error).await
     }
 
     async fn put(

@@ -1,3 +1,4 @@
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::thread;
@@ -65,7 +66,9 @@ impl ReadStage {
                             stall.wait_once();
                             sync_dir(dir)
                         },
-                        read_payload_range,
+                        |file, path, header, range| {
+                            read_payload_range(file, path, header, range, ReadMode::Advisory)
+                        },
                     )
                     .await;
             }
@@ -208,6 +211,40 @@ fn verify_cancelled_read(stage: ReadStage) {
 }
 
 #[tokio::test]
+async fn readback_preserves_permission_denied_during_directory_sync() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = FilesystemObjectStore::open(dir.path()).expect("open fs store");
+    let path = ObjectPath::parse("manifests/CURRENT").expect("manifest path");
+    store
+        .put(&path, Bytes::new(), PutMode::Create)
+        .await
+        .expect("create manifest");
+    store.read_mode = ReadMode::Readback;
+
+    let error = store
+        .read_advisory_with(
+            &path,
+            None,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory access denied",
+                ))
+            },
+            |file, path, header, range| {
+                read_payload_range(file, path, header, range, ReadMode::Readback)
+            },
+        )
+        .await
+        .expect_err("directory access was denied");
+    assert!(matches!(
+        error,
+        StoreError::Unreadable { path: found, reason }
+            if found == path && reason == "confirm object directory durability: directory access denied"
+    ));
+}
+
+#[tokio::test]
 async fn advisory_read_rechecks_the_link_after_directory_sync() {
     let dir = TempDir::new().expect("tempdir");
     let store = FilesystemObjectStore::open(dir.path()).expect("open fs store");
@@ -228,7 +265,9 @@ async fn advisory_read_rechecks_the_link_after_directory_sync() {
                     stall.wait_once();
                     sync_dir(dir)
                 },
-                read_payload_range,
+                |file, path, header, range| {
+                    read_payload_range(file, path, header, range, ReadMode::Advisory)
+                },
             )
             .await
     });

@@ -446,13 +446,16 @@ async fn prepared_startup(
     (env, replica, proof)
 }
 
-async fn wait_for_readback_capture(
-    install: &mut Pin<&mut impl Future<Output = Result<(PartitionHead, VersionToken), DocError>>>,
-    store: &super::fixture::PausedReadbackStore,
+async fn wait_for_readback_capture<T>(
+    operation: &mut Pin<&mut impl Future<Output = Result<T, DocError>>>,
+    store: &super::fixture::PausedReadbackStore<impl ObjectStore>,
 ) {
     tokio::select! {
         biased;
-        result = install => panic!("install finished before the metadata response was paused: {result:?}"),
+        result = operation => match result {
+            Ok(_) => panic!("startup finished before the metadata response was captured"),
+            Err(error) => panic!("startup failed before the metadata response was captured: {error:?}"),
+        },
         () = store.captured.notified() => {}
     }
 }
@@ -470,3 +473,6 @@ async fn publish_pending_successor(store: &impl ObjectStore) -> PartitionHead {
     assert!(!head.activated);
     head
 }
+#[cfg(unix)]
+mod manifest_layout;
+mod manifest_retry;

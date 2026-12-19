@@ -206,8 +206,8 @@ impl FsStoreInner {
 
     fn head_blocking(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
         let obj_path = object_file_path(&self.objects_root, path)?;
-        let mut file = open_object(&obj_path, path)?;
-        let header = read_header(&mut file, path)?;
+        let mut file = open_object(&obj_path, path, ReadMode::Normal)?;
+        let header = read_header(&mut file, path, ReadMode::Normal)?;
         Ok(ObjectMeta {
             path: path.clone(),
             size: header.payload_len,
@@ -250,7 +250,7 @@ impl FsStoreInner {
                 if let Some(mut stall) = self.cas_stall.lock().unwrap().take() {
                     stall.wait_once();
                 }
-                let header = read_header(&mut file, path)?;
+                let header = read_header(&mut file, path, ReadMode::Normal)?;
                 if header.token != expected {
                     return Err(StoreError::Precondition(path.clone()));
                 }
@@ -295,7 +295,7 @@ impl FsStoreInner {
             }
             let mut file = File::open(&file_path)
                 .map_err(|e| StoreError::Unavailable(format!("open listed object {path}: {e}")))?;
-            let header = read_header(&mut file, &path)?;
+            let header = read_header(&mut file, &path, ReadMode::Normal)?;
             out.push(ObjectMeta {
                 path,
                 size: header.payload_len,

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Reclaimed startup retries temporary contention on current and checkpoint manifests within its metadata read deadline. A successor's CURRENT pointer fences startup before the checkpoint read. Manifest access denials and invalid filesystem layouts return immediately with the object path and cause.
 - A stalled filesystem compaction write no longer holds Tokio runtime teardown open. Dispatched writes retain their conditional token and exclusive lock until the filesystem operation completes.
 - Manifest boot fencing fails closed when a registry root is missing but its records survive, and a canceled retirement scan leaves reservations made after renewal intact.
 - Cloud conditional PUTs disable HTTP redirects and transport retries. Guarded writes and ordinary S3 and Azure writes report unusable receipts as indeterminate. GCS updates require a positive generation. Use `CloudObjectStore::from_gcs_inner` to enforce this for decorated Arrow GCS clients. Ordinary GCS uploads can still succeed without a usable generation.

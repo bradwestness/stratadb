@@ -3,12 +3,13 @@ use futures::TryStreamExt;
 use object_store::GetResult;
 use strata_substrate::{ByteRange, ObjectPath, StoreError};
 
-use crate::error::map_error;
+use crate::read::ReadErrorMapper;
 
 pub(crate) async fn collect(
     path: &ObjectPath,
     requested: ByteRange,
     result: GetResult,
+    map_error: ReadErrorMapper,
 ) -> Result<Bytes, StoreError> {
     let corrupt = |reason: &str| StoreError::Corrupt {
         path: path.clone(),

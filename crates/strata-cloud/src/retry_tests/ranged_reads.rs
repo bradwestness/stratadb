@@ -15,6 +15,23 @@ fn store(endpoint: &str) -> CloudObjectStore {
 }
 
 #[tokio::test]
+async fn ranged_readback_preserves_a_permission_denial() {
+    let response = http_response(
+        "403 Forbidden",
+        "",
+        "<Error><Code>AccessDenied</Code><Message>permission denied</Message></Error>",
+    );
+    let server = ScriptedHttpServer::start(vec![response]).await;
+    let key = ObjectPath::parse("p/CURRENT").unwrap();
+    assert!(matches!(
+        store(&server.base_url).get_for_readback(&key, Some(0..4)).await,
+        Err(StoreError::Unreadable { path, reason })
+            if path == key && reason.contains("403")
+    ));
+    assert_eq!(server.attempts(), 1);
+}
+
+#[tokio::test]
 async fn ranged_read_rejects_body_longer_than_content_range() {
     let response = http_response(
         "206 Partial Content",
