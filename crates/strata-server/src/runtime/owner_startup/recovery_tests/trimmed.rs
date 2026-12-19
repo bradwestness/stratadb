@@ -1,6 +1,8 @@
 mod archive_resume;
+mod fixture;
 mod fold_checkpoint;
 mod replica_base;
+mod startup_proof;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -227,120 +229,6 @@ struct Fixture {
     expiration: LogPoint,
     expired: PutRequest,
     live: PutRequest,
-}
-
-impl Fixture {
-    async fn new(elapsed: Duration, fold_through_expiration: bool) -> Self {
-        let mut env = TestEnv::new(MemoryLogDevice::new()).await;
-        let head = PartitionHead::initial(
-            PARTITION,
-            OWNER,
-            [OWNER.to_owned(), PEER.to_owned()].into(),
-            1,
-        )
-        .unwrap();
-        create_head(env.primary_store(), &head).await.unwrap();
-        let owner = activate(&env).await;
-        let mut documents = PartitionDocumentStore::open_recovered_with_overlay(
-            owner,
-            &env,
-            DocStoreConfig::default(),
-        )
-        .await
-        .unwrap();
-        let expired = put_request("old");
-        let live = put_request("recent");
-        let cut = put_point(documents.put(&env, expired.clone()).await.unwrap().version);
-        let fold = documents.capture_fold().unwrap();
-        let scope = fold.scope().unwrap();
-        let snapshot = fold.publish(&env).await.unwrap().unwrap();
-        env.clock.advance(elapsed);
-        let expiration = put_point(documents.put(&env, live.clone()).await.unwrap().version);
-        let context = DocumentReplayContext::new(scope, cut, expiration, &snapshot).unwrap();
-        if fold_through_expiration {
-            documents
-                .capture_fold()
-                .unwrap()
-                .publish(&env)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        drop(documents);
-        // Start a new epoch while the original barrier still exists. Its barrier
-        // remains in the suffix when the reclaimed journal is reopened.
-        env.boot = NonZeroU64::MIN.saturating_add(1);
-        let _ = activate(&env).await;
-        Self {
-            env,
-            context,
-            cut,
-            expiration,
-            expired,
-            live,
-        }
-    }
-
-    async fn reopen(&self, path: &Path) -> (TestEnv<PartitionJournal>, PartitionOwner) {
-        self.reopen_with_context(path, &self.context.encode()).await
-    }
-
-    async fn reopen_with_context(
-        &self,
-        path: &Path,
-        context: &[u8],
-    ) -> (TestEnv<PartitionJournal>, PartitionOwner) {
-        self.write_journal(path).await;
-        let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
-        let frontier = [(0, self.expiration)].into();
-        let mut plan = journal
-            .plan_oldest_trim_with_context(&frontier)
-            .unwrap()
-            .unwrap();
-        plan.set_replay_context(0, self.cut, context).unwrap();
-        assert_eq!(
-            journal
-                .reclaim_oldest_with_context(&frontier, &plan)
-                .unwrap(),
-            Some(NonZeroU64::MIN)
-        );
-        drop(journal);
-        self.open_trimmed(path).await
-    }
-
-    async fn write_journal(&self, path: &Path) {
-        let records = records(self.env.log.read(LogPosition(1), 10).await.unwrap());
-        write_sealed_segment(
-            path,
-            NonZeroU64::MIN,
-            records[..2].iter().cloned(),
-            SEGMENT_LIMIT,
-        )
-        .unwrap();
-        write_sealed_segment(
-            path,
-            NonZeroU64::MIN.saturating_add(1),
-            records[2..].iter().cloned(),
-            SEGMENT_LIMIT,
-        )
-        .unwrap();
-        let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
-        journal
-            .save_replica_meta(0, &self.env.log.load_meta().await.unwrap().unwrap())
-            .unwrap();
-    }
-
-    async fn open_trimmed(&self, path: &Path) -> (TestEnv<PartitionJournal>, PartitionOwner) {
-        let config = JournalConfig {
-            max_segment_bytes: SEGMENT_LIMIT,
-            ..JournalConfig::default()
-        };
-        let journals = PartitionJournals::open(path, config).unwrap();
-        let log = journals.partition(0).await.unwrap();
-        let env = self.env.replace_log(log);
-        let owner = activate(&env).await;
-        (env, owner)
-    }
 }
 
 async fn activate<L: LogDevice + 'static, P: LogDevice + 'static>(

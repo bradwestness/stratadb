@@ -1,0 +1,235 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use strata_node::coord::head_path;
+use strata_substrate::{
+    ByteRange, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, StoreError, Stored,
+};
+use tokio::sync::Notify;
+
+use super::*;
+
+impl Fixture {
+    pub(super) async fn new(elapsed: Duration, fold_through_expiration: bool) -> Self {
+        Self::with_epoch_restart(elapsed, fold_through_expiration, true).await
+    }
+
+    pub(super) async fn with_epoch_restart(
+        elapsed: Duration,
+        fold_through_expiration: bool,
+        restart: bool,
+    ) -> Self {
+        let mut env = TestEnv::new(MemoryLogDevice::new()).await;
+        let head = PartitionHead::initial(
+            PARTITION,
+            OWNER,
+            [OWNER.to_owned(), PEER.to_owned()].into(),
+            1,
+        )
+        .unwrap();
+        create_head(env.primary_store(), &head).await.unwrap();
+        let owner = activate(&env).await;
+        let mut documents = PartitionDocumentStore::open_recovered_with_overlay(
+            owner,
+            &env,
+            DocStoreConfig::default(),
+        )
+        .await
+        .unwrap();
+        let expired = put_request("old");
+        let live = put_request("recent");
+        let cut = put_point(documents.put(&env, expired.clone()).await.unwrap().version);
+        let fold = documents.capture_fold().unwrap();
+        let scope = fold.scope().unwrap();
+        let snapshot = fold.publish(&env).await.unwrap().unwrap();
+        env.clock.advance(elapsed);
+        let expiration = put_point(documents.put(&env, live.clone()).await.unwrap().version);
+        let context = DocumentReplayContext::new(scope, cut, expiration, &snapshot).unwrap();
+        if fold_through_expiration {
+            documents
+                .capture_fold()
+                .unwrap()
+                .publish(&env)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        drop(documents);
+        // Start a new epoch while the original barrier still exists. Its barrier
+        // remains in the suffix when the reclaimed journal is reopened.
+        if restart {
+            env.boot = NonZeroU64::MIN.saturating_add(1);
+            let _ = activate(&env).await;
+        }
+        Self {
+            env,
+            context,
+            cut,
+            expiration,
+            expired,
+            live,
+        }
+    }
+
+    pub(super) async fn reopen(&self, path: &Path) -> (TestEnv<PartitionJournal>, PartitionOwner) {
+        self.reopen_with_context(path, &self.context.encode()).await
+    }
+
+    pub(super) async fn reopen_with_context(
+        &self,
+        path: &Path,
+        context: &[u8],
+    ) -> (TestEnv<PartitionJournal>, PartitionOwner) {
+        let env = self.reopen_without_activation(path, context).await;
+        let owner = activate(&env).await;
+        (env, owner)
+    }
+
+    pub(super) async fn reopen_without_activation(
+        &self,
+        path: &Path,
+        context: &[u8],
+    ) -> TestEnv<PartitionJournal> {
+        self.reclaim(path, context).await;
+        self.open_trimmed_log(path).await
+    }
+
+    pub(super) async fn reclaim(&self, path: &Path, context: &[u8]) {
+        self.write_journal(path).await;
+        let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
+        let frontier = [(0, self.expiration)].into();
+        let mut plan = journal
+            .plan_oldest_trim_with_context(&frontier)
+            .unwrap()
+            .unwrap();
+        plan.set_replay_context(0, self.cut, context).unwrap();
+        assert_eq!(
+            journal
+                .reclaim_oldest_with_context(&frontier, &plan)
+                .unwrap(),
+            Some(NonZeroU64::MIN)
+        );
+    }
+
+    pub(super) async fn write_journal(&self, path: &Path) {
+        let records = records(self.env.log.read(LogPosition(1), 10).await.unwrap());
+        write_sealed_segment(
+            path,
+            NonZeroU64::MIN,
+            records[..2].iter().cloned(),
+            SEGMENT_LIMIT,
+        )
+        .unwrap();
+        write_sealed_segment(
+            path,
+            NonZeroU64::MIN.saturating_add(1),
+            records[2..].iter().cloned(),
+            SEGMENT_LIMIT,
+        )
+        .unwrap();
+        let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
+        journal
+            .save_replica_meta(0, &self.env.log.load_meta().await.unwrap().unwrap())
+            .unwrap();
+    }
+
+    pub(super) async fn open_trimmed(
+        &self,
+        path: &Path,
+    ) -> (TestEnv<PartitionJournal>, PartitionOwner) {
+        let env = self.open_trimmed_log(path).await;
+        let owner = activate(&env).await;
+        (env, owner)
+    }
+
+    pub(super) async fn open_trimmed_log(&self, path: &Path) -> TestEnv<PartitionJournal> {
+        let config = JournalConfig {
+            max_segment_bytes: SEGMENT_LIMIT,
+            ..JournalConfig::default()
+        };
+        let journals = PartitionJournals::open(path, config).unwrap();
+        let log = journals.partition(0).await.unwrap();
+        self.env.replace_log(log)
+    }
+}
+
+impl TestEnv<PartitionJournal> {
+    pub(super) fn pause_head_readback(
+        self,
+        read_number: usize,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedHeadStore> {
+        TestEnv {
+            store: Arc::new(PausedHeadStore {
+                inner: self.store,
+                path: head_path(PARTITION).unwrap(),
+                reads: AtomicUsize::new(0),
+                read_number,
+                captured: Notify::new(),
+                resume: Notify::new(),
+            }),
+            clock: self.clock,
+            rng: self.rng,
+            log: self.log,
+            node: self.node,
+            boot: self.boot,
+            peer: self.peer,
+        }
+    }
+}
+
+pub(super) struct PausedHeadStore {
+    inner: Arc<MemoryObjectStore>,
+    path: ObjectPath,
+    reads: AtomicUsize,
+    read_number: usize,
+    pub(super) captured: Notify,
+    pub(super) resume: Notify,
+}
+
+impl ObjectStore for PausedHeadStore {
+    fn redundancy(&self) -> Redundancy {
+        self.inner.redundancy()
+    }
+
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        self.inner.get(path, range).await
+    }
+
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        let object = self.inner.get_for_readback(path, range).await?;
+        if *path == self.path && self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.read_number
+        {
+            self.captured.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(object)
+    }
+
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(path).await
+    }
+
+    async fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list(prefix, start_after).await
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        self.inner.put(path, body, mode).await
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.inner.delete(path).await
+    }
+}

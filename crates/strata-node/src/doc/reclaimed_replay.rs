@@ -1,10 +1,13 @@
 //! Verifies document metadata that remains after a committed journal cut.
 
+mod startup;
+
 use std::num::NonZeroU64;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_substrate::{
-    Env, Epoch, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES, ObjectStore,
+    Env, Epoch, LogEntry, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
+    ObjectStore,
 };
 use thiserror::Error;
 
@@ -19,6 +22,8 @@ use crate::sst::{
 use super::base_recovery::{RecoveredFold, scope};
 use super::idempotency::idempotency_cutoff;
 use super::{DocError, DocLogRecord};
+
+pub use startup::ReclaimedJournalStartup;
 
 const MAGIC: &[u8; 8] = b"STNJDOC1";
 const HEADER_BYTES: usize = 76;
@@ -40,6 +45,8 @@ pub enum ReclaimedReplayError {
     BaseCoverage(LogPoint),
     #[error("retained committed entry at {0:?} does not prove retry-key expiration")]
     ExpiryProof(LogPoint),
+    #[error("no authoritative commit evidence covers the retained expiration entry at {0:?}")]
+    StartupCommitProof(LogPoint),
 }
 
 /// Document metadata captured at a journal cut whose records have been folded and archived.
@@ -262,15 +269,20 @@ impl DocumentReplayContext {
         fold: RecoveredFold,
         store: &impl ObjectStore,
     ) -> Result<(), DocError> {
+        self.verify_checkpoint_order(fold)?;
+        self.load_checkpoint(store).await?;
+        Ok(())
+    }
+
+    fn verify_checkpoint_order(&self, fold: RecoveredFold) -> Result<(), ReclaimedReplayError> {
         let at_cut = fold.prefix.applied_position == self.base.position;
         if at_cut {
             self.verify_exact_cut(fold.prefix)?;
         }
         let checkpoint = self.checkpoint;
         if checkpoint.version > fold.version || (!at_cut && checkpoint.version == fold.version) {
-            return Err(ReclaimedReplayError::BaseCoverage(self.base).into());
+            return Err(ReclaimedReplayError::BaseCoverage(self.base));
         }
-        self.load_checkpoint(store).await?;
         Ok(())
     }
 
@@ -307,6 +319,14 @@ impl DocumentReplayContext {
             .await?
             .filter(|_| owner.commit_index() >= point.position)
             .ok_or(ReclaimedReplayError::ExpiryProof(point))?;
+        self.verify_expiration_entry(&entry)
+    }
+
+    fn verify_expiration_entry(&self, entry: &LogEntry) -> Result<(), DocError> {
+        let point = self.expiration_entry;
+        if entry.position != point.position || entry.epoch != point.epoch {
+            return Err(ReclaimedReplayError::ExpiryProof(point).into());
+        }
         let payload = LogRecord::data_payload(&entry.payload)?
             .ok_or(ReclaimedReplayError::ExpiryProof(point))?;
         let (timestamp, _) = DocLogRecord::decode_covered(payload)?;

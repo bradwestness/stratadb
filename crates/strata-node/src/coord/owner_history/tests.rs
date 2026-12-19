@@ -1,3 +1,5 @@
+use strata_substrate::LogPosition;
+
 use super::*;
 
 #[tokio::test]
