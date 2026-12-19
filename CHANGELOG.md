@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The shared journal can atomically persist a checksummed `bases.bin` table for a sealed prefix. It records each partition's replay point and optional recovery checkpoint and confirms the table before it can be used for trimming.
+- Shared journal startup tracks moves of the configured path's directories and symlinks. Changes to unrelated entries in their directories can proceed during startup.
 - Full-profile servers can select `shared-local-file` or `shared-volume-file`. Startup syncs the journal directory and the paths needed to reach it, then durably binds each numeric journal slot to its authoritative partition name before accepting traffic. Recovery rejects incomplete restores that lack required segment or promise state.
 - Partition journal handles persist advisory recovery checkpoints alongside their records. Reopen restores the latest checkpoint after the partition's last reset, and sealed rotation preserves it.
 - Added partition `LogDevice` handles over the shared journal. One writer coalesces partition updates, publishes reads from confirmed state, and requires a durable promise before admitting log changes. The first promise records a reset so orphaned journal entries cannot reappear on restart. Recovery verifies the history before the latest confirmed reset without retaining its payloads.
@@ -97,6 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Construct manual fenced takeovers with `FencedTakeoverPlan::new` and the pinned snapshot. Create individual manual ranges with `FencedRecoverySource::new`, or use `SealedRecoveryPlan::for_takeover` with generated ranges.
 
 ### Fixed
+- Shared journal startup tolerates unrelated activity in adjacent ancestry directories and re-syncs the parent of a watched directory moved back into place on Linux.
 - Legacy journal recovery rejects duplicate segment sequences before choosing a snapshot or deleting any segment.
 - Batches stamp journal records after cold SST staging so slow reads preserve the idempotency window. gRPC responses include structured retry details for SST fill contention and transient store failures.
 - A terminal staged archive uploader failure clears node readiness, stops liveness renewal, and surfaces through runtime shutdown, including after protected takeover.

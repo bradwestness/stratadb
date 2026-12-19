@@ -11,6 +11,7 @@ use strata_substrate::LogError;
 use crate::journal::segment_io::sync_dir;
 use crate::journal::shared_format::MAX_CHECKED_EXTENTS;
 
+use super::super::bases::BaseStore;
 use super::{
     ActiveRecords, ActiveSource, ConfirmedEnd, LockedDirectory, RECORD_START, SealedCopy,
     find_active_sequence, inspect, missing_active, require_record_limit, retire_active,
@@ -32,6 +33,7 @@ use relocate::{Move, sealed_sequences};
 /// displaced successors to the first available sequences in replay order.
 /// If the range end is wrong, the error reports the required last sequence
 /// before any sealed file is published or moved.
+/// A new split must start after any sealed boundary recorded in `bases.bin`.
 /// `max_record_bytes` bounds the full confirmed prefix.
 ///
 /// Retry with the same range and byte limit after interruption, before resuming
@@ -165,6 +167,7 @@ impl<'a> Split<'a> {
     }
 
     fn begin(&self, output_last: u64, end: u64) -> Result<Intent, LogError> {
+        BaseStore::open(self.journal)?.require_uncovered_sequence(self.journal, self.first)?;
         let mut last = output_last;
         let mut next = None;
         // An occupied sequence inside the reserved range extends it by one.

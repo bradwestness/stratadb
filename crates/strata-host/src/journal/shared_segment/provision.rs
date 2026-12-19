@@ -1,9 +1,14 @@
 //! Pins a journal before persisting the paths needed to reach it.
 
 #[cfg(target_os = "linux")]
+mod moves;
+
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
+#[cfg(target_os = "linux")]
 use std::cmp::Reverse;
 #[cfg(target_os = "linux")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs::{self, File, Metadata};
 #[cfg(target_os = "linux")]
@@ -22,6 +27,8 @@ use crate::directory_ancestry::resolve_with;
 use super::directory::LockedDirectory;
 #[cfg(target_os = "linux")]
 use super::directory::same_inode;
+#[cfg(target_os = "linux")]
+use moves::AncestryMoves;
 
 pub(super) struct Ancestry {
     #[cfg(target_os = "linux")]
@@ -30,45 +37,77 @@ pub(super) struct Ancestry {
     target: PathBuf,
     #[cfg(target_os = "linux")]
     entries: BTreeMap<PathBuf, Entry>,
+    #[cfg(target_os = "linux")]
+    moves: AncestryMoves,
+    #[cfg(target_os = "linux")]
+    verification_failed: Cell<bool>,
 }
 
 #[cfg(target_os = "linux")]
 enum Entry {
-    Directory { file: File, change_time: ChangeTime },
-    Alias { metadata: Metadata, target: PathBuf },
+    Directory(File),
+    Alias {
+        file: File,
+        metadata: Metadata,
+        target: PathBuf,
+    },
 }
-
-#[cfg(target_os = "linux")]
-type ChangeTime = (i64, i64);
 
 #[cfg(target_os = "linux")]
 impl Entry {
     fn pin(path: &Path, metadata: &Metadata, link: Option<&Path>) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags, open};
 
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
         if let Some(target) = link {
-            return Ok(Self::Alias {
+            let file = File::from(open(path, flags | OFlags::PATH, Mode::empty())?);
+            let pinned = file.metadata()?;
+            let entry = Self::Alias {
+                file,
                 metadata: metadata.clone(),
                 target: target.to_owned(),
-            });
+            };
+            entry.verify(&pinned, link)?;
+            return Ok(entry);
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = File::from(open(path, flags, Mode::empty())?);
-        let entry = Self::Directory {
-            file,
-            change_time: change_time(metadata),
-        };
+        let file = File::from(open(
+            path,
+            flags | OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?);
+        let entry = Self::Directory(file);
         entry.verify(metadata, link)?;
         Ok(entry)
     }
 
+    fn file(&self) -> &File {
+        match self {
+            Self::Directory(file) | Self::Alias { file, .. } => file,
+        }
+    }
+
+    fn verify_name(&self, path: &Path) -> io::Result<()> {
+        let current = fs::symlink_metadata(path)?;
+        let link = current
+            .is_symlink()
+            .then(|| fs::read_link(path))
+            .transpose()?;
+        self.verify(&current, link.as_deref())
+    }
+
     fn verify(&self, current: &Metadata, link: Option<&Path>) -> io::Result<()> {
         let matches = match (self, link) {
-            (Self::Directory { file, .. }, None) => {
+            (Self::Directory(file), None) => {
                 current.is_dir() && same_inode(&file.metadata()?, current)
             }
-            (Self::Alias { metadata, target }, Some(link)) => {
-                same_inode(metadata, current)
+            (
+                Self::Alias {
+                    metadata, target, ..
+                },
+                Some(link),
+            ) => {
+                current.is_symlink()
+                    && same_inode(metadata, current)
                     && change_time(metadata) == change_time(current)
                     && target == link
             }
@@ -81,21 +120,42 @@ impl Entry {
 impl Ancestry {
     #[cfg(target_os = "linux")]
     fn capture(journal: &LockedDirectory) -> Result<Self, LogError> {
+        Self::capture_with(journal, |_| Ok(()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_with(
+        journal: &LockedDirectory,
+        mut before_watch: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<Self, LogError> {
         use std::collections::btree_map;
 
         let configured = journal.original_path();
+        let mut moves = AncestryMoves::new().map_err(|error| provision_io(configured, &error))?;
         let mut entries = BTreeMap::<PathBuf, Entry>::new();
         let target = resolve_with(configured, |path, metadata, link| {
             match entries.entry(path.to_owned()) {
                 btree_map::Entry::Occupied(entry) => entry.get().verify(metadata, link)?,
                 btree_map::Entry::Vacant(entry) => {
-                    entry.insert(Entry::pin(path, metadata, link)?);
+                    let pinned = Entry::pin(path, metadata, link)?;
+                    if let Some(parent) = path.parent() {
+                        before_watch(path)?;
+                        moves.watch(
+                            pinned.file(),
+                            parent,
+                            matches!(pinned, Entry::Alias { .. }),
+                        )?;
+                        // A move before registration can go unreported. Establish
+                        // that the watched name is present before the initial sync.
+                        pinned.verify_name(path)?;
+                    }
+                    entry.insert(pinned);
                 }
             }
             Ok(())
         })
         .map_err(|error| provision_io(configured, &error))?;
-        let Some(Entry::Directory { file, .. }) = entries.get(&target) else {
+        let Some(Entry::Directory(file)) = entries.get(&target) else {
             return Err(provision_io(configured, &changed()));
         };
         if !journal.matches(file)? {
@@ -105,12 +165,14 @@ impl Ancestry {
             configured: configured.to_owned(),
             target,
             entries,
+            moves,
+            verification_failed: Cell::new(false),
         })
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn verify(&self) -> Result<(), LogError> {
-        self.verify_synced(sync_directory)
+        self.verify_with(|| self.verify_resolution(), sync_directory)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -136,58 +198,50 @@ impl Ancestry {
     }
 
     #[cfg(target_os = "linux")]
-    fn verify_synced(
+    fn verify_with(
         &self,
+        mut verify_resolution: impl FnMut() -> io::Result<()>,
         mut sync: impl FnMut(&Path, &File) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
-        let mut previous = self.directory_versions(false)?;
-        for _ in 0..8 {
-            self.verify_resolution()
+        // A failed pass may already have consumed events without syncing their parents.
+        if self.verification_failed.replace(true) {
+            return Err(provision_io(&self.configured, &changed()));
+        }
+        self.verify_synced(&mut verify_resolution, &mut sync)?;
+        self.verification_failed.set(false);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_synced(
+        &self,
+        verify_resolution: &mut impl FnMut() -> io::Result<()>,
+        mut sync: impl FnMut(&Path, &File) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        for pass in 0..=8 {
+            verify_resolution().map_err(|error| provision_io(&self.configured, &error))?;
+            // Read after path validation to catch moves that raced with resolution.
+            let parents = self
+                .moves
+                .read_parents()
                 .map_err(|error| provision_io(&self.configured, &error))?;
-            let current = self.directory_versions(true)?;
-            let parents: BTreeSet<_> = current
-                .iter()
-                .filter(|(path, version)| previous.get(*path) != Some(*version))
-                .filter_map(|(path, _)| path.parent())
-                .collect();
             if parents.is_empty() {
                 return Ok(());
             }
-            // A rename away and back changes ctime while preserving the inode.
-            // Re-sync the parent of each changed directory, then recheck using
-            // the versions observed before that sync.
+            if pass == 8 {
+                break;
+            }
+            // The move may have happened after its path was checked. Validate
+            // the restored names before syncing, then check for further moves.
+            verify_resolution().map_err(|error| provision_io(&self.configured, &error))?;
             for parent in parents.into_iter().rev() {
-                let Some(Entry::Directory { file, .. }) = self.entries.get(parent) else {
+                let Some(Entry::Directory(file)) = self.entries.get(parent) else {
                     return Err(provision_io(&self.configured, &changed()));
                 };
                 sync(parent, file)?;
             }
-            previous = current;
         }
         Err(provision_io(&self.configured, &changed()))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn directory_versions(&self, resample: bool) -> Result<BTreeMap<&Path, ChangeTime>, LogError> {
-        self.entries
-            .iter()
-            .filter_map(|(path, entry)| {
-                let Entry::Directory {
-                    file,
-                    change_time: initial,
-                } = entry
-                else {
-                    return None;
-                };
-                let version = if resample {
-                    file.metadata().map(|metadata| change_time(&metadata))
-                } else {
-                    Ok(*initial)
-                };
-                Some(version.map(|version| (path.as_path(), version)))
-            })
-            .collect::<io::Result<_>>()
-            .map_err(|error| provision_io(&self.configured, &error))
     }
 
     #[cfg(target_os = "linux")]
@@ -199,7 +253,7 @@ impl Ancestry {
             .entries
             .iter()
             .filter_map(|(path, entry)| match entry {
-                Entry::Directory { file, .. } => Some((path, file)),
+                Entry::Directory(file) => Some((path, file)),
                 Entry::Alias { .. } => None,
             })
             .collect();
@@ -208,7 +262,7 @@ impl Ancestry {
         for (dir, file) in dirs {
             sync(dir, file)?;
         }
-        self.verify_synced(sync)
+        self.verify_with(|| self.verify_resolution(), sync)
     }
 }
 
@@ -241,7 +295,7 @@ fn sync_directory(path: &Path, file: &File) -> Result<(), LogError> {
 }
 
 #[cfg(target_os = "linux")]
-fn change_time(metadata: &Metadata) -> ChangeTime {
+fn change_time(metadata: &Metadata) -> (i64, i64) {
     (metadata.ctime(), metadata.ctime_nsec())
 }
 
@@ -259,165 +313,4 @@ fn provision_io(path: &Path, error: &io::Error) -> LogError {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use std::os::unix::fs::symlink;
-
-    use tempfile::TempDir;
-
-    use super::super::node::NodeJournal;
-    use super::*;
-
-    #[test]
-    fn retry_through_symlinks_syncs_target_and_alias_ancestry() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let volume = base.join("volume");
-        let node = volume.join("nodes/node-a");
-        let target = node.join("journal");
-        let aliases = base.join("config/aliases");
-        let relay = base.join("links/relay");
-        for path in [&node, &aliases, &relay] {
-            fs::create_dir_all(path).unwrap();
-        }
-        let alias = aliases.join("journal");
-        symlink("../../links/relay/target", &alias).unwrap();
-        symlink(&target, relay.join("target")).unwrap();
-
-        let interrupted = provision_with_sync(&target, |path, file| {
-            if path == node {
-                return Err(LogError::Io("injected journal parent sync failure".into()));
-            }
-            sync_directory(path, file)
-        });
-        assert!(matches!(interrupted, Err(LogError::Io(message))
-            if message.contains("injected journal parent sync failure")));
-        assert!(target.is_dir());
-
-        let mut synced = Vec::new();
-        let (reopened, _) = provision_with_sync(&alias, |path, file| {
-            sync_directory(path, file)?;
-            synced.push(path.to_owned());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(reopened.original_path(), alias);
-        for path in [
-            target,
-            node,
-            volume.join("nodes"),
-            volume,
-            aliases,
-            relay,
-            base.join("config"),
-            base.join("links"),
-            base,
-        ] {
-            assert!(synced.contains(&path), "missed sync of {}", path.display());
-        }
-    }
-
-    #[test]
-    fn retargeting_at_the_sync_boundary_rejects_startup() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let original = base.join("volume-a/journal");
-        let replacement = base.join("volume-b/journal");
-        let alias = base.join("journal");
-        fs::create_dir_all(&original).unwrap();
-        symlink(&original, &alias).unwrap();
-
-        let result = provision_with_sync(&alias, |path, file| {
-            sync_directory(path, file)?;
-            if path == Path::new("/") {
-                fs::create_dir_all(&replacement).unwrap();
-                replace_alias(&base, &alias, &replacement);
-            }
-            Ok(())
-        });
-        assert!(matches!(result, Err(LogError::Io(message))
-            if message.contains(alias.to_str().unwrap()) && message.contains("ancestry changed")));
-        assert!(original.join(".journal.lock").is_file());
-        assert!(!replacement.join(".journal.lock").exists());
-        assert!(provision(&alias).is_ok());
-    }
-
-    #[test]
-    fn moving_an_alias_ancestor_away_and_back_resyncs_its_parent() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let aliases = base.join("aliases");
-        let moved = base.join("moved");
-        let alias = aliases.join("journal");
-        let target = base.join("volume/journal");
-        fs::create_dir(&aliases).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        symlink(&target, &alias).unwrap();
-
-        let mut parent_syncs = 0;
-        provision_with_sync(&alias, |path, file| {
-            sync_directory(path, file)?;
-            if path == base {
-                parent_syncs += 1;
-                if parent_syncs == 1 {
-                    fs::rename(&aliases, &moved).unwrap();
-                    sync_directory(path, file)?;
-                    fs::rename(&moved, &aliases).unwrap();
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert!(
-            parent_syncs >= 2,
-            "the restored directory name was not synced"
-        );
-    }
-
-    #[test]
-    fn replacing_an_ancestor_of_the_locked_directory_rejects_startup() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let parent = base.join("volume");
-        let target = parent.join("journal");
-        fs::create_dir_all(&target).unwrap();
-        let (journal, ancestry) = provision(&target).unwrap();
-
-        let moved = base.join("old-volume");
-        fs::rename(&parent, &moved).unwrap();
-        fs::create_dir(&parent).unwrap();
-        fs::rename(moved.join("journal"), &target).unwrap();
-        journal.verify_path().unwrap();
-
-        assert!(matches!(ancestry.verify(), Err(LogError::Io(message))
-            if message.contains(target.to_str().unwrap()) && message.contains("ancestry changed")));
-    }
-
-    #[test]
-    fn changing_the_alias_chain_to_the_same_journal_prevents_binding() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let target = base.join("volume/journal");
-        let alias = base.join("journal");
-        fs::create_dir_all(&target).unwrap();
-        symlink(&target, &alias).unwrap();
-        let (journal, ancestry) = provision(&alias).unwrap();
-
-        let relay = base.join("relay");
-        symlink(&target, &relay).unwrap();
-        replace_alias(&base, &alias, &relay);
-        journal.verify_path().unwrap();
-
-        let result = NodeJournal::open_bound(journal, &ancestry, 1024, 0, "p0");
-        assert!(matches!(result, Err(LogError::Io(message))
-            if message.contains(alias.to_str().unwrap()) && message.contains("ancestry changed")));
-        assert!(!target.join("partition-00000000000000000000.id").exists());
-        let (journal, ancestry) = provision(&alias).unwrap();
-        assert!(NodeJournal::open_bound(journal, &ancestry, 1024, 0, "p0").is_ok());
-    }
-
-    fn replace_alias(base: &Path, alias: &Path, target: &Path) {
-        let staged = base.join("staged-alias");
-        symlink(target, &staged).unwrap();
-        fs::rename(staged, alias).unwrap();
-    }
-}
+mod tests;

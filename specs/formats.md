@@ -232,6 +232,14 @@ Each 44-byte `STNJPM01` file starts with the eight-byte magic and four little-en
 
 The journal directory lock protects the monotonic merge with the current promise. The writer syncs a fresh staging file, atomically renames it into the promise directory, and syncs both directories before confirming the update. Reopen syncs the promise directory and its parent. A failed publication requires reopen before accepting any more operations. A missing record provides no promise, regardless of the contents of the journal segments.
 
+#### Shared Journal Base Table
+
+`bases.bin` begins with the eight-byte magic `STNJBAS1`, the first covered sealed sequence, the last covered sealed sequence, and the partition row count. Both sequences are inclusive, nonzero, and stored as little-endian `u64` values, as is the count. Each 80-byte row contains the partition ID, base position, base epoch, checkpoint presence flag, checkpoint position, checkpoint epoch, and the 32-byte checkpoint digest. Integer fields are little-endian `u64` values. A base point is the partition's logical tail at the end of the last covered sequence, after applying earlier resets and truncations. The checkpoint flag is 0 or 1. With flag 0, the checkpoint position, epoch, and digest are zero-filled. Rows appear in strictly increasing partition ID order. The table supports up to 65,536 rows and ends in a little-endian CRC32C covering all preceding bytes.
+
+The node journal confirms the entire table under its directory lock. It records the first sealed sequence from the journal layout when publishing a table for the caller's sealed boundary. Publication syncs a fresh file, renames it over the current table, and syncs the staging and journal directories. Every replacement advances the last covered sequence. Repeating the same table is idempotent. A failed publication requires reopening before the journal accepts further operations. Reopen validates the table and confirms its durability. The sealed journal must start at the table's recorded first sequence and contain every sequence through the recorded boundary.
+
+Under the directory lock, active writers verify that the entire covered sealed range exists. Active writers, new sealed copies created by rotation, and new offline splits require sequences above the last covered sequence. Rotation retries can verify an existing sealed copy and retire the corresponding active files within the covered range. Standalone sealed restores can fill a missing sequence at or above the recorded first sequence. Partition replay still reads the confirmed records from the journal.
+
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
 Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:

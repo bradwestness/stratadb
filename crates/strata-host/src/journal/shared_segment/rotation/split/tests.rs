@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 
@@ -8,6 +9,7 @@ use super::*;
 use crate::journal::NodeJournal;
 use crate::journal::segment_names::active_name;
 use crate::journal::shared_format::{CONTROL_RECORD_BYTES, ControlKind, ControlRecord};
+use crate::journal::shared_segment::bases::{BaseStore, CoveredBases, JournalBases};
 use crate::journal::shared_segment::staging::Staging;
 use crate::journal::shared_segment::{
     ActiveSegment, SealedSegment, SegmentRecord, seal_active_segment, write_sealed_segment,
@@ -223,6 +225,38 @@ fn splits_a_legacy_prefix_with_an_occupied_successor_in_replay_order() {
     assert_partition(path, sixth, 8);
     seal_active_segment_split(path, FIRST, fourth, LIMIT).unwrap();
     drop(ActiveSegment::open(path, sixth.saturating_add(1), LIMIT).unwrap());
+}
+
+#[test]
+fn split_cannot_relocate_a_covered_sealed_successor() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let end = install_legacy_prefix(path);
+    write_sealed_segment(path, LAST, [], LIMIT).unwrap();
+    let journal = LockedDirectory::open(path).unwrap();
+    BaseStore::open(&journal)
+        .unwrap()
+        .save(
+            &journal,
+            CoveredBases {
+                first_sealed: LAST,
+                table: JournalBases::new(LAST, BTreeMap::new()).unwrap(),
+            },
+        )
+        .unwrap();
+    drop(journal);
+
+    let displaced = LAST.saturating_add(1);
+    assert!(matches!(
+        seal_active_segment_split(path, FIRST, displaced, LIMIT),
+        Err(LogError::Io(message)) if message.contains("sealed boundary 2")
+    ));
+    assert!(!path.join(INTENT_NAME).exists());
+    assert!(!segment_path(path, FIRST).exists());
+    assert!(!segment_path(path, displaced).exists());
+    assert!(segment_path(path, LAST).is_file());
+    assert!(path.join(active_name(FIRST)).is_file());
+    assert_eq!(ConfirmedEnd::new(path, FIRST).read().unwrap(), Some(end));
 }
 
 #[test]

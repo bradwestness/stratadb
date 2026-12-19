@@ -13,6 +13,7 @@ use crate::journal::segment_io::{sync_dir, write_temp};
 use crate::journal::segment_names::{active_name, confirmed_end_name};
 use crate::journal::shared_format::{JournalExtent, MAX_CHECKED_EXTENTS, SegmentIndex};
 
+use super::bases::BaseStore;
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_header};
 use super::record::read_exact;
@@ -153,9 +154,9 @@ fn publication_mismatch() -> LogError {
 ///
 /// Records are streamed into a private staging file. The complete file is made read-only,
 /// synced, and linked by descriptor before staging cleanup and directory sync. An existing
-/// sealed or active sequence is never replaced. Publication requires Linux with procfs,
-/// directory sync, and filesystem hard links. Restores that modify a live journal must
-/// take the same directory lock.
+/// sealed or active sequence is never replaced. Under the journal directory lock, the
+/// writer rejects any sequence below the first sealed sequence in a published base table.
+/// Publication requires Linux with procfs, directory sync, and filesystem hard links.
 /// `max_record_bytes` bounds the record area that the caller assigns to this segment.
 pub fn write_sealed_segment(
     dir: impl AsRef<Path>,
@@ -193,12 +194,16 @@ pub(super) fn write_with_link(
 ) -> Result<(), SealedWriteError> {
     let journal = LockedDirectory::open(dir)?;
     require_no_split(journal.path())?;
+    let bases = BaseStore::open(&journal)?;
     write_locked(
         &journal,
         sequence,
         records.into_iter().map(Ok),
         max_record_bytes,
-        || require_active_absent(&journal, sequence),
+        || {
+            bases.require_restore_sequence(&journal, sequence)?;
+            require_active_absent(&journal, sequence)
+        },
         sync,
         link,
     )
