@@ -10,12 +10,14 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
-    pub(super) const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    pub(super) const fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
+    pub(super) fn finish(self) -> Result<(), DocError> {
+        let remaining = self.buf.len() - self.pos;
+        if remaining != 0 {
+            return Err(DocError::Codec(format!(
+                "trailing {remaining} bytes in doc log record"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DocError> {

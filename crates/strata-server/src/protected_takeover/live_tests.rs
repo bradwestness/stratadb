@@ -1,19 +1,185 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
-use strata_node::coord::{LivenessRenewer, reserve_boot_incarnation};
+use strata_node::coord::{CoordError, LivenessRenewer, reserve_boot_incarnation};
+use strata_node::doc::DocError;
+use strata_node::sst::SstStoreError;
 use strata_proto::v1::strata_data_client::StrataDataClient;
 use strata_proto::v1::{
     Durability, GetRequest, KeyValue, KeyspaceRef, PutRequest, ReadConsistency, TupleKey, key_value,
 };
-use strata_substrate::Clock;
+use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, StoreError};
 use tokio::sync::oneshot;
 
 use super::worker::{run_until_owner_with_spawner, spawn_recovery_thread};
 use super::*;
+use crate::grpc::ServerContext;
 use crate::{RunningNode, dev_config};
+
+#[tokio::test]
+async fn a_missing_base_table_fails_protected_startup_and_shuts_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RunningNode::start(config("node-a", dir.path()))
+        .await
+        .unwrap();
+    let mut client = StrataDataClient::connect(owner.endpoint_uri())
+        .await
+        .unwrap();
+    client.put(archived_put_request()).await.unwrap();
+    let fold = owner
+        .context()
+        .owner_store()
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .capture_fold()
+        .unwrap();
+    let manifest = fold
+        .publish(owner.env().as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .manifest
+        .unwrap();
+    let missing = manifest.levels[0][0].path.clone();
+    owner.shutdown().await.unwrap();
+
+    let standby = start_standby(dir.path()).await;
+    let ctx = standby.context();
+    ctx.env.primary_store().delete(&missing).await.unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_until_owner_with_spawner(ctx, policy(), None, spawn_recovery_thread),
+    )
+    .await
+    .expect("protected recovery finishes after a permanent base read failure")
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<DocError>(),
+        Some(DocError::BaseStore(SstStoreError::Store(StoreError::NotFound(path)))) if path == &missing
+    ));
+    let (head, _) = load_head(ctx.env.primary_store(), &ctx.partition_id)
+        .await
+        .unwrap();
+    assert_eq!(head.owner, ctx.node_id);
+    assert!(head.activated);
+    assert!(!ctx.is_ready());
+    assert!(ctx.is_shutting_down());
+    assert!(ctx.owner_store().await.is_none());
+    standby.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn protected_startup_reloads_the_head_after_an_unavailable_base_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RunningNode::start(config("node-a", dir.path()))
+        .await
+        .unwrap();
+    let mut client = StrataDataClient::connect(owner.endpoint_uri())
+        .await
+        .unwrap();
+    client.put(archived_put_request()).await.unwrap();
+    owner.shutdown().await.unwrap();
+    let standby = start_standby(dir.path()).await;
+    let ctx = standby.context();
+    let blocked = block_manifest_read(dir.path(), ctx).await;
+    let mut attempts = 0;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_until_owner_with_spawner(ctx, policy(), None, |job| {
+            attempts += 1;
+            if attempts == 2 {
+                let ctx = std::sync::Arc::clone(ctx);
+                let runtime = tokio::runtime::Handle::current();
+                let blocked = blocked.clone();
+                return spawn_recovery_thread(Box::new(move || {
+                    let (head, _) = runtime
+                        .block_on(load_head(ctx.env.primary_store(), &ctx.partition_id))
+                        .unwrap();
+                    assert!(head.activated);
+                    assert_eq!(head.owner, ctx.node_id);
+                    std::fs::remove_file(blocked).unwrap();
+                    job();
+                }));
+            }
+            spawn_recovery_thread(job)
+        }),
+    )
+    .await
+    .expect("protected recovery retries an unavailable base read")
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert!(ctx.is_ready());
+    let installed = ctx.owner_store().await.unwrap();
+    let (head, token) = load_head(ctx.env.primary_store(), &ctx.partition_id)
+        .await
+        .unwrap();
+    {
+        let store = installed.lock().await;
+        assert_eq!(store.owner().head(), &head);
+        assert_eq!(store.owner().head_token(), &token);
+    }
+    standby.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_head_after_unavailable_base_read_shuts_down_protected_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RunningNode::start(config("node-a", dir.path()))
+        .await
+        .unwrap();
+    let mut client = StrataDataClient::connect(owner.endpoint_uri())
+        .await
+        .unwrap();
+    client.put(archived_put_request()).await.unwrap();
+    owner.shutdown().await.unwrap();
+
+    let standby = start_standby(dir.path()).await;
+    let ctx = standby.context();
+    let _blocked = block_manifest_read(dir.path(), ctx).await;
+    let mut head_file = Some(dir.path().join("store/objects/partitions/p0/head@obj"));
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_until_owner_with_spawner(ctx, policy(), None, |job| {
+            let path = head_file
+                .take()
+                .expect("corrupt head should prevent another attempt");
+            spawn_recovery_thread(Box::new(move || {
+                job();
+                // The worker joins this thread before installing the recovered owner.
+                // The manifest read then defers installation before the next head read.
+                std::fs::write(path, b"truncated head object").unwrap();
+            }))
+        }),
+    )
+    .await
+    .expect("permanent head read failure should terminate protected recovery")
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<CoordError>(),
+        Some(CoordError::Store(StoreError::Corrupt { .. }))
+    ));
+    assert!(!ctx.is_ready());
+    assert!(ctx.is_shutting_down());
+    assert!(ctx.owner_store().await.is_none());
+    standby.shutdown().await.unwrap();
+}
+
+async fn block_manifest_read(dir: &Path, ctx: &ServerContext) -> PathBuf {
+    // A regular file in place of the directory makes the manifest read temporarily unavailable.
+    let blocked = dir.join("store/objects/gen-1/partitions/p0/manifests");
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, b"temporary read failure").unwrap();
+    let pointer = ObjectPath::parse("gen-1/partitions/p0/manifests/current").unwrap();
+    assert!(matches!(
+        ctx.env.primary_store().get(&pointer, Some(0..1)).await,
+        Err(StoreError::Unavailable(_))
+    ));
+    blocked
+}
 
 #[tokio::test]
 async fn takeover_retries_after_a_thread_spawn_failure_and_serves_grpc() {

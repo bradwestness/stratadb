@@ -8,7 +8,7 @@ use strata_substrate::{Epoch, LogPosition};
 use super::super::tests::{staged_startup_config, startup_context};
 use super::*;
 
-async fn staged_context(
+pub(super) async fn staged_context(
     dir: &std::path::Path,
     shared_only_a5: bool,
 ) -> (
@@ -165,7 +165,9 @@ async fn first_staged_store_error_defers_startup_with_backoff() {
     .unwrap();
     let owner = attach_bootstrap(&ctx, owner).unwrap();
     let err = ReplError::Store(StoreError::Unavailable("post-receipt head read".into()));
-    let activation = activation_after_error(&ctx, None, err).await.unwrap();
+    let activation = activation_after_error(&ctx, None, &owner, err)
+        .await
+        .unwrap();
     let Startup::WaitForArchive(pending) =
         finish_activation(&ctx, Box::new(owner), None, activation)
             .await
@@ -225,7 +227,9 @@ async fn shared_cutover_store_error_retries_startup_with_the_bootstrap_worker() 
     .unwrap();
     let owner = attach_bootstrap(&ctx, owner).unwrap();
     let error = ReplError::Store(StoreError::Unavailable("cutover head read".into()));
-    let activation = activation_after_error(&ctx, None, error).await.unwrap();
+    let activation = activation_after_error(&ctx, None, &owner, error)
+        .await
+        .unwrap();
     let Startup::WaitForArchive(pending) =
         finish_activation(&ctx, Box::new(owner), None, activation)
             .await
@@ -273,8 +277,11 @@ async fn ambiguous_staged_cas_reloads_and_rehydrates_the_committed_head() {
             .unwrap(),
         LogPosition(1)
     );
-    pending.retry =
-        staged_retry(CoordError::AmbiguousWrite("lost CAS response".into()).into()).unwrap();
+    pending.retry = staged_retry(
+        CoordError::AmbiguousWrite("lost CAS response".into()).into(),
+        &publisher,
+    )
+    .unwrap();
 
     let load = || load_head(ctx.env.primary_store(), "p0");
     let state = retry_staged_startup(&ctx, None, None, pending, load)

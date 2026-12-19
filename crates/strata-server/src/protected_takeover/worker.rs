@@ -1,9 +1,9 @@
 //! Observes admission, runs one protected recovery job at a time, and installs the recovered owner.
 
-use std::io;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow};
 use strata_node::archive::{
@@ -12,7 +12,7 @@ use strata_node::archive::{
 use strata_node::coord::{
     CoordError, DEFAULT_BASE_STAGGER, LivenessTracker, PartitionHead, StormGuard, load_head,
 };
-use strata_node::doc::JournalUploadQueue;
+use strata_node::doc::{DocError, JournalUploadQueue};
 use strata_node::repl::{
     FailoverOutcome, FencedRestoreError, PartitionOwner, ProtectedArchiveTakeover,
     ProtectedTakeoverError, ReplError, ReplicaState, takeover_and_activate_protected,
@@ -25,7 +25,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::archive_runtime::BootstrapArchive;
 use crate::grpc::{ServerContext, wait_for_shutdown};
-use crate::runtime::install_activated_store;
+use crate::runtime::{install_activated_store, owner_recovery_unavailable};
 
 use super::TakeoverPolicy;
 
@@ -48,8 +48,8 @@ pub(super) async fn run_until_owner_with_spawner(
     let mut archive = RecoveryArchive::default();
     let recovered = recover_owner(ctx, policy, group_depth, &mut archive, &mut spawn).await;
     let result = match recovered {
-        Err(err) if ctx.staged_a5.is_some() => {
-            tracing::error!(%err, partition = %ctx.partition_id, "staged protected recovery failed");
+        Err(err) if ctx.staged_a5.is_some() || err.is::<DocumentRecoveryFailed>() => {
+            tracing::error!(error = %format_args!("{err:#}"), partition = %ctx.partition_id, "protected recovery failed");
             ctx.set_ready(false);
             ctx.trigger_shutdown();
             Err(err)
@@ -60,7 +60,8 @@ pub(super) async fn run_until_owner_with_spawner(
         }
         Ok(()) => Ok(()),
     };
-    archive.join().await.and(result)
+    let joined = archive.join().await;
+    result.and(joined)
 }
 
 async fn recover_owner(
@@ -81,6 +82,7 @@ async fn recover_owner(
         tracker: LivenessTracker::default(),
         guard: StormGuard::default(),
     };
+    let mut installation_pending = false;
     loop {
         tokio::select! {
             biased;
@@ -90,9 +92,9 @@ async fn recover_owner(
         let candidate = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown) => return Ok(()),
-            result = recovery.observe(ctx) => result,
+            result = recovery.observe(ctx, installation_pending) => result?,
         };
-        let Some(head) = report_attempt(candidate, &ctx.partition_id) else {
+        let Some(head) = candidate else {
             continue;
         };
         let active = archive.ensure(ctx, &head)?;
@@ -106,19 +108,38 @@ async fn recover_owner(
             spawn,
         )
         .await?;
-        if let Some(queue) = queue
-            && !queue.lock().await.admission().is_open()
-            && !ctx.is_shutting_down()
-        {
-            outcome.context("staged recovery archive stopped")?;
-            anyhow::bail!("staged recovery archive stopped");
-        }
+        let owner = owner_after_attempt(ctx, queue, outcome).await?;
         recovery = next;
-        if let Some(owner) = report_attempt(outcome, &ctx.partition_id)
-            && install_recovered_owner(ctx, owner, group_depth, active, &mut shutdown).await
-        {
-            return Ok(());
+        if let Some(owner) = owner {
+            if install_recovered_owner(ctx, owner, group_depth, active, &mut shutdown).await? {
+                return Ok(());
+            }
+            installation_pending = true;
         }
+    }
+}
+
+async fn owner_after_attempt(
+    ctx: &ServerContext,
+    queue: Option<Arc<Mutex<JournalUploadQueue>>>,
+    outcome: Result<Option<PartitionOwner>, ProtectedTakeoverError>,
+) -> Result<Option<PartitionOwner>> {
+    if let Some(queue) = queue
+        && !queue.lock().await.admission().is_open()
+        && !ctx.is_shutting_down()
+    {
+        outcome.context("staged recovery archive stopped")?;
+        anyhow::bail!("staged recovery archive stopped");
+    }
+    Ok(report_attempt(outcome, &ctx.partition_id))
+}
+
+#[derive(Debug)]
+struct DocumentRecoveryFailed;
+
+impl fmt::Display for DocumentRecoveryFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("recover owner documents")
     }
 }
 
@@ -128,19 +149,32 @@ async fn install_recovered_owner(
     group_depth: Option<usize>,
     archive: Option<&BootstrapArchive>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) -> bool {
+) -> Result<bool> {
     tokio::select! {
         biased;
-        () = wait_for_shutdown(shutdown) => true,
+        () = wait_for_shutdown(shutdown) => Ok(true),
         installed = Box::pin(install_activated_store(ctx, owner, group_depth, archive)) => {
-            if let Err(err) = installed {
-                tracing::warn!(%err, partition = %ctx.partition_id, "recovered owner store could not open");
-                return false;
+            match installed {
+                Ok(()) => {
+                    ctx.set_ready(true);
+                    Ok(true)
+                }
+                Err(err) if fatal_document_recovery(&err) => {
+                    Err(err.context(DocumentRecoveryFailed))
+                }
+                Err(err) => {
+                    tracing::warn!(%err, partition = %ctx.partition_id, "reloading head after owner installation deferred");
+                    Ok(false)
+                }
             }
-            ctx.set_ready(true);
-            true
         }
     }
+}
+
+fn fatal_document_recovery(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DocError>()
+        .is_some_and(|err| !matches!(err, DocError::Repl(ReplError::Fenced { .. })))
+        && !owner_recovery_unavailable(err)
 }
 
 fn report_attempt<T>(
@@ -230,13 +264,34 @@ impl RecoveryWorker {
     async fn observe(
         &mut self,
         ctx: &ServerContext,
-    ) -> Result<Option<PartitionHead>, ProtectedTakeoverError> {
+        installation_pending: bool,
+    ) -> Result<Option<PartitionHead>> {
+        if let Err(err) = self.guard.check_allowed(ctx.env.clock().now()) {
+            return Ok(report_attempt(Err(err.into()), &ctx.partition_id));
+        }
+        let head = match load_head(ctx.env.primary_store(), &ctx.partition_id).await {
+            Ok((head, _)) => head,
+            Err(err) => {
+                record_outage(&err, ctx.env.clock(), &mut self.guard);
+                if installation_pending
+                    && !matches!(err, CoordError::Store(StoreError::Unavailable(_)))
+                {
+                    return Err(err).context(DocumentRecoveryFailed);
+                }
+                return Ok(report_attempt(Err(err.into()), &ctx.partition_id));
+            }
+        };
+        let candidate = self.observe_head(ctx, head).await.map_err(Into::into);
+        Ok(report_attempt(candidate, &ctx.partition_id))
+    }
+
+    async fn observe_head(
+        &mut self,
+        ctx: &ServerContext,
+        head: PartitionHead,
+    ) -> Result<Option<PartitionHead>, CoordError> {
         let clock = ctx.env.clock();
-        self.guard.check_allowed(clock.now())?;
         let store = ctx.env.primary_store();
-        let (head, _) = load_head(store, &ctx.partition_id)
-            .await
-            .inspect_err(|err| record_outage(err, clock, &mut self.guard))?;
         if !self.policy.allows_head(&head) || head.owner_node_epoch == 0 {
             self.guard.record_store_success(clock.now());
             return Ok(None);

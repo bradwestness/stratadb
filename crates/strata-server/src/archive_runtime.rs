@@ -29,7 +29,7 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use bootstrap::{BootstrapArchive, prepare_bootstrap, source_for_owner};
+pub(crate) use bootstrap::{BootstrapArchive, PreparedOwnerArchive, prepare_bootstrap};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FLUSH_TICK: Duration = Duration::from_millis(100);
@@ -68,25 +68,6 @@ impl ArchiveSource {
             prefix: store.subscribe_archive_prefix(),
             drive: ArchiveDrive::Deferred,
         })
-    }
-
-    pub(crate) async fn staged(
-        ctx: &ServerContext,
-        store: PartitionDocumentStore,
-    ) -> Result<(PartitionDocumentStore, Self)> {
-        let mut source = Self::new(&store).context("staged A5 requires a full-profile owner")?;
-        validate_staged_scope(ctx, &source.head)?;
-        let worker = ArchiveWorker::prepare(ctx, &source)
-            .await?
-            .context("staged A5 uploader did not start")?;
-        let queue = Arc::clone(&worker.queue);
-        let store = if ctx.shared_only_a5 {
-            store.with_shared_a5_archive(queue)
-        } else {
-            store.with_staged_archive(queue)
-        };
-        source.drive = ArchiveDrive::Prepared(Arc::new(Mutex::new(Some(worker))));
-        Ok((store, source))
     }
 
     async fn worker(&self, ctx: &ServerContext) -> Result<Option<ArchiveWorker>> {
@@ -143,21 +124,23 @@ struct ArchiveWorker {
 
 impl ArchiveWorker {
     async fn prepare(ctx: &ServerContext, source: &ArchiveSource) -> Result<Option<Self>> {
+        Self::resume(ctx, source)
+            .await
+            .map(|plan| Self::open(ctx, &source.head, plan))
+            .transpose()
+    }
+
+    async fn resume(ctx: &ServerContext, source: &ArchiveSource) -> Option<resume::ResumePlan> {
         if source.head.owner != ctx.node_id || ctx.is_shutting_down() {
-            return Ok(None);
+            return None;
         }
         let applied = source
             .prefix
             .borrow()
             .as_ref()
             .map_or(LogPosition(0), |prefix| prefix.applied);
-        let Some(resumed) = resume::find(ctx, &source.head, applied).await else {
-            return Ok(None);
-        };
-        if ctx.is_shutting_down() {
-            return Ok(None);
-        }
-        Self::open(ctx, &source.head, resumed).map(Some)
+        let resumed = resume::find(ctx, &source.head, applied).await?;
+        (!ctx.is_shutting_down()).then_some(resumed)
     }
 
     fn open(

@@ -5,11 +5,12 @@
 //! or archive takeover reconstructs both the memtable and the durable idempotency table.
 
 mod cursor;
+mod decode;
 
 use self::cursor::Cursor;
+use self::decode::BorrowedMutation;
 use bytes::{BufMut, Bytes, BytesMut};
 use strata_keys::codec::MAX_ENCODED_KEY_BYTES;
-use strata_substrate::{Epoch, LogPosition};
 
 use super::error::DocError;
 use super::types::{
@@ -109,6 +110,20 @@ impl DocLogRecord {
         Ok(header.updated_at_micros >= cutoff && header.idempotency_key == Some(key))
     }
 
+    /// Validates the whole covered record, retaining mutation bytes only for idempotent responses.
+    pub(super) fn decode_covered(bytes: &[u8]) -> Result<(i64, Option<Self>), DocError> {
+        let (header, mut cursor, count) = RecordHeader::start_record(bytes)?;
+        let timestamp = header.updated_at_micros;
+        if header.idempotency_key.is_some() {
+            return Ok((timestamp, Some(Self::decode_body(header, cursor, count)?)));
+        }
+        for _ in 0..count {
+            BorrowedMutation::decode(&mut cursor)?;
+        }
+        cursor.finish()?;
+        Ok((timestamp, None))
+    }
+
     /// Computes the exact binary encoded byte length of this [`DocLogRecord`] while validating
     /// field bounds, without allocating any serialization buffer.
     pub(crate) fn encoded_len(&self) -> Result<usize, DocError> {
@@ -170,35 +185,26 @@ impl DocLogRecord {
 
     /// Decodes and validates a [`DocLogRecord`] from binary bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, DocError> {
-        if bytes.len() > MAX_DOC_LOG_RECORD_BYTES {
-            return Err(DocError::Codec(format!(
-                "doc log record ({} bytes) exceeds limit {MAX_DOC_LOG_RECORD_BYTES}",
-                bytes.len()
-            )));
-        }
-        let mut cursor = Cursor::new(bytes);
+        let (header, cursor, count) = RecordHeader::start_record(bytes)?;
+        Self::decode_body(header, cursor, count)
+    }
+
+    fn decode_body(
+        header: RecordHeader<'_>,
+        mut cursor: Cursor<'_>,
+        count: usize,
+    ) -> Result<Self, DocError> {
         let RecordHeader {
             kind,
             updated_at_micros,
             request_fingerprint,
             idempotency_key,
-        } = RecordHeader::decode(&mut cursor)?;
-        let count = usize::from(cursor.read_u16()?);
-        if count == 0 || count > MAX_BATCH_OPS {
-            return Err(DocError::Codec(format!(
-                "doc log record mutation count {count} out of bounds 1..={MAX_BATCH_OPS}"
-            )));
-        }
+        } = header;
         let mut mutations = Vec::with_capacity(count);
         for _ in 0..count {
-            mutations.push(decode_mutation(&mut cursor)?);
+            mutations.push(BorrowedMutation::decode(&mut cursor)?.into_owned());
         }
-        if !cursor.is_empty() {
-            return Err(DocError::Codec(format!(
-                "trailing {} bytes in doc log record",
-                cursor.remaining()
-            )));
-        }
+        cursor.finish()?;
         Ok(Self {
             kind,
             updated_at_micros,
@@ -209,6 +215,7 @@ impl DocLogRecord {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RecordHeader<'a> {
     kind: DocRecordKind,
     updated_at_micros: i64,
@@ -217,6 +224,24 @@ struct RecordHeader<'a> {
 }
 
 impl<'a> RecordHeader<'a> {
+    fn start_record(bytes: &'a [u8]) -> Result<(Self, Cursor<'a>, usize), DocError> {
+        if bytes.len() > MAX_DOC_LOG_RECORD_BYTES {
+            return Err(DocError::Codec(format!(
+                "doc log record ({} bytes) exceeds limit {MAX_DOC_LOG_RECORD_BYTES}",
+                bytes.len()
+            )));
+        }
+        let mut cursor = Cursor::new(bytes);
+        let header = Self::decode(&mut cursor)?;
+        let count = usize::from(cursor.read_u16()?);
+        if count == 0 || count > MAX_BATCH_OPS {
+            return Err(DocError::Codec(format!(
+                "doc log record mutation count {count} out of bounds 1..={MAX_BATCH_OPS}"
+            )));
+        }
+        Ok((header, cursor, count))
+    }
+
     fn decode(cursor: &mut Cursor<'a>) -> Result<Self, DocError> {
         let version = cursor.read_u8()?;
         if version != RECORD_VERSION {
@@ -344,52 +369,6 @@ fn encode_mutation(buf: &mut BytesMut, m: &CommittedMutation) -> Result<(), DocE
     Ok(())
 }
 
-fn decode_mutation(cursor: &mut Cursor<'_>) -> Result<CommittedMutation, DocError> {
-    match cursor.read_u8()? {
-        MUTATION_PUT => {
-            let key = decode_key_bytes(cursor)?;
-            let new_json = decode_doc_bytes(cursor)?;
-            let has_prev = cursor.read_u8()?;
-            let previous = match has_prev {
-                0 => None,
-                1 => Some(decode_prev_snapshot(cursor)?),
-                other => {
-                    return Err(DocError::Codec(format!(
-                        "invalid has_prev flag 0x{other:02x}"
-                    )));
-                }
-            };
-            Ok(CommittedMutation::Put {
-                key,
-                new_json,
-                previous,
-            })
-        }
-        MUTATION_PATCH => {
-            let key = decode_key_bytes(cursor)?;
-            let new_json = decode_doc_bytes(cursor)?;
-            let previous = decode_prev_snapshot(cursor)?;
-            Ok(CommittedMutation::Patch {
-                key,
-                new_json,
-                previous,
-            })
-        }
-        MUTATION_DELETE => {
-            let key = decode_key_bytes(cursor)?;
-            let previous = decode_prev_snapshot(cursor)?;
-            Ok(CommittedMutation::Delete { key, previous })
-        }
-        MUTATION_NOOP_DELETE => {
-            let key = decode_key_bytes(cursor)?;
-            Ok(CommittedMutation::NoopDelete { key })
-        }
-        other => Err(DocError::Codec(format!(
-            "unknown committed mutation tag 0x{other:02x}"
-        ))),
-    }
-}
-
 fn encode_key_bytes(buf: &mut BytesMut, key: &[u8]) -> Result<(), DocError> {
     if key.is_empty() || key.len() > MAX_ENCODED_KEY_BYTES {
         return Err(DocError::Codec(format!(
@@ -402,16 +381,6 @@ fn encode_key_bytes(buf: &mut BytesMut, key: &[u8]) -> Result<(), DocError> {
     );
     buf.put_slice(key);
     Ok(())
-}
-
-fn decode_key_bytes(cursor: &mut Cursor<'_>) -> Result<Bytes, DocError> {
-    let len = usize::from(cursor.read_u16()?);
-    if len == 0 || len > MAX_ENCODED_KEY_BYTES {
-        return Err(DocError::Codec(format!(
-            "decoded key length {len} out of bounds 1..={MAX_ENCODED_KEY_BYTES}"
-        )));
-    }
-    Ok(Bytes::copy_from_slice(cursor.read_slice(len)?))
 }
 
 fn encode_doc_bytes(buf: &mut BytesMut, doc: &[u8]) -> Result<(), DocError> {
@@ -429,41 +398,10 @@ fn encode_doc_bytes(buf: &mut BytesMut, doc: &[u8]) -> Result<(), DocError> {
     Ok(())
 }
 
-fn decode_doc_bytes(cursor: &mut Cursor<'_>) -> Result<Bytes, DocError> {
-    let len = usize::try_from(cursor.read_u32()?)
-        .map_err(|_| DocError::Codec("document length overflow".to_owned()))?;
-    if len == 0 || len > MAX_DOCUMENT_BYTES {
-        return Err(DocError::Codec(format!(
-            "decoded document length {len} out of bounds 1..={MAX_DOCUMENT_BYTES}"
-        )));
-    }
-    Ok(Bytes::copy_from_slice(cursor.read_slice(len)?))
-}
-
 fn encode_prev_snapshot(buf: &mut BytesMut, prev: &PreviousDocSnapshot) -> Result<(), DocError> {
     encode_doc_bytes(buf, &prev.json)?;
     buf.put_u64(prev.version.epoch.0);
     buf.put_u64(prev.version.position.0);
     buf.put_i64(prev.updated_at_micros);
     Ok(())
-}
-
-fn decode_prev_snapshot(cursor: &mut Cursor<'_>) -> Result<PreviousDocSnapshot, DocError> {
-    let json = decode_doc_bytes(cursor)?;
-    let epoch = cursor.read_u64()?;
-    let position = cursor.read_u64()?;
-    if epoch == 0 || position == 0 {
-        return Err(DocError::Codec(
-            "previous document version epoch and position must both be >= 1".to_owned(),
-        ));
-    }
-    let updated_at_micros = cursor.read_i64()?;
-    Ok(PreviousDocSnapshot {
-        json,
-        version: DocumentVersion {
-            epoch: Epoch(epoch),
-            position: LogPosition(position),
-        },
-        updated_at_micros,
-    })
 }

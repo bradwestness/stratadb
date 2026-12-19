@@ -1,22 +1,37 @@
 //! Activates a local owner and coordinates startup with archive recovery.
 
-use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, sync::Arc};
 
 use anyhow::{Context, Result};
+use strata_node::TierProfile;
 use strata_node::coord::{CoordError, PartitionHead, load_head};
-use strata_node::doc::{DocStoreConfig, PartitionDocumentStore};
+use strata_node::doc::{DocError, DocStoreConfig, PartitionDocumentStore};
 use strata_node::repl::{PartitionOwner, ReplError};
+use strata_node::sst::{SstStoreError, manifest::ManifestError};
 use strata_substrate::{Env, StoreError, VersionToken};
 use tokio::task::JoinHandle;
 
-use crate::archive_runtime::{self, BootstrapArchive};
+use crate::archive_runtime::{self, BootstrapArchive, PreparedOwnerArchive};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::{self, TakeoverPolicy};
 
 const HEAD_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 type HeadRecord = (PartitionHead, VersionToken);
+
+fn owner_head(owner: &PartitionOwner) -> HeadRecord {
+    (owner.head().clone(), owner.head_token().clone())
+}
+
+#[derive(Debug)]
+struct InstallFence(HeadRecord);
+
+impl fmt::Display for InstallFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("owner fenced during document store installation")
+    }
+}
 
 pub(super) enum Startup {
     Ready,
@@ -71,22 +86,48 @@ pub(crate) async fn install_activated_store(
         owner = owner.with_shared_a5_archive(queue);
         Box::pin(owner.recover_and_activate(ctx.env.as_ref()))
             .await
-            .context("publish shared A5 cutover before installing recovered owner")?;
+            .context("publish shared A5 cutover before installing recovered owner")
+            .map_err(|err| with_install_fence(err, || owner_head(&owner)))?;
     }
     let doc_cfg = DocStoreConfig {
         group_depth,
         ..DocStoreConfig::default()
     };
-    let store = PartitionDocumentStore::open_recovered(owner, doc_cfg)
+    let attempted = owner_head(&owner);
+    recover_and_publish_store(ctx, owner, doc_cfg, archive)
         .await
-        .context("replay activated owner partition document store")?;
-    let (store, source) = Box::pin(archive_runtime::source_for_owner(ctx, store, archive)).await?;
-    if ctx.require_degraded_archive {
-        ctx.archive_durability
-            .record_recovered_a5(store.owner().head(), store.last_mutation_position());
+        .map_err(|err| with_install_fence(err, || attempted))
+}
+
+fn with_install_fence(err: anyhow::Error, attempted: impl FnOnce() -> HeadRecord) -> anyhow::Error {
+    if matches!(
+        err.downcast_ref::<DocError>(),
+        Some(DocError::Repl(ReplError::Fenced { .. }))
+    ) || matches!(
+        err.downcast_ref::<ReplError>(),
+        Some(ReplError::Fenced { .. })
+    ) {
+        err.context(InstallFence(attempted()))
+    } else {
+        err
     }
-    ctx.install_owner_store(store, source).await;
-    Ok(())
+}
+
+async fn recover_and_publish_store(
+    ctx: &ServerContext,
+    owner: PartitionOwner,
+    doc_cfg: DocStoreConfig,
+    archive: Option<&BootstrapArchive>,
+) -> Result<()> {
+    let store = match owner.head().tier_profile {
+        TierProfile::Full => {
+            PartitionDocumentStore::open_recovered_from_base(owner, ctx.env.as_ref(), doc_cfg).await
+        }
+        _ => PartitionDocumentStore::open_recovered(owner, doc_cfg).await,
+    }
+    .context("replay activated owner partition document store")?;
+    let prepared = Box::pin(PreparedOwnerArchive::prepare(ctx, &store, archive)).await;
+    ctx.install_recovered_store(store, prepared).await
 }
 
 pub(super) async fn activate_starting_owner(
@@ -129,17 +170,20 @@ enum Activation {
 }
 
 pub(super) struct PendingActivation {
-    owner: Box<PartitionOwner>,
+    owner: Option<Box<PartitionOwner>>,
     retry: StagedRetry,
 }
 
 enum StagedRetry {
     ReceiptTimeout,
     ReloadAfterStoreError(anyhow::Error),
-    Fenced(ReplError),
+    Fenced {
+        attempted: Box<HeadRecord>,
+        error: anyhow::Error,
+    },
 }
 
-fn staged_retry(err: ReplError) -> Result<StagedRetry, ReplError> {
+fn staged_retry(err: ReplError, owner: &PartitionOwner) -> Result<StagedRetry, ReplError> {
     match err {
         ReplError::StagedArchiveTimeout { .. } => Ok(StagedRetry::ReceiptTimeout),
         ReplError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
@@ -148,7 +192,10 @@ fn staged_retry(err: ReplError) -> Result<StagedRetry, ReplError> {
             | CoordError::AmbiguousWrite(_)
             | CoordError::EpochConflict { .. },
         ) => Ok(StagedRetry::ReloadAfterStoreError(err.into())),
-        ReplError::Fenced { .. } => Ok(StagedRetry::Fenced(err)),
+        ReplError::Fenced { .. } => Ok(StagedRetry::Fenced {
+            attempted: Box::new(owner_head(owner)),
+            error: err.into(),
+        }),
         err => Err(err),
     }
 }
@@ -160,13 +207,14 @@ async fn try_activate(
 ) -> Result<Activation> {
     match owner.recover_and_activate(ctx.env.as_ref()).await {
         Ok(_) => Ok(Activation::Complete),
-        Err(err) => activation_after_error(ctx, takeover, err).await,
+        Err(err) => activation_after_error(ctx, takeover, owner, err).await,
     }
 }
 
 async fn activation_after_error(
     ctx: &ServerContext,
     takeover: Option<&TakeoverPolicy>,
+    owner: &PartitionOwner,
     err: ReplError,
 ) -> Result<Activation> {
     let staged = ctx.bootstrap_archive.is_some();
@@ -195,7 +243,7 @@ async fn activation_after_error(
         }
     }
     if staged {
-        return staged_retry(err)
+        return staged_retry(err, owner)
             .map(Activation::Pending)
             .context("activate owner partition");
     }
@@ -210,15 +258,54 @@ async fn finish_activation(
 ) -> Result<Startup> {
     match activation {
         Activation::Complete => {
-            install_activated_store(ctx, *owner, group_depth, ctx.bootstrap_archive.as_ref())
-                .await?;
-            Ok(Startup::Ready)
+            match install_activated_store(ctx, *owner, group_depth, ctx.bootstrap_archive.as_ref())
+                .await
+            {
+                Ok(()) => Ok(Startup::Ready),
+                Err(err) => installation_after_error(ctx, err),
+            }
         }
         Activation::RecoverProtected => Ok(Startup::RecoverProtected),
-        Activation::Pending(retry) => {
-            Ok(Startup::WaitForArchive(PendingActivation { owner, retry }))
-        }
+        Activation::Pending(retry) => Ok(Startup::WaitForArchive(PendingActivation {
+            owner: Some(owner),
+            retry,
+        })),
     }
+}
+
+fn installation_after_error(ctx: &ServerContext, err: anyhow::Error) -> Result<Startup> {
+    if ctx.staged_a5.is_none() && ctx.bootstrap_archive.is_none() {
+        return Err(err);
+    }
+    let retry = if let Some(fence) = err.downcast_ref::<InstallFence>() {
+        StagedRetry::Fenced {
+            attempted: Box::new(fence.0.clone()),
+            error: err,
+        }
+    } else if owner_recovery_unavailable(&err) {
+        StagedRetry::ReloadAfterStoreError(err)
+    } else {
+        return Err(err);
+    };
+    // Reconstruct from the durable head. A ready owner skips activation checks.
+    Ok(Startup::WaitForArchive(PendingActivation {
+        owner: None,
+        retry,
+    }))
+}
+
+pub(crate) fn owner_recovery_unavailable(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<DocError>(),
+        Some(
+            DocError::BaseStore(
+                SstStoreError::Store(StoreError::Unavailable(_))
+                    | SstStoreError::Metadata(ManifestError::Store(StoreError::Unavailable(_)))
+            ) | DocError::Repl(ReplError::Coord(CoordError::Store(
+                StoreError::Unavailable(_)
+            )))
+        )
+    )
 }
 
 pub(super) fn spawn_partition_task(
@@ -268,13 +355,19 @@ pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, C
                 tokio::time::sleep(HEAD_RETRY_DELAY).await;
             }
             let (head, token) = reload_staged_head(ctx, &mut load).await?;
-            let state = if pending.owner.head_token() == &token && pending.owner.head() == &head {
-                // The durable local promise or an archive fence can supersede an unchanged head.
-                if let StagedRetry::Fenced(err) = pending.retry {
-                    return Err(err).context("activate owner partition");
-                }
-                let activation = try_activate(ctx, &mut pending.owner, takeover).await?;
-                finish_activation(ctx, pending.owner, group_depth, activation).await?
+            if let StagedRetry::Fenced { attempted, error } = pending.retry
+                && attempted.0 == head
+                && attempted.1 == token
+            {
+                // An unchanged head cannot override a local promise or an archive fence.
+                return Err(error).context("reload fenced owner partition");
+            }
+            let state = if let Some(mut owner) = pending.owner
+                && owner.head_token() == &token
+                && owner.head() == &head
+            {
+                let activation = try_activate(ctx, &mut owner, takeover).await?;
+                finish_activation(ctx, owner, group_depth, activation).await?
             } else {
                 activate_starting_owner(ctx, Some((head, token)), takeover, group_depth).await?
             };
@@ -308,3 +401,6 @@ async fn reload_staged_head<F: Future<Output = Result<HeadRecord, CoordError>>>(
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod recovery_tests;

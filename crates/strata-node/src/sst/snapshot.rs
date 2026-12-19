@@ -1,6 +1,8 @@
 //! Point lookups at one published immutable base-store prefix.
 
-use strata_substrate::{Env, LogPosition};
+use std::ops::ControlFlow;
+
+use strata_substrate::{Env, Epoch, LogPosition};
 
 use super::{
     SstRecord, SstStore, SstStoreError,
@@ -10,6 +12,7 @@ use super::{
 /// A pinned manifest for reading the folded prefix.
 pub struct BaseSnapshot<'a, E: Env> {
     tables: SstStore<'a, E>,
+    pointer_epoch: Option<Epoch>,
     manifest: Option<SstManifest>,
 }
 
@@ -17,11 +20,16 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
     /// Opens the currently published base without changing the pointer or writer epoch.
     pub async fn load(env: &'a E, scope: ManifestScope) -> Result<Self, SstStoreError> {
         let manifests = ManifestStore::new(env, scope.clone())?;
-        let manifest = manifests.load().await?.and_then(|state| state.manifest);
+        let pinned = manifests.load().await?;
         Ok(Self {
             tables: SstStore::new(env, scope),
-            manifest,
+            pointer_epoch: pinned.as_ref().map(|state| state.current.writer_epoch),
+            manifest: pinned.and_then(|state| state.manifest),
         })
+    }
+
+    pub(crate) const fn pointer_epoch(&self) -> Option<Epoch> {
+        self.pointer_epoch
     }
 
     /// Last committed log position represented by this base.
@@ -30,6 +38,51 @@ impl<'a, E: Env> BaseSnapshot<'a, E> {
         self.manifest
             .as_ref()
             .map_or(LogPosition(0), |manifest| manifest.applied_position)
+    }
+
+    pub(crate) fn manifest(&self) -> Option<&SstManifest> {
+        self.manifest.as_ref()
+    }
+
+    pub(crate) fn is_content_bound(&self) -> bool {
+        self.manifest.as_ref().is_some_and(|manifest| {
+            manifest.table_refs_verified
+                && manifest
+                    .levels
+                    .iter()
+                    .flatten()
+                    .all(|table| table.content_sha256.is_some())
+        })
+    }
+
+    /// Visits records in manifest order while holding at most one decoded block.
+    /// After the visitor stops, still opens and verifies all remaining tables.
+    pub(crate) async fn visit_records(
+        &self,
+        mut record: impl FnMut(SstRecord) -> ControlFlow<()>,
+    ) -> Result<(), SstStoreError> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(());
+        };
+        let mut visiting = true;
+        'tables: for table in manifest.levels.iter().flatten() {
+            let reader = self.tables.open(table).await?;
+            if !reader.fits_prefix(manifest.applied_position, manifest.writer_epoch) {
+                return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
+            }
+            if !visiting {
+                continue;
+            }
+            for block in 0..reader.block_count() {
+                for entry in reader.read_block(block)?.into_iter().flatten() {
+                    if record(entry).is_break() {
+                        visiting = false;
+                        continue 'tables;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the newest record for a full stored key, including a tombstone.

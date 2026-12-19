@@ -64,4 +64,6 @@ pub enum DocError {
     Repl(#[from] ReplError),
     #[error("document log codec error: {0}")]
     Codec(String),
+    #[error("document base recovery: {0}")]
+    BaseStore(#[from] crate::sst::SstStoreError),
 }
