@@ -51,16 +51,6 @@ impl PublishedPartitions {
     }
 }
 
-pub(super) fn state_point(state: &JournalState, position: LogPosition) -> Option<LogPoint> {
-    if position == state.base.position {
-        return Some(state.base);
-    }
-    state.entries.get(&position).map(|entry| LogPoint {
-        position,
-        epoch: entry.epoch,
-    })
-}
-
 pub(super) enum StageError {
     Independent(LogError),
     TentativeSequence(LogError),
@@ -235,7 +225,7 @@ impl<'a> PartitionTail<'a> {
             .or_else(|| {
                 self.confirmed_through
                     .filter(|&through| position <= through)
-                    .and_then(|_| state_point(self.confirmed, position))
+                    .and_then(|_| self.confirmed.point_at(position))
             })
     }
 }

@@ -1,13 +1,12 @@
 //! Rebuilds a partition view from verified records after its most recent reset.
 
-use strata_substrate::{LogError, LogPoint};
+use strata_substrate::{Epoch, LogError, LogPoint};
 
 use crate::journal::codec::JournalOp;
 use crate::journal::shared_format::ControlKind;
 use crate::journal::state::JournalState;
 
 use super::super::{NodeJournal, SegmentRecord};
-use super::state::state_point;
 
 pub(super) fn recover(
     journal: &mut NodeJournal,
@@ -85,11 +84,7 @@ fn replay(state: &mut JournalState, record: SegmentRecord) -> Result<(), LogErro
         SegmentRecord::Control(control) => match control.kind {
             ControlKind::Reset => JournalOp::Reset(control.point),
             ControlKind::Truncate => {
-                if state_point(state, control.point.position) != Some(control.point) {
-                    return Err(LogError::Corrupt(
-                        "shared journal truncate does not match its retained point".into(),
-                    ));
-                }
+                require_retained_point(state.point_at(control.point.position), control.point)?;
                 JournalOp::Append {
                     truncate_after: Some(control.point.position),
                     entries: Vec::new(),
@@ -98,13 +93,7 @@ fn replay(state: &mut JournalState, record: SegmentRecord) -> Result<(), LogErro
         },
         SegmentRecord::Checkpoint(record) => JournalOp::RecoveryCheckpoint(record.checkpoint),
         SegmentRecord::Entry(entry) => {
-            if state_point(state, state.last_position)
-                .is_none_or(|point| point.epoch != entry.prev_epoch)
-            {
-                return Err(LogError::Corrupt(
-                    "shared journal entry predecessor epoch does not match".into(),
-                ));
-            }
+            require_predecessor(state.point_at(state.last_position), entry.prev_epoch)?;
             JournalOp::Append {
                 truncate_after: None,
                 entries: vec![entry.entry],
@@ -114,6 +103,30 @@ fn replay(state: &mut JournalState, record: SegmentRecord) -> Result<(), LogErro
     state
         .apply_op(&op)
         .map_err(|error| LogError::Corrupt(error.to_string()))?;
+    Ok(())
+}
+
+pub(in crate::journal::shared_segment) fn require_predecessor(
+    point: Option<LogPoint>,
+    prev_epoch: Epoch,
+) -> Result<(), LogError> {
+    if point.is_none_or(|point| point.epoch != prev_epoch) {
+        return Err(LogError::Corrupt(
+            "shared journal entry predecessor epoch does not match".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::journal::shared_segment) fn require_retained_point(
+    point: Option<LogPoint>,
+    retained: LogPoint,
+) -> Result<(), LogError> {
+    if point != Some(retained) {
+        return Err(LogError::Corrupt(
+            "shared journal truncate does not match its retained point".into(),
+        ));
+    }
     Ok(())
 }
 

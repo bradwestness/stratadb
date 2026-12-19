@@ -14,6 +14,7 @@ mod provision;
 mod record;
 mod rotation;
 mod staging;
+mod trim;
 mod writer;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -25,7 +26,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use strata_substrate::LogError;
+use strata_substrate::{LogError, LogPoint, LogPosition};
 
 use super::segment_io::sync_dir;
 use super::shared_format::{JournalExtent, SegmentIndex};
@@ -142,6 +143,75 @@ impl SealedSegment {
         }
         Ok(())
     }
+
+    fn visit_records(
+        &self,
+        mut visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.visit_records_with_offsets(|_, record| visit(record))
+    }
+
+    fn visit_records_with_offsets(
+        &self,
+        mut visit: impl FnMut(u64, SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        for (extent, digest) in self.index.checked_extents()? {
+            visit_extent_with_offsets(&self.file, extent, digest, &mut visit)?;
+        }
+        Ok(())
+    }
+
+    fn entry_point_before(
+        &self,
+        partition_id: u64,
+        position: LogPosition,
+        before: u64,
+    ) -> Result<Option<LogPoint>, LogError> {
+        // The outer scanner's BufReader may have read ahead. Save its underlying
+        // file cursor so it can resume after this lookup without losing those bytes.
+        let mut file = &self.file;
+        let resume = file.stream_position().map_err(|err| segment_io(&err))?;
+        let point = self.find_entry_point(partition_id, position, before);
+        let restored = file.seek(SeekFrom::Start(resume));
+        let point = point?;
+        restored.map_err(|err| segment_io(&err))?;
+        Ok(point)
+    }
+
+    fn find_entry_point(
+        &self,
+        partition_id: u64,
+        position: LogPosition,
+        before: u64,
+    ) -> Result<Option<LogPoint>, LogError> {
+        for extent in self.index.extents().iter().rev() {
+            if extent.byte_offset >= before
+                || extent.partition_id != partition_id
+                || !(extent.min_position..=extent.max_position).contains(&position)
+            {
+                continue;
+            }
+            // The outer scan verifies complete extents and their digests.
+            let byte_len = extent.byte_len.min(before - extent.byte_offset);
+            let mut source = extent_source(&self.file, extent.byte_offset, byte_len)?;
+            let mut point = None;
+            visit_extent_records(&mut source, extent, byte_len, &mut |_, record| {
+                if let SegmentRecord::Entry(entry) = record
+                    && entry.entry.position == position
+                {
+                    point = Some(LogPoint {
+                        position,
+                        epoch: entry.entry.epoch,
+                    });
+                }
+                Ok(())
+            })?;
+            if point.is_some() {
+                return Ok(point);
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn visit_extent(
@@ -150,31 +220,31 @@ fn visit_extent(
     digest: &[u8; 32],
     visit: &mut impl FnMut(SegmentRecord) -> Result<(), LogError>,
 ) -> Result<(), LogError> {
-    file.seek(SeekFrom::Start(extent.byte_offset))
-        .map_err(|err| LogError::Io(format!("seek shared segment extent: {err}")))?;
+    visit_extent_with_offsets(file, extent, digest, &mut |_, record| visit(record))
+}
+
+fn visit_extent_with_offsets(
+    file: &File,
+    extent: &JournalExtent,
+    digest: &[u8; 32],
+    visit: &mut impl FnMut(u64, SegmentRecord) -> Result<(), LogError>,
+) -> Result<(), LogError> {
     let mut records = ExtentReader {
-        source: BufReader::new(file.take(extent.byte_len)),
+        source: extent_source(file, extent.byte_offset, extent.byte_len)?,
         digest: Sha256::new(),
     };
-    let mut remaining = extent.byte_len;
     let mut min = extent.max_position;
     let mut max = extent.min_position;
-    while remaining > 0 {
-        let (record, consumed) = SegmentRecord::read(&mut records, remaining)?;
-        let position = record.position();
-        if record.partition_id() != extent.partition_id
-            || position < extent.min_position
-            || position > extent.max_position
-        {
-            return Err(LogError::Corrupt(
-                "record does not match its STJX extent".into(),
-            ));
-        }
-        min = min.min(position);
-        max = max.max(position);
-        visit(record)?;
-        remaining -= consumed;
-    }
+    visit_extent_records(
+        &mut records,
+        extent,
+        extent.byte_len,
+        &mut |offset, record| {
+            min = min.min(record.position());
+            max = max.max(record.position());
+            visit(offset, record)
+        },
+    )?;
     if min != extent.min_position || max != extent.max_position {
         return Err(LogError::Corrupt(
             "STJX extent position bounds are not exact".into(),
@@ -183,6 +253,38 @@ fn visit_extent(
     let actual: [u8; 32] = records.digest.finalize().into();
     if &actual != digest {
         return Err(LogError::Corrupt("STJX extent digest mismatch".into()));
+    }
+    Ok(())
+}
+
+fn extent_source(
+    mut file: &File,
+    offset: u64,
+    byte_len: u64,
+) -> Result<BufReader<io::Take<&File>>, LogError> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| LogError::Io(format!("seek shared segment extent: {err}")))?;
+    Ok(BufReader::new(file.take(byte_len)))
+}
+
+fn visit_extent_records(
+    source: &mut impl Read,
+    extent: &JournalExtent,
+    byte_len: u64,
+    visit: &mut impl FnMut(u64, SegmentRecord) -> Result<(), LogError>,
+) -> Result<(), LogError> {
+    let mut remaining = byte_len;
+    while remaining > 0 {
+        let (record, consumed) = SegmentRecord::read(source, remaining)?;
+        if record.partition_id() != extent.partition_id
+            || !(extent.min_position..=extent.max_position).contains(&record.position())
+        {
+            return Err(LogError::Corrupt(
+                "record does not match its STJX extent".into(),
+            ));
+        }
+        visit(extent.byte_offset + (byte_len - remaining), record)?;
+        remaining -= consumed;
     }
     Ok(())
 }

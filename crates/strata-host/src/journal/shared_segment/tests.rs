@@ -449,3 +449,29 @@ fn overwrite_sealed(path: &Path, bytes: impl AsRef<[u8]>) {
     writer.set_len(0).unwrap();
     writer.write_all(bytes.as_ref()).unwrap();
 }
+
+#[test]
+fn entry_lookup_reads_only_through_the_requested_prefix() {
+    let dir = TempDir::new().unwrap();
+    let first = barrier(7, 1);
+    let before = HEADER_BYTES as u64 + first.encode().unwrap().len() as u64;
+    write_sealed_segment(dir.path(), FIRST, [first, barrier(7, 2)], LIMIT).unwrap();
+    let sealed = SealedSegment::open(dir.path(), FIRST).unwrap();
+    let mut writer = open_for_corruption(&segment_path(dir.path(), FIRST));
+    writer.seek(SeekFrom::Start(before)).unwrap();
+    writer.write_all(b"BAD!").unwrap();
+
+    assert_eq!(
+        sealed
+            .entry_point_before(7, LogPosition(1), before)
+            .unwrap(),
+        Some(LogPoint {
+            position: LogPosition(1),
+            epoch: Epoch(1)
+        })
+    );
+    assert!(matches!(
+        sealed.visit_records(|_| Ok(())),
+        Err(LogError::Corrupt(message)) if message.contains("record magic")
+    ));
+}

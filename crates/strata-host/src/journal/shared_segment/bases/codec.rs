@@ -6,15 +6,14 @@ use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, LogRecoveryCheckp
 
 use crate::journal::crc32c::crc32c;
 
-use super::{CoveredBases, JournalBase, JournalBases};
+use super::{CoveredBases, JournalBase, JournalBases, MAX_BASE_PARTITIONS};
 
 const MAGIC: &[u8; 8] = b"STNJBAS1";
 const HEADER_BYTES: usize = 32;
 const ROW_BYTES: usize = 80;
 const CHECKSUM_BYTES: usize = 4;
 const MIN_BYTES: usize = HEADER_BYTES + CHECKSUM_BYTES;
-pub(super) const MAX_PARTITIONS: usize = 65_536;
-const MAX_BYTES: usize = MIN_BYTES + MAX_PARTITIONS * ROW_BYTES;
+const MAX_BYTES: usize = MIN_BYTES + MAX_BASE_PARTITIONS * ROW_BYTES;
 
 pub(super) fn file_len(bytes: u64) -> Result<usize, LogError> {
     usize::try_from(bytes)

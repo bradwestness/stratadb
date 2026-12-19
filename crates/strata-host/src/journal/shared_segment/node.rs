@@ -1,12 +1,13 @@
 //! Node-wide ownership and sequencing for the shared journal.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 
-use strata_substrate::{LogError, ReplicaMeta};
+use strata_substrate::{LogError, LogPoint, ReplicaMeta};
 
 use crate::journal::segment_io::sync_dir;
 use crate::journal::segment_names::active_name;
@@ -19,6 +20,7 @@ use super::promises::{PromiseDirectory, PromiseStore};
 use super::provision::Ancestry;
 use super::rotation::{require_no_split, seal_locked};
 use super::staging::Staging;
+use super::trim::plan_oldest;
 use super::{ActiveSegment, SealedSegment, SegmentRecord};
 
 /// Owns the shared journal directory and orders durable batches across partitions.
@@ -169,6 +171,43 @@ impl NodeJournal {
     pub fn load_bases(&self) -> Result<Option<&JournalBases>, LogError> {
         self.check_writable()?;
         Ok(self.bases.load(&self.journal)?.map(|bases| &bases.table))
+    }
+
+    /// Plans the replay bases for the oldest sealed segment.
+    ///
+    /// The caller supplies an authoritative point per partition below which
+    /// records are archived, folded, and beyond the idempotency window. Every
+    /// partition in the segment needs such a point and a durable promise.
+    /// A blocked oldest segment returns `None`, including when replay depends
+    /// on a reset in the surviving suffix. Exhausting the bounded replay
+    /// workspace returns [`LogError::Io`]. Confirmed corruption takes priority
+    /// over workspace exhaustion. Reclamation also requires checking that the
+    /// surviving suffix can replay from the proposed bases.
+    pub fn plan_oldest_trim(
+        &self,
+        frontiers: &BTreeMap<u64, LogPoint>,
+    ) -> Result<Option<JournalBases>, LogError> {
+        self.check_writable()?;
+        let Some(&sequence) = self.sealed.first() else {
+            return Ok(None);
+        };
+        self.journal.verify_path()?;
+        let segment = SealedSegment::open(self.journal.path(), sequence)?;
+        let plan = plan_oldest(
+            sequence,
+            &segment,
+            frontiers,
+            |partition| self.load_replica_meta(partition),
+            |visit| {
+                for &sequence in &self.sealed[1..] {
+                    SealedSegment::open(self.journal.path(), sequence)?
+                        .visit_records(&mut *visit)?;
+                }
+                self.current()?.segment.visit_records_read_only(visit)
+            },
+        )?;
+        self.journal.verify_path()?;
+        Ok(plan)
     }
 
     /// Atomically records the partition bases for a sealed prefix.

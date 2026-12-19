@@ -50,6 +50,17 @@ impl SharedJournalState {
 }
 
 impl JournalState {
+    #[cfg(feature = "shared-journal")]
+    pub(crate) fn point_at(&self, position: LogPosition) -> Option<LogPoint> {
+        if position == self.base.position {
+            return Some(self.base);
+        }
+        self.entries.get(&position).map(|entry| LogPoint {
+            position,
+            epoch: entry.epoch,
+        })
+    }
+
     /// Initializes state from a snapshot segment header.
     #[must_use]
     pub(crate) fn from_header(header: &SegmentHeader) -> Self {
@@ -92,7 +103,13 @@ impl JournalState {
                 let mut mutated = false;
                 if let Some(after) = truncate_after {
                     let prev_len = self.entries.len();
-                    self.entries.retain(|pos, _| *pos <= *after);
+                    while self
+                        .entries
+                        .last_key_value()
+                        .is_some_and(|(pos, _)| pos > after)
+                    {
+                        self.entries.pop_last();
+                    }
                     if self.entries.len() != prev_len || self.last_position != effective_last {
                         self.last_position = effective_last;
                         mutated = true;
@@ -362,6 +379,40 @@ mod tests {
         ));
         assert_eq!(state.entries.len(), 2);
         assert_eq!(state.last_position, LogPosition(2));
+    }
+
+    #[test]
+    fn repeatedly_replaces_the_tip_without_discarding_the_prefix() {
+        const KEEP: u64 = 4096;
+        let mut state = JournalState::default();
+        state
+            .apply_op(&JournalOp::Append {
+                truncate_after: None,
+                entries: (1..=KEEP + 1).map(|pos| entry(pos, 1)).collect(),
+            })
+            .unwrap();
+        for epoch in 2..=1025 {
+            assert!(
+                state
+                    .apply_op(&JournalOp::Append {
+                        truncate_after: Some(LogPosition(KEEP)),
+                        entries: vec![entry(KEEP + 1, epoch)],
+                    })
+                    .unwrap()
+            );
+        }
+        assert!(
+            state
+                .entries
+                .range(..=LogPosition(KEEP))
+                .map(|(_, entry)| entry.clone())
+                .eq((1..=KEEP).map(|pos| entry(pos, 1)))
+        );
+        assert_eq!(state.entries.len(), usize::try_from(KEEP + 1).unwrap());
+        assert_eq!(
+            state.read(LogPosition(KEEP + 1), 1),
+            [entry(KEEP + 1, 1025)]
+        );
     }
 
     #[test]
