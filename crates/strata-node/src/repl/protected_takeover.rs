@@ -428,16 +428,18 @@ where
         guard: &mut StormGuard,
     ) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
         let snapshot = self.request.snapshot;
+        let local = &self.request.local_replica;
         let result = async {
-            let checkpoint =
-                recovery_anchor::select(log, &self.request.local_replica, snapshot).await?;
+            let checkpoint = recovery_anchor::select(log, local, snapshot).await?;
             if let Some(selected) = checkpoint.as_ref() {
-                recovery_anchor::verify_durable(log, snapshot.head(), Some(selected)).await?;
+                recovery_anchor::verify_durable(log, local, snapshot.head(), Some(selected))
+                    .await?;
                 if let Some(pinned) = snapshot.head().sealed_recovery_anchor.as_deref()
                     && pinned.point.position <= selected.point.position
                     && pinned != selected
                 {
-                    recovery_anchor::verify_durable(log, snapshot.head(), Some(pinned)).await?;
+                    recovery_anchor::verify_durable(log, local, snapshot.head(), Some(pinned))
+                        .await?;
                 }
             }
             snapshot.verify_current().await?;

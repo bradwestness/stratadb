@@ -66,7 +66,7 @@ impl VerifiedPrefix {
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         self.readiness().fence(log, local, target).await?;
-        recovery_anchor::verify_durable(log, head, anchor).await?;
+        recovery_anchor::verify_durable(log, local, head, anchor).await?;
         recovery_anchor::verify_pinned(log, head, anchor, self.through, &self.entries).await
     }
 }

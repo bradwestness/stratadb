@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use strata_node::coord::head::SealedRecoveryAnchor;
 use strata_node::coord::{HeadCasOutcome, cas_update_head, load_head_for_readback};
 use strata_node::doc::ReclaimedJournalStartup;
 
@@ -9,8 +10,142 @@ use super::*;
 async fn sealed_recovery_digest_survives_live_reclaim_and_reopen() {
     let fixture = Fixture::legacy_a5().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture.write_journal(dir.path()).await;
-    let (env, owner) = fixture.open_trimmed(dir.path()).await;
+    assert!(fixture.context.sealed_recovery_anchor().is_none());
+    let (head, checkpoint) = reclaim_with_sealed_checkpoint(&fixture, dir.path()).await;
+
+    let reopened = fixture.open_trimmed_log(dir.path()).await;
+    let replica = ReplicaState::open(PARTITION, &reopened.log).await.unwrap();
+    assert_eq!(replica.replay_base().await, fixture.cut);
+    let proof = ReclaimedJournalStartup::prepare_for_node(&reopened, &replica, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.sealed_recovery_anchor(), Some(checkpoint.clone()));
+    assert!(
+        replica
+            .verified_reclaimed_checkpoint(&reopened.log, &head, fixture.cut)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (installed, _) = proof.install(&reopened, &replica).await.unwrap();
+    assert_eq!(installed, head);
+    assert!(replica.commit_index().await >= fixture.expiration.position);
+    assert_eq!(
+        replica
+            .verified_reclaimed_checkpoint(&reopened.log, &head, fixture.cut)
+            .await
+            .unwrap(),
+        Some(checkpoint)
+    );
+    assert!(
+        replica
+            .verified_reclaimed_checkpoint(&reopened.log, &head, fixture.expiration)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut different_generation = head.clone();
+    different_generation.generation += 1;
+    let mut different_partition = head.clone();
+    different_partition.partition_id = "another-partition".into();
+    for scope in [&different_generation, &different_partition] {
+        assert!(
+            replica
+                .verified_reclaimed_checkpoint(&reopened.log, scope, fixture.cut)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let original_anchor = journal_anchor(&reopened.log);
+    drop(reopened);
+    let new_attachment = fixture.open_trimmed_log(dir.path()).await;
+    let new_anchor = journal_anchor(&new_attachment.log);
+    assert_eq!(new_anchor.base, original_anchor.base);
+    assert_eq!(new_anchor.reset_count, original_anchor.reset_count);
+    assert!(matches!(
+        replica
+            .verified_reclaimed_checkpoint(&new_attachment.log, &head, fixture.cut)
+            .await,
+        Err(ReplError::ReplayAnchorChanged)
+    ));
+
+    let new_replica = ReplicaState::open(PARTITION, &new_attachment.log)
+        .await
+        .unwrap();
+    let new_proof = ReclaimedJournalStartup::prepare_for_node(&new_attachment, &new_replica, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        new_proof.install(&new_attachment, &replica).await,
+        Err(DocError::Repl(ReplError::ReplayAnchorChanged))
+    ));
+}
+
+#[tokio::test]
+async fn sealed_startup_rejects_a_replacement_missing_the_published_barrier() {
+    let fixture = Fixture::new(Duration::from_secs(301), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (head, checkpoint) = reclaim_with_sealed_checkpoint(&fixture, dir.path()).await;
+    let original = fixture.open_trimmed_log(dir.path()).await;
+    let replica = ReplicaState::open(PARTITION, &original.log).await.unwrap();
+    let barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+    assert!(barrier > fixture.expiration.position);
+    assert_eq!(replica.last_point().await.position, barrier);
+    let proof = ReclaimedJournalStartup::prepare(&original, &replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.sealed_recovery_anchor(), Some(checkpoint));
+    let original_anchor = journal_anchor(&original.log);
+    let original_meta = original.log.load_meta().await.unwrap();
+    drop(original);
+
+    let replacement = fixture.open_trimmed_log(dir.path()).await;
+    replacement
+        .log
+        .append(Some(fixture.expiration.position), &[])
+        .await
+        .unwrap();
+    assert_eq!(replacement.log.read(barrier, 1).await.unwrap(), []);
+    let replacement_anchor = journal_anchor(&replacement.log);
+    assert_eq!(replacement_anchor.base, original_anchor.base);
+    assert_eq!(replacement_anchor.reset_count, original_anchor.reset_count);
+    assert_ne!(replacement_anchor.incarnation, original_anchor.incarnation);
+    assert_eq!(replacement.log.load_meta().await.unwrap(), original_meta);
+    assert!(matches!(
+        proof.install(&replacement, &replica).await,
+        Err(DocError::Repl(ReplError::ReplayAnchorChanged))
+    ));
+
+    let prepared = ReclaimedJournalStartup::prepare(&replacement, &replica).await;
+    assert!(matches!(
+        prepared,
+        Err(DocError::Repl(ReplError::ReplayAnchorChanged))
+    ));
+    assert!(matches!(
+        replica.resync(&replacement.log).await,
+        Err(ReplError::ReplayAnchorChanged)
+    ));
+    assert_eq!(replica.commit_index().await, LogPosition(0));
+    assert!(
+        replica
+            .verified_reclaimed_checkpoint(&replacement.log, &head, fixture.cut)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn reclaim_with_sealed_checkpoint(
+    fixture: &Fixture,
+    path: &Path,
+) -> (PartitionHead, SealedRecoveryAnchor) {
+    fixture.write_journal(path).await;
+    let (env, owner) = fixture.open_trimmed(path).await;
     let env = ScopedJournalEnv {
         env,
         partition: PARTITION,
@@ -37,7 +172,6 @@ async fn sealed_recovery_digest_survives_live_reclaim_and_reopen() {
         .unwrap();
     let checkpoint = context.sealed_recovery_anchor().unwrap();
     assert_eq!(checkpoint.point, fixture.cut);
-    assert!(fixture.context.sealed_recovery_anchor().is_none());
     plan.set_replay_context(0, fixture.cut, &context.encode())
         .unwrap();
     drop(owner);
@@ -48,14 +182,7 @@ async fn sealed_recovery_digest_survives_live_reclaim_and_reopen() {
     drop(trimmer);
     drop(env);
 
-    let reopened = fixture.open_trimmed_log(dir.path()).await;
-    let replica = ReplicaState::open(PARTITION, &reopened.log).await.unwrap();
-    assert_eq!(replica.replay_base().await, fixture.cut);
-    let proof = ReclaimedJournalStartup::prepare_for_node(&reopened, &replica, OWNER)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(proof.sealed_recovery_anchor(), Some(checkpoint));
+    (head, checkpoint)
 }
 
 #[tokio::test]

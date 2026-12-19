@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use strata_substrate::{
-    Clock, Env, Epoch, LogDevice, LogEntry, LogPoint, LogReplayAnchor, SharedPrimaryStore,
-    StoreError, VersionToken,
+    Clock, Env, Epoch, LogEntry, LogPoint, LogReplayAnchor, SharedPrimaryStore, StoreError,
+    VersionToken,
 };
 
 use crate::TierProfile;
@@ -17,7 +17,7 @@ use crate::coord::{
 };
 use crate::doc::DocError;
 use crate::object_io::MetadataIo;
-use crate::repl::{LogRecord, ReplError, ReplicaState};
+use crate::repl::{LogRecord, ReclaimedStartupCommit, ReplError, ReplicaState};
 use crate::sst::{
     BaseSnapshot, SstStoreError,
     manifest::{ManifestError, ManifestScope, ManifestSnapshot, ManifestStore},
@@ -50,7 +50,8 @@ impl ReclaimedJournalStartup {
     }
 
     /// Returns the digest captured before the cut reclaimed its journal entries.
-    /// A recovery caller rechecks the live journal anchor before using the digest.
+    /// Use [`ReplicaState::verified_reclaimed_checkpoint`] after installation to verify it against
+    /// the live journal.
     #[must_use]
     pub fn sealed_recovery_anchor(&self) -> Option<SealedRecoveryAnchor> {
         let context = self.anchor.base.context.as_deref()?;
@@ -89,7 +90,7 @@ impl ReclaimedJournalStartup {
         node_id: Option<&str>,
     ) -> Result<Option<Self>, DocError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        let Some(anchor) = startup_anchor(replica, log).await? else {
+        let Some(anchor) = replica.reclaimed_startup_anchor(log).await? else {
             return Ok(None);
         };
         let record = with_metadata_deadline(env, read_head(env, replica.partition_id())).await?;
@@ -107,7 +108,7 @@ impl ReclaimedJournalStartup {
         record: (PartitionHead, VersionToken),
     ) -> Result<Option<Self>, DocError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        let Some(anchor) = startup_anchor(replica, log).await? else {
+        let Some(anchor) = replica.reclaimed_startup_anchor(log).await? else {
             return Ok(None);
         };
         Self::prepare_with_anchor(env, replica, node_id, record, anchor)
@@ -161,10 +162,13 @@ impl ReclaimedJournalStartup {
         replica
             .install_reclaimed_startup_commit(
                 log,
-                &self.anchor,
-                self.head.epoch,
-                &self.expiration,
-                &self.witness,
+                ReclaimedStartupCommit {
+                    head: &self.head,
+                    anchor: &self.anchor,
+                    expiration: &self.expiration,
+                    witness: &self.witness,
+                    sealed_digest: self.sealed_recovery_anchor().map(|cut| cut.digest),
+                },
                 async {
                     confirm_head().await?;
                     // Refresh the observation after the first response has been delivered.
@@ -203,27 +207,6 @@ async fn startup_witness<E: SharedPrimaryStore>(
         }
         Err(error) => Err(error),
     }
-}
-
-async fn startup_anchor(
-    replica: &ReplicaState,
-    log: &impl LogDevice,
-) -> Result<Option<LogReplayAnchor>, ReplError> {
-    let local = replica.replay_base_with_context().await;
-    let anchor = log
-        .with_replay_anchor(std::convert::identity)?
-        .ok_or(ReplError::ReplayAnchorChanged)?;
-    if local.as_ref().is_none_or(|base| base.point.position.0 == 0)
-        && anchor
-            .as_ref()
-            .is_none_or(|anchor| anchor.base.point.position.0 == 0)
-    {
-        return Ok(None);
-    }
-    anchor
-        .filter(|anchor| Some(&anchor.base) == local.as_ref())
-        .map(Some)
-        .ok_or(ReplError::ReplayAnchorChanged)
 }
 
 fn startup_scope(head: &PartitionHead) -> Result<ManifestScope, DocError> {

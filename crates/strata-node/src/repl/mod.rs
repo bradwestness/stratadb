@@ -51,6 +51,7 @@ pub use reconfig::{
     ReconfigAction, ReconfigPolicy,
 };
 pub use regrow::select_learner_candidate;
+pub(crate) use replica::ReclaimedStartupCommit;
 pub(crate) use replica::archive_slice::ArchiveReadLimit;
 pub use replica::{ArchiveCommitProof, ReplicaState};
 pub use rpc::{

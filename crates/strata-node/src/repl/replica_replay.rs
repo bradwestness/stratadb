@@ -24,12 +24,19 @@ pub(super) async fn reconcile_replay_anchor(
     log: &impl LogDevice,
     replica: &mut ReplicaInner,
 ) -> Result<(), ReplError> {
-    let Some(anchor) = confirmed_anchor(log)? else {
+    let anchor = confirmed_anchor(log)?;
+    // A replacement attachment must open its own replica. It can share the cut
+    // and reset count while having a different retained suffix.
+    if replica.replay_incarnation.as_ref() != anchor.as_ref().map(|anchor| &anchor.incarnation) {
+        return Err(ReplError::ReplayAnchorChanged);
+    }
+    let Some(anchor) = anchor else {
         return Ok(());
     };
     if replica.matches_replay_anchor(&anchor) {
         return Ok(());
     }
+    replica.reclaimed_checkpoint = None;
     if replica.reset_count != anchor.reset_count {
         // A reset can reuse the point and epoch. None of the old suffix or
         // commit evidence speaks for the new history.

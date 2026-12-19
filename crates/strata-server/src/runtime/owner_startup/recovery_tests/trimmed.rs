@@ -24,8 +24,8 @@ use strata_node::doc::{
 use strata_node::repl::{LogRecord, PartitionOwner, ReplError, ReplicaState};
 use strata_substrate::memory::{ManualClock, MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
-    DurabilityClass, Env, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ObjectStore,
-    ReplicaMeta, SharedPrimaryStore, Transport, TransportError,
+    DurabilityClass, Env, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
+    LogReplayAnchor, ObjectStore, ReplicaMeta, SharedPrimaryStore, Transport, TransportError,
 };
 
 const PARTITION: &str = "p0";
@@ -209,6 +209,13 @@ impl LogDevice for InterruptedAppend<'_> {
 
     async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
         self.log.read(from, max).await
+    }
+
+    fn with_replay_anchor<T>(
+        &self,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> T,
+    ) -> Result<Option<T>, LogError> {
+        self.log.with_replay_anchor(inspect)
     }
 
     async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
