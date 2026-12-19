@@ -2121,6 +2121,7 @@ dependencies = [
  "rand 0.9.5",
  "rustix",
  "serde",
+ "serde_json",
  "strata-cloud",
  "strata-host",
  "strata-keys",

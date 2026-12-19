@@ -26,6 +26,7 @@ use crate::env::{ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
+mod fold_runtime;
 mod owner_startup;
 pub(crate) use owner_startup::install_activated_store;
 use owner_startup::{activate_starting_owner, spawn_partition_task};

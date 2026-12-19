@@ -4,7 +4,9 @@ use strata_substrate::{Env, LogPosition};
 
 use crate::sst::{
     PreparedTable, SstBuilder, SstError, SstRecord, SstStore,
-    manifest::{ManifestSnapshot, ManifestWriter, ReservedManifest, SstManifest, SstRef},
+    manifest::{
+        ManifestError, ManifestSnapshot, ManifestWriter, ReservedManifest, SstManifest, SstRef,
+    },
 };
 
 use super::{FoldBatch, FoldError};
@@ -13,7 +15,7 @@ pub(super) struct FoldAttempt {
     reserved: ReservedManifest,
     position: LogPosition,
     hlc: u64,
-    prior_levels: Vec<Vec<SstRef>>,
+    previous: Option<SstManifest>,
     tables: Vec<PreparedTable>,
     uploaded: usize,
 }
@@ -31,7 +33,7 @@ impl FoldAttempt {
             reserved,
             position,
             hlc,
-            prior_levels: previous.map_or_else(Vec::new, |manifest| manifest.levels),
+            previous,
             tables,
             uploaded: 0,
         })
@@ -44,7 +46,18 @@ impl FoldAttempt {
     ) -> Result<ManifestSnapshot, FoldError> {
         let reservation = writer.resume_fold(self.reserved.clone());
         let levels = self.levels();
-        reservation.preflight_fold(self.position, self.hlc, levels.clone())?;
+        reservation
+            .preflight_fold(self.position, self.hlc, levels.clone())
+            .map_err(|error| match error {
+                ManifestError::TooLarge(limit) => FoldError::ManifestPreflightTooLarge {
+                    base_version: self
+                        .previous
+                        .as_ref()
+                        .map_or(0, |base| base.manifest_version.get()),
+                    limit,
+                },
+                error => error.into(),
+            })?;
         if self.uploaded < self.tables.len() {
             reservation.verify_fold_upload().await?;
         }
@@ -57,8 +70,21 @@ impl FoldAttempt {
             .await?)
     }
 
+    pub(super) async fn superseded<E: Env>(
+        &self,
+        writer: &ManifestWriter<'_, '_, E>,
+    ) -> Result<bool, ManifestError> {
+        writer
+            .resume_fold(self.reserved.clone())
+            .superseded_for_fold()
+            .await
+    }
+
     fn levels(&self) -> Vec<Vec<SstRef>> {
-        let mut levels = self.prior_levels.clone();
+        let mut levels = self
+            .previous
+            .as_ref()
+            .map_or_else(Vec::new, |base| base.levels.clone());
         if self.tables.is_empty() {
             return levels;
         }

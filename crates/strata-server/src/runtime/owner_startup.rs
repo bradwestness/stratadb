@@ -247,7 +247,7 @@ pub(super) fn spawn_partition_task(
             protected_takeover::run_until_owner(&ctx, policy, group_depth).await?;
         }
         if !ctx.is_shutting_down() {
-            archive_runtime::run(&ctx).await?;
+            tokio::try_join!(archive_runtime::run(&ctx), super::fold_runtime::run(&ctx))?;
         }
         Ok(())
     })
