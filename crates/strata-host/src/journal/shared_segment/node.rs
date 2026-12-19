@@ -4,11 +4,12 @@ mod layout;
 mod reclaim;
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File, Metadata};
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use bytes::Bytes;
 use strata_substrate::{LogError, LogPoint, ReplicaMeta};
 
 use super::active::PrepareError;
@@ -16,13 +17,13 @@ use super::bases::{
     BaseStore, Coverage, CoveredBases, JournalBase, JournalBases, SaveBasesError,
     confirm_trim_marker,
 };
-use super::directory::LockedDirectory;
+use super::directory::{LockedDirectory, same_file_version};
 use super::identity::{PartitionIdentity, has_partition_binding, has_published_bindings};
 use super::promises::{PromiseDirectory, PromiseStore};
 use super::provision::Ancestry;
 use super::rotation::seal_locked;
 use super::trim::plan_oldest;
-use super::{ActiveSegment, SealedSegment, SegmentRecord};
+use super::{ActiveSegment, SealedSegment, SegmentRecord, segment_path};
 use crate::journal::segment_io::sync_dir;
 
 use layout::{recover_layout, successor};
@@ -39,6 +40,31 @@ pub struct NodeJournal {
     bases: BaseStore,
     promises: PromiseStore,
     max_record_bytes: u64,
+}
+
+/// A verified cut and its caller-provided replay metadata, tied to the open journal.
+pub struct JournalTrimPlan {
+    journal: Weak<LockedDirectory>,
+    segment: Metadata,
+    bases: JournalBases,
+}
+
+impl JournalTrimPlan {
+    /// Returns the planned replay points and any context carried from an older cut.
+    #[must_use]
+    pub const fn bases(&self) -> &JournalBases {
+        &self.bases
+    }
+
+    /// Associates 1 to 256 verified opaque bytes with the exact nonzero partition point.
+    pub fn set_replay_context(
+        &mut self,
+        partition: u64,
+        point: LogPoint,
+        context: &[u8],
+    ) -> Result<(), LogError> {
+        self.bases.set_replay_context(partition, point, context)
+    }
 }
 
 struct CurrentSegment {
@@ -198,6 +224,19 @@ impl NodeJournal {
             .and_then(|table| table.partitions().get(&partition_id).copied()))
     }
 
+    /// Loads opaque replay state with the exact base in the committed trim table.
+    /// Partition replay must disregard this state after any surviving reset.
+    pub fn load_trimmed_replay_context(
+        &self,
+        partition_id: u64,
+    ) -> Result<Option<(JournalBase, &Bytes)>, LogError> {
+        self.check_writable()?;
+        Ok(self.trimmed_bases()?.and_then(|table| {
+            let base = *table.partitions().get(&partition_id)?;
+            Some((base, table.replay_context(partition_id)?))
+        }))
+    }
+
     fn trimmed_bases(&self) -> Result<Option<&JournalBases>, LogError> {
         Ok(self
             .bases
@@ -220,12 +259,27 @@ impl NodeJournal {
         &self,
         frontiers: &BTreeMap<u64, LogPoint>,
     ) -> Result<Option<JournalBases>, LogError> {
+        Ok(self
+            .plan_oldest_trim_with_context(frontiers)?
+            .map(|plan| plan.bases))
+    }
+
+    /// Plans a cut for caller-verified replay context, using the same retention checks
+    /// as [`Self::plan_oldest_trim`]. The result is valid only for this open journal.
+    pub fn plan_oldest_trim_with_context(
+        &self,
+        frontiers: &BTreeMap<u64, LogPoint>,
+    ) -> Result<Option<JournalTrimPlan>, LogError> {
         self.check_writable()?;
         let Some(&sequence) = self.sealed.first() else {
             return Ok(None);
         };
         self.journal.verify_path()?;
         let segment = SealedSegment::open(self.journal.path(), sequence)?;
+        let before = segment
+            .file
+            .metadata()
+            .map_err(|error| super::segment_io(&error))?;
         let plan = plan_oldest(
             sequence,
             &segment,
@@ -235,7 +289,23 @@ impl NodeJournal {
             |visit| self.visit_trim_records(1, visit),
         )?;
         self.journal.verify_path()?;
-        Ok(plan)
+        self.check_trim_segment(sequence, &before)?;
+        Ok(plan.map(|bases| JournalTrimPlan {
+            journal: Arc::downgrade(&self.journal),
+            segment: before,
+            bases,
+        }))
+    }
+
+    fn check_trim_segment(&self, sequence: NonZeroU64, before: &Metadata) -> Result<(), LogError> {
+        let after = fs::symlink_metadata(segment_path(self.journal.path(), sequence))
+            .map_err(|error| super::segment_io(&error))?;
+        if !same_file_version(before, &after) {
+            return Err(LogError::Corrupt(
+                "sealed segment changed during trim planning".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn visit_trim_records(
