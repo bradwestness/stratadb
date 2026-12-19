@@ -4,13 +4,43 @@ use std::collections::BTreeMap;
 
 use strata_substrate::{Env, Epoch, LogPoint, LogPosition};
 
-use crate::coord::{PartitionHead, PrevQuorumRef, load_owner_history_entry};
+use crate::coord::{
+    PartitionHead, PrevQuorumRef, load_owner_history_entry, load_owner_history_entry_with_mode,
+};
+use crate::object_io::MetadataIo;
 use crate::repl::ReplError;
 use crate::repl::probe::{ProbeSummary, probe_peer_and_reconcile, probe_witness_barrier};
 use crate::repl::replica::ReplicaState;
 use crate::repl::transport::ReplicationContext;
 
 use super::PeerProbeOutcome;
+
+/// A reclaimed member may witness the prior quorum through its verified
+/// startup anchor and the exact published barrier retained above that cut.
+pub(crate) async fn local_reclaimed_quorum_witness<E: Env>(
+    env: &E,
+    log: &E::Log,
+    head: &PartitionHead,
+    local: &ReplicaState,
+    epoch: Epoch,
+) -> Result<bool, ReplError> {
+    if !local.has_reclaimed_owner_startup().await {
+        return Ok(false);
+    }
+    let Some(position) = load_owner_history_entry_with_mode(
+        env.primary_store(),
+        head,
+        epoch,
+        MetadataIo::Background,
+    )
+    .await?
+    .and_then(|history| history.first_position) else {
+        return Ok(false);
+    };
+    local
+        .confirms_reclaimed_owner_barrier(log, LogPoint { position, epoch })
+        .await
+}
 
 async fn peer_satisfies_prev_quorum<E: Env>(
     env: &E,
@@ -87,13 +117,17 @@ pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
     // Fast path: either this owner itself belonged to `prev_quorum` and already held
     // `Barrier(prev_quorum.epoch)` on its own durable disk before probing, OR an already-probed
     // peer in `prev_quorum.replicas` reached `prev_quorum.epoch` (at or past its barrier).
-    if prev_quorum.replicas.contains(node_id)
-        && probed.local_had_prev_barrier
-        && local_replica
-            .has_intact_barrier_for_epoch(prev_quorum.epoch)
-            .await
-    {
-        return Ok(LogPosition(0));
+    if prev_quorum.replicas.contains(node_id) {
+        let full_witness = probed.local_had_prev_barrier
+            && local_replica
+                .has_intact_barrier_for_epoch(prev_quorum.epoch)
+                .await;
+        if full_witness
+            || local_reclaimed_quorum_witness(env, log, head, local_replica, prev_quorum.epoch)
+                .await?
+        {
+            return Ok(LogPosition(0));
+        }
     }
     let ctx = ReplicationContext {
         partition_id: &head.partition_id,

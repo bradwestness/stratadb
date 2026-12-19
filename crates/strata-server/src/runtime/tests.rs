@@ -1,14 +1,17 @@
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::archive::UploadError;
-use strata_node::coord::RetentionClass;
+use strata_node::coord::{CoordError, RetentionClass, load_head};
 use strata_node::doc::{
     CommittedMutation, DocLogRecord, DocRecordKind, DocumentVersion, PartitionDocumentStore,
     PutRequest,
 };
-use strata_node::repl::{LogRecord, PartitionOwner, ReplError, degraded_segment_path};
+use strata_node::repl::{
+    LogRecord, PartitionOwner, ReplError, ReplicaState, degraded_segment_path,
+};
 use strata_proto::v1::{self, key_value, strata_data_server::StrataData};
 use strata_substrate::{
     Epoch, LogEntry, LogPosition, ObjectPath, ObjectStore, PutMode, StoreError,
@@ -19,6 +22,7 @@ use tonic::{Code, Request};
 use crate::grpc::data_service::StrataDataService;
 
 use super::owner_startup::{Startup, install_owner_store, retry_staged_startup};
+use super::partition_startup::ensure_partition_head;
 use super::*;
 
 pub(super) fn staged_startup_config(dir: &std::path::Path) -> ServerConfig {

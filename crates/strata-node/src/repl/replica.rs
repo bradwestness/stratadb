@@ -34,6 +34,8 @@ pub(crate) use document_page::DocumentBoundary;
 mod epoch_barrier;
 mod probe_reply;
 mod promise;
+mod reclaimed_owner;
+pub(super) use reclaimed_owner::ReclaimedOwnerStartup;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].
 pub struct ReplicaState {
@@ -69,6 +71,7 @@ impl ReplicaState {
                 min_witness_point: meta.min_witness_point,
                 replay_base: recovered.base,
                 reset_count,
+                reclaimed_owner_startup: None,
                 commit_index: LogPosition(0),
                 entries: recovered.entries,
                 resync: JournalResync::Clean,

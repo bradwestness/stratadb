@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use strata_host::journal::shared_segment::seal_active_segment;
 use strata_node::coord::head_path;
 use strata_substrate::{
     ByteRange, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, StoreError, Stored,
@@ -95,6 +96,15 @@ impl Fixture {
 
     pub(super) async fn reclaim(&self, path: &Path, context: &[u8]) {
         self.write_journal(path).await;
+        self.reclaim_existing(path, context);
+    }
+
+    pub(super) async fn reclaim_bound_journal(&self, path: &Path) {
+        self.write_bound_journal(path).await;
+        self.reclaim_existing(path, &self.context.encode());
+    }
+
+    fn reclaim_existing(&self, path: &Path, context: &[u8]) {
         let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
         let frontier = [(0, self.expiration)].into();
         let mut plan = journal
@@ -108,6 +118,29 @@ impl Fixture {
                 .unwrap(),
             Some(NonZeroU64::MIN)
         );
+    }
+
+    pub(super) async fn write_bound_journal(&self, path: &Path) {
+        let config = JournalConfig {
+            max_segment_bytes: SEGMENT_LIMIT,
+            ..JournalConfig::default()
+        };
+        let entries = self.env.log.read(LogPosition(1), 10).await.unwrap();
+        let meta = self.env.log.load_meta().await.unwrap().unwrap();
+        let first = PartitionJournal::open_bound(path, config, 0, PARTITION).unwrap();
+        first
+            .save_meta(&ReplicaMeta {
+                promised_epoch: meta.promised_epoch,
+                ..ReplicaMeta::default()
+            })
+            .await
+            .unwrap();
+        first.append(None, &entries[..2]).await.unwrap();
+        drop(first);
+        seal_active_segment(path, NonZeroU64::MIN, SEGMENT_LIMIT).unwrap();
+        let second = PartitionJournal::open_bound(path, config, 0, PARTITION).unwrap();
+        second.append(None, &entries[2..]).await.unwrap();
+        second.save_meta(&meta).await.unwrap();
     }
 
     pub(super) async fn write_journal(&self, path: &Path) {
@@ -156,11 +189,19 @@ impl TestEnv<PartitionJournal> {
     pub(super) fn pause_head_readback(
         self,
         read_number: usize,
-    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedHeadStore> {
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore> {
+        self.pause_readback(head_path(PARTITION).unwrap(), read_number)
+    }
+
+    pub(super) fn pause_readback(
+        self,
+        path: ObjectPath,
+        read_number: usize,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore> {
         TestEnv {
-            store: Arc::new(PausedHeadStore {
+            store: Arc::new(PausedReadbackStore {
                 inner: self.store,
-                path: head_path(PARTITION).unwrap(),
+                path,
                 reads: AtomicUsize::new(0),
                 read_number,
                 captured: Notify::new(),
@@ -176,7 +217,7 @@ impl TestEnv<PartitionJournal> {
     }
 }
 
-pub(super) struct PausedHeadStore {
+pub(super) struct PausedReadbackStore {
     inner: Arc<MemoryObjectStore>,
     path: ObjectPath,
     reads: AtomicUsize,
@@ -185,7 +226,7 @@ pub(super) struct PausedHeadStore {
     pub(super) resume: Notify,
 }
 
-impl ObjectStore for PausedHeadStore {
+impl ObjectStore for PausedReadbackStore {
     fn redundancy(&self) -> Redundancy {
         self.inner.redundancy()
     }

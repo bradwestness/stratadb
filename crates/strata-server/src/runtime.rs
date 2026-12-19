@@ -2,17 +2,12 @@
 //! `PeerReplication`, `StrataData`, and `StrataAdmin`, runs periodic object-store liveness
 //! renewal, activates owner `PartitionDocumentStore`, and handles graceful shutdown.
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rand::RngCore;
-use strata_node::coord::{
-    CoordError, LivenessRenewer, PartitionHead, create_head, load_head, reserve_boot_incarnation,
-};
-use strata_node::repl::ReplicaState;
+use strata_node::coord::{LivenessRenewer, PartitionHead, reserve_boot_incarnation};
 use strata_proto::peer_codec::validate_identifier;
 use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
@@ -22,7 +17,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
-use crate::env::{ConfiguredLogDevice, ServerEnv, boot_node};
+use crate::env::{ServerEnv, boot_node};
 use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
@@ -30,9 +25,11 @@ mod base_adoption;
 mod compaction_runtime;
 mod fold_runtime;
 mod owner_startup;
+mod partition_startup;
 mod replica_reads;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{install_activated_store, owner_recovery_unavailable};
+use partition_startup::StartupPartition;
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
 const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);
@@ -66,10 +63,8 @@ impl RunningNode {
 
     /// Boots substrate adapters and serves live gRPC traffic on an already-bound [`TcpListener`].
     ///
-    /// Object-store-only bootstrap steps (`ensure_partition_head`, boot incarnation allocation,
-    /// and initial liveness renewal) complete *before* spawning the gRPC server so incoming peer
-    /// `Probe`/`Append` RPCs queue cleanly in the kernel listen backlog and cannot mutate
-    /// `ReplicaState` before the DUR-003 non-empty-journal check finishes.
+    /// Verifies the local journal and resolves its partition head before allocating a boot
+    /// incarnation, publishing liveness, or serving peer RPCs on the bound listener.
     pub async fn start_with_listener(cfg: ServerConfig, listener: TcpListener) -> Result<Self> {
         validate_network_identifiers(&cfg.network)?;
         let takeover = TakeoverPolicy::configured(&cfg)?;
@@ -83,24 +78,12 @@ impl RunningNode {
         let node = boot_node(&cfg)?;
         let (node_cfg, mut env) = node.into_parts();
 
-        let replica = match env.log_device() {
-            Some(log) => Some(open_runtime_replica(&cfg.network.partition_id, log).await?),
-            None => None,
-        };
-
-        let partition_head = if let Some(replica_state) = replica.as_ref() {
-            Some(
-                ensure_partition_head(
-                    &env,
-                    &node_cfg.node_id,
-                    &cfg.network,
-                    replica_state.as_ref(),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let (replica, partition_head) =
+            StartupPartition::open(&env, &node_cfg.node_id, &cfg.network)
+                .await?
+                .map_or((None, None), |startup| {
+                    (Some(startup.replica), Some(startup.head))
+                });
 
         let incarnation =
             reserve_boot_incarnation(env.primary_store(), &node_cfg.node_id, env.clock().wall())
@@ -353,65 +336,6 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
             }
         }
     })
-}
-
-async fn open_runtime_replica(
-    partition_id: &str,
-    log: &ConfiguredLogDevice,
-) -> Result<Arc<ReplicaState>> {
-    let replica = ReplicaState::open(partition_id, log)
-        .await
-        .context("open partition replica state")?;
-    let base = replica.replay_base().await;
-    anyhow::ensure!(
-        base.position.0 == 0,
-        "server startup requires document and metadata history through journal replay base ({}, {})",
-        base.position.0,
-        base.epoch.0
-    );
-    Ok(Arc::new(replica))
-}
-
-async fn ensure_partition_head(
-    env: &ServerEnv,
-    node_id: &str,
-    network: &NetworkConfig,
-    replica: &ReplicaState,
-) -> Result<(PartitionHead, VersionToken)> {
-    let store = env.primary_store();
-    match load_head(store, &network.partition_id).await {
-        Ok(existing) => Ok(existing),
-        Err(CoordError::HeadNotFound(_)) => {
-            let promised = replica.promised_epoch().await;
-            let last_point = replica.last_point().await;
-            if promised.0 > 0 || last_point.position.0 > 0 {
-                anyhow::bail!(
-                    "refusing to bootstrap fresh epoch-1 PartitionHead for {:?}: object store head is missing while local journal already has durable state (promised_epoch={}, last_pos={}, last_epoch={})",
-                    network.partition_id,
-                    promised.0,
-                    last_point.position.0,
-                    last_point.epoch.0
-                );
-            }
-            let owner = network
-                .initial_owner
-                .clone()
-                .unwrap_or_else(|| node_id.to_owned());
-            let mut replicas: BTreeSet<String> = network.replicas.clone();
-            replicas.insert(owner.clone());
-            let nonce = env.with_rng(RngCore::next_u64);
-            let initial = PartitionHead::initial(&network.partition_id, owner, replicas, nonce)
-                .context("construct initial PartitionHead")?;
-            match create_head(store, &initial).await {
-                Ok(token) => Ok((initial, token)),
-                Err(CoordError::HeadAlreadyExists(_)) => load_head(store, &network.partition_id)
-                    .await
-                    .context("reload PartitionHead after concurrent create"),
-                Err(err) => Err(err).context("create initial PartitionHead"),
-            }
-        }
-        Err(err) => Err(err).context("load PartitionHead"),
-    }
 }
 
 #[cfg(all(test, unix))]

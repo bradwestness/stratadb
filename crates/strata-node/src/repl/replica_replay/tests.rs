@@ -193,6 +193,7 @@ async fn tail_reconciliation_checks_the_base_before_discarding_entries() {
         min_witness_point: LogPoint::default(),
         replay_base: original.base,
         reset_count: 0,
+        reclaimed_owner_startup: None,
         commit_index: LogPosition(20),
         entries: original
             .entries
