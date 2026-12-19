@@ -107,12 +107,21 @@ pub(super) async fn persist(
 
 pub(super) async fn verify_durable(
     log: &impl LogDevice,
+    local: &ReplicaState,
     head: &PartitionHead,
     anchor: Option<&SealedRecoveryAnchor>,
 ) -> Result<(), FencedRestoreError> {
-    if let Some(anchor) = anchor
-        && journal_digest(log, head, anchor.point, &[], None).await? != Some(anchor.digest)
+    let Some(anchor) = anchor else {
+        return Ok(());
+    };
+    let digest = match local
+        .verified_reclaimed_checkpoint(log, head, anchor.point)
+        .await?
     {
+        Some(cut) => Some(cut.digest),
+        None => journal_digest(log, head, anchor.point, &[], None).await?,
+    };
+    if digest != Some(anchor.digest) {
         return Err(FencedRestoreError::Anchor(anchor.point));
     }
     Ok(())

@@ -34,6 +34,9 @@ pub(crate) use document_page::DocumentBoundary;
 mod epoch_barrier;
 mod probe_reply;
 mod promise;
+mod reclaimed_checkpoint;
+pub(super) use reclaimed_checkpoint::ReclaimedCheckpoint;
+pub(crate) use reclaimed_checkpoint::ReclaimedStartupCommit;
 mod reclaimed_owner;
 pub(super) use reclaimed_owner::ReclaimedOwnerStartup;
 
@@ -61,7 +64,7 @@ impl ReplicaState {
         if confirmed_anchor(log)? != anchor {
             return Err(ReplError::ReplayAnchorChanged);
         }
-        let reset_count = anchor.map_or(0, |anchor| anchor.reset_count);
+        let reset_count = anchor.as_ref().map_or(0, |anchor| anchor.reset_count);
 
         let promise = watch::Sender::new(meta.promised_epoch);
         Ok(Self {
@@ -71,6 +74,8 @@ impl ReplicaState {
                 min_witness_point: meta.min_witness_point,
                 replay_base: recovered.base,
                 reset_count,
+                replay_incarnation: anchor.map(|anchor| anchor.incarnation),
+                reclaimed_checkpoint: None,
                 reclaimed_owner_startup: None,
                 commit_index: LogPosition(0),
                 entries: recovered.entries,

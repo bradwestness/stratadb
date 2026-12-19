@@ -1,10 +1,6 @@
 //! Local snapshots for maintaining a replica's applied document view.
 
-use std::future::Future;
-
-use strata_substrate::{
-    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
-};
+use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase};
 
 use super::{ReplicaState, resync_from_log_inner, sync_meta_inner};
 use crate::repl::ReplError;
@@ -17,38 +13,6 @@ pub(crate) struct DocumentBoundary {
 }
 
 impl ReplicaState {
-    /// Holds the replica state stable across the read-only head confirmation.
-    /// Publishes the independently proved commit only if the live journal still matches.
-    pub(crate) async fn install_reclaimed_startup_commit<R: From<ReplError>>(
-        &self,
-        log: &impl LogDevice,
-        expected: &LogReplayAnchor,
-        head_epoch: Epoch,
-        expiration: &LogEntry,
-        witness: &LogEntry,
-        confirm_head: impl Future<Output = Result<(), R>>,
-    ) -> Result<(), R> {
-        let mut state = self.inner.lock().await;
-        let promised_epoch = state.promised_epoch();
-        if promised_epoch > head_epoch {
-            return Err(ReplError::Fenced { promised_epoch }.into());
-        }
-        if witness.epoch > promised_epoch
-            || state.needs_resync()
-            || !state.matches_replay_anchor(expected)
-            || state.entries.get(&expiration.position) != Some(expiration)
-            || state.entries.get(&witness.position) != Some(witness)
-        {
-            return Err(ReplError::ReplayAnchorChanged.into());
-        }
-        with_startup_anchor(log, promised_epoch, expected, || {})?;
-        confirm_head.await?;
-        with_startup_anchor(log, promised_epoch, expected, || {
-            state.commit_index = state.commit_index.max(witness.position);
-        })?;
-        Ok(())
-    }
-
     /// Installs a prepared base while its replay anchor and local commit are stable.
     pub(crate) async fn install_committed_document_base(
         &self,
@@ -166,23 +130,4 @@ impl ReplicaState {
             })?
             .ok_or(ReplError::ReplayAnchorChanged)?
     }
-}
-
-fn with_startup_anchor(
-    log: &impl LogDevice,
-    promised_epoch: Epoch,
-    expected: &LogReplayAnchor,
-    apply: impl FnOnce(),
-) -> Result<(), ReplError> {
-    let checked = log.with_promised_replay_anchor(promised_epoch, |anchor| {
-        if anchor.as_ref() != Some(expected) {
-            return false;
-        }
-        apply();
-        true
-    })?;
-    if checked == Some(true) {
-        return Ok(());
-    }
-    Err(ReplError::ReplayAnchorChanged)
 }

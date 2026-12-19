@@ -80,12 +80,12 @@ async fn reclaimed_bootstrap_accepts_a_verified_passive_replica_before_publishin
 
 #[tokio::test]
 async fn reclaimed_bootstrap_recovers_a_passive_replica_when_readback_observes_a_successor() {
-    assert_successor_during_readback(1).await;
+    Box::pin(assert_successor_during_readback(1)).await;
 }
 
 #[tokio::test]
 async fn reclaimed_bootstrap_retires_when_activation_observes_a_successor() {
-    assert_successor_during_readback(2).await;
+    Box::pin(assert_successor_during_readback(2)).await;
 }
 
 #[tokio::test]
