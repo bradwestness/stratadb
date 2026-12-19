@@ -377,3 +377,28 @@ fn legacy_recovery_rejects_an_active_file_or_a_marker_only_directory() {
     ));
     assert!(!segment_path(interrupted.path(), SEQUENCE).exists());
 }
+
+#[test]
+fn extent_limit_rejects_an_entire_batch_before_writing() {
+    let dir = TempDir::new().unwrap();
+    let mut active = open(&dir);
+    active
+        .append(&[reset(2), reset(3), reset(3), barrier(2)])
+        .unwrap();
+    drop(active);
+    let mut active = open(&dir);
+    assert_eq!(active.contents.runs.count, 3);
+    assert_eq!(active.contents.runs.last_partition, Some(2));
+
+    active.contents.runs.count = MAX_CHECKED_EXTENTS;
+    let before = fs::read(path(&dir)).unwrap();
+    let marker = fs::read(marker_path(&dir)).unwrap();
+    assert!(matches!(
+        active.append(&[barrier(2), barrier(3)]),
+        Err(LogError::Io(message)) if message.contains("extent limit")
+    ));
+    assert_eq!(fs::read(path(&dir)).unwrap(), before);
+    assert_eq!(fs::read(marker_path(&dir)).unwrap(), marker);
+    active.append(&[barrier(2)]).unwrap();
+    assert_eq!(active.contents.runs.count, MAX_CHECKED_EXTENTS);
+}

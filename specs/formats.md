@@ -196,6 +196,22 @@ The filesystem and storage stack must keep all synced bytes below the confirmed 
 
 Reopen validates the active header and every record through the confirmed end before modifying the file. A missing or invalid marker for an existing file, a truncated confirmed prefix, or any invalid record within that prefix prevents recovery. Bytes beyond the confirmed end belong to an unconfirmed append and are discarded even if some frames are complete. This keeps failed writeback from turning cache-visible bytes into confirmed records. Reopen syncs the file and directory before exposing the confirmed prefix. Legacy recovery refuses directories with an active file or confirmed-end marker.
 
+#### Active Segment Rotation
+
+The active writer checks both the configured record-byte limit and the sealed index's extent limit before writing a batch. A continuation of the last partition's run uses the existing extent. Reopen derives the extent count from the confirmed records.
+
+Rotation holds the journal directory lock, reconciles leftover staging, and streams only the confirmed records to the sealed writer for the same sequence. Before publishing the sealed name, it syncs the journal directory and rechecks the confirmed-end marker. This persists a visible marker left by an interrupted append. Rotation uses the sealed writer's staging and create-only publication, then checks every sealed extent. While the active file exists, rotation compares the sealed record area with the exact confirmed active bytes. It syncs the sealed file and journal directory before unlinking the active file. It syncs that removal before unlinking and syncing removal of the confirmed-end marker.
+
+Retry with the same sequence after an interrupted rotation. If the sealed name is absent, rotation streams the active prefix again. If the sealed name exists, rotation verifies the sealed file and reconciles any remaining active file and marker. A marker left after removal of the active file must match the sealed record-area end. Durable sealed recovery refuses a sequence while its active file or confirmed-end marker exists. Open the next active sequence after rotation finishes.
+
+Ordinary rotation reports a capacity error when an older active prefix has more runs than a sealed index supports. Quiesce the journal and call `seal_active_segment_split` with the active sequence and the last sequence in the reserved range. The split packs the active outputs first, then assigns any displaced sealed successors to consecutive sequences in their original order. A sealed successor beyond the occupied range keeps its sequence. The split reports the required last sequence before publishing or moving any sealed file if the reservation is the wrong size.
+
+The `.shared-journal-split` intent contains magic `STNJSPL2` followed by the active sequence, last active output sequence, last reserved sequence, confirmed-end offset, pending relocation source, and pending relocation destination. It stores those fields as little-endian `u64` values in that order. A little-endian `u32` stores the CRC32C of the preceding 56 bytes. Both relocation fields are zero when no move is pending.
+
+The split persists the intent before changing sealed files and moves displaced successors in descending sequence order. Each move rewrites the sequence in the sealed header, verifies the destination against the source, and syncs the destination before unlinking the original. It syncs that removal before durably advancing the relocation cursor. Once relocation is complete, the split verifies each active output against its slice of the confirmed bytes. Both active files are retained until all outputs have been verified and synced, with the same unlink order as ordinary rotation.
+
+Shared journal entry points refuse access while the intent exists. Retry with the same range and byte limit after an interruption. The split removes and syncs the intent after retiring the active files. Resume journal use with an unused sequence after the existing sealed segments.
+
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
 Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:

@@ -10,13 +10,13 @@ use strata_substrate::LogError;
 use thiserror::Error;
 
 use crate::journal::segment_io::{sync_dir, write_temp};
-use crate::journal::shared_format::{JournalExtent, MAX_CHECKED_EXTENTS, SegmentIndex};
-
 use crate::journal::segment_names::{active_name, confirmed_end_name};
+use crate::journal::shared_format::{JournalExtent, MAX_CHECKED_EXTENTS, SegmentIndex};
 
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_header};
 use super::record::read_exact;
+use super::rotation::require_no_split;
 use super::staging::Staging;
 use super::{SegmentRecord, open_segment_file, segment_path};
 
@@ -63,6 +63,7 @@ impl PendingSealedSegment {
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         let journal = LockedDirectory::open(dir)?;
+        require_no_split(journal.path())?;
         if !journal.matches(&self.directory)? {
             return Err(publication_mismatch());
         }
@@ -191,12 +192,34 @@ pub(super) fn write_with_link(
     link: impl FnOnce(&LockedDirectory, &File, NonZeroU64) -> Result<(), LogError>,
 ) -> Result<(), SealedWriteError> {
     let journal = LockedDirectory::open(dir)?;
+    require_no_split(journal.path())?;
+    write_locked(
+        &journal,
+        sequence,
+        records.into_iter().map(Ok),
+        max_record_bytes,
+        || require_active_absent(&journal, sequence),
+        sync,
+        link,
+    )
+}
+
+pub(super) fn write_locked(
+    journal: &LockedDirectory,
+    sequence: NonZeroU64,
+    records: impl IntoIterator<Item = Result<SegmentRecord, LogError>>,
+    max_record_bytes: u64,
+    check_source: impl Fn() -> Result<(), LogError>,
+    sync: impl FnOnce(&Path) -> Result<(), LogError>,
+    link: impl FnOnce(&LockedDirectory, &File, NonZeroU64) -> Result<(), LogError>,
+) -> Result<(), SealedWriteError> {
     let directory = journal.pin()?;
     let path = segment_path(journal.path(), sequence);
     journal.require_shared_segments()?;
     let staging = Staging::open(journal.path())?;
     staging.reconcile()?;
-    require_unoccupied(&journal, sequence)?;
+    require_absent(&path)?;
+    check_source()?;
     let (synced_file, (len, digest)) = write_temp(
         OpenOptions::new().write(true).create_new(true),
         staging.path(),
@@ -206,7 +229,7 @@ pub(super) fn write_with_link(
             Ok(written)
         },
     )?;
-    if let Err(error) = preflight_link(&journal, &synced_file, &staging, sequence) {
+    if let Err(error) = preflight_link(journal, &synced_file, &staging, &path, check_source) {
         staging.reconcile()?;
         return Err(error.into());
     }
@@ -218,11 +241,11 @@ pub(super) fn write_with_link(
         directory,
         staging,
     };
-    let result = match link(&journal, &publication.synced_file, sequence) {
+    let result = match link(journal, &publication.synced_file, sequence) {
         Err(source) if verify_path_identity(&publication.synced_file, &path).is_err() => {
             Err(source)
         }
-        _ => publication.finish(&journal, &path, sync),
+        _ => publication.finish(journal, &path, sync),
     };
     result.map_err(|source| SealedWriteError::Indeterminate {
         publication,
@@ -234,22 +257,23 @@ fn preflight_link(
     journal: &LockedDirectory,
     file: &File,
     staging: &Staging,
-    sequence: NonZeroU64,
+    path: &Path,
+    check_source: impl FnOnce() -> Result<(), LogError>,
 ) -> Result<(), LogError> {
     staging.verify_path(journal.path())?;
     verify_path_identity(file, staging.path())?;
     journal.verify_path()?;
     journal.require_shared_segments()?;
-    require_unoccupied(journal, sequence)
+    require_absent(path)?;
+    check_source()
 }
 
-fn require_unoccupied(journal: &LockedDirectory, sequence: NonZeroU64) -> Result<(), LogError> {
-    require_absent(&segment_path(journal.path(), sequence))?;
+fn require_active_absent(journal: &LockedDirectory, sequence: NonZeroU64) -> Result<(), LogError> {
     require_absent(&journal.path().join(active_name(sequence)))?;
     require_absent(&journal.path().join(confirmed_end_name(sequence)))
 }
 
-fn seal_file(file: &File) -> io::Result<()> {
+pub(super) fn seal_file(file: &File) -> io::Result<()> {
     let mut permissions = file.metadata()?.permissions();
     permissions.set_readonly(true);
     file.set_permissions(permissions)?;
@@ -263,7 +287,7 @@ fn write_io(err: &io::Error) -> LogError {
 fn write_contents(
     file: &mut (impl Write + Seek),
     sequence: NonZeroU64,
-    records: impl IntoIterator<Item = SegmentRecord>,
+    records: impl IntoIterator<Item = Result<SegmentRecord, LogError>>,
     max_record_bytes: u64,
 ) -> Result<(u64, [u8; 32]), LogError> {
     let mut out = BufWriter::new(file);
@@ -273,8 +297,9 @@ fn write_contents(
         out: &mut out,
         digest: Sha256::new(),
     };
-    let mut index = ExtentTable::new(max_record_bytes)?;
+    let mut index = ExtentTable::new(max_record_bytes);
     for record in records {
+        let record = record?;
         let encoded = record.encode()?;
         index.include(&record, &encoded)?;
         body.write_all(&encoded).map_err(|err| write_io(&err))?;
@@ -313,29 +338,25 @@ struct ExtentTable {
     digests: Vec<[u8; 32]>,
     digest: Sha256,
     offset: u64,
-    limit: u64,
+    max_record_bytes: u64,
 }
 
 impl ExtentTable {
-    fn new(max_record_bytes: u64) -> Result<Self, LogError> {
-        let offset = HEADER_BYTES as u64;
-        let limit = offset
-            .checked_add(max_record_bytes)
-            .ok_or_else(|| LogError::Corrupt("shared segment size limit overflow".into()))?;
-        Ok(Self {
+    fn new(max_record_bytes: u64) -> Self {
+        Self {
             extents: Vec::new(),
             digests: Vec::new(),
             digest: Sha256::new(),
-            offset,
-            limit,
-        })
+            offset: HEADER_BYTES as u64,
+            max_record_bytes,
+        }
     }
 
     fn include(&mut self, record: &SegmentRecord, encoded: &[u8]) -> Result<(), LogError> {
         let end = self
             .offset
             .checked_add(encoded.len() as u64)
-            .filter(|end| *end <= self.limit)
+            .filter(|end| *end - HEADER_BYTES as u64 <= self.max_record_bytes)
             .ok_or_else(|| {
                 LogError::Corrupt("shared segment record area exceeds its size limit".into())
             })?;
@@ -351,8 +372,10 @@ impl ExtentTable {
             last.byte_len = end - last.byte_offset;
         } else {
             if self.extents.len() >= MAX_CHECKED_EXTENTS {
-                return Err(LogError::Corrupt(
-                    "shared segment has too many extents".into(),
+                return Err(LogError::Io(
+                    "shared segment has reached its extent limit. \
+                     For pre-upgrade active journals, use seal_active_segment_split"
+                        .into(),
                 ));
             }
             if !self.extents.is_empty() {

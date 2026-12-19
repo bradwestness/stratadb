@@ -6,6 +6,7 @@ mod confirmed_end;
 mod directory;
 mod header;
 mod record;
+mod rotation;
 mod staging;
 mod writer;
 
@@ -27,6 +28,7 @@ use staging::Staging;
 
 pub use active::ActiveSegment;
 pub use record::{JournalEntry, SegmentRecord};
+pub use rotation::{seal_active_segment, seal_active_segment_split};
 pub use writer::{PendingSealedSegment, SealedWriteError, write_sealed_segment};
 
 use header::{HEADER_BYTES, read_header};
@@ -42,14 +44,20 @@ impl SealedSegment {
     /// This is a visibility-only operation. Use [`Self::open_for_recovery`] before replaying
     /// state that will be published as durable.
     pub fn open(dir: impl AsRef<Path>, sequence: NonZeroU64) -> Result<Self, LogError> {
-        let path = segment_path(dir.as_ref(), sequence);
-        Self::read_index(open_segment_file(&path)?, sequence)
+        let dir = dir.as_ref();
+        rotation::require_no_split(dir)?;
+        let path = segment_path(dir, sequence);
+        let segment = Self::read_index(open_segment_file(&path)?, sequence)?;
+        rotation::require_no_split(dir)?;
+        Ok(segment)
     }
 
     /// Establishes durability of a sealed segment's final name before recovery replay.
     ///
     /// This acquires the journal directory lock, reconciles interrupted staging, and validates
-    /// the sealed index without scanning records. Requires Linux with procfs and directory sync.
+    /// the sealed index without scanning records. If the sequence still has an active file or
+    /// confirmed-end marker, finish rotation before recovering it as sealed.
+    /// Requires Linux with procfs and directory sync.
     /// Callers must also successfully visit the required partition before publishing replayed state.
     pub fn open_for_recovery(
         dir: impl AsRef<Path>,
@@ -64,6 +72,7 @@ impl SealedSegment {
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<Self, LogError> {
         let journal = LockedDirectory::open(dir)?;
+        rotation::require_sealed_recovery(&journal, sequence)?;
         journal.require_shared_segments()?;
         let path = segment_path(journal.path(), sequence);
         let file = open_segment_file(&path)?;
