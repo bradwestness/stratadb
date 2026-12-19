@@ -371,6 +371,10 @@ pub struct SimTransport {
 }
 
 impl SimTransport {
+    pub(crate) fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     async fn race_peer_crash<F, T>(
         &self,
         fut: F,
