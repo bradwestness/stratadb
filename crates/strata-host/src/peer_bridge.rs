@@ -7,8 +7,8 @@
 
 use bytes::Bytes;
 use strata_node::repl::{
-    AppendRequest, AppendResponse, LogRecord, ProbeRequest, ProbeResponse, ReadIndexRequest,
-    ReadIndexResponse, StleKind, stle_from_log_entry, stle_to_log_entry,
+    AppendRequest, AppendResponse, LogRecord, ProbeLog, ProbeRequest, ProbeResponse,
+    ReadIndexRequest, ReadIndexResponse, StleKind, stle_from_log_entry, stle_to_log_entry,
 };
 use strata_proto::ProtoError;
 use strata_proto::peer::v1;
@@ -181,23 +181,11 @@ pub fn probe_request_from_proto(req: v1::ProbeRequest) -> Result<ProbeRequest, P
 /// Converts and validates a domain [`ProbeResponse`] into a protobuf [`v1::ProbeResponse`].
 pub fn probe_response_to_proto(resp: &ProbeResponse) -> Result<v1::ProbeResponse, ProtoError> {
     let result = match resp {
-        ProbeResponse::Ok {
-            promised_epoch,
-            last_point,
-            commit_index,
-            min_witness_point,
-            entries,
-        } => {
-            let proto_entries = entries
-                .iter()
-                .map(log_entry_to_proto)
-                .collect::<Result<Vec<_>, _>>()?;
-            v1::probe_response::Result::Ok(v1::ProbeOk {
-                promised_epoch: promised_epoch.0,
-                last_point: Some(log_point_to_proto(*last_point)),
-                commit_index: commit_index.0,
-                min_witness_point: Some(log_point_to_proto(*min_witness_point)),
-                entries: proto_entries,
+        ProbeResponse::Ok(log) => v1::probe_response::Result::Ok(probe_log_to_proto(log)?),
+        ProbeResponse::WithReplayBase { replay_base, log } => {
+            v1::probe_response::Result::WithReplayBase(v1::ProbeWithReplayBase {
+                replay_base: Some(log_point_to_proto(*replay_base)),
+                log: Some(probe_log_to_proto(log)?),
             })
         }
         ProbeResponse::Fenced { promised_epoch } => {
@@ -222,23 +210,44 @@ pub fn probe_response_from_proto(resp: v1::ProbeResponse) -> Result<ProbeRespons
             promised_epoch: Epoch(f.promised_epoch),
         }),
         Some(v1::probe_response::Result::Ok(ok)) => {
-            let entries = ok
-                .entries
-                .into_iter()
-                .map(log_entry_from_proto)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ProbeResponse::Ok {
-                promised_epoch: Epoch(ok.promised_epoch),
-                last_point: log_point_from_proto(ok.last_point, "ok.last_point")?,
-                commit_index: LogPosition(ok.commit_index),
-                min_witness_point: log_point_from_proto(
-                    ok.min_witness_point,
-                    "ok.min_witness_point",
-                )?,
-                entries,
+            Ok(ProbeResponse::Ok(probe_log_from_proto(ok)?))
+        }
+        Some(v1::probe_response::Result::WithReplayBase(reply)) => {
+            let log = reply.log.ok_or(ProtoError::MissingField { field: "log" })?;
+            Ok(ProbeResponse::WithReplayBase {
+                replay_base: log_point_from_proto(reply.replay_base, "replay_base")?,
+                log: probe_log_from_proto(log)?,
             })
         }
     }
+}
+
+fn probe_log_to_proto(log: &ProbeLog) -> Result<v1::ProbeOk, ProtoError> {
+    Ok(v1::ProbeOk {
+        promised_epoch: log.promised_epoch.0,
+        last_point: Some(log_point_to_proto(log.last_point)),
+        commit_index: log.commit_index.0,
+        min_witness_point: Some(log_point_to_proto(log.min_witness_point)),
+        entries: log
+            .entries
+            .iter()
+            .map(log_entry_to_proto)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn probe_log_from_proto(log: v1::ProbeOk) -> Result<ProbeLog, ProtoError> {
+    Ok(ProbeLog {
+        promised_epoch: Epoch(log.promised_epoch),
+        last_point: log_point_from_proto(log.last_point, "ok.last_point")?,
+        commit_index: LogPosition(log.commit_index),
+        min_witness_point: log_point_from_proto(log.min_witness_point, "ok.min_witness_point")?,
+        entries: log
+            .entries
+            .into_iter()
+            .map(log_entry_from_proto)
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// Converts and validates a domain [`ReadIndexRequest`] into a protobuf [`v1::ReadIndexRequest`].

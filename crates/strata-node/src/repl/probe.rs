@@ -1,5 +1,8 @@
 //! Paginated epoch-recovery peer probing and local log reconciliation (`A1`, `A2`, `A4`).
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 
 use strata_substrate::{
@@ -9,8 +12,8 @@ use strata_substrate::{
 use super::error::ReplError;
 use super::replica::ReplicaState;
 use super::rpc::{
-    MAX_ENTRIES_PER_RPC, METHOD_PROBE, ProbeRequest, ProbeResponse, decode_rpc, encode_rpc,
-    validate_log_entry_record,
+    LogRecord, MAX_ENTRIES_PER_RPC, METHOD_PROBE, ProbeLog, ProbeRequest, ProbeResponse,
+    decode_rpc, encode_rpc, validate_log_entry_record,
 };
 use super::transport::{ReplicationContext, fenced_response_error, validate_response_epoch};
 
@@ -25,15 +28,23 @@ pub(crate) struct ProbeSummary {
 }
 
 struct ProbeReply {
-    last_point: LogPoint,
-    commit_index: LogPosition,
-    min_witness_point: LogPoint,
-    entries: Vec<LogEntry>,
+    log: ProbeLog,
+    replay_base: LogPoint,
+}
+
+impl ProbeReply {
+    fn witness_complete(&self) -> bool {
+        // A reset can remove entries above the old barrier. The remaining tip and
+        // witness floor alone cannot prove that the prior quorum's history survived.
+        self.replay_base.position.0 == 0
+            && ReplicaMeta::point_ge(self.log.last_point, self.log.min_witness_point)
+    }
 }
 
 /// Probes `peer` during epoch recovery, fencing it at `ctx.epoch` (`A1`), and paginates through
-/// its full log whenever `peer` holds a newer `(epoch, position)` than `local_replica` (`A2`, `A4`)
-/// and satisfies `min_adopt_epoch` (when set).
+/// its available suffix whenever `peer` holds a newer `(epoch, position)` than `local_replica` (`A2`, `A4`)
+/// and satisfies `min_adopt_epoch` (when set). A peer without a matching replay boundary
+/// is fenced and skipped.
 pub(crate) async fn probe_peer_and_reconcile<E: Env>(
     env: &E,
     log: &E::Log,
@@ -42,53 +53,163 @@ pub(crate) async fn probe_peer_and_reconcile<E: Env>(
     peer: &str,
     min_adopt_epoch: Option<Epoch>,
     peer_next_pos: &mut BTreeMap<String, LogPosition>,
-) -> Result<ProbeSummary, ReplError> {
+) -> Result<Option<ProbeSummary>, ReplError> {
     let reply = send_probe_rpc(env, ctx, peer, LogPosition(0), 0).await?;
-    let (peer_last, peer_commit) = (reply.last_point, reply.commit_index);
-    if !reply.entries.is_empty() {
-        return Err(ReplError::Codec(format!(
-            "peer {peer} returned {} entries for max_entries=0 probe",
-            reply.entries.len()
-        )));
-    }
-    if peer_commit > peer_last.position {
-        return Err(ReplError::Codec(format!(
-            "peer {peer} reported commit_index {} > last_point {}",
-            peer_commit.0, peer_last.position.0
-        )));
-    }
-    if peer_last.position.0 > 0 && (peer_last.epoch.0 == 0 || peer_last.epoch > ctx.epoch) {
-        return Err(ReplError::Codec(format!(
-            "peer {peer} reported invalid last_point epoch {} for recovery epoch {}",
-            peer_last.epoch.0, ctx.epoch.0
-        )));
-    }
-    if (reply.min_witness_point.position.0 == 0) != (reply.min_witness_point.epoch.0 == 0)
-        || reply.min_witness_point.epoch > ctx.epoch
-    {
-        return Err(ReplError::Codec(format!(
-            "peer {peer} reported invalid min_witness_point ({}, {}) for recovery epoch {}",
-            reply.min_witness_point.position.0, reply.min_witness_point.epoch.0, ctx.epoch.0
-        )));
-    }
+    validate_probe_metadata(peer, ctx.epoch, &reply, 0)?;
+    local_replica.resync(log).await?;
+    let Some(start) = matching_replay_boundary(env, ctx, local_replica, peer, &reply).await? else {
+        return Ok(None);
+    };
 
+    let peer_last = reply.log.last_point;
     let local_last = local_replica.last_point().await;
     let peer_is_newer =
         (peer_last.epoch, peer_last.position) > (local_last.epoch, local_last.position);
     let allowed_to_adopt = min_adopt_epoch.is_none_or(|min_ep| peer_last.epoch >= min_ep);
     if peer_is_newer && allowed_to_adopt && peer_last.position.0 > 0 {
-        paginate_and_reconcile(env, log, ctx, local_replica, peer, peer_last).await?;
+        paginate_and_reconcile(env, log, ctx, local_replica, peer, &reply, start).await?;
     }
 
     peer_next_pos.insert(
         peer.to_owned(),
         LogPosition(peer_last.position.0.saturating_add(1)),
     );
-    Ok(ProbeSummary {
-        commit_index: peer_commit,
+    Ok(Some(ProbeSummary {
+        commit_index: reply.log.commit_index,
         last_point: peer_last,
-        witness_complete: ReplicaMeta::point_ge(peer_last, reply.min_witness_point),
-    })
+        witness_complete: reply.witness_complete(),
+    }))
+}
+
+/// Confirms the published prior barrier on the same complete, fenced peer
+/// whose log was verified against the local replay boundary.
+pub(super) async fn probe_witness_barrier<E: Env>(
+    env: &E,
+    ctx: ReplicationContext<'_>,
+    peer: &str,
+    summary: ProbeSummary,
+    barrier: LogPoint,
+) -> Result<bool, ReplError> {
+    let Some(before) = barrier.position.0.checked_sub(1) else {
+        return Ok(false);
+    };
+    if barrier.position > summary.last_point.position {
+        return Ok(false);
+    }
+    let cursor = LogPosition(before);
+    let reply = send_probe_rpc(env, ctx, peer, cursor, 1).await?;
+    validate_probe_metadata(peer, ctx.epoch, &reply, 1)?;
+    if reply.log.last_point != summary.last_point || !reply.witness_complete() {
+        return Ok(false);
+    }
+    let [entry] = reply.log.entries.as_slice() else {
+        return Ok(false);
+    };
+    validate_probe_page(
+        &reply.log.entries,
+        cursor,
+        Epoch(0),
+        ctx.epoch,
+        summary.last_point,
+    )?;
+    Ok(entry.epoch == barrier.epoch
+        && LogRecord::decode(&entry.payload)?
+            == LogRecord::Barrier {
+                epoch: barrier.epoch,
+            })
+}
+
+fn validate_probe_metadata(
+    peer: &str,
+    epoch: Epoch,
+    reply: &ProbeReply,
+    max_entries: usize,
+) -> Result<(), ReplError> {
+    let ProbeLog {
+        last_point: last,
+        commit_index,
+        min_witness_point: witness,
+        ref entries,
+        ..
+    } = reply.log;
+    if entries.len() > max_entries {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} returned {} entries for max_entries={max_entries} probe",
+            entries.len()
+        )));
+    }
+    if commit_index > last.position {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} reported commit_index {} > last_point {}",
+            commit_index.0, last.position.0
+        )));
+    }
+    validate_probe_point(peer, "last_point", last, epoch)?;
+    validate_probe_point(peer, "min_witness_point", witness, epoch)?;
+    let base = reply.replay_base;
+    validate_probe_point(peer, "replay_base", base, epoch)?;
+    if base.position > last.position
+        || base.epoch > last.epoch
+        || (base.position == last.position && base != last)
+    {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} reported replay base {base:?} inconsistent with tip {last:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_probe_point(
+    peer: &str,
+    field: &str,
+    point: LogPoint,
+    epoch: Epoch,
+) -> Result<(), ReplError> {
+    if (point.position.0 == 0) != (point.epoch.0 == 0) || point.epoch > epoch {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} reported invalid {field} ({}, {}) for recovery epoch {}",
+            point.position.0, point.epoch.0, epoch.0
+        )));
+    }
+    Ok(())
+}
+
+async fn matching_replay_boundary<E: Env>(
+    env: &E,
+    ctx: ReplicationContext<'_>,
+    local_replica: &ReplicaState,
+    peer: &str,
+    reply: &ProbeReply,
+) -> Result<Option<LogPoint>, ReplError> {
+    let local_base = local_replica.replay_base().await;
+    let peer_base = reply.replay_base;
+    if peer_base.position >= local_base.position {
+        return Ok(
+            (local_replica.point_at(peer_base.position).await == Some(peer_base))
+                .then_some(peer_base),
+        );
+    }
+    if reply.log.last_point.position < local_base.position {
+        return Ok(None);
+    }
+
+    // The peer starts earlier. Fetch the entry at our base to verify its epoch
+    // before attempting any reconciliation above that boundary.
+    let cursor = LogPosition(local_base.position.0 - 1);
+    let entries = probe_page(env, ctx, peer, reply, cursor, 1).await?;
+    match entries.as_slice() {
+        [entry] if entry.position == local_base.position => {
+            validate_probe_page(
+                &entries,
+                cursor,
+                peer_base.epoch,
+                ctx.epoch,
+                reply.log.last_point,
+            )?;
+            Ok((entry.epoch == local_base.epoch).then_some(local_base))
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn paginate_and_reconcile<E: Env>(
@@ -97,27 +218,21 @@ async fn paginate_and_reconcile<E: Env>(
     ctx: ReplicationContext<'_>,
     local_replica: &ReplicaState,
     peer: &str,
-    target_last: LogPoint,
+    reply: &ProbeReply,
+    start: LogPoint,
 ) -> Result<(), ReplError> {
-    let mut cursor = LogPosition(0);
-    let mut min_epoch = Epoch(0);
+    let target_last = reply.log.last_point;
+    let mut cursor = start.position;
+    let mut min_epoch = start.epoch;
     for _ in 0..MAX_PROBE_PAGES {
         if cursor >= target_last.position {
             break;
         }
-        let page_entries = send_probe_rpc(env, ctx, peer, cursor, MAX_ENTRIES_PER_RPC)
-            .await?
-            .entries;
+        let page_entries = probe_page(env, ctx, peer, reply, cursor, MAX_ENTRIES_PER_RPC).await?;
         if page_entries.is_empty() {
             return Err(ReplError::Codec(format!(
                 "peer {peer} returned empty probe page at cursor {} before target {}",
                 cursor.0, target_last.position.0
-            )));
-        }
-        if page_entries.len() > MAX_ENTRIES_PER_RPC {
-            return Err(ReplError::Codec(format!(
-                "peer {peer} returned {} probe entries exceeding max {MAX_ENTRIES_PER_RPC}",
-                page_entries.len()
             )));
         }
         let (page_end, page_epoch) =
@@ -158,6 +273,30 @@ async fn paginate_and_reconcile<E: Env>(
     Ok(())
 }
 
+async fn probe_page<E: Env>(
+    env: &E,
+    ctx: ReplicationContext<'_>,
+    peer: &str,
+    initial: &ProbeReply,
+    cursor: LogPosition,
+    max_entries: usize,
+) -> Result<Vec<LogEntry>, ReplError> {
+    let reply = send_probe_rpc(env, ctx, peer, cursor, max_entries).await?;
+    if reply.replay_base != initial.replay_base {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} changed replay base during probe pagination"
+        )));
+    }
+    let entries = reply.log.entries;
+    if entries.len() > max_entries {
+        return Err(ReplError::Codec(format!(
+            "peer {peer} returned {} probe entries exceeding max {max_entries}",
+            entries.len()
+        )));
+    }
+    Ok(entries)
+}
+
 async fn send_probe_rpc<E: Env>(
     env: &E,
     ctx: ReplicationContext<'_>,
@@ -180,26 +319,22 @@ async fn send_probe_rpc<E: Env>(
             position: ctx.commit_index,
             reason: format!("probe to {peer} failed: {e}"),
         })?;
-    match decode_rpc::<ProbeResponse>(&raw)? {
-        ProbeResponse::Ok {
-            promised_epoch,
-            last_point,
-            commit_index,
-            min_witness_point,
-            entries,
-        } => {
-            validate_response_epoch(ctx.epoch, promised_epoch)?;
-            Ok(ProbeReply {
-                last_point,
-                commit_index,
-                min_witness_point,
-                entries,
-            })
+    let (log, replay_base) = match decode_rpc::<ProbeResponse>(&raw)? {
+        ProbeResponse::Ok(log) => (log, LogPoint::default()),
+        ProbeResponse::WithReplayBase { replay_base, log } => {
+            if replay_base.position.0 == 0 {
+                return Err(ReplError::Codec(format!(
+                    "peer {peer} reported an empty replay base"
+                )));
+            }
+            (log, replay_base)
         }
         ProbeResponse::Fenced { promised_epoch } => {
-            Err(fenced_response_error(ctx.epoch, promised_epoch))
+            return Err(fenced_response_error(ctx.epoch, promised_epoch));
         }
-    }
+    };
+    validate_response_epoch(ctx.epoch, log.promised_epoch)?;
+    Ok(ProbeReply { log, replay_base })
 }
 
 fn validate_probe_page(
@@ -209,11 +344,12 @@ fn validate_probe_page(
     recovery_epoch: Epoch,
     target_last: LogPoint,
 ) -> Result<(LogPosition, Epoch), ReplError> {
-    let mut expected_pos = cursor
-        .0
-        .checked_add(1)
-        .ok_or_else(|| ReplError::Codec("probe cursor overflow".to_owned()))?;
+    let mut previous = cursor;
     for entry in entries {
+        let expected_pos = previous
+            .0
+            .checked_add(1)
+            .ok_or_else(|| ReplError::Codec("probe cursor overflow".to_owned()))?;
         if entry.position.0 != expected_pos {
             return Err(ReplError::Codec(format!(
                 "non-contiguous probe entry: expected pos {expected_pos}, got {}",
@@ -234,9 +370,7 @@ fn validate_probe_page(
         }
         validate_log_entry_record(entry)?;
         min_epoch = entry.epoch;
-        expected_pos = expected_pos
-            .checked_add(1)
-            .ok_or_else(|| ReplError::Codec("probe entry position overflow".to_owned()))?;
+        previous = entry.position;
     }
     let last = entries.last().expect("validated non-empty page");
     if last.position == target_last.position && last.epoch != target_last.epoch {

@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 
 use strata_substrate::{
     DurabilityClass, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, ReplicaMeta,
+    LogRecoveryCheckpoint, LogReplayPage, ReplicaMeta,
 };
 use tokio::sync::oneshot;
 
@@ -277,6 +277,20 @@ impl LogDevice for PartitionJournal {
         ready(
             self.runtime
                 .read(self.partition_id(), |state| state.read(from, max)),
+        )
+    }
+
+    fn read_for_replay(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> impl Future<Output = Result<LogReplayPage, LogError>> + Send {
+        ready(
+            self.runtime
+                .read(self.partition_id(), |state| LogReplayPage {
+                    base: Some(state.base),
+                    entries: state.read(from, max),
+                }),
         )
     }
 

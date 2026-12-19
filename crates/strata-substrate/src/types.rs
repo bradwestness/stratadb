@@ -239,6 +239,17 @@ pub struct LogEntry {
     pub payload: Bytes,
 }
 
+/// A page of confirmed entries and, when available, their replay base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogReplayPage {
+    /// Exact predecessor of the first retained entry, or the tip of a base-only log.
+    ///
+    /// `None` means the device does not expose a replay base.
+    pub base: Option<LogPoint>,
+    /// Entries in ascending position order, starting at or after the requested position.
+    pub entries: Vec<LogEntry>,
+}
+
 /// Advisory recovery point and a digest of the journal prefix in its partition generation.
 /// Recovery must verify both the digest and the current activation history before reusing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

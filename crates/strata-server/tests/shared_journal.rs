@@ -1,16 +1,23 @@
 #![cfg(target_os = "linux")]
 
+#[path = "shared_journal/owner_restart.rs"]
+mod owner_restart;
+
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::Path;
 
 use bytes::Bytes;
 use strata_host::NodeJournal;
+use strata_host::peer_bridge::{probe_response_from_proto, probe_response_to_proto};
 use strata_node::TierProfile;
+use strata_node::repl::{LogRecord, ProbeRequest, ProbeResponse, ReplicaState};
 use strata_proto::v1;
 use strata_proto::v1::strata_data_client::StrataDataClient;
 use strata_server::{LogAdapterKind, RunningNode, ServerConfig, boot_node, dev_config};
-use strata_substrate::{DurabilityClass, Env, LogDevice, LogError};
+use strata_substrate::{
+    DurabilityClass, Env, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta,
+};
 use tempfile::TempDir;
 
 fn config(dir: &Path, adapter: LogAdapterKind, partition: &str) -> ServerConfig {
@@ -96,6 +103,126 @@ async fn full_profile_serves_durable_data_from_the_shared_journal() {
         assert_eq!(duplicate.version, Some(version));
         node.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn replica_recovers_a_base_only_shared_log_and_appends_from_its_tip() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path(), LogAdapterKind::SharedVolumeFile, "p0");
+    let base = LogPoint {
+        position: LogPosition(17),
+        epoch: Epoch(3),
+    };
+    let node = boot_node(&cfg).unwrap();
+    let log = node.env().log_device().unwrap();
+    log.save_meta(&ReplicaMeta {
+        promised_epoch: base.epoch,
+        min_witness_point: base,
+    })
+    .await
+    .unwrap();
+    log.reset(base).await.unwrap();
+    drop(node);
+
+    let node = boot_node(&cfg).unwrap();
+    let log = node.env().log_device().unwrap();
+    let replica = ReplicaState::open("p0", log).await.unwrap();
+    assert_eq!(replica.last_point().await, base);
+    assert_eq!(replica.last_entry().await, None);
+    assert_eq!(replica.point_at(LogPosition(0)).await, None);
+    assert_eq!(replica.commit_index().await, LogPosition(0));
+    let probe = replica
+        .handle_probe(
+            log,
+            &ProbeRequest {
+                partition_id: "p0".into(),
+                epoch: base.epoch,
+                entries_after: LogPosition(0),
+                max_entries: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let wire = probe_response_to_proto(&probe).unwrap();
+    assert_eq!(probe_response_from_proto(wire).unwrap(), probe);
+    assert!(matches!(
+        probe, ProbeResponse::WithReplayBase { replay_base, log }
+        if replay_base == base && log.last_point == base && log.entries.is_empty()
+    ));
+
+    let tail = LogPoint {
+        position: LogPosition(18),
+        epoch: Epoch(4),
+    };
+    let entry = LogEntry {
+        position: tail.position,
+        epoch: tail.epoch,
+        payload: LogRecord::Barrier { epoch: tail.epoch }.encode().unwrap(),
+    };
+    assert_eq!(
+        replica
+            .append_as_owner(log, "p0", tail.epoch, base, std::slice::from_ref(&entry))
+            .await
+            .unwrap(),
+        tail
+    );
+    drop(node);
+
+    let node = boot_node(&cfg).unwrap();
+    let log = node.env().log_device().unwrap();
+    let replica = ReplicaState::open("p0", log).await.unwrap();
+    assert_eq!(replica.point_at(base.position).await, Some(base));
+    assert_eq!(replica.last_point().await, tail);
+    assert_eq!(replica.last_entry().await, Some(entry));
+}
+
+#[tokio::test]
+async fn shared_reset_requires_a_durable_promise_covering_its_base() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(dir.path(), LogAdapterKind::SharedVolumeFile, "p0");
+    let base = LogPoint {
+        position: LogPosition(17),
+        epoch: Epoch(4),
+    };
+    let prior = LogEntry {
+        position: LogPosition(1),
+        epoch: Epoch(3),
+        payload: LogRecord::Barrier { epoch: Epoch(3) }.encode().unwrap(),
+    };
+    let node = boot_node(&cfg).unwrap();
+    let log = node.env().log_device().unwrap();
+    log.save_meta(&ReplicaMeta {
+        promised_epoch: prior.epoch,
+        ..ReplicaMeta::default()
+    })
+    .await
+    .unwrap();
+    log.append(None, std::slice::from_ref(&prior))
+        .await
+        .unwrap();
+    assert!(matches!(log.reset(base).await, Err(LogError::Io(message))
+        if message.contains("exceeds durable promise")));
+    drop(node);
+
+    let node = boot_node(&cfg).unwrap();
+    let log = node.env().log_device().unwrap();
+    let replica = ReplicaState::open("p0", log).await.unwrap();
+    assert_eq!(replica.last_entry().await, Some(prior));
+    log.save_meta(&ReplicaMeta {
+        promised_epoch: base.epoch,
+        ..ReplicaMeta::default()
+    })
+    .await
+    .unwrap();
+    log.reset(base).await.unwrap();
+    drop(node);
+
+    let node = boot_node(&cfg).unwrap();
+    let replica = ReplicaState::open("p0", node.env().log_device().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(replica.last_point().await, base);
+    assert_eq!(replica.last_entry().await, None);
 }
 
 #[tokio::test]

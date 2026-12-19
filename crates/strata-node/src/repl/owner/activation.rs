@@ -88,7 +88,29 @@ impl PartitionOwner {
         }
 
         let peers = self.peer_ids();
-        let probed = self.probe_and_reconcile_peers(env, log, &peers).await?;
+        let recovered_commit = self.recover_activation_prefix(env, log, &peers).await?;
+        let barrier_res =
+            ensure_epoch_barrier(env.primary_store(), log, &self.head, &self.local_replica).await;
+        let barrier_pos = self.map_fenced(barrier_res)?;
+        self.replicate_all_peers(env, &peers, barrier_pos).await?;
+        Ok(PreparedActivation {
+            head_token: self.head_token.clone(),
+            barrier: LogPoint {
+                epoch: self.head.epoch,
+                position: barrier_pos,
+            },
+            recovered_commit,
+        })
+    }
+
+    async fn recover_activation_prefix<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+        peers: &[String],
+    ) -> Result<LogPosition, ReplError> {
+        let probed = self.probe_and_reconcile_peers(env, log, peers).await?;
+        let probed_tip = self.local_replica.last_point().await;
         let mut recovered_commit = probed.commit_index;
 
         if self.head.degraded {
@@ -124,17 +146,13 @@ impl PartitionOwner {
         let prev_commit = self.map_fenced(prev_res)?;
         recovered_commit = recovered_commit.max(prev_commit);
 
-        let barrier_res =
-            ensure_epoch_barrier(env.primary_store(), log, &self.head, &self.local_replica).await;
-        let barrier_pos = self.map_fenced(barrier_res)?;
-        self.replicate_all_peers(env, &peers, barrier_pos).await?;
-        Ok(PreparedActivation {
-            head_token: self.head_token.clone(),
-            barrier: LogPoint {
-                epoch: self.head.epoch,
-                position: barrier_pos,
-            },
-            recovered_commit,
-        })
+        if !probed.skipped_peers.is_empty() && self.local_replica.last_point().await != probed_tip {
+            let retried = self
+                .probe_and_reconcile_peers(env, log, &probed.skipped_peers)
+                .await?;
+            recovered_commit = recovered_commit.max(retried.commit_index);
+        }
+
+        Ok(recovered_commit)
     }
 }

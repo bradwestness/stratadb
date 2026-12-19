@@ -113,6 +113,13 @@ impl<'a> PartitionTail<'a> {
     ) -> Result<bool, StageError> {
         match op {
             JournalOp::Reset(base) => {
+                if base.epoch > self.promise {
+                    return Err(LogError::Io(format!(
+                        "reset base epoch {} exceeds durable promise {}",
+                        base.epoch.0, self.promise.0
+                    ))
+                    .into());
+                }
                 let reset = control(ControlKind::Reset, partition_id, self.promise, *base);
                 reset.encode()?;
                 records.push(reset);

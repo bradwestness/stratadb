@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ReplicaMeta};
 
 use super::error::ReplError;
+use super::replica_replay::reconcile_tail;
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
     estimated_entry_wire_bytes,
@@ -16,7 +17,7 @@ use super::rpc::{
 pub(crate) struct ReplicaInner {
     pub promise: watch::Sender<Epoch>,
     pub min_witness_point: LogPoint,
-    pub base_point: LogPoint,
+    pub replay_base: Option<LogPoint>,
     pub commit_index: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
     pub resync: JournalResync,
@@ -42,7 +43,7 @@ impl ReplicaInner {
         self.entries
             .values()
             .next_back()
-            .map_or(self.base_point, |entry| LogPoint {
+            .map_or(self.replay_base.unwrap_or_default(), |entry| LogPoint {
                 position: entry.position,
                 epoch: entry.epoch,
             })
@@ -77,26 +78,13 @@ impl ReplicaInner {
     }
 
     pub(crate) fn matches_prev(&self, prev: LogPoint) -> bool {
-        if prev.position == LogPosition(0) {
-            return prev.epoch == Epoch(0) && self.base_point.position == LogPosition(0);
-        }
-        if prev.position == self.base_point.position {
-            return prev.epoch == self.base_point.epoch;
-        }
-        self.entries
-            .get(&prev.position)
-            .is_some_and(|entry| entry.epoch == prev.epoch)
+        self.point_at(prev.position) == Some(prev)
     }
 
     pub(crate) fn point_at(&self, position: LogPosition) -> Option<LogPoint> {
-        if position == LogPosition(0) && self.base_point.position == LogPosition(0) {
-            return Some(LogPoint {
-                position: LogPosition(0),
-                epoch: Epoch(0),
-            });
-        }
-        if position == self.base_point.position {
-            return Some(self.base_point);
+        let base = self.replay_base.unwrap_or_default();
+        if position == base.position {
+            return Some(base);
         }
         self.entries.get(&position).map(|e| LogPoint {
             position: e.position,
@@ -275,37 +263,6 @@ pub(crate) async fn resync_from_log_inner<L: LogDevice>(
     sync_meta_inner(log, guard).await?;
     guard.resync = JournalResync::Clean;
     Ok(())
-}
-
-async fn reconcile_tail<L: LogDevice>(
-    log: &L,
-    guard: &mut ReplicaInner,
-    mut from: LogPosition,
-) -> Result<(), ReplError> {
-    // The uncertain append cannot have touched the committed prefix. Discard
-    // only the affected index suffix before reconstructing it in place.
-    drop(guard.entries.split_off(&from));
-    loop {
-        let chunk = log.read(from, 1024).await?;
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        for entry in chunk {
-            if entry.position != from {
-                return Err(ReplError::Codec(format!(
-                    "non-contiguous journal tail at position {} (found {})",
-                    from.0, entry.position.0
-                )));
-            }
-            guard.entries.insert(from, entry);
-            let Some(next) = from.0.checked_add(1) else {
-                return Ok(());
-            };
-            from = LogPosition(next);
-        }
-        guard.resync = JournalResync::Tail(from);
-        tokio::task::yield_now().await;
-    }
 }
 
 /// Persists any required witness floor and durably appends `to_append` (with conflict truncation

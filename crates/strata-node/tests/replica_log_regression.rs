@@ -549,12 +549,12 @@ async fn cancelled_save_meta_in_ensure_min_witness_point_forces_resync_before_ne
         .expect("join probe_task")
         .expect("probe rpc ok");
     match probe_resp {
-        ProbeResponse::Ok {
+        ProbeResponse::Ok(strata_node::repl::ProbeLog {
             min_witness_point, ..
-        } => {
+        }) => {
             assert_eq!(min_witness_point, catchup_target);
         }
-        other @ ProbeResponse::Fenced { .. } => {
+        other => {
             panic!("expected ProbeResponse::Ok with witness point, got {other:?}")
         }
     }

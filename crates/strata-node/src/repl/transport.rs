@@ -96,11 +96,13 @@ pub(crate) async fn replicate_to_peer_bounded<E: Env>(
         return Ok(Some(LogPosition(0)));
     }
     let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+    // Confirm an already-reached target with an empty append. A reset-backed
+    // peer may have the target as its base and no point immediately before it.
     let mut next_pos = peer_next_pos
         .get(peer)
         .copied()
         .unwrap_or(LogPosition(1))
-        .min(target_pos);
+        .min(LogPosition(target_pos.0.saturating_add(1)));
     if next_pos.0 == 0 {
         next_pos = LogPosition(1);
     }
