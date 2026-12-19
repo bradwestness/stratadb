@@ -125,15 +125,14 @@ async fn staged_attachment_rejects_a_reset_after_resume_preparation() {
     ctx.archive_durability
         .record_degraded_commit(cut.position, tokio::time::Instant::now());
     ctx.env.log_device().unwrap().reset(cut).await.unwrap();
-    let error = ctx
-        .install_recovered_store(store, archive)
-        .await
-        .unwrap_err();
+    let Err((error, _)) = ctx.install_recovered_store(store, archive).await else {
+        panic!("owner store was installed after its journal was reset");
+    };
     assert_eq!(
         error.to_string(),
         "staged A5 archive resume proof no longer matches the journal"
     );
-    assert!(installation_after_error(&ctx, error).is_err());
+    assert!(installation_after_error(&ctx, error, None).is_err());
     assert!(ctx.owner_store().await.is_none());
     assert!(!ctx.archive_durability.accepts_degraded_writes());
 }
@@ -156,14 +155,14 @@ async fn prepared_resume_waits_for_replica_resync_before_publishing_coverage() {
     let log = ctx.env.log_device().unwrap();
     interrupt_after_recovery(log, &store).await;
 
-    let attach = archive.attach(&ctx, store);
-    tokio::pin!(attach);
+    let mut attach = Box::pin(archive.attach(&ctx, &store));
     assert!(futures::poll!(&mut attach).is_pending());
     assert!(!ctx.archive_durability.accepts_degraded_writes());
-    let (_store, source) = tokio::time::timeout(Duration::from_secs(5), attach)
+    let attached = tokio::time::timeout(Duration::from_secs(5), attach)
         .await
         .unwrap()
         .unwrap();
+    let (_, source) = attached.finish(&ctx, store);
     assert!(source.is_some());
     assert!(ctx.archive_durability.accepts_degraded_writes());
 }
@@ -207,7 +206,7 @@ async fn staged_attachment_fence_after_final_authority_check_reloads_the_head() 
         attempted.0.epoch
     );
 
-    let Err(error) = archive.attach(&ctx, store).await else {
+    let Err(error) = archive.attach(&ctx, &store).await else {
         panic!("staged archive accepted the superseded plan");
     };
     assert!(matches!(
@@ -216,7 +215,7 @@ async fn staged_attachment_fence_after_final_authority_check_reloads_the_head() 
     ));
     claim_successor(&ctx, &old_owner).await;
     let Startup::WaitForArchive(pending) =
-        installation_after_error(&ctx, with_install_fence(error, || attempted)).unwrap()
+        installation_after_error(&ctx, with_install_fence(error, || attempted), None).unwrap()
     else {
         panic!("expected a fenced installation to reload the head");
     };

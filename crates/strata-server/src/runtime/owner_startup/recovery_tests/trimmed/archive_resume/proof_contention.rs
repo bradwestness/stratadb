@@ -103,7 +103,7 @@ pub(super) async fn timeout_staged_attachment(
     let epoch = store.owner().head().epoch;
     let error = with_pending_replica_append(log, &replica, epoch, async {
         tokio::time::pause();
-        let mut attach = Box::pin(archive.attach(ctx, store));
+        let mut attach = Box::pin(archive.attach(ctx, &store));
         assert!(futures::poll!(&mut attach).is_pending());
         tokio::time::advance(Duration::from_secs(3)).await;
         let Err(error) = attach.await else {
@@ -115,7 +115,8 @@ pub(super) async fn timeout_staged_attachment(
     .await;
     assert!(error.is::<ProofUnavailable>());
     assert!(ctx.owner_store().await.is_none());
-    let Startup::WaitForArchive(pending) = installation_after_error(ctx, error).unwrap() else {
+    let Startup::WaitForArchive(pending) = installation_after_error(ctx, error, None).unwrap()
+    else {
         panic!("expected proof contention to reload the head");
     };
     pending

@@ -79,7 +79,36 @@ impl ReclaimedJournalStartup {
         let Some(anchor) = startup_anchor(replica, log).await? else {
             return Ok(None);
         };
-        let (head, token) = read_head(env, replica.partition_id()).await?;
+        let record = read_head(env, replica.partition_id()).await?;
+        Self::prepare_with_anchor(env, replica, node_id, record, anchor)
+            .await
+            .map(Some)
+    }
+
+    /// Verifies a reclaimed journal against a specific authoritative head observation.
+    /// The installation still confirms that the head and token are current.
+    pub async fn prepare_at_head<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: Option<&str>,
+        record: (PartitionHead, VersionToken),
+    ) -> Result<Option<Self>, DocError> {
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let Some(anchor) = startup_anchor(replica, log).await? else {
+            return Ok(None);
+        };
+        Self::prepare_with_anchor(env, replica, node_id, record, anchor)
+            .await
+            .map(Some)
+    }
+
+    async fn prepare_with_anchor<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: Option<&str>,
+        (head, token): (PartitionHead, VersionToken),
+        anchor: LogReplayAnchor,
+    ) -> Result<Self, DocError> {
         let scope = startup_scope(&head)?;
         let context = DocumentReplayContext::from_base(&anchor.base, &scope)?;
         let expiration = entry_at(replica, context.expiration_entry)
@@ -89,14 +118,14 @@ impl ReclaimedJournalStartup {
         verify_cut_tables(env, &context).await?;
         let (witness, legacy_archive_verified) =
             startup_witness(env, replica, &head, &context, &expiration, node_id).await?;
-        Ok(Some(Self {
+        Ok(Self {
             head,
             token,
             anchor,
             expiration,
             witness,
             legacy_archive_verified,
-        }))
+        })
     }
 
     /// Installs the proved local commit floor and returns the latest verified head and token.

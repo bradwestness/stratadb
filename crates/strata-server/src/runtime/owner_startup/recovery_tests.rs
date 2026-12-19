@@ -8,10 +8,11 @@ use std::pin::pin;
 use bytes::Bytes;
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head};
-use strata_node::doc::PutRequest;
+use strata_node::doc::{DocError, DocStoreConfig, PartitionDocumentStore, PutRequest};
 use strata_proto::v1::{self, key_value, strata_data_server::StrataData};
 use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore};
 
+use crate::archive_runtime::PreparedOwnerArchive;
 use crate::config::dev_config;
 use crate::grpc::data_service::StrataDataService;
 use crate::runtime::RunningNode;
@@ -144,10 +145,9 @@ async fn successor_during_archive_preparation_prevents_owner_publication() {
         .await
         .unwrap();
     claim_successor(&ctx, store.owner()).await;
-    let err = ctx
-        .install_recovered_store(store, archive)
-        .await
-        .unwrap_err();
+    let Err((err, _)) = ctx.install_recovered_store(store, archive).await else {
+        panic!("superseded owner store was installed");
+    };
     assert!(matches!(
         err.downcast_ref::<DocError>(),
         Some(DocError::Repl(ReplError::Fenced {
@@ -224,7 +224,7 @@ async fn hot_eventual_get_completes_during_the_final_owner_authority_check() {
     assert_eq!(read.read_position, version.position.0);
     assert_eq!(read.document.unwrap().json, json);
     drop(coordination_gate);
-    publish.await.unwrap();
+    assert!(publish.await.is_ok());
     assert!(ctx.owner_store().await.is_some());
 }
 
@@ -246,10 +246,14 @@ async fn start_with_unavailable_manifest(
             .streams()
             .clone(),
     );
-    let worker = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
-        .await
-        .unwrap()
-        .unwrap();
+    let worker = archive_runtime::prepare_bootstrap(
+        &mut ctx,
+        Some(&mut (head.clone(), token.clone())),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let ctx = Arc::new(ctx);
     let uploader = worker.spawn(&ctx);
     // A regular file where the manifest directory belongs makes the real

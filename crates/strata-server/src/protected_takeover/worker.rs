@@ -74,6 +74,10 @@ async fn recover_owner(
     let Some(replica) = &ctx.replica else {
         return Ok(());
     };
+    // A reclaimed journal can serve passive reads. Sealed replay needs the local prefix.
+    if replica.replay_base().await.position.0 != 0 {
+        return Ok(());
+    }
     let mut shutdown = ctx.subscribe_shutdown();
     let mut interval = tokio::time::interval(RECOVERY_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);

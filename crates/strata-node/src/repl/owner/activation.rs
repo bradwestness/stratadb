@@ -2,8 +2,8 @@
 
 use strata_substrate::{Env, LogPoint, LogPosition, VersionToken};
 
-use crate::coord::load_head;
 use crate::coord::takeover::confirm_takeover_fence;
+use crate::coord::{PartitionHead, load_head};
 
 use super::super::degraded_recovery::recover_degraded_segments;
 use super::super::quorum_recovery::{
@@ -19,6 +19,25 @@ pub(super) struct PreparedActivation {
 }
 
 impl PartitionOwner {
+    /// Returns whether this controller staged the barrier for this exact
+    /// activation head before its CAS outcome became ambiguous.
+    #[must_use]
+    pub fn attempted_staged_activation(&self, head: &PartitionHead) -> bool {
+        self.ambiguous_activation
+            .as_ref()
+            .is_some_and(|proposal| &proposal.head == head)
+    }
+
+    pub(super) fn discard_unconfirmed_activation_uploads(&mut self) {
+        if (self.prepared_activation.is_some() || self.ambiguous_activation.is_some())
+            && !self.attempted_staged_activation(&self.head)
+        {
+            self.prepared_activation = None;
+            self.ambiguous_activation = None;
+            self.degraded_uploaded_pos = self.degraded_committed_uploaded_pos;
+        }
+    }
+
     /// Checks the recovered head and local promise after document replay.
     pub(crate) async fn verify_recovered_authority<E: Env>(
         &mut self,
@@ -57,11 +76,13 @@ impl PartitionOwner {
             &mut self.head_token,
             barrier_pos,
             stage_scope,
+            &mut self.ambiguous_activation,
         )
         .await;
         self.map_fenced(cas_res)?;
         self.require_staged_archive_mode()?;
         self.prepared_activation = None;
+        self.ambiguous_activation = None;
         // An activation conflict can adopt a head whose durable A5 prefix extends
         // past this attempt's barrier. Recovery must verify that prefix before serving.
         if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(barrier_pos) {

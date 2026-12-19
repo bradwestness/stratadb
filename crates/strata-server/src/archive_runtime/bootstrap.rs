@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::{Context, Result, ensure};
 use strata_node::coord::{PartitionHead, RetentionClass, load_head_for_readback};
 use strata_node::doc::{ArchivePrefix, DocError, JournalUploadQueue, PartitionDocumentStore};
-use strata_node::repl::ReplError;
+use strata_node::repl::{ReplError, ReplicaState};
 use strata_substrate::{
     Env, Epoch, LogReplayAnchor, ObjectStore, SharedPrimaryStore, VersionToken,
 };
@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::grpc::ServerContext;
+use crate::runtime::retry_reclaimed_proof;
 
 use super::{
     ArchiveDrive, ArchiveSource, ArchiveWorker, ProofCancelled, resume, validate_staged_scope,
@@ -33,6 +34,18 @@ pub(crate) struct BootstrapArchive {
 struct ReclaimedCoverage {
     pending: PendingCoverage,
     proof: resume::ResumeProof,
+    startup_token: VersionToken,
+    retired: watch::Sender<bool>,
+}
+
+impl ReclaimedCoverage {
+    fn check_available(&self) -> Result<()> {
+        ensure!(
+            !*self.retired.borrow(),
+            "reclaimed startup archive was retired"
+        );
+        self.pending.check_available()
+    }
 }
 
 impl BootstrapArchive {
@@ -60,6 +73,9 @@ impl BootstrapArchive {
         reclaimed: Option<ReclaimedCoverage>,
     ) -> (Self, BootstrapWorker) {
         let (tx, applied) = oneshot::channel();
+        let retired = reclaimed
+            .as_ref()
+            .map(|coverage| coverage.retired.subscribe());
         let archive = Self {
             generation: head.generation,
             retention_class: head.retention_class,
@@ -67,13 +83,20 @@ impl BootstrapArchive {
             applied: StdMutex::new(Some(tx)),
             reclaimed,
         };
-        (archive, BootstrapWorker { worker, applied })
+        (
+            archive,
+            BootstrapWorker {
+                worker,
+                applied,
+                retired,
+            },
+        )
     }
 
     pub(crate) fn queue(&self, head: &PartitionHead) -> Result<Arc<Mutex<JournalUploadQueue>>> {
         self.verify_scope(head)?;
         if let Some(reclaimed) = &self.reclaimed {
-            reclaimed.pending.check_available()?;
+            reclaimed.check_available()?;
         }
         Ok(Arc::clone(&self.queue))
     }
@@ -86,10 +109,39 @@ impl BootstrapArchive {
         Ok(())
     }
 
-    pub(crate) fn discard_reclaimed_coverage(&self) {
+    pub(crate) fn retire_reclaimed(&self) {
         if let Some(reclaimed) = &self.reclaimed {
             reclaimed.pending.discard();
+            reclaimed.retired.send_replace(true);
         }
+    }
+
+    pub(crate) async fn recover_passive(
+        &self,
+        ctx: &ServerContext,
+        replica: &ReplicaState,
+        peer_epoch: Epoch,
+    ) -> Result<()> {
+        if self.reclaimed.is_some() {
+            self.retire_reclaimed();
+            recover_passive_replica(
+                ctx.env.as_ref(),
+                replica,
+                &ctx.node_id,
+                ReplError::Fenced {
+                    promised_epoch: peer_epoch,
+                }
+                .into(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_resume_reclaimed_owner(&self, token: &VersionToken) -> bool {
+        self.reclaimed.as_ref().is_some_and(|reclaimed| {
+            reclaimed.startup_token == *token && reclaimed.check_available().is_ok()
+        })
     }
 
     async fn attach(
@@ -135,23 +187,37 @@ impl BootstrapArchive {
 pub(crate) struct BootstrapWorker {
     worker: ArchiveWorker,
     applied: oneshot::Receiver<AppliedPrefix>,
+    retired: Option<watch::Receiver<bool>>,
 }
 
 impl BootstrapWorker {
     pub(crate) fn spawn(self, ctx: &Arc<ServerContext>) -> JoinHandle<Result<()>> {
         let ctx = Arc::clone(ctx);
         tokio::spawn(async move {
-            self.worker
-                .run(&ctx, true, async { self.applied.await.ok() })
-                .await
+            let Self {
+                worker,
+                applied,
+                retired,
+            } = self;
+            let retirement = async {
+                match retired {
+                    Some(mut retired) => crate::grpc::wait_for_shutdown(&mut retired).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = retirement => Ok(()),
+                result = worker.run(&ctx, true, async { applied.await.ok() }) => result,
+            }
         })
     }
 }
 
 pub(crate) async fn prepare_bootstrap(
     ctx: &mut ServerContext,
-    head: Option<&PartitionHead>,
-    reclaimed: Option<(&LogReplayAnchor, &VersionToken)>,
+    head: Option<&mut (PartitionHead, VersionToken)>,
+    reclaimed: Option<&LogReplayAnchor>,
 ) -> Result<Option<BootstrapWorker>> {
     let store = ctx.env.shared_primary_store();
     prepare_bootstrap_with_readback(ctx, head, reclaimed, store.as_ref()).await
@@ -159,27 +225,64 @@ pub(crate) async fn prepare_bootstrap(
 
 pub(crate) async fn prepare_bootstrap_with_readback(
     ctx: &mut ServerContext,
-    head: Option<&PartitionHead>,
-    reclaimed: Option<(&LogReplayAnchor, &VersionToken)>,
+    record: Option<&mut (PartitionHead, VersionToken)>,
+    reclaimed: Option<&LogReplayAnchor>,
     readback: &impl ObjectStore,
 ) -> Result<Option<BootstrapWorker>> {
-    let Some(head) =
-        head.filter(|head| ctx.staged_a5.is_some() && head.owner == ctx.node_id && head.degraded)
+    let Some(record) = record
+        .filter(|(head, _)| ctx.staged_a5.is_some() && head.owner == ctx.node_id && head.degraded)
     else {
         return Ok(None);
     };
-    let restart = should_stage_restart(ctx, head).await;
+    let (head, token) = &*record;
+    let restart = reclaimed.is_some() || should_stage_restart(ctx, head).await;
     if !restart && !should_stage_startup(ctx, head) {
         return Ok(None);
     }
     validate_staged_scope(ctx, head)?;
-    let (archive, worker) = if let Some((anchor, token)) = reclaimed {
-        prepare_reclaimed_bootstrap(ctx, head, anchor, token, readback).await?
+    let (archive, worker) = if let Some(anchor) = reclaimed {
+        match prepare_reclaimed_bootstrap(ctx, head, anchor, token, readback).await {
+            Ok(prepared) => prepared,
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<ReplError>(),
+                    Some(ReplError::Fenced { .. })
+                ) =>
+            {
+                *record = recover_superseded_startup(ctx, err).await?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         BootstrapArchive::open(ctx, head, complete_journal_plan(ctx, head, restart).await?)?
     };
     ctx.bootstrap_archive = Some(archive);
     Ok(Some(worker))
+}
+
+async fn recover_superseded_startup(
+    ctx: &ServerContext,
+    fenced: anyhow::Error,
+) -> Result<(PartitionHead, VersionToken)> {
+    let replica = ctx.replica.as_deref().context("missing startup replica")?;
+    recover_passive_replica(ctx.env.as_ref(), replica, &ctx.node_id, fenced).await
+}
+
+pub(crate) async fn recover_passive_replica<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    node_id: &str,
+    fenced: anyhow::Error,
+) -> Result<(PartitionHead, VersionToken)> {
+    // A previous owner's legacy coverage alone cannot establish a passive commit floor.
+    Box::pin(retry_reclaimed_proof(env, replica, None, |head| {
+        Ok(head.owner != node_id)
+    }))
+    .await
+    .context("verify reclaimed replica after startup archive was fenced")?
+    .map(|(record, _)| record)
+    .ok_or(fenced)
 }
 
 async fn prepare_reclaimed_bootstrap(
@@ -189,14 +292,21 @@ async fn prepare_reclaimed_bootstrap(
     token: &VersionToken,
     readback: &impl ObjectStore,
 ) -> Result<(BootstrapArchive, BootstrapWorker)> {
-    let resumed = resume::find_for_reclaimed_restart(ctx, head, anchor)
+    let replica = ctx.replica.as_deref().context("missing startup replica")?;
+    let promise = replica.promised_epoch().await;
+    ensure!(
+        promise <= head.epoch && (!head.activated || promise == head.epoch),
+        "startup archive proof has an incompatible local promise"
+    );
+    // An interrupted claim can be published before its local promise is raised.
+    let resumed = resume::find_for_reclaimed_restart(ctx, head, anchor, promise)
         .await?
         .context("startup archive proof no longer matches the reclaimed journal")?;
     let proof = resumed.proof.clone();
     resumed
         .install(
             ctx,
-            head.epoch,
+            promise,
             || verify_reclaimed_head(readback, head, token),
             |plan| {
                 ctx.publish_before_shutdown(|| {
@@ -207,7 +317,12 @@ async fn prepare_reclaimed_bootstrap(
                     Ok(BootstrapArchive::from_worker(
                         head,
                         worker,
-                        Some(ReclaimedCoverage { pending, proof }),
+                        Some(ReclaimedCoverage {
+                            pending,
+                            proof,
+                            startup_token: token.clone(),
+                            retired: watch::Sender::new(false),
+                        }),
                     ))
                 })
                 .ok_or(ProofCancelled)?
@@ -301,16 +416,17 @@ impl<'a> PreparedOwnerArchive<'a> {
     pub(crate) async fn attach(
         self,
         ctx: &ServerContext,
-        store: PartitionDocumentStore,
-    ) -> Result<(PartitionDocumentStore, Option<ArchiveSource>)> {
-        match self.0 {
-            OwnerArchive::Deferred(source) => Ok((store, source)),
+        store: &PartitionDocumentStore,
+    ) -> Result<AttachedOwnerArchive> {
+        let mut queue = None;
+        let source = match self.0 {
+            OwnerArchive::Deferred(source) => source,
             OwnerArchive::Bootstrap(mut source, bootstrap) => {
                 bootstrap
                     .attach(ctx, &source, store.owner().head_token())
                     .await?;
                 source.drive = ArchiveDrive::Attached;
-                Ok((store, Some(source)))
+                Some(source)
             }
             OwnerArchive::Staged(mut source, plan) => {
                 let token = store.owner().head_token();
@@ -319,16 +435,32 @@ impl<'a> PreparedOwnerArchive<'a> {
                 })
                 .await?
                 .context("staged A5 archive resume proof no longer matches the journal")?;
-                let queue = Arc::clone(&worker.queue);
-                let store = if ctx.shared_only_a5 {
-                    store.with_shared_a5_archive(queue)
-                } else {
-                    store.with_staged_archive(queue)
-                };
+                queue = Some(Arc::clone(&worker.queue));
                 source.drive = ArchiveDrive::Prepared(Arc::new(Mutex::new(Some(worker))));
-                Ok((store, Some(source)))
+                Some(source)
             }
-        }
+        };
+        Ok(AttachedOwnerArchive { source, queue })
+    }
+}
+
+pub(crate) struct AttachedOwnerArchive {
+    source: Option<ArchiveSource>,
+    queue: Option<Arc<Mutex<JournalUploadQueue>>>,
+}
+
+impl AttachedOwnerArchive {
+    pub(crate) fn finish(
+        self,
+        ctx: &ServerContext,
+        store: PartitionDocumentStore,
+    ) -> (PartitionDocumentStore, Option<ArchiveSource>) {
+        let store = match self.queue {
+            Some(queue) if ctx.shared_only_a5 => store.with_shared_a5_archive(queue),
+            Some(queue) => store.with_staged_archive(queue),
+            None => store,
+        };
+        (store, self.source)
     }
 }
 

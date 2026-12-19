@@ -18,6 +18,16 @@ use crate::repl::{LogRecord, PartitionOwner, ReplError};
 
 const REPLAY_PAGE_SIZE: usize = 512;
 
+fn require_ready(owner: &PartitionOwner) -> Result<(), DocError> {
+    if !owner.is_ready() {
+        return Err(ReplError::EpochNotActivated {
+            epoch: owner.head().epoch,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 impl PartitionDocumentStore {
     /// Activates (or rehydrates) `owner` and replays all committed log entries into the memtable
     /// and durable idempotency table.
@@ -67,19 +77,38 @@ impl PartitionDocumentStore {
         env: &E,
         config: DocStoreConfig,
     ) -> Result<Self, DocError> {
-        validate_config(&config)?;
-        let mut store = Self::new_recovered(owner, config)?;
-        store.state.enable_overlay();
-        let base = RecoveredBase::pin(&store.owner, env).await?;
-        store
-            .replay_folded_prefix(env, base.as_ref().map(|base| base.fold))
+        Self::try_open_recovered_with_overlay(owner, env, config)
+            .await
+            .map_err(|(error, _)| error)
+    }
+
+    /// Recovers the document overlay, returning the activated owner on failure
+    /// so a caller can retry installation without rehydrating replication state.
+    pub async fn try_open_recovered_with_overlay<E: SharedPrimaryStore>(
+        owner: PartitionOwner,
+        env: &E,
+        config: DocStoreConfig,
+    ) -> Result<Self, (DocError, Box<PartitionOwner>)> {
+        if let Err(error) = validate_config(&config).and_then(|()| require_ready(&owner)) {
+            return Err((error, Box::new(owner)));
+        }
+        let mut store = Self::from_recovered_owner(owner, config);
+        match store.replay_overlay(env).await {
+            Ok(()) => Ok(store),
+            Err(error) => Err((error, Box::new(store.into_owner()))),
+        }
+    }
+
+    async fn replay_overlay<E: SharedPrimaryStore>(&mut self, env: &E) -> Result<(), DocError> {
+        self.state.enable_overlay();
+        let base = RecoveredBase::pin(&self.owner, env).await?;
+        self.replay_folded_prefix(env, base.as_ref().map(|base| base.fold))
             .await?;
         if let Some(base) = base {
-            store.state.install_base(Arc::new(base.base));
+            self.state.install_base(Arc::new(base.base));
         }
-        store.sync_applied_log().await?;
-        store.verify_recovered_authority(env).await?;
-        Ok(store)
+        self.sync_applied_log().await?;
+        self.verify_recovered_authority(env).await
     }
 
     /// Rechecks the recovered head and durable replica promise before publishing the store.
@@ -98,13 +127,12 @@ impl PartitionDocumentStore {
     }
 
     fn new_recovered(owner: PartitionOwner, config: DocStoreConfig) -> Result<Self, DocError> {
-        if !owner.is_ready() {
-            return Err(crate::repl::ReplError::EpochNotActivated {
-                epoch: owner.head().epoch,
-            }
-            .into());
-        }
-        Ok(Self {
+        require_ready(&owner)?;
+        Ok(Self::from_recovered_owner(owner, config))
+    }
+
+    fn from_recovered_owner(owner: PartitionOwner, config: DocStoreConfig) -> Self {
+        Self {
             owner,
             idempotency: IdempotencyTable::new(
                 config.max_idempotency_entries,
@@ -118,7 +146,7 @@ impl PartitionDocumentStore {
             committed_hlc_us: 0,
             recovered_archive_base: None,
             archive_prefix: tokio::sync::watch::Sender::new(None),
-        })
+        }
     }
 
     /// Returns the highest applied log position, including activation barriers.

@@ -30,6 +30,7 @@ mod replica_reads;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{install_activated_store, owner_recovery_unavailable};
 use partition_startup::StartupPartition;
+pub(crate) use partition_startup::retry_reclaimed_proof;
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
 const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);
@@ -78,8 +79,9 @@ impl RunningNode {
         let node = boot_node(&cfg)?;
         let (node_cfg, mut env) = node.into_parts();
 
-        let (replica, partition_head, reclaimed) =
-            StartupPartition::open(&env, &node_cfg.node_id, &cfg.network)
+        let protected_streams = takeover.as_ref().map(TakeoverPolicy::streams);
+        let (replica, mut partition_head, reclaimed) =
+            StartupPartition::open(&env, &node_cfg.node_id, &cfg.network, protected_streams)
                 .await?
                 .map_or((None, None, None), |startup| {
                     (Some(startup.replica), Some(startup.head), startup.reclaimed)
@@ -96,10 +98,6 @@ impl RunningNode {
             incarnation.get(),
         )
         .context("construct liveness renewer")?;
-        let _ = renewer
-            .renew(&env)
-            .await
-            .context("publish initial node liveness")?;
         env.set_local_identity(node_cfg.node_id.clone(), incarnation);
 
         let mut ctx = ServerContext::new(
@@ -114,18 +112,20 @@ impl RunningNode {
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
         ctx.shared_only_a5 = cfg.network.shared_only_a5;
-        replica_reads::configure(&mut ctx, partition_head.as_ref().map(|(head, _)| head))?;
         if cfg.network.stages_a5() {
-            ctx.staged_a5 = takeover.as_ref().map(TakeoverPolicy::streams).cloned();
+            ctx.staged_a5 = protected_streams.cloned();
         }
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
-            partition_head.as_ref().map(|(head, _)| head),
-            reclaimed
-                .as_ref()
-                .zip(partition_head.as_ref().map(|(_, token)| token)),
+            partition_head.as_mut(),
+            reclaimed.as_ref(),
         )
         .await?;
+        replica_reads::configure(&mut ctx, partition_head.as_ref().map(|(head, _)| head))?;
+        let _ = renewer
+            .renew(ctx.env.as_ref())
+            .await
+            .context("publish initial node liveness")?;
         let ctx = Arc::new(ctx);
 
         let liveness_task =

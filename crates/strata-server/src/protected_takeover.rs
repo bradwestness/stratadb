@@ -98,6 +98,7 @@ impl TakeoverPolicy {
         &self,
         head: &PartitionHead,
         replica: &ReplicaState,
+        verified_reclaimed_restart: bool,
     ) -> bool {
         if !self.allows_head(head) || head.owner_node_epoch == 0 {
             return false;
@@ -105,7 +106,7 @@ impl TakeoverPolicy {
         if head.requires_protected_a5_recovery() {
             true
         } else if head.activated {
-            !replica.has_intact_barrier_for_epoch(head.epoch).await
+            !verified_reclaimed_restart && !replica.has_intact_barrier_for_epoch(head.epoch).await
         } else {
             head.sealed_recovery_required
         }
