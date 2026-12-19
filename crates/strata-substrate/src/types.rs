@@ -250,6 +250,48 @@ pub struct LogReplayPage {
     pub entries: Vec<LogEntry>,
 }
 
+/// Maximum size of opaque context attached to a confirmed journal replay base.
+pub const MAX_LOG_REPLAY_CONTEXT_BYTES: usize = 256;
+
+/// Exact replay boundary and optional context committed with that boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogReplayBase {
+    /// Exact predecessor of the first retained entry, or the tip of a base-only log.
+    pub point: LogPoint,
+    /// Opaque bytes for higher-level recovery, present only at a nonzero point.
+    /// A reset invalidates this context. Its length is bounded by
+    /// [`MAX_LOG_REPLAY_CONTEXT_BYTES`].
+    pub context: Option<Bytes>,
+}
+
+/// Confirmed journal entries and their replay boundary from the same view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogReplayView {
+    pub base: Option<LogReplayBase>,
+    pub entries: Vec<LogEntry>,
+}
+
+impl From<LogReplayPage> for LogReplayView {
+    fn from(page: LogReplayPage) -> Self {
+        Self {
+            base: page.base.map(|point| LogReplayBase {
+                point,
+                context: None,
+            }),
+            entries: page.entries,
+        }
+    }
+}
+
+impl From<LogReplayView> for LogReplayPage {
+    fn from(view: LogReplayView) -> Self {
+        Self {
+            base: view.base.map(|base| base.point),
+            entries: view.entries,
+        }
+    }
+}
+
 /// Advisory recovery point and a digest of the journal prefix in its partition generation.
 /// Recovery must verify both the digest and the current activation history before reusing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -17,9 +17,9 @@ use strata_node::{StrataNode, TierProfile};
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, Epoch, LogDevice, LogEntry,
-    LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, LogReplayPage, Object, ObjectMeta,
-    ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy, ReplicaMeta, SharedPrimaryStore,
-    StoreError, Stored,
+    LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, LogReplayPage, LogReplayView, Object,
+    ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy, ReplicaMeta,
+    SharedPrimaryStore, StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -246,6 +246,18 @@ impl LogDevice for ConfiguredLogDevice {
             Self::Formatted(log) => log.read_for_replay(from, max).await,
             Self::Shared(log) => log.read_for_replay(from, max).await,
             Self::Memory(log) => log.read_for_replay(from, max).await,
+        }
+    }
+
+    async fn read_replay_view(
+        &self,
+        from: LogPosition,
+        max: usize,
+    ) -> Result<LogReplayView, LogError> {
+        match self {
+            Self::Formatted(log) => log.read_replay_view(from, max).await,
+            Self::Shared(log) => log.read_replay_view(from, max).await,
+            Self::Memory(log) => log.read_replay_view(from, max).await,
         }
     }
 

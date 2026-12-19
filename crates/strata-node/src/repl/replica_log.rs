@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use tokio::sync::watch;
 
-use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ReplicaMeta};
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase, ReplicaMeta,
+};
 
 use super::error::ReplError;
 use super::replica_replay::reconcile_tail;
@@ -17,7 +19,7 @@ use super::rpc::{
 pub(crate) struct ReplicaInner {
     pub promise: watch::Sender<Epoch>,
     pub min_witness_point: LogPoint,
-    pub replay_base: Option<LogPoint>,
+    pub replay_base: Option<LogReplayBase>,
     pub commit_index: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
     pub resync: JournalResync,
@@ -40,13 +42,19 @@ impl ReplicaInner {
     }
 
     pub(crate) fn last_point(&self) -> LogPoint {
-        self.entries
-            .values()
-            .next_back()
-            .map_or(self.replay_base.unwrap_or_default(), |entry| LogPoint {
+        self.entries.values().next_back().map_or_else(
+            || self.replay_point(),
+            |entry| LogPoint {
                 position: entry.position,
                 epoch: entry.epoch,
-            })
+            },
+        )
+    }
+
+    pub(crate) fn replay_point(&self) -> LogPoint {
+        self.replay_base
+            .as_ref()
+            .map_or_else(LogPoint::default, |base| base.point)
     }
 
     pub(crate) fn is_witness_complete(&self) -> bool {
@@ -82,7 +90,7 @@ impl ReplicaInner {
     }
 
     pub(crate) fn point_at(&self, position: LogPosition) -> Option<LogPoint> {
-        let base = self.replay_base.unwrap_or_default();
+        let base = self.replay_point();
         if position == base.position {
             return Some(base);
         }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use strata_substrate::{
     LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, ReplicaMeta,
 };
@@ -18,6 +19,7 @@ pub(crate) struct JournalState {
     pub entries: BTreeMap<LogPosition, LogEntry>,
     pub meta: Option<ReplicaMeta>,
     pub checkpoint: Option<LogRecoveryCheckpoint>,
+    pub replay_context: Option<Bytes>,
 }
 
 /// Shared read-path journal state protected by an `RwLock`.
@@ -71,6 +73,7 @@ impl JournalState {
             entries: BTreeMap::new(),
             meta: header.meta.clone(),
             checkpoint: None,
+            replay_context: None,
         }
     }
 
@@ -128,6 +131,7 @@ impl JournalState {
                 self.trimmed_before = LogPosition(0);
                 self.entries.clear();
                 self.checkpoint = None;
+                self.replay_context = None;
                 Ok(true)
             }
             JournalOp::TrimBefore(position) => {

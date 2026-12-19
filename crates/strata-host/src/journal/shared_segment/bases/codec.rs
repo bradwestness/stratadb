@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use bytes::{Buf, BufMut};
-use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint};
+use strata_substrate::{
+    Epoch, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, MAX_LOG_REPLAY_CONTEXT_BYTES,
+};
 
 use crate::journal::crc32c::crc32c;
 
-use super::table::MAX_REPLAY_CONTEXT_BYTES;
 use super::{Coverage, CoveredBases, JournalBase, JournalBases, MAX_BASE_PARTITIONS};
 
 const MAGIC: &[u8; 8] = b"STNJBAS1";
@@ -17,8 +18,8 @@ const ROW_BYTES: usize = 80;
 const CONTEXT_HEADER_BYTES: usize = 16;
 const CHECKSUM_BYTES: usize = 4;
 const MIN_BYTES: usize = HEADER_BYTES + CHECKSUM_BYTES;
-const MAX_BYTES: usize =
-    MIN_BYTES + MAX_BASE_PARTITIONS * (ROW_BYTES + CONTEXT_HEADER_BYTES + MAX_REPLAY_CONTEXT_BYTES);
+const MAX_BYTES: usize = MIN_BYTES
+    + MAX_BASE_PARTITIONS * (ROW_BYTES + CONTEXT_HEADER_BYTES + MAX_LOG_REPLAY_CONTEXT_BYTES);
 
 pub(super) fn file_len(bytes: u64) -> Result<usize, LogError> {
     usize::try_from(bytes)
@@ -152,7 +153,7 @@ fn read_contexts(mut data: &[u8], table: &mut JournalBases) -> Result<(), LogErr
         }
         let size = usize::try_from(data.get_u64_le())
             .ok()
-            .filter(|size| (1..=MAX_REPLAY_CONTEXT_BYTES).contains(size))
+            .filter(|size| (1..=MAX_LOG_REPLAY_CONTEXT_BYTES).contains(size))
             .ok_or_else(|| invalid("invalid replay context size"))?;
         let (context, rest) = data
             .split_at_checked(size)
