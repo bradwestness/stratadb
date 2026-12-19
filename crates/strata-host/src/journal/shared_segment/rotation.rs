@@ -46,7 +46,15 @@ pub fn seal_active_segment(
 ) -> Result<(), LogError> {
     let journal = LockedDirectory::open(dir.as_ref())?;
     let mut bases = BaseStore::open(&journal)?;
-    seal_locked(&journal, &mut bases, sequence, max_record_bytes, sync_dir)
+    seal_locked(
+        &journal,
+        &mut bases,
+        sequence,
+        max_record_bytes,
+        None,
+        sync_dir,
+    )
+    .map(|_| ())
 }
 
 pub(super) fn require_standalone_restore(
@@ -121,8 +129,9 @@ pub(super) fn seal_locked(
     bases: &mut BaseStore,
     sequence: NonZeroU64,
     max_record_bytes: u64,
+    expected_active: Option<&Metadata>,
     sync_source: impl FnOnce(&Path) -> Result<(), LogError>,
-) -> Result<(), LogError> {
+) -> Result<Metadata, LogError> {
     require_no_split(journal.path())?;
     bases.require_restore_sequence(journal, sequence)?;
     let cut = bases.trim_boundary(journal)?;
@@ -133,6 +142,7 @@ pub(super) fn seal_locked(
     let marker = ConfirmedEnd::new(journal.path(), sequence);
     let end = marker.read()?;
     let mut source = ActiveSource::prepare(journal, sequence, end)?;
+    require_confirmed_source(source.as_ref(), expected_active)?;
     validate_rotation_layout(journal, bases, source.as_ref().map(|_| sequence))?;
     if !published {
         let source = source
@@ -149,6 +159,20 @@ pub(super) fn seal_locked(
     }
     let sealed = SealedCopy::open(sealed_path, sequence, end, max_record_bytes)?;
     retire(journal, bases, sealed, source, &marker, sequence, end)
+}
+
+fn require_confirmed_source(
+    source: Option<&ActiveSource>,
+    expected: Option<&Metadata>,
+) -> Result<(), LogError> {
+    if let Some(expected) = expected
+        && !source.is_some_and(|source| {
+            same_file_version(expected, &source.version) && source.end == expected.len()
+        })
+    {
+        return Err(rotation_mismatch());
+    }
+    Ok(())
 }
 
 fn validate_rotation_layout(
@@ -366,7 +390,7 @@ fn retire(
     marker: &ConfirmedEnd,
     sequence: NonZeroU64,
     end: Option<u64>,
-) -> Result<(), LogError> {
+) -> Result<Metadata, LogError> {
     if let Some(source) = &mut source {
         source.compare(&mut sealed.segment.file, RECORD_START..source.end)?;
     }
@@ -374,7 +398,8 @@ fn retire(
     bases.advance_suffix(journal, sequence)?;
     retire_active(journal, source, marker, sequence, end)?;
     sealed.verify_path()?;
-    journal.verify_path()
+    journal.verify_path()?;
+    Ok(sealed.version)
 }
 
 fn retire_active(

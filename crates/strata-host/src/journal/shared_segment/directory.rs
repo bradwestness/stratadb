@@ -19,10 +19,15 @@ use super::header::read_header;
 use super::{open_segment_file, segment_path};
 
 pub(super) struct LockedDirectory {
+    pinned: PinnedDirectory,
+    _lock: File,
+}
+
+/// Pins a journal namespace for readers that may outlive the writer.
+pub(super) struct PinnedDirectory {
     original: PathBuf,
     anchored: PathBuf,
     directory: File,
-    _lock: File,
 }
 
 impl LockedDirectory {
@@ -41,9 +46,11 @@ impl LockedDirectory {
         let anchored = descriptor_path(&directory);
         let lock = open_lock(&directory, &anchored, path)?;
         let journal = Self {
-            original: path.to_owned(),
-            anchored,
-            directory,
+            pinned: PinnedDirectory {
+                original: path.to_owned(),
+                anchored,
+                directory,
+            },
             _lock: lock,
         };
         journal.verify_path()?;
@@ -56,43 +63,47 @@ impl LockedDirectory {
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.anchored
+        self.pinned.path()
     }
 
     pub(super) fn original_path(&self) -> &Path {
-        &self.original
+        &self.pinned.original
+    }
+
+    pub(super) fn pinned(&self) -> &PinnedDirectory {
+        &self.pinned
+    }
+
+    pub(super) fn pin_reader(&self) -> Result<PinnedDirectory, LogError> {
+        #[cfg(target_os = "linux")]
+        {
+            let directory = self.pin()?;
+            Ok(PinnedDirectory {
+                original: self.original_path().to_owned(),
+                anchored: descriptor_path(&directory),
+                directory,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
     }
 
     pub(super) fn pin(&self) -> Result<File, LogError> {
-        self.directory
+        self.pinned
+            .directory
             .try_clone()
-            .map_err(|err| journal_io(&self.original, &err))
+            .map_err(|err| journal_io(self.original_path(), &err))
     }
 
     pub(super) fn matches(&self, other: &File) -> Result<bool, LogError> {
         let metadata = other
             .metadata()
-            .map_err(|err| journal_io(&self.original, &err))?;
-        self.matches_metadata(&metadata)
+            .map_err(|err| journal_io(self.original_path(), &err))?;
+        self.pinned.matches_metadata(&metadata)
     }
 
     pub(super) fn verify_path(&self) -> Result<(), LogError> {
-        let current =
-            fs::metadata(&self.original).map_err(|err| journal_io(&self.original, &err))?;
-        if !self.matches_metadata(&current)? {
-            return Err(LogError::Corrupt(
-                "shared journal directory was replaced".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn matches_metadata(&self, metadata: &Metadata) -> Result<bool, LogError> {
-        let original = self
-            .directory
-            .metadata()
-            .map_err(|err| journal_io(&self.original, &err))?;
-        Ok(same_inode(&original, metadata))
+        self.pinned.verify_path()
     }
 
     pub(super) fn require_shared_segments(&self, cut: Option<NonZeroU64>) -> Result<(), LogError> {
@@ -114,9 +125,10 @@ impl LockedDirectory {
         cut: Option<NonZeroU64>,
         mut visit: impl FnMut(NonZeroU64),
     ) -> Result<(), LogError> {
-        let entries = fs::read_dir(self.path()).map_err(|err| journal_io(&self.original, &err))?;
+        let entries =
+            fs::read_dir(self.path()).map_err(|err| journal_io(self.original_path(), &err))?;
         for entry in entries {
-            let entry = entry.map_err(|err| journal_io(&self.original, &err))?;
+            let entry = entry.map_err(|err| journal_io(self.original_path(), &err))?;
             let Some(sequence) = entry.file_name().to_str().and_then(parse_segment_id) else {
                 continue;
             };
@@ -127,7 +139,7 @@ impl LockedDirectory {
             if path != segment_path(self.path(), sequence) {
                 return Err(LogError::Corrupt(format!(
                     "noncanonical shared segment filename {}",
-                    self.original.join(entry.file_name()).display()
+                    self.original_path().join(entry.file_name()).display()
                 )));
             }
             if let Some(cut) = cut {
@@ -161,14 +173,14 @@ impl LockedDirectory {
         linkat(
             CWD,
             descriptor_path(file),
-            &self.directory,
+            &self.pinned.directory,
             name,
             AtFlags::SYMLINK_FOLLOW,
         )
         .map_err(|err| {
             LogError::Io(format!(
                 "publish shared segment {}: {err}",
-                self.original.join(name).display()
+                self.original_path().join(name).display()
             ))
         })
     }
@@ -176,6 +188,31 @@ impl LockedDirectory {
     #[cfg(not(target_os = "linux"))]
     pub(super) fn link_name(&self, _file: &File, _name: &str) -> Result<(), LogError> {
         Err(unsupported())
+    }
+}
+
+impl PinnedDirectory {
+    pub(super) fn path(&self) -> &Path {
+        &self.anchored
+    }
+
+    pub(super) fn verify_path(&self) -> Result<(), LogError> {
+        let current =
+            fs::metadata(&self.original).map_err(|err| journal_io(&self.original, &err))?;
+        if !self.matches_metadata(&current)? {
+            return Err(LogError::Corrupt(
+                "shared journal directory was replaced".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches_metadata(&self, metadata: &Metadata) -> Result<bool, LogError> {
+        let original = self
+            .directory
+            .metadata()
+            .map_err(|err| journal_io(&self.original, &err))?;
+        Ok(same_inode(&original, metadata))
     }
 }
 

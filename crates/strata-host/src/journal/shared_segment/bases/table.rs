@@ -114,17 +114,32 @@ impl JournalBases {
         })
     }
 
+    pub(in crate::journal::shared_segment) fn preserves_carried_contexts(
+        &self,
+        planned: &Self,
+    ) -> bool {
+        planned
+            .replay_contexts
+            .iter()
+            .all(|(&slot, context)| self.replay_context(slot) == Some(context))
+    }
+
     pub(in crate::journal::shared_segment) fn carry_forward(
         self,
         previous: &Self,
     ) -> Result<Self, LogError> {
         let mut partitions = previous.partitions.clone();
+        partitions.extend(self.partitions.iter().map(|(&slot, &base)| (slot, base)));
+        if partitions.len() > MAX_BASE_PARTITIONS {
+            return Err(LogError::Io(
+                "shared journal trim exceeds the partition base row budget".into(),
+            ));
+        }
         let mut replay_contexts = previous.replay_contexts.clone();
         // A partition in this segment may have reset to the same numeric point.
         // Only partitions absent from the cut can inherit their old context.
         replay_contexts.retain(|slot, _| !self.partitions.contains_key(slot));
         replay_contexts.extend(self.replay_contexts);
-        partitions.extend(self.partitions);
         let mut table = Self::new(self.sealed_through, partitions)?;
         table.requires_replay_context =
             self.requires_replay_context || previous.requires_replay_context;
@@ -135,4 +150,33 @@ impl JournalBases {
 
 fn valid_point(point: LogPoint) -> bool {
     (point.position.0 == 0) == (point.epoch.0 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrying_forward_too_many_bases_is_a_budget_error() {
+        let base = JournalBase {
+            point: LogPoint::default(),
+            checkpoint: None,
+        };
+        let previous = JournalBases::new(
+            NonZeroU64::MIN,
+            (0..MAX_BASE_PARTITIONS as u64)
+                .map(|slot| (slot, base))
+                .collect(),
+        )
+        .unwrap();
+        let next = JournalBases::new(
+            NonZeroU64::MIN.saturating_add(1),
+            BTreeMap::from([(MAX_BASE_PARTITIONS as u64, base)]),
+        )
+        .unwrap();
+        assert!(matches!(
+            next.carry_forward(&previous),
+            Err(LogError::Io(_))
+        ));
+    }
 }

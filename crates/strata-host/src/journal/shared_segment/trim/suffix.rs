@@ -16,7 +16,7 @@ pub(in crate::journal::shared_segment) fn verify_surviving_suffix(
     frontiers: &BTreeMap<u64, LogPoint>,
     scan_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
     scan_current: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
-) -> Result<bool, LogError> {
+) -> Result<Option<Vec<u64>>, LogError> {
     let mut partitions: BTreeMap<_, _> = table
         .partitions()
         .iter()
@@ -30,6 +30,7 @@ pub(in crate::journal::shared_segment) fn verify_surviving_suffix(
     replay_partitions(&mut partitions, scan_suffix)?;
 
     let mut crossing = BTreeMap::new();
+    let mut uses_cut = Vec::new();
     let mut available = true;
     for (slot, suffix) in partitions {
         if matches!(suffix.blocked, Some(ReplayBlock::BeforeCut)) {
@@ -37,6 +38,9 @@ pub(in crate::journal::shared_segment) fn verify_surviving_suffix(
                 .and_then(|table| table.partitions().get(&slot))
                 .map_or_else(Prefix::default, |&base| Prefix::from_journal_base(base));
             crossing.insert(slot, PartitionSuffix::new(prefix, false));
+        }
+        if suffix.uses_cut_base {
+            uses_cut.push(slot);
         }
         available &= suffix.finish(frontiers.get(&slot).copied())?;
     }
@@ -48,7 +52,7 @@ pub(in crate::journal::shared_segment) fn verify_surviving_suffix(
             suffix.finish(None)?;
         }
     }
-    Ok(available)
+    Ok(available.then_some(uses_cut))
 }
 
 fn replay_partitions(

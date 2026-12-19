@@ -175,21 +175,22 @@ async fn first_promise_rejects_corrupt_sealed_orphan_records() {
 #[tokio::test]
 async fn replica_retries_first_promise_after_orphan_scan_io_error() {
     let dir = TempDir::new().unwrap();
+    let path = dir.path().join("journal");
+    fs::create_dir(&path).unwrap();
     let config = JournalConfig::default();
     let sequence = NonZeroU64::MIN;
     write_sealed_segment(
-        dir.path(),
+        &path,
         sequence,
         [raw_entry(7, 2, 2, 2)],
         config.max_segment_bytes,
     )
     .unwrap();
-    let journal = PartitionJournals::open(dir.path(), config).unwrap();
+    let journal = PartitionJournals::open(&path, config).unwrap();
     let partition = journal.partition(7).await.unwrap();
     let replica = ReplicaState::open("7", &partition).await.unwrap();
     let entries = [entry(1, 4)];
-    let path = segment_path(dir.path(), sequence);
-    let hidden = dir.path().join("held-segment");
+    let hidden = dir.path().join("held-journal");
 
     fs::rename(&path, &hidden).unwrap();
     let first = replica
