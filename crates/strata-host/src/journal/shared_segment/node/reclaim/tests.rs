@@ -1,3 +1,4 @@
+mod context;
 mod standalone;
 
 use std::fs::File;
@@ -128,7 +129,7 @@ fn failed_unlink_confirmation_recovers_the_committed_cut() {
         promise(&mut journal, 7);
         journal.append(&[entry(7, 2, 2, 1)]).unwrap();
         let frontier = BTreeMap::from([(7, point(2, 2))]);
-        let result = journal.reclaim_with(&frontier, |locked, sequence| {
+        let result = journal.reclaim_with(&frontier, None, |locked, sequence| {
             if removed {
                 fs::remove_file(segment_path(locked.path(), sequence)).unwrap();
             }
@@ -392,7 +393,7 @@ fn post_cut_reopen_rotation_and_restore_ignore_only_the_retired_header() {
     let retired = segment_path(dir.path(), FIRST);
     assert!(
         journal
-            .reclaim_with(&BTreeMap::from([(7, point(2, 2))]), |_, _| {
+            .reclaim_with(&BTreeMap::from([(7, point(2, 2))]), None, |_, _| {
                 fs::remove_file(&retired).unwrap();
                 fs::write(&retired, b"unreadable sealed header").unwrap();
                 Err(LogError::Io("injected trim cleanup failure".into()))

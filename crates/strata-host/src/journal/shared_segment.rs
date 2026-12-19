@@ -35,7 +35,7 @@ use staging::Staging;
 
 pub use active::ActiveSegment;
 pub use bases::{JournalBase, JournalBases, SaveBasesError};
-pub use node::NodeJournal;
+pub use node::{JournalTrimPlan, NodeJournal};
 pub use partition::{PartitionJournal, PartitionJournals};
 pub use record::{JournalEntry, SegmentRecord};
 pub use rotation::{seal_active_segment, seal_active_segment_split};

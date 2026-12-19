@@ -1,18 +1,22 @@
 //! Atomically publishes the recovery bases for a sealed prefix of the journal.
 
 mod codec;
+mod table;
 mod trim_marker;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
+#[cfg(all(test, target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use strata_substrate::{LogError, LogPoint, LogRecoveryCheckpoint};
+use strata_substrate::LogError;
+#[cfg(all(test, target_os = "linux"))]
+use strata_substrate::{LogPoint, LogRecoveryCheckpoint};
 use thiserror::Error;
 
 use crate::journal::segment_io::{sync_dir, write_temp};
@@ -23,25 +27,9 @@ use super::open_segment_file;
 use super::record::read_exact;
 use super::staging::Staging;
 
+pub(super) use table::MAX_BASE_PARTITIONS;
+pub use table::{JournalBase, JournalBases};
 pub(super) use trim_marker::confirm_trim_marker;
-
-/// State needed to resume replay for a partition after a sealed prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JournalBase {
-    /// The partition's last log point at the end of the covered prefix.
-    pub point: LogPoint,
-    /// The latest recovery checkpoint at that boundary, if one survives.
-    pub checkpoint: Option<LogRecoveryCheckpoint>,
-}
-
-/// A snapshot of partition bases at one physical boundary in the shared journal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JournalBases {
-    sealed_through: NonZeroU64,
-    partitions: BTreeMap<u64, JournalBase>,
-}
-
-pub(super) const MAX_BASE_PARTITIONS: usize = 65_536;
 
 /// Failure to prepare a shared journal base table.
 #[derive(Debug, Error)]
@@ -55,49 +43,6 @@ pub enum SaveBasesError {
     /// The journal or publication failed.
     #[error(transparent)]
     Journal(#[from] LogError),
-}
-
-impl JournalBases {
-    /// Builds a table for a sealed sequence and its preceding segments.
-    ///
-    /// The caller establishes each partition's base by processing the covered
-    /// records in journal order, including resets and truncations.
-    pub fn new(
-        sealed_through: NonZeroU64,
-        partitions: BTreeMap<u64, JournalBase>,
-    ) -> Result<Self, LogError> {
-        if sealed_through.get() == u64::MAX {
-            return Err(codec::invalid("sealed sequence leaves no successor"));
-        }
-        if partitions.len() > MAX_BASE_PARTITIONS {
-            return Err(codec::invalid("too many partition rows"));
-        }
-        if partitions.values().any(|base| !valid_point(base.point)) {
-            return Err(codec::invalid("invalid partition base point"));
-        }
-        Ok(Self {
-            sealed_through,
-            partitions,
-        })
-    }
-
-    /// Inclusive sequence boundary covered by this table.
-    #[must_use]
-    pub const fn sealed_through(&self) -> NonZeroU64 {
-        self.sealed_through
-    }
-
-    /// Bases indexed by numeric partition slot.
-    #[must_use]
-    pub const fn partitions(&self) -> &BTreeMap<u64, JournalBase> {
-        &self.partitions
-    }
-
-    pub(super) fn carry_forward(self, previous: &Self) -> Result<Self, LogError> {
-        let mut partitions = previous.partitions.clone();
-        partitions.extend(self.partitions);
-        Self::new(self.sealed_through, partitions)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,10 +169,6 @@ fn validate_trimmed_layout(sealed: &[NonZeroU64], boundary: NonZeroU64) -> Resul
         return Err(codec::invalid("sequence gap in the retained sealed range"));
     }
     Ok(())
-}
-
-fn valid_point(point: LogPoint) -> bool {
-    (point.position.0 == 0) == (point.epoch.0 == 0)
 }
 
 pub(super) struct BaseStore {
@@ -377,6 +318,18 @@ impl BaseStore {
         bases: CoveredBases,
         publish: impl FnOnce(&LockedDirectory, &Path, &[u8]) -> Result<Metadata, LogError>,
     ) -> Result<(), LogError> {
+        if bases.table.requires_replay_context() {
+            if matches!(bases.coverage, Coverage::Prepared { .. }) {
+                return Err(codec::invalid(
+                    "prepared bases cannot publish replay context",
+                ));
+            }
+            if !bases.table.covers_replay_contexts() {
+                return Err(codec::invalid(
+                    "missing replay context for a nonzero partition base",
+                ));
+            }
+        }
         if let Some(previous) = self.load(journal)? {
             if previous == &bases {
                 return Ok(());
@@ -414,6 +367,11 @@ fn require_next_table(previous: &CoveredBases, next: &CoveredBases) -> Result<()
     if !advances {
         return Err(LogError::Io(
             "shared journal bases must advance the sealed boundary".into(),
+        ));
+    }
+    if previous.table.requires_replay_context() && !next.table.requires_replay_context() {
+        return Err(codec::invalid(
+            "cannot remove the replay context requirement",
         ));
     }
     Ok(())

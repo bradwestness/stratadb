@@ -1,3 +1,5 @@
+mod context;
+
 use std::os::unix::fs::symlink;
 
 use strata_substrate::{Epoch, LogPosition, ReplicaMeta};
