@@ -9,7 +9,10 @@ use strata_node::repl::{
 };
 use strata_substrate::{Epoch, LogEntry, LogError, LogPosition};
 
-use crate::journal::shared_format::{CONTROL_RECORD_BYTES, ControlRecord};
+use crate::journal::shared_format::{
+    CHECKPOINT_MAGIC, CHECKPOINT_RECORD_BYTES, CONTROL_RECORD_BYTES, CheckpointRecord,
+    ControlRecord,
+};
 
 /// An STLE v3 entry in a shared journal segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,11 +23,12 @@ pub struct JournalEntry {
     pub entry: LogEntry,
 }
 
-/// A control record or a full-profile entry as stored in a shared journal segment.
+/// A journal record stored in a shared segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegmentRecord {
     Control(ControlRecord),
     Entry(JournalEntry),
+    Checkpoint(CheckpointRecord),
 }
 
 impl SegmentRecord {
@@ -33,6 +37,7 @@ impl SegmentRecord {
         match self {
             Self::Control(control) => control.partition_id,
             Self::Entry(entry) => entry.partition_id,
+            Self::Checkpoint(checkpoint) => checkpoint.partition_id,
         }
     }
 
@@ -41,12 +46,14 @@ impl SegmentRecord {
         match self {
             Self::Control(control) => control.point.position,
             Self::Entry(entry) => entry.entry.position,
+            Self::Checkpoint(checkpoint) => checkpoint.checkpoint.point.position,
         }
     }
 
     pub(super) fn encode(&self) -> Result<Bytes, LogError> {
         match self {
             Self::Control(control) => Ok(Bytes::copy_from_slice(&control.encode()?)),
+            Self::Checkpoint(checkpoint) => Ok(Bytes::copy_from_slice(&checkpoint.encode())),
             Self::Entry(entry) => {
                 let header =
                     journal_frame_header(&entry.entry, entry.partition_id, entry.prev_epoch)
@@ -64,12 +71,23 @@ impl SegmentRecord {
             [b'S', b'T', b'J', b'C'] => {
                 Ok((read_control(source, magic)?, CONTROL_RECORD_BYTES as u64))
             }
+            CHECKPOINT_MAGIC => Ok((
+                read_checkpoint(source, magic)?,
+                CHECKPOINT_RECORD_BYTES as u64,
+            )),
             STLE_MAGIC => read_entry(source, magic, remaining),
             _ => Err(LogError::Corrupt(
                 "invalid shared segment record magic".into(),
             )),
         }
     }
+}
+
+fn read_checkpoint(source: &mut impl Read, magic: [u8; 4]) -> Result<SegmentRecord, LogError> {
+    let mut raw = [0; CHECKPOINT_RECORD_BYTES];
+    raw[..4].copy_from_slice(&magic);
+    read_exact(source, &mut raw[4..], "STJK record")?;
+    CheckpointRecord::decode(&raw).map(SegmentRecord::Checkpoint)
 }
 
 fn read_control(source: &mut impl Read, magic: [u8; 4]) -> Result<SegmentRecord, LogError> {

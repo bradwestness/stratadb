@@ -4,7 +4,7 @@ Authoritative specification of byte layouts, key encoding, journal and archive f
 
 ## 1. Conventions & Limits
 
-- **Byte order:** Little-endian for framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJX`, `STSG`, `STFN`, SST). Order-preserving keys (`strata-keys`) and the full-profile journal payload carried by STLE v3 use big-endian fields.
+- **Byte order:** Little-endian for framed binary headers, lengths, and CRCs (`STLE`, `STJC`, `STJK`, `STJX`, `STSG`, `STFN`, SST). Order-preserving keys (`strata-keys`) and the full-profile journal payload carried by STLE v3 use big-endian fields.
 - **Checksums:** Fields named `crc32c` use Castagnoli CRC32C (`0x1EDC6F41`). The STSG `total_crc32` field uses IEEE CRC-32.
 - **Identifiers:**
   - `cluster_generation`: unsigned `u64` (starts at `1`; incremented on cold restore).
@@ -168,7 +168,7 @@ Offset  Size  Field
 28      4     crc32c         u32 LE (over bytes 0..28)
 ```
 
-The record area begins at offset 32 and interleaves `STJC` controls and unflagged `STLE` v3 entries. Under the journal directory lock, the writer streams the segment into a private staging directory, makes the file read-only, and syncs its data and metadata. It checks the namespace again, then creates the canonical name by linking the synced file descriptor. Durable publication and recovery require Linux with procfs and a filesystem that supports hard links and directory sync. Restore tools that modify a live journal use the same directory lock and treat sealed files as immutable.
+The record area begins at offset 32 and interleaves `STJC` controls, `STJK` recovery checkpoints, and unflagged `STLE` v3 entries. Under the journal directory lock, the writer streams the segment into a private staging directory, makes the file read-only, and syncs its data and metadata. It checks the namespace again, then creates the canonical name by linking the synced file descriptor. Durable publication and recovery require Linux with procfs and a filesystem that supports hard links and directory sync. Restore tools that modify a live journal use the same directory lock and treat sealed files as immutable.
 
 If a link reports an error and the canonical name resolves to the synced inode, the writer proceeds with finalization. An uncertain link result preserves staging and returns a confirmation handle. Finalization removes the staging link and syncs the pinned staging directory. It verifies the final file's length, bytes, and identity, syncs the file and journal directory, and rechecks the namespace and verified file version. A confirmation handle repeats finalization under the original directory lock. A new write reconciles leftover staging before checking for an existing sequence.
 
@@ -218,7 +218,7 @@ Shared journal entry points refuse access while the intent exists. Retry with th
 
 Reopen checks the retained sealed sequences for gaps, completes rotation if the last sealed sequence still has active artifacts, and opens the active successor. Recovery validates the already published sealed copy even if its record area exceeds the current active byte limit. The configured limit applies when opening the active segment. An active sequence without a sealed copy must immediately follow the retained sealed segments when any are present. Partition replay visits sealed extents in sequence order and then projects the confirmed active records for that partition.
 
-The partition `LogDevice` handles share a writer queue and expose confirmed partition views. Open handles and their queued operations keep the view attached. The writer releases the view after the last attachment and its queued work are gone. The writer stages adjacent appends and resets in queue order and confirms the group as one active batch. Each request must pass record encoding before it can advance the staged partition tail. If group confirmation fails, callers with sequence errors that depend on the staged tail receive the commit error. Independent validation errors still reach their callers. A metadata update runs between record batches.
+The partition `LogDevice` handles share a writer queue and expose confirmed partition views. Open handles and their queued operations keep the view attached. The writer releases the view after the last attachment and its queued work are gone. The writer stages adjacent appends, resets, and recovery checkpoints in queue order and confirms the group as one active batch. Each request must pass record encoding before it can advance the staged partition tail. If group confirmation fails, callers with sequence errors that depend on the staged tail receive the commit error. Independent validation errors still reach their callers. A promise update runs between record batches.
 
 Until the partition has a promise, its handle reads an empty log and refuses log changes. An empty append without a truncate drains earlier queued work even when the partition has no promise. Before publishing the first promise, the writer verifies the physical integrity of the partition's existing records and syncs an empty reset. The reset prevents replay from reviving those records. Recovery first verifies the scanned records and extent digests, including those before the latest confirmed reset. It then builds the logical view from that reset's base and replays only the records that follow it. In the surviving history, an entry must match the preceding position's epoch and a truncate must match the exact retained point. Trim hints leave the confirmed prefix available until the trimmer can persist the required bases.
 
@@ -248,6 +248,22 @@ Offset  Size  Field
 
 Position zero denotes the empty boundary and requires `prev_epoch = 0`. A positive boundary position has a nonzero `prev_epoch` at most the control record's `epoch`.
 
+#### Shared Journal Recovery Checkpoint (`STJK`, 68 bytes fixed)
+
+```text
+Offset  Size  Field
+0       4     magic          "STJK"
+4       1     version        1
+5       3     reserved       0
+8       8     partition_id   u64 LE
+16      8     position       u64 LE
+24      8     epoch          u64 LE
+32      32    digest         sealed recovery anchor digest
+64      4     crc32c         u32 LE (over bytes 0..64)
+```
+
+The partition handle saves a checkpoint through the same confirmed batch path as an append or reset. The last checkpoint after the partition's latest reset is the recovered value. A reset clears the checkpoint when it becomes confirmed. Sealed extents cover checkpoints by partition and checkpoint position. Readers must support `STJK` before opening shared journals that contain these records. Recovery verifies the advisory point and digest against the journal and activation history before reusing it.
+
 #### Sealed Segment Index Trailer (`STJX`)
 
 When rolling a segment, the writer appends the extent table after the last record and finishes with a 32-byte footer.
@@ -263,7 +279,7 @@ Offset  Size  Field
 28      4     crc32c         u32 LE (extent table bytes followed by footer bytes 0..28)
 ```
 
-Each extent starts with `partition_id`, followed by `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. All five fields are little-endian `u64` values. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control records, so a reset or truncate to an empty boundary can contribute position zero.
+Each extent starts with `partition_id`, followed by `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. All five fields are little-endian `u64` values. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control and checkpoint records, so a reset or truncate to an empty boundary can contribute position zero.
 
 In v1 the table length is exactly `40 * entry_count`. In v2 each row ends with a 32-byte SHA-256 digest of that extent's exact encoded record bytes, including record checksums. The v2 table length is exactly `72 * entry_count`, and the footer checksum covers the digests along with the extent fields. Both versions limit the table to 64 MiB. Before seeking to the table or allocating extent storage, the sealed reader requires at least 48 record bytes per claimed extent in aggregate and verifies that the footer checksum matches `index_crc32c` in the header. The reader then validates the table's extent coverage and recalculates the footer checksum. It verifies each selected extent's digest while streaming its records. Active recovery validates records up to the durable confirmed end and discards any torn append beyond it (`LD1`–`LD4`).
 
