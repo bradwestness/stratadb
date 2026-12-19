@@ -1,6 +1,7 @@
 //! Immutable table sets and epoch-fenced publication of the base-store prefix.
 
 mod attempts;
+mod authority;
 mod io;
 mod model;
 mod scope;
@@ -13,7 +14,9 @@ pub use model::{CurrentManifest, SstManifest, SstRef};
 pub use scope::ManifestScope;
 pub use writer::{ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter};
 
-use strata_substrate::{Epoch, ObjectPath, StoreError};
+pub(crate) use writer::ReservedManifest;
+
+use strata_substrate::{Epoch, LogError, ObjectPath, StoreError};
 use thiserror::Error;
 
 /// Bound on an immutable manifest, independent of the total size of its table files.
@@ -38,6 +41,12 @@ pub enum ManifestError {
     },
     #[error("partition owner epoch {0:?} no longer has manifest authority")]
     Fenced(Epoch),
+    #[error("fold needs a local journal")]
+    MissingFoldJournal,
+    #[error("the local journal promises epoch {0:?}")]
+    ReplicaPromise(Epoch),
+    #[error(transparent)]
+    Journal(#[from] LogError),
     #[error("the manifest current pointer changed")]
     Conflict,
     #[error("different immutable manifest already exists at {0}")]

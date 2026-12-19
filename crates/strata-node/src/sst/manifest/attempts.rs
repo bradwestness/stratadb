@@ -135,6 +135,9 @@ pub(super) fn prevents_confirmation(error: &ManifestError) -> bool {
             prevents_readback(error)
         }
         ManifestError::Fenced(_)
+        | ManifestError::MissingFoldJournal
+        | ManifestError::ReplicaPromise(_)
+        | ManifestError::Journal(_)
         | ManifestError::Coordination(
             CoordError::HeadNotFound(_) | CoordError::SupersededBoot { .. },
         ) => true,

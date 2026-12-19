@@ -87,6 +87,21 @@ pub struct SstManifest {
 }
 
 impl SstManifest {
+    pub(super) fn check_verified_size(
+        mut self,
+        scope: &ManifestScope,
+    ) -> Result<(), ManifestError> {
+        for reference in self.levels.iter_mut().flatten() {
+            // Table verification fills in digests on historical references.
+            reference
+                .content_sha256
+                .get_or_insert_with(|| "0".repeat(64));
+        }
+        self.validate(scope)?;
+        super::io::encode_json(&self, super::MAX_MANIFEST_BYTES)?;
+        Ok(())
+    }
+
     pub(super) fn table_digests(&self) -> impl Iterator<Item = (&ObjectPath, &str)> {
         self.levels.iter().flatten().filter_map(|table| {
             table

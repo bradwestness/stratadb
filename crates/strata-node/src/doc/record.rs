@@ -79,6 +79,19 @@ pub enum CommittedMutation {
     NoopDelete { key: Bytes },
 }
 
+impl CommittedMutation {
+    /// The key and value change to apply, with an absent value for a tombstone.
+    pub(super) fn effect(&self) -> Option<(&Bytes, Option<&Bytes>)> {
+        match self {
+            Self::Put { key, new_json, .. } | Self::Patch { key, new_json, .. } => {
+                Some((key, Some(new_json)))
+            }
+            Self::Delete { key, .. } => Some((key, None)),
+            Self::NoopDelete { .. } => None,
+        }
+    }
+}
+
 /// Self-contained durable document mutation entry encoded inside [`crate::repl::LogRecord::Data`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocLogRecord {
