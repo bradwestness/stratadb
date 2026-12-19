@@ -2,7 +2,10 @@
 
 use strata_substrate::{Env, Epoch};
 
-use crate::coord::{PartitionHead, PartitionState, liveness::require_current_boot, load_head};
+use crate::coord::{
+    PartitionHead, PartitionState, head_store::load_head_with_mode, liveness::current_boot_token,
+};
+use crate::object_io::MetadataIo;
 
 use super::{ManifestError, ManifestScope, boot_fence};
 
@@ -38,14 +41,16 @@ impl OwnerStamp {
         &self,
         env: &impl Env,
         scope: &ManifestScope,
+        mode: MetadataIo,
     ) -> Result<(), ManifestError> {
-        let (head, _) = load_head(env.primary_store(), scope.partition_id()).await?;
+        let (head, _) =
+            load_head_with_mode(env.primary_store(), scope.partition_id(), mode).await?;
         let boot = env
             .local_node_epoch(&head.owner)
             .filter(|boot| boot.get() == head.owner_node_epoch)
             .filter(|_| head.generation == scope.generation().get() && self.matches(&head))
             .ok_or(ManifestError::Fenced(self.epoch))?;
-        require_current_boot(env.primary_store(), &head.owner, boot).await?;
+        current_boot_token(env.primary_store(), &head.owner, boot.get(), mode).await?;
         Ok(())
     }
 
@@ -53,6 +58,7 @@ impl OwnerStamp {
         &self,
         env: &impl Env,
         scope: &ManifestScope,
+        mode: MetadataIo,
     ) -> Result<(), ManifestError> {
         boot_fence::register(
             env.primary_store(),
@@ -60,6 +66,7 @@ impl OwnerStamp {
             self.boot,
             scope,
             self.epoch,
+            mode,
         )
         .await?;
         Ok(())

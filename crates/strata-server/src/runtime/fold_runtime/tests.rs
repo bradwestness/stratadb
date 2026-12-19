@@ -1,7 +1,13 @@
+#[path = "tests/publication.rs"]
+mod publication;
+
 use bytes::Bytes;
 use futures::poll;
 use std::num::NonZeroU64;
-use strata_host::{FormattedJournal, JournalConfig, TonicPeerTransport, TonicTransportConfig};
+use strata_host::{
+    FilesystemObjectStore, FormattedJournal, JournalConfig, TonicPeerTransport,
+    TonicTransportConfig,
+};
 use strata_keys::{KeyElement, MAX_ENCODED_KEY_BYTES, encode_tuple};
 use strata_node::coord::{PartitionHead, create_head};
 use strata_node::doc::{DocError, DocStoreConfig, DocumentVersion, FoldMeasurement, PutRequest};
@@ -9,12 +15,13 @@ use strata_node::repl::{PartitionOwner, ReplicaState};
 use strata_node::sst::manifest::{MAX_MANIFEST_BYTES, ManifestWriter};
 use strata_node::sst::{BaseSnapshot, SstBuilder, SstRecord, SstStore};
 use strata_proto::v1::{self, strata_data_server::StrataData};
-use strata_substrate::{MonoTime, memory::MemoryObjectStore};
+use strata_substrate::{
+    MonoTime,
+    memory::{MemoryLogDevice, MemoryObjectStore},
+};
 
-use crate::config::dev_config;
-use crate::env::ConfiguredLogDevice;
+use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 use crate::grpc::data_service::StrataDataService;
-use crate::runtime::RunningNode;
 
 use super::*;
 
@@ -68,11 +75,7 @@ fn the_byte_threshold_counts_only_the_suffix_above_the_published_base() {
 
 #[tokio::test]
 async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_idle() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
-    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
-    let node = RunningNode::start(config).await.unwrap();
-    let ctx = node.context();
+    let ctx = &owner_with_log(ConfiguredLogDevice::Memory(MemoryLogDevice::new())).await;
     let owner = ctx.owner_store().await.unwrap();
     let key = encode_tuple(&[KeyElement::str("fold")]).unwrap();
     let doc = Bytes::from_static(br#"{"value":7}"#);
@@ -100,13 +103,17 @@ async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_i
     assert!(metadata.load().await.unwrap().is_none());
 
     let mut worker = Worker::default();
-    worker.tick(ctx, Limits::default()).await.unwrap();
+    let publication = Mutex::new(());
+    worker
+        .tick(ctx, &publication, Limits::default())
+        .await
+        .unwrap();
     assert!(metadata.load().await.unwrap().is_none());
     let immediate = Limits {
         bytes: 1,
         ..Limits::default()
     };
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     let snapshot = BaseSnapshot::load(ctx.env.as_ref(), scope).await.unwrap();
     let record = snapshot.get(&key).await.unwrap().unwrap();
     assert_eq!(record.version, version);
@@ -130,9 +137,8 @@ async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_i
     assert_eq!(replay.applied_epoch, version.epoch);
     assert_eq!(replay.last_mutation_position, version.position);
     let current = published.current;
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     assert_eq!(metadata.load().await.unwrap().unwrap().current, current);
-    node.shutdown().await.unwrap();
 }
 
 async fn put_document(ctx: &ServerContext, key: Bytes, json: Bytes) {
@@ -164,11 +170,27 @@ async fn owner_with_small_journal_frames(path: &std::path::Path) -> Arc<ServerCo
         },
     )
     .unwrap();
-    let mut env = ServerEnv::new(
+    owner_with_log(ConfiguredLogDevice::Formatted(journal)).await
+}
+
+async fn owner_with_log(log: ConfiguredLogDevice) -> Arc<ServerContext> {
+    owner_with_storage(
         ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
-        Some(ConfiguredLogDevice::Formatted(journal)),
+        log,
+    )
+    .await
+}
+
+pub(in crate::runtime) async fn owner_with_storage(
+    objects: ConfiguredObjectStore,
+    log: ConfiguredLogDevice,
+) -> Arc<ServerContext> {
+    let mut env = ServerEnv::new(
+        objects,
+        Some(log),
         TonicPeerTransport::new(TonicTransportConfig::default()),
-    );
+    )
+    .with_log_partition("p0".into());
     env.set_local_identity("node-a".into(), NonZeroU64::MIN);
     let head = PartitionHead::initial("p0", "node-a", ["node-a".into()].into(), 1).unwrap();
     let token = create_head(env.primary_store(), &head).await.unwrap();
@@ -204,6 +226,7 @@ async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
     let key = encode_tuple(&[KeyElement::str("covered")]).unwrap();
     put_document(&ctx, key.clone(), Bytes::from_static(b"{}")).await;
     let mut worker = Worker::default();
+    let publication = Mutex::new(());
     let (owner, fold) = worker.observe(&ctx).await.unwrap().unwrap();
     let through = fold.through();
     let scope = fold.scope().unwrap();
@@ -239,7 +262,7 @@ async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
     assert_eq!(documents.applied_position(), through);
     drop(documents);
 
-    worker.tick(&ctx, limits).await.unwrap();
+    worker.tick(&ctx, &publication, limits).await.unwrap();
     assert!(worker.pending_adoption.is_none());
     assert_eq!(metadata.load_current().await.unwrap().unwrap(), current);
     assert_eq!(owner.lock().await.doc_count(), 0);
@@ -279,15 +302,18 @@ async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
 #[tokio::test]
 async fn a_queued_request_does_not_starve_adoption_of_a_pinned_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), false);
-    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
-    let node = RunningNode::start(config).await.unwrap();
-    let ctx = node.context();
+    let objects = FilesystemObjectStore::open(dir.path().join("store")).unwrap();
+    let ctx = &owner_with_storage(
+        ConfiguredObjectStore::Filesystem(objects),
+        ConfiguredLogDevice::Memory(MemoryLogDevice::new()),
+    )
+    .await;
     let key = encode_tuple(&[KeyElement::str("fold-retry")]).unwrap();
     let json = Bytes::from_static(b"{}");
     put_document(ctx, key.clone(), json.clone()).await;
 
     let mut worker = Worker::default();
+    let publication = Mutex::new(());
     let (owner, fold) = worker.observe(ctx).await.unwrap().unwrap();
     let through = fold.through();
     let scope = fold.scope().unwrap();
@@ -314,7 +340,7 @@ async fn a_queued_request_does_not_starve_adoption_of_a_pinned_receipt() {
     let (tick, mut documents) = {
         let busy = owner.lock().await;
         assert_eq!(busy.doc_count(), 1);
-        let mut tick = std::pin::pin!(worker.tick(ctx, immediate));
+        let mut tick = std::pin::pin!(worker.tick(ctx, &publication, immediate));
         assert!(poll!(&mut tick).is_pending());
         let mut request = std::pin::pin!(owner.lock());
         assert!(poll!(&mut request).is_pending());
@@ -337,7 +363,6 @@ async fn a_queued_request_does_not_starve_adoption_of_a_pinned_receipt() {
         json
     );
     drop(documents);
-    node.shutdown().await.unwrap();
 }
 
 async fn fill_manifest(
@@ -402,11 +427,7 @@ async fn fill_manifest(
 
 #[tokio::test]
 async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
-    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
-    let node = RunningNode::start(config).await.unwrap();
-    let ctx = node.context();
+    let ctx = &owner_with_log(ConfiguredLogDevice::Memory(MemoryLogDevice::new())).await;
     let owner = ctx.owner_store().await.unwrap();
     let (head, scope) = {
         let store = owner.lock().await;
@@ -418,7 +439,11 @@ async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again(
     let key = encode_tuple(&vec![KeyElement::Null; MAX_ENCODED_KEY_BYTES]).unwrap();
     let metadata = ManifestStore::new(ctx.env.as_ref(), scope.clone()).unwrap();
     let mut worker = Worker::default();
-    worker.tick(ctx, Limits::default()).await.unwrap();
+    let publication = Mutex::new(());
+    worker
+        .tick(ctx, &publication, Limits::default())
+        .await
+        .unwrap();
     let writer = metadata.fence(&head).await.unwrap();
     let filled = fill_manifest(ctx, scope, &writer, key.clone()).await;
     put_document(ctx, key, Bytes::from_static(b"{}")).await;
@@ -427,16 +452,16 @@ async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again(
         ..Limits::default()
     };
 
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     let blocked = metadata.load_current().await.unwrap().unwrap();
     assert_eq!(worker.blocked_base, Some(filled.version));
     assert_eq!(blocked.reserved_through, filled.version + 1);
     assert_eq!(blocked.manifest_version, filled.version);
 
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     assert_eq!(metadata.load_current().await.unwrap().unwrap(), blocked);
     let compacting = writer.reserve().await.unwrap();
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     assert_eq!(
         metadata
             .load_current()
@@ -448,10 +473,9 @@ async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again(
     );
 
     compacting.publish(filled.applied, 0, vec![]).await.unwrap();
-    worker.tick(ctx, immediate).await.unwrap();
+    worker.tick(ctx, &publication, immediate).await.unwrap();
     let published = metadata.load_current().await.unwrap().unwrap();
     assert_eq!(published.manifest_version, compacting.version().get() + 1);
     assert!(published.applied_position > filled.applied);
     assert!(worker.blocked_base.is_none());
-    node.shutdown().await.unwrap();
 }

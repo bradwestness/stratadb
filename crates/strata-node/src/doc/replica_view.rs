@@ -151,15 +151,20 @@ impl ReplicaDocumentView {
             return Ok(false);
         }
         let base = self.load_base(env).await?;
-        if !base.is_content_bound()
-            || base.applied_position() > committed
-            || base.manifest().is_none_or(|manifest| {
-                manifest.manifest_version.get() <= self.applied().state.base_version()
-            })
-        {
+        if !base.is_content_bound() || base.applied_position() > committed {
             return Ok(false);
         }
-        base.verify_tables(env.clock()).await?;
+        let previous = {
+            let applied = self.applied();
+            if base.manifest().is_none_or(|manifest| {
+                manifest.manifest_version.get() <= applied.state.base_version()
+            }) {
+                return Ok(false);
+            }
+            // Only verified snapshots enter the replica view.
+            applied.state.base_snapshot::<E::PrimaryStore>()
+        };
+        base.verify_tables(env.clock(), previous.as_deref()).await?;
         let covered = base.applied_position();
         if covered > self.replica.document_commit_index().await {
             return Ok(false);

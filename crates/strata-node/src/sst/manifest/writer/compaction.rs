@@ -1,17 +1,19 @@
 //! Publishes prepared replacement tables against their exact source manifest.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-use strata_substrate::Env;
+use strata_substrate::{Env, ObjectPath};
 use thiserror::Error;
 
 use crate::coord::PartitionHead;
-use crate::sst::PreparedCompaction;
+use crate::sst::{PreparedCompaction, compaction::CompactionPolicy};
 
 use super::{
-    ManifestError, ManifestPrefix, ManifestScope, ManifestSnapshot, ManifestStore,
-    ReservedManifest, SstStore, SstStoreError,
+    ManifestError, ManifestScope, ManifestSnapshot, ManifestStore, MetadataIo, PublicationMode,
+    ReservedManifest,
 };
+use crate::sst::{SstStore, SstStoreError};
 
 #[derive(Debug, Error)]
 pub enum CompactionError {
@@ -32,59 +34,107 @@ impl From<ManifestError> for CompactionError {
     }
 }
 
+/// A bounded replacement plan tied to its source store and partition.
+pub struct CompactionPlan<'a, E: Env> {
+    store: ManifestStore<'a, E>,
+    prepared: PreparedCompaction,
+}
+
 /// A compaction tied to its store, active owner, and immutable manifest version.
 pub struct ReservedCompaction<'a, E: Env> {
     env: &'a E,
     scope: ManifestScope,
     head: PartitionHead,
-    prefix: ManifestPrefix,
     reservation: ReservedManifest,
     prepared: PreparedCompaction,
     uploaded: usize,
+    verified: BTreeSet<ObjectPath>,
 }
 
 impl<'a, E: Env> ManifestStore<'a, E> {
-    /// Prepares a compaction of the visible base and reserves a replacement version.
+    /// Checks the active owner and prepares a compaction without reserving a version.
     ///
-    /// A newer visible base invalidates the plan. An idle or oversized range
-    /// returns `None` before reserving a version or uploading tables.
+    /// Returns `None` if the visible base has no eligible range.
+    pub async fn prepare_compaction(
+        &self,
+        head: &PartitionHead,
+    ) -> Result<Option<CompactionPlan<'a, E>>, CompactionError> {
+        self.prepare_with_policy(head, CompactionPolicy::AllowRewrites)
+            .await
+    }
+
+    /// Prepares a promotion that reuses the oldest SST without writing replacements.
+    pub async fn prepare_compaction_promotion(
+        &self,
+        head: &PartitionHead,
+    ) -> Result<Option<CompactionPlan<'a, E>>, CompactionError> {
+        self.prepare_with_policy(head, CompactionPolicy::PromoteOnly)
+            .await
+    }
+
+    async fn prepare_with_policy(
+        &self,
+        head: &PartitionHead,
+        policy: CompactionPolicy,
+    ) -> Result<Option<CompactionPlan<'a, E>>, CompactionError> {
+        let store = Self::for_compaction(self.env, self.scope.clone())?;
+        store.writer(head).verify_owner().await?;
+        let tables = SstStore::new(self.env, self.scope.clone());
+        let Some(prepared) = tables.prepare_compaction(policy).await? else {
+            return Ok(None);
+        };
+        Ok(Some(CompactionPlan { store, prepared }))
+    }
+
+    /// Prepares a compaction and reserves its replacement version.
     pub async fn reserve_compaction(
         &self,
         head: &PartitionHead,
     ) -> Result<Option<ReservedCompaction<'a, E>>, CompactionError> {
-        let tables = SstStore::new(self.env, self.scope.clone());
-        let Some(prepared) = tables.prepare_level_zero_compaction().await? else {
-            return Ok(None);
-        };
-        let log = self.compaction_journal()?;
-        let mut writer = self.fence(head).await?;
-        writer.log = Some(log);
-        let current = writer.read_fenced().await?;
-        if !prepared.matches_source(&current.value) {
-            return Err(ManifestError::Conflict.into());
+        match self.prepare_compaction(head).await? {
+            Some(plan) => plan.reserve(head).await.map(Some),
+            None => Ok(None),
         }
-        let reservation = writer.reserve_current(current, true).await?;
-        let prefix = reservation
-            .base_manifest()
-            .await?
-            .ok_or(ManifestError::Conflict)?
-            .prefix();
-        reservation.preflight_fold(prefix, prepared.levels().to_vec())?;
-        Ok(Some(ReservedCompaction {
-            env: self.env,
-            scope: self.scope.clone(),
-            head: head.clone(),
-            prefix,
-            reservation: reservation.reserved(),
-            prepared,
-            uploaded: 0,
-        }))
     }
 
     fn compaction_journal(&self) -> Result<&'a E::Log, CompactionError> {
         self.env
             .log_device_for_partition(self.scope.partition_id())
             .ok_or(CompactionError::MissingJournal)
+    }
+
+    fn for_compaction(env: &'a E, scope: ManifestScope) -> Result<Self, ManifestError> {
+        let mut store = Self::new(env, scope)?;
+        store.io_mode = MetadataIo::Background;
+        Ok(store)
+    }
+}
+
+impl<'a, E: Env> CompactionPlan<'a, E> {
+    /// Reserves a replacement only if the exact source is still visible.
+    pub async fn reserve(
+        self,
+        head: &PartitionHead,
+    ) -> Result<ReservedCompaction<'a, E>, CompactionError> {
+        let Self { store, prepared } = self;
+        let log = store.compaction_journal()?;
+        let mut writer = store.fence(head).await?;
+        writer.log = Some(log);
+        let current = writer.read_fenced().await?;
+        if !prepared.matches_source(&current.value) {
+            return Err(ManifestError::Conflict.into());
+        }
+        let reservation = writer.reserve_current(current, true).await?;
+        reservation.preflight_fold(prepared.prefix(), prepared.levels().to_vec())?;
+        Ok(ReservedCompaction {
+            env: store.env,
+            scope: store.scope.clone(),
+            head: head.clone(),
+            reservation: reservation.reserved(),
+            prepared,
+            uploaded: 0,
+            verified: BTreeSet::new(),
+        })
     }
 }
 
@@ -95,12 +145,22 @@ impl<E: Env> ReservedCompaction<'_, E> {
         self.reservation.version
     }
 
+    /// Checks whether the reserved version can still be published or confirmed.
+    pub async fn reservation_superseded(&self) -> Result<bool, CompactionError> {
+        let metadata = ManifestStore::for_compaction(self.env, self.scope.clone())?;
+        Ok(metadata
+            .writer(&self.head)
+            .resume_fold(self.reservation.clone())
+            .superseded_for_fold()
+            .await?)
+    }
+
     /// Uploads replacements and publishes them without advancing the folded prefix.
     ///
     /// Retry on the same handle to reuse the table names and confirm any
     /// ambiguous publication. The CAS rejects a superseded reservation.
     pub async fn publish(&mut self) -> Result<ManifestSnapshot, CompactionError> {
-        let metadata = ManifestStore::new(self.env, self.scope.clone())?;
+        let metadata = ManifestStore::for_compaction(self.env, self.scope.clone())?;
         let mut writer = metadata.writer(&self.head);
         writer.log = Some(metadata.compaction_journal()?);
         let reservation = writer.resume_fold(self.reservation.clone());
@@ -109,12 +169,18 @@ impl<E: Env> ReservedCompaction<'_, E> {
             reservation.verify_fold_upload().await?;
             let tables = SstStore::new(self.env, self.scope.clone());
             for table in pending {
-                tables.upload(table).await?;
+                tables
+                    .upload_with_mode(table, MetadataIo::Background)
+                    .await?;
                 self.uploaded += 1;
             }
         }
         Ok(reservation
-            .publish_fold(self.prefix, self.prepared.levels().to_vec())
+            .publish_with(
+                self.prepared.prefix(),
+                self.prepared.levels().to_vec(),
+                PublicationMode::Compaction(&mut self.verified),
+            )
             .await?)
     }
 }

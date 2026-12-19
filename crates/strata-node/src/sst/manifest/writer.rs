@@ -1,8 +1,8 @@
 //! Reserves immutable versions and publishes them through an exact epoch-fenced CAS.
 
 mod compaction;
+mod verification;
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -10,16 +10,17 @@ use rand::RngCore;
 use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath};
 
 use crate::coord::PartitionHead;
-use crate::sst::{SstStore, SstStoreError};
+use crate::object_io::MetadataIo;
 
-pub use self::compaction::{CompactionError, ReservedCompaction};
+pub use self::compaction::{CompactionError, CompactionPlan, ReservedCompaction};
+use self::verification::PublicationMode;
 
 use super::{
     CurrentManifest, ManifestError, ManifestPrefix, ManifestScope, SstManifest, SstRef,
     admission::JournalAdmission,
     attempts::PublicationAttempts,
     authority::OwnerStamp,
-    io::{self, MetadataRead, ObservedCurrent, Publication},
+    io::{self, ObservedCurrent, Publication},
 };
 
 /// Reads the current base and admits the activated owner to publish newer manifests.
@@ -27,6 +28,7 @@ pub struct ManifestStore<'a, E: Env> {
     env: &'a E,
     scope: ManifestScope,
     current_path: ObjectPath,
+    io_mode: MetadataIo,
 }
 
 /// One observed pointer and the corresponding immutable manifest, when present.
@@ -43,6 +45,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
             env,
             scope,
             current_path,
+            io_mode: MetadataIo::Direct,
         })
     }
 
@@ -51,7 +54,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
             self.env.primary_store(),
             &self.scope,
             &self.current_path,
-            MetadataRead::Direct,
+            self.io_mode,
         )
         .await
     }
@@ -90,6 +93,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
                 ..next
             },
             JournalAdmission::<E::Log>::Unchecked,
+            self.io_mode,
         )
         .await?;
         Ok(writer)
@@ -108,7 +112,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
             self.env.primary_store(),
             &self.scope,
             &self.current_path,
-            MetadataRead::Direct,
+            self.io_mode,
         )
         .await
     }
@@ -117,45 +121,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         &self,
         current: &CurrentManifest,
     ) -> Result<Option<SstManifest>, ManifestError> {
-        io::read_visible(
-            self.env.primary_store(),
-            &self.scope,
-            current,
-            MetadataRead::Direct,
-        )
-        .await
-    }
-
-    async fn verify_tables(
-        &self,
-        manifest: &mut SstManifest,
-        previous: Option<&SstManifest>,
-    ) -> Result<(), ManifestError> {
-        let tables = SstStore::new(self.env, self.scope.clone());
-        let prior_digests: BTreeMap<_, _> = previous
-            .into_iter()
-            .flat_map(SstManifest::table_digests)
-            .collect();
-        let (position, epoch) = manifest.table_version_limits();
-        for reference in manifest.levels.iter_mut().flatten() {
-            let digest = tables
-                .verify_prefix(
-                    reference,
-                    position,
-                    epoch,
-                    prior_digests.get(&reference.path).copied(),
-                )
-                .await
-                .map_err(|error| match error {
-                    SstStoreError::Store(error) => ManifestError::Store(error),
-                    source => ManifestError::TableVerification {
-                        path: reference.path.clone(),
-                        source: Box::new(source),
-                    },
-                })?;
-            reference.content_sha256 = Some(digest);
-        }
-        Ok(())
+        io::read_visible(self.env.primary_store(), &self.scope, current, self.io_mode).await
     }
 
     fn updated(&self, mut current: CurrentManifest) -> Result<CurrentManifest, ManifestError> {
@@ -236,13 +202,16 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
             ..store.updated(current.value.clone())?
         };
         let admission = self.journal_admission(is_fold).await?;
-        self.authority.register(store.env, &store.scope).await?;
+        self.authority
+            .register(store.env, &store.scope, store.io_mode)
+            .await?;
         let base = io::update_current(
             store.env.primary_store(),
             &store.current_path,
             Some(&current),
             next,
             admission,
+            store.io_mode,
         )
         .await?;
         Ok(ManifestReservation {
@@ -272,7 +241,7 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
 
     async fn verify_owner(&self) -> Result<(), ManifestError> {
         self.authority
-            .verify(self.store.env, &self.store.scope)
+            .verify(self.store.env, &self.store.scope, self.store.io_mode)
             .await
     }
 }
@@ -328,7 +297,8 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         levels: Vec<Vec<SstRef>>,
     ) -> Result<ManifestSnapshot, ManifestError> {
         let prefix = ManifestPrefix::new(applied_position, applied_hlc_us);
-        self.publish_with(prefix, levels, false).await
+        self.publish_with(prefix, levels, PublicationMode::General)
+            .await
     }
 
     pub(crate) fn preflight_fold(
@@ -353,14 +323,15 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         prefix: ManifestPrefix,
         levels: Vec<Vec<SstRef>>,
     ) -> Result<ManifestSnapshot, ManifestError> {
-        self.publish_with(prefix, levels, true).await
+        self.publish_with(prefix, levels, PublicationMode::Fold)
+            .await
     }
 
     async fn publish_with(
         &self,
         prefix: ManifestPrefix,
         levels: Vec<Vec<SstRef>>,
-        is_fold: bool,
+        mode: PublicationMode<'_>,
     ) -> Result<ManifestSnapshot, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
@@ -370,13 +341,13 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         let observed = store.read_current().await;
         attempts.restore_created_digests(&mut manifest);
         let result = match observed {
-            Ok(Some(current)) => self.publish_from(current, &mut manifest, is_fold).await,
+            Ok(Some(current)) => self.publish_from(current, &mut manifest, mode).await,
             Ok(None) => Err(ManifestError::Fenced(writer.authority.epoch)),
             Err(error) => Err(error),
         };
         let current = result.or_else(|error| {
             attempts.restore_created_digests(&mut manifest);
-            let publication = Publication::new(&manifest, &store.scope)?;
+            let publication = Publication::new(&manifest, &store.scope, store.io_mode)?;
             attempts.after_confirmation_failure(
                 &publication.bytes,
                 &publication.path,
@@ -408,10 +379,10 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         &self,
         current: ObservedCurrent,
         manifest: &mut SstManifest,
-        is_fold: bool,
+        mode: PublicationMode<'_>,
     ) -> Result<CurrentManifest, ManifestError> {
         let store = self.writer.store;
-        let publication = Publication::new(manifest, &store.scope)?;
+        let publication = Publication::new(manifest, &store.scope, store.io_mode)?;
         let attempts = &self.reserved.attempts;
         match current.value.manifest_version.cmp(&self.version().get()) {
             std::cmp::Ordering::Equal => {
@@ -434,14 +405,14 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             }
             std::cmp::Ordering::Less => {}
         }
-        self.commit_publication(current, manifest, is_fold).await
+        self.commit_publication(current, manifest, mode).await
     }
 
     async fn commit_publication(
         &self,
         current: ObservedCurrent,
         manifest: &mut SstManifest,
-        is_fold: bool,
+        mode: PublicationMode<'_>,
     ) -> Result<CurrentManifest, ManifestError> {
         let writer = self.writer;
         let store = writer.store;
@@ -449,11 +420,13 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             return Err(ManifestError::Fenced(writer.authority.epoch));
         }
         let previous = self.verify_base(&current, manifest).await?;
-        store.verify_tables(manifest, previous.as_ref()).await?;
-        let publication = Publication::new(manifest, &store.scope)?;
+        let require_journal = mode.requires_journal();
+        mode.verify_tables(store, manifest, previous.as_ref())
+            .await?;
+        let publication = Publication::new(manifest, &store.scope, store.io_mode)?;
         writer.verify_owner().await?;
         let objects = store.env.primary_store();
-        io::create_manifest(objects, &publication.path, &publication.bytes).await?;
+        publication.create(objects).await?;
         self.reserved.attempts.remember_created_tables(manifest);
         let next = CurrentManifest {
             manifest_version: self.reserved.version.get(),
@@ -461,7 +434,7 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             manifest_crc32c: Some(publication.checksum),
             ..store.updated(current.value.clone())?
         };
-        let admission = writer.journal_admission(is_fold).await?;
+        let admission = writer.journal_admission(require_journal).await?;
         let attempt = self.reserved.attempts.begin();
         publication
             .commit(

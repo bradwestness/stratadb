@@ -35,7 +35,7 @@ use self::io::{
     object_file_path, open_object, prune_empty_parents, read_header, sync_dir, walk_objects,
     write_framed_atomic,
 };
-use self::lock::{LockMode, StoreLock};
+use self::lock::{LockExecution, LockMode, StoreLock};
 use self::reads::ReadMode;
 #[cfg(unix)]
 use self::{
@@ -53,6 +53,8 @@ struct FsStoreInner {
     fail_object_dir_sync: std::sync::atomic::AtomicBool,
     #[cfg(all(test, unix))]
     payload_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
+    #[cfg(all(test, unix))]
+    cas_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
 }
 
 /// Local-directory [`ObjectStore`] implementation (`filesystem` adapter).
@@ -67,6 +69,28 @@ pub struct FilesystemObjectStore {
 }
 
 impl FilesystemObjectStore {
+    async fn write<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+        execution: LockExecution,
+    ) -> Result<Stored, A::Error> {
+        let inner = Arc::clone(&self.inner);
+        let path = path.clone();
+        self.inner
+            .lock
+            .run_admitted(
+                LockMode::Exclusive,
+                execution,
+                move || inner.put_blocking(&path, &body, mode),
+                || StoreError::Indeterminate("filesystem put task failed".to_owned()),
+                admission,
+            )
+            .await
+    }
+
     /// Opens or creates a filesystem-backed object store at `root`.
     ///
     /// Requires Unix and a filesystem that supports syncing the store directories
@@ -134,6 +158,8 @@ impl FilesystemObjectStore {
                 fail_object_dir_sync: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 payload_stall: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                cas_stall: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -220,6 +246,10 @@ impl FsStoreInner {
                         )));
                     }
                 };
+                #[cfg(all(test, unix))]
+                if let Some(mut stall) = self.cas_stall.lock().unwrap().take() {
+                    stall.wait_once();
+                }
                 let header = read_header(&mut file, path)?;
                 if header.token != expected {
                     return Err(StoreError::Precondition(path.clone()));
@@ -347,16 +377,28 @@ impl ObjectStore for FilesystemObjectStore {
         mode: PutMode,
         admission: A,
     ) -> Result<Stored, A::Error> {
-        let inner = Arc::clone(&self.inner);
-        let path = path.clone();
-        self.inner
-            .lock
-            .run_admitted(
-                LockMode::Exclusive,
-                move || inner.put_blocking(&path, &body, mode),
-                || StoreError::Indeterminate("filesystem put task failed".to_owned()),
-                admission,
-            )
+        self.write(path, body, mode, admission, LockExecution::Direct)
+            .await
+    }
+
+    async fn put_background(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        self.put_admitted_background(path, body, mode, UnguardedPut)
+            .await
+    }
+
+    async fn put_admitted_background<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        self.write(path, body, mode, admission, LockExecution::Background)
             .await
     }
 

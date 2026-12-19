@@ -3,6 +3,7 @@
 mod adoption;
 mod attempt;
 mod batch;
+mod compaction;
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -15,13 +16,14 @@ use crate::coord::{CoordError, PartitionHead};
 use crate::repl::{MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, ReplError, ReplicaState};
 use crate::sst::{
     SstError, SstStore, SstStoreError,
-    manifest::{ManifestError, ManifestScope, ManifestSnapshot, ManifestStore},
+    manifest::{CompactionError, ManifestError, ManifestScope, ManifestSnapshot, ManifestStore},
 };
 
 use super::{DocError, PartitionDocumentStore};
 pub use adoption::{FoldAdoption, PublishedFold};
 use attempt::FoldAttempt;
 use batch::FoldBatch;
+pub use compaction::{DocumentCompaction, PreparedDocumentCompaction};
 
 #[derive(Debug, Error)]
 pub enum FoldError {
@@ -43,6 +45,8 @@ pub enum FoldError {
     Objects(#[from] SstStoreError),
     #[error(transparent)]
     Encoding(#[from] SstError),
+    #[error(transparent)]
+    Compaction(#[from] CompactionError),
 }
 
 impl FoldError {

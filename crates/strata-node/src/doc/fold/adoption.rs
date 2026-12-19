@@ -7,12 +7,15 @@ use strata_substrate::{Env, LogPosition, ObjectStore, SharedPrimaryStore};
 use crate::{
     coord::PartitionHead,
     repl::{ReplicaState, replica::CommitInstall},
-    sst::BaseSnapshot,
+    sst::{
+        BaseSnapshot,
+        manifest::{ManifestScope, ManifestSnapshot},
+    },
 };
 
 use super::{CommittedFold, FoldError, PartitionDocumentStore};
 
-/// A verified fold result bound to the replica and owner epoch that published it.
+/// A verified base publication bound to the replica and owner epoch that published it.
 pub struct PublishedFold<S: ObjectStore + 'static> {
     base: Arc<BaseSnapshot<'static, S>>,
     version: u64,
@@ -40,23 +43,33 @@ impl CommittedFold {
         let Some(published) = self.publish(env).await? else {
             return Ok(None);
         };
-        let version = published.current.manifest_version;
-        let base = BaseSnapshot::pin_published(
-            env.shared_primary_store(),
-            self.scope()?,
-            env.shared_clock(),
-            published,
-        )?;
-        Ok(Some(PublishedFold {
-            base: Arc::new(base),
-            version,
-            head: self.head.clone(),
-            replica: Arc::clone(&self.replica),
-        }))
+        PublishedFold::pin(env, self.scope()?, &self.head, &self.replica, published).map(Some)
     }
 }
 
 impl<S: ObjectStore + 'static> PublishedFold<S> {
+    pub(super) fn pin<E: SharedPrimaryStore<PrimaryStore = S>>(
+        env: &E,
+        scope: ManifestScope,
+        head: &PartitionHead,
+        replica: &Arc<ReplicaState>,
+        published: ManifestSnapshot,
+    ) -> Result<Self, FoldError> {
+        let version = published.current.manifest_version;
+        let base = BaseSnapshot::pin_published(
+            env.shared_primary_store(),
+            scope,
+            env.shared_clock(),
+            published,
+        )?;
+        Ok(Self {
+            base: Arc::new(base),
+            version,
+            head: head.clone(),
+            replica: Arc::clone(replica),
+        })
+    }
+
     /// Returns the published manifest version.
     #[must_use]
     pub const fn version(&self) -> u64 {

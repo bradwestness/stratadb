@@ -4,6 +4,7 @@ use std::{future::pending, sync::Mutex, time::Duration};
 
 use strata_node::doc::{DocError, MAX_DOCUMENT_BYTES, ReplicaDocumentView};
 use strata_node::repl::{AppendRequest, AppendResponse, HeartbeatOutcome};
+use strata_node::sst::SstStoreError;
 use strata_substrate::{DurabilityClass, LogEntry, LogError, LogPoint, ReplicaMeta};
 use tokio::sync::Notify;
 
@@ -11,6 +12,67 @@ use super::*;
 
 const ORIGINAL: &[u8] = br#"{"value":42}"#;
 const UPDATED: &[u8] = br#"{"value":43}"#;
+
+#[tokio::test]
+async fn replica_refresh_reads_only_replacement_ssts_after_same_prefix_compaction() {
+    let (env, mut owner, scope, _) = compaction::overlapping_base().await;
+    let write = owner
+        .put(&env, put(&key("unrelated"), ORIGINAL))
+        .await
+        .unwrap();
+    let capture = owner.capture_fold().unwrap();
+    let folded = capture.publish(&env).await.unwrap().unwrap();
+    let (replica, follower) = copy_to_follower(owner.owner()).await;
+    confirm_commit(
+        &replica,
+        follower.log_device().unwrap(),
+        write.version.epoch,
+        write.version.position,
+    )
+    .await;
+
+    let view = ReplicaDocumentView::new(scope.generation(), replica).unwrap();
+    let before = env.store.sst_reads();
+    assert!(view.refresh_base(&env).await.unwrap());
+    assert_eq!(env.store.sst_reads() - before, 3);
+
+    let manifests = ManifestStore::new(&env, scope.clone()).unwrap();
+    let mut compaction = manifests
+        .reserve_compaction(owner.owner().head())
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = compaction.publish().await.unwrap();
+    assert_eq!(
+        replacement.current.applied_position,
+        folded.current.applied_position
+    );
+
+    // A matching path with different reference metadata must be verified again.
+    let mut changed = manifests.load().await.unwrap().unwrap();
+    let unchanged = &mut changed.manifest.as_mut().unwrap().levels[0][0];
+    let path = unchanged.path.clone();
+    unchanged.content_sha256 = Some("0".repeat(64));
+    replace_manifest(&env, &scope, changed).await;
+    assert!(matches!(
+        view.refresh_base(&env).await,
+        Err(DocError::BaseStore(SstStoreError::ContentMismatch(actual))) if actual == path
+    ));
+
+    replace_manifest(&env, &scope, replacement).await;
+    let before = env.store.sst_reads();
+    assert!(view.refresh_base(&env).await.unwrap());
+    assert_eq!(env.store.sst_reads() - before, 1);
+
+    let removed = view.capture(&key("overlap")).await.unwrap().unwrap();
+    assert_eq!(removed.position(), write.version.position);
+    assert!(removed.resolve().await.unwrap().is_none());
+    let kept = view.capture(&key("unrelated")).await.unwrap().unwrap();
+    assert_eq!(
+        kept.resolve().await.unwrap().unwrap().json.as_ref(),
+        ORIGINAL
+    );
+}
 
 #[tokio::test]
 async fn replica_base_and_committed_suffix_match_full_journal_replay() {

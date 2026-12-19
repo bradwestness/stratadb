@@ -6,6 +6,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{ObjectPath, ObjectStore, StoreError, VersionToken};
 
+use crate::object_io::MetadataIo;
+
 use super::error::{CoordError, MAX_COORD_JSON_BYTES, coord_read_range};
 use super::liveness::LivenessRecord;
 use super::metadata::cap_owned_partition_list;
@@ -169,7 +171,16 @@ pub(super) async fn read<S: ObjectStore>(
     node_id: &str,
     path: &ObjectPath,
 ) -> Result<Option<(LivenessState, VersionToken)>, CoordError> {
-    match store.get(path, Some(coord_read_range())).await {
+    read_with_mode(store, node_id, path, MetadataIo::Direct).await
+}
+
+pub(super) async fn read_with_mode(
+    store: &impl ObjectStore,
+    node_id: &str,
+    path: &ObjectPath,
+    mode: MetadataIo,
+) -> Result<Option<(LivenessState, VersionToken)>, CoordError> {
+    match mode.get(store, path, Some(coord_read_range())).await {
         Ok(obj) => Ok(Some((
             LivenessState::decode(node_id, &obj.bytes)?,
             obj.token,

@@ -10,6 +10,7 @@ use crate::coord::{
     CoordError,
     error::{MAX_COORD_JSON_BYTES, parse_coord_path},
 };
+use crate::object_io::MetadataIo;
 use crate::sst::manifest::{ManifestError, ManifestScope, io};
 
 mod records;
@@ -40,10 +41,11 @@ impl Registry {
         store: &impl ObjectStore,
         node: &str,
         boot: u64,
+        io_mode: MetadataIo,
     ) -> Result<(), CoordError> {
         require_boot(node, boot, self)?;
         if let Some(barrier) = &self.retirement
-            && current_boot_token(store, node, boot).await? == barrier.expected
+            && current_boot_token(store, node, boot, io_mode).await? == barrier.expected
         {
             return Err(StoreError::Unavailable(format!(
                 "manifest admission paused for pending retirement of {node}"
@@ -78,6 +80,7 @@ pub(super) async fn register(
     boot: u64,
     scope: &ManifestScope,
     epoch: Epoch,
+    io_mode: MetadataIo,
 ) -> Result<(), CoordError> {
     let paths = Paths::new(node)?;
     let target = Target {
@@ -88,20 +91,25 @@ pub(super) async fn register(
     };
     let receipt = paths.receipt(&target)?;
     for _ in 0..RETRIES {
-        let (registry, mode) = paths.read_registry(store).await?;
+        let (registry, mode) = paths.read_registry(store, io_mode).await?;
         if matches!(mode, PutMode::Create) {
             // Persist the root before preparing the first slot.
-            put_record(store, &paths.root, &registry, mode).await?;
+            put_record(store, &paths.root, &registry, mode, io_mode).await?;
             continue;
         }
-        registry.admit(store, node, boot).await?;
-        if let Some((grant, _)) = read_record::<Grant>(store, &receipt, MAX_TARGET_BYTES).await? {
+        registry.admit(store, node, boot, io_mode).await?;
+        if let Some((grant, _)) =
+            read_record::<Grant>(store, &receipt, MAX_TARGET_BYTES, io_mode).await?
+        {
             return paths
-                .verify_grant(store, node, &registry, &target, grant)
+                .verify_grant(store, node, &registry, &target, grant, io_mode)
                 .await;
         }
-        if let Some(slot) = paths.commit_slot(store, registry, mode, &target).await? {
-            put_record(store, &receipt, &Grant { slot }, PutMode::Create).await?;
+        if let Some(slot) = paths
+            .commit_slot(store, registry, mode, &target, io_mode)
+            .await?
+        {
+            put_record(store, &receipt, &Grant { slot }, PutMode::Create, io_mode).await?;
             return Ok(());
         }
     }
@@ -168,13 +176,14 @@ impl Paths {
         mut registry: Registry,
         mode: PutMode,
         target: &Target,
+        io_mode: MetadataIo,
     ) -> Result<Option<NonZeroU64>, CoordError> {
         // A competing writer can finish registering the existing slot. A
         // prepared slot alone never grants authority.
         let number = registry.next_slot()?;
-        let entry = create_target(store, &self.slot(number.get())?, target).await?;
+        let entry = create_target(store, &self.slot(number.get())?, target, io_mode).await?;
         registry.registered = number.get();
-        let committed = put_record(store, &self.root, &registry, mode).await?;
+        let committed = put_record(store, &self.root, &registry, mode, io_mode).await?;
         Ok((committed && entry == *target).then_some(number))
     }
 
@@ -185,18 +194,19 @@ impl Paths {
         registry: &Registry,
         target: &Target,
         grant: Grant,
+        io_mode: MetadataIo,
     ) -> Result<(), CoordError> {
         let slot = grant.slot.get();
         // A concurrent writer may complete a grant after our initial registry read.
         let registered = if slot > registry.registered {
-            let (current, _) = self.read_registry(store).await?;
-            current.admit(store, node, target.boot).await?;
+            let (current, _) = self.read_registry(store, io_mode).await?;
+            current.admit(store, node, target.boot, io_mode).await?;
             current.registered
         } else {
             registry.registered
         };
         if slot <= registered
-            && read_record::<Target>(store, &self.slot(slot)?, MAX_TARGET_BYTES)
+            && read_record::<Target>(store, &self.slot(slot)?, MAX_TARGET_BYTES, io_mode)
                 .await?
                 .is_some_and(|(saved, _)| &saved == target)
         {
@@ -218,9 +228,10 @@ impl Paths {
         for index in registry.fenced..registry.registered {
             let number = index + 1;
             let slot = self.slot(number)?;
-            let (target, _) = read_record::<Target>(store, &slot, MAX_TARGET_BYTES)
-                .await?
-                .ok_or(StoreError::NotFound(slot))?;
+            let (target, _) =
+                read_record::<Target>(store, &slot, MAX_TARGET_BYTES, MetadataIo::Direct)
+                    .await?
+                    .ok_or(StoreError::NotFound(slot))?;
             if supersedes(target.boot) {
                 if !fence_target(store, &target, retirement).await? {
                     return Ok(None);
@@ -242,7 +253,7 @@ impl Paths {
         for _ in 0..RETRIES {
             // Pin the registry first. A stale retirement cannot overwrite a
             // barrier installed for a newer heartbeat with this registry CAS.
-            let (mut registry, mode) = self.read_registry(store).await?;
+            let (mut registry, mode) = self.read_registry(store, MetadataIo::Direct).await?;
             if !check.pending(store).await? {
                 return Ok(None);
             }
@@ -256,7 +267,7 @@ impl Paths {
             registry.retirement = Some(RetirementBarrier {
                 expected: check.expected.cloned(),
             });
-            if put_record(store, &self.root, &registry, mode).await? {
+            if put_record(store, &self.root, &registry, mode, MetadataIo::Direct).await? {
                 return Ok(Some(registry));
             }
         }
@@ -273,7 +284,7 @@ async fn fence_target(
         ManifestScope::new(target.generation, target.partition.clone()).map_err(manifest_error)?;
     let path = scope.current_path().map_err(manifest_error)?;
     for _ in 0..RETRIES {
-        let current = io::read_scoped_current(store, &scope, &path, io::MetadataRead::Direct)
+        let current = io::read_scoped_current(store, &scope, &path, MetadataIo::Direct)
             .await
             .map_err(manifest_error)?;
         // Pin the exact pointer version first. If renewal wins after this
@@ -344,11 +355,23 @@ impl Paths {
     async fn read_registry(
         &self,
         store: &impl ObjectStore,
+        io_mode: MetadataIo,
     ) -> Result<(Registry, PutMode), CoordError> {
-        let mut saved = read_record::<Registry>(store, &self.root, MAX_COORD_JSON_BYTES).await?;
+        let mut saved =
+            read_record::<Registry>(store, &self.root, MAX_COORD_JSON_BYTES, io_mode).await?;
+        if saved.is_none() && matches!(io_mode, MetadataIo::Background) {
+            // Startup's first heartbeat initializes the registry. Keep optional
+            // compaction out of the blocking catalog scan for registry bootstrap.
+            return Err(StoreError::Unavailable(format!(
+                "manifest boot registry is unavailable at {}",
+                self.root
+            ))
+            .into());
+        }
         if saved.is_none() && self.has_dependents(store).await? {
             // A concurrent initializer may have created the root since our read.
-            saved = read_record::<Registry>(store, &self.root, MAX_COORD_JSON_BYTES).await?;
+            saved =
+                read_record::<Registry>(store, &self.root, MAX_COORD_JSON_BYTES, io_mode).await?;
             if saved.is_none() {
                 return Err(CoordError::Codec(format!(
                     "missing manifest boot registry with surviving records at {}",
@@ -405,13 +428,13 @@ impl Paths {
         boot: u64,
     ) -> Result<Registry, CoordError> {
         for _ in 0..RETRIES {
-            let (mut registry, mode) = self.read_registry(store).await?;
+            let (mut registry, mode) = self.read_registry(store, MetadataIo::Direct).await?;
             require_boot(node, boot, &registry)?;
             if registry.minimum_boot == boot {
                 return Ok(registry);
             }
             registry.minimum_boot = boot;
-            if put_record(store, &self.root, &registry, mode).await? {
+            if put_record(store, &self.root, &registry, mode, MetadataIo::Direct).await? {
                 return Ok(registry);
             }
         }
@@ -426,13 +449,13 @@ impl Paths {
         fenced: u64,
     ) -> Result<(), CoordError> {
         for _ in 0..RETRIES {
-            let (mut registry, mode) = self.read_registry(store).await?;
+            let (mut registry, mode) = self.read_registry(store, MetadataIo::Direct).await?;
             require_boot(node, boot, &registry)?;
             if registry.fenced >= fenced {
                 return Ok(());
             }
             registry.fenced = fenced;
-            if put_record(store, &self.root, &registry, mode).await? {
+            if put_record(store, &self.root, &registry, mode, MetadataIo::Direct).await? {
                 return Ok(());
             }
         }

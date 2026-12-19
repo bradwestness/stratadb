@@ -61,6 +61,18 @@ pub trait ObjectStore: Send + Sync {
         mode: PutMode,
     ) -> impl Future<Output = Result<Stored, StoreError>> + Send;
 
+    /// Performs the same conditional write as [`Self::put`] for background work.
+    /// Adapters can isolate blocking I/O from runtime teardown. A dispatched
+    /// write may finish even after the caller cancels.
+    fn put_background(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> impl Future<Output = Result<Stored, StoreError>> + Send {
+        self.put(path, body, mode)
+    }
+
     /// Conditionally writes an object with admission at dispatch.
     ///
     /// Implementations must invoke admission once at the point where they enqueue
@@ -81,6 +93,18 @@ pub trait ObjectStore: Send + Sync {
         std::future::ready(Err(
             StoreError::Invalid("no guarded put support".into()).into()
         ))
+    }
+
+    /// Performs a background write with the same dispatch and admission guarantees
+    /// as [`Self::put_admitted`].
+    fn put_admitted_background<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> impl Future<Output = Result<Stored, A::Error>> + Send {
+        self.put_admitted(path, body, mode, admission)
     }
 
     /// Lists objects under `prefix` in ascending lexicographical order (`OS6`).

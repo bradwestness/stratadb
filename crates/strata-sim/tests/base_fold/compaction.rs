@@ -9,8 +9,10 @@ use super::*;
 
 #[path = "compaction/fencing.rs"]
 mod fencing;
+#[path = "compaction/verification.rs"]
+mod verification;
 
-async fn overlapping_base() -> (
+pub(super) async fn overlapping_base() -> (
     PausedEnv,
     PartitionDocumentStore,
     ManifestScope,

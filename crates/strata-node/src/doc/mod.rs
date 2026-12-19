@@ -32,7 +32,10 @@ pub use archive_queue::{
 };
 pub(crate) use archive_queue::{ResumeRequest, ResumedCoverage};
 pub use error::{DocError, PatchError};
-pub use fold::{CommittedFold, FoldAdoption, FoldError, FoldMeasurement, PublishedFold};
+pub use fold::{
+    CommittedFold, DocumentCompaction, FoldAdoption, FoldError, FoldMeasurement,
+    PreparedDocumentCompaction, PublishedFold,
+};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use lookup::OwnerReadView;

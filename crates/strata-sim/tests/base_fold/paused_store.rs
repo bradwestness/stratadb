@@ -1,7 +1,7 @@
 //! One-shot pauses around object writes using the simulator's normal durable store.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -48,6 +48,8 @@ impl PausedEnv {
                 inner: sim.primary_store().clone(),
                 next: Mutex::new(None),
                 fail_current_readback: AtomicBool::new(false),
+                sst_reads: AtomicUsize::new(0),
+                background_current_writes: AtomicUsize::new(0),
                 table_readback: tokio::sync::Mutex::new(()),
                 readback_busy: Notify::new(),
                 reached: Notify::new(),
@@ -112,6 +114,8 @@ pub(super) struct PausedStore {
     inner: <SimEnv as Env>::PrimaryStore,
     next: Mutex<Option<Pause>>,
     fail_current_readback: AtomicBool,
+    sst_reads: AtomicUsize,
+    background_current_writes: AtomicUsize,
     table_readback: tokio::sync::Mutex<()>,
     pub(super) readback_busy: Notify,
     pub(super) reached: Notify,
@@ -122,6 +126,14 @@ pub(super) struct PausedStore {
 impl PausedStore {
     pub(super) fn pause(&self, point: Pause) {
         *self.next.lock().unwrap() = Some(point);
+    }
+
+    pub(super) fn sst_reads(&self) -> usize {
+        self.sst_reads.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn background_current_writes(&self) -> usize {
+        self.background_current_writes.load(Ordering::Relaxed)
     }
 
     pub(super) fn fail_next_current_read(&self) {
@@ -171,6 +183,9 @@ impl ObjectStore for PausedStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if is_sst(path) {
+            self.sst_reads.fetch_add(1, Ordering::Relaxed);
+        }
         let pause = {
             let mut next = self.next.lock().unwrap();
             let matches = match *next {
@@ -282,6 +297,20 @@ impl ObjectStore for PausedStore {
             self.block().await;
         }
         Ok(stored)
+    }
+
+    async fn put_admitted_background<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        if path.as_str().ends_with("/manifests/current") {
+            self.background_current_writes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.put_admitted(path, body, mode, admission).await
     }
 
     async fn list(

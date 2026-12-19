@@ -5,6 +5,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
 use crate::coord::{CoordError, error::MAX_COORD_JSON_BYTES};
+use crate::object_io::MetadataIo;
 
 use super::{MAX_TARGET_BYTES, Target};
 
@@ -12,9 +13,10 @@ pub(super) async fn create_target(
     store: &impl ObjectStore,
     slot: &ObjectPath,
     target: &Target,
+    io_mode: MetadataIo,
 ) -> Result<Target, CoordError> {
-    put_record(store, slot, target, PutMode::Create).await?;
-    read_record(store, slot, MAX_TARGET_BYTES)
+    put_record(store, slot, target, PutMode::Create, io_mode).await?;
+    read_record(store, slot, MAX_TARGET_BYTES, io_mode)
         .await?
         .map(|(entry, _)| entry)
         .ok_or_else(|| StoreError::NotFound(slot.clone()).into())
@@ -24,8 +26,12 @@ pub(super) async fn read_record<T: DeserializeOwned>(
     store: &impl ObjectStore,
     path: &ObjectPath,
     max_bytes: usize,
+    io_mode: MetadataIo,
 ) -> Result<Option<(T, VersionToken)>, CoordError> {
-    let object = match store.get(path, Some(0..(max_bytes as u64 + 1))).await {
+    let object = match io_mode
+        .get(store, path, Some(0..(max_bytes as u64 + 1)))
+        .await
+    {
         Ok(object) => object,
         Err(StoreError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err.into()),
@@ -46,6 +52,7 @@ pub(super) async fn put_record(
     path: &ObjectPath,
     value: &impl Serialize,
     mode: PutMode,
+    io_mode: MetadataIo,
 ) -> Result<bool, CoordError> {
     let bytes = serde_json::to_vec(value).map(Bytes::from).map_err(|err| {
         CoordError::Codec(format!("encode manifest boot record at {path}: {err}"))
@@ -55,11 +62,14 @@ pub(super) async fn put_record(
             "oversized manifest boot record at {path}"
         )));
     }
-    match store.put(path, bytes.clone(), mode).await {
+    match io_mode.put(store, path, bytes.clone(), mode).await {
         Ok(_) => Ok(true),
         Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => Ok(false),
         Err(StoreError::Indeterminate(message)) => {
-            match store.get(path, Some(0..(bytes.len() as u64 + 1))).await {
+            match io_mode
+                .get(store, path, Some(0..(bytes.len() as u64 + 1)))
+                .await
+            {
                 Ok(object) if object.bytes == bytes => Ok(true),
                 _ => Err(CoordError::AmbiguousWrite(message)),
             }

@@ -7,13 +7,21 @@ async fn a_registration_grant_can_only_reuse_a_committed_slot() {
     let store = MemoryObjectStore::default();
     let scope = ManifestScope::new(NonZeroU64::MIN, "p0").unwrap();
     let paths = Paths::new("node-a").unwrap();
-    register(&store, "node-a", 1, &scope, Epoch(1))
+    register(&store, "node-a", 1, &scope, Epoch(1), MetadataIo::Direct)
         .await
         .unwrap();
-    register(&store, "node-a", 1, &scope, Epoch(1))
+    register(&store, "node-a", 1, &scope, Epoch(1), MetadataIo::Direct)
         .await
         .unwrap();
-    assert_eq!(paths.read_registry(&store).await.unwrap().0.registered, 1);
+    assert_eq!(
+        paths
+            .read_registry(&store, MetadataIo::Direct)
+            .await
+            .unwrap()
+            .0
+            .registered,
+        1
+    );
     let target = Target {
         boot: 1,
         generation: scope.generation(),
@@ -29,13 +37,14 @@ async fn a_registration_grant_can_only_reuse_a_committed_slot() {
             Grant {
                 slot: NonZeroU64::MIN,
             },
+            MetadataIo::Direct,
         )
         .await
         .unwrap();
 
     store.delete(&paths.slot(1).unwrap()).await.unwrap();
     assert!(matches!(
-        register(&store, "node-a", 1, &scope, Epoch(1)).await,
+        register(&store, "node-a", 1, &scope, Epoch(1), MetadataIo::Direct).await,
         Err(CoordError::Codec(message)) if message.contains("no matching registered slot")
     ));
 }
@@ -46,7 +55,7 @@ async fn a_surviving_slot_or_grant_prevents_boot_supersession_without_the_root()
         let store = MemoryObjectStore::default();
         let scope = ManifestScope::new(NonZeroU64::MIN, "p0").unwrap();
         let paths = Paths::new("node-a").unwrap();
-        register(&store, "node-a", 1, &scope, Epoch(1))
+        register(&store, "node-a", 1, &scope, Epoch(1), MetadataIo::Direct)
             .await
             .unwrap();
         store.delete(&paths.root).await.unwrap();
@@ -70,20 +79,34 @@ async fn registration_resumes_after_the_first_slot_was_prepared() {
     let store = MemoryObjectStore::default();
     let scope = ManifestScope::new(NonZeroU64::MIN, "p0").unwrap();
     let paths = Paths::new("node-a").unwrap();
-    put_record(&store, &paths.root, &Registry::default(), PutMode::Create)
-        .await
-        .unwrap();
+    put_record(
+        &store,
+        &paths.root,
+        &Registry::default(),
+        PutMode::Create,
+        MetadataIo::Direct,
+    )
+    .await
+    .unwrap();
     let target = Target {
         boot: 1,
         generation: scope.generation(),
         partition: scope.partition_id().to_owned(),
         epoch: Epoch(1),
     };
-    create_target(&store, &paths.slot(1).unwrap(), &target)
+    create_target(&store, &paths.slot(1).unwrap(), &target, MetadataIo::Direct)
         .await
         .unwrap();
-    register(&store, "node-a", 1, &scope, Epoch(1))
+    register(&store, "node-a", 1, &scope, Epoch(1), MetadataIo::Direct)
         .await
         .unwrap();
-    assert_eq!(paths.read_registry(&store).await.unwrap().0.registered, 1);
+    assert_eq!(
+        paths
+            .read_registry(&store, MetadataIo::Direct)
+            .await
+            .unwrap()
+            .0
+            .registered,
+        1
+    );
 }
