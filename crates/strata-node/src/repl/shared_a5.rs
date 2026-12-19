@@ -44,11 +44,11 @@ impl PartitionOwner {
         {
             // A staged head is already durable, but serving must wait for
             // cutover even if this recovery attempt errors or is cancelled.
-            self.ready = false;
+            self.set_ready(false);
             let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
             self.check_local_not_fenced(log).await?;
             Box::pin(self.cut_over_shared_a5(env, log)).await?;
-            self.ready = true;
+            self.set_ready(true);
         }
         Ok(())
     }
@@ -167,6 +167,7 @@ impl PartitionOwner {
             .staged_archive
             .as_ref()
             .filter(|archive| archive.requires_binding())
+            .cloned()
             .ok_or(ReplError::StagedArchiveRequired { epoch: head.epoch })?;
         verify_cutover_prefix(&head, target, self.local_replica.last_point().await)?;
         let next = if head.uses_shared_a5() {
@@ -174,9 +175,8 @@ impl PartitionOwner {
         } else {
             Some(head.next_enable_shared_a5(env.with_rng(RngCore::next_u64))?)
         };
-        self.head = head;
-        self.head_token = token;
-        let verified = Box::pin(self.verify_staged_archive(env, archive, target)).await;
+        self.set_head(head, token);
+        let verified = Box::pin(self.verify_staged_archive(env, &archive, target)).await;
         let scope = self.map_fenced(verified)?;
         let Some(next) = next else {
             StagedArchiveScope::verify_boot(Some(scope), env, &self.node_id).await?;
@@ -201,12 +201,11 @@ impl PartitionOwner {
         .await;
         match outcome {
             Ok(HeadCasOutcome::Committed { head, token }) => {
-                self.head = head;
-                self.head_token = token;
+                self.set_head(head, token);
                 Ok(true)
             }
             Ok(HeadCasOutcome::Conflict { current, .. }) => {
-                self.ready = false;
+                self.set_ready(false);
                 Err(CoordError::EpochConflict {
                     current: current.epoch,
                     current_owner: current.owner,
@@ -215,7 +214,7 @@ impl PartitionOwner {
             }
             Err(err @ ReplError::Coord(CoordError::AmbiguousWrite(_))) => {
                 // Reconcile the authoritative mode before staging another mutation.
-                self.ready = false;
+                self.set_ready(false);
                 Err(err)
             }
             Err(err) => Err(err),

@@ -23,6 +23,7 @@ pub(super) fn is_sst(path: &ObjectPath) -> bool {
 pub(super) enum Pause {
     TableCreated,
     BeforeTableRead,
+    HoldTableReadback,
     BeforeReservation,
     BeforeVisibility,
     AfterVisibility,
@@ -41,6 +42,8 @@ impl PausedEnv {
                 inner: sim.primary_store().clone(),
                 next: Mutex::new(None),
                 fail_current_readback: AtomicBool::new(false),
+                table_readback: tokio::sync::Mutex::new(()),
+                readback_busy: Notify::new(),
                 reached: Notify::new(),
                 release: Notify::new(),
                 release_reservation: Notify::new(),
@@ -96,6 +99,8 @@ pub(super) struct PausedStore {
     inner: <SimEnv as Env>::PrimaryStore,
     next: Mutex<Option<Pause>>,
     fail_current_readback: AtomicBool,
+    table_readback: tokio::sync::Mutex<()>,
+    pub(super) readback_busy: Notify,
     pub(super) reached: Notify,
     pub(super) release: Notify,
     pub(super) release_reservation: Notify,
@@ -122,7 +127,7 @@ impl PausedStore {
                             && current.manifest_version == current.reserved_through
                     })
             }
-            Some(Pause::BeforeTableRead) | None => false,
+            Some(Pause::BeforeTableRead | Pause::HoldTableReadback) | None => false,
         };
         if matches { next.take() } else { None }
     }
@@ -158,6 +163,30 @@ impl ObjectStore for PausedStore {
             ));
         }
         self.inner.get(path, range).await
+    }
+
+    async fn get_for_readback(
+        &self,
+        path: &ObjectPath,
+        range: Option<ByteRange>,
+    ) -> Result<Object, StoreError> {
+        if !is_sst(path) {
+            return self.get(path, range).await;
+        }
+        let Ok(_admission) = self.table_readback.try_lock() else {
+            self.readback_busy.notify_one();
+            return Err(StoreError::Unavailable(
+                "table readback is already in progress".into(),
+            ));
+        };
+        let pause = {
+            let mut next = self.next.lock().unwrap();
+            matches!(*next, Some(Pause::HoldTableReadback)).then(|| next.take())
+        };
+        if pause.is_some() {
+            self.block().await;
+        }
+        self.get(path, range).await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {

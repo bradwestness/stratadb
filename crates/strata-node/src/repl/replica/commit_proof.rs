@@ -22,10 +22,10 @@ impl ReplicaState {
         let Ok(guard) = self.inner.try_lock() else {
             return Ok(CommitInstall::Busy);
         };
-        if guard.needs_resync {
+        if guard.needs_resync() {
             return Ok(CommitInstall::NeedsResync);
         }
-        if guard.promised_epoch != epoch || guard.commit_index < through {
+        if guard.promised_epoch() != epoch || guard.commit_index < through {
             return Ok(CommitInstall::Checked(false));
         }
         Ok(log
@@ -37,8 +37,8 @@ impl ReplicaState {
     /// independent publication evidence because startup has not rebuilt the commit index yet.
     pub async fn matches_restart_entry(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
         let guard = self.inner.lock().await;
-        !guard.needs_resync
-            && guard.promised_epoch == expected_epoch
+        !guard.needs_resync()
+            && guard.promised_epoch() == expected_epoch
             && guard.entries.get(&entry.position) == Some(entry)
     }
 
@@ -46,7 +46,7 @@ impl ReplicaState {
     /// An interrupted write or changed promise makes the cached proof unavailable.
     pub async fn matches_cached_commit(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
         let guard = self.inner.lock().await;
-        !guard.needs_resync && matches_commit(&guard, expected_epoch, entry)
+        !guard.needs_resync() && matches_commit(&guard, expected_epoch, entry)
     }
 
     /// Checks an exact committed entry and the durable promise for the supplied epoch.
@@ -61,7 +61,7 @@ impl ReplicaState {
         if !matches_commit(&guard, expected_epoch, entry) {
             return Ok(false);
         }
-        if guard.needs_resync {
+        if guard.needs_resync() {
             // Drain queued I/O and recheck just the entry. Leave full suffix
             // recovery to the next operation that needs it.
             log.append(None, &[]).await?;
@@ -78,7 +78,7 @@ impl ReplicaState {
 }
 
 fn matches_commit(guard: &ReplicaInner, expected_epoch: Epoch, entry: &LogEntry) -> bool {
-    guard.promised_epoch == expected_epoch
+    guard.promised_epoch() == expected_epoch
         && entry.position <= guard.commit_index
         && guard.entries.get(&entry.position) == Some(entry)
 }

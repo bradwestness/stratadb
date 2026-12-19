@@ -4,8 +4,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ## Now — Phase 2: Tiered Storage & Base Store
 
-- **Phase 2.2 — Eventual reads** ([specs/formats.md](specs/formats.md#4-base-store-sstables--manifests), [specs/protocol.md](specs/protocol.md#23-linearizable-owner-reads--eventual-reads))
-  - Serve `Consistency::Eventual` reads from the applied replica view and verify base-store fidelity with `I9`.
 - **Phase 2.3 — Shared `NodeJournal`, oldest-first trimming, lineage-aware GC & backpressure** ([specs/formats.md](specs/formats.md#32-node-wide-local-journal-formattedjournal--nodejournal), [docs/operations.md](docs/operations.md#2-graduated-backpressure))
   - Upgrade local journal to node-wide shared `NodeJournal` with `STJC` control records (`Reset`/`Truncate`), `STJX` sealed segment index trailers, atomic `bases.bin`, and oldest-first trimming past archive + fold + 5-minute idempotency window.
   - Implement SST compaction, cluster-wide lineage-aware two-scan `1 h` grace garbage collection (`I10`), RF-2 regrow flap hysteresis, and graduated `RetryAfter` backpressure across upload lag, fold lag, replica lag, memtable memory, and retained journal disk (`I12`).

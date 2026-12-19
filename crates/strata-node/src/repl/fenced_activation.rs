@@ -73,8 +73,7 @@ impl PartitionOwner {
             .await?
         {
             HeadCasOutcome::Committed { head, token } => {
-                self.head = head;
-                self.head_token = token;
+                self.set_head(head, token);
             }
             HeadCasOutcome::Conflict { .. } => return Err(FencedReplayError::HeadChanged.into()),
         }
@@ -197,8 +196,7 @@ impl PartitionOwner {
             .await?
         {
             HeadCasOutcome::Committed { head, token } => {
-                self.head = head;
-                self.head_token = token;
+                self.set_head(head, token);
                 Ok(())
             }
             HeadCasOutcome::Conflict { .. } => Err(FencedReplayError::HeadChanged.into()),

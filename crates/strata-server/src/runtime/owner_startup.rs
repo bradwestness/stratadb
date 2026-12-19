@@ -317,28 +317,41 @@ pub(super) fn spawn_partition_task(
 ) -> JoinHandle<Result<()>> {
     let ctx = Arc::clone(ctx);
     tokio::spawn(async move {
-        if let Startup::WaitForArchive(pending) = startup {
-            let load = || load_head(ctx.env.primary_store(), &ctx.partition_id);
-            match retry_staged_startup(&ctx, takeover.as_ref(), group_depth, pending, load).await {
-                Ok(Some(state)) => ctx.set_ready(state.is_ready()),
-                Ok(None) => return Ok(()),
-                Err(err) => {
-                    tracing::error!(%err, partition = %ctx.partition_id, "staged startup failed");
-                    ctx.trigger_shutdown();
-                    return Err(err);
-                }
-            }
-        }
-        if let Some(policy) = takeover
-            && ctx.owner_store().await.is_none()
-        {
-            protected_takeover::run_until_owner(&ctx, policy, group_depth).await?;
-        }
-        if !ctx.is_shutting_down() {
-            tokio::try_join!(archive_runtime::run(&ctx), super::fold_runtime::run(&ctx))?;
-        }
+        tokio::try_join!(
+            run_owner_tasks(&ctx, takeover, group_depth, startup),
+            super::replica_reads::run(&ctx),
+        )?;
         Ok(())
     })
+}
+
+async fn run_owner_tasks(
+    ctx: &Arc<ServerContext>,
+    takeover: Option<TakeoverPolicy>,
+    group_depth: Option<usize>,
+    startup: Startup,
+) -> Result<()> {
+    if let Startup::WaitForArchive(pending) = startup {
+        let load = || load_head(ctx.env.primary_store(), &ctx.partition_id);
+        match retry_staged_startup(ctx, takeover.as_ref(), group_depth, pending, load).await {
+            Ok(Some(state)) => ctx.set_ready(state.is_ready()),
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                tracing::error!(%err, partition = %ctx.partition_id, "staged startup failed");
+                ctx.trigger_shutdown();
+                return Err(err);
+            }
+        }
+    }
+    if let Some(policy) = takeover
+        && ctx.owner_store().await.is_none()
+    {
+        protected_takeover::run_until_owner(ctx, policy, group_depth).await?;
+    }
+    if !ctx.is_shutting_down() {
+        tokio::try_join!(archive_runtime::run(ctx), super::fold_runtime::run(ctx))?;
+    }
+    Ok(())
 }
 
 pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, CoordError>>>(

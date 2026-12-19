@@ -28,6 +28,7 @@ use crate::protected_takeover::TakeoverPolicy;
 
 mod fold_runtime;
 mod owner_startup;
+mod replica_reads;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{install_activated_store, owner_recovery_unavailable};
 
@@ -132,6 +133,7 @@ impl RunningNode {
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
         ctx.shared_only_a5 = cfg.network.shared_only_a5;
+        replica_reads::configure(&mut ctx, partition_head.as_ref().map(|(head, _)| head))?;
         if cfg.network.stages_a5() {
             ctx.staged_a5 = takeover.as_ref().map(TakeoverPolicy::streams).cloned();
         }
@@ -256,6 +258,8 @@ impl RunningNode {
         // `FormattedJournal` lock release remain strictly bounded.
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
+        // Drained mutations can advance the commit index after the periodic sender stops.
+        replica_reads::flush_final_commit(&self.ctx).await;
         bootstrap_result?;
         partition_result?;
         if let Some(res) = server_res {

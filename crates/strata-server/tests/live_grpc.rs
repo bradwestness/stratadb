@@ -1,5 +1,8 @@
 //! End-to-end live HTTP/2 gRPC integration tests for `strata-server` and `TonicPeerTransport`.
 
+#[path = "live_grpc/eventual_reads.rs"]
+mod eventual_reads;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::pin::Pin;
@@ -398,17 +401,6 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         .await
         .expect_err("wrong keyspace");
     assert_eq!(err.code(), Code::NotFound);
-
-    // Eventual read consistency fails closed with Unimplemented.
-    let err = data
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "default")),
-            key: Some(str_key(&["k1"])),
-            consistency: v1::ReadConsistency::Eventual as i32,
-        })
-        .await
-        .expect_err("eventual read");
-    assert_eq!(err.code(), Code::Unimplemented);
 
     // ttl_seconds fails closed with Unimplemented.
     let err = data

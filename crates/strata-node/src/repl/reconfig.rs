@@ -248,17 +248,15 @@ impl PartitionOwner {
             .await
             {
                 Ok(HeadCasOutcome::Committed { head, token }) => {
-                    self.head = head;
-                    self.head_token = token;
+                    self.set_head(head, token);
                     return Ok(true);
                 }
                 Ok(HeadCasOutcome::Conflict { current, token }) => {
                     if is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id) {
-                        self.head = current;
-                        self.head_token = token;
+                        self.set_head(current, token);
                         continue;
                     }
-                    self.stepped_down = true;
+                    self.step_down();
                     return Err(ReplError::Fenced {
                         promised_epoch: current.epoch.max(self.head.epoch),
                     });
@@ -300,7 +298,7 @@ impl PartitionOwner {
             || current.tier_profile != TierProfile::Full
         {
             self.pending_reconfig = None;
-            self.stepped_down = true;
+            self.step_down();
             return Err(ReplError::Fenced {
                 promised_epoch: current.epoch.max(self.head.epoch),
             });
@@ -314,7 +312,7 @@ impl PartitionOwner {
                 return Ok(());
             }
             self.pending_reconfig = None;
-            self.stepped_down = true;
+            self.step_down();
             return Err(ReplError::Fenced {
                 promised_epoch: current.epoch,
             });
@@ -323,10 +321,9 @@ impl PartitionOwner {
             .pending_reconfig
             .take()
             .is_some_and(|p| p.was_ready && current.activated);
-        self.head = current;
-        self.head_token = token;
+        self.set_head(current, token);
         if restore_ready {
-            self.ready = true;
+            self.set_ready(true);
         }
         Ok(())
     }
@@ -387,7 +384,7 @@ impl PartitionOwner {
                 Ok(head) => head,
                 Err(err) => {
                     self.pending_reconfig = None;
-                    self.ready = was_ready;
+                    self.set_ready(was_ready);
                     return self.map_fenced(Err(err));
                 }
             };
@@ -402,13 +399,12 @@ impl PartitionOwner {
                 Ok(HeadCasOutcome::Conflict { current, token }) => {
                     self.pending_reconfig = None;
                     if is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id) {
-                        self.head = current;
-                        self.head_token = token;
-                        self.ready = was_ready;
+                        self.set_head(current, token);
+                        self.set_ready(was_ready);
                         set_protected(false).await;
                         continue;
                     }
-                    self.stepped_down = true;
+                    self.step_down();
                     return Err(ReplError::Fenced {
                         promised_epoch: current.epoch.max(self.head.epoch),
                     });
@@ -420,14 +416,14 @@ impl PartitionOwner {
                             if !matches!(e, StoreError::Indeterminate(_)))
                     {
                         self.pending_reconfig = None;
-                        self.ready = was_ready;
+                        self.set_ready(was_ready);
                     }
                     return Err(err);
                 }
             }
         }
         self.pending_reconfig = None;
-        self.ready = was_ready;
+        self.set_ready(was_ready);
         Ok(false)
     }
 
@@ -450,7 +446,7 @@ impl PartitionOwner {
                 }
                 // Preflight can be dropped without leaving an unsubmitted CAS pending.
                 set_protected(true).await;
-                self.ready = false;
+                self.set_ready(false);
                 self.pending_reconfig = Some(PendingReconfig {
                     epoch: proposed.epoch,
                     write_nonce: proposed.write_nonce,

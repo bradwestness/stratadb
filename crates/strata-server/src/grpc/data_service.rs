@@ -134,18 +134,21 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        if req.consistency == v1::ReadConsistency::Eventual as i32 {
-            return Err(Status::unimplemented(
-                "eventual read consistency is not yet supported; use READ_CONSISTENCY_LINEARIZABLE",
-            ));
-        }
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let read = tracked
-            .ctx
-            .read_rounds
-            .capture(&tracked.ctx, encoded_key)
-            .await?;
+        let read = if req.consistency == v1::ReadConsistency::Eventual as i32 {
+            run_store_op_or_cancel(
+                &mut shutdown_rx,
+                reads::capture_eventual(&tracked.ctx, &encoded_key),
+            )
+            .await??
+        } else {
+            tracked
+                .ctx
+                .read_rounds
+                .capture(&tracked.ctx, encoded_key)
+                .await?
+        };
         let read_position = read.position().0;
         let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
             .await?

@@ -11,6 +11,7 @@ use crate::doc::JournalUploadQueue;
 
 use super::{PartitionOwner, ReplError};
 
+#[derive(Clone)]
 pub(super) enum StagedArchive {
     Configured(Arc<Mutex<JournalUploadQueue>>),
     Protected {

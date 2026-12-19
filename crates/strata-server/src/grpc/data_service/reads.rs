@@ -4,18 +4,82 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use futures::future::join_all;
-use strata_node::doc::OwnerRead;
-use strata_substrate::Env;
+use strata_node::doc::{OwnerRead, PointRead};
+use strata_substrate::{Env, Epoch};
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use crate::grpc::{TrackedRpcContext, status::owner_read_overloaded};
+use crate::grpc::{TrackedRpcContext, owner_route::OwnerRoute, status::owner_read_overloaded};
 
 use super::{
     OwnerStore, ServerContext, lock_owner_store_or_shutdown, map_doc_error, run_store_op_or_cancel,
 };
 
 const MAX_PENDING_READS: usize = 256;
+
+pub(super) async fn capture_eventual(ctx: &ServerContext, key: &[u8]) -> Result<PointRead, Status> {
+    if ctx.replica.is_none() {
+        return Err(Status::unimplemented(
+            "eventual read consistency requires a full-profile replica",
+        ));
+    }
+    let mut routes = ctx.owner_route.subscribe();
+    loop {
+        let route = routes.borrow_and_update().clone();
+        let Some(route) = route else {
+            break;
+        };
+        let Some(epoch) = route.serving_epoch() else {
+            break;
+        };
+        tokio::select! {
+            biased;
+            _ = routes.changed() => {}
+            () = route.revoked(epoch) => {}
+            read = capture_published_owner(ctx, &route, epoch, key) => {
+                if let Some(read) = read? {
+                    return Ok(read);
+                }
+            }
+        }
+    }
+    let view = ctx
+        .replica_documents
+        .as_ref()
+        .ok_or_else(|| Status::unavailable("full-profile read view is unavailable"))?;
+    view.capture(key)
+        .await
+        .map_err(|err| map_doc_error(&err))?
+        .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))
+}
+
+async fn capture_published_owner(
+    ctx: &ServerContext,
+    route: &OwnerRoute,
+    epoch: Epoch,
+    key: &[u8],
+) -> Result<Option<PointRead>, Status> {
+    let mut guard = Arc::clone(&route.store).lock_owned().await;
+    if route.serving_epoch() != Some(epoch) {
+        return Ok(None);
+    }
+    ctx.flush_pending_external_wall(&mut guard);
+    let mut owner = OwnerStore::new(ctx, guard);
+    let replay = run_store_op_or_cancel(
+        &mut ctx.subscribe_force_cancel(),
+        owner.store.sync_applied_log(),
+    )
+    .await?;
+    if route.serving_epoch() != Some(epoch) {
+        return Ok(None);
+    }
+    replay.map_err(|err| map_doc_error(&err))?;
+    owner
+        .store
+        .capture_eventual(key)
+        .map(Some)
+        .map_err(|err| map_doc_error(&err))
+}
 
 struct Lookup {
     key: Bytes,

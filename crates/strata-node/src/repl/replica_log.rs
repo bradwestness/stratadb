@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use tokio::sync::watch;
+
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ReplicaMeta};
 
 use super::error::ReplError;
@@ -12,15 +14,30 @@ use super::rpc::{
 };
 
 pub(crate) struct ReplicaInner {
-    pub promised_epoch: Epoch,
+    pub promise: watch::Sender<Epoch>,
     pub min_witness_point: LogPoint,
     pub base_point: LogPoint,
     pub commit_index: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
-    pub needs_resync: bool,
+    pub resync: JournalResync,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalResync {
+    Clean,
+    Metadata,
+    Tail(LogPosition),
 }
 
 impl ReplicaInner {
+    pub(crate) fn needs_resync(&self) -> bool {
+        self.resync != JournalResync::Clean
+    }
+
+    pub(crate) fn promised_epoch(&self) -> Epoch {
+        *self.promise.borrow()
+    }
+
     pub(crate) fn last_point(&self) -> LogPoint {
         self.entries
             .values()
@@ -146,14 +163,18 @@ pub(crate) async fn sync_meta_inner<L: LogDevice>(
     guard: &mut ReplicaInner,
 ) -> Result<Epoch, ReplError> {
     if let Some(durable) = log.load_meta().await? {
-        if durable.promised_epoch > guard.promised_epoch {
-            guard.promised_epoch = durable.promised_epoch;
-        }
+        guard.promise.send_if_modified(|epoch| {
+            if durable.promised_epoch <= *epoch {
+                return false;
+            }
+            *epoch = durable.promised_epoch;
+            true
+        });
         if ReplicaMeta::point_ge(durable.min_witness_point, guard.min_witness_point) {
             guard.min_witness_point = durable.min_witness_point;
         }
     }
-    Ok(guard.promised_epoch)
+    Ok(guard.promised_epoch())
 }
 
 pub(crate) async fn ensure_promised_epoch<L: LogDevice>(
@@ -166,22 +187,22 @@ pub(crate) async fn ensure_promised_epoch<L: LogDevice>(
         return Ok(Err(current));
     }
     if epoch > current {
-        guard.needs_resync = true;
+        guard.resync = JournalResync::Metadata;
         log.save_meta(&ReplicaMeta {
             promised_epoch: epoch,
             min_witness_point: guard.min_witness_point,
         })
         .await?;
         let after = sync_meta_inner(log, guard).await?;
-        guard.needs_resync = false;
+        guard.resync = JournalResync::Clean;
         if after > epoch {
             return Ok(Err(after));
         }
         if after < epoch {
-            guard.promised_epoch = epoch;
+            guard.promise.send_replace(epoch);
         }
     }
-    Ok(Ok(guard.promised_epoch))
+    Ok(Ok(guard.promised_epoch()))
 }
 
 /// Computes the minimum witness tip that must be durably recorded before appending `to_append`,
@@ -220,14 +241,14 @@ pub(crate) async fn ensure_min_witness_point<L: LogDevice>(
         return Ok(Err(current));
     }
     if !ReplicaMeta::point_ge(guard.min_witness_point, required) {
-        guard.needs_resync = true;
+        guard.resync = JournalResync::Metadata;
         log.save_meta(&ReplicaMeta {
-            promised_epoch: guard.promised_epoch,
+            promised_epoch: guard.promised_epoch(),
             min_witness_point: required,
         })
         .await?;
         let after = sync_meta_inner(log, guard).await?;
-        guard.needs_resync = false;
+        guard.resync = JournalResync::Clean;
         if after > req_epoch {
             return Ok(Err(after));
         }
@@ -242,32 +263,49 @@ pub(crate) async fn resync_from_log_inner<L: LogDevice>(
     log: &L,
     guard: &mut ReplicaInner,
 ) -> Result<(), ReplError> {
-    if !guard.needs_resync {
+    if !guard.needs_resync() {
         return Ok(());
     }
-    // Serialize behind any queued background append before reloading durable state.
+    // Serialize behind any queued append or metadata write from the cancelled operation.
     log.append(None, &[]).await?;
-
-    let mut entries = BTreeMap::new();
-    let mut cursor = LogPosition(guard.base_point.position.0.saturating_add(1));
-    loop {
-        let chunk = log.read(cursor, 1024).await?;
-        if chunk.is_empty() {
-            break;
-        }
-        for entry in chunk {
-            cursor = LogPosition(entry.position.0.saturating_add(1));
-            entries.insert(entry.position, entry);
-        }
+    if let JournalResync::Tail(from) = guard.resync {
+        reconcile_tail(log, guard, from).await?;
+        guard.resync = JournalResync::Metadata;
     }
     sync_meta_inner(log, guard).await?;
-    guard.entries = entries;
-    let tip = guard.last_point().position;
-    if guard.commit_index > tip {
-        guard.commit_index = tip;
-    }
-    guard.needs_resync = false;
+    guard.resync = JournalResync::Clean;
     Ok(())
+}
+
+async fn reconcile_tail<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+    mut from: LogPosition,
+) -> Result<(), ReplError> {
+    // The uncertain append cannot have touched the committed prefix. Discard
+    // only the affected index suffix before reconstructing it in place.
+    drop(guard.entries.split_off(&from));
+    loop {
+        let chunk = log.read(from, 1024).await?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        for entry in chunk {
+            if entry.position != from {
+                return Err(ReplError::Codec(format!(
+                    "non-contiguous journal tail at position {} (found {})",
+                    from.0, entry.position.0
+                )));
+            }
+            guard.entries.insert(from, entry);
+            let Some(next) = from.0.checked_add(1) else {
+                return Ok(());
+            };
+            from = LogPosition(next);
+        }
+        guard.resync = JournalResync::Tail(from);
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Persists any required witness floor and durably appends `to_append` (with conflict truncation
@@ -280,6 +318,12 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
     to_append: &[LogEntry],
 ) -> Result<Result<(), Epoch>, ReplError> {
     let diff_pos = to_append[0].position;
+    if diff_pos <= guard.commit_index {
+        return Err(ReplError::InvalidRequest(format!(
+            "refusing to truncate committed entry at pos {} (commit_index={})",
+            diff_pos.0, guard.commit_index.0
+        )));
+    }
     let has_conflict = guard.entries.contains_key(&diff_pos);
     if has_conflict {
         validate_conflict_truncation(guard, req.epoch, diff_pos, to_append)?;
@@ -295,16 +339,16 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
     {
         return Ok(Err(promised_epoch));
     }
-    guard.needs_resync = true;
+    guard.resync = JournalResync::Tail(diff_pos);
     log.append(truncate_after, to_append).await?;
 
-    if let Some(after) = truncate_after {
-        guard.entries.retain(|pos, _| *pos <= after);
+    if has_conflict {
+        drop(guard.entries.split_off(&diff_pos));
     }
     for entry in to_append {
         guard.entries.insert(entry.position, entry.clone());
     }
-    guard.needs_resync = false;
+    guard.resync = JournalResync::Clean;
 
     let promised_after = sync_meta_inner(log, guard).await?;
     if promised_after > req.epoch {
@@ -313,18 +357,12 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
     Ok(Ok(()))
 }
 
-pub(crate) fn validate_conflict_truncation(
+fn validate_conflict_truncation(
     guard: &ReplicaInner,
     req_epoch: Epoch,
     diff_pos: LogPosition,
     to_append: &[LogEntry],
 ) -> Result<(), ReplError> {
-    if diff_pos <= guard.commit_index {
-        return Err(ReplError::InvalidRequest(format!(
-            "refusing to truncate committed entry at pos {} (commit_index={})",
-            diff_pos.0, guard.commit_index.0
-        )));
-    }
     for (&pos, existing) in guard.entries.range(diff_pos..) {
         if existing.epoch >= req_epoch {
             return Err(ReplError::InvalidRequest(format!(

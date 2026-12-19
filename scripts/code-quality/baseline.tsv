@@ -5,7 +5,7 @@ lines	crates/strata-node/tests/coord_regression.rs		2026
 lines	crates/strata-node/tests/replica_log_regression.rs		561
 lines	crates/strata-proto/tests/boundary_regressions.rs		809
 lines	crates/strata-proto/tests/grpc_contracts.rs		1146
-lines	crates/strata-server/tests/live_grpc.rs		1986
+lines	crates/strata-server/tests/live_grpc.rs		1978
 lines	crates/strata-sim/tests/coord_failover.rs		1095
 lines	crates/strata-sim/tests/doc_mutations.rs		2805
 lines	crates/strata-sim/tests/repl_protocol.rs		3695

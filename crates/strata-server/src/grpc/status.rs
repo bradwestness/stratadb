@@ -215,7 +215,9 @@ pub fn map_doc_error(err: &DocError) -> Status {
         | DocError::CrossGroupBatch { .. } => {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
         }
-        DocError::IdempotencyLookupUnavailable => Status::unavailable(err.to_string()),
+        DocError::IdempotencyLookupUnavailable
+        | DocError::ReplicaOverlayFull { .. }
+        | DocError::ReplicaSuffixUnavailable => Status::unavailable(err.to_string()),
         DocError::MutationStagingTimeout | DocError::BaseStore(SstStoreError::ReaderFillBusy) => {
             status_with_detail(
                 Code::Unavailable,

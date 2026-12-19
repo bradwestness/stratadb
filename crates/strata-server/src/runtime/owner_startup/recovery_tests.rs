@@ -1,13 +1,16 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 
 use bytes::Bytes;
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head};
 use strata_node::doc::PutRequest;
+use strata_proto::v1::{self, key_value, strata_data_server::StrataData};
 use strata_substrate::{Epoch, LogPosition, ObjectPath, ObjectStore};
 
 use crate::config::dev_config;
+use crate::grpc::data_service::StrataDataService;
 use crate::runtime::RunningNode;
 
 use super::super::tests::{staged_startup_config, startup_context};
@@ -151,6 +154,75 @@ async fn successor_during_archive_preparation_prevents_owner_publication() {
     assert!(!ctx.is_ready());
     assert!(ctx.owner_store().await.is_none());
     assert!(ctx.archive_source.read().await.is_none());
+}
+
+#[tokio::test]
+async fn hot_eventual_get_completes_during_the_final_owner_authority_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dev_config("node-a".into(), "zone-a".into(), dir.path(), false);
+    let (mut ctx, head, token) = startup_context(&cfg, 1).await;
+    super::super::replica_reads::configure(&mut ctx, Some(&head)).unwrap();
+    let ctx = Arc::new(ctx);
+    let owner = activated_owner(&ctx, head, token).await;
+    let mut store = PartitionDocumentStore::open_recovered(owner, DocStoreConfig::default())
+        .await
+        .unwrap();
+    let json = Bytes::from_static(br#"{"value":7}"#);
+    let version = store
+        .put(
+            ctx.env.as_ref(),
+            PutRequest {
+                key: encode_tuple(&[KeyElement::str("hot")]).unwrap(),
+                json: json.clone(),
+                if_version: None,
+                if_not_exists: false,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .version;
+    let view = ctx.replica_documents.as_ref().unwrap();
+    assert!(
+        view.apply_page(ctx.env.log_device().unwrap())
+            .await
+            .unwrap()
+    );
+    let archive = PreparedOwnerArchive::prepare(&ctx, &store, None)
+        .await
+        .unwrap();
+
+    let coordination_gate = File::open(dir.path().join("store/.store.lock")).unwrap();
+    coordination_gate.try_lock().unwrap();
+    let mut publish = pin!(ctx.install_recovered_store(store, Ok(archive)));
+    assert!(futures::poll!(&mut publish).is_pending());
+    assert!(ctx.store.try_read().is_err());
+
+    let service = StrataDataService::new(Arc::downgrade(&ctx));
+    let read = tokio::time::timeout(
+        Duration::from_secs(1),
+        service.get(tonic::Request::new(v1::GetRequest {
+            keyspace: Some(v1::KeyspaceRef {
+                namespace: ctx.namespace.clone(),
+                keyspace: ctx.keyspace.clone(),
+            }),
+            key: Some(v1::TupleKey {
+                components: vec![v1::KeyValue {
+                    value: Some(key_value::Value::StringValue("hot".into())),
+                }],
+            }),
+            consistency: v1::ReadConsistency::Eventual as i32,
+        })),
+    )
+    .await
+    .expect("hot Get completes before the coordination gate opens")
+    .unwrap()
+    .into_inner();
+    assert_eq!(read.read_position, version.position.0);
+    assert_eq!(read.document.unwrap().json, json);
+    drop(coordination_gate);
+    publish.await.unwrap();
+    assert!(ctx.owner_store().await.is_some());
 }
 
 async fn start_with_unavailable_manifest(

@@ -101,7 +101,7 @@ impl PartitionOwner {
             .await?;
         require_archive_mode(&current, self.staged_archive.is_some())?;
         if current.acknowledged_a5_position() > Some(target) {
-            self.ready = false;
+            self.set_ready(false);
             return Err(ReplError::EpochNotActivated {
                 epoch: self.head.epoch,
             });
@@ -122,7 +122,7 @@ impl PartitionOwner {
                 .local_node_epoch(&self.node_id)
                 .is_some_and(|local| local != boot)
         {
-            self.stepped_down = true;
+            self.step_down();
             return Err(ReplError::SteppedDown);
         }
         let result = require_current_boot(env.primary_store(), &self.node_id, boot).await;
@@ -180,10 +180,9 @@ impl PartitionOwner {
         let stage_scope = {
             let upload = self.upload_and_verify_degraded(env, position).await?;
             if let Some(scope) = upload.stage_scope {
-                self.head = upload.head;
-                self.head_token = upload.token;
+                self.set_head(upload.head, upload.token);
                 if !scope.matches(&self.head) {
-                    self.ready = false;
+                    self.set_ready(false);
                     return Err(CoordError::InvalidTransition(
                         "A5 acknowledgement belongs to a different staged archive stream".into(),
                     )
@@ -212,7 +211,7 @@ impl PartitionOwner {
         )
         .await?;
         if stage_scope.is_some() && self.head.acknowledged_a5_position() > Some(position) {
-            self.ready = false;
+            self.set_ready(false);
         }
         Ok(stage_scope)
     }

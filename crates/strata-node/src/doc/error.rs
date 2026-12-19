@@ -63,6 +63,10 @@ pub enum DocError {
     IdempotencyConflict { key: String },
     #[error("committed journal idempotency lookup could not complete")]
     IdempotencyLookupUnavailable,
+    #[error("replica document overlay reached its {limit} byte budget")]
+    ReplicaOverlayFull { limit: usize },
+    #[error("replica document suffix read is temporarily unavailable")]
+    ReplicaSuffixUnavailable,
     #[error("patch error: {0}")]
     Patch(#[from] PatchError),
     #[error("replication error: {0}")]

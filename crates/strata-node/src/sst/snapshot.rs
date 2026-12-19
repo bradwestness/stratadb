@@ -4,6 +4,7 @@ use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectStore, StoreError};
 use tokio::runtime::{Handle, Id};
@@ -11,9 +12,14 @@ use tokio::runtime::{Handle, Id};
 use super::{
     SstReader, SstRecord, SstStoreError, TABLE_READ_TIMEOUT,
     cache::{FillAdmission, ReadCache},
-    manifest::{ManifestScope, ManifestSnapshot, SstManifest, SstRef, io::load_snapshot},
+    manifest::{
+        ManifestScope, ManifestSnapshot, SstManifest, SstRef,
+        io::{MetadataRead, load_snapshot},
+    },
     objects::TableReader,
 };
+
+const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// A pinned manifest for reading the folded prefix.
 pub struct BaseSnapshot<'a, S: ObjectStore> {
@@ -54,7 +60,25 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
         scope: ManifestScope,
         clock: Arc<impl Clock + 'static>,
     ) -> Result<Self, SstStoreError> {
-        Self::load_from(Self::cached_source(store, clock)?, scope).await
+        Self::load_from(
+            Self::cached_source(store, clock)?,
+            scope,
+            MetadataRead::Direct,
+        )
+        .await
+    }
+
+    pub(crate) async fn load_cached_with_readback(
+        store: Arc<S>,
+        scope: ManifestScope,
+        clock: Arc<impl Clock + 'static>,
+    ) -> Result<Self, SstStoreError> {
+        Self::load_from(
+            Self::cached_source(store, clock)?,
+            scope,
+            MetadataRead::Readback,
+        )
+        .await
     }
 
     pub(crate) fn pin_published(
@@ -89,14 +113,21 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         env: &'a E,
         scope: ManifestScope,
     ) -> Result<Self, SstStoreError> {
-        Self::load_from(SnapshotSource::Fresh(env.primary_store()), scope).await
+        Self::load_from(
+            SnapshotSource::Fresh(env.primary_store()),
+            scope,
+            MetadataRead::Direct,
+        )
+        .await
     }
 
     async fn load_from(
         source: SnapshotSource<'a, S>,
         scope: ManifestScope,
+        metadata: MetadataRead,
     ) -> Result<Self, SstStoreError> {
-        let pinned = load_snapshot(source.store(), &scope, &scope.current_path()?).await?;
+        let pinned =
+            load_snapshot(source.store(), &scope, &scope.current_path()?, metadata).await?;
         Ok(Self::from_snapshot(source, scope, pinned))
     }
 
@@ -157,12 +188,29 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
                         format!("SST startup verification timed out for {}", table.path)
                     ).into());
                 }
-                opened = Self::open_at_prefix(&tables, manifest, table) => {
-                    opened?;
-                }
+                verified = Self::verify_table(&tables, manifest, table, clock) => verified?,
             }
         }
         Ok(())
+    }
+
+    async fn verify_table(
+        tables: &TableReader<'_, S>,
+        manifest: &SstManifest,
+        table: &SstRef,
+        clock: &impl Clock,
+    ) -> Result<(), SstStoreError> {
+        loop {
+            match Self::open_at_prefix(tables, manifest, table).await {
+                Ok(_) => return Ok(()),
+                // Pinned readback can report busy while another verifier holds
+                // admission for this object. The caller bounds all attempts.
+                Err(SstStoreError::Store(StoreError::Unavailable(_))) => {
+                    clock.sleep(VERIFY_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Visits records in manifest order while holding at most one decoded block.

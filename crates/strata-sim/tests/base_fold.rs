@@ -8,6 +8,8 @@ mod overlay;
 mod paused_store;
 #[path = "base_fold/recovery.rs"]
 mod recovery;
+#[path = "base_fold/replica_view.rs"]
+mod replica_view;
 
 use std::collections::BTreeSet;
 use std::future::Future;
