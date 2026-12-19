@@ -203,7 +203,10 @@ pub(crate) fn build_s3(
     redundancy: Redundancy,
 ) -> Result<CloudObjectStore, StoreError> {
     let builder = s3_builder_from_env(std::env::vars_os(), bucket, region, endpoint, allow_http);
-    build_s3_from_builder(builder, redundancy)
+    build_s3_from_builder(builder, redundancy).map(|store| CloudObjectStore {
+        guarded_put: true,
+        ..store
+    })
 }
 
 #[cfg(not(feature = "s3"))]
@@ -317,7 +320,10 @@ pub(crate) fn build_azure(
         endpoint,
         allow_http,
     );
-    build_azure_from_builder(builder, redundancy)
+    build_azure_from_builder(builder, redundancy).map(|store| CloudObjectStore {
+        guarded_put: true,
+        ..store
+    })
 }
 
 #[cfg(not(feature = "azure"))]
@@ -426,7 +432,10 @@ pub(crate) fn build_gcs(
     redundancy: Redundancy,
 ) -> Result<CloudObjectStore, StoreError> {
     let builder = gcs_builder_from_env(std::env::vars_os(), bucket, endpoint, allow_http);
-    build_gcs_from_builder(builder, redundancy)
+    build_gcs_from_builder(builder, redundancy).map(|store| CloudObjectStore {
+        guarded_put: true,
+        ..store
+    })
 }
 
 #[cfg(not(feature = "gcs"))]

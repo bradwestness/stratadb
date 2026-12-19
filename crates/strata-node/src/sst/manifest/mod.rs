@@ -1,7 +1,9 @@
 //! Immutable table sets and epoch-fenced publication of the base-store prefix.
 
+mod admission;
 mod attempts;
 mod authority;
+pub(crate) mod boot_fence;
 pub(super) mod io;
 mod model;
 mod scope;
@@ -12,7 +14,10 @@ mod tests;
 
 pub use model::{CurrentManifest, FoldedReplay, SstManifest, SstRef};
 pub use scope::ManifestScope;
-pub use writer::{ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter};
+pub use writer::{
+    CompactionError, ManifestReservation, ManifestSnapshot, ManifestStore, ManifestWriter,
+    ReservedCompaction,
+};
 
 pub(crate) use {model::ManifestPrefix, writer::ReservedManifest};
 
@@ -45,6 +50,8 @@ pub enum ManifestError {
     MissingFoldJournal,
     #[error("the local journal promises epoch {0:?}")]
     ReplicaPromise(Epoch),
+    #[error("the local journal promise is temporarily unavailable for manifest admission")]
+    PromiseBusy,
     #[error(transparent)]
     Journal(#[from] LogError),
     #[error("the manifest current pointer changed")]

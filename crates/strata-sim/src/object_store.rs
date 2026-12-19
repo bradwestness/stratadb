@@ -11,12 +11,15 @@ use rand::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
-    ByteRange, Clock, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
-    Stored,
+    ByteRange, Clock, Object, ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode,
+    Redundancy, StoreError, Stored, UnguardedPut,
 };
 use tokio::sync::Notify;
 
 use crate::clock::{SimClock, SimWorldClock};
+
+mod shared;
+pub use shared::SharedSimStore;
 
 /// Fault-injection parameters for [`SimObjectStore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -293,20 +296,22 @@ impl SimObjectStore {
         self.check_state(node_id, start_epoch, true)
     }
 
-    async fn put_for(
+    async fn put_for<A: PutAdmission>(
         &self,
         node_id: Option<&str>,
         clock: Option<&SimClock>,
         path: &ObjectPath,
         body: Bytes,
         mode: PutMode,
-    ) -> Result<Stored, StoreError> {
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         self.begin_and_wait(node_id, clock).await?;
-        let stored = self.inner.put(path, body, mode).await?;
+        let stored = self.inner.put_admitted(path, body, mode, admission).await?;
         if self.should_inject_indeterminate() {
             return Err(StoreError::Indeterminate(
                 "simulated response drop after apply".to_owned(),
-            ));
+            )
+            .into());
         }
         Ok(stored)
     }
@@ -333,7 +338,17 @@ impl ObjectStore for SimObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        self.put_for(None, None, path, body, mode).await
+        self.put_admitted(path, body, mode, UnguardedPut).await
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        self.put_for(None, None, path, body, mode, admission).await
     }
 
     async fn list(
@@ -384,8 +399,25 @@ impl ObjectStore for NodeObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        self.put_admitted(path, body, mode, UnguardedPut).await
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         self.store
-            .put_for(Some(&self.node_id), Some(&self.clock), path, body, mode)
+            .put_for(
+                Some(&self.node_id),
+                Some(&self.clock),
+                path,
+                body,
+                mode,
+                admission,
+            )
             .await
     }
 
@@ -405,46 +437,6 @@ impl ObjectStore for NodeObjectStore {
             .begin_and_wait(Some(&self.node_id), Some(&self.clock))
             .await?;
         self.store.inner.delete(path).await
-    }
-}
-
-/// Adapter implementing [`ObjectStore`] for `Arc<SimObjectStore>` so simulated
-/// nodes share one cluster object store cleanly.
-#[derive(Clone, Debug)]
-pub struct SharedSimStore(pub Arc<SimObjectStore>);
-
-impl ObjectStore for SharedSimStore {
-    fn redundancy(&self) -> Redundancy {
-        self.0.redundancy()
-    }
-
-    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        self.0.get(path, range).await
-    }
-
-    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
-        self.0.head(path).await
-    }
-
-    async fn put(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-    ) -> Result<Stored, StoreError> {
-        self.0.put(path, body, mode).await
-    }
-
-    async fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-        start_after: Option<&ObjectPath>,
-    ) -> Result<Vec<ObjectMeta>, StoreError> {
-        self.0.list(prefix, start_after).await
-    }
-
-    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
-        self.0.delete(path).await
     }
 }
 

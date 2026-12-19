@@ -7,9 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Manifest boot fencing fails closed when a registry root is missing but its records survive, and a canceled retirement scan leaves reservations made after renewal intact.
+- Cloud conditional PUTs disable HTTP redirects and transport retries. A write response missing the provider's required version token is treated as indeterminate.
+- A newer boot or checked archive retirement fences affected SST manifest writes before superseding the owner. A definite guarded reservation rejection reports a conflict even when the pointer cannot be read.
 - Cached idempotency responses obey the same five-minute committed-HLC window as journal-backed lookups. An applied commit can expire a response even when it remains in the bounded cache.
 
 ### Added
+- Activated owners can publish a reserved SST compaction through the same fenced manifest update as a fold. The object-store adapter dispatches each reservation and publication CAS under the manifest partition’s durable journal promise guard after preparing the write. Retries reuse the prepared table names and keep the folded position and replay metadata.
 - The SST store can prepare a bounded compaction of the oldest level-zero table and its overlapping level-one tables. It preserves tombstones and reuses the existing table when its key range is disjoint.
 - Owner recovery checks an SST fold's replay metadata against the journal before installing the document base.
 - Published SST folds can record the applied entry's epoch and the latest document log position alongside their committed HLC. Barrier-only advances preserve the previous document position.

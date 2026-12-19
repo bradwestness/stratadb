@@ -1,17 +1,22 @@
 //! Reserves immutable versions and publishes them through an exact epoch-fenced CAS.
 
+mod compaction;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rand::RngCore;
-use strata_substrate::{Clock, Env, Epoch, LogDevice, LogPosition, ObjectPath};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath};
 
 use crate::coord::PartitionHead;
 use crate::sst::{SstStore, SstStoreError};
 
+pub use self::compaction::{CompactionError, ReservedCompaction};
+
 use super::{
     CurrentManifest, ManifestError, ManifestPrefix, ManifestScope, SstManifest, SstRef,
+    admission::JournalAdmission,
     attempts::PublicationAttempts,
     authority::OwnerStamp,
     io::{self, MetadataRead, ObservedCurrent, Publication},
@@ -84,6 +89,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
                 writer_epoch: head.epoch,
                 ..next
             },
+            JournalAdmission::<E::Log>::Unchecked,
         )
         .await?;
         Ok(writer)
@@ -93,6 +99,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         ManifestWriter {
             store: self,
             authority: OwnerStamp::new(head),
+            log: self.env.log_device(),
         }
     }
 
@@ -180,6 +187,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
 pub struct ManifestWriter<'s, 'a, E: Env> {
     store: &'s ManifestStore<'a, E>,
     authority: OwnerStamp,
+    log: Option<&'a E::Log>,
 }
 
 impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
@@ -216,6 +224,7 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
         current: ObservedCurrent,
         is_fold: bool,
     ) -> Result<ManifestReservation<'_, 's, 'a, E>, ManifestError> {
+        let store = self.store;
         let version = current
             .value
             .reserved_through
@@ -224,14 +233,16 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
             .ok_or(ManifestError::Invalid("manifest version space exhausted"))?;
         let next = CurrentManifest {
             reserved_through: version.get(),
-            ..self.store.updated(current.value.clone())?
+            ..store.updated(current.value.clone())?
         };
-        self.verify_admission(is_fold).await?;
+        let admission = self.journal_admission(is_fold).await?;
+        self.authority.register(store.env, &store.scope).await?;
         let base = io::update_current(
-            self.store.env.primary_store(),
-            &self.store.current_path,
+            store.env.primary_store(),
+            &store.current_path,
             Some(&current),
             next,
+            admission,
         )
         .await?;
         Ok(ManifestReservation {
@@ -251,21 +262,12 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
             .ok_or(ManifestError::Fenced(self.authority.epoch))
     }
 
-    async fn verify_admission(&self, require_journal: bool) -> Result<(), ManifestError> {
+    async fn journal_admission(
+        &self,
+        require_journal: bool,
+    ) -> Result<JournalAdmission<'_, E::Log>, ManifestError> {
         self.verify_owner().await?;
-        let Some(log) = self.store.env.log_device() else {
-            return if require_journal {
-                Err(ManifestError::MissingFoldJournal)
-            } else {
-                Ok(())
-            };
-        };
-        // Check the durable promise after the object-store reads, before the write.
-        let promised = log.load_meta().await?.unwrap_or_default().promised_epoch;
-        if promised != self.authority.epoch {
-            return Err(ManifestError::ReplicaPromise(promised));
-        }
-        Ok(())
+        JournalAdmission::new(self.log, self.authority.epoch, require_journal)
     }
 
     async fn verify_owner(&self) -> Result<(), ManifestError> {
@@ -343,7 +345,7 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         if current.token != self.reserved.base.token {
             return Err(ManifestError::Conflict);
         }
-        self.writer.verify_admission(true).await
+        self.writer.journal_admission(true).await?.check().await
     }
 
     pub(crate) async fn publish_fold(
@@ -459,11 +461,17 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             manifest_crc32c: Some(publication.checksum),
             ..store.updated(current.value.clone())?
         };
-        // Track the attempt before checking authority, which can race with a successor.
+        let admission = writer.journal_admission(is_fold).await?;
         let attempt = self.reserved.attempts.begin();
-        writer.verify_admission(is_fold).await?;
         publication
-            .commit(objects, &store.current_path, &current, next, attempt)
+            .commit(
+                objects,
+                &store.current_path,
+                &current,
+                next,
+                attempt,
+                admission,
+            )
             .await
     }
 

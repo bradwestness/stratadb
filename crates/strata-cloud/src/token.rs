@@ -16,6 +16,24 @@ pub(crate) enum TokenRequirement {
     Version,
 }
 
+impl TokenRequirement {
+    pub(super) fn validate(self, tag: &str, version: &str) -> Result<(), StoreError> {
+        let message = match self {
+            Self::Any if tag.is_empty() && version.is_empty() => {
+                "version token is empty (missing both e_tag and version)"
+            }
+            Self::ETag if tag.is_empty() => {
+                "version token missing required e_tag for conditional update"
+            }
+            Self::Version if version.is_empty() => {
+                "version token missing required generation/version for conditional update"
+            }
+            _ => return Ok(()),
+        };
+        Err(StoreError::Invalid(message.to_owned()))
+    }
+}
+
 /// Encodes `(e_tag, version)` using a length-prefixed framing (`{e_tag_bytes}:{e_tag}:{version}`)
 /// so arbitrary RFC 7232 `ETag` values (including `|` or `:`) round-trip unambiguously.
 pub(crate) fn encode_token(e_tag: Option<String>, version: Option<String>) -> VersionToken {
@@ -48,30 +66,11 @@ pub(crate) fn decode_token(
     }
     let tag = &rest[..tag_len];
     let ver = &rest[tag_len + 1..];
-    let update = UpdateVersion {
+    req.validate(tag, ver)?;
+    Ok(UpdateVersion {
         e_tag: (!tag.is_empty()).then(|| tag.to_owned()),
         version: (!ver.is_empty()).then(|| ver.to_owned()),
-    };
-    match req {
-        TokenRequirement::Any if update.e_tag.is_none() && update.version.is_none() => {
-            return Err(StoreError::Invalid(
-                "version token is empty (missing both e_tag and version)".to_owned(),
-            ));
-        }
-        TokenRequirement::ETag if update.e_tag.is_none() => {
-            return Err(StoreError::Invalid(
-                "version token missing required e_tag for conditional update".to_owned(),
-            ));
-        }
-        TokenRequirement::Version if update.version.is_none() => {
-            return Err(StoreError::Invalid(
-                "version token missing required generation/version for conditional update"
-                    .to_owned(),
-            ));
-        }
-        TokenRequirement::Any | TokenRequirement::ETag | TokenRequirement::Version => {}
-    }
-    Ok(update)
+    })
 }
 
 #[cfg(test)]

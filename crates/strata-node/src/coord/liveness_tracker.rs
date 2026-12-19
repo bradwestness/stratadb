@@ -29,6 +29,16 @@ impl RetirementCas {
     pub(crate) async fn confirm<S: ObjectStore>(mut self, store: &S) -> Result<bool, CoordError> {
         let intent = self.intent;
         let path = liveness_path(&intent.node_id)?;
+        if !crate::sst::manifest::boot_fence::fence_retirement(
+            store,
+            &intent.node_id,
+            intent.expected.as_ref(),
+            |boot| self.state.supersedes(boot),
+        )
+        .await?
+        {
+            return intent.is_retired(store, &path).await;
+        }
         match store
             .put(&path, self.state.encode()?, intent.put_mode())
             .await

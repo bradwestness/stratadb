@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use strata_substrate::StoreError;
+use strata_substrate::{PutAdmission, StoreError, UnguardedPut};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, oneshot};
 
 #[cfg(unix)]
@@ -48,6 +48,17 @@ impl StoreLock {
         operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
         task_failed: impl FnOnce() -> StoreError + Send,
     ) -> Result<T, StoreError> {
+        self.run_admitted(mode, operation, task_failed, UnguardedPut)
+            .await
+    }
+
+    pub(super) async fn run_admitted<T: Send + 'static, A: PutAdmission>(
+        &self,
+        mode: LockMode,
+        operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+        task_failed: impl FnOnce() -> StoreError + Send,
+        admission: A,
+    ) -> Result<T, A::Error> {
         let local = match mode {
             LockMode::Shared => LocalGuard::Read {
                 _guard: Arc::clone(&self.local).read_owned().await,
@@ -58,15 +69,17 @@ impl StoreLock {
         };
         let file = self.acquire_file(mode).await?;
         let (done, result) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let outcome = (!done.is_closed()).then(operation);
-            drop(file);
-            drop(local);
-            if let Some(outcome) = outcome {
-                let _ = done.send(outcome);
-            }
-        });
-        result.await.map_err(|_| task_failed())?
+        admission.dispatch(|| {
+            tokio::task::spawn_blocking(move || {
+                let outcome = (!done.is_closed()).then(operation);
+                drop(file);
+                drop(local);
+                if let Some(outcome) = outcome {
+                    let _ = done.send(outcome);
+                }
+            })
+        })?;
+        result.await.map_err(|_| task_failed())?.map_err(Into::into)
     }
 
     async fn acquire_file(&self, mode: LockMode) -> Result<File, StoreError> {

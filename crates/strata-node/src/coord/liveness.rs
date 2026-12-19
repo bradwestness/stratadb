@@ -32,17 +32,24 @@ pub(crate) async fn require_current_boot(
     node_id: &str,
     boot: NonZeroU64,
 ) -> Result<(), CoordError> {
-    let path = liveness_path(node_id)?;
-    if super::liveness_state::read(store, node_id, &path)
-        .await?
-        .is_some_and(|(state, _)| state.supersedes(boot.get()))
-    {
-        return Err(CoordError::SupersededBoot {
-            node_id: node_id.to_owned(),
-            boot: boot.get(),
-        });
-    }
+    current_boot_token(store, node_id, boot.get()).await?;
     Ok(())
+}
+
+pub(crate) async fn current_boot_token(
+    store: &impl ObjectStore,
+    node_id: &str,
+    boot: u64,
+) -> Result<Option<VersionToken>, CoordError> {
+    let path = liveness_path(node_id)?;
+    match super::liveness_state::read(store, node_id, &path).await? {
+        Some((state, _)) if state.supersedes(boot) => Err(CoordError::SupersededBoot {
+            node_id: node_id.to_owned(),
+            boot,
+        }),
+        Some((_, token)) => Ok(Some(token)),
+        None => Ok(None),
+    }
 }
 
 /// Reads the previous boot incarnation from `cluster/nodes/{node_id}`, returning `0` when
@@ -285,6 +292,14 @@ impl LivenessRenewer {
     pub async fn renew<E: Env>(&mut self, env: &E) -> Result<VersionToken, CoordError> {
         let path = liveness_path(&self.node_id)?;
         let store = env.primary_store();
+        if self.heartbeat_seq == 0 {
+            crate::sst::manifest::boot_fence::fence_older_boots(
+                store,
+                &self.node_id,
+                self.incarnation,
+            )
+            .await?;
+        }
         let wall_us = env.clock().wall().0;
 
         for attempt in 0..2_u8 {

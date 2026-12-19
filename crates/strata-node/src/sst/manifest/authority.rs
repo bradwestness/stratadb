@@ -4,7 +4,7 @@ use strata_substrate::{Env, Epoch};
 
 use crate::coord::{PartitionHead, PartitionState, liveness::require_current_boot, load_head};
 
-use super::{ManifestError, ManifestScope};
+use super::{ManifestError, ManifestScope, boot_fence};
 
 pub(super) struct OwnerStamp {
     pub(super) epoch: Epoch,
@@ -46,6 +46,22 @@ impl OwnerStamp {
             .filter(|_| head.generation == scope.generation().get() && self.matches(&head))
             .ok_or(ManifestError::Fenced(self.epoch))?;
         require_current_boot(env.primary_store(), &head.owner, boot).await?;
+        Ok(())
+    }
+
+    pub(super) async fn register(
+        &self,
+        env: &impl Env,
+        scope: &ManifestScope,
+    ) -> Result<(), ManifestError> {
+        boot_fence::register(
+            env.primary_store(),
+            &self.owner,
+            self.boot,
+            scope,
+            self.epoch,
+        )
+        .await?;
         Ok(())
     }
 }

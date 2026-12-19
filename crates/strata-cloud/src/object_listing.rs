@@ -64,18 +64,29 @@ impl ListPageConnector {
     };
 }
 
+impl ListPageConnector {
+    pub(super) fn wrap(self, inner: HttpClient, conditional: HttpClient) -> HttpClient {
+        HttpClient::new(ListPageService {
+            inner,
+            conditional,
+            format: self,
+        })
+    }
+}
+
 impl HttpConnector for ListPageConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(ListPageService {
-            inner: ReqwestConnector::default().connect(options)?,
-            format: *self,
-        }))
+        Ok(self.wrap(
+            ReqwestConnector::default().connect(options)?,
+            crate::put_dispatch::conditional_client(options)?,
+        ))
     }
 }
 
 #[derive(Debug)]
 struct ListPageService {
     inner: HttpClient,
+    conditional: HttpClient,
     format: ListPageConnector,
 }
 
@@ -87,7 +98,8 @@ impl HttpService for ListPageService {
         let s3_get = self.format.s3 && !immediate_objects && request.method() == "GET";
         #[cfg(feature = "gcs")]
         let ranged_gcs_get = self.format.gcs && crate::gcs_range::is_range_get(&request);
-        let response = self.inner.execute(request).await?;
+        let response =
+            crate::put_dispatch::execute(&self.inner, &self.conditional, request).await?;
         #[cfg(feature = "s3")]
         if s3_get && response.status() == 403 {
             return crate::s3_read::check_forbidden(response).await;

@@ -26,8 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use strata_substrate::memory::matches_prefix;
 use strata_substrate::{
-    ByteRange, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy,
-    StoreError, Stored, VersionToken, WallTime,
+    ByteRange, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode,
+    Redundancy, StoreError, Stored, UnguardedPut, VersionToken, WallTime,
 };
 use uuid::Uuid;
 
@@ -337,14 +337,25 @@ impl ObjectStore for FilesystemObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        self.put_admitted(path, body, mode, UnguardedPut).await
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
         self.inner
             .lock
-            .run(
+            .run_admitted(
                 LockMode::Exclusive,
                 move || inner.put_blocking(&path, &body, mode),
                 || StoreError::Indeterminate("filesystem put task failed".to_owned()),
+                admission,
             )
             .await
     }

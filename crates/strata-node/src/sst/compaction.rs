@@ -10,7 +10,7 @@ use strata_substrate::Env;
 use self::merge::TableMerge;
 use super::{
     MAX_SST_BYTES, PreparedTable, SstBuilder, SstError, SstRecord, SstStore, SstStoreError,
-    manifest::{SstManifest, SstRef},
+    manifest::{CurrentManifest, ManifestSnapshot, SstManifest, SstRef},
 };
 
 const MAX_TABLES: usize = 16;
@@ -19,6 +19,7 @@ const MAX_BYTES: u64 = 2 * MAX_SST_BYTES as u64;
 /// Replacement levels and any new immutable tables prepared from one manifest.
 pub struct PreparedCompaction {
     source_version: NonZeroU64,
+    source_crc32c: Option<u32>,
     levels: Vec<Vec<SstRef>>,
     tables: Vec<PreparedTable>,
 }
@@ -28,6 +29,11 @@ impl PreparedCompaction {
     #[must_use]
     pub const fn source_version(&self) -> NonZeroU64 {
         self.source_version
+    }
+
+    pub(in crate::sst) fn matches_source(&self, current: &CurrentManifest) -> bool {
+        self.source_version.get() == current.manifest_version
+            && self.source_crc32c == current.manifest_crc32c
     }
 
     /// Replacement levels in manifest order, including untouched table references.
@@ -65,7 +71,11 @@ impl<E: Env> SstStore<'_, E> {
     pub async fn prepare_level_zero_compaction(
         &self,
     ) -> Result<Option<PreparedCompaction>, SstStoreError> {
-        let Some(manifest) = self.load_visible_manifest().await? else {
+        let Some(ManifestSnapshot {
+            current,
+            manifest: Some(manifest),
+        }) = self.load_manifest_snapshot().await?
+        else {
             return Ok(None);
         };
         let Some(selection) = Selection::oldest(&manifest) else {
@@ -97,6 +107,7 @@ impl<E: Env> SstStore<'_, E> {
         };
         Ok(Some(PreparedCompaction {
             source_version: manifest.manifest_version,
+            source_crc32c: current.manifest_crc32c,
             levels: selection.replace(&manifest, replace),
             tables,
         }))

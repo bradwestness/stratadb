@@ -18,8 +18,8 @@ use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, Epoch, LogDevice, LogEntry,
     LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, LogReplayPage, Object, ObjectMeta,
-    ObjectPath, ObjectStore, PutMode, Redundancy, ReplicaMeta, SharedPrimaryStore, StoreError,
-    Stored,
+    ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy, ReplicaMeta, SharedPrimaryStore,
+    StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -78,6 +78,20 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.put(path, body, mode).await,
             Self::Memory(s) => s.put(path, body, mode).await,
             Self::Cloud(s) => s.put(path, body, mode).await,
+        }
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        match self {
+            Self::Filesystem(s) => s.put_admitted(path, body, mode, admission).await,
+            Self::Memory(s) => s.put_admitted(path, body, mode, admission).await,
+            Self::Cloud(s) => s.put_admitted(path, body, mode, admission).await,
         }
     }
 
@@ -266,6 +280,7 @@ impl LogDevice for ConfiguredLogDevice {
 pub struct ServerEnv {
     primary: Arc<ConfiguredObjectStore>,
     log: Option<ConfiguredLogDevice>,
+    log_partition: Option<String>,
     clock: Arc<SystemClock>,
     transport: TonicPeerTransport,
     rng: Mutex<SmallRng>,
@@ -286,6 +301,7 @@ impl ServerEnv {
         Self {
             primary: Arc::new(primary),
             log,
+            log_partition: None,
             clock: Arc::new(SystemClock::new()),
             transport,
             rng: Mutex::new(SmallRng::from_seed(seed)),
@@ -295,6 +311,13 @@ impl ServerEnv {
 
     pub(crate) fn set_local_identity(&mut self, node_id: String, incarnation: NonZeroU64) {
         self.local_identity = Some((node_id, incarnation));
+    }
+
+    /// Identifies the partition whose journal was supplied to this environment.
+    #[must_use]
+    pub fn with_log_partition(mut self, partition_id: String) -> Self {
+        self.log_partition = Some(partition_id);
+        self
     }
 }
 
@@ -311,6 +334,12 @@ impl Env for ServerEnv {
 
     fn log_device(&self) -> Option<&Self::Log> {
         self.log.as_ref()
+    }
+
+    fn log_device_for_partition(&self, partition_id: &str) -> Option<&Self::Log> {
+        self.log
+            .as_ref()
+            .filter(|_| self.log_partition.as_deref() == Some(partition_id))
     }
 
     fn transport(&self) -> &Self::PeerTransport {
@@ -372,6 +401,7 @@ pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_str())),
     )?;
-    let env = ServerEnv::new(primary, log, transport);
+    let env = ServerEnv::new(primary, log, transport)
+        .with_log_partition(cfg.network.partition_id.clone());
     Ok(StrataNode::start(cfg.node.clone(), env)?)
 }

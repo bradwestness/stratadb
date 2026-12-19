@@ -8,12 +8,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use rand::RngCore;
 
-use crate::ChildObjectPage;
 use crate::types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
     LogRecoveryCheckpoint, LogReplayPage, MonoTime, Object, ObjectMeta, ObjectPath, PutMode,
     Redundancy, ReplicaMeta, StoreError, Stored, TransportError, WallTime,
 };
+use crate::{ChildObjectPage, PutAdmission};
 
 /// One shallow listing page and its opaque continuation, if more pages may follow.
 #[derive(Debug)]
@@ -60,6 +60,28 @@ pub trait ObjectStore: Send + Sync {
         body: Bytes,
         mode: PutMode,
     ) -> impl Future<Output = Result<Stored, StoreError>> + Send;
+
+    /// Conditionally writes an object with admission at dispatch.
+    ///
+    /// Implementations must invoke admission once at the point where they enqueue
+    /// or apply the prepared write, after asynchronous preparation. A denied or
+    /// cancelled pre-dispatch write must never reach storage. After dispatch, the
+    /// original conditional token orders the write even if the caller cancels.
+    /// `AlreadyExists` and `Precondition` guarantee that this call did not write.
+    /// Adapters must return `Indeterminate` if a request may have committed, even
+    /// if a later provider response reported a conditional rejection.
+    /// Adapters without a dispatch boundary fail closed.
+    fn put_admitted<A: PutAdmission>(
+        &self,
+        _path: &ObjectPath,
+        _body: Bytes,
+        _mode: PutMode,
+        _admission: A,
+    ) -> impl Future<Output = Result<Stored, A::Error>> + Send {
+        std::future::ready(Err(
+            StoreError::Invalid("no guarded put support".into()).into()
+        ))
+    }
 
     /// Lists objects under `prefix` in ascending lexicographical order (`OS6`).
     fn list(
@@ -203,7 +225,8 @@ pub trait LogDevice: Send + Sync {
     /// Loads durable replica metadata if previously saved.
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
 
-    /// Runs a short in-memory installation while the durable promise equals `epoch`.
+    /// Runs a short callback while the durable promise equals `epoch` and cannot change.
+    /// The callback may install in-memory state or start an operation that completes asynchronously.
     /// The callback must neither reenter the log device nor block on other work.
     /// Returns `None` while the promise cannot be checked without waiting.
     /// A different promise or an unsupported device returns `Some(false)`.
@@ -278,6 +301,11 @@ pub trait Env: Send + Sync + 'static {
 
     /// Optional local log device (`None` on stateless `object` / `memory-object` nodes).
     fn log_device(&self) -> Option<&Self::Log>;
+
+    /// Returns the local journal only when it is bound to this partition.
+    fn log_device_for_partition(&self, _partition_id: &str) -> Option<&Self::Log> {
+        None
+    }
 
     /// Node-to-node peer transport.
     fn transport(&self) -> &Self::PeerTransport;

@@ -258,3 +258,74 @@ async fn advisory_read_rechecks_the_link_after_directory_sync() {
         .unwrap();
     assert_eq!(found.bytes, Bytes::from_static(b"new"));
 }
+
+struct PromiseGuard<'a>(&'a crate::FormattedJournal);
+
+impl strata_substrate::PutAdmission for PromiseGuard<'_> {
+    type Error = StoreError;
+
+    fn dispatch<T>(self, submit: impl FnOnce() -> T) -> Result<T, StoreError> {
+        use strata_substrate::{Epoch, LogDevice};
+
+        let mut dispatched = None;
+        self.0
+            .with_promised_epoch(Epoch(1), || {
+                dispatched = Some(submit());
+                true
+            })
+            .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+        dispatched.ok_or_else(|| StoreError::Invalid("stale journal promise".into()))
+    }
+}
+
+#[tokio::test]
+async fn guarded_put_checks_the_durable_promise_after_the_file_lock_wait() {
+    use strata_substrate::{Epoch, LogDevice, ReplicaMeta};
+
+    use super::super::lock::{LOCK_FILE_NAME, open_lock_file};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("objects");
+    let store = FilesystemObjectStore::open(&root).unwrap();
+    let journal = crate::FormattedJournal::open_local(dir.path().join("journal")).unwrap();
+    let path = ObjectPath::parse("manifests/current").unwrap();
+    let bytes = Bytes::from_static(b"original");
+    let original = store
+        .put(&path, bytes.clone(), PutMode::Create)
+        .await
+        .unwrap();
+    let mut meta = ReplicaMeta {
+        promised_epoch: Epoch(1),
+        ..ReplicaMeta::default()
+    };
+    journal.save_meta(&meta).await.unwrap();
+
+    let lock = open_lock_file(&root.join(LOCK_FILE_NAME)).unwrap();
+    lock.lock().unwrap();
+    let mut put = std::pin::pin!(store.put_admitted(
+        &path,
+        Bytes::from_static(b"stale update"),
+        PutMode::Update(original.token.clone()),
+        PromiseGuard(&journal),
+    ));
+    tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            biased;
+            () = store.inner.lock.contended.notified() => {}
+            result = &mut put => panic!("put finished while the file lock was held: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+
+    meta.promised_epoch = Epoch(2);
+    journal.save_meta(&meta).await.unwrap();
+    drop(lock);
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, put).await.unwrap(),
+        Err(StoreError::Invalid(message)) if message == "stale journal promise"
+    ));
+    let after = store.get(&path, None).await.unwrap();
+    assert_eq!(after.token, original.token);
+    assert_eq!(after.bytes, bytes);
+}

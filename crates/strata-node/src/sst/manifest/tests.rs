@@ -129,6 +129,10 @@ async fn superseded_boot_loses_manifest_authority() {
         .unwrap();
     assert!(matches!(
         reserved.publish(LogPosition(10), 900, vec![]).await,
+        Err(ManifestError::Conflict)
+    ));
+    assert!(matches!(
+        writer.reserve().await,
         Err(ManifestError::Coordination(CoordError::SupersededBoot {
             boot: 1,
             ..
