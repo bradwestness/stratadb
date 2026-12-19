@@ -95,7 +95,9 @@ pub struct PartitionHead {
         alias = "retirement_revision",
         alias = "retirement_checkpoint_revision",
         alias = "staged_a5_revision",
-        alias = "retirement_staged_a5_revision"
+        alias = "retirement_staged_a5_revision",
+        alias = "shared_a5_revision",
+        alias = "retirement_shared_a5_revision"
     )]
     pub revision: u64,
     /// Deterministic write nonce used to resolve `StoreError::Indeterminate` CAS outcomes.
@@ -141,6 +143,9 @@ pub struct PartitionHead {
     /// The first staged A5 epoch stored in the immutable checkpoint chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_a5_checkpoint_epoch: Option<NonZeroU64>,
+    /// First epoch in which the shared archive replaced synchronous legacy A5 copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_a5_since_epoch: Option<NonZeroU64>,
     /// Archive takeover fence (`A6`) or an A5 recovery floor carried by reconfiguration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_fence: Option<ArchiveFenceRef>,
@@ -192,6 +197,7 @@ impl PartitionHead {
             owner_history,
             history_checkpoint: None,
             staged_a5_checkpoint_epoch: None,
+            shared_a5_since_epoch: None,
             archive_fence: None,
             prev_quorum: None,
             updated_at_ms: 0,
@@ -221,6 +227,7 @@ impl PartitionHead {
         }
         self.validate_membership()?;
         self.validate_owner_history()?;
+        self.validate_shared_a5()?;
         self.validate_partition_refs()
     }
 
@@ -348,7 +355,7 @@ impl PartitionHead {
                 "unactivated head cannot record a current epoch activation barrier".to_owned(),
             ));
         }
-        if current.a5_archive_mode == A5ArchiveMode::Staged && !self.degraded {
+        if current.a5_archive_mode.requires_shared_receipt() && !self.degraded {
             return Err(CoordError::Codec(
                 "current staged archive history requires a degraded head".into(),
             ));
@@ -393,9 +400,9 @@ impl PartitionHead {
         Ok(())
     }
 
-    /// Validated single-replica heads require archive-backed takeover.
+    /// Single-replica heads and pending regrows carrying a shared A5 prefix need archive takeover.
     pub(super) fn requires_archive_takeover(&self) -> bool {
-        self.replicas.len() == 1
+        self.replicas.len() == 1 || self.requires_protected_a5_recovery()
     }
 
     /// A stamped archive-backed head is covered only by its owner's exact incarnation.

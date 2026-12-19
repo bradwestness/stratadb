@@ -226,7 +226,7 @@ pub async fn attempt_takeover<E: Env>(
         validate_segment_id(&fence_ref.survivor_node)?;
     }
     let precheck_fence = PrecheckFence::Static(archive_fence.clone());
-    attempt_takeover_inner(
+    Box::pin(attempt_takeover_inner(
         env,
         self_node_id,
         partition_id,
@@ -238,7 +238,7 @@ pub async fn attempt_takeover<E: Env>(
         async move |_, _, _| Ok(ComputedArchiveFence::ordinary(archive_fence)),
         async |_, (), _| Ok(()),
         async |_, _| Ok(()),
-    )
+    ))
     .await
 }
 

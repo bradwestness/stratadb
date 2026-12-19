@@ -1,11 +1,15 @@
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rand::{SeedableRng, rngs::SmallRng};
 use strata_node::coord::{CoordError, load_head};
-use strata_node::repl::{CommitOutcome, PartitionOwner, ReconfigPolicy, compute_archive_fence};
-use strata_substrate::memory::{ManualClock, NoopTransport};
-use strata_substrate::{Env, StoreError};
+use strata_node::repl::{
+    CommitOutcome, METHOD_APPEND, METHOD_PROBE, PartitionOwner, ReconfigPolicy,
+    compute_archive_fence, decode_rpc,
+};
+use strata_substrate::memory::ManualClock;
+use strata_substrate::{Env, StoreError, Transport, TransportError};
 
 use super::*;
 
@@ -202,6 +206,7 @@ pub(super) struct RecoveryEnv<S = MemoryObjectStore> {
     rng: Mutex<SmallRng>,
     pub(super) boot: Option<NonZeroU64>,
     pub(super) node_id: &'static str,
+    pub(super) peer: RecoveryPeer,
 }
 
 impl RecoveryEnv {
@@ -219,6 +224,7 @@ impl<S> RecoveryEnv<S> {
             rng: Mutex::new(SmallRng::seed_from_u64(43)),
             boot: None,
             node_id: SECOND,
+            peer: RecoveryPeer::default(),
         }
     }
 }
@@ -226,7 +232,7 @@ impl<S> RecoveryEnv<S> {
 impl<S: ObjectStore + 'static> Env for RecoveryEnv<S> {
     type PrimaryStore = S;
     type Log = MemoryLogDevice;
-    type PeerTransport = NoopTransport;
+    type PeerTransport = RecoveryPeer;
     type EnvClock = ManualClock;
     type Rng = SmallRng;
 
@@ -237,7 +243,7 @@ impl<S: ObjectStore + 'static> Env for RecoveryEnv<S> {
         Some(&self.log)
     }
     fn transport(&self) -> &Self::PeerTransport {
-        &NoopTransport
+        &self.peer
     }
     fn clock(&self) -> &Self::EnvClock {
         &self.clock
@@ -247,6 +253,62 @@ impl<S: ObjectStore + 'static> Env for RecoveryEnv<S> {
     }
     fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
         (node_id == self.node_id).then_some(self.boot).flatten()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryPeer {
+    replica: Option<ReplicaState>,
+    log: MemoryLogDevice,
+    disconnect_on_append: bool,
+    disconnected: AtomicBool,
+}
+
+impl RecoveryPeer {
+    pub(super) async fn new(disconnect_on_append: bool) -> Self {
+        let log = MemoryLogDevice::default();
+        Self {
+            replica: Some(ReplicaState::open(PARTITION, &log).await.unwrap()),
+            log,
+            disconnect_on_append,
+            disconnected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Transport for RecoveryPeer {
+    async fn call(
+        &self,
+        peer_id: &str,
+        method: &str,
+        payload: Bytes,
+    ) -> Result<Bytes, TransportError> {
+        let unreachable = || TransportError::Unreachable(peer_id.to_owned());
+        let replica = self.replica.as_ref().ok_or_else(unreachable)?;
+        assert_eq!(peer_id, NODE);
+        if self.disconnected.load(Ordering::Relaxed) {
+            return Err(unreachable());
+        }
+        let result = match method {
+            METHOD_PROBE => encode_rpc(
+                &replica
+                    .handle_probe(&self.log, &decode_rpc(&payload).unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            METHOD_APPEND if self.disconnect_on_append => {
+                self.disconnected.store(true, Ordering::Relaxed);
+                return Err(unreachable());
+            }
+            METHOD_APPEND => encode_rpc(
+                &replica
+                    .handle_append(&self.log, &decode_rpc(&payload).unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            _ => panic!("unexpected replication RPC {method}"),
+        };
+        Ok(result.unwrap())
     }
 }
 

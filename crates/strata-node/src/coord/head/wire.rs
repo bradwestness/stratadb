@@ -15,18 +15,21 @@ struct HeadWireFields {
     checkpoint_revision: Option<u64>,
     #[serde(alias = "retirement_staged_a5_revision")]
     staged_a5_revision: Option<u64>,
+    #[serde(alias = "retirement_shared_a5_revision")]
+    shared_a5_revision: Option<u64>,
     history_checkpoint_crc32c: Option<u32>,
 }
 
 impl HeadWireFields {
     fn validate(&self, head: &PartitionHead) -> Result<(), CoordError> {
-        if self.staged_a5_revision.is_some() != head.has_staged_a5_history() {
-            return Err(CoordError::Codec(
-                "invalid staged A5 head revision format".into(),
-            ));
+        let shared = head.shared_a5_since_epoch.is_some();
+        if self.shared_a5_revision.is_some() != shared
+            || self.staged_a5_revision.is_some() != (!shared && head.has_staged_a5_history())
+        {
+            return Err(CoordError::Codec("invalid A5 head revision format".into()));
         }
         let checkpoint_marked = self.checkpoint_revision.is_some()
-            || (self.staged_a5_revision.is_some() && head.history_checkpoint.is_some());
+            || ((shared || self.staged_a5_revision.is_some()) && head.history_checkpoint.is_some());
         match (
             checkpoint_marked,
             self.history_checkpoint_crc32c,
@@ -70,12 +73,14 @@ impl PartitionHead {
     }
 
     fn encode_wire(&self) -> Result<Vec<u8>, CoordError> {
-        let revision_key = match (self.has_staged_a5_history(), &self.history_checkpoint) {
-            (true, _) => "staged_a5_revision",
-            (false, Some(_)) => "checkpoint_revision",
-            (false, None) => {
-                return serde_json::to_vec(self).map_err(|err| encode_head_error(&err));
-            }
+        let revision_key = if self.shared_a5_since_epoch.is_some() {
+            "shared_a5_revision"
+        } else if self.has_staged_a5_history() {
+            "staged_a5_revision"
+        } else if self.history_checkpoint.is_some() {
+            "checkpoint_revision"
+        } else {
+            return serde_json::to_vec(self).map_err(|err| encode_head_error(&err));
         };
         let serde_json::Value::Object(mut fields) =
             serde_json::to_value(self).map_err(|err| encode_head_error(&err))?
@@ -97,7 +102,14 @@ impl PartitionHead {
     }
 
     fn history_checksum(&self, checkpoint: &ObjectPath) -> Result<u32, CoordError> {
-        let bytes = if let Some(epoch) = self.staged_a5_checkpoint_epoch {
+        let bytes = if let Some(shared) = self.shared_a5_since_epoch {
+            serde_json::to_vec(&(
+                checkpoint,
+                &self.owner_history,
+                self.staged_a5_checkpoint_epoch,
+                shared,
+            ))
+        } else if let Some(epoch) = self.staged_a5_checkpoint_epoch {
             serde_json::to_vec(&(checkpoint, &self.owner_history, epoch))
         } else {
             serde_json::to_vec(&(checkpoint, &self.owner_history))

@@ -17,6 +17,8 @@ mod admission;
 mod log_binding;
 #[path = "staged/publication.rs"]
 mod publication;
+#[path = "staged/shared.rs"]
+mod shared;
 
 const BARRIER: LogPosition = LogPosition(3);
 const TICK: Duration = Duration::from_millis(25);
@@ -149,7 +151,10 @@ async fn wait_for_staged_position(
     tokio::time::timeout(LIMIT, async {
         tokio::select! {
             biased;
-            _ = attempt => panic!("takeover completed without a shared archive receipt"),
+            result = attempt => match result {
+                Ok(_) => panic!("takeover completed without a shared archive receipt"),
+                Err(err) => panic!("takeover failed before a shared archive receipt: {err:?}"),
+            },
             () = wait_for_queued_position(queue, position) => {}
         }
     })
@@ -190,8 +195,21 @@ async fn wait_for_queued_position(queue: &Mutex<JournalUploadQueue>, position: L
 
 async fn land_barrier<S: ObjectStore + 'static>(
     env: &RecoveryEnv<S>,
+    receipts: JournalReceiptCollector,
+    uploader: SegmentUploader<RecoveryEnv<S>>,
+) -> (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    land_through_sequence(env, receipts, uploader, 1).await
+}
+
+async fn land_through_sequence<S: ObjectStore + 'static>(
+    env: &RecoveryEnv<S>,
     mut receipts: JournalReceiptCollector,
     uploader: SegmentUploader<RecoveryEnv<S>>,
+    sequence: u64,
 ) -> (
     oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
@@ -209,7 +227,7 @@ async fn land_barrier<S: ObjectStore + 'static>(
     });
     let collector = tokio::spawn(async move { while receipts.next().await.unwrap().is_some() {} });
     tokio::time::timeout(LIMIT, async {
-        while progress.borrow().sequence == 0 {
+        while progress.borrow().sequence < sequence {
             env.clock().advance(TICK);
             tokio::task::yield_now().await;
         }
@@ -326,6 +344,8 @@ fn paused_env(path: ObjectPath) -> Arc<RecoveryEnv<PausedReadStore>> {
         inner: MemoryObjectStore::default(),
         path,
         hold_reads: AtomicBool::new(false),
+        lose_write_reply: AtomicBool::new(false),
+        fail_readback: AtomicBool::new(false),
         reading: Notify::new(),
         release: Semaphore::new(0),
     });
@@ -337,6 +357,8 @@ struct PausedReadStore {
     path: ObjectPath,
     inner: MemoryObjectStore,
     hold_reads: AtomicBool,
+    lose_write_reply: AtomicBool,
+    fail_readback: AtomicBool,
     reading: Notify,
     release: Semaphore,
 }
@@ -347,6 +369,9 @@ impl ObjectStore for PausedReadStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if path == &self.path && self.fail_readback.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable("injected readback outage".into()));
+        }
         if path == &self.path && self.hold_reads.load(Ordering::Acquire) {
             self.reading.notify_one();
             self.release.acquire().await.unwrap().forget();
@@ -364,7 +389,14 @@ impl ObjectStore for PausedReadStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        self.inner.put(path, body, mode).await
+        let stored = self.inner.put(path, body, mode).await?;
+        if path == &self.path && self.lose_write_reply.swap(false, Ordering::AcqRel) {
+            self.fail_readback.store(true, Ordering::Release);
+            return Err(StoreError::Indeterminate(
+                "injected lost write response".into(),
+            ));
+        }
+        Ok(stored)
     }
 
     async fn list(

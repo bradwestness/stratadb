@@ -88,6 +88,7 @@ impl CheckpointPayload {
                 ));
             }
             entry.validate(entry.partition_epoch.0)?;
+            head.validate_a5_history_mode(entry)?;
             previous = entry.partition_epoch;
         }
         Ok(())
@@ -433,7 +434,8 @@ fn updates_current_entry(
         && next.degraded
         && current.activated
         && next.activated
-        && entry.allows_a5_acknowledgement(proposed)
+        && (entry.allows_a5_acknowledgement(proposed)
+            || current.allows_a5_promotion(next, entry, proposed))
 }
 
 fn with_checkpoint(

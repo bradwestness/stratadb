@@ -39,7 +39,7 @@ impl PartitionHead {
         node_epoch: Option<NonZeroU64>,
         mode: A5ArchiveMode,
     ) -> Result<Self, CoordError> {
-        if mode == A5ArchiveMode::Staged && (!self.degraded || barrier_pos.is_none()) {
+        if mode.requires_shared_receipt() && (!self.degraded || barrier_pos.is_none()) {
             return Err(CoordError::InvalidTransition(
                 "staged A5 requires a degraded activation barrier".into(),
             ));

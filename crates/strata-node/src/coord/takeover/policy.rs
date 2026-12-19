@@ -39,7 +39,9 @@ impl PrecheckFence<'_> {
     ) -> Result<(), CoordError> {
         self.verify_token(token)?;
         head.require_active_state()?;
-        if head.sealed_recovery_required && !self.sealed() {
+        if (head.sealed_recovery_required || head.requires_protected_a5_recovery())
+            && !self.sealed()
+        {
             return Err(CoordError::SealedRecoveryRequired { epoch: head.epoch });
         }
         Ok(())
@@ -58,7 +60,7 @@ impl PrecheckFence<'_> {
         if !self.sealed() || head.owner_node_epoch == boot {
             return true;
         }
-        head.activated && intact_barrier(head.epoch).await
+        !head.requires_protected_a5_recovery() && head.activated && intact_barrier(head.epoch).await
     }
 
     fn abandons(&self, head: &PartitionHead) -> bool {

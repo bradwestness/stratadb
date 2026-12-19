@@ -324,7 +324,7 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             || head.generation != self.generation
             || head.state != PartitionState::Active
             || head.tier_profile != TierProfile::Full
-            || !head.degraded
+            || !(head.degraded || head.requires_protected_a5_recovery())
             || head.prev_quorum.is_some()
             || (head.activated && head.epoch == upload_epoch && self.class != head.retention_class)
         {

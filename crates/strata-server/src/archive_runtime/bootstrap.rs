@@ -100,7 +100,9 @@ pub(crate) async fn prepare_bootstrap(
         return Ok(None);
     };
     let restart = should_stage_restart(ctx, head).await;
-    if !restart && !should_stage_initial_barrier(head) {
+    let recovering_shared_shrink =
+        head.uses_shared_a5() && !head.activated && head.prev_quorum.is_some();
+    if !restart && !recovering_shared_shrink && !should_stage_initial_barrier(head) {
         return Ok(None);
     }
     validate_staged_scope(ctx, head)?;
@@ -133,6 +135,7 @@ async fn should_stage_restart(ctx: &ServerContext, head: &PartitionHead) -> bool
         return false;
     };
     head.activated
+        && !head.requires_protected_a5_recovery()
         && head.owner_node_epoch > 0
         && ctx
             .env
