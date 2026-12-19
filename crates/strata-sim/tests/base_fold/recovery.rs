@@ -3,9 +3,92 @@ use strata_node::doc::{
     MAX_BATCH_OPS,
 };
 use strata_node::sst::SstStoreError;
+use strata_node::sst::manifest::SstManifest;
 use strata_substrate::StoreError;
 
 use super::*;
+
+#[tokio::test]
+async fn recovery_checks_the_folded_hlc_and_last_document_position() {
+    for change_hlc in [true, false] {
+        let (env, mut documents, scope) = open().await;
+        write_document(&env, &mut documents, "present").await;
+        let last_value = documents.last_mutation_position();
+        documents
+            .delete(
+                &env,
+                DeleteRequest {
+                    key: key("missing"),
+                    if_version: None,
+                    idempotency_key: Some("logged-noop".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(documents.last_mutation_position() > last_value);
+        assert_folded_replay_mismatch(&env, documents, &scope, |manifest| {
+            if change_hlc {
+                manifest.applied_hlc_us += 1;
+            } else {
+                manifest
+                    .folded_replay
+                    .as_mut()
+                    .unwrap()
+                    .last_mutation_position = last_value;
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_checks_the_epoch_of_the_exact_folded_entry() {
+    let (env, mut documents, scope) = open().await;
+    write_document(&env, &mut documents, "prior-epoch").await;
+    let owner = documents.into_owner();
+    let (claim, token) = publish_successor_claim(&env, &owner).await;
+    let successor =
+        PartitionOwner::new(OWNER, claim, token, Arc::clone(owner.local_replica())).unwrap();
+    let documents =
+        PartitionDocumentStore::open_and_activate(successor, &env, DocStoreConfig::default())
+            .await
+            .unwrap();
+    assert_folded_replay_mismatch(&env, documents, &scope, |manifest| {
+        let replay = manifest.folded_replay.as_mut().unwrap();
+        assert_eq!(replay.applied_epoch, Epoch(2));
+        replay.applied_epoch = Epoch(1);
+    })
+    .await;
+}
+
+async fn assert_folded_replay_mismatch(
+    env: &PausedEnv,
+    documents: PartitionDocumentStore,
+    scope: &ManifestScope,
+    revise: impl FnOnce(&mut SstManifest),
+) {
+    let mut published = documents
+        .capture_fold()
+        .unwrap()
+        .publish(env)
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest = published.manifest.as_mut().unwrap();
+    let through = manifest.applied_position;
+    revise(manifest);
+    replace_manifest(env, scope, published).await;
+    let owner = documents.into_owner();
+    let config = DocStoreConfig::default();
+    assert!(matches!(
+        PartitionDocumentStore::open_recovered_from_base(reopen_owner(env, &owner).await, env, config.clone()).await,
+        Err(DocError::FoldedReplayMismatch(position)) if position == through
+    ));
+    assert!(matches!(
+        PartitionDocumentStore::open_recovered_with_overlay(owner, env, config).await,
+        Err(DocError::FoldedReplayMismatch(position)) if position == through
+    ));
+}
 
 #[tokio::test]
 async fn covered_mutations_receive_the_same_codec_checks_as_full_replay() {

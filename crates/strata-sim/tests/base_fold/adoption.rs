@@ -4,10 +4,9 @@ use strata_node::doc::{
     CommittedMutation, DocError, DocLogRecord, DocRecordKind, DocumentVersion, FoldAdoption,
     PublishedFold,
 };
-use strata_node::repl::{MAX_ENTRIES_PER_RPC, crc32c};
+use strata_node::repl::MAX_ENTRIES_PER_RPC;
 use strata_node::sst::{SstBuilder, SstRecord, SstStore};
 use strata_sim::LogFaults;
-use strata_substrate::PutMode;
 
 #[path = "adoption/mutation_reads.rs"]
 mod mutation_reads;
@@ -373,7 +372,7 @@ async fn publish_unbound_value(
         .unwrap();
     let path = table.path.clone();
     let metadata = ManifestStore::new(env, scope.clone()).unwrap();
-    let published = metadata
+    let mut published = metadata
         .fence(store.owner().head())
         .await
         .unwrap()
@@ -383,27 +382,7 @@ async fn publish_unbound_value(
         .publish(store.applied_position(), 0, vec![vec![table]])
         .await
         .unwrap();
-    let mut manifest = published.manifest.unwrap();
-    manifest.levels[0][0].content_sha256 = None;
-    let encoded = serde_json::to_vec(&manifest).unwrap();
-    let mut pointer = published.current;
-    pointer.manifest_crc32c = Some(crc32c(&encoded));
-    let manifest_path = scope.manifest_path(manifest.manifest_version).unwrap();
-    replace_object(env, &manifest_path, encoded.into()).await;
-    let pointer_path = scope.current_path().unwrap();
-    replace_object(
-        env,
-        &pointer_path,
-        serde_json::to_vec(&pointer).unwrap().into(),
-    )
-    .await;
+    published.manifest.as_mut().unwrap().levels[0][0].content_sha256 = None;
+    replace_manifest(env, scope, published).await;
     path
-}
-
-async fn replace_object(env: &PausedEnv, path: &ObjectPath, bytes: Bytes) {
-    let token = env.store.head(path).await.unwrap().token;
-    env.store
-        .put(path, bytes, PutMode::Update(token))
-        .await
-        .unwrap();
 }

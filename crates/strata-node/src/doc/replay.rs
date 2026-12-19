@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-use strata_substrate::{Env, LogEntry, LogPosition, SharedPrimaryStore};
+use strata_substrate::{Env, Epoch, LogEntry, LogPosition, SharedPrimaryStore};
 
 use crate::hlc::BoundedHlc;
 
 use crate::repl::{LogRecord, PartitionOwner, ReplError};
+use crate::sst::manifest::ManifestPrefix;
 
 use super::base_recovery::RecoveredBase;
 use super::error::DocError;
@@ -50,7 +51,7 @@ impl PartitionDocumentStore {
         validate_config(&config)?;
         let mut store = Self::new_recovered(owner, config)?;
         if let Some(base) = RecoveredBase::load(&store.owner, env).await? {
-            store.replay_through(base.through, Replay::Metadata).await?;
+            store.replay_folded_prefix(base.prefix).await?;
             store.state.load_documents(base.documents);
         }
         store.sync_applied_log().await?;
@@ -68,10 +69,8 @@ impl PartitionDocumentStore {
         let mut store = Self::new_recovered(owner, config)?;
         store.state.enable_overlay();
         if let Some(base) = RecoveredBase::pin(&store.owner, env).await? {
-            store
-                .replay_through(base.applied_position(), Replay::Metadata)
-                .await?;
-            store.state.install_base(Arc::new(base));
+            store.replay_folded_prefix(base.prefix).await?;
+            store.state.install_base(Arc::new(base.base));
         }
         store.sync_applied_log().await?;
         store.verify_recovered_authority(env).await?;
@@ -135,7 +134,7 @@ impl PartitionDocumentStore {
             .replay_through(self.owner.commit_index(), Replay::Documents)
             .await;
         self.publish_archive_prefix();
-        result
+        result.map(|_| ())
     }
 
     pub(super) async fn finish_owner_operation(
@@ -148,7 +147,25 @@ impl PartitionDocumentStore {
         }
         self.sync_applied_log().await
     }
-    async fn replay_through(&mut self, target: LogPosition, mode: Replay) -> Result<(), DocError> {
+    async fn replay_folded_prefix(&mut self, prefix: ManifestPrefix) -> Result<(), DocError> {
+        let epoch = self
+            .replay_through(prefix.applied_position, Replay::Metadata)
+            .await?;
+        if let Some(replay) = prefix.folded_replay
+            && (epoch != Some(replay.applied_epoch)
+                || self.last_mutation_position != replay.last_mutation_position
+                || u64::try_from(self.committed_hlc_us).ok() != Some(prefix.applied_hlc_us))
+        {
+            return Err(DocError::FoldedReplayMismatch(prefix.applied_position));
+        }
+        Ok(())
+    }
+
+    async fn replay_through(
+        &mut self,
+        target: LogPosition,
+        mode: Replay,
+    ) -> Result<Option<Epoch>, DocError> {
         while self.applied_position < target {
             let mut expected_pos = LogPosition(
                 self.applied_position
@@ -180,7 +197,7 @@ impl PartitionDocumentStore {
                 self.replay_entry(&entry, mode)?;
                 self.applied_position = entry.position;
                 if self.applied_position == target {
-                    return Ok(());
+                    return Ok(Some(entry.epoch));
                 }
                 expected_pos = LogPosition(
                     expected_pos
@@ -190,7 +207,7 @@ impl PartitionDocumentStore {
                 );
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn replay_entry(&mut self, entry: &LogEntry, mode: Replay) -> Result<(), DocError> {

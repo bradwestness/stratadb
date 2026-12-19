@@ -5,18 +5,26 @@ use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
-use strata_substrate::{Env, LogPosition, ObjectStore, SharedPrimaryStore};
+use strata_substrate::{Env, ObjectStore, SharedPrimaryStore};
 
 use crate::repl::{PartitionOwner, ReplError};
-use crate::sst::{BaseSnapshot, MAX_SST_BYTES, SstRecord, SstStoreError, manifest::ManifestScope};
+use crate::sst::{
+    BaseSnapshot, MAX_SST_BYTES, SstRecord, SstStoreError,
+    manifest::{ManifestPrefix, ManifestScope, SstManifest},
+};
 
 use super::{DocError, StoredDocument};
 
 const MAX_BASE_MERGE_ROWS: usize = 65_536;
 
 pub(super) struct RecoveredBase {
-    pub(super) through: LogPosition,
+    pub(super) prefix: ManifestPrefix,
     pub(super) documents: BTreeMap<Bytes, StoredDocument>,
+}
+
+pub(super) struct RecoveredOverlay<S: ObjectStore + 'static> {
+    pub(super) prefix: ManifestPrefix,
+    pub(super) base: BaseSnapshot<'static, S>,
 }
 
 impl RecoveredBase {
@@ -25,9 +33,9 @@ impl RecoveredBase {
         env: &E,
     ) -> Result<Option<Self>, DocError> {
         let snapshot = BaseSnapshot::load(env, scope(owner)?).await?;
-        if !usable(owner, &snapshot)? {
+        let Some(manifest) = usable_manifest(owner, &snapshot)? else {
             return Ok(None);
-        }
+        };
 
         let mut merge = Some(BaseMerge::default());
         snapshot
@@ -41,7 +49,7 @@ impl RecoveredBase {
             })
             .await?;
         Ok(merge.map(|merge| Self {
-            through: snapshot.applied_position(),
+            prefix: manifest.prefix(),
             documents: merge.into_documents(),
         }))
     }
@@ -49,18 +57,21 @@ impl RecoveredBase {
     pub(super) async fn pin<E: SharedPrimaryStore>(
         owner: &PartitionOwner,
         env: &E,
-    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+    ) -> Result<Option<RecoveredOverlay<E::PrimaryStore>>, DocError> {
         let snapshot = BaseSnapshot::load_cached(
             env.shared_primary_store(),
             scope(owner)?,
             env.shared_clock(),
         )
         .await?;
-        if !usable(owner, &snapshot)? {
+        let Some(manifest) = usable_manifest(owner, &snapshot)? else {
             return Ok(None);
-        }
+        };
         snapshot.verify_tables(env.clock()).await?;
-        Ok(Some(snapshot))
+        Ok(Some(RecoveredOverlay {
+            prefix: manifest.prefix(),
+            base: snapshot,
+        }))
     }
 }
 
@@ -73,10 +84,10 @@ fn scope(owner: &PartitionOwner) -> Result<ManifestScope, DocError> {
         .map_err(DocError::from)
 }
 
-fn usable<S: ObjectStore>(
+fn usable_manifest<'m, S: ObjectStore>(
     owner: &PartitionOwner,
-    snapshot: &BaseSnapshot<'_, S>,
-) -> Result<bool, DocError> {
+    snapshot: &'m BaseSnapshot<'_, S>,
+) -> Result<Option<&'m SstManifest>, DocError> {
     let head = owner.head();
     if let Some(epoch) = snapshot.pointer_epoch().filter(|epoch| *epoch > head.epoch) {
         return Err(ReplError::Fenced {
@@ -84,14 +95,15 @@ fn usable<S: ObjectStore>(
         }
         .into());
     }
-    if snapshot.manifest().is_some_and(|manifest| {
-        manifest.writer_epoch > head.epoch || manifest.applied_position > owner.commit_index()
-    }) {
+    let Some(manifest) = snapshot.manifest() else {
+        return Ok(None);
+    };
+    if manifest.writer_epoch > head.epoch || manifest.applied_position > owner.commit_index() {
         return Err(DocError::Codec(
             "SST base is ahead of the recovered owner prefix".into(),
         ));
     }
-    Ok(snapshot.is_content_bound())
+    Ok(manifest.is_content_bound().then_some(manifest))
 }
 
 #[derive(Default)]
@@ -155,7 +167,7 @@ fn detached(key: Bytes, record: SstRecord) -> SstRecord {
 
 #[cfg(test)]
 mod tests {
-    use strata_substrate::Epoch;
+    use strata_substrate::{Epoch, LogPosition};
 
     use super::*;
     use crate::doc::DocumentVersion;

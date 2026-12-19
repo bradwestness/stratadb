@@ -24,7 +24,7 @@ use strata_node::coord::{
 use strata_node::doc::{
     CommittedFold, DeleteRequest, DocStoreConfig, FoldError, PartitionDocumentStore, PutRequest,
 };
-use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
+use strata_node::repl::{PartitionOwner, ReplError, ReplicaState, crc32c};
 use strata_node::sst::{
     BaseSnapshot,
     manifest::{ManifestError, ManifestScope, ManifestSnapshot, ManifestStore},
@@ -56,6 +56,28 @@ async fn open() -> (PausedEnv, PartitionDocumentStore, ManifestScope) {
             .unwrap();
     let scope = ManifestScope::new(NonZeroU64::MIN, PARTITION).unwrap();
     (env, documents, scope)
+}
+
+async fn replace_manifest(env: &PausedEnv, scope: &ManifestScope, mut snapshot: ManifestSnapshot) {
+    let manifest = snapshot.manifest.as_ref().unwrap();
+    let encoded = serde_json::to_vec(manifest).unwrap();
+    snapshot.current.manifest_crc32c = Some(crc32c(&encoded));
+    let manifest_path = scope.manifest_path(manifest.manifest_version).unwrap();
+    let current_path = scope.current_path().unwrap();
+    for (path, contents) in [
+        (manifest_path, encoded),
+        (current_path, serde_json::to_vec(&snapshot.current).unwrap()),
+    ] {
+        let token = env.store.head(&path).await.unwrap().token;
+        env.store
+            .put(
+                &path,
+                contents.into(),
+                strata_substrate::PutMode::Update(token),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 fn key(name: &str) -> Bytes {
