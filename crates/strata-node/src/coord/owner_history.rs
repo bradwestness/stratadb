@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU64;
 
+use crate::object_io::MetadataIo;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, LogPoint, ObjectPath, ObjectStore, PutMode, StoreError};
@@ -158,11 +159,23 @@ pub async fn load_owner_history_entry<S: ObjectStore>(
     head: &PartitionHead,
     epoch: Epoch,
 ) -> Result<Option<OwnerHistoryEntry>, CoordError> {
+    load_owner_history_entry_with_mode(store, head, epoch, MetadataIo::Direct).await
+}
+
+pub(crate) async fn load_owner_history_entry_with_mode<S: ObjectStore>(
+    store: &S,
+    head: &PartitionHead,
+    epoch: Epoch,
+    io: MetadataIo,
+) -> Result<Option<OwnerHistoryEntry>, CoordError> {
     let mut history = OwnerHistoryCursor::new(head)?;
     if let Some(entry) = head.owner_history.get(&epoch.0) {
         return Ok(Some(entry.clone()));
     }
-    while let Some(entries) = history.read_through(store, head, epoch).await? {
+    while let Some(entries) = history
+        .read_through_with_mode(store, head, epoch, io)
+        .await?
+    {
         if let Some(entry) = entries
             .into_iter()
             .find(|entry| entry.partition_epoch == epoch)

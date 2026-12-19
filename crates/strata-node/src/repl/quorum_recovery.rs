@@ -2,7 +2,7 @@
 
 mod prior;
 
-pub(crate) use prior::reconcile_prev_quorum_if_needed;
+pub(crate) use prior::{local_reclaimed_quorum_witness, reconcile_prev_quorum_if_needed};
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;

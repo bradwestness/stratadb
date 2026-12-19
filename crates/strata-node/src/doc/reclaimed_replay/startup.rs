@@ -23,6 +23,8 @@ use crate::sst::{
 
 use super::{DocumentReplayContext, ReclaimedReplayError};
 
+mod owner;
+
 const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Local and authoritative evidence needed to seed a reclaimed replica at startup.

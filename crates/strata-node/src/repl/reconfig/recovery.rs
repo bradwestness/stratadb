@@ -1,15 +1,75 @@
 //! Local fencing and successor construction for owner recovery.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use strata_substrate::{Env, Epoch};
 
 use crate::coord::{CoordError, PartitionHead};
+use crate::repl::quorum_recovery::{
+    local_reclaimed_quorum_witness, probe_current_peers, reconcile_prev_quorum_if_needed,
+};
+use crate::repl::transport::ReplicationContext;
 use crate::repl::{PartitionOwner, ReplError, staged_authority};
 
 use super::EpochHeadTransition;
 
 impl PartitionOwner {
+    async fn verify_reclaimed_restart<E: Env>(
+        &self,
+        env: &E,
+        proposed: &PartitionHead,
+    ) -> Result<(), ReplError> {
+        let Some(prior) = &proposed.prev_quorum else {
+            return Ok(());
+        };
+        if !self.local_replica.has_reclaimed_owner_startup().await {
+            return Ok(());
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        if prior.replicas.contains(&self.node_id)
+            && local_reclaimed_quorum_witness(env, log, proposed, &self.local_replica, prior.epoch)
+                .await?
+        {
+            return Ok(());
+        }
+        if !self.head.activated {
+            // Fence peers at the already-published epoch to recover a prior
+            // witness. A failed probe leaves the pending claim in place.
+            return Box::pin(self.recover_pending_quorum(env, log)).await;
+        }
+        Err(ReplError::InvalidRequest(format!(
+            "reclaimed owner cannot witness prior quorum epoch {} before restart",
+            prior.epoch.0
+        )))
+    }
+
+    async fn recover_pending_quorum<E: Env>(&self, env: &E, log: &E::Log) -> Result<(), ReplError> {
+        let probed = probe_current_peers(
+            env,
+            log,
+            ReplicationContext {
+                partition_id: &self.head.partition_id,
+                epoch: self.head.epoch,
+                commit_index: self.commit_index,
+            },
+            &self.local_replica,
+            &self.peer_ids(),
+            self.head.prev_quorum.as_ref(),
+            &mut BTreeMap::new(),
+        )
+        .await?;
+        reconcile_prev_quorum_if_needed(
+            env,
+            log,
+            &self.node_id,
+            &self.head,
+            &self.local_replica,
+            &probed,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(in crate::repl) async fn prepare_recovery_epoch<E: Env>(
         &mut self,
         env: &E,
@@ -96,16 +156,18 @@ impl PartitionOwner {
         node_epoch: NonZeroU64,
         nonce: u64,
     ) -> Result<PartitionHead, ReplError> {
-        if !self.head.activated {
-            return Ok(self
-                .head
-                .next_restart_unactivated_owner(node_epoch, nonce)?);
-        }
-        let next = self.head.next_restart_owner(node_epoch, nonce)?;
-        self.require_restart_barrier().await?;
-        if self.head.degraded {
-            self.verify_recovery_authority(env).await?;
-        }
+        let next = if self.head.activated {
+            let next = self.head.next_restart_owner(node_epoch, nonce)?;
+            self.require_restart_barrier().await?;
+            if self.head.degraded {
+                self.verify_recovery_authority(env).await?;
+            }
+            next
+        } else {
+            self.head
+                .next_restart_unactivated_owner(node_epoch, nonce)?
+        };
+        self.verify_reclaimed_restart(env, &next).await?;
         Ok(next)
     }
 }

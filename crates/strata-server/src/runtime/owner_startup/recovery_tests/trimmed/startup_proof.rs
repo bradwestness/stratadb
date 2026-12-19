@@ -4,6 +4,7 @@ use strata_node::coord::{
     CoordError, HeadCasOutcome, MAX_OWNER_HISTORY, cas_update_head, head_path,
 };
 use strata_node::doc::ReclaimedJournalStartup;
+use strata_node::sst::manifest::ManifestScope;
 use strata_substrate::{PutMode, StoreError, VersionToken};
 
 use super::*;
@@ -271,7 +272,7 @@ async fn reclaimed_startup_rechecks_the_head_after_a_delayed_install_read() {
     let (env, replica, proof) = prepared_startup(dir.path()).await;
     let env = env.pause_head_readback(1);
     let mut install = std::pin::pin!(proof.install(&env, &replica));
-    wait_for_head_capture(&mut install, env.primary_store()).await;
+    wait_for_readback_capture(&mut install, env.primary_store()).await;
     let successor = publish_pending_successor(env.primary_store()).await;
     env.store.resume.notify_one();
 
@@ -290,7 +291,7 @@ async fn reclaimed_startup_rejects_a_successor_during_final_head_readback() {
     let prior_commit = replica.replay_base().await.position;
     replica.advance_commit_index(prior_commit).await;
     let mut install = std::pin::pin!(proof.install(&env, &replica));
-    wait_for_head_capture(&mut install, env.primary_store()).await;
+    wait_for_readback_capture(&mut install, env.primary_store()).await;
     let successor = publish_pending_successor(env.primary_store()).await;
     env.store.resume.notify_one();
 
@@ -313,7 +314,7 @@ async fn reclaimed_startup_rejects_a_changed_head_token_during_final_readback() 
     let store = env.primary_store();
     let (head, token) = load_head(store, PARTITION).await.unwrap();
     let mut install = std::pin::pin!(proof.install(&env, &replica));
-    wait_for_head_capture(&mut install, store).await;
+    wait_for_readback_capture(&mut install, store).await;
     let path = head_path(PARTITION).unwrap();
     let object = store.get(&path, None).await.unwrap();
     let rewritten = store
@@ -343,7 +344,7 @@ async fn reclaimed_startup_preserves_the_commit_if_head_readback_times_out() {
         let prior_commit = replica.replay_base().await.position;
         replica.advance_commit_index(prior_commit).await;
         let mut install = std::pin::pin!(proof.install(&env, &replica));
-        wait_for_head_capture(&mut install, env.primary_store()).await;
+        wait_for_readback_capture(&mut install, env.primary_store()).await;
         env.clock.advance(Duration::from_secs(10));
 
         assert!(matches!(
@@ -355,13 +356,31 @@ async fn reclaimed_startup_preserves_the_commit_if_head_readback_times_out() {
 }
 
 #[tokio::test]
+async fn reclaimed_owner_startup_times_out_during_serving_manifest_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, replica, proof) = prepared_startup(dir.path()).await;
+    let scope =
+        ManifestScope::new(NonZeroU64::new(proof.head().generation).unwrap(), PARTITION).unwrap();
+    let env = env.pause_readback(scope.current_path().unwrap(), 1);
+    let mut install = std::pin::pin!(proof.install_for_owner(&env, &replica));
+    wait_for_readback_capture(&mut install, env.primary_store()).await;
+    env.clock.advance(Duration::from_secs(10));
+
+    assert!(matches!(
+        install.await,
+        Err(DocError::Repl(ReplError::Store(StoreError::Unavailable(_))))
+    ));
+    assert_eq!(replica.commit_index().await, LogPosition(0));
+}
+
+#[tokio::test]
 async fn reclaimed_startup_discards_the_seed_when_install_is_cancelled() {
     let dir = tempfile::tempdir().unwrap();
     let (env, replica, proof) = prepared_startup(dir.path()).await;
     let env = env.pause_head_readback(2);
     {
         let mut install = std::pin::pin!(proof.install(&env, &replica));
-        wait_for_head_capture(&mut install, env.primary_store()).await;
+        wait_for_readback_capture(&mut install, env.primary_store()).await;
     }
     assert_eq!(replica.commit_index().await, LogPosition(0));
 }
@@ -373,7 +392,7 @@ async fn reclaimed_startup_preserves_the_commit_if_the_anchor_changes_during_rea
     let env = env.pause_head_readback(3);
     let cut = replica.replay_base().await;
     let mut install = std::pin::pin!(proof.install(&env, &replica));
-    wait_for_head_capture(&mut install, env.primary_store()).await;
+    wait_for_readback_capture(&mut install, env.primary_store()).await;
     env.log.reset(cut).await.unwrap();
     env.store.resume.notify_one();
 
@@ -403,13 +422,13 @@ async fn prepared_startup(
     (env, replica, proof)
 }
 
-async fn wait_for_head_capture(
+async fn wait_for_readback_capture(
     install: &mut Pin<&mut impl Future<Output = Result<(PartitionHead, VersionToken), DocError>>>,
-    store: &super::fixture::PausedHeadStore,
+    store: &super::fixture::PausedReadbackStore,
 ) {
     tokio::select! {
         biased;
-        result = install => panic!("install finished before the head response was paused: {result:?}"),
+        result = install => panic!("install finished before the metadata response was paused: {result:?}"),
         () = store.captured.notified() => {}
     }
 }
