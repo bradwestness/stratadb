@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use strata_node::doc::PartitionDocumentStore;
 use strata_node::repl::ReplicaState;
+use strata_node::{TierProfile, doc::PartitionDocumentStore};
 use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
 use strata_proto::v1::strata_admin_server::StrataAdminServer;
 use strata_proto::v1::strata_data_server::StrataDataServer;
 use strata_substrate::MonoTime;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
 use tonic::Status;
 use tonic::transport::server::Router;
 
@@ -28,7 +28,9 @@ pub use self::status::{
     ERROR_DOMAIN, map_coord_error, map_doc_error, map_proto_error, map_repl_error,
 };
 
-use crate::archive_runtime::{ArchiveSource, BootstrapArchive, durability::ArchiveDurability};
+use crate::archive_runtime::{
+    ArchiveSource, BootstrapArchive, PreparedOwnerArchive, durability::ArchiveDurability,
+};
 use crate::env::ServerEnv;
 use crate::protected_takeover::ProtectedStreams;
 
@@ -248,21 +250,39 @@ impl ServerContext {
     /// Installs the activated owner [`PartitionDocumentStore`] for serving `StrataData` requests.
     pub async fn set_owner_store(&self, store: PartitionDocumentStore) {
         let source = ArchiveSource::new(&store);
-        self.install_owner_store(store, source).await;
+        *self.archive_source.write().await = source;
+        self.publish_owner_store(store, self.store.write().await);
     }
 
-    pub(crate) async fn install_owner_store(
+    pub(crate) async fn install_recovered_store(
         &self,
         mut store: PartitionDocumentStore,
-        source: Option<ArchiveSource>,
+        archive: anyhow::Result<PreparedOwnerArchive<'_>>,
+    ) -> anyhow::Result<()> {
+        let mut source_slot = self.archive_source.write().await;
+        let store_slot = self.store.write().await;
+        if store.owner().head().tier_profile == TierProfile::Full {
+            store.verify_recovered_authority(self.env.as_ref()).await?;
+        }
+        let (store, source) = archive?.attach(self, store)?;
+        if self.require_degraded_archive {
+            self.archive_durability
+                .record_recovered_a5(store.owner().head(), store.last_mutation_position());
+        }
+        *source_slot = source;
+        self.publish_owner_store(store, store_slot);
+        Ok(())
+    }
+
+    fn publish_owner_store(
+        &self,
+        mut store: PartitionDocumentStore,
+        mut slot: RwLockWriteGuard<'_, Option<Arc<Mutex<PartitionDocumentStore>>>>,
     ) {
         self.flush_pending_external_wall(&mut store);
-        *self.archive_source.write().await = source;
         let handle = Arc::new(Mutex::new(store));
-        {
-            let mut guard = self.store.write().await;
-            *guard = Some(Arc::clone(&handle));
-        }
+        *slot = Some(Arc::clone(&handle));
+        drop(slot);
         if let Ok(mut locked) = handle.try_lock() {
             self.flush_pending_external_wall(&mut locked);
         }

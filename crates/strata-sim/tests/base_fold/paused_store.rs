@@ -22,6 +22,7 @@ pub(super) fn is_sst(path: &ObjectPath) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Pause {
     TableCreated,
+    BeforeTableRead,
     BeforeReservation,
     BeforeVisibility,
     AfterVisibility,
@@ -111,7 +112,7 @@ impl PausedStore {
                             && current.manifest_version == current.reserved_through
                     })
             }
-            None => false,
+            Some(Pause::BeforeTableRead) | None => false,
         };
         if matches { next.take() } else { None }
     }
@@ -128,6 +129,17 @@ impl ObjectStore for PausedStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        let pause = {
+            let mut next = self.next.lock().unwrap();
+            if is_sst(path) && matches!(*next, Some(Pause::BeforeTableRead)) {
+                next.take()
+            } else {
+                None
+            }
+        };
+        if pause.is_some() {
+            self.block().await;
+        }
         if path.as_str().ends_with("/current")
             && self.fail_current_readback.swap(false, Ordering::Relaxed)
         {

@@ -28,8 +28,8 @@ use crate::protected_takeover::TakeoverPolicy;
 
 mod fold_runtime;
 mod owner_startup;
-pub(crate) use owner_startup::install_activated_store;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
+pub(crate) use owner_startup::{install_activated_store, owner_recovery_unavailable};
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
 const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);

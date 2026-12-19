@@ -256,6 +256,11 @@ impl IdempotencyTable {
         self.current_bytes
     }
 
+    pub(super) fn expire_from_hlc(&mut self, committed_hlc_us: i64) {
+        self.index
+            .expire_before(committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US));
+    }
+
     pub(crate) fn record_from_log(
         &mut self,
         version: DocumentVersion,

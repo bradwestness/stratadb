@@ -1,6 +1,6 @@
 //! Hands the staged uploader from startup activation to the live journal source.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result, ensure};
 use strata_node::coord::{PartitionHead, RetentionClass};
@@ -19,7 +19,7 @@ pub(crate) struct BootstrapArchive {
     generation: u64,
     retention_class: RetentionClass,
     queue: Arc<Mutex<JournalUploadQueue>>,
-    applied: Mutex<Option<oneshot::Sender<AppliedPrefix>>>,
+    applied: StdMutex<Option<oneshot::Sender<AppliedPrefix>>>,
 }
 
 impl BootstrapArchive {
@@ -43,7 +43,7 @@ impl BootstrapArchive {
             generation: head.generation,
             retention_class: head.retention_class,
             queue: Arc::clone(&worker.queue),
-            applied: Mutex::new(Some(tx)),
+            applied: StdMutex::new(Some(tx)),
         };
         Ok((archive, BootstrapWorker { worker, applied }))
     }
@@ -61,11 +61,11 @@ impl BootstrapArchive {
         Ok(())
     }
 
-    async fn follow(&self, source: &ArchiveSource) -> Result<()> {
+    fn follow(&self, source: &ArchiveSource) -> Result<()> {
         let applied = self
             .applied
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .context("bootstrap archive already has an applied journal source")?;
         applied
@@ -149,23 +149,60 @@ async fn should_stage_restart(ctx: &ServerContext, head: &PartitionHead) -> bool
         && replica.has_intact_barrier_for_epoch(head.epoch).await
 }
 
-pub(crate) async fn source_for_owner(
-    ctx: &ServerContext,
-    store: PartitionDocumentStore,
-    running: Option<&BootstrapArchive>,
-) -> Result<(PartitionDocumentStore, Option<ArchiveSource>)> {
-    if let Some(bootstrap) = running {
-        bootstrap.verify_scope(store.owner().head())?;
-        let mut source = ArchiveSource::new(&store)
-            .context("bootstrap archive requires a full-profile owner")?;
-        bootstrap.follow(&source).await?;
-        source.drive = ArchiveDrive::Attached;
-        return Ok((store, Some(source)));
+pub(crate) struct PreparedOwnerArchive<'a>(OwnerArchive<'a>);
+
+enum OwnerArchive<'a> {
+    Deferred(Option<ArchiveSource>),
+    Bootstrap(ArchiveSource, &'a BootstrapArchive),
+    Staged(ArchiveSource, resume::ResumePlan),
+}
+
+impl<'a> PreparedOwnerArchive<'a> {
+    pub(crate) async fn prepare(
+        ctx: &ServerContext,
+        store: &PartitionDocumentStore,
+        running: Option<&'a BootstrapArchive>,
+    ) -> Result<Self> {
+        let source = ArchiveSource::new(store);
+        if let Some(bootstrap) = running {
+            bootstrap.verify_scope(store.owner().head())?;
+            let source = source.context("bootstrap archive requires a full-profile owner")?;
+            return Ok(Self(OwnerArchive::Bootstrap(source, bootstrap)));
+        }
+        if ctx.staged_a5.is_none() {
+            return Ok(Self(OwnerArchive::Deferred(source)));
+        }
+        let source = source.context("staged A5 requires a full-profile owner")?;
+        validate_staged_scope(ctx, &source.head)?;
+        let plan = ArchiveWorker::resume(ctx, &source)
+            .await
+            .context("staged A5 uploader did not start")?;
+        Ok(Self(OwnerArchive::Staged(source, plan)))
     }
-    if ctx.staged_a5.is_some() {
-        let (store, source) = Box::pin(ArchiveSource::staged(ctx, store)).await?;
-        return Ok((store, Some(source)));
+
+    pub(crate) fn attach(
+        self,
+        ctx: &ServerContext,
+        store: PartitionDocumentStore,
+    ) -> Result<(PartitionDocumentStore, Option<ArchiveSource>)> {
+        match self.0 {
+            OwnerArchive::Deferred(source) => Ok((store, source)),
+            OwnerArchive::Bootstrap(mut source, bootstrap) => {
+                bootstrap.follow(&source)?;
+                source.drive = ArchiveDrive::Attached;
+                Ok((store, Some(source)))
+            }
+            OwnerArchive::Staged(mut source, plan) => {
+                let worker = ArchiveWorker::open(ctx, &source.head, plan)?;
+                let queue = Arc::clone(&worker.queue);
+                let store = if ctx.shared_only_a5 {
+                    store.with_shared_a5_archive(queue)
+                } else {
+                    store.with_staged_archive(queue)
+                };
+                source.drive = ArchiveDrive::Prepared(Arc::new(Mutex::new(Some(worker))));
+                Ok((store, Some(source)))
+            }
+        }
     }
-    let source = ArchiveSource::new(&store);
-    Ok((store, source))
 }

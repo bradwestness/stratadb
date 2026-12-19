@@ -2,6 +2,8 @@
 
 #[path = "base_fold/paused_store.rs"]
 mod paused_store;
+#[path = "base_fold/recovery.rs"]
+mod recovery;
 
 use std::collections::BTreeSet;
 use std::future::Future;

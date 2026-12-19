@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use strata_substrate::{Env, LogPosition};
+use strata_substrate::{Env, LogEntry, LogPosition};
 
 use crate::hlc::BoundedHlc;
 
 use crate::repl::{LogRecord, PartitionOwner, ReplError};
 
+use super::base_recovery::RecoveredBase;
 use super::error::DocError;
 use super::idempotency::IdempotencyTable;
 use super::record::DocLogRecord;
@@ -39,17 +40,47 @@ impl PartitionDocumentStore {
         Self::replay_recovered(owner, config).await
     }
 
+    /// Opens an activated owner from its published SST image and remaining committed journal.
+    /// The retained prefix still supplies the HLC floor and exact idempotency responses.
+    pub async fn open_recovered_from_base<E: Env>(
+        owner: PartitionOwner,
+        env: &E,
+        config: DocStoreConfig,
+    ) -> Result<Self, DocError> {
+        validate_config(&config)?;
+        let mut store = Self::new_recovered(owner, config)?;
+        if let Some(base) = RecoveredBase::load(&store.owner, env).await? {
+            store.replay_through(base.through, Replay::Metadata).await?;
+            store.memtable = base.documents;
+        }
+        store.sync_applied_log().await?;
+        store.verify_recovered_authority(env).await?;
+        Ok(store)
+    }
+
+    /// Rechecks the recovered head and durable replica promise before publishing the store.
+    pub async fn verify_recovered_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+        self.owner.verify_recovered_authority(env).await?;
+        Ok(())
+    }
+
     async fn replay_recovered(
         owner: PartitionOwner,
         config: DocStoreConfig,
     ) -> Result<Self, DocError> {
+        let mut store = Self::new_recovered(owner, config)?;
+        store.sync_applied_log().await?;
+        Ok(store)
+    }
+
+    fn new_recovered(owner: PartitionOwner, config: DocStoreConfig) -> Result<Self, DocError> {
         if !owner.is_ready() {
             return Err(crate::repl::ReplError::EpochNotActivated {
                 epoch: owner.head().epoch,
             }
             .into());
         }
-        let mut store = Self {
+        Ok(Self {
             owner,
             idempotency: IdempotencyTable::new(
                 config.max_idempotency_entries,
@@ -62,9 +93,7 @@ impl PartitionDocumentStore {
             hlc: BoundedHlc::default(),
             committed_hlc_us: 0,
             archive_prefix: tokio::sync::watch::Sender::new(None),
-        };
-        store.sync_applied_log().await?;
-        Ok(store)
+        })
     }
 
     /// Returns the highest applied log position, including activation barriers.
@@ -82,7 +111,9 @@ impl PartitionDocumentStore {
     /// Replays any newly committed log entries from `owner.local_replica()` into `memtable`,
     /// `idempotency`, and `hlc` up through `owner.commit_index()`.
     pub async fn sync_applied_log(&mut self) -> Result<(), DocError> {
-        let result = self.apply_committed_prefix().await;
+        let result = self
+            .replay_through(self.owner.commit_index(), Replay::Documents)
+            .await;
         self.publish_archive_prefix();
         result
     }
@@ -97,8 +128,7 @@ impl PartitionDocumentStore {
         }
         self.sync_applied_log().await
     }
-    async fn apply_committed_prefix(&mut self) -> Result<(), DocError> {
-        let target = self.owner.commit_index();
+    async fn replay_through(&mut self, target: LogPosition, mode: Replay) -> Result<(), DocError> {
         while self.applied_position < target {
             let mut expected_pos = LogPosition(
                 self.applied_position
@@ -127,17 +157,7 @@ impl PartitionDocumentStore {
                         expected_pos.0, entry.position.0, target.0
                     )));
                 }
-                match LogRecord::decode(&entry.payload)? {
-                    LogRecord::Barrier { .. } => {}
-                    LogRecord::Data { payload } => {
-                        let rec = DocLogRecord::decode(&payload)?;
-                        let version = DocumentVersion {
-                            epoch: entry.epoch,
-                            position: entry.position,
-                        };
-                        self.apply_committed_record(version, &rec);
-                    }
-                }
+                self.replay_entry(&entry, mode)?;
                 self.applied_position = entry.position;
                 if self.applied_position == target {
                     return Ok(());
@@ -153,12 +173,49 @@ impl PartitionDocumentStore {
         Ok(())
     }
 
-    pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+    fn replay_entry(&mut self, entry: &LogEntry, mode: Replay) -> Result<(), DocError> {
+        let Some(payload) = LogRecord::data_payload(&entry.payload)? else {
+            return Ok(());
+        };
+        let version = DocumentVersion {
+            epoch: entry.epoch,
+            position: entry.position,
+        };
+        match mode {
+            Replay::Documents => {
+                self.apply_committed_record(version, &DocLogRecord::decode(payload)?);
+            }
+            Replay::Metadata => self.apply_covered_record(version, payload)?,
+        }
+        Ok(())
+    }
+
+    fn apply_covered_record(
+        &mut self,
+        version: DocumentVersion,
+        payload: &[u8],
+    ) -> Result<(), DocError> {
+        let (timestamp, record) = DocLogRecord::decode_covered(payload)?;
+        self.observe_commit(version, timestamp);
+        if let Some(record) = record {
+            self.idempotency
+                .record_from_log(version, &record, self.committed_hlc_us);
+        } else {
+            self.idempotency.expire_from_hlc(self.committed_hlc_us);
+        }
+        Ok(())
+    }
+
+    fn observe_commit(&mut self, version: DocumentVersion, timestamp: i64) {
         self.last_mutation_position = version.position;
-        self.committed_hlc_us = self.committed_hlc_us.max(rec.updated_at_micros);
-        if let Ok(ts) = u64::try_from(rec.updated_at_micros) {
+        self.committed_hlc_us = self.committed_hlc_us.max(timestamp);
+        if let Ok(ts) = u64::try_from(timestamp) {
             self.hlc.observe_committed_hlc(ts);
         }
+    }
+
+    pub(super) fn apply_committed_record(&mut self, version: DocumentVersion, rec: &DocLogRecord) {
+        self.observe_commit(version, rec.updated_at_micros);
         for (key, value) in rec
             .mutations
             .iter()
@@ -184,6 +241,12 @@ impl PartitionDocumentStore {
         self.idempotency
             .record_from_log(version, rec, self.committed_hlc_us);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Replay {
+    Documents,
+    Metadata,
 }
 
 fn validate_config(config: &DocStoreConfig) -> Result<(), DocError> {

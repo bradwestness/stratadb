@@ -2,6 +2,7 @@
 
 use strata_substrate::{Env, LogPoint, LogPosition, VersionToken};
 
+use crate::coord::load_head;
 use crate::coord::takeover::confirm_takeover_fence;
 
 use super::super::degraded_recovery::recover_degraded_segments;
@@ -18,6 +19,20 @@ pub(super) struct PreparedActivation {
 }
 
 impl PartitionOwner {
+    /// Checks the recovered head and local promise after document replay.
+    pub(crate) async fn verify_recovered_authority<E: Env>(
+        &mut self,
+        env: &E,
+    ) -> Result<(), ReplError> {
+        let (head, token) = load_head(env.primary_store(), &self.head.partition_id).await?;
+        if head != self.head || token != self.head_token {
+            return self.map_fenced(Err(ReplError::Fenced {
+                promised_epoch: head.epoch.max(self.head.epoch),
+            }));
+        }
+        self.require_ready_not_fenced(env).await
+    }
+
     pub(super) async fn activate_unactivated<E: Env>(
         &mut self,
         env: &E,

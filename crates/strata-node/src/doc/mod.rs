@@ -6,6 +6,7 @@ mod admission;
 mod archive_journal;
 mod archive_prefix;
 mod archive_queue;
+mod base_recovery;
 pub mod error;
 mod fold;
 mod idempotency;
