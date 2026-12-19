@@ -1,11 +1,19 @@
 use bytes::Bytes;
+use futures::poll;
+use std::num::NonZeroU64;
+use strata_host::{FormattedJournal, JournalConfig, TonicPeerTransport, TonicTransportConfig};
 use strata_keys::{KeyElement, MAX_ENCODED_KEY_BYTES, encode_tuple};
-use strata_node::doc::{DocumentVersion, FoldMeasurement, PutRequest};
+use strata_node::coord::{PartitionHead, create_head};
+use strata_node::doc::{DocError, DocStoreConfig, DocumentVersion, FoldMeasurement, PutRequest};
+use strata_node::repl::{PartitionOwner, ReplicaState};
 use strata_node::sst::manifest::{MAX_MANIFEST_BYTES, ManifestWriter};
 use strata_node::sst::{BaseSnapshot, SstBuilder, SstRecord, SstStore};
-use strata_substrate::MonoTime;
+use strata_proto::v1::{self, strata_data_server::StrataData};
+use strata_substrate::{MonoTime, memory::MemoryObjectStore};
 
 use crate::config::dev_config;
+use crate::env::ConfiguredLogDevice;
+use crate::grpc::data_service::StrataDataService;
 use crate::runtime::RunningNode;
 
 use super::*;
@@ -102,7 +110,18 @@ async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_i
     let snapshot = BaseSnapshot::load(ctx.env.as_ref(), scope).await.unwrap();
     let record = snapshot.get(&key).await.unwrap().unwrap();
     assert_eq!(record.version, version);
-    assert_eq!(record.value, Some(doc));
+    assert_eq!(record.value, Some(doc.clone()));
+    {
+        let mut documents = owner.lock().await;
+        assert_eq!(documents.doc_count(), 0);
+        let found = documents
+            .get(ctx.env.as_ref(), &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.version, version);
+        assert_eq!(found.json, doc);
+    }
 
     let current = metadata.load().await.unwrap().unwrap().current;
     worker.tick(ctx, immediate).await.unwrap();
@@ -128,6 +147,191 @@ async fn put_document(ctx: &ServerContext, key: Bytes, json: Bytes) {
         )
         .await
         .unwrap();
+}
+
+async fn owner_with_small_journal_frames(path: &std::path::Path) -> Arc<ServerContext> {
+    let journal = FormattedJournal::open(
+        path,
+        JournalConfig {
+            max_frame_bytes: 1024,
+            ..JournalConfig::default()
+        },
+    )
+    .unwrap();
+    let mut env = ServerEnv::new(
+        ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
+        Some(ConfiguredLogDevice::Formatted(journal)),
+        TonicPeerTransport::new(TonicTransportConfig::default()),
+    );
+    env.set_local_identity("node-a".into(), NonZeroU64::MIN);
+    let head = PartitionHead::initial("p0", "node-a", ["node-a".into()].into(), 1).unwrap();
+    let token = create_head(env.primary_store(), &head).await.unwrap();
+    let replica = Arc::new(
+        ReplicaState::open("p0", env.log_device().unwrap())
+            .await
+            .unwrap(),
+    );
+    let mut owner = PartitionOwner::new("node-a", head, token, Arc::clone(&replica)).unwrap();
+    owner.recover_and_activate(&env).await.unwrap();
+    let store =
+        PartitionDocumentStore::open_recovered_with_overlay(owner, &env, DocStoreConfig::default())
+            .await
+            .unwrap();
+    let ctx = Arc::new(ServerContext::new(
+        "node-a".into(),
+        "zone-a".into(),
+        "http://127.0.0.1:9000".into(),
+        "p0".into(),
+        "default".into(),
+        "default".into(),
+        Arc::new(env),
+        Some(replica),
+    ));
+    ctx.set_owner_store(store).await;
+    ctx
+}
+
+#[tokio::test]
+async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = owner_with_small_journal_frames(dir.path()).await;
+    let key = encode_tuple(&[KeyElement::str("covered")]).unwrap();
+    put_document(&ctx, key.clone(), Bytes::from_static(b"{}")).await;
+    let mut worker = Worker::default();
+    let (owner, fold) = worker.observe(&ctx).await.unwrap().unwrap();
+    let through = fold.through();
+    let scope = fold.scope().unwrap();
+    let limits = Limits {
+        bytes: 1,
+        ..Limits::default()
+    };
+    worker
+        .capture_if_due(&ctx.env, &scope, fold, limits)
+        .await
+        .unwrap();
+    assert!(worker.publish_pending(&ctx, through).await.unwrap());
+    let metadata = ManifestStore::new(ctx.env.as_ref(), scope).unwrap();
+    let current = metadata.load_current().await.unwrap().unwrap();
+
+    // Exceed the journal frame budget after the replica marks its append in progress.
+    let mut documents = owner.lock().await;
+    assert!(matches!(
+        documents
+            .put(
+                ctx.env.as_ref(),
+                PutRequest {
+                    key,
+                    json: format!(r#"{{"value":"{}"}}"#, "a".repeat(1024)).into(),
+                    if_version: None,
+                    if_not_exists: false,
+                    idempotency_key: None,
+                }
+            )
+            .await,
+        Err(DocError::Repl(ReplError::Log(_)))
+    ));
+    assert_eq!(documents.applied_position(), through);
+    drop(documents);
+
+    worker.tick(&ctx, limits).await.unwrap();
+    assert!(worker.pending_adoption.is_none());
+    assert_eq!(metadata.load_current().await.unwrap().unwrap(), current);
+    assert_eq!(owner.lock().await.doc_count(), 0);
+
+    let rpc = StrataDataService::new(Arc::downgrade(&ctx));
+    let request = v1::PutRequest {
+        keyspace: Some(v1::KeyspaceRef {
+            namespace: "default".into(),
+            keyspace: "default".into(),
+        }),
+        key: Some(v1::TupleKey {
+            components: vec![v1::KeyValue {
+                value: Some(v1::key_value::Value::StringValue("covered".into())),
+            }],
+        }),
+        json: Bytes::from_static(br#"{"after":1}"#),
+        idempotency_key: "fold-update".into(),
+        return_previous: true,
+        ..v1::PutRequest::default()
+    };
+    let response = rpc
+        .put(tonic::Request::new(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.previous.as_ref().unwrap().json.as_ref(), b"{}");
+    let replay = rpc
+        .put(tonic::Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(replay.deduplicated);
+    assert_eq!(replay.version, response.version);
+    assert_eq!(replay.previous, response.previous);
+}
+
+#[tokio::test]
+async fn a_queued_request_does_not_starve_adoption_of_a_pinned_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = dev_config("node-a".into(), "zone-a".into(), dir.path(), false);
+    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
+    let node = RunningNode::start(config).await.unwrap();
+    let ctx = node.context();
+    let key = encode_tuple(&[KeyElement::str("fold-retry")]).unwrap();
+    let json = Bytes::from_static(b"{}");
+    put_document(ctx, key.clone(), json.clone()).await;
+
+    let mut worker = Worker::default();
+    let (owner, fold) = worker.observe(ctx).await.unwrap().unwrap();
+    let through = fold.through();
+    let scope = fold.scope().unwrap();
+    let metadata = ManifestStore::new(ctx.env.as_ref(), scope.clone()).unwrap();
+    let immediate = Limits {
+        bytes: 1,
+        ..Limits::default()
+    };
+    worker
+        .capture_if_due(&ctx.env, &scope, fold, immediate)
+        .await
+        .unwrap();
+    worker.publish_pending(ctx, through).await.unwrap();
+    let published = metadata.load_current().await.unwrap().unwrap();
+    assert_eq!(published.applied_position, through);
+
+    // Adoption uses its pinned publication receipt even when storage is unavailable.
+    let manifests = dir
+        .path()
+        .join("store/objects/gen-1/partitions/p0/manifests");
+    let saved = dir.path().join("saved-manifests");
+    std::fs::rename(&manifests, &saved).unwrap();
+    std::fs::write(&manifests, b"temporary CURRENT read failure").unwrap();
+    let (tick, mut documents) = {
+        let busy = owner.lock().await;
+        assert_eq!(busy.doc_count(), 1);
+        let mut tick = std::pin::pin!(worker.tick(ctx, immediate));
+        assert!(poll!(&mut tick).is_pending());
+        let mut request = std::pin::pin!(owner.lock());
+        assert!(poll!(&mut request).is_pending());
+        drop(busy);
+        (tick.await, request.await)
+    };
+    std::fs::remove_file(&manifests).unwrap();
+    std::fs::rename(saved, manifests).unwrap();
+    tick.unwrap();
+    assert!(worker.pending_adoption.is_none());
+    assert_eq!(metadata.load_current().await.unwrap().unwrap(), published);
+    assert_eq!(documents.doc_count(), 0);
+    assert_eq!(
+        documents
+            .get(ctx.env.as_ref(), &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .json,
+        json
+    );
+    drop(documents);
+    node.shutdown().await.unwrap();
 }
 
 async fn fill_manifest(

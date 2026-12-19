@@ -15,7 +15,7 @@ use strata_host::{
 use strata_node::StrataNode;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
-    ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry,
+    ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, Epoch, LogDevice, LogEntry,
     LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, Object, ObjectMeta, ObjectPath,
     ObjectStore, PutMode, Redundancy, ReplicaMeta, SharedPrimaryStore, StoreError, Stored,
 };
@@ -205,6 +205,17 @@ impl LogDevice for ConfiguredLogDevice {
         match self {
             Self::Formatted(l) => l.load_meta().await,
             Self::Memory(l) => l.load_meta().await,
+        }
+    }
+
+    fn with_promised_epoch(
+        &self,
+        epoch: Epoch,
+        install: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, LogError> {
+        match self {
+            Self::Formatted(log) => log.with_promised_epoch(epoch, install),
+            Self::Memory(log) => log.with_promised_epoch(epoch, install),
         }
     }
 

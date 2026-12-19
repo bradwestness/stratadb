@@ -11,7 +11,7 @@ use tokio::runtime::{Handle, Id};
 use super::{
     SstReader, SstRecord, SstStoreError, TABLE_READ_TIMEOUT,
     cache::{FillAdmission, ReadCache},
-    manifest::{ManifestScope, SstManifest, SstRef, io::load_snapshot},
+    manifest::{ManifestScope, ManifestSnapshot, SstManifest, SstRef, io::load_snapshot},
     objects::TableReader,
 };
 
@@ -54,16 +54,32 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'static, S> {
         scope: ManifestScope,
         clock: Arc<impl Clock + 'static>,
     ) -> Result<Self, SstStoreError> {
-        let runtime = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
-        Self::load_from(
-            SnapshotSource::Cached {
-                store,
-                cache: ReadCache::new(clock),
-                runtime: runtime.id(),
-            },
+        Self::load_from(Self::cached_source(store, clock)?, scope).await
+    }
+
+    pub(crate) fn pin_published(
+        store: Arc<S>,
+        scope: ManifestScope,
+        clock: Arc<impl Clock + 'static>,
+        published: ManifestSnapshot,
+    ) -> Result<Self, SstStoreError> {
+        Ok(Self::from_snapshot(
+            Self::cached_source(store, clock)?,
             scope,
-        )
-        .await
+            Some(published),
+        ))
+    }
+
+    fn cached_source(
+        store: Arc<S>,
+        clock: Arc<impl Clock + 'static>,
+    ) -> Result<SnapshotSource<'static, S>, SstStoreError> {
+        let runtime = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
+        Ok(SnapshotSource::Cached {
+            store,
+            cache: ReadCache::new(clock),
+            runtime: runtime.id(),
+        })
     }
 }
 
@@ -81,12 +97,20 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         scope: ManifestScope,
     ) -> Result<Self, SstStoreError> {
         let pinned = load_snapshot(source.store(), &scope, &scope.current_path()?).await?;
-        Ok(Self {
+        Ok(Self::from_snapshot(source, scope, pinned))
+    }
+
+    fn from_snapshot(
+        source: SnapshotSource<'a, S>,
+        scope: ManifestScope,
+        pinned: Option<ManifestSnapshot>,
+    ) -> Self {
+        Self {
             source,
             scope,
             pointer_epoch: pinned.as_ref().map(|state| state.current.writer_epoch),
             manifest: pinned.and_then(|state| state.manifest),
-        })
+        }
     }
 
     pub(crate) const fn pointer_epoch(&self) -> Option<Epoch> {
@@ -106,14 +130,9 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
     }
 
     pub(crate) fn is_content_bound(&self) -> bool {
-        self.manifest.as_ref().is_some_and(|manifest| {
-            manifest.table_refs_verified
-                && manifest
-                    .levels
-                    .iter()
-                    .flatten()
-                    .all(|table| table.content_sha256.is_some())
-        })
+        self.manifest
+            .as_ref()
+            .is_some_and(SstManifest::is_content_bound)
     }
 
     fn table_reader(&self) -> TableReader<'_, S> {
@@ -235,7 +254,7 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
         Ok(newest)
     }
 
-    fn check_lookup_runtime(&self) -> Result<(), SstStoreError> {
+    pub(crate) fn check_lookup_runtime(&self) -> Result<(), SstStoreError> {
         if let SnapshotSource::Cached { runtime, .. } = &self.source {
             let current = Handle::try_current().map_err(|_| SstStoreError::CacheRuntimeRequired)?;
             if current.id() != *runtime {

@@ -14,7 +14,7 @@ use super::json_validate::{validate_json_document_bytes, validate_json_value_no_
 use super::record::{
     CommittedMutation, DOC_RECORD_HEADER_BYTES, PreviousDocSnapshot, mutation_encoded_len,
 };
-use super::state::DocumentState;
+use super::state::{DocumentState, MutationReads};
 use super::types::{
     BatchMutation, BatchRequest, DeleteRequest, DocumentVersion, MAX_BATCH_OPS,
     MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_PATCH_OPS,
@@ -108,6 +108,7 @@ pub(super) async fn stage_batch_mutations(
     documents: &DocumentState,
     req: &BatchRequest,
     provisional_version: DocumentVersion,
+    reads: Option<&MutationReads>,
 ) -> Result<StagedBatch, DocError> {
     let mut overlay: BTreeMap<Bytes, Option<StoredDocument>> = BTreeMap::new();
     let mut mutations = Vec::with_capacity(req.ops.len());
@@ -120,7 +121,7 @@ pub(super) async fn stage_batch_mutations(
         let key = op.key();
         let current = match overlay.get(key) {
             Some(staged) => staged.clone(),
-            None => documents.mutation_before_image(key).await?,
+            None => documents.mutation_before_image(key, reads).await?,
         };
         let current = current.as_ref();
         let mutation = match op {

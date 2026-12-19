@@ -1,4 +1,4 @@
-//! Runs one committed-prefix fold at a time outside the owner mutex.
+//! Publishes committed-prefix folds outside the owner mutex and installs them under it.
 
 mod schedule;
 
@@ -7,13 +7,15 @@ use std::time::Duration;
 
 use anyhow::Result;
 use strata_node::TierProfile;
-use strata_node::doc::{CommittedFold, FoldError, PartitionDocumentStore};
+use strata_node::doc::{
+    CommittedFold, FoldAdoption, FoldError, PartitionDocumentStore, PublishedFold,
+};
 use strata_node::repl::ReplError;
 use strata_node::sst::manifest::{ManifestError, ManifestScope, ManifestStore};
 use strata_substrate::{Clock, Env, Epoch, LogPosition};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
-use crate::env::ServerEnv;
+use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use schedule::{FoldBase, FoldSchedule, Limits};
@@ -51,50 +53,52 @@ async fn run_live(ctx: &ServerContext, limits: Limits) {
 
 type OwnerStore = Arc<Mutex<PartitionDocumentStore>>;
 
-struct Observation {
-    store: OwnerStore,
-    epoch: Epoch,
-    fold: CommittedFold,
-}
-
-impl Observation {
-    async fn capture(ctx: &ServerContext) -> Option<Self> {
-        let store = ctx.owner_store().await?;
-        let guard = store.lock().await;
-        let head = guard.owner().head();
-        if head.tier_profile != TierProfile::Full || head.owner_node_epoch == 0 {
-            return None;
-        }
-        Some(Self {
-            store: Arc::clone(&store),
-            epoch: head.epoch,
-            fold: guard.capture_fold()?,
-        })
-    }
-}
-
 #[derive(Default)]
 struct Worker {
     owner: Option<(OwnerStore, Epoch)>,
     schedule: Option<FoldSchedule>,
     pending: Option<CommittedFold>,
+    pending_adoption: Option<PublishedFold<ConfiguredObjectStore>>,
     blocked_base: Option<u64>,
 }
 
 impl Worker {
     async fn tick(&mut self, ctx: &ServerContext, limits: Limits) -> Result<(), FoldError> {
-        let Some(observed) = Observation::capture(ctx).await else {
+        let Some((owner, fold)) = self.observe(ctx).await? else {
             *self = Self::default();
             return Ok(());
         };
-        self.select_owner(&observed);
-        let scope = observed.fold.scope()?;
-        let through = observed.fold.through();
+        let scope = fold.scope()?;
+        let through = fold.through();
         if self.pending.is_none() {
-            self.capture_if_due(&ctx.env, &scope, observed.fold, limits)
+            self.capture_if_due(&ctx.env, &scope, fold, limits).await?;
+        }
+        if self.publish_pending(ctx, through).await? {
+            self.resume_adoption(ctx, &owner, owner.lock().await)
                 .await?;
         }
-        self.publish_pending(ctx, through).await
+        Ok(())
+    }
+
+    async fn observe(
+        &mut self,
+        ctx: &ServerContext,
+    ) -> Result<Option<(OwnerStore, CommittedFold)>, FoldError> {
+        let Some(owner) = ctx.owner_store().await else {
+            return Ok(None);
+        };
+        let documents = owner.lock().await;
+        let head = documents.owner().head();
+        if head.tier_profile != TierProfile::Full || head.owner_node_epoch == 0 {
+            return Ok(None);
+        }
+        let Some(fold) = documents.capture_fold() else {
+            return Ok(None);
+        };
+        self.select_owner(&owner, head.epoch);
+        // Keep our turn in the owner queue through local installation.
+        self.resume_adoption(ctx, &owner, documents).await?;
+        Ok(Some((owner, fold)))
     }
 
     async fn capture_if_due(
@@ -146,12 +150,14 @@ impl Worker {
         Ok(true)
     }
 
-    fn select_owner(&mut self, observed: &Observation) {
-        if self.owner.as_ref().is_none_or(|(old, epoch)| {
-            *epoch != observed.epoch || !Arc::ptr_eq(old, &observed.store)
-        }) {
+    fn select_owner(&mut self, owner: &OwnerStore, epoch: Epoch) {
+        if self
+            .owner
+            .as_ref()
+            .is_none_or(|(old, old_epoch)| *old_epoch != epoch || !Arc::ptr_eq(old, owner))
+        {
             *self = Self {
-                owner: Some((Arc::clone(&observed.store), observed.epoch)),
+                owner: Some((Arc::clone(owner), epoch)),
                 ..Self::default()
             };
         }
@@ -161,28 +167,29 @@ impl Worker {
         &mut self,
         ctx: &ServerContext,
         through: LogPosition,
-    ) -> Result<(), FoldError> {
+    ) -> Result<bool, FoldError> {
         let Some(pending) = self.pending.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
-        match pending.publish(ctx.env.as_ref()).await {
-            Ok(Some(snapshot)) => {
+        match pending.publish_for_adoption(ctx.env.as_ref()).await {
+            Ok(Some(folded)) => {
                 if let Some(schedule) = &mut self.schedule {
                     schedule.advance(
                         FoldBase {
-                            version: snapshot.current.manifest_version,
-                            applied: snapshot.current.applied_position,
+                            version: folded.version(),
+                            applied: folded.applied(),
                         },
                         through,
                     );
                 }
                 self.pending = None;
-                Ok(())
+                self.pending_adoption = Some(folded);
+                Ok(true)
             }
             Ok(None) => {
                 self.schedule = None;
                 self.pending = None;
-                Ok(())
+                Ok(false)
             }
             Err(FoldError::ManifestPreflightTooLarge {
                 base_version,
@@ -194,13 +201,59 @@ impl Worker {
                     partition = %ctx.partition_id, base_version, limit,
                     "memtable folding suspended until the visible manifest changes"
                 );
-                Ok(())
+                Ok(false)
             }
             Err(error) => {
                 self.reconcile_failure(&ctx.env, &error).await?;
                 Err(error)
             }
         }
+    }
+
+    async fn resume_adoption(
+        &mut self,
+        ctx: &ServerContext,
+        owner: &OwnerStore,
+        mut documents: MutexGuard<'_, PartitionDocumentStore>,
+    ) -> Result<(), FoldError> {
+        if self.adopt_pending(ctx, owner, &mut documents)? != FoldAdoption::NeedsResync {
+            return Ok(());
+        }
+        drop(documents);
+        if let Some(folded) = &self.pending_adoption {
+            folded.resync_replica(ctx.env.as_ref()).await?;
+            self.adopt_pending(ctx, owner, &mut *owner.lock().await)?;
+        }
+        Ok(())
+    }
+
+    fn adopt_pending(
+        &mut self,
+        ctx: &ServerContext,
+        owner: &OwnerStore,
+        documents: &mut PartitionDocumentStore,
+    ) -> Result<FoldAdoption, FoldError> {
+        let Some(folded) = &self.pending_adoption else {
+            return Ok(FoldAdoption::Retry);
+        };
+        let Ok(active) = ctx.store.try_read() else {
+            return Ok(FoldAdoption::Retry);
+        };
+        let outcome = if active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, owner))
+        {
+            folded.try_adopt(ctx.env.as_ref(), documents)?
+        } else {
+            FoldAdoption::Rejected
+        };
+        if matches!(outcome, FoldAdoption::Installed | FoldAdoption::Rejected) {
+            self.pending_adoption = None;
+        }
+        if outcome == FoldAdoption::Rejected {
+            self.schedule = None;
+        }
+        Ok(outcome)
     }
 
     async fn reconcile_failure(

@@ -1,5 +1,6 @@
 //! Builds and publishes a bounded memtable from an owner's applied journal suffix.
 
+mod adoption;
 mod attempt;
 mod batch;
 
@@ -18,6 +19,7 @@ use crate::sst::{
 };
 
 use super::{DocError, PartitionDocumentStore};
+pub use adoption::{FoldAdoption, PublishedFold};
 use attempt::FoldAttempt;
 use batch::FoldBatch;
 
@@ -174,7 +176,7 @@ impl CommittedFold {
         };
 
         let writer = metadata.writer(&self.head);
-        match attempt.publish(&writer, &tables).await {
+        match attempt.publish(self, env, &writer, &tables).await {
             Ok(published) => {
                 *pending = None;
                 Ok(Some(published))
@@ -199,13 +201,18 @@ impl CommittedFold {
             return Ok(None);
         };
         let previous = reservation.base_manifest().await?;
-        let mut batch = FoldBatch::new(previous.as_ref());
+        let mut batch = FoldBatch::new(previous.as_ref().filter(|base| base.is_content_bound()));
+        self.collect_batch(env, &mut batch).await?;
+        FoldAttempt::prepare(tables, reservation.reserved(), previous, batch).map(Some)
+    }
+
+    async fn collect_batch<E: Env>(&self, env: &E, batch: &mut FoldBatch) -> Result<(), FoldError> {
         let start = batch.applied();
-        self.collect(env, &mut batch).await?;
+        self.collect(env, batch).await?;
         if batch.applied() == start {
             return Err(FoldError::MissingCommit(LogPosition(start.0 + 1)));
         }
-        FoldAttempt::prepare(tables, reservation.reserved(), previous, batch).map(Some)
+        Ok(())
     }
 
     async fn collect<E: Env>(&self, env: &E, batch: &mut FoldBatch) -> Result<(), FoldError> {

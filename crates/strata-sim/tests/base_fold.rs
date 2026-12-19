@@ -1,5 +1,7 @@
 //! Verifies committed document folds through the real journal and object-store APIs.
 
+#[path = "base_fold/adoption.rs"]
+mod adoption;
 #[path = "base_fold/overlay.rs"]
 mod overlay;
 #[path = "base_fold/paused_store.rs"]

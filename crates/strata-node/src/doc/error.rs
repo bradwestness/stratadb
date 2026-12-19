@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::repl::ReplError;
 
+use super::state::ColdMutationRead;
 use super::types::DocumentVersion;
 
 /// Errors raised while parsing JSON pointers or splicing UTF-8 JSON documents (`I13`).
@@ -47,6 +48,8 @@ pub enum DocError {
     WriteAdmissionClosed,
     #[error("document mutation staging timed out")]
     MutationStagingTimeout,
+    #[error("document mutation requires an immutable base lookup")]
+    MutationReadRequired(ColdMutationRead),
     #[error("document not found")]
     NotFound,
     #[error(

@@ -28,6 +28,7 @@ pub(crate) struct JournalState {
 pub(crate) struct SharedJournalState {
     pub state: JournalState,
     pub faulted: Option<String>,
+    pub writing_meta: bool,
 }
 
 impl SharedJournalState {
@@ -36,6 +37,7 @@ impl SharedJournalState {
         Self {
             state,
             faulted: None,
+            writing_meta: false,
         }
     }
 

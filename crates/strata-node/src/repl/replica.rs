@@ -25,6 +25,7 @@ use super::transport::dispatch_replica_rpc;
 
 pub(super) mod archive_slice;
 mod commit_proof;
+pub(crate) use commit_proof::CommitInstall;
 mod epoch_barrier;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].

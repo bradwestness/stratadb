@@ -1,10 +1,38 @@
 //! Exact committed-entry proofs for archive coverage.
 
-use strata_substrate::{Epoch, LogDevice, LogEntry};
+use strata_substrate::{Epoch, LogDevice, LogEntry, LogPosition};
 
 use super::{ReplError, ReplicaInner, ReplicaState};
 
+pub(crate) enum CommitInstall {
+    Checked(bool),
+    Busy,
+    NeedsResync,
+}
+
 impl ReplicaState {
+    /// Installs a committed view while replica transitions and durable promise writes are excluded.
+    pub(crate) fn try_with_committed_epoch<L: LogDevice>(
+        &self,
+        log: &L,
+        epoch: Epoch,
+        through: LogPosition,
+        install: impl FnOnce() -> bool,
+    ) -> Result<CommitInstall, ReplError> {
+        let Ok(guard) = self.inner.try_lock() else {
+            return Ok(CommitInstall::Busy);
+        };
+        if guard.needs_resync {
+            return Ok(CommitInstall::NeedsResync);
+        }
+        if guard.promised_epoch != epoch || guard.commit_index < through {
+            return Ok(CommitInstall::Checked(false));
+        }
+        Ok(log
+            .with_promised_epoch(epoch, install)?
+            .map_or(CommitInstall::Busy, CommitInstall::Checked))
+    }
+
     /// Compares bytes loaded from the durable journal before a restart. The caller supplies
     /// independent publication evidence because startup has not rebuilt the commit index yet.
     pub async fn matches_restart_entry(&self, expected_epoch: Epoch, entry: &LogEntry) -> bool {
