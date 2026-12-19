@@ -16,7 +16,13 @@ use super::super::bases::{Coverage, CoveredBases, confirm_trim_marker};
 use super::super::directory::{LockedDirectory, same_file_version};
 use super::super::segment_path;
 use super::super::trim::verify_surviving_suffix;
-use super::{JournalTrimPlan, NodeJournal};
+use super::trim_scan::TrimSnapshot;
+use super::{JournalTrimPlan, NodeJournal, validate_trim_promises};
+
+pub(in crate::journal::shared_segment) struct PreparedTrim {
+    pub plan: JournalTrimPlan,
+    pub uses_cut: Vec<u64>,
+}
 
 impl NodeJournal {
     /// Reclaims one oldest sealed segment and persists its replay bases.
@@ -54,34 +60,48 @@ impl NodeJournal {
         expected: Option<&JournalTrimPlan>,
         remove: impl FnOnce(&LockedDirectory, NonZeroU64) -> Result<(), LogError>,
     ) -> Result<Option<NonZeroU64>, LogError> {
-        let Some(mut plan) = self.plan_oldest_trim_with_context(frontiers)? else {
+        let Some(snapshot) = self.trim_snapshot(usize::MAX)? else {
             return Ok(None);
         };
-        if let Some(expected) = expected
-            && !bind_replay_context(&mut plan, expected)
-        {
+        let check = || Ok(());
+        let Some(prepared) = snapshot.prepare_cut(frontiers, expected, &check)? else {
             return Ok(None);
-        }
-        let committed = self.trimmed_bases()?;
-        if !verify_surviving_suffix(
-            &plan.bases,
-            committed,
-            frontiers,
-            |visit| self.visit_trim_records(1, visit),
-            |visit| self.visit_trim_records(0, visit),
-        )? {
-            return Ok(None);
-        }
-        if plan.bases.requires_replay_context() && !plan.bases.covers_replay_contexts() {
-            return Ok(None);
-        }
+        };
+        self.commit_cut(&prepared, &check, remove).map(Some)
+    }
+
+    pub(in crate::journal::shared_segment) fn commit_live_cut(
+        &mut self,
+        prepared: &PreparedTrim,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<NonZeroU64, LogError> {
+        self.commit_cut(prepared, check, remove_retired_segment)
+    }
+
+    fn commit_cut(
+        &mut self,
+        prepared: &PreparedTrim,
+        check: &dyn Fn() -> Result<(), LogError>,
+        remove: impl FnOnce(&LockedDirectory, NonZeroU64) -> Result<(), LogError>,
+    ) -> Result<NonZeroU64, LogError> {
+        let plan = &prepared.plan;
         let sequence = plan.bases.sealed_through();
-        self.check_trim_segment(sequence, &plan.segment)?;
-        let suffix_through = self.current()?.sequence;
+        validate_trim_promises(&self.journal, &self.promises, &plan.bases, check)?;
+        let directory = self.journal.path();
+        // The writer accepts the scan only while its oldest and active
+        // sequences still match, so this is exactly the scanned sealed range.
+        for sealed in &self.sealed {
+            check()?;
+            sealed.verify_path(directory)?;
+        }
+        let active = self.current()?;
+        active.segment.confirmed_version()?;
+        let suffix_through = active.sequence;
+        check()?;
         self.bases.save(
             &self.journal,
             CoveredBases {
-                table: plan.bases,
+                table: plan.bases.clone(),
                 coverage: Coverage::Committed { suffix_through },
             },
         )?;
@@ -91,9 +111,41 @@ impl NodeJournal {
         let active = self.active.take();
         confirm_trim_marker(&self.journal)?;
         remove(&self.journal, sequence)?;
-        self.sealed.remove(0);
+        self.sealed.pop_front();
         self.active = active;
-        Ok(Some(sequence))
+        Ok(sequence)
+    }
+}
+
+impl TrimSnapshot {
+    pub(in crate::journal::shared_segment) fn prepare_cut(
+        &self,
+        frontiers: &BTreeMap<u64, LogPoint>,
+        expected: Option<&JournalTrimPlan>,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<Option<PreparedTrim>, LogError> {
+        let Some(mut plan) = self.plan(frontiers, check)? else {
+            return Ok(None);
+        };
+        if let Some(expected) = expected
+            && !bind_replay_context(&mut plan, expected)
+        {
+            return Ok(None);
+        }
+        let Some(uses_cut) = verify_surviving_suffix(
+            &plan.bases,
+            self.committed.as_ref(),
+            frontiers,
+            |visit| self.visit_records(false, visit, check),
+            |visit| self.visit_records(true, visit, check),
+        )?
+        else {
+            return Ok(None);
+        };
+        if plan.bases.requires_replay_context() && !plan.bases.covers_replay_contexts() {
+            return Ok(None);
+        }
+        Ok(Some(PreparedTrim { plan, uses_cut }))
     }
 }
 
@@ -102,6 +154,7 @@ fn bind_replay_context(plan: &mut JournalTrimPlan, expected: &JournalTrimPlan) -
         || !same_file_version(&expected.segment, &plan.segment)
         || expected.bases.sealed_through() != plan.bases.sealed_through()
         || expected.bases.partitions() != plan.bases.partitions()
+        || !expected.bases.preserves_carried_contexts(&plan.bases)
         || !expected.bases.covers_replay_contexts()
     {
         return false;

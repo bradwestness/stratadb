@@ -20,7 +20,7 @@ mod writer;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ use staging::Staging;
 pub use active::ActiveSegment;
 pub use bases::{JournalBase, JournalBases, SaveBasesError};
 pub use node::{JournalTrimPlan, NodeJournal};
-pub use partition::{PartitionJournal, PartitionJournals};
+pub use partition::{JournalTrimmer, PartitionJournal, PartitionJournals};
 pub use record::{JournalEntry, SegmentRecord};
 pub use rotation::{seal_active_segment, seal_active_segment_split};
 pub use writer::{PendingSealedSegment, SealedWriteError, write_sealed_segment};
@@ -88,7 +88,7 @@ impl SealedSegment {
         journal.require_shared_segments(cut)?;
         rotation::require_sealed_recovery(&journal, sequence)?;
         Staging::open(journal.path())?.reconcile(&journal)?;
-        let segment = Self::recover_locked(&journal, sequence, sync)?;
+        let (segment, _) = Self::recover_locked(&journal, sequence, sync)?;
         journal.require_shared_segments(cut)?;
         bases.advance_suffix(&journal, sequence)?;
         Ok(segment)
@@ -98,7 +98,7 @@ impl SealedSegment {
         journal: &LockedDirectory,
         sequence: NonZeroU64,
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
-    ) -> Result<Self, LogError> {
+    ) -> Result<(Self, Metadata), LogError> {
         rotation::require_sealed_recovery(journal, sequence)?;
         let path = segment_path(journal.path(), sequence);
         let file = open_segment_file(&path)?;
@@ -115,7 +115,7 @@ impl SealedSegment {
             ));
         }
         journal.verify_path()?;
-        Ok(segment)
+        Ok((segment, before))
     }
 
     fn read_index(mut file: File, sequence: NonZeroU64) -> Result<Self, LogError> {
@@ -170,12 +170,13 @@ impl SealedSegment {
         partition_id: u64,
         position: LogPosition,
         before: u64,
+        check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<Option<LogPoint>, LogError> {
         // The outer scanner's BufReader may have read ahead. Save its underlying
         // file cursor so it can resume after this lookup without losing those bytes.
         let mut file = &self.file;
         let resume = file.stream_position().map_err(|err| segment_io(&err))?;
-        let point = self.find_entry_point(partition_id, position, before);
+        let point = self.find_entry_point(partition_id, position, before, check);
         let restored = file.seek(SeekFrom::Start(resume));
         let point = point?;
         restored.map_err(|err| segment_io(&err))?;
@@ -187,6 +188,7 @@ impl SealedSegment {
         partition_id: u64,
         position: LogPosition,
         before: u64,
+        check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<Option<LogPoint>, LogError> {
         for extent in self.index.extents().iter().rev() {
             if extent.byte_offset >= before
@@ -200,6 +202,7 @@ impl SealedSegment {
             let mut source = extent_source(&self.file, extent.byte_offset, byte_len)?;
             let mut point = None;
             visit_extent_records(&mut source, extent, byte_len, &mut |_, record| {
+                check()?;
                 if let SegmentRecord::Entry(entry) = record
                     && entry.entry.position == position
                 {

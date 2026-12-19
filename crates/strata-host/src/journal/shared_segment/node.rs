@@ -2,8 +2,9 @@
 
 mod layout;
 mod reclaim;
+mod trim_scan;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, Metadata};
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -22,12 +23,13 @@ use super::identity::{PartitionIdentity, has_partition_binding, has_published_bi
 use super::promises::{PromiseDirectory, PromiseStore};
 use super::provision::Ancestry;
 use super::rotation::seal_locked;
-use super::trim::plan_oldest;
-use super::{ActiveSegment, SealedSegment, SegmentRecord, segment_path};
+use super::{ActiveSegment, SealedSegment, SegmentRecord, segment_io, segment_path};
 use crate::journal::segment_io::sync_dir;
 
 use layout::{recover_layout, successor};
+pub(super) use reclaim::PreparedTrim;
 use reclaim::remove_retired_segment;
+pub(super) use trim_scan::TrimSnapshot;
 
 /// Owns the shared journal directory and orders durable batches across partitions.
 ///
@@ -35,10 +37,11 @@ use reclaim::remove_retired_segment;
 /// stays held across append, rotation, and successor creation.
 pub struct NodeJournal {
     journal: Arc<LockedDirectory>,
-    sealed: Vec<NonZeroU64>,
+    sealed: VecDeque<SealedVersion>,
     active: Option<CurrentSegment>,
     bases: BaseStore,
     promises: PromiseStore,
+    promise_revision: u64,
     max_record_bytes: u64,
 }
 
@@ -57,6 +60,7 @@ impl JournalTrimPlan {
     }
 
     /// Associates 1 to 256 verified opaque bytes with the exact nonzero partition point.
+    /// Reclamation requires preserving context already carried from an older cut.
     pub fn set_replay_context(
         &mut self,
         partition: u64,
@@ -70,6 +74,37 @@ impl JournalTrimPlan {
 struct CurrentSegment {
     sequence: NonZeroU64,
     segment: ActiveSegment,
+}
+
+#[derive(Clone)]
+struct SealedVersion {
+    sequence: NonZeroU64,
+    version: Metadata,
+}
+
+impl SealedVersion {
+    fn open(&self, directory: &Path) -> Result<SealedSegment, LogError> {
+        let segment = SealedSegment::open(directory, self.sequence)?;
+        let opened = segment.file.metadata().map_err(|err| segment_io(&err))?;
+        self.verify(&opened)?;
+        Ok(segment)
+    }
+
+    fn verify_path(&self, directory: &Path) -> Result<(), LogError> {
+        let current = fs::symlink_metadata(segment_path(directory, self.sequence))
+            .map_err(|err| segment_io(&err))?;
+        self.verify(&current)
+    }
+
+    fn verify(&self, current: &Metadata) -> Result<(), LogError> {
+        if !same_file_version(&self.version, current) {
+            return Err(LogError::Corrupt(format!(
+                "sealed segment changed since confirmation: sequence {}",
+                self.sequence
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl NodeJournal {
@@ -126,6 +161,7 @@ impl NodeJournal {
             active: Some(CurrentSegment { sequence, segment }),
             bases,
             promises,
+            promise_revision: 0,
             max_record_bytes,
         };
         if let Some(cut) = cut {
@@ -180,22 +216,54 @@ impl NodeJournal {
     pub fn visit_partition(
         &mut self,
         partition_id: u64,
+        visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.scan_partition(partition_id, visit)
+    }
+
+    pub(super) fn verify_orphaned_history(&mut self, partition_id: u64) -> Result<(), LogError> {
+        // The first promise follows a synced reset. This scan checks physical
+        // integrity of the discarded records without replaying them into state.
+        self.scan_partition(partition_id, |_| Ok(()))
+    }
+
+    fn scan_partition(
+        &mut self,
+        partition_id: u64,
         mut visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         self.current()?.segment.check_writable()?;
         self.journal.verify_path()?;
-        for &sequence in &self.sealed {
-            let mut segment = SealedSegment::open(self.journal.path(), sequence)?;
-            segment.visit_partition(partition_id, &mut visit)?;
-        }
+        self.scan_sealed_partition(partition_id, &mut visit)?;
         let current = self.active.as_mut().ok_or_else(reopen_required)?;
+        current.segment.confirmed_version()?;
         current.segment.visit_records(|record| {
             if record.partition_id() == partition_id {
                 visit(record)?;
             }
             Ok(())
         })?;
+        current.segment.confirmed_version()?;
         self.journal.verify_path()
+    }
+
+    fn scan_sealed_partition(
+        &mut self,
+        partition_id: u64,
+        mut visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        let directory = self.journal.path();
+        for sealed in &self.sealed {
+            let mut segment = confirm_sealed_scan(&mut self.active, sealed.open(directory))?;
+            // Extent or replay errors can be local to this partition. A
+            // changed sealed file or an invalid shared index affects the node.
+            let scanned = segment.visit_partition(partition_id, &mut visit);
+            if !matches!(scanned, Err(LogError::Io(_))) {
+                confirm_sealed_scan(&mut self.active, sealed.verify_path(directory))?;
+            }
+            scanned?;
+        }
+        Ok(())
     }
 
     /// Loads this partition's durable promise and witness point.
@@ -276,53 +344,10 @@ impl NodeJournal {
         &self,
         frontiers: &BTreeMap<u64, LogPoint>,
     ) -> Result<Option<JournalTrimPlan>, LogError> {
-        self.check_writable()?;
-        let Some(&sequence) = self.sealed.first() else {
+        let Some(snapshot) = self.trim_snapshot(usize::MAX)? else {
             return Ok(None);
         };
-        self.journal.verify_path()?;
-        let segment = SealedSegment::open(self.journal.path(), sequence)?;
-        let before = segment
-            .file
-            .metadata()
-            .map_err(|error| super::segment_io(&error))?;
-        let plan = plan_oldest(
-            sequence,
-            &segment,
-            frontiers,
-            self.trimmed_bases()?,
-            |partition| self.load_replica_meta(partition),
-            |visit| self.visit_trim_records(1, visit),
-        )?;
-        self.journal.verify_path()?;
-        self.check_trim_segment(sequence, &before)?;
-        Ok(plan.map(|bases| JournalTrimPlan {
-            journal: Arc::downgrade(&self.journal),
-            segment: before,
-            bases,
-        }))
-    }
-
-    fn check_trim_segment(&self, sequence: NonZeroU64, before: &Metadata) -> Result<(), LogError> {
-        let after = fs::symlink_metadata(segment_path(self.journal.path(), sequence))
-            .map_err(|error| super::segment_io(&error))?;
-        if !same_file_version(before, &after) {
-            return Err(LogError::Corrupt(
-                "sealed segment changed during trim planning".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn visit_trim_records(
-        &self,
-        skip_sealed: usize,
-        visit: &mut (impl FnMut(SegmentRecord) -> Result<(), LogError> + ?Sized),
-    ) -> Result<(), LogError> {
-        for &sequence in self.sealed.iter().skip(skip_sealed) {
-            SealedSegment::open(self.journal.path(), sequence)?.visit_records(&mut *visit)?;
-        }
-        self.current()?.segment.visit_records_read_only(visit)
+        snapshot.plan(frontiers, &|| Ok(()))
     }
 
     /// Atomically records the partition bases for a sealed prefix.
@@ -338,9 +363,13 @@ impl NodeJournal {
         let sequence = table.sealed_through();
         let first_sealed = self
             .sealed
-            .first()
-            .copied()
-            .filter(|_| self.sealed.binary_search(&sequence).is_ok())
+            .front()
+            .filter(|_| {
+                self.sealed
+                    .binary_search_by_key(&sequence, |sealed| sealed.sequence)
+                    .is_ok()
+            })
+            .map(|sealed| sealed.sequence)
             .ok_or(SaveBasesError::UnsealedBoundary { sequence })?;
         self.bases.save(
             &self.journal,
@@ -361,7 +390,9 @@ impl NodeJournal {
         metadata: &ReplicaMeta,
     ) -> Result<(), LogError> {
         self.current()?.segment.check_writable()?;
-        self.promises.save(&self.journal, partition_id, metadata)
+        self.promises.save(&self.journal, partition_id, metadata)?;
+        self.promise_revision = self.promise_revision.wrapping_add(1);
+        Ok(())
     }
 
     fn current(&self) -> Result<&CurrentSegment, LogError> {
@@ -374,32 +405,48 @@ impl NodeJournal {
         self.current()?.segment.check_writable()
     }
 
+    pub(super) fn fault(&mut self) {
+        self.active = None;
+    }
+
     fn rotate(&mut self) -> Result<(), LogError> {
         let sequence = self.current()?.sequence;
         let next = successor(sequence)?;
         // Keep the directory lock but make all operations fail closed if any
         // later step is uncertain. Reopen reconciles the on-disk sequence.
-        drop(self.active.take());
-        seal_locked(
+        let current = self.active.take().ok_or_else(reopen_required)?;
+        let version = seal_locked(
             &self.journal,
             &mut self.bases,
             sequence,
             self.max_record_bytes,
+            Some(current.segment.confirmed_version()?),
             sync_dir,
         )?;
+        drop(current);
         let segment = ActiveSegment::open_locked(
             Arc::clone(&self.journal),
             &mut self.bases,
             next,
             self.max_record_bytes,
         )?;
-        self.sealed.push(sequence);
+        self.sealed.push_back(SealedVersion { sequence, version });
         self.active = Some(CurrentSegment {
             sequence: next,
             segment,
         });
         Ok(())
     }
+}
+
+fn confirm_sealed_scan<T>(
+    active: &mut Option<CurrentSegment>,
+    result: Result<T, LogError>,
+) -> Result<T, LogError> {
+    if matches!(result, Err(LogError::Corrupt(_))) {
+        *active = None;
+    }
+    result
 }
 
 fn open_required_promises(
@@ -413,16 +460,29 @@ fn open_required_promises(
     }
     let promises = PromiseStore::open(journal, PromiseDirectory::RequireExisting)?;
     if let Some(covered) = trimmed {
-        for (&partition_id, base) in covered.table.partitions() {
-            let promise = promises.load(journal, partition_id)?;
-            if promise.is_none_or(|promise| promise.promised_epoch < base.point.epoch) {
-                return Err(LogError::Corrupt(format!(
-                    "missing or older replica promise for trimmed partition {partition_id}"
-                )));
-            }
-        }
+        validate_trim_promises(journal, &promises, &covered.table, &|| Ok(()))?;
     }
     Ok(Some(promises))
+}
+
+fn validate_trim_promises(
+    journal: &LockedDirectory,
+    promises: &PromiseStore,
+    table: &JournalBases,
+    check: &dyn Fn() -> Result<(), LogError>,
+) -> Result<(), LogError> {
+    for (&partition_id, base) in table.partitions() {
+        check()?;
+        if promises
+            .load(journal, partition_id)?
+            .is_none_or(|promise| promise.promised_epoch < base.point.epoch)
+        {
+            return Err(LogError::Corrupt(format!(
+                "missing or older replica promise for trimmed partition {partition_id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn reopen_required() -> LogError {

@@ -13,6 +13,7 @@ use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use strata_substrate::LogError;
 #[cfg(all(test, target_os = "linux"))]
@@ -174,7 +175,7 @@ fn validate_trimmed_layout(sealed: &[NonZeroU64], boundary: NonZeroU64) -> Resul
 pub(super) struct BaseStore {
     path: PathBuf,
     published: Option<Published>,
-    faulted: bool,
+    faulted: AtomicBool,
 }
 
 struct Published {
@@ -200,16 +201,16 @@ impl BaseStore {
         let store = Self {
             path,
             published,
-            faulted: false,
+            faulted: AtomicBool::new(false),
         };
         store.load(journal)?;
         Ok(store)
     }
 
     pub(super) fn check_healthy(&self) -> Result<(), LogError> {
-        if self.faulted {
+        if self.faulted.load(Ordering::Relaxed) {
             return Err(LogError::Io(
-                "reopen node journal after an uncertain bases update".into(),
+                "reopen node journal after losing its confirmed base table".into(),
             ));
         }
         Ok(())
@@ -221,6 +222,14 @@ impl BaseStore {
     ) -> Result<Option<&CoveredBases>, LogError> {
         self.check_healthy()?;
         journal.verify_path()?;
+        self.load_confirmed().inspect_err(|error| {
+            if matches!(error, LogError::Corrupt(_)) {
+                self.faulted.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    fn load_confirmed(&self) -> Result<Option<&CoveredBases>, LogError> {
         let current = file_version(&self.path)?;
         match (&self.published, &current) {
             (Some(published), Some(current)) if same_file_version(&published.version, current) => {
@@ -337,10 +346,10 @@ impl BaseStore {
             require_next_table(previous, &bases)?;
         }
         let bytes = codec::encode(&bases);
-        self.faulted = true;
+        *self.faulted.get_mut() = true;
         let version = publish(journal, &self.path, &bytes)?;
         self.published = Some(Published { version, bases });
-        self.faulted = false;
+        *self.faulted.get_mut() = false;
         Ok(())
     }
 }

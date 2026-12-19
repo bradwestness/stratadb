@@ -128,6 +128,29 @@ fn corruption_inside_the_confirmed_prefix_is_preserved_without_truncation() {
 }
 
 #[test]
+fn scanning_faults_on_physical_corruption_but_keeps_visitor_errors_local() {
+    let dir = TempDir::new().unwrap();
+    let mut active = open(&dir);
+    active.append(&[barrier(0)]).unwrap();
+    assert!(matches!(
+        active.visit_records(|_| Err(LogError::Corrupt("partition replay error".into()))),
+        Err(LogError::Corrupt(reason)) if reason == "partition replay error"
+    ));
+    active.check_writable().unwrap();
+
+    // Simulate damage after the control scan has verified the boundary.
+    active.confirmed_version().unwrap();
+    let mut damaged = fs::read(path(&dir)).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(path(&dir), damaged).unwrap();
+    assert!(matches!(
+        active.visit_records(|_| Ok(())),
+        Err(LogError::Corrupt(_))
+    ));
+    assert!(matches!(active.check_writable(), Err(LogError::Io(_))));
+}
+
+#[test]
 fn a_confirmed_control_with_invalid_contents_is_never_truncated() {
     let dir = TempDir::new().unwrap();
     open(&dir).append(&[reset(0)]).unwrap();

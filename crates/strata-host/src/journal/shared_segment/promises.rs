@@ -16,7 +16,7 @@ use crate::journal::segment_io::write_temp;
 
 #[cfg(target_os = "linux")]
 use super::directory::descriptor_path;
-use super::directory::{LockedDirectory, same_file_version, same_inode};
+use super::directory::{LockedDirectory, PinnedDirectory, same_file_version, same_inode};
 use super::open_segment_file;
 use super::record::read_exact;
 use super::staging::Staging;
@@ -27,7 +27,6 @@ const CHECKSUM_OFFSET: usize = 40;
 const FILE_BYTES: usize = 44;
 
 pub(super) struct PromiseStore {
-    original: PathBuf,
     directory: File,
     anchored: PathBuf,
     faulted: bool,
@@ -68,7 +67,6 @@ impl PromiseStore {
             Err(error) => return Err(promise_io(&error.into())),
         };
         let store = Self {
-            original,
             anchored: descriptor_path(&directory),
             directory,
             faulted: false,
@@ -79,7 +77,7 @@ impl PromiseStore {
             .sync_all()
             .map_err(|error| promise_io(&error))?;
         sync_dir(journal.path())?;
-        store.verify_directory(journal)?;
+        store.verify_directory(journal.pinned())?;
         Ok(store)
     }
 
@@ -89,6 +87,24 @@ impl PromiseStore {
         _policy: PromiseDirectory,
     ) -> Result<Self, LogError> {
         Err(super::directory::unsupported())
+    }
+
+    pub(super) fn try_clone(&self) -> Result<Self, LogError> {
+        let directory = self
+            .directory
+            .try_clone()
+            .map_err(|error| promise_io(&error))?;
+        // The existing descriptor path belongs to the original File, so pin
+        // this reader to its own descriptor.
+        #[cfg(target_os = "linux")]
+        let anchored = descriptor_path(&directory);
+        #[cfg(not(target_os = "linux"))]
+        let anchored = self.anchored.clone();
+        Ok(Self {
+            directory,
+            anchored,
+            faulted: self.faulted,
+        })
     }
 
     pub(super) fn check_healthy(&self) -> Result<(), LogError> {
@@ -103,6 +119,14 @@ impl PromiseStore {
     pub(super) fn load(
         &self,
         journal: &LockedDirectory,
+        partition_id: u64,
+    ) -> Result<Option<ReplicaMeta>, LogError> {
+        self.load_from(journal.pinned(), partition_id)
+    }
+
+    pub(super) fn load_from(
+        &self,
+        journal: &PinnedDirectory,
         partition_id: u64,
     ) -> Result<Option<ReplicaMeta>, LogError> {
         self.check_healthy()?;
@@ -162,18 +186,19 @@ impl PromiseStore {
                     .map_err(|error| promise_io(&error))
             },
         )?;
-        self.verify_directory(journal)?;
+        self.verify_directory(journal.pinned())?;
         staging.replace(journal, &file, &self.path(partition_id))?;
-        self.verify_directory(journal)
+        self.verify_directory(journal.pinned())
     }
 
-    fn verify_directory(&self, journal: &LockedDirectory) -> Result<(), LogError> {
+    fn verify_directory(&self, journal: &PinnedDirectory) -> Result<(), LogError> {
         journal.verify_path()?;
         let pinned = self
             .directory
             .metadata()
             .map_err(|error| promise_io(&error))?;
-        let current = fs::symlink_metadata(&self.original).map_err(|error| promise_io(&error))?;
+        let current = fs::symlink_metadata(journal.path().join(DIRECTORY))
+            .map_err(|error| promise_io(&error))?;
         if !current.is_dir() || !same_inode(&pinned, &current) {
             return Err(LogError::Corrupt(
                 "replica promise directory was replaced".into(),

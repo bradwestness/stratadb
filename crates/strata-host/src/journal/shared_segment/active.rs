@@ -1,11 +1,14 @@
 //! Durable append and torn-tail recovery for the current shared journal segment.
 
+mod scan;
+
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use strata_substrate::LogError;
@@ -31,7 +34,7 @@ pub struct ActiveSegment {
     boundary: ConfirmedEnd,
     contents: ActiveContents,
     limit: u64,
-    faulted: bool,
+    faulted: AtomicBool,
 }
 
 struct ActiveContents {
@@ -119,7 +122,7 @@ impl ActiveSegment {
             boundary,
             contents,
             limit,
-            faulted: false,
+            faulted: AtomicBool::new(false),
         })
     }
 
@@ -152,9 +155,9 @@ impl ActiveSegment {
     }
 
     pub(super) fn check_writable(&self) -> Result<(), LogError> {
-        if self.faulted {
+        if self.faulted.load(Ordering::Relaxed) {
             return Err(LogError::Io(
-                "reopen active journal after an uncertain append".into(),
+                "reopen active journal after losing its confirmed prefix".into(),
             ));
         }
         Ok(())
@@ -192,7 +195,7 @@ impl ActiveSegment {
         }
         verify_version(&self.path, &contents.synced)?;
         self.journal.verify_path()?;
-        self.faulted = true;
+        *self.faulted.get_mut() = true;
         contents
             .file
             .seek(SeekFrom::Start(start))
@@ -206,30 +209,8 @@ impl ActiveSegment {
         verify_version(&self.path, &synced)?;
         contents.synced = synced;
         contents.runs = batch.runs;
-        self.faulted = false;
+        *self.faulted.get_mut() = false;
         Ok(())
-    }
-
-    /// Visits confirmed active records in physical order.
-    /// Publish replayed state only after the visit succeeds.
-    pub fn visit_records(
-        &mut self,
-        visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
-    ) -> Result<(), LogError> {
-        visit_prefix(&mut self.contents.file, self.contents.synced.len(), visit)
-    }
-
-    pub(super) fn visit_records_read_only(
-        &self,
-        visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
-    ) -> Result<(), LogError> {
-        let synced = &self.contents.synced;
-        let mut file = open_segment(&self.path, false)?;
-        if !same_file_version(synced, &file.metadata().map_err(|err| active_io(&err))?) {
-            return Err(segment_changed());
-        }
-        visit_prefix(&mut file, synced.len(), visit)?;
-        verify_version(&self.path, synced)
     }
 }
 
@@ -479,11 +460,12 @@ fn verify_length(path: &Path, metadata: &Metadata, len: u64) -> Result<(), LogEr
 }
 
 fn verify_version(path: &Path, expected: &Metadata) -> Result<(), LogError> {
-    let actual = fs::symlink_metadata(path).map_err(|err| active_io(&err))?;
-    if !same_file_version(expected, &actual) {
-        return Err(segment_changed());
+    match fs::symlink_metadata(path) {
+        Ok(actual) if same_file_version(expected, &actual) => Ok(()),
+        Ok(_) => Err(segment_changed()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(segment_changed()),
+        Err(error) => Err(active_io(&error)),
     }
-    Ok(())
 }
 
 fn segment_changed() -> LogError {
