@@ -18,7 +18,7 @@ use super::header::{SEGMENT_HEADER_LEN, SegmentHeader};
 use super::replay::ValidatedSegment;
 use super::state::JournalState;
 
-const DIR_LOCK_FILE: &str = ".journal.lock";
+pub(super) const DIR_LOCK_FILE: &str = ".journal.lock";
 pub(crate) const SHARED_SEGMENT_MAGIC: [u8; 8] = *b"STNJSEG1";
 
 /// Distinguishes failures occurring before `fs::rename` (safe to ignore/retry on the old active
@@ -56,8 +56,13 @@ pub(crate) fn acquire_dir_lock(dir: &Path) -> Result<File, LogError> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| LogError::Io(format!("open journal lock {}: {e}", lock_path.display())))?;
+    try_lock_directory(&file, dir)?;
+    Ok(file)
+}
+
+pub(super) fn try_lock_directory(file: &File, dir: &Path) -> Result<(), LogError> {
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(LogError::Io(format!(
             "journal directory {} is already locked by another instance",
             dir.display()

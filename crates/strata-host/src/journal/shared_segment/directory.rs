@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use strata_substrate::LogError;
 
 #[cfg(target_os = "linux")]
-use crate::journal::segment_io::acquire_dir_lock;
+use crate::journal::segment_io::{DIR_LOCK_FILE, try_lock_directory};
 use crate::journal::segment_names::parse_segment_id;
 
 use super::header::read_header;
@@ -39,7 +39,7 @@ impl LockedDirectory {
             .map_err(|err| journal_io(path, &err.into()))?,
         );
         let anchored = descriptor_path(&directory);
-        let lock = acquire_dir_lock(&anchored)?;
+        let lock = open_lock(&directory, &anchored, path)?;
         let journal = Self {
             original: path.to_owned(),
             anchored,
@@ -57,6 +57,10 @@ impl LockedDirectory {
 
     pub(super) fn path(&self) -> &Path {
         &self.anchored
+    }
+
+    pub(super) fn original_path(&self) -> &Path {
+        &self.original
     }
 
     pub(super) fn pin(&self) -> Result<File, LogError> {
@@ -154,6 +158,51 @@ impl LockedDirectory {
     pub(super) fn link_name(&self, _file: &File, _name: &str) -> Result<(), LogError> {
         Err(unsupported())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn open_lock(directory: &File, anchored: &Path, original: &Path) -> Result<File, LogError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    let named = anchored.join(DIR_LOCK_FILE);
+    let configured = original.join(DIR_LOCK_FILE);
+    let inspect = || match fs::symlink_metadata(&named) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => Err(invalid_lock(&configured)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(journal_io(&configured, &err)),
+    };
+
+    // Avoid opening malformed entries such as devices. The open flags and inode
+    // check also cover a name that changes during acquisition.
+    inspect()?;
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(directory, DIR_LOCK_FILE, flags, Mode::from_raw_mode(0o666)) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::LOOP | Errno::ISDIR) => return Err(invalid_lock(&configured)),
+        Err(err) => return Err(journal_io(&configured, &err.into())),
+    };
+    let locked = file
+        .metadata()
+        .map_err(|err| journal_io(&configured, &err))?;
+    if !locked.is_file() {
+        return Err(invalid_lock(&configured));
+    }
+    try_lock_directory(&file, original)?;
+    if !inspect()?.is_some_and(|current| same_inode(&locked, &current)) {
+        return Err(invalid_lock(&configured));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn invalid_lock(path: &Path) -> LogError {
+    LogError::Corrupt(format!(
+        "shared journal lock must name its regular file at {}",
+        path.display()
+    ))
 }
 
 #[cfg(target_os = "linux")]

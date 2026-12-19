@@ -19,6 +19,14 @@ StrataDB is designed for **RPO 0** across every single-node, single-zone, and de
 
 ---
 
+### Shared Journal for Full-Profile Nodes
+
+Set `substrate.log.adapter = "shared-local-file"` for local storage or `"shared-volume-file"` for a persistent volume. The same choices are available through `--log-adapter` when supplying `--log-dir`. A path override from `--log-dir` or `STRATA_LOG_DIR` keeps the configured adapter unless `--log-adapter` is supplied. A path override with no adapter configured defaults to `local-file`.
+
+Use a dedicated journal directory on Linux with procfs and a filesystem that supports durable directory sync, hard links, and the [shared journal crash guarantees](../specs/formats.md#active-segment-confirmed-end). Startup locks the journal directory before syncing its ancestry, including the directories needed to resolve any symlinks. It verifies that those paths still lead to the locked journal before publishing a binding or starting the writer. Keep the configured path and its aliases stable while the journal is open. Leave `.journal.lock` in place while any process has the journal open. The lock entry must be a regular file.
+
+The shared adapter binds the configured partition name to its numeric journal slot on first use. Reuse that name on restart. Restore the journal directory as a unit, including its bindings, segments, confirmed-end marker and `promises` directory with its per-slot files. Startup rejects a bound journal with missing segments or a missing promise directory, and rejects confirmed partition history beyond first-promise bootstrap if its promise file is missing. Existing `local-file` and `volume-file` directories use the formatted journal backend. To adopt a shared adapter, provision a fresh journal directory for a replica that can catch up from its peers or from the configured protected archive.
+
 ## 2. Graduated Backpressure
 
 StrataDB applies smooth, per-partition graduated admission control (`RESOURCE_EXHAUSTED` with `RetryAfter(delay_ms, signal)`) instead of allowing unbounded memory or disk growth:

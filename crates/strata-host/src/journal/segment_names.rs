@@ -16,6 +16,17 @@ pub(super) fn parse_active_sequence(name: &str) -> Option<u64> {
     id.parse().ok()
 }
 
+pub(super) fn is_partition_binding_name(name: &str) -> bool {
+    name.strip_prefix("partition-")
+        .and_then(|slot| slot.strip_suffix(".id"))
+        .is_some_and(|slot| slot.len() == 20 && slot.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(feature = "shared-journal")]
+pub(super) fn partition_binding_name(partition_id: u64) -> String {
+    format!("partition-{partition_id:020}.id")
+}
+
 #[cfg(feature = "shared-journal")]
 pub(super) fn active_name(sequence: NonZeroU64) -> String {
     format!("seg-{sequence:012}.open")

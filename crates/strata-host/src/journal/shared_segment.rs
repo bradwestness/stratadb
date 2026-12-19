@@ -5,9 +5,11 @@ mod active_scan;
 mod confirmed_end;
 mod directory;
 mod header;
+mod identity;
 mod node;
 mod partition;
 mod promises;
+mod provision;
 mod record;
 mod rotation;
 mod staging;
@@ -79,7 +81,7 @@ impl SealedSegment {
         let journal = LockedDirectory::open(dir)?;
         journal.require_shared_segments()?;
         rotation::require_sealed_recovery(&journal, sequence)?;
-        Staging::open(journal.path())?.reconcile()?;
+        Staging::open(journal.path())?.reconcile(&journal)?;
         let segment = Self::recover_locked(&journal, sequence, sync)?;
         journal.require_shared_segments()?;
         Ok(segment)

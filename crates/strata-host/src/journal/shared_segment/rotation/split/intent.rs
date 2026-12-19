@@ -78,7 +78,7 @@ impl Intent {
 
     pub(super) fn publish(self, journal: &LockedDirectory) -> Result<(), LogError> {
         let staging = Staging::open(journal.path())?;
-        staging.reconcile()?;
+        staging.reconcile(journal)?;
         let (source, destination) = self
             .next
             .map_or((0, 0), |next| (next.source.get(), next.destination.get()));

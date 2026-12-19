@@ -1,10 +1,11 @@
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use strata_substrate::StoreError;
+
+use crate::directory_ancestry::resolve;
 
 pub(super) struct StoreDirectories {
     pub(super) root: PathBuf,
@@ -42,58 +43,4 @@ fn create_and_resolve(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), StoreError
         .map_err(|e| {
             StoreError::Unavailable(format!("init store directory {}: {e}", path.display()))
         })
-}
-
-/// Collects physical directories needed to reach a path, including parents of symlinks.
-fn resolve(root: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
-    struct Resolution {
-        current: PathBuf,
-        dirs: Vec<PathBuf>,
-        seen: BTreeSet<PathBuf>,
-        remaining_links: usize,
-    }
-
-    impl Resolution {
-        fn walk(&mut self, path: &Path) -> io::Result<()> {
-            for component in path.components() {
-                match component {
-                    Component::RootDir => self.current = PathBuf::from("/"),
-                    Component::ParentDir => {
-                        self.current.pop();
-                    }
-                    Component::Normal(name) => self.enter(name)?,
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-
-        fn enter(&mut self, name: &std::ffi::OsStr) -> io::Result<()> {
-            let next = self.current.join(name);
-            let file_type = fs::symlink_metadata(&next)?.file_type();
-            if file_type.is_symlink() {
-                self.remaining_links = self.remaining_links.checked_sub(1).ok_or_else(|| {
-                    io::Error::other("too many symlinks in filesystem store path")
-                })?;
-                return self.walk(&fs::read_link(next)?);
-            }
-            if !file_type.is_dir() {
-                return Err(io::Error::from(io::ErrorKind::NotADirectory));
-            }
-            if self.seen.insert(next.clone()) {
-                self.dirs.push(next.clone());
-            }
-            self.current = next;
-            Ok(())
-        }
-    }
-
-    let mut resolution = Resolution {
-        current: PathBuf::from("/"),
-        dirs: vec![PathBuf::from("/")],
-        seen: BTreeSet::new(),
-        remaining_links: 40,
-    };
-    resolution.walk(root)?;
-    Ok((resolution.current, resolution.dirs))
 }

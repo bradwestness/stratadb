@@ -5,6 +5,8 @@
 //! and `strata-sim` never link it.
 
 pub mod clock;
+#[cfg(unix)]
+mod directory_ancestry;
 pub mod filesystem;
 pub mod journal;
 #[cfg(feature = "grpc")]

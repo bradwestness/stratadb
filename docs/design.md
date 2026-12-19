@@ -48,7 +48,7 @@ Core architecture and protocol specification for StrataDB — a cloud-agnostic, 
 
 - **L1 (Memory):** Group-commit buffer, pending view (uncommitted in-flight mutations), active memtable, immutable flushing memtables, and hot block cache.
 - **L2 (Durable Log):**
-  - In `full` profile: node-wide `FormattedJournal` on local NVMe (`local-file`) or persistent block volumes (`volume-file`) replicated across zones.
+  - In `full` profile: `NodeJournal` on local NVMe (`shared-local-file`) or persistent block volumes (`shared-volume-file`), with replicas across zones. Existing per-partition `FormattedJournal` deployments use `local-file` or `volume-file`.
   - In `object` and `memory-object` profiles: the same unified node-wide segment uploader writing create-only `STSG` segments on a configurable idle-silent flush tick (default `100 ms`, tunable `25 ms`–`1000 ms`) to object storage (AWS S3 / S3 Express One Zone, Azure Blob, GCS, Cloudflare R2, or S3-compatible).
 - **L3 (Cold Base Store & Archive):** Immutable archived log segments, catalogs, LSM SST files (zstd-compressed blocks with Bloom filters and earliest-expiry stats), and versioned manifests with a conditional `current` pointer.
 

@@ -79,7 +79,7 @@ impl PendingSealedSegment {
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         verify_path_identity(&self.synced_file, path)?;
-        self.staging.reconcile()?;
+        self.staging.reconcile(journal)?;
         // Unlinking staging changes the file's metadata. Retain the version checked
         // after cleanup so a later write cannot be mistaken for the version we synced.
         let verified = self.verify_contents(path)?;
@@ -217,7 +217,7 @@ pub(super) fn write_locked(
     let path = segment_path(journal.path(), sequence);
     journal.require_shared_segments()?;
     let staging = Staging::open(journal.path())?;
-    staging.reconcile()?;
+    staging.reconcile(journal)?;
     require_absent(&path)?;
     check_source()?;
     let (synced_file, (len, digest)) = write_temp(
@@ -230,7 +230,7 @@ pub(super) fn write_locked(
         },
     )?;
     if let Err(error) = preflight_link(journal, &synced_file, &staging, &path, check_source) {
-        staging.reconcile()?;
+        staging.reconcile(journal)?;
         return Err(error.into());
     }
     let publication = PendingSealedSegment {

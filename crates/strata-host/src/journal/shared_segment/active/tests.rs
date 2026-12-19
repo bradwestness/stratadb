@@ -363,7 +363,7 @@ fn legacy_recovery_rejects_an_active_file_or_a_marker_only_directory() {
     let before = fs::read(path(&dir)).unwrap();
     assert!(matches!(
         FormattedJournal::open(dir.path(), JournalConfig::default()),
-        Err(LogError::Corrupt(message)) if message.contains("shared active journal artifact")
+        Err(LogError::Corrupt(message)) if message.contains("shared journal artifact")
     ));
     assert_eq!(fs::read(path(&dir)).unwrap(), before);
     assert!(!segment_path(dir.path(), SEQUENCE).exists());
@@ -373,7 +373,7 @@ fn legacy_recovery_rejects_an_active_file_or_a_marker_only_directory() {
     fs::remove_file(path(&interrupted)).unwrap();
     assert!(matches!(
         FormattedJournal::open(interrupted.path(), JournalConfig::default()),
-        Err(LogError::Corrupt(message)) if message.contains("shared active journal artifact")
+        Err(LogError::Corrupt(message)) if message.contains("shared journal artifact")
     ));
     assert!(!segment_path(interrupted.path(), SEQUENCE).exists());
 }

@@ -97,7 +97,7 @@ impl ActiveSegment {
         require_current_sequence(&journal, sequence)?;
         let path = journal.path().join(active_name(sequence));
         let staging = Staging::open(journal.path())?;
-        staging.reconcile()?;
+        staging.reconcile(&journal)?;
         let boundary = ConfirmedEnd::new(journal.path(), sequence);
         let contents = open_active_file(&journal, &staging, &path, sequence, &boundary, limit)?;
         Ok(Self {
@@ -370,7 +370,7 @@ fn create(
         linked?;
         return Err(segment_changed());
     }
-    staging.reconcile()?;
+    staging.reconcile(journal)?;
     let synced = file.metadata().map_err(|err| active_io(&err))?;
     sync_dir(journal.path())?;
     verify_length(path, &synced, HEADER_BYTES as u64)?;

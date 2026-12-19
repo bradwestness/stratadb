@@ -1,6 +1,6 @@
 //! Rebuilds a partition view from verified records after its most recent reset.
 
-use strata_substrate::LogError;
+use strata_substrate::{LogError, LogPoint};
 
 use crate::journal::codec::JournalOp;
 use crate::journal::shared_format::ControlKind;
@@ -22,8 +22,25 @@ pub(super) fn recover(
         replay_confirmed(&mut state, |visit| {
             journal.visit_partition(partition_id, visit)
         })?;
+    } else if journal.has_partition_binding(partition_id)? {
+        journal.visit_partition(partition_id, |record| {
+            require_bootstrap_reset(partition_id, &record)
+        })?;
     }
     Ok(state)
+}
+
+fn require_bootstrap_reset(partition_id: u64, record: &SegmentRecord) -> Result<(), LogError> {
+    // First-promise publication can be interrupted after appending an empty
+    // reset. No other records can be confirmed until the promise is durable.
+    if matches!(record, SegmentRecord::Control(control)
+        if control.kind == ControlKind::Reset && control.point == LogPoint::default())
+    {
+        return Ok(());
+    }
+    Err(LogError::Corrupt(format!(
+        "missing replica promise for bound shared journal partition {partition_id} with confirmed history"
+    )))
 }
 
 type ReplayVisitor<'a> = dyn FnMut(SegmentRecord) -> Result<(), LogError> + 'a;
@@ -160,6 +177,41 @@ mod tests {
                 LogPosition(if has_suffix { 7 } else { 6 })
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bound_partition_retries_after_confirming_the_first_promise_reset() {
+        use strata_substrate::{LogDevice, ReplicaMeta};
+        use tempfile::TempDir;
+
+        use crate::journal::JournalConfig;
+        use crate::journal::shared_segment::PartitionJournal;
+
+        let dir = TempDir::new().unwrap();
+        let config = JournalConfig::default();
+        drop(PartitionJournal::open_bound(dir.path(), config, 7, "p7").unwrap());
+        let mut journal = NodeJournal::open(dir.path(), config.max_segment_bytes).unwrap();
+        journal
+            .append(&[control(
+                ControlKind::Reset,
+                7,
+                Epoch(4),
+                LogPoint::default(),
+            )])
+            .unwrap();
+        drop(journal);
+
+        let partition = PartitionJournal::open_bound(dir.path(), config, 7, "p7").unwrap();
+        assert_eq!(partition.load_meta().await.unwrap(), None);
+        let promise = ReplicaMeta {
+            promised_epoch: Epoch(5),
+            ..ReplicaMeta::default()
+        };
+        partition.save_meta(&promise).await.unwrap();
+        drop(partition);
+        let partition = PartitionJournal::open_bound(dir.path(), config, 7, "p7").unwrap();
+        assert_eq!(partition.load_meta().await.unwrap(), Some(promise));
     }
 
     #[cfg(target_os = "linux")]

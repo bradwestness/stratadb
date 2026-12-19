@@ -8,7 +8,10 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use strata_cloud::{CloudObjectStore, CloudStoreConfig};
-use strata_host::{FilesystemObjectStore, FormattedJournal};
+use strata_host::{
+    FilesystemObjectStore, FormattedJournal, JournalConfig, JournalDurability, PartitionJournal,
+};
+use strata_node::archive::ArchivePartition;
 use strata_node::coord::RetentionClass;
 use strata_node::{NodeConfig, TierProfile};
 use strata_substrate::Redundancy;
@@ -47,11 +50,13 @@ impl From<CliTierProfile> for TierProfile {
     }
 }
 
-/// CLI-selectable local log-device adapter (`local-file` or `volume-file`).
+/// CLI-selectable legacy or shared journal adapter.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum CliLogAdapter {
     LocalFile,
     VolumeFile,
+    SharedLocalFile,
+    SharedVolumeFile,
 }
 
 impl From<CliLogAdapter> for LogAdapterKind {
@@ -59,6 +64,8 @@ impl From<CliLogAdapter> for LogAdapterKind {
         match value {
             CliLogAdapter::LocalFile => Self::LocalFile,
             CliLogAdapter::VolumeFile => Self::VolumeFile,
+            CliLogAdapter::SharedLocalFile => Self::SharedLocalFile,
+            CliLogAdapter::SharedVolumeFile => Self::SharedVolumeFile,
         }
     }
 }
@@ -199,13 +206,20 @@ pub struct LogDeviceConfig {
 pub enum LogAdapterKind {
     LocalFile,
     VolumeFile,
+    SharedLocalFile,
+    SharedVolumeFile,
     /// Volatile in-memory log device (permitted only when `node.allow_volatile_log` is enabled).
     Memory,
 }
 
 impl LogDeviceConfig {
-    /// Opens the configured [`ConfiguredLogDevice`].
+    /// Opens the configured [`ConfiguredLogDevice`] for the default partition.
     pub fn open(&self) -> Result<ConfiguredLogDevice> {
+        self.open_for_partition(DEFAULT_PARTITION_ID)
+    }
+
+    /// Opens the configured log device for the authoritative partition name.
+    pub fn open_for_partition(&self, partition: &str) -> Result<ConfiguredLogDevice> {
         match self.adapter {
             LogAdapterKind::LocalFile => Ok(ConfiguredLogDevice::Formatted(
                 FormattedJournal::open_local(&self.path)?,
@@ -213,8 +227,38 @@ impl LogDeviceConfig {
             LogAdapterKind::VolumeFile => Ok(ConfiguredLogDevice::Formatted(
                 FormattedJournal::open_volume(&self.path)?,
             )),
+            LogAdapterKind::SharedLocalFile => {
+                self.open_shared(partition, JournalDurability::LocalNode)
+            }
+            LogAdapterKind::SharedVolumeFile => {
+                self.open_shared(partition, JournalDurability::PersistentVolume)
+            }
             LogAdapterKind::Memory => Ok(ConfiguredLogDevice::Memory(MemoryLogDevice::new())),
         }
+    }
+
+    fn open_shared(
+        &self,
+        name: &str,
+        durability: JournalDurability,
+    ) -> Result<ConfiguredLogDevice> {
+        let partition = ArchivePartition::parse(name)
+            .with_context(|| format!("invalid shared journal partition name {name:?}"))?;
+        let config = JournalConfig {
+            durability,
+            ..JournalConfig::default()
+        };
+        let handle = PartitionJournal::open_bound(&self.path, config, partition.frame_id(), name)
+            .with_context(|| {
+            format!("open shared journal {} for {name:?}", self.path.display())
+        })?;
+        Ok(ConfiguredLogDevice::Shared(handle))
+    }
+}
+
+impl LogAdapterKind {
+    pub(super) const fn shared(self) -> bool {
+        matches!(self, Self::SharedLocalFile | Self::SharedVolumeFile)
     }
 }
 

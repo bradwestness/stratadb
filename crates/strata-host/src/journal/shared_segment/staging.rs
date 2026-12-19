@@ -17,7 +17,6 @@ use super::directory::descriptor_path;
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 
 const NAME: &str = ".shared-journal-staging";
-#[cfg(target_os = "linux")]
 const SEGMENT_NAME: &str = "segment";
 
 #[derive(Debug)]
@@ -109,17 +108,22 @@ impl Staging {
         Ok(published)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn named_segment(journal: &Path) -> PathBuf {
         journal.join(NAME).join(SEGMENT_NAME)
     }
 
-    pub(super) fn reconcile(&self) -> Result<(), LogError> {
-        let staged = self.path();
-        match fs::remove_file(staged) {
+    pub(super) fn reconcile(&self, journal: &LockedDirectory) -> Result<(), LogError> {
+        let configured = || Self::named_segment(journal.original_path());
+        match fs::remove_file(self.path()) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(staging_io(staged, &err)),
+            Err(err) if err.kind() == io::ErrorKind::IsADirectory => {
+                return Err(LogError::Corrupt(format!(
+                    "unexpected directory at shared journal staging entry {}",
+                    configured().display()
+                )));
+            }
+            Err(err) => return Err(staging_io(&configured(), &err)),
         }
         // Retry the sync even if an earlier attempt already removed the name.
         self.sync()
