@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use strata_node::sst::manifest::CurrentManifest;
@@ -24,6 +25,7 @@ pub(super) enum Pause {
     BeforeReservation,
     BeforeVisibility,
     AfterVisibility,
+    LoseVisibilityReply,
 }
 
 pub(super) struct PausedEnv {
@@ -37,6 +39,7 @@ impl PausedEnv {
             store: PausedStore {
                 inner: sim.primary_store().clone(),
                 next: Mutex::new(None),
+                fail_current_readback: AtomicBool::new(false),
                 reached: Notify::new(),
                 release: Notify::new(),
                 release_reservation: Notify::new(),
@@ -81,6 +84,7 @@ impl Env for PausedEnv {
 pub(super) struct PausedStore {
     inner: <SimEnv as Env>::PrimaryStore,
     next: Mutex<Option<Pause>>,
+    fail_current_readback: AtomicBool,
     pub(super) reached: Notify,
     pub(super) release: Notify,
     pub(super) release_reservation: Notify,
@@ -100,7 +104,7 @@ impl PausedStore {
                     && serde_json::from_slice::<CurrentManifest>(body)
                         .is_ok_and(|current| current.manifest_version < current.reserved_through)
             }
-            Some(Pause::BeforeVisibility | Pause::AfterVisibility) => {
+            Some(Pause::BeforeVisibility | Pause::AfterVisibility | Pause::LoseVisibilityReply) => {
                 path.as_str().ends_with("/current")
                     && serde_json::from_slice::<CurrentManifest>(body).is_ok_and(|current| {
                         current.manifest_version != 0
@@ -124,6 +128,13 @@ impl ObjectStore for PausedStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if path.as_str().ends_with("/current")
+            && self.fail_current_readback.swap(false, Ordering::Relaxed)
+        {
+            return Err(StoreError::Unavailable(
+                "lost current pointer readback".into(),
+            ));
+        }
         self.inner.get(path, range).await
     }
 
@@ -138,6 +149,10 @@ impl ObjectStore for PausedStore {
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
         let pause = self.take_pause(path, &body);
+        if matches!(pause, Some(Pause::LoseVisibilityReply)) {
+            self.fail_current_readback.store(true, Ordering::Relaxed);
+            return Err(StoreError::Indeterminate(path.to_string()));
+        }
         if matches!(pause, Some(Pause::BeforeReservation)) {
             self.reached.notify_one();
             self.release_reservation.notified().await;

@@ -52,6 +52,11 @@ impl<'a, E: Env> ManifestStore<'a, E> {
         }))
     }
 
+    /// Reads the visibility pointer for scheduling without opening the immutable manifest.
+    pub async fn load_current(&self) -> Result<Option<CurrentManifest>, ManifestError> {
+        Ok(self.read_current().await?.map(|current| current.value))
+    }
+
     /// Advances the manifest fence after the local owner's barrier activates.
     /// A fence preserves the current base and every allocated manifest version.
     pub async fn fence(
@@ -293,6 +298,16 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
 
     pub(crate) fn reserved(&self) -> ReservedManifest {
         self.reserved.clone()
+    }
+
+    pub(crate) async fn superseded_for_fold(&self) -> Result<bool, ManifestError> {
+        let current = self.writer.store.read_current().await?;
+        Ok(current.is_some_and(|current| {
+            let visible = current.value.manifest_version;
+            let reserved = self.version().get();
+            // A retry can still confirm this version even if the token changed.
+            visible > reserved || (visible < reserved && current.token != self.reserved.base.token)
+        }))
     }
 
     pub(crate) async fn base_manifest(&self) -> Result<Option<SstManifest>, ManifestError> {

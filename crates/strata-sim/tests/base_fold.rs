@@ -409,6 +409,7 @@ async fn canceled_visibility_retains_tables_carried_by_a_later_publication() {
     let publish = pause_fold(&env, &first, Pause::AfterVisibility).await;
     drop(publish);
     env.store.release.notify_one();
+    assert!(!first.reservation_superseded(&env).await.unwrap());
 
     write_document(&env, &mut documents, "second").await;
     documents
@@ -422,9 +423,38 @@ async fn canceled_visibility_retains_tables_carried_by_a_later_publication() {
         first.publish(&env).await,
         Err(FoldError::Manifest(ManifestError::Ambiguous(_)))
     ));
+    assert!(first.reservation_superseded(&env).await.unwrap());
     assert_eq!(sst_paths(&env).await.len(), 2);
     let visible = BaseSnapshot::load(&env, scope).await.unwrap();
     for name in ["first", "second"] {
         assert!(visible.get(&key(name)).await.unwrap().is_some());
     }
+}
+
+#[tokio::test]
+async fn ambiguous_fold_reuses_the_reservation_made_after_a_concurrent_publication() {
+    let (env, mut documents, scope) = open().await;
+    write_document(&env, &mut documents, "prior").await;
+    let concurrent = documents.capture_fold().unwrap();
+    write_document(&env, &mut documents, "pending").await;
+    let fold = documents.capture_fold().unwrap();
+    let metadata = ManifestStore::new(&env, scope).unwrap();
+    assert!(metadata.load().await.unwrap().is_none());
+
+    let base = concurrent.publish(&env).await.unwrap().unwrap().current;
+    env.store.pause(Pause::LoseVisibilityReply);
+    assert!(matches!(
+        fold.publish(&env).await,
+        Err(FoldError::Manifest(ManifestError::Ambiguous(_)))
+    ));
+    let reserved = metadata.load().await.unwrap().unwrap().current;
+    assert_eq!(reserved.manifest_version, base.manifest_version);
+    assert_eq!(reserved.reserved_through, base.manifest_version + 1);
+    assert!(!fold.reservation_superseded(&env).await.unwrap());
+    let paths = sst_paths(&env).await;
+
+    let published = fold.publish(&env).await.unwrap().unwrap().current;
+    assert_eq!(published.manifest_version, reserved.reserved_through);
+    assert_eq!(published.applied_position, fold.through());
+    assert_eq!(sst_paths(&env).await, paths);
 }
