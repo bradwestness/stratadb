@@ -42,14 +42,7 @@ impl<'a, E: Env> ManifestStore<'a, E> {
     }
 
     pub async fn load(&self) -> Result<Option<ManifestSnapshot>, ManifestError> {
-        let Some(current) = self.read_current().await? else {
-            return Ok(None);
-        };
-        let manifest = self.read_visible(&current.value).await?;
-        Ok(Some(ManifestSnapshot {
-            current: current.value,
-            manifest,
-        }))
+        io::load_snapshot(self.env.primary_store(), &self.scope, &self.current_path).await
     }
 
     /// Reads the visibility pointer for scheduling without opening the immutable manifest.
@@ -98,28 +91,14 @@ impl<'a, E: Env> ManifestStore<'a, E> {
     }
 
     async fn read_current(&self) -> Result<Option<ObservedCurrent>, ManifestError> {
-        let current = io::read_current(self.env.primary_store(), &self.current_path).await?;
-        if current.as_ref().is_some_and(|current| {
-            current.value.generation != self.scope.generation()
-                || current.value.partition_id != self.scope.partition_id()
-        }) {
-            return Err(ManifestError::Invalid("current pointer scope mismatch"));
-        }
-        Ok(current)
+        io::read_scoped_current(self.env.primary_store(), &self.scope, &self.current_path).await
     }
 
     async fn read_visible(
         &self,
         current: &CurrentManifest,
     ) -> Result<Option<SstManifest>, ManifestError> {
-        let Some(version) = NonZeroU64::new(current.manifest_version) else {
-            return Ok(None);
-        };
-        let path = self.scope.manifest_path(version)?;
-        let (_, manifest) =
-            io::read_visible_manifest(self.env.primary_store(), &self.scope, &path, current)
-                .await?;
-        Ok(Some(manifest))
+        io::read_visible(self.env.primary_store(), &self.scope, current).await
     }
 
     async fn verify_tables(

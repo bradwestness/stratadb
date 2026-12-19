@@ -7,6 +7,7 @@ use bytes::Bytes;
 use strata_node::coord::CoordError;
 use strata_node::doc::{DocError, PatchError};
 use strata_node::repl::ReplError;
+use strata_node::sst::SstStoreError;
 use strata_proto::{ProtoError, encode_error_detail, v1};
 use strata_substrate::StoreError;
 use tonic::{Code, Status};
@@ -206,6 +207,17 @@ pub fn map_doc_error(err: &DocError) -> Status {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
         }
         DocError::IdempotencyLookupUnavailable => Status::unavailable(err.to_string()),
+        DocError::MutationStagingTimeout | DocError::BaseStore(SstStoreError::ReaderFillBusy) => {
+            status_with_detail(
+                Code::Unavailable,
+                err.to_string(),
+                "OVERLOADED",
+                Some(unavailable_detail(v1::UnavailableReason::Overloaded, 100)),
+            )
+        }
+        DocError::BaseStore(SstStoreError::Store(store_err @ StoreError::Unavailable(_))) => {
+            map_store_error(store_err)
+        }
         DocError::WriteAdmissionClosed => Status::unavailable("partition archive uploader stopped"),
         DocError::NotFound => {
             status_with_detail(Code::NotFound, err.to_string(), "DOCUMENT_NOT_FOUND", None)
@@ -301,12 +313,15 @@ fn map_store_error(err: &StoreError) -> Status {
 }
 
 #[cfg(test)]
+mod retry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use strata_node::doc::DocumentVersion;
     use strata_substrate::{Epoch, LogPosition, ObjectPath};
 
-    fn assert_status(status: &Status, code: Code, reason: &str) -> v1::ErrorDetail {
+    pub(super) fn assert_status(status: &Status, code: Code, reason: &str) -> v1::ErrorDetail {
         assert_eq!(status.code(), code);
         let detail = strata_proto::decode_error_detail(status.details()).expect("decode detail");
         let info = detail.info.as_ref().expect("ErrorInfo");
@@ -361,55 +376,6 @@ mod tests {
             owner: "n1".to_owned(),
         });
         let detail = assert_status(&fenced_coord, Code::Unavailable, "FENCED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::Fenced as i32
-        ));
-    }
-
-    #[test]
-    fn maps_transient_repl_and_store_errors_to_unavailable_with_detail() {
-        let fenced = map_repl_error(&ReplError::Fenced {
-            promised_epoch: Epoch(3),
-        });
-        let detail = assert_status(&fenced, Code::Unavailable, "FENCED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::Fenced as i32
-        ));
-
-        let stepped = map_repl_error(&ReplError::SteppedDown);
-        let detail = assert_status(&stepped, Code::Unavailable, "FENCED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::Fenced as i32
-        ));
-
-        let activating = map_repl_error(&ReplError::EpochNotActivated { epoch: Epoch(2) });
-        let detail = assert_status(&activating, Code::Unavailable, "ACTIVATING");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::Activating as i32
-        ));
-
-        let store_unavail = map_coord_error(&CoordError::Store(StoreError::Unavailable(
-            "s3 503".to_owned(),
-        )));
-        let detail = assert_status(&store_unavail, Code::Unavailable, "NO_QUORUM");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::NoQuorum as i32
-        ));
-
-        let store_precond = map_coord_error(&CoordError::Store(StoreError::Precondition(
-            ObjectPath::parse("partitions/p0/head").expect("path"),
-        )));
-        let detail = assert_status(&store_precond, Code::Unavailable, "FENCED");
         assert!(matches!(
             detail.detail,
             Some(v1::error_detail::Detail::Unavailable(u))

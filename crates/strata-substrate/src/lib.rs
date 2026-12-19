@@ -11,7 +11,9 @@ pub mod traits;
 pub mod types;
 
 pub use listing::{ChildObjectPage, ChildObjectPageBuilder};
-pub use traits::{ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, Transport};
+pub use traits::{
+    ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, SharedPrimaryStore, Transport,
+};
 pub use types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
     LogRecoveryCheckpoint, MonoTime, Object, ObjectMeta, ObjectPath, PathError, PutMode,

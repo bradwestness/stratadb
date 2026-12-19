@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -260,4 +261,14 @@ pub trait Env: Send + Sync + 'static {
 
     /// Runs a closure with a deterministic or seeded PRNG.
     fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T;
+}
+
+/// An environment that can share its primary store with detached I/O tasks.
+pub trait SharedPrimaryStore: Env<PrimaryStore: 'static> {
+    /// Shares the store returned by [`Env::primary_store`] independently of
+    /// the environment and its other resources, such as the local journal.
+    fn shared_primary_store(&self) -> Arc<Self::PrimaryStore>;
+
+    /// Shares the clock independently of the environment and its journal.
+    fn shared_clock(&self) -> Arc<Self::EnvClock>;
 }

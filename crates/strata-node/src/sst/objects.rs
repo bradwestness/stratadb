@@ -37,7 +37,7 @@ pub enum SstStoreError {
     CacheRuntimeRequired,
     #[error("cached SST point lookups require the Tokio runtime that loaded the snapshot")]
     CacheRuntimeMismatch,
-    #[error("SST reader fill has too many pending keys; retry the lookup")]
+    #[error("SST reader fill is busy; retry the lookup")]
     ReaderFillBusy,
     #[error("SST reader fill failed: {0}")]
     SharedFill(#[source] Arc<Self>),
@@ -131,6 +131,58 @@ impl<'a, E: Env> SstStore<'a, E> {
 
     /// Opens a bounded object read and verifies it against the manifest's reference.
     pub async fn open(&self, reference: &SstRef) -> Result<SstReader, SstStoreError> {
+        self.reader().open(reference).await
+    }
+
+    fn reader(&self) -> TableReader<'_, E::PrimaryStore> {
+        TableReader::new(self.env.primary_store(), &self.scope)
+    }
+
+    /// Verifies a durable table against a proposed prefix and returns its content digest.
+    pub(super) async fn verify_prefix(
+        &self,
+        reference: &SstRef,
+        position: LogPosition,
+        epoch: Epoch,
+        prior_digest: Option<&str>,
+    ) -> Result<String, SstStoreError> {
+        let bytes = self.reader().read_table(reference).await?;
+        let digest = content_digest(&bytes);
+        check_digest(reference, reference.content_sha256.as_deref(), &digest)?;
+        check_digest(reference, prior_digest, &digest)?;
+        if !checked_reader(reference, bytes)?.fits_prefix(position, epoch) {
+            return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
+        }
+        Ok(digest)
+    }
+}
+
+/// Verified immutable reads need only the object store and its namespace.
+pub(super) struct TableReader<'a, S> {
+    store: &'a S,
+    scope: &'a ManifestScope,
+    readback: bool,
+}
+
+impl<'a, S: ObjectStore> TableReader<'a, S> {
+    pub(super) const fn new(store: &'a S, scope: &'a ManifestScope) -> Self {
+        Self {
+            store,
+            scope,
+            readback: false,
+        }
+    }
+
+    // Use the adapter's shutdown-safe read path for pinned payloads.
+    pub(super) const fn pinned(store: &'a S, scope: &'a ManifestScope) -> Self {
+        Self {
+            store,
+            scope,
+            readback: true,
+        }
+    }
+
+    pub(super) async fn open(&self, reference: &SstRef) -> Result<SstReader, SstStoreError> {
         checked_reader(reference, self.read_verified(reference).await?)
     }
 
@@ -151,31 +203,14 @@ impl<'a, E: Env> SstStore<'a, E> {
         Ok(bytes)
     }
 
-    /// Verifies a durable table against a proposed prefix and returns its content digest.
-    pub(super) async fn verify_prefix(
-        &self,
-        reference: &SstRef,
-        position: LogPosition,
-        epoch: Epoch,
-        prior_digest: Option<&str>,
-    ) -> Result<String, SstStoreError> {
-        let bytes = self.read_table(reference).await?;
-        let digest = content_digest(&bytes);
-        check_digest(reference, reference.content_sha256.as_deref(), &digest)?;
-        check_digest(reference, prior_digest, &digest)?;
-        if !checked_reader(reference, bytes)?.fits_prefix(position, epoch) {
-            return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
-        }
-        Ok(digest)
-    }
-
     async fn read_table(&self, reference: &SstRef) -> Result<Bytes, SstStoreError> {
-        reference.validate(&self.scope)?;
-        let object = self
-            .env
-            .primary_store()
-            .get(&reference.path, Some(0..reference.size_bytes + 1))
-            .await?;
+        reference.validate(self.scope)?;
+        let range = Some(0..reference.size_bytes + 1);
+        let object = if self.readback {
+            self.store.get_for_readback(&reference.path, range).await?
+        } else {
+            self.store.get(&reference.path, range).await?
+        };
         if object.bytes.len() as u64 != reference.size_bytes {
             return Err(SstStoreError::ReferenceMismatch(reference.path.clone()));
         }

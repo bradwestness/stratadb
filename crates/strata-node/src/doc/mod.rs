@@ -15,8 +15,10 @@ mod json_pointer;
 pub mod json_scan;
 pub mod json_splice;
 mod json_validate;
+mod lookup;
 pub mod record;
 mod replay;
+mod state;
 pub mod store;
 pub mod types;
 mod validate;
@@ -33,6 +35,7 @@ pub use fold::{CommittedFold, FoldError, FoldMeasurement};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
+pub use state::OwnerRead;
 pub use store::PartitionDocumentStore;
 pub use types::{
     BatchMutation, BatchOpOutcome, BatchRequest, BatchResult, DEFAULT_MAX_IDEMPOTENCY_BYTES,

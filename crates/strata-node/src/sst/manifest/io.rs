@@ -14,7 +14,10 @@ use crate::repl::crc32c;
 use super::attempts::{
     PublicationAttempt, PublicationAttempts, prevents_confirmation, prevents_readback,
 };
-use super::{CurrentManifest, MAX_MANIFEST_BYTES, ManifestError, ManifestScope, SstManifest};
+use super::{
+    CurrentManifest, MAX_MANIFEST_BYTES, ManifestError, ManifestScope, ManifestSnapshot,
+    SstManifest,
+};
 
 // Legacy pointers can use the full coordination limit. Leave room above their
 // extension payload for all known fields at their maximum serialized widths.
@@ -57,6 +60,49 @@ pub(super) async fn read_current(
         Err(err) => return Err(err),
     };
     decode_current(object).map(Some)
+}
+
+pub(in crate::sst) async fn load_snapshot(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    path: &ObjectPath,
+) -> Result<Option<ManifestSnapshot>, ManifestError> {
+    let Some(current) = read_scoped_current(store, scope, path).await? else {
+        return Ok(None);
+    };
+    let manifest = read_visible(store, scope, &current.value).await?;
+    Ok(Some(ManifestSnapshot {
+        current: current.value,
+        manifest,
+    }))
+}
+
+pub(super) async fn read_scoped_current(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    path: &ObjectPath,
+) -> Result<Option<ObservedCurrent>, ManifestError> {
+    let current = read_current(store, path).await?;
+    if current.as_ref().is_some_and(|current| {
+        current.value.generation != scope.generation()
+            || current.value.partition_id != scope.partition_id()
+    }) {
+        return Err(ManifestError::Invalid("current pointer scope mismatch"));
+    }
+    Ok(current)
+}
+
+pub(super) async fn read_visible(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    current: &CurrentManifest,
+) -> Result<Option<SstManifest>, ManifestError> {
+    let Some(version) = std::num::NonZeroU64::new(current.manifest_version) else {
+        return Ok(None);
+    };
+    let path = scope.manifest_path(version)?;
+    let (_, manifest) = read_visible_manifest(store, scope, &path, current).await?;
+    Ok(Some(manifest))
 }
 
 fn decode_current(object: Object) -> Result<ObservedCurrent, ManifestError> {

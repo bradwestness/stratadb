@@ -51,6 +51,8 @@ struct FsStoreInner {
     version_seq: AtomicU64,
     #[cfg(test)]
     fail_object_dir_sync: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, unix))]
+    payload_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
 }
 
 /// Local-directory [`ObjectStore`] implementation (`filesystem` adapter).
@@ -130,6 +132,8 @@ impl FilesystemObjectStore {
                 version_seq: AtomicU64::new(1),
                 #[cfg(test)]
                 fail_object_dir_sync: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                payload_stall: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -306,7 +310,12 @@ impl ObjectStore for FilesystemObjectStore {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
-        self.with_advisory_reads().read_object(path, range).await
+        Self {
+            inner: Arc::clone(&self.inner),
+            read_mode: ReadMode::Readback,
+        }
+        .read_object(path, range)
+        .await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {

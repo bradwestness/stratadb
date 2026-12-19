@@ -45,6 +45,8 @@ pub enum DocError {
     },
     #[error("admission for new document writes is closed")]
     WriteAdmissionClosed,
+    #[error("document mutation staging timed out")]
+    MutationStagingTimeout,
     #[error("document not found")]
     NotFound,
     #[error(
@@ -64,6 +66,6 @@ pub enum DocError {
     Repl(#[from] ReplError),
     #[error("document log codec error: {0}")]
     Codec(String),
-    #[error("document base recovery: {0}")]
+    #[error("document base store: {0}")]
     BaseStore(#[from] crate::sst::SstStoreError),
 }

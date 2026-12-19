@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -353,8 +353,8 @@ async fn a_manifest_with_matching_identity_but_changed_bytes_is_rejected() {
 
 struct TestEnv {
     node_id: &'static str,
-    objects: FaultedStore,
-    clock: ManualClock,
+    objects: Arc<FaultedStore>,
+    clock: Arc<ManualClock>,
     rng: Mutex<SmallRng>,
     transport: NoopTransport,
 }
@@ -363,8 +363,8 @@ impl Default for TestEnv {
     fn default() -> Self {
         Self {
             node_id: OWNER,
-            objects: FaultedStore::default(),
-            clock: ManualClock::default(),
+            objects: Arc::default(),
+            clock: Arc::default(),
             rng: Mutex::new(SmallRng::seed_from_u64(10)),
             transport: NoopTransport,
         }

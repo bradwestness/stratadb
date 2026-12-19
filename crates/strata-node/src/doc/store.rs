@@ -2,10 +2,6 @@
 //! transaction-group `Batch`, optimistic concurrency (`if_version`), and durable
 //! idempotency (`I1`–`I6`, `I13`, `I14`).
 
-use std::collections::BTreeMap;
-
-use bytes::Bytes;
-use strata_keys::{KeyTuple, encode_tuple};
 use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 
 use crate::hlc::BoundedHlc;
@@ -14,15 +10,17 @@ use crate::repl::{CommitOutcome, PartitionOwner};
 use super::archive_prefix::ArchivePrefix;
 use super::error::DocError;
 use super::idempotency::{CachedIdempotency, IdempotencyTable};
+use super::lookup::bound_staging;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
+use super::state::DocumentState;
 use super::types::{
     BatchMutation, BatchRequest, BatchResult, DeleteRequest, DeleteResult, DocStoreConfig,
     DocumentVersion, MAX_DOC_LOG_RECORD_BYTES, PatchRequest, PatchResult, PutRequest, PutResult,
-    StoredDocument, fingerprint_batch, fingerprint_delete, fingerprint_patch, fingerprint_put,
+    fingerprint_batch, fingerprint_delete, fingerprint_patch, fingerprint_put,
 };
 use super::validate::{
     evaluate_delete, evaluate_patch, evaluate_put, stage_batch_mutations, validate_batch_request,
-    validate_delete_request, validate_encoded_key, validate_patch_request, validate_put_request,
+    validate_delete_request, validate_patch_request, validate_put_request,
 };
 
 /// Owner-side document state machine backed by a replicated [`PartitionOwner`] log.
@@ -33,7 +31,7 @@ use super::validate::{
 pub struct PartitionDocumentStore {
     pub(super) owner: PartitionOwner,
     pub(super) config: DocStoreConfig,
-    pub(super) memtable: BTreeMap<Bytes, StoredDocument>,
+    pub(super) state: DocumentState,
     pub(super) applied_position: LogPosition,
     pub(super) last_mutation_position: LogPosition,
     pub(super) idempotency: IdempotencyTable,
@@ -63,10 +61,10 @@ impl PartitionDocumentStore {
         self.owner
     }
 
-    /// Returns the number of live documents currently in the memtable.
+    /// Returns the number of live documents currently in the memtable overlay.
     #[must_use]
     pub fn doc_count(&self) -> usize {
-        self.memtable.len()
+        self.state.resident_document_count()
     }
 
     /// Returns the number of cached durable idempotency entries currently retained.
@@ -97,28 +95,6 @@ impl PartitionDocumentStore {
         self.idempotency.retained_bytes()
     }
 
-    /// Linearizable owner point read (`I5`): confirms read-index quorum authority before reading
-    /// the memtable at or above the confirmed commit position.
-    pub async fn get<E: Env>(
-        &mut self,
-        env: &E,
-        key: &[u8],
-    ) -> Result<Option<StoredDocument>, DocError> {
-        validate_encoded_key(key)?;
-        self.confirm_read_authority(env).await?;
-        Ok(self.memtable.get(key).cloned())
-    }
-
-    /// Convenience linearizable [`Self::get`] accepting a [`KeyTuple`].
-    pub async fn get_tuple<E: Env>(
-        &mut self,
-        env: &E,
-        tuple: &KeyTuple,
-    ) -> Result<Option<StoredDocument>, DocError> {
-        let encoded = encode_tuple(&tuple.0)?;
-        self.get(env, &encoded).await
-    }
-
     /// Commits a single UTF-8 JSON document upsert with optional optimistic concurrency
     /// (`if_version` / `if_not_exists`) and durable idempotency (`I1`–`I6`).
     pub async fn put<E: Env>(&mut self, env: &E, req: PutRequest) -> Result<PutResult, DocError> {
@@ -146,9 +122,12 @@ impl PartitionDocumentStore {
             return cached.to_put_result(true);
         }
 
-        let mutation = self
-            .evaluate_with_authority(env, |s| evaluate_put(&req, s.memtable.get(&req.key)))
-            .await?;
+        let mutation = bound_staging(
+            env.clock(),
+            self.state.has_base(),
+            self.evaluate_single(env, &req, &req.key, evaluate_put),
+        )
+        .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Put,
             updated_at_micros: self.next_hlc_micros(env),
@@ -191,9 +170,12 @@ impl PartitionDocumentStore {
             return cached.to_patch_result(req.return_document, true);
         }
 
-        let mutation = self
-            .evaluate_with_authority(env, |s| evaluate_patch(&req, s.memtable.get(&req.key)))
-            .await?;
+        let mutation = bound_staging(
+            env.clock(),
+            self.state.has_base(),
+            self.evaluate_single(env, &req, &req.key, evaluate_patch),
+        )
+        .await?;
         let record = DocLogRecord {
             kind: DocRecordKind::Patch,
             updated_at_micros: self.next_hlc_micros(env),
@@ -235,18 +217,13 @@ impl PartitionDocumentStore {
             return cached.to_delete_result(true);
         }
 
-        let mutation = self
-            .evaluate_with_authority(env, |s| evaluate_delete(&req, s.memtable.get(&req.key)))
-            .await?;
-        if matches!(mutation, CommittedMutation::NoopDelete { .. }) && req.idempotency_key.is_none()
-        {
-            // Confirm linearizable authority before reporting a non-existent key delete (`I5`).
-            self.confirm_read_authority(env).await?;
-            if self.memtable.contains_key(&req.key) {
-                return Err(DocError::InvalidRequest(
-                    "concurrent state change during delete; retry".to_owned(),
-                ));
-            }
+        let Some(mutation) = bound_staging(
+            env.clock(),
+            self.state.has_base(),
+            self.stage_delete(env, &req),
+        )
+        .await?
+        else {
             return Ok(DeleteResult {
                 deleted: false,
                 version: None,
@@ -254,7 +231,7 @@ impl PartitionDocumentStore {
                 previous: None,
                 deduplicated: false,
             });
-        }
+        };
 
         let record = DocLogRecord {
             kind: DocRecordKind::Delete,
@@ -307,31 +284,27 @@ impl PartitionDocumentStore {
             return cached.to_batch_result(&return_patch_docs, true);
         }
 
-        let (mutations, wall_us, mono_now) = self
-            .evaluate_with_authority(env, |s| {
-                let wall_us = env.clock().wall().0;
-                let mono_now = env.clock().now();
-                let updated_at_micros = s.peek_hlc_micros(wall_us, mono_now);
-                let provisional_version = DocumentVersion {
-                    epoch: s.owner.head().epoch,
-                    position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
-                };
-                let staged = stage_batch_mutations(
-                    &s.memtable,
-                    &req,
-                    provisional_version,
-                    updated_at_micros,
-                )?;
-                Ok((staged, wall_us, mono_now))
-            })
-            .await?;
-        let updated_at_micros = self.tick_hlc_micros(wall_us, mono_now);
+        let staged = bound_staging(
+            env.clock(),
+            self.state.has_base(),
+            self.evaluate_with_authority(env, &req, |s, req| {
+                Box::pin(async move {
+                    let provisional_version = DocumentVersion {
+                        epoch: s.owner.head().epoch,
+                        position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
+                    };
+                    stage_batch_mutations(&s.state, req, provisional_version).await
+                })
+            }),
+        )
+        .await?;
+        let updated_at_micros = self.next_hlc_micros(env);
         let record = DocLogRecord {
             kind: DocRecordKind::Batch,
             updated_at_micros,
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key,
-            mutations,
+            mutations: staged.into_mutations(updated_at_micros),
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_batch_result(&return_patch_docs, false)
@@ -340,6 +313,28 @@ impl PartitionDocumentStore {
     pub(super) async fn prepare_mutation<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
         let result = self.recover_pending(env).await;
         self.finish_owner_operation(result).await
+    }
+
+    async fn stage_delete<E: Env>(
+        &mut self,
+        env: &E,
+        req: &DeleteRequest,
+    ) -> Result<Option<CommittedMutation>, DocError> {
+        let mutation = self
+            .evaluate_single(env, req, &req.key, evaluate_delete)
+            .await?;
+        if matches!(mutation, CommittedMutation::NoopDelete { .. }) && req.idempotency_key.is_none()
+        {
+            // Confirm linearizable authority before reporting a non-existent key delete (`I5`).
+            self.confirm_read_authority(env).await?;
+            if self.state.mutation_before_image(&req.key).await?.is_some() {
+                return Err(DocError::InvalidRequest(
+                    "concurrent state change during delete; retry".to_owned(),
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(Some(mutation))
     }
 
     async fn recover_pending<E: Env>(&mut self, env: &E) -> Result<(), crate::repl::ReplError> {
@@ -363,26 +358,6 @@ impl PartitionDocumentStore {
             None => self.owner.read_index(env).await?,
         };
         Ok(())
-    }
-
-    async fn evaluate_with_authority<E, T, F>(&mut self, env: &E, eval: F) -> Result<T, DocError>
-    where
-        E: Env,
-        F: Fn(&Self) -> Result<T, DocError>,
-    {
-        match eval(self) {
-            Ok(val) => Ok(val),
-            Err(err) if is_state_dependent_error(&err) => {
-                let before = self.applied_position;
-                self.confirm_read_authority(env).await?;
-                if self.applied_position > before {
-                    eval(self)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
     }
 
     async fn commit_and_apply_record<E: Env>(
@@ -443,24 +418,7 @@ impl PartitionDocumentStore {
     }
 
     fn next_hlc_micros<E: Env>(&mut self, env: &E) -> i64 {
-        self.tick_hlc_micros(env.clock().wall().0, env.clock().now())
+        let clock = env.clock();
+        i64::try_from(self.hlc.tick(clock.wall().0, clock.now())).unwrap_or(i64::MAX)
     }
-
-    fn peek_hlc_micros(&self, wall_us: u64, now: MonoTime) -> i64 {
-        i64::try_from(self.hlc.peek(wall_us, now)).unwrap_or(i64::MAX)
-    }
-
-    fn tick_hlc_micros(&mut self, wall_us: u64, now: MonoTime) -> i64 {
-        i64::try_from(self.hlc.tick(wall_us, now)).unwrap_or(i64::MAX)
-    }
-}
-
-const fn is_state_dependent_error(err: &DocError) -> bool {
-    matches!(
-        err,
-        DocError::NotFound
-            | DocError::VersionMismatch { .. }
-            | DocError::Patch(_)
-            | DocError::InvalidRequest(_)
-    )
 }

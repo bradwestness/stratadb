@@ -18,12 +18,15 @@ mod wire;
 mod tests;
 
 pub use builder::SstBuilder;
+pub(crate) use cache::FillAdmission;
 pub use objects::{PreparedTable, SstStore, SstStoreError};
 pub use reader::SstReader;
 pub use record::SstRecord;
 pub use snapshot::BaseSnapshot;
 
 use thiserror::Error;
+
+const TABLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Data-block target before zstd compression. A single large record can exceed it.
 pub const SST_BLOCK_TARGET: usize = 64 * 1024;

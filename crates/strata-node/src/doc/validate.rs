@@ -1,4 +1,4 @@
-//! Pure document request validators and optimistic-concurrency mutation evaluators.
+//! Request validation, optimistic-concurrency checks, and batch staging.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ use super::json_validate::{validate_json_document_bytes, validate_json_value_no_
 use super::record::{
     CommittedMutation, DOC_RECORD_HEADER_BYTES, PreviousDocSnapshot, mutation_encoded_len,
 };
+use super::state::DocumentState;
 use super::types::{
     BatchMutation, BatchRequest, DeleteRequest, DocumentVersion, MAX_BATCH_OPS,
     MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_PATCH_OPS,
@@ -75,12 +76,39 @@ fn evaluate_patch_with_limit(
     })
 }
 
-pub(crate) fn stage_batch_mutations(
-    memtable: &BTreeMap<Bytes, StoredDocument>,
+pub(super) struct StagedBatch {
+    mutations: Vec<CommittedMutation>,
+    provisional_version: DocumentVersion,
+}
+
+impl StagedBatch {
+    pub(super) fn into_mutations(self, updated_at_micros: i64) -> Vec<CommittedMutation> {
+        let Self {
+            mut mutations,
+            provisional_version,
+        } = self;
+        for mutation in &mut mutations {
+            let previous = match mutation {
+                CommittedMutation::Put { previous, .. } => previous.as_mut(),
+                CommittedMutation::Patch { previous, .. }
+                | CommittedMutation::Delete { previous, .. } => Some(previous),
+                CommittedMutation::NoopDelete { .. } => None,
+            };
+            // The provisional version is beyond the applied prefix and identifies
+            // before-images created by earlier operations in this batch.
+            if let Some(previous) = previous.filter(|doc| doc.version == provisional_version) {
+                previous.updated_at_micros = updated_at_micros;
+            }
+        }
+        mutations
+    }
+}
+
+pub(super) async fn stage_batch_mutations(
+    documents: &DocumentState,
     req: &BatchRequest,
     provisional_version: DocumentVersion,
-    updated_at_micros: i64,
-) -> Result<Vec<CommittedMutation>, DocError> {
+) -> Result<StagedBatch, DocError> {
     let mut overlay: BTreeMap<Bytes, Option<StoredDocument>> = BTreeMap::new();
     let mut mutations = Vec::with_capacity(req.ops.len());
     let mut running_encoded_len = check_batch_encoded_len(
@@ -91,9 +119,10 @@ pub(crate) fn stage_batch_mutations(
     for op in &req.ops {
         let key = op.key();
         let current = match overlay.get(key) {
-            Some(staged) => staged.as_ref(),
-            None => memtable.get(key),
+            Some(staged) => staged.clone(),
+            None => documents.mutation_before_image(key).await?,
         };
+        let current = current.as_ref();
         let mutation = match op {
             BatchMutation::Put(r) => evaluate_put(r, current)?,
             BatchMutation::Patch(r) => {
@@ -112,7 +141,8 @@ pub(crate) fn stage_batch_mutations(
                         key: key.clone(),
                         json: new_json.clone(),
                         version: provisional_version,
-                        updated_at_micros,
+                        // Filled in after staging finishes and the batch receives its HLC.
+                        updated_at_micros: 0,
                     }),
                 );
             }
@@ -123,7 +153,10 @@ pub(crate) fn stage_batch_mutations(
         }
         mutations.push(mutation);
     }
-    Ok(mutations)
+    Ok(StagedBatch {
+        mutations,
+        provisional_version,
+    })
 }
 
 fn check_batch_encoded_len(running: usize, add: usize) -> Result<usize, DocError> {

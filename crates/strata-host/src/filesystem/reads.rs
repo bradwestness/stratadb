@@ -1,9 +1,10 @@
 //! Filesystem reads and bounded workers for advisory archive I/O.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use strata_substrate::{ByteRange, Object, ObjectPath, StoreError};
@@ -19,11 +20,40 @@ use super::{FilesystemObjectStore, FsStoreInner};
 // A cancelled syscall can still occupy a thread. Limit those threads across
 // all filesystem handles, independently of Tokio's blocking pool.
 static ADVISORY_READ_SLOTS: Semaphore = Semaphore::const_new(8);
+static ADVISORY_OBJECTS: Mutex<BTreeSet<(PathBuf, ObjectPath)>> = Mutex::new(BTreeSet::new());
+
+struct AdvisoryObject((PathBuf, ObjectPath));
+
+impl AdvisoryObject {
+    fn acquire(root: &Path, path: &ObjectPath) -> Result<Self, StoreError> {
+        let key = (root.to_path_buf(), path.clone());
+        if !ADVISORY_OBJECTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone())
+        {
+            return Err(StoreError::Unavailable(format!(
+                "filesystem advisory read already in progress for {path}"
+            )));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for AdvisoryObject {
+    fn drop(&mut self) {
+        ADVISORY_OBJECTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ReadMode {
     Normal,
     Advisory,
+    Readback,
 }
 
 impl ReadMode {
@@ -47,7 +77,7 @@ impl ReadMode {
         };
         match self {
             Self::Normal => drop(tokio::task::spawn_blocking(work)),
-            Self::Advisory => {
+            Self::Advisory | Self::Readback => {
                 let slot = ADVISORY_READ_SLOTS.acquire().await.map_err(|err| {
                     StoreError::Unavailable(format!("acquire advisory read slot: {err}"))
                 })?;
@@ -86,9 +116,21 @@ impl FilesystemObjectStore {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
-        if matches!(self.read_mode, ReadMode::Advisory) {
+        #[cfg(all(test, unix))]
+        let stall = self.inner.payload_stall.lock().unwrap().take();
+        let read_payload = move |file: &mut File,
+                                 path: &ObjectPath,
+                                 header: &ObjectHeader,
+                                 range: Option<ByteRange>| {
+            #[cfg(all(test, unix))]
+            if let Some(mut stall) = stall {
+                stall.wait_once();
+            }
+            read_payload_range(file, path, header, range)
+        };
+        if !matches!(self.read_mode, ReadMode::Normal) {
             return self
-                .read_advisory_with(path, range, sync_dir, read_payload_range)
+                .read_advisory_with(path, range, sync_dir, read_payload)
                 .await;
         }
         let inner = Arc::clone(&self.inner);
@@ -115,7 +157,7 @@ impl FilesystemObjectStore {
         // Atomic replacement and deletion leave the opened version readable.
         self.read_mode
             .run(move |_| {
-                let bytes = read_payload_range(&mut file, &path, &header, range)?;
+                let bytes = read_payload(&mut file, &path, &header, range)?;
                 Ok(read_result(header, bytes))
             })
             .await
@@ -135,10 +177,15 @@ impl FilesystemObjectStore {
         + Send
         + 'static,
     ) -> Result<Object, StoreError> {
+        let admission = matches!(self.read_mode, ReadMode::Readback)
+            .then(|| AdvisoryObject::acquire(&self.inner.objects_root, path))
+            .transpose()?;
         let inner = Arc::clone(&self.inner);
         let path = path.clone();
         ReadMode::Advisory
             .run(move |check_cancelled| {
+                // The worker retains admission even if the caller cancels during a syscall.
+                let _admission = admission;
                 let cancelled = |err: io::Error| StoreError::Unavailable(err.to_string());
                 let obj_path = object_file_path(&inner.objects_root, &path)?;
                 let mut file = open_object(&obj_path, &path)?;

@@ -2,7 +2,7 @@
 //! `TonicPeerTransport`, and `SystemClock`).
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
     ByteRange, ChildObjectPage, ChildPrefixPage, DurabilityClass, Env, LogDevice, LogEntry,
     LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, Object, ObjectMeta, ObjectPath,
-    ObjectStore, PutMode, Redundancy, ReplicaMeta, StoreError, Stored,
+    ObjectStore, PutMode, Redundancy, ReplicaMeta, SharedPrimaryStore, StoreError, Stored,
 };
 use uuid::Uuid;
 
@@ -228,9 +228,9 @@ impl LogDevice for ConfiguredLogDevice {
 
 /// Production host environment bundling object storage, journal, live gRPC transport, clock, and RNG.
 pub struct ServerEnv {
-    primary: ConfiguredObjectStore,
+    primary: Arc<ConfiguredObjectStore>,
     log: Option<ConfiguredLogDevice>,
-    clock: SystemClock,
+    clock: Arc<SystemClock>,
     transport: TonicPeerTransport,
     rng: Mutex<SmallRng>,
     local_identity: Option<(String, NonZeroU64)>,
@@ -248,9 +248,9 @@ impl ServerEnv {
         seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
-            primary,
+            primary: Arc::new(primary),
             log,
-            clock: SystemClock::new(),
+            clock: Arc::new(SystemClock::new()),
             transport,
             rng: Mutex::new(SmallRng::from_seed(seed)),
             local_identity: None,
@@ -298,6 +298,16 @@ impl Env for ServerEnv {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut guard)
+    }
+}
+
+impl SharedPrimaryStore for ServerEnv {
+    fn shared_primary_store(&self) -> Arc<Self::PrimaryStore> {
+        Arc::clone(&self.primary)
+    }
+
+    fn shared_clock(&self) -> Arc<Self::EnvClock> {
+        Arc::clone(&self.clock)
     }
 }
 
