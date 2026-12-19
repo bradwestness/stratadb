@@ -2,6 +2,7 @@
 
 mod active;
 mod active_scan;
+mod bases;
 mod confirmed_end;
 mod directory;
 mod header;
@@ -32,6 +33,7 @@ use directory::{LockedDirectory, same_file_version};
 use staging::Staging;
 
 pub use active::ActiveSegment;
+pub use bases::{JournalBase, JournalBases, SaveBasesError};
 pub use node::NodeJournal;
 pub use partition::{PartitionJournal, PartitionJournals};
 pub use record::{JournalEntry, SegmentRecord};

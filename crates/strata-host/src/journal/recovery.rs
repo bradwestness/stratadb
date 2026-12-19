@@ -13,7 +13,7 @@ use super::segment_io::replace_replayed_segment as open_replayed_segment;
 use super::segment_io::{
     AtomicSegmentError, acquire_dir_lock, read_segment_header, sync_dir, write_atomic_segment,
 };
-use super::segment_names::{is_partition_binding_name, parse_active_sequence, parse_segment_id};
+use super::segment_names::{is_shared_journal_artifact_name, parse_segment_id};
 use super::state::JournalState;
 
 /// Summary of actions taken when opening and recovering a [`super::FormattedJournal`].
@@ -240,7 +240,7 @@ fn discover_segments(dir: &Path) -> Result<DiscoveredFiles, LogError> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if parse_active_sequence(name).is_some() || is_partition_binding_name(name) {
+        if is_shared_journal_artifact_name(name) {
             return Err(LogError::Corrupt(format!(
                 "shared journal artifact in legacy journal: {}",
                 path.display()

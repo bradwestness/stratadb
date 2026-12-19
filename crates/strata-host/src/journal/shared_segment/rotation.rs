@@ -13,6 +13,7 @@ use crate::journal::segment_names::{active_name, confirmed_end_name};
 
 use super::active::find_active_sequence;
 use super::active_scan::ActiveRecords;
+use super::bases::BaseStore;
 use super::confirmed_end::ConfirmedEnd;
 use super::directory::{LockedDirectory, same_file_version};
 use super::header::{HEADER_BYTES, read_active_header};
@@ -32,6 +33,7 @@ const RECORD_START: u64 = HEADER_BYTES as u64;
 /// after interrupted publication or cleanup. If the sealed name already exists, recovery
 /// validates it and any remaining active files before completing retirement. The caller
 /// can open a new active writer after this operation succeeds.
+/// New sealed copies must follow any sealed boundary recorded in `bases.bin`.
 /// If a pre-upgrade active prefix exceeds the sealed extent limit, this returns
 /// [`LogError::Io`]. Use [`seal_active_segment_split`] with a reserved range of sequences.
 ///
@@ -43,7 +45,8 @@ pub fn seal_active_segment(
     max_record_bytes: u64,
 ) -> Result<(), LogError> {
     let journal = LockedDirectory::open(dir.as_ref())?;
-    seal_locked(&journal, sequence, max_record_bytes, sync_dir)
+    let bases = BaseStore::open(&journal)?;
+    seal_locked(&journal, &bases, sequence, max_record_bytes, sync_dir)
 }
 
 pub(super) fn require_sealed_recovery(
@@ -64,6 +67,7 @@ pub(super) fn require_sealed_recovery(
 
 pub(super) fn seal_locked(
     journal: &LockedDirectory,
+    bases: &BaseStore,
     sequence: NonZeroU64,
     max_record_bytes: u64,
     sync_source: impl FnOnce(&Path) -> Result<(), LogError>,
@@ -72,13 +76,7 @@ pub(super) fn seal_locked(
     journal.require_shared_segments()?;
     let sealed_path = segment_path(journal.path(), sequence);
     let published = inspect(&sealed_path)?.is_some();
-    let active_sequence = find_active_sequence(journal)?;
-    if let Some(active) = active_sequence.filter(|active| *active != sequence && !published) {
-        return Err(LogError::OutOfOrder {
-            expected: active.get(),
-            actual: sequence.get(),
-        });
-    }
+    require_rotation_sequence(journal, bases, sequence, published)?;
 
     let marker = ConfirmedEnd::new(journal.path(), sequence);
     let end = marker.read()?;
@@ -98,6 +96,25 @@ pub(super) fn seal_locked(
     }
     let sealed = SealedCopy::open(sealed_path, sequence, end, max_record_bytes)?;
     retire(journal, sealed, source, &marker, sequence, end)
+}
+
+fn require_rotation_sequence(
+    journal: &LockedDirectory,
+    bases: &BaseStore,
+    sequence: NonZeroU64,
+    published: bool,
+) -> Result<(), LogError> {
+    let active = find_active_sequence(journal)?;
+    if published {
+        return Ok(());
+    }
+    if let Some(active) = active.filter(|active| *active != sequence) {
+        return Err(LogError::OutOfOrder {
+            expected: active.get(),
+            actual: sequence.get(),
+        });
+    }
+    bases.require_uncovered_sequence(journal, sequence)
 }
 
 fn missing_active(sequence: NonZeroU64, end: Option<u64>) -> LogError {

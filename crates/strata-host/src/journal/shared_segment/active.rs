@@ -15,6 +15,7 @@ use crate::journal::segment_names::{active_name, confirmed_end_name, parse_activ
 use crate::journal::shared_format::MAX_CHECKED_EXTENTS;
 
 use super::active_scan::visit_prefix;
+use super::bases::BaseStore;
 use super::confirmed_end::ConfirmedEnd;
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_active_header, read_active_header};
@@ -71,6 +72,8 @@ impl ActiveSegment {
     /// Reopen validates the confirmed prefix and removes bytes beyond it.
     /// The directory has one active segment at a time. Requesting a different unsealed
     /// sequence returns [`LogError::OutOfOrder`] with the existing and requested sequences.
+    /// The requested sequence must follow any sealed boundary recorded in `bases.bin`,
+    /// and the entire covered sealed range must exist.
     /// Publication requires Linux with procfs, hard links, durable directory sync,
     /// and crash-atomic marker replacement from staging into the journal directory.
     /// After a crash during replacement, the canonical name must resolve to either
@@ -84,17 +87,24 @@ impl ActiveSegment {
         max_record_bytes: u64,
     ) -> Result<Self, LogError> {
         let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
-        Self::open_locked(journal, sequence, max_record_bytes)
+        let bases = BaseStore::open(&journal)?;
+        Self::open_locked(journal, &bases, sequence, max_record_bytes)
     }
 
     pub(super) fn open_locked(
         journal: Arc<LockedDirectory>,
+        bases: &BaseStore,
         sequence: NonZeroU64,
         limit: u64,
     ) -> Result<Self, LogError> {
         require_no_split(journal.path())?;
-        journal.require_shared_segments()?;
+        if let Some(covered) = bases.load(&journal)? {
+            covered.validate_layout(&journal.shared_sequences()?)?;
+        } else {
+            journal.require_shared_segments()?;
+        }
         require_current_sequence(&journal, sequence)?;
+        bases.require_uncovered_sequence(&journal, sequence)?;
         let path = journal.path().join(active_name(sequence));
         let staging = Staging::open(journal.path())?;
         staging.reconcile(&journal)?;

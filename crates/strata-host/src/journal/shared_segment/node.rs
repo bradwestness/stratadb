@@ -12,6 +12,7 @@ use crate::journal::segment_io::sync_dir;
 use crate::journal::segment_names::active_name;
 
 use super::active::{PrepareError, find_active_sequence};
+use super::bases::{BaseStore, CoveredBases, JournalBases, SaveBasesError};
 use super::directory::LockedDirectory;
 use super::identity::{PartitionIdentity, has_partition_binding, has_published_bindings};
 use super::promises::{PromiseDirectory, PromiseStore};
@@ -28,6 +29,7 @@ pub struct NodeJournal {
     journal: Arc<LockedDirectory>,
     sealed: Vec<NonZeroU64>,
     active: Option<CurrentSegment>,
+    bases: BaseStore,
     promises: PromiseStore,
     max_record_bytes: u64,
 }
@@ -73,16 +75,19 @@ impl NodeJournal {
         let existing_promises = bound
             .then(|| PromiseStore::open(&journal, PromiseDirectory::RequireExisting))
             .transpose()?;
-        let (sealed, sequence) = recover_layout(&journal, bound)?;
+        let bases = BaseStore::open(&journal)?;
+        let (sealed, sequence) = recover_layout(&journal, bound, &bases)?;
         let promises = match existing_promises {
             Some(promises) => promises,
             None => PromiseStore::open(&journal, PromiseDirectory::CreateIfMissing)?,
         };
-        let segment = ActiveSegment::open_locked(Arc::clone(&journal), sequence, max_record_bytes)?;
+        let segment =
+            ActiveSegment::open_locked(Arc::clone(&journal), &bases, sequence, max_record_bytes)?;
         Ok(Self {
             journal,
             sealed,
             active: Some(CurrentSegment { sequence, segment }),
+            bases,
             promises,
             max_record_bytes,
         })
@@ -160,6 +165,39 @@ impl NodeJournal {
         has_partition_binding(&self.journal, partition_id)
     }
 
+    /// Returns the durable base table prepared for a sealed prefix.
+    pub fn load_bases(&self) -> Result<Option<&JournalBases>, LogError> {
+        self.check_writable()?;
+        Ok(self.bases.load(&self.journal)?.map(|bases| &bases.table))
+    }
+
+    /// Atomically records the partition bases for a sealed prefix.
+    ///
+    /// The caller supplies the exact replay bases for a boundary contained in
+    /// this journal's sealed segments. The journal records the first sealed
+    /// sequence and rejects unsealed boundaries with [`SaveBasesError::UnsealedBoundary`].
+    /// Each new table advances the boundary.
+    /// Resubmitting the identical table is idempotent. A failed publication
+    /// requires reopen before using the journal again.
+    pub fn save_bases(&mut self, table: JournalBases) -> Result<(), SaveBasesError> {
+        self.check_writable()?;
+        let sequence = table.sealed_through();
+        let first_sealed = self
+            .sealed
+            .first()
+            .copied()
+            .filter(|_| self.sealed.binary_search(&sequence).is_ok())
+            .ok_or(SaveBasesError::UnsealedBoundary { sequence })?;
+        self.bases.save(
+            &self.journal,
+            CoveredBases {
+                first_sealed,
+                table,
+            },
+        )?;
+        Ok(())
+    }
+
     /// Monotonically advances the durable promise and witness point for a partition.
     ///
     /// If publication is uncertain, reopen the journal before serving other operations.
@@ -174,6 +212,7 @@ impl NodeJournal {
 
     fn current(&self) -> Result<&CurrentSegment, LogError> {
         self.promises.check_healthy()?;
+        self.bases.check_healthy()?;
         self.active.as_ref().ok_or_else(reopen_required)
     }
 
@@ -187,9 +226,19 @@ impl NodeJournal {
         // Keep the directory lock but make all operations fail closed if any
         // later step is uncertain. Reopen reconciles the on-disk sequence.
         drop(self.active.take());
-        seal_locked(&self.journal, sequence, self.max_record_bytes, sync_dir)?;
-        let segment =
-            ActiveSegment::open_locked(Arc::clone(&self.journal), next, self.max_record_bytes)?;
+        seal_locked(
+            &self.journal,
+            &self.bases,
+            sequence,
+            self.max_record_bytes,
+            sync_dir,
+        )?;
+        let segment = ActiveSegment::open_locked(
+            Arc::clone(&self.journal),
+            &self.bases,
+            next,
+            self.max_record_bytes,
+        )?;
         self.sealed.push(sequence);
         self.active = Some(CurrentSegment {
             sequence: next,
@@ -202,22 +251,30 @@ impl NodeJournal {
 fn recover_layout(
     journal: &LockedDirectory,
     bound: bool,
+    bases: &BaseStore,
 ) -> Result<(Vec<NonZeroU64>, NonZeroU64), LogError> {
     require_no_split(journal.path())?;
     let sealed = journal.shared_sequences()?;
     validate_sequences(&sealed)?;
+    if let Some(bases) = bases.load(journal)? {
+        bases.validate_layout(&sealed)?;
+    }
     let active = find_active_sequence(journal)?;
     if bound && sealed.is_empty() {
         require_bound_active(journal, active)?;
     }
-    let sequence = next_active(journal, &sealed, active)?;
+    let sequence = next_active(journal, bases, &sealed, active)?;
+    confirm_sealed_layout(journal, &sealed)?;
+    Ok((sealed, sequence))
+}
+
+fn confirm_sealed_layout(journal: &LockedDirectory, sealed: &[NonZeroU64]) -> Result<(), LogError> {
     Staging::open(journal.path())?.reconcile(journal)?;
-    for &id in &sealed {
+    for &id in sealed {
         SealedSegment::recover_locked(journal, id, |_| Ok(()))?;
     }
     sync_dir(journal.path())?;
-    journal.verify_path()?;
-    Ok((sealed, sequence))
+    journal.verify_path()
 }
 
 fn require_bound_active(
@@ -258,6 +315,7 @@ fn validate_sequences(sealed: &[NonZeroU64]) -> Result<(), LogError> {
 
 fn next_active(
     journal: &LockedDirectory,
+    bases: &BaseStore,
     sealed: &[NonZeroU64],
     active: Option<NonZeroU64>,
 ) -> Result<NonZeroU64, LogError> {
@@ -269,7 +327,7 @@ fn next_active(
         Some(current) if current == last => {
             // The sealed copy was found under this lock. Finish validating it
             // and retiring the active files regardless of the next active limit.
-            seal_locked(journal, current, u64::MAX, sync_dir)?;
+            seal_locked(journal, bases, current, u64::MAX, sync_dir)?;
         }
         Some(current) if current != next => {
             return Err(LogError::Corrupt(format!(
