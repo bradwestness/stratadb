@@ -38,6 +38,13 @@ pub struct ReclaimedJournalStartup {
 }
 
 impl ReclaimedJournalStartup {
+    /// Returns the anchor that must still match the journal when using this
+    /// proof to resume archive coverage after successfully installing it.
+    #[must_use]
+    pub const fn replay_anchor(&self) -> &LogReplayAnchor {
+        &self.anchor
+    }
+
     /// Verifies the immutable cut and retained expiration entry without publishing any state.
     /// A published activation barrier or fold must prove a local commit through that entry.
     /// Returns `None` when the replica has a complete journal prefix.

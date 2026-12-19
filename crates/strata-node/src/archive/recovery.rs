@@ -70,7 +70,21 @@ impl<'a, S: ObjectStore> ArchiveRecovery<'a, S> {
         store: &'a S,
         head: &'a PartitionHead,
     ) -> Result<Self, RecoveryError> {
-        let mut recovery = Self::open(store, head, LogPoint::default()).await?;
+        Self::open_for_restart_after(store, head, LogPoint::default()).await
+    }
+
+    /// Searches restart archives after an independently verified journal point.
+    /// Includes the outgoing activated incarnation and leaves each candidate
+    /// pending for the caller to verify against the retained local journal.
+    pub async fn open_for_restart_after(
+        store: &'a S,
+        head: &'a PartitionHead,
+        after: LogPoint,
+    ) -> Result<Self, RecoveryError> {
+        if after.epoch > head.epoch {
+            return Err(ReplayError::Anchor.into());
+        }
+        let mut recovery = Self::open(store, head, after).await?;
         if head.activated
             && head
                 .owner_history

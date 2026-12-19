@@ -106,7 +106,7 @@ impl ResumePlan {
 }
 
 pub(super) struct CommittedResume {
-    anchor: Option<LogReplayAnchor>,
+    pub(super) proof: ResumeProof,
     plan: ResumePlan,
 }
 
@@ -118,14 +118,33 @@ impl CommittedResume {
         before_attempt: impl FnMut() -> F + Send,
         install: impl FnOnce(ResumePlan) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Self { anchor, plan } = self;
-        let point = plan.point();
-        let mut pending = Some((plan, install));
+        self.proof
+            .install(ctx, epoch, before_attempt, || install(self.plan))
+            .await
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ResumeProof {
+    anchor: Option<LogReplayAnchor>,
+    point: LogPoint,
+}
+
+impl ResumeProof {
+    pub(super) async fn install<T, F: Future<Output = Result<()>> + Send>(
+        self,
+        ctx: &ServerContext,
+        epoch: Epoch,
+        before_attempt: impl FnMut() -> F + Send,
+        install: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Self { anchor, point } = self;
+        let mut pending = Some(install);
         retry_proof(ctx, epoch, point, before_attempt, |live| {
             if live != anchor {
                 return None;
             }
-            pending.take().map(|(plan, install)| install(plan))
+            pending.take().map(|install| install())
         })
         .await?
         .transpose()
@@ -161,19 +180,62 @@ pub(super) async fn find(
     };
     Ok(search(ctx, head, applied, Proof::Committed, point)
         .await
-        .map(|plan| CommittedResume { anchor, plan }))
+        .map(|plan| CommittedResume {
+            proof: ResumeProof {
+                anchor,
+                point: plan.point(),
+            },
+            plan,
+        }))
 }
 
 pub(super) async fn find_for_restart(
     ctx: &ServerContext,
     head: &PartitionHead,
 ) -> Option<ResumePlan> {
-    let published = head
-        .owner_history
+    let published = restart_published_position(head);
+    search(ctx, head, published, Proof::Restart, LogPoint::default()).await
+}
+
+pub(super) async fn find_for_reclaimed_restart(
+    ctx: &ServerContext,
+    head: &PartitionHead,
+    expected: &LogReplayAnchor,
+) -> Result<Option<CommittedResume>> {
+    let point = expected.base.point;
+    let anchor = retry_proof(
+        ctx,
+        head.epoch,
+        point,
+        || std::future::ready(Ok(())),
+        |live| (live.as_ref() == Some(expected)).then_some(live),
+    )
+    .await?;
+    let Some(anchor) = anchor else {
+        return Ok(None);
+    };
+    Ok(search(
+        ctx,
+        head,
+        restart_published_position(head),
+        Proof::CommittedRestart,
+        point,
+    )
+    .await
+    .map(|plan| CommittedResume {
+        proof: ResumeProof {
+            anchor,
+            point: plan.point(),
+        },
+        plan,
+    }))
+}
+
+fn restart_published_position(head: &PartitionHead) -> LogPosition {
+    head.owner_history
         .get(&head.epoch.0)
         .and_then(|entry| entry.last_position.or(entry.first_position))
-        .unwrap_or(LogPosition(0));
-    search(ctx, head, published, Proof::Restart, LogPoint::default()).await
+        .unwrap_or(LogPosition(0))
 }
 
 async fn retry_proof<T, F: Future<Output = Result<()>> + Send>(
@@ -273,7 +335,10 @@ impl Search<'_> {
             Proof::Committed => {
                 ArchiveRecovery::open(self.store, self.head, self.plan.point).await?
             }
-            Proof::Restart => ArchiveRecovery::open_for_restart(self.store, self.head).await?,
+            Proof::Restart | Proof::CommittedRestart => {
+                ArchiveRecovery::open_for_restart_after(self.store, self.head, self.plan.point)
+                    .await?
+            }
         };
         while self.plan.point.position < self.published {
             match replay.next().await {
@@ -304,7 +369,7 @@ impl Search<'_> {
             return false;
         }
         match self.proof {
-            Proof::Committed => {
+            Proof::Committed | Proof::CommittedRestart => {
                 self.replica
                     .matches_cached_commit(self.head.epoch, entry)
                     .await
@@ -320,5 +385,6 @@ impl Search<'_> {
 
 enum Proof {
     Committed,
+    CommittedRestart,
     Restart,
 }
