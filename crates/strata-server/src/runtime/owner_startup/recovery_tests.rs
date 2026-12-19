@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod trimmed;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::pin;

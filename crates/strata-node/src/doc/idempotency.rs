@@ -225,7 +225,7 @@ impl CachedIdempotency {
 const IDEMPOTENCY_WINDOW_US: i64 = 5 * 60 * 1_000_000;
 const LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 
-fn idempotency_cutoff(committed_hlc_us: i64) -> i64 {
+pub(super) fn idempotency_cutoff(committed_hlc_us: i64) -> i64 {
     committed_hlc_us.saturating_sub(IDEMPOTENCY_WINDOW_US)
 }
 

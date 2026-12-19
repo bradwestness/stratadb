@@ -18,13 +18,28 @@ use super::{DocError, StoredDocument};
 const MAX_BASE_MERGE_ROWS: usize = 65_536;
 
 pub(super) struct RecoveredBase {
-    pub(super) prefix: ManifestPrefix,
+    pub(super) fold: RecoveredFold,
     pub(super) documents: BTreeMap<Bytes, StoredDocument>,
 }
 
 pub(super) struct RecoveredOverlay<S: ObjectStore + 'static> {
-    pub(super) prefix: ManifestPrefix,
+    pub(super) fold: RecoveredFold,
     pub(super) base: BaseSnapshot<'static, S>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RecoveredFold {
+    pub(super) prefix: ManifestPrefix,
+    pub(super) version: NonZeroU64,
+}
+
+impl From<&SstManifest> for RecoveredFold {
+    fn from(manifest: &SstManifest) -> Self {
+        Self {
+            prefix: manifest.prefix(),
+            version: manifest.manifest_version,
+        }
+    }
 }
 
 impl RecoveredBase {
@@ -49,7 +64,7 @@ impl RecoveredBase {
             })
             .await?;
         Ok(merge.map(|merge| Self {
-            prefix: manifest.prefix(),
+            fold: manifest.into(),
             documents: merge.into_documents(),
         }))
     }
@@ -69,7 +84,7 @@ impl RecoveredBase {
         };
         snapshot.verify_tables(env.clock(), None).await?;
         Ok(Some(RecoveredOverlay {
-            prefix: manifest.prefix(),
+            fold: manifest.into(),
             base: snapshot,
         }))
     }

@@ -76,6 +76,8 @@ pub enum DocError {
     Codec(String),
     #[error("SST fold metadata disagrees with the committed journal at {0:?}")]
     FoldedReplayMismatch(LogPosition),
+    #[error(transparent)]
+    ReclaimedReplay(#[from] super::ReclaimedReplayError),
     #[error("document base store: {0}")]
     BaseStore(#[from] crate::sst::SstStoreError),
 }
