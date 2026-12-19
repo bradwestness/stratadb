@@ -8,6 +8,7 @@ mod queue;
 mod recovery;
 mod replay;
 mod segment_io;
+pub mod shared_format;
 mod state;
 mod writer;
 

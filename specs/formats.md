@@ -169,9 +169,26 @@ Offset  Size  Field
 44      4     crc32c         u32 LE (over bytes 0..44)
 ```
 
+Position zero denotes the empty boundary and requires `prev_epoch = 0`. A positive boundary position has a nonzero `prev_epoch` at most the control record's `epoch`.
+
 #### Sealed Segment Index Trailer (`STJX`)
 
-When rolling a segment, the writer appends a compact per-partition extent table (`partition_id`, `min_pos`, `max_pos`, `byte_offset`, `byte_len`) followed by a 32-byte `STJX` footer (`magic`, `version`, `index_offset`, `index_len`, `entry_count`, `crc32c`). On startup, sealed segments read one index instead of scanning every record; an unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
+When rolling a segment, the writer appends the extent table after the last record and finishes with this 32-byte footer:
+
+```text
+Offset  Size  Field
+0       4     magic          "STJX"
+4       1     version        1
+5       3     reserved       0
+8       8     index_offset   u64 LE (absolute, from the start of the segment file)
+16      8     index_len      u64 LE
+24      4     entry_count    u32 LE
+28      4     crc32c         u32 LE (extent table bytes followed by footer bytes 0..28)
+```
+
+Each extent is five little-endian `u64` fields in order: `partition_id`, `min_pos`, `max_pos`, `byte_offset`, and `byte_len`. An extent covers a contiguous run for one partition. A partition can appear in several runs. Extents are in physical order and cover the record area exactly once, from the first record offset through `index_offset`. Every extent has positive length and `min_pos <= max_pos`. Position bounds include control records, so a reset or truncate to an empty boundary can contribute position zero.
+
+The table length is exactly `40 * entry_count` and is at most 64 MiB. Before seeking to the table or allocating extent storage, the reader rejects an `entry_count` greater than the record area length in bytes. A sealed segment reader checks these bounds, extent coverage, and CRC32C using only the footer and table. An unsealed active tail scans record-by-record and stops cleanly at a torn tail (`LD1`–`LD4`).
 
 #### Trimming & Disk Headroom
 
