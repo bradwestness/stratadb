@@ -187,6 +187,7 @@ pub fn map_repl_error(err: &ReplError) -> Status {
             "ACTIVATING",
             Some(unavailable_detail(v1::UnavailableReason::Activating, 0)),
         ),
+        ReplError::ReplayAnchorChanged => Status::unavailable(err.to_string()),
         ReplError::QuorumFailed { .. }
         | ReplError::StagedArchiveTimeout { .. }
         | ReplError::StagedArchiveRequired { .. }

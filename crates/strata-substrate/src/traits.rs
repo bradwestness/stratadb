@@ -10,8 +10,9 @@ use rand::RngCore;
 
 use crate::types::{
     ByteRange, DurabilityClass, Epoch, LogEntry, LogError, LogPoint, LogPosition,
-    LogRecoveryCheckpoint, LogReplayPage, LogReplayView, MonoTime, Object, ObjectMeta, ObjectPath,
-    PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError, WallTime,
+    LogRecoveryCheckpoint, LogReplayAnchor, LogReplayPage, LogReplayView, MonoTime, Object,
+    ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
+    WallTime,
 };
 use crate::{ChildObjectPage, PutAdmission};
 
@@ -244,6 +245,20 @@ pub trait LogDevice: Send + Sync {
         max: usize,
     ) -> impl Future<Output = Result<LogReplayView, LogError>> + Send {
         async move { Ok(self.read_for_replay(from, max).await?.into()) }
+    }
+
+    /// Runs a short callback against a stable, confirmed replay anchor.
+    ///
+    /// Devices supporting live history replacement must serialize the callback
+    /// with reset and cut publication and return `Ok(None)` while one is in flight.
+    /// The callback must not reenter the device or wait on other work.
+    /// The default passes no anchor. On these devices resets and reclamation
+    /// must be coordinated externally with users caching journal history.
+    fn with_replay_anchor<T>(
+        &self,
+        inspect: impl FnOnce(Option<LogReplayAnchor>) -> T,
+    ) -> Result<Option<T>, LogError> {
+        Ok(Some(inspect(None)))
     }
 
     /// Advises the device that entries strictly before `position` are archived and may be reclaimed.

@@ -1,4 +1,5 @@
 mod fold_checkpoint;
+mod replica_base;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -18,8 +19,8 @@ use strata_node::doc::{
 use strata_node::repl::{LogRecord, PartitionOwner, ReplError, ReplicaState};
 use strata_substrate::memory::{ManualClock, MemoryLogDevice, MemoryObjectStore};
 use strata_substrate::{
-    DurabilityClass, Env, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ReplicaMeta,
-    SharedPrimaryStore, Transport, TransportError,
+    DurabilityClass, Env, Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, ObjectStore,
+    ReplicaMeta, SharedPrimaryStore, Transport, TransportError,
 };
 
 const PARTITION: &str = "p0";
@@ -277,6 +278,25 @@ impl Fixture {
         path: &Path,
         context: &[u8],
     ) -> (TestEnv<PartitionJournal>, PartitionOwner) {
+        self.write_journal(path).await;
+        let mut journal = NodeJournal::open(path, SEGMENT_LIMIT).unwrap();
+        let frontier = [(0, self.expiration)].into();
+        let mut plan = journal
+            .plan_oldest_trim_with_context(&frontier)
+            .unwrap()
+            .unwrap();
+        plan.set_replay_context(0, self.cut, context).unwrap();
+        assert_eq!(
+            journal
+                .reclaim_oldest_with_context(&frontier, &plan)
+                .unwrap(),
+            Some(NonZeroU64::MIN)
+        );
+        drop(journal);
+        self.open_trimmed(path).await
+    }
+
+    async fn write_journal(&self, path: &Path) {
         let records = records(self.env.log.read(LogPosition(1), 10).await.unwrap());
         write_sealed_segment(
             path,
@@ -296,20 +316,6 @@ impl Fixture {
         journal
             .save_replica_meta(0, &self.env.log.load_meta().await.unwrap().unwrap())
             .unwrap();
-        let frontier = [(0, self.expiration)].into();
-        let mut plan = journal
-            .plan_oldest_trim_with_context(&frontier)
-            .unwrap()
-            .unwrap();
-        plan.set_replay_context(0, self.cut, context).unwrap();
-        assert_eq!(
-            journal
-                .reclaim_oldest_with_context(&frontier, &plan)
-                .unwrap(),
-            Some(NonZeroU64::MIN)
-        );
-        drop(journal);
-        self.open_trimmed(path).await
     }
 
     async fn open_trimmed(&self, path: &Path) -> (TestEnv<PartitionJournal>, PartitionOwner) {
@@ -368,8 +374,8 @@ fn put_request(name: &str) -> PutRequest {
     }
 }
 
-struct TestEnv<L, P = MemoryLogDevice> {
-    store: Arc<MemoryObjectStore>,
+struct TestEnv<L, P = MemoryLogDevice, S = MemoryObjectStore> {
+    store: Arc<S>,
     clock: Arc<ManualClock>,
     rng: Mutex<SmallRng>,
     log: L,
@@ -410,8 +416,10 @@ impl<L> TestEnv<L> {
     }
 }
 
-impl<L: LogDevice + 'static, P: LogDevice + 'static> Env for TestEnv<L, P> {
-    type PrimaryStore = MemoryObjectStore;
+impl<L: LogDevice + 'static, P: LogDevice + 'static, S: ObjectStore + 'static> Env
+    for TestEnv<L, P, S>
+{
+    type PrimaryStore = S;
     type Log = L;
     type EnvClock = ManualClock;
     type PeerTransport = TestPeer<P>;
@@ -455,7 +463,9 @@ impl<L: LogDevice> Transport for TestPeer<L> {
     }
 }
 
-impl<L: LogDevice + 'static, P: LogDevice + 'static> SharedPrimaryStore for TestEnv<L, P> {
+impl<L: LogDevice + 'static, P: LogDevice + 'static, S: ObjectStore + 'static> SharedPrimaryStore
+    for TestEnv<L, P, S>
+{
     fn shared_primary_store(&self) -> Arc<Self::PrimaryStore> {
         Arc::clone(&self.store)
     }

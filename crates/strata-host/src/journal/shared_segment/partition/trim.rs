@@ -71,8 +71,8 @@ impl JournalTrimmer {
 
     /// Commits the planned cut with verified context for each nonzero base.
     ///
-    /// The caller must coordinate retention with any higher-level readers caching
-    /// log history. The writer rechecks the plan and frontiers before changing the
+    /// Readers caching log history can coordinate installation with the journal's
+    /// replay anchor guard. The writer rechecks the plan and frontiers before changing the
     /// disk and publishes the resulting replay views before returning `Some`.
     /// A later retained reset takes precedence over context from the cut. Returns
     /// `None` if the proof fails or writes advance the boundary during verification.
@@ -206,9 +206,23 @@ impl PartitionWriter {
         let Some(prepared) = prepared else {
             return Ok(None);
         };
-        let sequence = self.journal.commit_live_cut(&prepared, check)?;
-        self.publish_cut(prepared.plan.bases(), &prepared.uses_cut)?;
-        Ok(Some(sequence))
+        self.mark_replay_changes(prepared.uses_cut.iter().copied())?;
+        let result = self
+            .journal
+            .commit_live_cut(&prepared, check)
+            .and_then(|sequence| {
+                self.publish_cut(prepared.plan.bases(), &prepared.uses_cut)?;
+                Ok(Some(sequence))
+            });
+        if let Err(error) = &result {
+            if matches!(error, LogError::Corrupt(_)) {
+                self.fault(error);
+            } else {
+                self.publish_journal_fault(error);
+            }
+        }
+        self.mark_replay_changes(std::iter::empty())?;
+        result
     }
 
     fn validate_attached_promises(&self, check: &ScanCheck<'_>) -> Result<(), LogError> {

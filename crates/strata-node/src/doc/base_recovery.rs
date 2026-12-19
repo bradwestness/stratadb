@@ -90,7 +90,7 @@ impl RecoveredBase {
     }
 }
 
-fn scope(owner: &PartitionOwner) -> Result<ManifestScope, DocError> {
+pub(super) fn scope(owner: &PartitionOwner) -> Result<ManifestScope, DocError> {
     let head = owner.head();
     let generation = NonZeroU64::new(head.generation)
         .ok_or_else(|| DocError::Codec("zero generation during base recovery".into()))?;

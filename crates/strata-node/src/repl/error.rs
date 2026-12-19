@@ -37,6 +37,8 @@ pub enum ReplError {
     StagedArchiveAdmission(Box<JournalUploadError>),
     #[error("missing local log device for full-profile partition owner")]
     MissingLogDevice,
+    #[error("local journal replay anchor changed or is being replaced")]
+    ReplayAnchorChanged,
     #[error("coordination error: {0}")]
     Coord(#[from] CoordError),
     #[error("local log device error: {0}")]
