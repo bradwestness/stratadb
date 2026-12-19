@@ -3,6 +3,7 @@ mod fixture;
 mod fold_checkpoint;
 mod replica_base;
 mod runtime_startup;
+mod sealed_checkpoint;
 mod startup_proof;
 
 use std::num::NonZeroU64;

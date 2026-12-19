@@ -10,6 +10,7 @@ use strata_substrate::{
 };
 
 use crate::TierProfile;
+use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{
     OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState, load_head_for_readback,
 };
@@ -44,6 +45,16 @@ impl ReclaimedJournalStartup {
     #[must_use]
     pub const fn replay_anchor(&self) -> &LogReplayAnchor {
         &self.anchor
+    }
+
+    /// Returns the digest captured before the cut reclaimed its journal entries.
+    /// A recovery caller rechecks the live journal anchor before using the digest.
+    #[must_use]
+    pub fn sealed_recovery_anchor(&self) -> Option<SealedRecoveryAnchor> {
+        let context = self.anchor.base.context.as_deref()?;
+        DocumentReplayContext::decode(context)
+            .ok()?
+            .sealed_recovery_anchor()
     }
 
     /// Verifies the immutable cut and retained expiration entry without publishing any state.
@@ -142,7 +153,8 @@ impl ReclaimedJournalStartup {
             )
             .into());
         }
-        self.verify_head(env).await?;
+        let confirm_head = || verify_head(env, &self.head, &self.token);
+        confirm_head().await?;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         replica
             .install_reclaimed_startup_commit(
@@ -152,24 +164,13 @@ impl ReclaimedJournalStartup {
                 &self.expiration,
                 &self.witness,
                 async {
-                    self.verify_head(env).await?;
+                    confirm_head().await?;
                     // Refresh the observation after the first response has been delivered.
-                    self.verify_head(env).await
+                    confirm_head().await
                 },
             )
             .await?;
         Ok((self.head, self.token))
-    }
-
-    async fn verify_head<E: Env>(&self, env: &E) -> Result<(), DocError> {
-        let (head, token) = read_head(env, &self.head.partition_id).await?;
-        if head != self.head || token != self.token {
-            return Err(ReplError::Fenced {
-                promised_epoch: head.epoch.max(self.head.epoch),
-            }
-            .into());
-        }
-        Ok(())
     }
 }
 
@@ -364,6 +365,21 @@ async fn entry_at(replica: &ReplicaState, point: LogPoint) -> Option<LogEntry> {
         .into_iter()
         .next()
         .filter(|entry| entry.position == point.position && entry.epoch == point.epoch)
+}
+
+pub(super) async fn verify_head<E: Env>(
+    env: &E,
+    expected_head: &PartitionHead,
+    expected_token: &VersionToken,
+) -> Result<(), DocError> {
+    let (head, token) = read_head(env, &expected_head.partition_id).await?;
+    if &head != expected_head || &token != expected_token {
+        return Err(ReplError::Fenced {
+            promised_epoch: head.epoch.max(expected_head.epoch),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn read_head<E: Env>(

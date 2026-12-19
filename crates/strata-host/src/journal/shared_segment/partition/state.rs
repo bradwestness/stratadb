@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use strata_substrate::{
     Epoch, LogEntry, LogError, LogPoint, LogPosition, LogRecoveryCheckpoint, LogReplayAnchor,
-    LogReplayBase,
+    LogReplayBase, LogReplayIncarnation,
 };
 
 use crate::journal::codec::JournalOp;
@@ -25,15 +25,26 @@ pub(super) struct AttachedPartition {
     pub(super) state: JournalState,
     pub(super) attachments: usize,
     pub(super) reset_count: u64,
+    incarnation: LogReplayIncarnation,
 }
 
 impl AttachedPartition {
+    pub(super) fn new(state: JournalState) -> Self {
+        Self {
+            state,
+            attachments: 1,
+            reset_count: 0,
+            incarnation: LogReplayIncarnation::default(),
+        }
+    }
+
     pub(super) fn replay_anchor(&self) -> LogReplayAnchor {
         LogReplayAnchor {
             base: LogReplayBase {
                 point: self.state.base,
                 context: self.state.replay_context.clone(),
             },
+            incarnation: self.incarnation.clone(),
             reset_count: self.reset_count,
         }
     }

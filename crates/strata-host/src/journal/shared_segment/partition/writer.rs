@@ -118,14 +118,7 @@ impl PartitionWriter {
             .write()
             .map_err(|_| poisoned())?
             .partitions
-            .insert(
-                partition_id,
-                AttachedPartition {
-                    state,
-                    attachments: 1,
-                    reset_count: 0,
-                },
-            );
+            .insert(partition_id, AttachedPartition::new(state));
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 //! Verifies document metadata that remains after a committed journal cut.
 
+mod sealed_prefix;
 mod startup;
 
 use std::num::NonZeroU64;
@@ -23,10 +24,13 @@ use super::base_recovery::{RecoveredFold, scope};
 use super::idempotency::idempotency_cutoff;
 use super::{DocError, DocLogRecord};
 
+pub use sealed_prefix::SealedRecoveryCut;
 pub use startup::ReclaimedJournalStartup;
 
 const MAGIC: &[u8; 8] = b"STNJDOC1";
+const SEALED_MAGIC: &[u8; 8] = b"STNJDOC2";
 const HEADER_BYTES: usize = 76;
+const SEALED_DIGEST_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FoldCheckpoint {
@@ -59,6 +63,7 @@ pub struct DocumentReplayContext {
     pub(super) committed_hlc_us: i64,
     expiration_entry: LogPoint,
     checkpoint: FoldCheckpoint,
+    sealed_prefix_digest: Option<[u8; SEALED_DIGEST_BYTES]>,
 }
 
 impl DocumentReplayContext {
@@ -143,6 +148,7 @@ impl DocumentReplayContext {
             committed_hlc_us,
             expiration_entry,
             checkpoint,
+            sealed_prefix_digest: None,
         })
     }
 
@@ -150,8 +156,9 @@ impl DocumentReplayContext {
     #[must_use]
     pub fn encode(&self) -> Bytes {
         let partition = self.scope.partition_id().as_bytes();
-        let mut bytes = BytesMut::with_capacity(HEADER_BYTES + partition.len());
-        bytes.extend_from_slice(MAGIC);
+        let sealed = self.sealed_prefix_digest.is_some();
+        let mut bytes = BytesMut::with_capacity(context_header_bytes(sealed) + partition.len());
+        bytes.extend_from_slice(if sealed { SEALED_MAGIC } else { MAGIC });
         bytes.put_u64_le(self.scope.generation().get());
         put_point(&mut bytes, self.base);
         bytes.put_u64_le(self.last_mutation_position.0);
@@ -159,15 +166,21 @@ impl DocumentReplayContext {
         put_point(&mut bytes, self.expiration_entry);
         bytes.put_u64_le(self.checkpoint.version.get());
         bytes.put_u32_le(self.checkpoint.checksum);
+        if let Some(digest) = self.sealed_prefix_digest {
+            bytes.extend_from_slice(&digest);
+        }
         bytes.extend_from_slice(partition);
         bytes.freeze()
     }
 
     fn decode(mut bytes: &[u8]) -> Result<Self, ReclaimedReplayError> {
-        if !bytes.starts_with(MAGIC) {
-            return Err(ReclaimedReplayError::Invalid("invalid encoding or version"));
-        }
-        if !(HEADER_BYTES + 1..=MAX_LOG_REPLAY_CONTEXT_BYTES).contains(&bytes.len()) {
+        let sealed = match bytes.get(..MAGIC.len()) {
+            Some(magic) if magic == MAGIC => false,
+            Some(magic) if magic == SEALED_MAGIC => true,
+            _ => return Err(ReclaimedReplayError::Invalid("invalid encoding or version")),
+        };
+        if !(context_header_bytes(sealed) + 1..=MAX_LOG_REPLAY_CONTEXT_BYTES).contains(&bytes.len())
+        {
             return Err(ReclaimedReplayError::Invalid("invalid context length"));
         }
         bytes.advance(MAGIC.len());
@@ -182,18 +195,25 @@ impl DocumentReplayContext {
                 .ok_or(ReclaimedReplayError::Invalid("zero checkpoint version"))?,
             checksum: bytes.get_u32_le(),
         };
+        let sealed_prefix_digest = sealed.then(|| {
+            let mut digest = [0; SEALED_DIGEST_BYTES];
+            bytes.copy_to_slice(&mut digest);
+            digest
+        });
         let partition = std::str::from_utf8(bytes)
             .map_err(|_| ReclaimedReplayError::Invalid("invalid partition ID"))?;
         let scope = ManifestScope::new(generation, partition)
             .map_err(|_| ReclaimedReplayError::Invalid("invalid partition ID"))?;
-        Self::from_cut(
+        let mut context = Self::from_cut(
             scope,
             base,
             last_mutation_position,
             committed_hlc_us,
             expiration_entry,
             checkpoint,
-        )
+        )?;
+        context.sealed_prefix_digest = sealed_prefix_digest;
+        Ok(context)
     }
 
     pub(super) async fn verify<E: Env>(
@@ -335,6 +355,10 @@ impl DocumentReplayContext {
         }
         Ok(())
     }
+}
+
+const fn context_header_bytes(sealed: bool) -> usize {
+    HEADER_BYTES + if sealed { SEALED_DIGEST_BYTES } else { 0 }
 }
 
 fn put_point(bytes: &mut BytesMut, point: LogPoint) {

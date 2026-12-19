@@ -52,6 +52,39 @@ fn rejects_malformed_or_inconsistent_replay_context() {
 }
 
 #[test]
+fn sealed_prefix_digest_round_trips_in_a_versioned_context() {
+    let legacy = context();
+    let legacy_bytes = legacy.encode();
+    assert!(legacy_bytes.starts_with(b"STNJDOC1"));
+    let legacy = DocumentReplayContext::decode(&legacy_bytes).unwrap();
+    assert!(legacy.sealed_recovery_anchor().is_none());
+    let mut sealed = legacy;
+    sealed.sealed_prefix_digest = Some([0xa5; SEALED_DIGEST_BYTES]);
+    let encoded = sealed.encode();
+    assert!(encoded.starts_with(b"STNJDOC2"));
+    assert_eq!(&encoded[8..HEADER_BYTES], &legacy_bytes[8..HEADER_BYTES]);
+    assert_eq!(
+        &encoded[context_header_bytes(true)..],
+        &legacy_bytes[HEADER_BYTES..]
+    );
+    assert_eq!(DocumentReplayContext::decode(&encoded).unwrap(), sealed);
+    let anchor = sealed.sealed_recovery_anchor().unwrap();
+    assert_eq!(anchor.point, sealed.base);
+    assert_eq!(anchor.digest, [0xa5; SEALED_DIGEST_BYTES]);
+    for len in 0..=context_header_bytes(true) {
+        assert!(DocumentReplayContext::decode(&encoded[..len]).is_err());
+    }
+    let mut wrong_point = LogReplayBase {
+        point: point(4, 2),
+        context: Some(encoded),
+    };
+    assert!(DocumentReplayContext::from_base(&wrong_point, &sealed.scope).is_err());
+    wrong_point.point = sealed.base;
+    let other_generation = ManifestScope::new(NonZeroU64::new(2).unwrap(), "p0").unwrap();
+    assert!(DocumentReplayContext::from_base(&wrong_point, &other_generation).is_err());
+}
+
+#[test]
 fn requires_folded_replay_metadata_covering_the_cut() {
     let context = context();
     let valid = ManifestPrefix {

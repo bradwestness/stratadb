@@ -222,14 +222,9 @@ impl PartitionJournal {
         )?;
         let state = replay::recover(&mut journal, partition_id)?;
         let mut published = PublishedPartitions::default();
-        published.partitions.insert(
-            partition_id,
-            AttachedPartition {
-                state,
-                attachments: 1,
-                reset_count: 0,
-            },
-        );
+        published
+            .partitions
+            .insert(partition_id, AttachedPartition::new(state));
         let queue = Arc::new(WriteQueue::new());
         let attachment = Arc::new(Attachment::new(partition_id, &queue));
         attachment.attached.store(true, Ordering::Release);
