@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use strata_keys::KeyError;
+use strata_substrate::LogPosition;
 use thiserror::Error;
 
 use crate::repl::ReplError;
@@ -73,6 +74,8 @@ pub enum DocError {
     Repl(#[from] ReplError),
     #[error("document log codec error: {0}")]
     Codec(String),
+    #[error("SST fold metadata disagrees with the committed journal at {0:?}")]
+    FoldedReplayMismatch(LogPosition),
     #[error("document base store: {0}")]
     BaseStore(#[from] crate::sst::SstStoreError),
 }

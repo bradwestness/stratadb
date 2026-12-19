@@ -255,7 +255,10 @@ pub fn map_doc_error(err: &DocError) -> Status {
         ),
         DocError::Patch(patch_err) => map_patch_error(patch_err),
         DocError::Repl(repl_err) => map_repl_error(repl_err),
-        DocError::Codec(_) | DocError::BaseStore(_) | DocError::MutationReadRequired(_) => {
+        DocError::Codec(_)
+        | DocError::FoldedReplayMismatch(_)
+        | DocError::BaseStore(_)
+        | DocError::MutationReadRequired(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }
     }

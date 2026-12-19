@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Cached idempotency responses obey the same five-minute committed-HLC window as journal-backed lookups. An applied commit can expire a response even when it remains in the bounded cache.
 
 ### Added
+- Owner recovery checks an SST fold's replay metadata against the journal before installing the document base.
 - Published SST folds can record the applied entry's epoch and the latest document log position alongside their committed HLC. Barrier-only advances preserve the previous document position.
 - The node journal can reclaim one eligible sealed segment after verifying its surviving suffix. It persists the partition replay bases before unlinking and completes an interrupted removal on reopen. Standalone restore can repair a required segment whose confirmed-end marker survives, and split retries check for gaps before extending the committed suffix.
 - The shared journal can plan replay bases for its oldest sealed segment from per-partition retention points. It verifies each candidate extent and applies its resets and truncations to recover the exact points and checkpoints.
