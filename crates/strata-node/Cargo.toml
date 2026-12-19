@@ -17,6 +17,7 @@ strata-keys.workspace = true
 strata-substrate.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 toml.workspace = true

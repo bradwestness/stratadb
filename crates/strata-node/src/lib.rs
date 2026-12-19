@@ -9,6 +9,7 @@ pub mod coord;
 pub mod doc;
 pub mod hlc;
 pub mod repl;
+pub mod sst;
 
 pub use hlc::{BoundedHlc, DEFAULT_HLC_DRIFT_BOUND_US};
 
