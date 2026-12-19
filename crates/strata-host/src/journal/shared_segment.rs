@@ -6,6 +6,7 @@ mod confirmed_end;
 mod directory;
 mod header;
 mod node;
+mod partition;
 mod promises;
 mod record;
 mod rotation;
@@ -30,6 +31,7 @@ use staging::Staging;
 
 pub use active::ActiveSegment;
 pub use node::NodeJournal;
+pub use partition::{PartitionJournal, PartitionJournals};
 pub use record::{JournalEntry, SegmentRecord};
 pub use rotation::{seal_active_segment, seal_active_segment_split};
 pub use writer::{PendingSealedSegment, SealedWriteError, write_sealed_segment};

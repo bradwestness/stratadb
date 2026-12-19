@@ -164,7 +164,7 @@ impl JournalState {
     }
 }
 
-fn validate_append(
+pub(crate) fn validate_append(
     base_position: LogPosition,
     last_position: LogPosition,
     truncate_after: Option<LogPosition>,

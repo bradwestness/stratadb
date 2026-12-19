@@ -11,24 +11,24 @@ use tokio::sync::oneshot;
 use super::JournalConfig;
 use super::codec::JournalOp;
 
-pub(crate) struct WriteRequest {
-    pub op: JournalOp,
+pub(crate) struct WriteRequest<T = JournalOp> {
+    pub op: T,
     pub approx_bytes: usize,
     pub reply: oneshot::Sender<Result<(), LogError>>,
 }
 
-struct QueueState {
-    pending: VecDeque<WriteRequest>,
+struct QueueState<T> {
+    pending: VecDeque<WriteRequest<T>>,
     closed: bool,
 }
 
 /// Thread-safe submission queue supporting zero-latency coalescing and optional timed batching.
-pub(crate) struct WriteQueue {
-    state: Mutex<QueueState>,
+pub(crate) struct WriteQueue<T = JournalOp> {
+    state: Mutex<QueueState<T>>,
     notify: Condvar,
 }
 
-impl WriteQueue {
+impl<T> WriteQueue<T> {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(QueueState {
@@ -39,7 +39,7 @@ impl WriteQueue {
         }
     }
 
-    pub(crate) fn submit(&self, req: WriteRequest) -> Result<(), LogError> {
+    pub(crate) fn submit(&self, req: WriteRequest<T>) -> Result<(), LogError> {
         let mut guard = self
             .state
             .lock()
@@ -63,7 +63,7 @@ impl WriteQueue {
     ///
     /// Called when the writer thread exits so callers never deadlock waiting on `rx.await`.
     pub(crate) fn close_and_drain(&self, reason: &str) {
-        let drained: Vec<WriteRequest> = {
+        let drained: Vec<WriteRequest<T>> = {
             let mut guard = self
                 .state
                 .lock()
@@ -78,7 +78,7 @@ impl WriteQueue {
     }
 
     /// Blocks until at least one request arrives, then coalesces additional queued requests.
-    pub(crate) fn next_batch(&self, cfg: &JournalConfig) -> Option<Vec<WriteRequest>> {
+    pub(crate) fn next_batch(&self, cfg: &JournalConfig) -> Option<Vec<WriteRequest<T>>> {
         let mut guard = self.state.lock().ok()?;
         while guard.pending.is_empty() && !guard.closed {
             guard = self.notify.wait(guard).ok()?;
@@ -121,13 +121,13 @@ const fn effective_max_batch_bytes(cfg: &JournalConfig) -> usize {
     }
 }
 
-const fn batch_full(batch: &[WriteRequest], batch_bytes: usize, cfg: &JournalConfig) -> bool {
+const fn batch_full<T>(batch: &[WriteRequest<T>], batch_bytes: usize, cfg: &JournalConfig) -> bool {
     batch.len() >= cfg.max_batch_ops || batch_bytes >= effective_max_batch_bytes(cfg)
 }
 
-fn drain_available(
-    pending: &mut VecDeque<WriteRequest>,
-    batch: &mut Vec<WriteRequest>,
+fn drain_available<T>(
+    pending: &mut VecDeque<WriteRequest<T>>,
+    batch: &mut Vec<WriteRequest<T>>,
     batch_bytes: &mut usize,
     cfg: &JournalConfig,
 ) {
