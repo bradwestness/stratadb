@@ -16,6 +16,7 @@ pub mod json_scan;
 pub mod json_splice;
 mod json_validate;
 mod lookup;
+mod reclaimed_replay;
 pub mod record;
 mod replay;
 mod replica_view;
@@ -39,6 +40,7 @@ pub use fold::{
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use lookup::OwnerReadView;
+pub use reclaimed_replay::{DocumentReplayContext, ReclaimedReplayError};
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
 pub use replica_view::ReplicaDocumentView;
 pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};

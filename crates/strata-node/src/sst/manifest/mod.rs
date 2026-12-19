@@ -19,6 +19,7 @@ pub use writer::{
     ManifestWriter, ReservedCompaction,
 };
 
+pub(crate) use io::read_manifest_checkpoint;
 pub(crate) use {model::ManifestPrefix, writer::ReservedManifest};
 
 use strata_substrate::{Epoch, LogError, ObjectPath, StoreError};

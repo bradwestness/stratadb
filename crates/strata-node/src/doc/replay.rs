@@ -7,15 +7,14 @@ use strata_substrate::{Env, Epoch, LogEntry, LogPosition, SharedPrimaryStore};
 
 use crate::hlc::BoundedHlc;
 
-use crate::repl::{LogRecord, PartitionOwner, ReplError};
-use crate::sst::manifest::ManifestPrefix;
-
-use super::base_recovery::RecoveredBase;
+use super::base_recovery::{RecoveredBase, RecoveredFold};
 use super::error::DocError;
 use super::idempotency::IdempotencyTable;
+use super::reclaimed_replay::{DocumentReplayContext, ReclaimedReplayError};
 use super::record::DocLogRecord;
 use super::store::PartitionDocumentStore;
 use super::types::{DocStoreConfig, DocumentVersion};
+use crate::repl::{LogRecord, PartitionOwner, ReplError};
 
 const REPLAY_PAGE_SIZE: usize = 512;
 
@@ -50,8 +49,11 @@ impl PartitionDocumentStore {
     ) -> Result<Self, DocError> {
         validate_config(&config)?;
         let mut store = Self::new_recovered(owner, config)?;
-        if let Some(base) = RecoveredBase::load(&store.owner, env).await? {
-            store.replay_folded_prefix(base.prefix).await?;
+        let base = RecoveredBase::load(&store.owner, env).await?;
+        store
+            .replay_folded_prefix(env, base.as_ref().map(|base| base.fold))
+            .await?;
+        if let Some(base) = base {
             store.state.load_documents(base.documents);
         }
         store.sync_applied_log().await?;
@@ -68,8 +70,11 @@ impl PartitionDocumentStore {
         validate_config(&config)?;
         let mut store = Self::new_recovered(owner, config)?;
         store.state.enable_overlay();
-        if let Some(base) = RecoveredBase::pin(&store.owner, env).await? {
-            store.replay_folded_prefix(base.prefix).await?;
+        let base = RecoveredBase::pin(&store.owner, env).await?;
+        store
+            .replay_folded_prefix(env, base.as_ref().map(|base| base.fold))
+            .await?;
+        if let Some(base) = base {
             store.state.install_base(Arc::new(base.base));
         }
         store.sync_applied_log().await?;
@@ -147,10 +152,19 @@ impl PartitionDocumentStore {
         }
         self.sync_applied_log().await
     }
-    async fn replay_folded_prefix(&mut self, prefix: ManifestPrefix) -> Result<(), DocError> {
+    async fn replay_folded_prefix<E: Env>(
+        &mut self,
+        env: &E,
+        fold: Option<RecoveredFold>,
+    ) -> Result<(), DocError> {
+        let base_epoch = self.restore_reclaimed_metadata(env, fold).await?;
+        let Some(RecoveredFold { prefix, .. }) = fold else {
+            return Ok(());
+        };
         let epoch = self
             .replay_through(prefix.applied_position, Replay::Metadata)
-            .await?;
+            .await?
+            .or(base_epoch);
         if let Some(replay) = prefix.folded_replay
             && (epoch != Some(replay.applied_epoch)
                 || self.last_mutation_position != replay.last_mutation_position
@@ -159,6 +173,26 @@ impl PartitionDocumentStore {
             return Err(DocError::FoldedReplayMismatch(prefix.applied_position));
         }
         Ok(())
+    }
+
+    async fn restore_reclaimed_metadata<E: Env>(
+        &mut self,
+        env: &E,
+        fold: Option<RecoveredFold>,
+    ) -> Result<Option<Epoch>, DocError> {
+        let base = self.owner.local_replica().replay_base_with_context().await;
+        let Some(base) = base.filter(|base| base.point.position.0 != 0) else {
+            return Ok(None);
+        };
+        let fold = fold.ok_or(ReclaimedReplayError::BaseCoverage(base.point))?;
+        let context = DocumentReplayContext::verify(base, fold, &self.owner, env).await?;
+        self.applied_position = context.base.position;
+        self.last_mutation_position = context.last_mutation_position;
+        self.committed_hlc_us = context.committed_hlc_us;
+        let hlc = u64::try_from(context.committed_hlc_us)
+            .map_err(|_| ReclaimedReplayError::Invalid("negative committed HLC"))?;
+        self.hlc.observe_committed_hlc(hlc);
+        Ok(Some(context.base.epoch))
     }
 
     async fn replay_through(

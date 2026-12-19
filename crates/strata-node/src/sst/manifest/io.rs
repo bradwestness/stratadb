@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -143,12 +144,10 @@ pub(super) async fn read_visible_manifest(
     current: &CurrentManifest,
     mode: MetadataIo,
 ) -> Result<(Bytes, SstManifest), ManifestError> {
-    let object = read_bytes(store, path, MAX_MANIFEST_BYTES, mode).await?;
-    if current.manifest_crc32c != Some(crc32c(&object.bytes)) {
-        return Err(ManifestError::Checksum(path.clone()));
-    }
-    let manifest: SstManifest = serde_json::from_slice(&object.bytes)?;
-    manifest.validate(scope)?;
+    let checksum = current
+        .manifest_crc32c
+        .ok_or_else(|| ManifestError::Checksum(path.clone()))?;
+    let (bytes, manifest) = read_bound_manifest(store, scope, path, checksum, mode).await?;
     if manifest.manifest_version.get() != current.manifest_version
         || manifest.writer_epoch > current.writer_epoch
         || manifest.applied_position != current.applied_position
@@ -157,6 +156,40 @@ pub(super) async fn read_visible_manifest(
             "current pointer does not match its manifest",
         ));
     }
+    Ok((bytes, manifest))
+}
+
+/// Loads immutable fold metadata pinned by the version and checksum of a published manifest.
+pub(crate) async fn read_manifest_checkpoint(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    version: NonZeroU64,
+    checksum: u32,
+) -> Result<SstManifest, ManifestError> {
+    let path = scope.manifest_path(version)?;
+    let (_, manifest) =
+        read_bound_manifest(store, scope, &path, checksum, MetadataIo::Background).await?;
+    if manifest.manifest_version != version {
+        return Err(ManifestError::Invalid(
+            "checkpoint manifest version mismatch",
+        ));
+    }
+    Ok(manifest)
+}
+
+async fn read_bound_manifest(
+    store: &impl ObjectStore,
+    scope: &ManifestScope,
+    path: &ObjectPath,
+    checksum: u32,
+    mode: MetadataIo,
+) -> Result<(Bytes, SstManifest), ManifestError> {
+    let object = read_bytes(store, path, MAX_MANIFEST_BYTES, mode).await?;
+    if checksum != crc32c(&object.bytes) {
+        return Err(ManifestError::Checksum(path.clone()));
+    }
+    let manifest: SstManifest = serde_json::from_slice(&object.bytes)?;
+    manifest.validate(scope)?;
     Ok((object.bytes, manifest))
 }
 
