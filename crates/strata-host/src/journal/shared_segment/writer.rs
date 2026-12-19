@@ -12,6 +12,8 @@ use thiserror::Error;
 use crate::journal::segment_io::{sync_dir, write_temp};
 use crate::journal::shared_format::{JournalExtent, MAX_CHECKED_EXTENTS, SegmentIndex};
 
+use crate::journal::segment_names::{active_name, confirmed_end_name};
+
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_header};
 use super::record::read_exact;
@@ -150,8 +152,9 @@ fn publication_mismatch() -> LogError {
 ///
 /// Records are streamed into a private staging file. The complete file is made read-only,
 /// synced, and linked by descriptor before staging cleanup and directory sync. An existing
-/// sequence is never replaced. Publication requires Linux with procfs, directory sync, and
-/// filesystem hard links. Restores that modify a live journal must take the same directory lock.
+/// sealed or active sequence is never replaced. Publication requires Linux with procfs,
+/// directory sync, and filesystem hard links. Restores that modify a live journal must
+/// take the same directory lock.
 /// `max_record_bytes` bounds the record area that the caller assigns to this segment.
 pub fn write_sealed_segment(
     dir: impl AsRef<Path>,
@@ -193,7 +196,7 @@ pub(super) fn write_with_link(
     journal.require_shared_segments()?;
     let staging = Staging::open(journal.path())?;
     staging.reconcile()?;
-    require_absent(&path)?;
+    require_unoccupied(&journal, sequence)?;
     let (synced_file, (len, digest)) = write_temp(
         OpenOptions::new().write(true).create_new(true),
         staging.path(),
@@ -203,7 +206,7 @@ pub(super) fn write_with_link(
             Ok(written)
         },
     )?;
-    if let Err(error) = preflight_link(&journal, &synced_file, &staging, &path) {
+    if let Err(error) = preflight_link(&journal, &synced_file, &staging, sequence) {
         staging.reconcile()?;
         return Err(error.into());
     }
@@ -231,13 +234,19 @@ fn preflight_link(
     journal: &LockedDirectory,
     file: &File,
     staging: &Staging,
-    path: &Path,
+    sequence: NonZeroU64,
 ) -> Result<(), LogError> {
     staging.verify_path(journal.path())?;
     verify_path_identity(file, staging.path())?;
     journal.verify_path()?;
     journal.require_shared_segments()?;
-    require_absent(path)
+    require_unoccupied(journal, sequence)
+}
+
+fn require_unoccupied(journal: &LockedDirectory, sequence: NonZeroU64) -> Result<(), LogError> {
+    require_absent(&segment_path(journal.path(), sequence))?;
+    require_absent(&journal.path().join(active_name(sequence)))?;
+    require_absent(&journal.path().join(confirmed_end_name(sequence)))
 }
 
 fn seal_file(file: &File) -> io::Result<()> {

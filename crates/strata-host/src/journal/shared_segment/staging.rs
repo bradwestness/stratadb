@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 use std::fs::DirBuilder;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 
 use strata_substrate::LogError;
 
+use crate::journal::segment_io::sync_dir;
+
 #[cfg(target_os = "linux")]
 use super::directory::descriptor_path;
-use super::directory::same_inode;
+use super::directory::{LockedDirectory, same_file_version, same_inode};
 
 const NAME: &str = ".shared-journal-staging";
 #[cfg(target_os = "linux")]
@@ -74,6 +76,36 @@ impl Staging {
         Ok(())
     }
 
+    /// Installs a previously synced staging inode and durably publishes its new name.
+    /// The filesystem must provide crash-atomic rename across these directories so
+    /// replacement preserves a readable marker at the destination across a crash.
+    pub(super) fn replace(
+        &self,
+        journal: &LockedDirectory,
+        file: &File,
+        destination: &Path,
+    ) -> Result<Metadata, LogError> {
+        journal.verify_path()?;
+        self.verify_path(journal.path())?;
+        let staged = file
+            .metadata()
+            .map_err(|err| staging_io(self.path(), &err))?;
+        verify_file(self.path(), &staged)?;
+        fs::rename(self.path(), destination).map_err(|err| staging_io(destination, &err))?;
+        let published = file
+            .metadata()
+            .map_err(|err| staging_io(destination, &err))?;
+        // Rename changes ctime. Check identity and length against the staged file first.
+        if staged.len() != published.len() {
+            return Err(changed_file(destination));
+        }
+        self.sync()?;
+        sync_dir(journal.path())?;
+        verify_file(destination, &published)?;
+        journal.verify_path()?;
+        Ok(published)
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn named_segment(journal: &Path) -> PathBuf {
         journal.join(NAME).join(SEGMENT_NAME)
@@ -87,10 +119,26 @@ impl Staging {
             Err(err) => return Err(staging_io(staged, &err)),
         }
         // Retry the sync even if an earlier attempt already removed the name.
+        self.sync()
+    }
+
+    fn sync(&self) -> Result<(), LogError> {
         self.directory
             .sync_all()
-            .map_err(|err| staging_io(staged, &err))
+            .map_err(|err| staging_io(self.path(), &err))
     }
+}
+
+fn verify_file(path: &Path, expected: &Metadata) -> Result<(), LogError> {
+    let current = fs::symlink_metadata(path).map_err(|err| staging_io(path, &err))?;
+    if !same_file_version(expected, &current) {
+        return Err(changed_file(path));
+    }
+    Ok(())
+}
+
+fn changed_file(path: &Path) -> LogError {
+    LogError::Corrupt(format!("shared journal file changed at {}", path.display()))
 }
 
 fn invalid_directory(path: &Path) -> LogError {
@@ -102,7 +150,7 @@ fn invalid_directory(path: &Path) -> LogError {
 
 fn staging_io(path: &Path, error: &io::Error) -> LogError {
     LogError::Io(format!(
-        "reconcile sealed segment staging at {}: {error}",
+        "shared journal staging at {}: {error}",
         path.display()
     ))
 }

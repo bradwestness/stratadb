@@ -13,6 +13,7 @@ use super::segment_io::replace_replayed_segment as open_replayed_segment;
 use super::segment_io::{
     AtomicSegmentError, acquire_dir_lock, read_segment_header, sync_dir, write_atomic_segment,
 };
+use super::segment_names::{parse_active_sequence, parse_segment_id};
 use super::state::JournalState;
 
 /// Summary of actions taken when opening and recovering a [`super::FormattedJournal`].
@@ -239,6 +240,12 @@ fn discover_segments(dir: &Path) -> Result<DiscoveredFiles, LogError> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if parse_active_sequence(name).is_some() {
+            return Err(LogError::Corrupt(format!(
+                "shared active journal artifact in legacy journal: {}",
+                path.display()
+            )));
+        }
         if Path::new(name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
@@ -287,11 +294,6 @@ fn remove_obsolete_files(
         sync_dir(dir)?;
     }
     Ok(())
-}
-
-pub(crate) fn parse_segment_id(name: &str) -> Option<u64> {
-    let middle = name.strip_prefix("seg-")?.strip_suffix(".log")?;
-    middle.parse::<u64>().ok()
 }
 
 fn locate_latest_snapshot(segments: &[(u64, PathBuf)]) -> Result<(usize, SegmentHeader), LogError> {

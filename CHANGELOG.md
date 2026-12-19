@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Added durable batch append and restart recovery for the active shared journal segment. Recovery checks every record through the durable confirmed-end marker and discards any unconfirmed batch beyond it. Active segments require a durably provisioned journal directory, crash-atomic marker replacement, and a storage stack that preserves the confirmed prefix across interrupted appends and tail truncation.
 - Added atomic publication and indexed reopen for sealed shared journal segments. Each segment carries STJC controls and STLE v3 entries for multiple partitions. Durable recovery confirms the segment name before replay reads and verifies the selected partition's extents.
 - Added the shared journal codecs for fixed-size `STJC` reset and truncate records and `STJX` sealed segment indexes. Index reads validate record coverage and checksums without scanning the journal records.
 - Graceful full-profile owner shutdown attempts a final commit heartbeat after draining mutations. Eventual reads from an applied follower view can continue during owner publication, and followers reconcile interrupted journal appends locally so bounded suffix reads can resume without peer traffic.
