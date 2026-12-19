@@ -1,6 +1,7 @@
 //! Atomically publishes the recovery bases for a sealed prefix of the journal.
 
 mod codec;
+mod trim_marker;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -15,12 +16,14 @@ use strata_substrate::{LogError, LogPoint, LogRecoveryCheckpoint};
 use thiserror::Error;
 
 use crate::journal::segment_io::{sync_dir, write_temp};
-use crate::journal::segment_names::BASES_FILE;
+use crate::journal::segment_names::{BASES_FILE, active_name};
 
 use super::directory::{LockedDirectory, same_file_version};
 use super::open_segment_file;
 use super::record::read_exact;
 use super::staging::Staging;
+
+pub(super) use trim_marker::confirm_trim_marker;
 
 /// State needed to resume replay for a partition after a sealed prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,36 +92,138 @@ impl JournalBases {
     pub const fn partitions(&self) -> &BTreeMap<u64, JournalBase> {
         &self.partitions
     }
+
+    pub(super) fn carry_forward(self, previous: &Self) -> Result<Self, LogError> {
+        let mut partitions = previous.partitions.clone();
+        partitions.extend(self.partitions);
+        Self::new(self.sealed_through, partitions)
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CoveredBases {
-    pub(super) first_sealed: NonZeroU64,
     pub(super) table: JournalBases,
+    pub(super) coverage: Coverage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coverage {
+    Prepared { first_sealed: NonZeroU64 },
+    Committed { suffix_through: NonZeroU64 },
 }
 
 impl CoveredBases {
+    pub(super) fn trim_boundary(&self) -> Option<NonZeroU64> {
+        match self.coverage {
+            Coverage::Prepared { .. } => None,
+            Coverage::Committed { .. } => Some(self.table.sealed_through()),
+        }
+    }
+
     // The discovered canonical sequences are sorted and unique.
     pub(super) fn validate_layout(&self, sealed: &[NonZeroU64]) -> Result<(), LogError> {
         let boundary = self.table.sealed_through();
+        let Coverage::Prepared { first_sealed } = self.coverage else {
+            return validate_trimmed_layout(sealed, boundary);
+        };
         let boundary_index = sealed
             .binary_search(&boundary)
             .map_err(|_| codec::invalid(&format!("missing sealed sequence {boundary}")))?;
-        if sealed.first() != Some(&self.first_sealed) {
+        if sealed.first() != Some(&first_sealed) {
             return Err(codec::invalid(&format!(
-                "sealed range must start at first sealed sequence {}",
-                self.first_sealed
+                "sealed range must start at first sealed sequence {first_sealed}"
             )));
         }
         // The boundary can only be this far from the first entry if every
         // intervening sequence is present.
-        if boundary_index as u64 != boundary.get() - self.first_sealed.get() {
+        if boundary_index as u64 != boundary.get() - first_sealed.get() {
             return Err(codec::invalid(
                 "sequence gap within the covered sealed range",
             ));
         }
         Ok(())
     }
+
+    pub(super) fn validate_active(
+        &self,
+        journal: &LockedDirectory,
+        sealed: &[NonZeroU64],
+        sequence: NonZeroU64,
+    ) -> Result<(), LogError> {
+        self.validate_layout(sealed)?;
+        let Some(cut) = self.trim_boundary() else {
+            return Ok(());
+        };
+        let last = sealed.last().copied().unwrap_or(cut);
+        let expected = last
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| codec::invalid("trimmed journal has exhausted its sequence space"))?;
+        if sequence.get() != expected {
+            return Err(LogError::OutOfOrder {
+                expected,
+                actual: sequence.get(),
+            });
+        }
+        self.validate_suffix(journal, sealed, Some(sequence))
+    }
+
+    pub(super) fn validate_sealed_with(
+        &self,
+        sealed: &mut Vec<NonZeroU64>,
+        sequence: NonZeroU64,
+    ) -> Result<(), LogError> {
+        if let Err(index) = sealed.binary_search(&sequence) {
+            sealed.insert(index, sequence);
+        }
+        self.validate_layout(sealed)
+    }
+
+    pub(super) fn validate_suffix(
+        &self,
+        journal: &LockedDirectory,
+        sealed: &[NonZeroU64],
+        active: Option<NonZeroU64>,
+    ) -> Result<(), LogError> {
+        let Coverage::Committed { suffix_through } = self.coverage else {
+            return Ok(());
+        };
+        let last = sealed
+            .last()
+            .copied()
+            .unwrap_or(self.table.sealed_through());
+        if last >= suffix_through {
+            return Ok(());
+        }
+        if active == last.checked_add(1)
+            && active == Some(suffix_through)
+            && file_version(&journal.path().join(active_name(suffix_through)))?.is_some()
+        {
+            // The active opener validates the confirmed-end marker and records.
+            return Ok(());
+        }
+        Err(codec::invalid(&format!(
+            "retained suffix is missing journal sequence {suffix_through}"
+        )))
+    }
+}
+
+fn validate_trimmed_layout(sealed: &[NonZeroU64], boundary: NonZeroU64) -> Result<(), LogError> {
+    if sealed
+        .first()
+        .is_some_and(|first| first.get() != boundary.get() + 1)
+    {
+        return Err(codec::invalid(&format!(
+            "retained sealed range must continue at trim boundary {boundary}"
+        )));
+    }
+    if sealed
+        .windows(2)
+        .any(|pair| pair[0].checked_add(1) != Some(pair[1]))
+    {
+        return Err(codec::invalid("sequence gap in the retained sealed range"));
+    }
+    Ok(())
 }
 
 fn valid_point(point: LogPoint) -> bool {
@@ -142,6 +247,15 @@ impl BaseStore {
         let published = file_version(&path)?
             .map(|version| read_published(journal, &path, version))
             .transpose()?;
+        if trim_marker::is_present(journal)?
+            && published
+                .as_ref()
+                .is_none_or(|table| table.bases.trim_boundary().is_none())
+        {
+            return Err(codec::invalid(
+                "trimmed journal requires its committed base table",
+            ));
+        }
         let store = Self {
             path,
             published,
@@ -176,17 +290,58 @@ impl BaseStore {
         }
     }
 
+    pub(super) fn trim_boundary(
+        &self,
+        journal: &LockedDirectory,
+    ) -> Result<Option<NonZeroU64>, LogError> {
+        Ok(self.load(journal)?.and_then(CoveredBases::trim_boundary))
+    }
+
+    pub(super) fn advance_suffix(
+        &mut self,
+        journal: &LockedDirectory,
+        sequence: NonZeroU64,
+    ) -> Result<(), LogError> {
+        let Some(bases) = self.load(journal)? else {
+            return Ok(());
+        };
+        if let Coverage::Committed { suffix_through } = bases.coverage
+            && sequence > suffix_through
+        {
+            self.save(
+                journal,
+                CoveredBases {
+                    coverage: Coverage::Committed {
+                        suffix_through: sequence,
+                    },
+                    table: bases.table.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn require_restore_sequence(
         &self,
         journal: &LockedDirectory,
         sequence: NonZeroU64,
     ) -> Result<(), LogError> {
-        if let Some(bases) = self.load(journal)?
-            && sequence < bases.first_sealed
+        let Some(bases) = self.load(journal)? else {
+            return Ok(());
+        };
+        if bases
+            .trim_boundary()
+            .is_some_and(|boundary| sequence <= boundary)
         {
             return Err(LogError::Io(format!(
-                "cannot restore shared journal sequence {sequence} before the first sealed sequence {} recorded in {BASES_FILE}",
-                bases.first_sealed
+                "cannot restore reclaimed shared journal sequence {sequence} recorded in {BASES_FILE}"
+            )));
+        }
+        if let Coverage::Prepared { first_sealed } = bases.coverage
+            && sequence < first_sealed
+        {
+            return Err(LogError::Io(format!(
+                "cannot restore shared journal sequence {sequence} before the first sealed sequence {first_sealed} recorded in {BASES_FILE}"
             )));
         }
         Ok(())
@@ -226,11 +381,7 @@ impl BaseStore {
             if previous == &bases {
                 return Ok(());
             }
-            if previous.table.sealed_through() >= bases.table.sealed_through() {
-                return Err(LogError::Io(
-                    "shared journal bases must advance the sealed boundary".into(),
-                ));
-            }
+            require_next_table(previous, &bases)?;
         }
         let bytes = codec::encode(&bases);
         self.faulted = true;
@@ -239,6 +390,33 @@ impl BaseStore {
         self.faulted = false;
         Ok(())
     }
+}
+
+fn require_next_table(previous: &CoveredBases, next: &CoveredBases) -> Result<(), LogError> {
+    let old_boundary = previous.table.sealed_through();
+    let new_boundary = next.table.sealed_through();
+    let advances = match (previous.coverage, next.coverage) {
+        (Coverage::Prepared { .. }, Coverage::Prepared { .. }) => old_boundary < new_boundary,
+        (Coverage::Prepared { .. }, Coverage::Committed { .. }) => true,
+        (Coverage::Committed { .. }, Coverage::Prepared { .. }) => false,
+        (
+            Coverage::Committed {
+                suffix_through: old_suffix,
+            },
+            Coverage::Committed {
+                suffix_through: new_suffix,
+            },
+        ) => {
+            (new_suffix >= old_suffix && old_boundary.checked_add(1) == Some(new_boundary))
+                || (new_suffix > old_suffix && previous.table == next.table)
+        }
+    };
+    if !advances {
+        return Err(LogError::Io(
+            "shared journal bases must advance the sealed boundary".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_published(

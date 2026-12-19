@@ -95,18 +95,25 @@ impl LockedDirectory {
         Ok(same_inode(&original, metadata))
     }
 
-    pub(super) fn require_shared_segments(&self) -> Result<(), LogError> {
-        self.visit_sequences(|_| {})
+    pub(super) fn require_shared_segments(&self, cut: Option<NonZeroU64>) -> Result<(), LogError> {
+        self.visit_sequences(cut, |_| {})
     }
 
-    pub(super) fn shared_sequences(&self) -> Result<Vec<NonZeroU64>, LogError> {
+    pub(super) fn shared_sequences(
+        &self,
+        cut: Option<NonZeroU64>,
+    ) -> Result<Vec<NonZeroU64>, LogError> {
         let mut sequences = Vec::new();
-        self.visit_sequences(|sequence| sequences.push(sequence))?;
+        self.visit_sequences(cut, |sequence| sequences.push(sequence))?;
         sequences.sort_unstable();
         Ok(sequences)
     }
 
-    fn visit_sequences(&self, mut visit: impl FnMut(NonZeroU64)) -> Result<(), LogError> {
+    fn visit_sequences(
+        &self,
+        cut: Option<NonZeroU64>,
+        mut visit: impl FnMut(NonZeroU64),
+    ) -> Result<(), LogError> {
         let entries = fs::read_dir(self.path()).map_err(|err| journal_io(&self.original, &err))?;
         for entry in entries {
             let entry = entry.map_err(|err| journal_io(&self.original, &err))?;
@@ -122,6 +129,18 @@ impl LockedDirectory {
                     "noncanonical shared segment filename {}",
                     self.original.join(entry.file_name()).display()
                 )));
+            }
+            if let Some(cut) = cut {
+                if sequence < cut {
+                    return Err(LogError::Corrupt(format!(
+                        "sealed journal sequence {sequence} precedes trim boundary {cut}"
+                    )));
+                }
+                // Only the exact canonical name committed for unlink is exempt
+                // from header validation, even if its bytes are now unreadable.
+                if sequence == cut {
+                    continue;
+                }
             }
             let mut file = open_segment_file(&path)?;
             read_header(&mut file, sequence)?;

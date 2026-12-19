@@ -1,6 +1,7 @@
 //! Plans replay bases at the end of the oldest sealed segment.
 
 mod prefix;
+mod suffix;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -15,6 +16,7 @@ use crate::journal::shared_format::ControlKind;
 use super::bases::{JournalBase, JournalBases, MAX_BASE_PARTITIONS};
 use super::{SealedSegment, SegmentRecord};
 use prefix::{Prefix, ReplayBudget};
+pub(super) use suffix::verify_surviving_suffix;
 
 type SuffixVisitor<'a> = dyn FnMut(SegmentRecord) -> Result<(), LogError> + 'a;
 
@@ -22,19 +24,31 @@ pub(super) fn plan_oldest(
     sequence: NonZeroU64,
     segment: &SealedSegment,
     frontiers: &BTreeMap<u64, LogPoint>,
+    previous: Option<&JournalBases>,
     load_promise: impl FnMut(u64) -> Result<Option<ReplicaMeta>, LogError>,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
 ) -> Result<Option<JournalBases>, LogError> {
-    let Some(partitions) = eligible_partitions(segment, frontiers, load_promise)? else {
+    let Some(mut partitions) = eligible_partitions(segment, frontiers, load_promise)? else {
         return Ok(None);
     };
-    replay_plan(
+    if let Some(previous) = previous {
+        for (&slot, partition) in &mut partitions {
+            if let Some(&base) = previous.partitions().get(&slot) {
+                partition.state = Prefix::from_journal_base(base);
+            }
+        }
+    }
+    let plan = replay_plan(
         sequence,
         segment,
         partitions,
         ReplayBudget::default(),
         visit_suffix,
-    )
+    )?;
+    match (plan, previous) {
+        (Some(plan), Some(previous)) => plan.carry_forward(previous).map(Some),
+        (plan, _) => Ok(plan),
+    }
 }
 
 fn replay_plan(

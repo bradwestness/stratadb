@@ -71,6 +71,13 @@ impl Prefix {
         }
     }
 
+    pub(super) fn from_journal_base(base: JournalBase) -> Self {
+        Self {
+            checkpoint: base.checkpoint,
+            ..Self::from_base(base.point)
+        }
+    }
+
     pub(super) fn release(&mut self, budget: &mut ReplayBudget) {
         budget.remaining += self.runs.capacity();
         self.runs = Vec::new();
@@ -130,6 +137,11 @@ impl Prefix {
         }
     }
 
+    pub(super) fn truncates_before_base(&self, record: &SegmentRecord) -> bool {
+        matches!(record, SegmentRecord::Control(control)
+            if control.kind == ControlKind::Truncate && control.point.position < self.base.position)
+    }
+
     pub(super) fn uncached_position(&self, record: &SegmentRecord) -> Option<LogPosition> {
         match record {
             SegmentRecord::Control(control)
@@ -150,6 +162,27 @@ impl Prefix {
             .filter(|point| point.position == position)
     }
 
+    pub(super) fn point_at(&self, position: LogPosition) -> Option<LogPoint> {
+        if position == self.base.position {
+            return Some(self.base);
+        }
+        if position == self.tail.position {
+            return Some(self.tail);
+        }
+        let keep = self.runs.partition_point(|run| run.position <= position);
+        if keep > 0 && position < self.tail.position {
+            return Some(LogPoint {
+                position,
+                epoch: self.runs[keep - 1].epoch,
+            });
+        }
+        self.last_truncate_at(position)
+    }
+
+    pub(super) fn take_workspace_error(&mut self) -> Option<LogError> {
+        self.workspace_error.take()
+    }
+
     fn truncate(
         &mut self,
         point: LogPoint,
@@ -158,18 +191,7 @@ impl Prefix {
         let keep = self
             .runs
             .partition_point(|run| run.position <= point.position);
-        let retained = if point.position == self.base.position {
-            Some(self.base)
-        } else if point.position == self.tail.position {
-            Some(self.tail)
-        } else if keep > 0 && point.position <= self.tail.position {
-            Some(LogPoint {
-                position: point.position,
-                epoch: self.runs[keep - 1].epoch,
-            })
-        } else {
-            self.last_truncate_at(point.position).or(uncached_point)
-        };
+        let retained = self.point_at(point.position).or(uncached_point);
         require_retained_point(retained, point)?;
         validate_append(
             self.base.position,

@@ -6,9 +6,10 @@ use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, LogRecoveryCheckp
 
 use crate::journal::crc32c::crc32c;
 
-use super::{CoveredBases, JournalBase, JournalBases, MAX_BASE_PARTITIONS};
+use super::{Coverage, CoveredBases, JournalBase, JournalBases, MAX_BASE_PARTITIONS};
 
 const MAGIC: &[u8; 8] = b"STNJBAS1";
+const TRIMMED_MAGIC: &[u8; 8] = b"STNJTRM2";
 const HEADER_BYTES: usize = 32;
 const ROW_BYTES: usize = 80;
 const CHECKSUM_BYTES: usize = 4;
@@ -27,8 +28,12 @@ pub(super) fn file_len(bytes: u64) -> Result<usize, LogError> {
 pub(super) fn encode(bases: &CoveredBases) -> Vec<u8> {
     let table = &bases.table;
     let mut bytes = Vec::with_capacity(MIN_BYTES + table.partitions().len() * ROW_BYTES);
-    bytes.extend_from_slice(MAGIC);
-    bytes.put_u64_le(bases.first_sealed.get());
+    let (magic, sequence) = match bases.coverage {
+        Coverage::Prepared { first_sealed } => (MAGIC, first_sealed),
+        Coverage::Committed { suffix_through } => (TRIMMED_MAGIC, suffix_through),
+    };
+    bytes.extend_from_slice(magic);
+    bytes.put_u64_le(sequence.get());
     bytes.put_u64_le(table.sealed_through().get());
     bytes.put_u64_le(table.partitions().len() as u64);
     for (&partition, base) in table.partitions() {
@@ -50,16 +55,24 @@ pub(super) fn encode(bases: &CoveredBases) -> Vec<u8> {
 pub(super) fn decode(bytes: &[u8]) -> Result<CoveredBases, LogError> {
     let len = file_len(bytes.len() as u64)?;
     let (mut data, mut checksum) = bytes.split_at(len - CHECKSUM_BYTES);
-    if checksum.get_u32_le() != crc32c(data) || data.get_u64_le() != u64::from_le_bytes(*MAGIC) {
-        return Err(invalid("invalid magic or checksum"));
+    if checksum.get_u32_le() != crc32c(data) {
+        return Err(invalid("invalid checksum"));
     }
-    let first_sealed =
-        NonZeroU64::new(data.get_u64_le()).ok_or_else(|| invalid("zero first sealed sequence"))?;
+    let magic = data.get_u64_le().to_le_bytes();
+    let sequence =
+        NonZeroU64::new(data.get_u64_le()).ok_or_else(|| invalid("zero coverage sequence"))?;
     let sealed_through =
         NonZeroU64::new(data.get_u64_le()).ok_or_else(|| invalid("zero sealed boundary"))?;
-    if first_sealed > sealed_through {
-        return Err(invalid("first sealed sequence exceeds boundary"));
-    }
+    let coverage = match &magic {
+        MAGIC if sequence <= sealed_through => Coverage::Prepared {
+            first_sealed: sequence,
+        },
+        TRIMMED_MAGIC if sequence > sealed_through => Coverage::Committed {
+            suffix_through: sequence,
+        },
+        MAGIC | TRIMMED_MAGIC => return Err(invalid("invalid coverage sequence for boundary")),
+        _ => return Err(invalid("invalid table magic")),
+    };
     if data.get_u64_le() != ((len - MIN_BYTES) / ROW_BYTES) as u64 {
         return Err(invalid("wrong partition row count"));
     }
@@ -78,8 +91,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<CoveredBases, LogError> {
         partitions.insert(partition, JournalBase { point, checkpoint });
     }
     Ok(CoveredBases {
-        first_sealed,
         table: JournalBases::new(sealed_through, partitions)?,
+        coverage,
     })
 }
 

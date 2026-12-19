@@ -82,11 +82,15 @@ impl SealedSegment {
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<Self, LogError> {
         let journal = LockedDirectory::open(dir)?;
-        journal.require_shared_segments()?;
+        let mut bases = bases::BaseStore::open(&journal)?;
+        rotation::require_standalone_restore(&journal, &bases, sequence)?;
+        let cut = bases.trim_boundary(&journal)?;
+        journal.require_shared_segments(cut)?;
         rotation::require_sealed_recovery(&journal, sequence)?;
         Staging::open(journal.path())?.reconcile(&journal)?;
         let segment = Self::recover_locked(&journal, sequence, sync)?;
-        journal.require_shared_segments()?;
+        journal.require_shared_segments(cut)?;
+        bases.advance_suffix(&journal, sequence)?;
         Ok(segment)
     }
 

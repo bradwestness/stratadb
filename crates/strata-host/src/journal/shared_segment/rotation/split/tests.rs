@@ -7,9 +7,9 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::journal::NodeJournal;
-use crate::journal::segment_names::active_name;
+use crate::journal::segment_names::{BASES_FILE, active_name};
 use crate::journal::shared_format::{CONTROL_RECORD_BYTES, ControlKind, ControlRecord};
-use crate::journal::shared_segment::bases::{BaseStore, CoveredBases, JournalBases};
+use crate::journal::shared_segment::bases::{BaseStore, Coverage, CoveredBases, JournalBases};
 use crate::journal::shared_segment::staging::Staging;
 use crate::journal::shared_segment::{
     ActiveSegment, SealedSegment, SegmentRecord, seal_active_segment, write_sealed_segment,
@@ -45,12 +45,12 @@ fn reset(partition_id: u64) -> SegmentRecord {
     })
 }
 
-fn install_legacy_prefix(dir: &Path) -> u64 {
-    drop(ActiveSegment::open(dir, FIRST, LIMIT).unwrap());
+fn install_legacy_prefix(dir: &Path, sequence: NonZeroU64) -> u64 {
+    drop(ActiveSegment::open(dir, sequence, LIMIT).unwrap());
     let journal = LockedDirectory::open(dir).unwrap();
     let mut file = OpenOptions::new()
         .append(true)
-        .open(dir.join(active_name(FIRST)))
+        .open(dir.join(active_name(sequence)))
         .unwrap();
     let first = reset(1).encode().unwrap();
     let other = reset(2).encode().unwrap();
@@ -68,7 +68,7 @@ fn install_legacy_prefix(dir: &Path) -> u64 {
     file.sync_data().unwrap();
 
     let staging = Staging::open(journal.path()).unwrap();
-    ConfirmedEnd::new(journal.path(), FIRST)
+    ConfirmedEnd::new(journal.path(), sequence)
         .publish(&journal, &staging, end)
         .unwrap();
     end
@@ -78,7 +78,7 @@ fn install_legacy_prefix(dir: &Path) -> u64 {
 fn splits_and_resumes_a_pre_upgrade_prefix_with_the_maximum_record_byte_limit() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
-    let end = install_legacy_prefix(path);
+    let end = install_legacy_prefix(path, FIRST);
     let next = LAST.saturating_add(1);
     write_sealed_segment(path, next.saturating_add(1), [reset(5)], LIMIT).unwrap();
     let active_path = path.join(active_name(FIRST));
@@ -200,7 +200,7 @@ fn split_cleanup_requires_all_verified_outputs_after_the_active_file_is_gone() {
 fn splits_a_legacy_prefix_with_an_occupied_successor_in_replay_order() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
-    install_legacy_prefix(path);
+    install_legacy_prefix(path, FIRST);
     let third = LAST.saturating_add(1);
     let fourth = third.saturating_add(1);
     let sixth = fourth.saturating_add(2);
@@ -231,7 +231,7 @@ fn splits_a_legacy_prefix_with_an_occupied_successor_in_replay_order() {
 fn split_cannot_relocate_a_covered_sealed_successor() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
-    let end = install_legacy_prefix(path);
+    let end = install_legacy_prefix(path, FIRST);
     write_sealed_segment(path, LAST, [], LIMIT).unwrap();
     let journal = LockedDirectory::open(path).unwrap();
     BaseStore::open(&journal)
@@ -239,8 +239,8 @@ fn split_cannot_relocate_a_covered_sealed_successor() {
         .save(
             &journal,
             CoveredBases {
-                first_sealed: LAST,
                 table: JournalBases::new(LAST, BTreeMap::new()).unwrap(),
+                coverage: Coverage::Prepared { first_sealed: LAST },
             },
         )
         .unwrap();
@@ -260,10 +260,118 @@ fn split_cannot_relocate_a_covered_sealed_successor() {
 }
 
 #[test]
+fn split_requires_the_original_committed_successor_before_reusing_its_sequence() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let third = LAST.saturating_add(1);
+    let fourth = third.saturating_add(1);
+    let end = install_legacy_prefix(path, LAST);
+    write_sealed_segment(path, third, [reset(6)], LIMIT).unwrap();
+    let journal = LockedDirectory::open(path).unwrap();
+    BaseStore::open(&journal)
+        .unwrap()
+        .save(
+            &journal,
+            CoveredBases {
+                table: JournalBases::new(FIRST, BTreeMap::new()).unwrap(),
+                coverage: Coverage::Committed {
+                    suffix_through: third,
+                },
+            },
+        )
+        .unwrap();
+    drop(journal);
+    fs::remove_file(segment_path(path, third)).unwrap();
+
+    assert!(matches!(
+        seal_active_segment_split(path, LAST, third, LIMIT),
+        Err(LogError::Corrupt(message)) if message.contains("retained suffix is missing")
+    ));
+    assert!(!path.join(INTENT_NAME).exists());
+    assert!(!segment_path(path, LAST).exists());
+    assert!(!segment_path(path, third).exists());
+    assert_eq!(ConfirmedEnd::new(path, LAST).read().unwrap(), Some(end));
+
+    write_sealed_segment(path, third, [reset(6)], LIMIT).unwrap();
+    let journal = LockedDirectory::open(path).unwrap();
+    let interrupted = Split::new(&journal, LAST, fourth, LIMIT).run(|id| {
+        assert_eq!(id, LAST);
+        Err(LogError::Io("interrupted after first output".into()))
+    });
+    assert!(matches!(interrupted, Err(LogError::Io(message)) if message.contains("interrupted")));
+    drop(journal);
+    assert!(path.join(INTENT_NAME).exists());
+    assert!(!segment_path(path, third).exists());
+    seal_active_segment_split(path, LAST, fourth, LIMIT).unwrap();
+    assert_partition(path, third, 3);
+    assert_partition(path, fourth, 6);
+}
+
+#[test]
+fn split_retry_without_intent_requires_a_consecutive_sealed_suffix() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let third = LAST.saturating_add(1);
+    let fourth = third.saturating_add(1);
+    let fifth = fourth.saturating_add(1);
+    for id in [LAST, fourth, fifth] {
+        write_sealed_segment(path, id, [reset(id.get())], LIMIT).unwrap();
+    }
+    let journal = LockedDirectory::open(path).unwrap();
+    BaseStore::open(&journal)
+        .unwrap()
+        .save(
+            &journal,
+            CoveredBases {
+                table: JournalBases::new(FIRST, BTreeMap::new()).unwrap(),
+                coverage: Coverage::Committed {
+                    suffix_through: LAST,
+                },
+            },
+        )
+        .unwrap();
+    drop(journal);
+
+    let bases_path = path.join(BASES_FILE);
+    let before = fs::read(&bases_path).unwrap();
+    assert!(matches!(
+        seal_active_segment_split(path, fourth, fifth, LIMIT),
+        Err(LogError::Corrupt(message)) if message.contains("sequence gap")
+    ));
+    assert_eq!(fs::read(&bases_path).unwrap(), before);
+
+    // Remove the incomplete restore so an earlier active segment can be opened.
+    let parked = TempDir::new_in(path).unwrap();
+    for id in [fourth, fifth] {
+        fs::rename(segment_path(path, id), segment_path(parked.path(), id)).unwrap();
+    }
+    drop(ActiveSegment::open(path, third, LIMIT).unwrap());
+    for id in [fourth, fifth] {
+        fs::rename(segment_path(parked.path(), id), segment_path(path, id)).unwrap();
+    }
+    let before = fs::read(&bases_path).unwrap();
+    assert!(matches!(
+        seal_active_segment_split(path, fourth, fifth, LIMIT),
+        Err(LogError::Io(message)) if message.contains("finish rotation")
+    ));
+    assert_eq!(fs::read(&bases_path).unwrap(), before);
+    seal_active_segment(path, third, LIMIT).unwrap();
+    seal_active_segment_split(path, fourth, fifth, LIMIT).unwrap();
+    let journal = LockedDirectory::open(path).unwrap();
+    let bases = BaseStore::open(&journal).unwrap();
+    assert_eq!(
+        bases.load(&journal).unwrap().unwrap().coverage,
+        Coverage::Committed {
+            suffix_through: fifth
+        }
+    );
+}
+
+#[test]
 fn resumes_after_removing_a_relocated_source_before_advancing_the_cursor() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
-    let end = install_legacy_prefix(path);
+    let end = install_legacy_prefix(path, FIRST);
     let third = LAST.saturating_add(1);
     let fourth = third.saturating_add(1);
     write_sealed_segment(path, LAST, [reset(6)], LIMIT).unwrap();

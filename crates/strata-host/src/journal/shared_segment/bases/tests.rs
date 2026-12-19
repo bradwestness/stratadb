@@ -32,8 +32,10 @@ fn bases(sequence: NonZeroU64) -> JournalBases {
 
 fn covered(sequence: NonZeroU64) -> CoveredBases {
     CoveredBases {
-        first_sealed: FIRST,
         table: bases(sequence),
+        coverage: Coverage::Prepared {
+            first_sealed: FIRST,
+        },
     }
 }
 
@@ -72,8 +74,10 @@ fn round_trips_points_and_optional_checkpoints_in_slot_order() {
     )
     .unwrap();
     let covered = CoveredBases {
-        first_sealed: SECOND,
         table,
+        coverage: Coverage::Prepared {
+            first_sealed: SECOND,
+        },
     };
     let encoded = codec::encode(&covered);
     assert_eq!(codec::decode(&encoded).unwrap(), covered);
@@ -86,8 +90,10 @@ fn rejects_malformed_tables_and_noncanonical_rows() {
     let table =
         JournalBases::new(FIRST, BTreeMap::from([(7, base(1, 1)), (8, base(2, 1))])).unwrap();
     let encoded = codec::encode(&CoveredBases {
-        first_sealed: FIRST,
         table,
+        coverage: Coverage::Prepared {
+            first_sealed: FIRST,
+        },
     });
     for (offset, value) in [
         (0, b'X'), // magic
@@ -125,6 +131,28 @@ fn rejects_malformed_tables_and_noncanonical_rows() {
     ));
     assert!(codec::file_len(u64::MAX).is_err());
     assert!(JournalBases::new(NonZeroU64::MAX, BTreeMap::new()).is_err());
+}
+
+#[test]
+fn committed_table_requires_a_suffix_watermark_above_the_cut() {
+    let table = bases(FIRST);
+    let covered = CoveredBases {
+        table,
+        coverage: Coverage::Committed {
+            suffix_through: SECOND,
+        },
+    };
+    let mut bytes = codec::encode(&covered);
+    assert_eq!(codec::decode(&bytes).unwrap(), covered);
+
+    let checksum_offset = bytes.len() - 4;
+    bytes[8..16].copy_from_slice(&FIRST.get().to_le_bytes());
+    let checksum = crc32c(&bytes[..checksum_offset]);
+    bytes[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
+    assert!(matches!(
+        codec::decode(&bytes),
+        Err(LogError::Corrupt(message)) if message.contains("coverage sequence")
+    ));
 }
 
 #[test]

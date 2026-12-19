@@ -27,7 +27,7 @@ Use a dedicated journal directory on Linux with procfs, inotify, and a filesyste
 
 The shared adapter binds the configured partition name to its numeric journal slot on first use. Reuse that name on restart. Restore the journal directory as a unit, including its bindings, segments, confirmed-end marker and `promises` directory with its per-slot files. Startup rejects a bound journal with missing segments or a missing promise directory, and rejects confirmed partition history beyond first-promise bootstrap if its promise file is missing. Existing `local-file` and `volume-file` directories use the formatted journal backend. To adopt a shared adapter, provision a fresh journal directory for a replica that can catch up from its peers or from the configured protected archive.
 
-The full-profile runtime requires the document and replay metadata prefix at startup. This requires a zero journal replay base until the runtime can restore the prefix from verified storage.
+Keep `bases.bin` and the `trimmed` marker together when restoring a reclaimed journal. The full-profile runtime requires the document and replay metadata prefix at startup. This requires a zero journal replay base until the runtime can restore the prefix from verified storage.
 
 ## 2. Graduated Backpressure
 

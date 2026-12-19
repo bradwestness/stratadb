@@ -10,14 +10,16 @@ use strata_substrate::LogError;
 use thiserror::Error;
 
 use crate::journal::segment_io::{sync_dir, write_temp};
-use crate::journal::segment_names::{active_name, confirmed_end_name};
 use crate::journal::shared_format::{JournalExtent, MAX_CHECKED_EXTENTS, SegmentIndex};
 
 use super::bases::BaseStore;
+use super::confirmed_end::ConfirmedEnd;
 use super::directory::{LockedDirectory, same_file_version, same_inode};
 use super::header::{HEADER_BYTES, encode_header};
 use super::record::read_exact;
-use super::rotation::require_no_split;
+use super::rotation::{
+    require_no_split, require_standalone_restore, restore_end, retire_marker, rotation_mismatch,
+};
 use super::staging::Staging;
 use super::{SegmentRecord, open_segment_file, segment_path};
 
@@ -30,7 +32,7 @@ pub enum SealedWriteError {
     /// The final name may be visible, and publication could not be confirmed.
     #[error("sealed segment publication is indeterminate: {source}")]
     Indeterminate {
-        /// Verifies the attempted segment and retries cleanup and directory sync.
+        /// Verifies the attempted segment and retries durable publication.
         publication: PendingSealedSegment,
         /// The publication confirmation failure.
         #[source]
@@ -42,15 +44,22 @@ pub enum SealedWriteError {
 #[derive(Debug)]
 pub struct PendingSealedSegment {
     sequence: NonZeroU64,
-    len: u64,
-    digest: [u8; 32],
+    contents: Box<PublicationContents>,
     synced_file: File,
     directory: File,
     staging: Staging,
 }
 
+#[derive(Debug)]
+struct PublicationContents {
+    len: u64,
+    digest: [u8; 32],
+    expected_end: Option<u64>,
+}
+
 impl PendingSealedSegment {
-    /// Verifies the exact attempted contents and syncs the original journal directory.
+    /// Verifies the exact attempted contents, syncs the original journal directory,
+    /// and confirms the committed suffix watermark.
     ///
     /// Pass the directory supplied to [`write_sealed_segment`]. A failure leaves this
     /// handle usable for another confirmation attempt.
@@ -68,15 +77,36 @@ impl PendingSealedSegment {
         if !journal.matches(&self.directory)? {
             return Err(publication_mismatch());
         }
-        journal.require_shared_segments()?;
+        let mut bases = BaseStore::open(&journal)?;
+        require_standalone_restore(&journal, &bases, self.sequence)?;
+        let cut = bases.trim_boundary(&journal)?;
+        journal.require_shared_segments(cut)?;
         let path = segment_path(journal.path(), self.sequence);
-        self.finish(&journal, &path, sync)
+        self.finish(&journal, &path, cut, sync)?;
+        self.complete_restore(&journal, &mut bases)
+    }
+
+    fn complete_restore(
+        &self,
+        journal: &LockedDirectory,
+        bases: &mut BaseStore,
+    ) -> Result<(), LogError> {
+        let marker = ConfirmedEnd::new(journal.path(), self.sequence);
+        let end = restore_end(journal, bases, self.sequence, &marker)?;
+        if end.is_some() && end != self.contents.expected_end {
+            return Err(rotation_mismatch());
+        }
+        bases.advance_suffix(journal, self.sequence)?;
+        end.map_or(Ok(()), |end| {
+            retire_marker(journal, &marker, self.sequence, end)
+        })
     }
 
     fn finish(
         &self,
         journal: &LockedDirectory,
         path: &Path,
+        cut: Option<NonZeroU64>,
         sync: impl FnOnce(&Path) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         verify_path_identity(&self.synced_file, path)?;
@@ -88,7 +118,7 @@ impl PendingSealedSegment {
             .sync_all()
             .map_err(|err| confirmation_io(&err))?;
         sync(journal.path())?;
-        journal.require_shared_segments()?;
+        journal.require_shared_segments(cut)?;
         verify_file_version(&verified, path)?;
         journal.verify_path()
     }
@@ -97,7 +127,7 @@ impl PendingSealedSegment {
         let mut file = open_segment_file(path)?;
         let metadata = file.metadata().map_err(|err| confirmation_io(&err))?;
         verify_identity(&self.synced_file, &metadata)?;
-        if metadata.len() != self.len || !metadata.permissions().readonly() {
+        if metadata.len() != self.contents.len || !metadata.permissions().readonly() {
             return Err(publication_mismatch());
         }
         let mut header = [0; HEADER_BYTES];
@@ -106,12 +136,12 @@ impl PendingSealedSegment {
             out: &mut io::sink(),
             digest: Sha256::new(),
         };
-        let body_len = self.len - HEADER_BYTES as u64;
+        let body_len = self.contents.len - HEADER_BYTES as u64;
         let read =
             io::copy(&mut file.take(body_len), &mut body).map_err(|err| confirmation_io(&err))?;
         body.digest.update(header);
         let actual: [u8; 32] = body.digest.finalize().into();
-        if read != body_len || actual != self.digest {
+        if read != body_len || actual != self.contents.digest {
             return Err(publication_mismatch());
         }
         verify_file_version(&metadata, path)?;
@@ -156,6 +186,12 @@ fn publication_mismatch() -> LogError {
 /// synced, and linked by descriptor before staging cleanup and directory sync. An existing
 /// sealed or active sequence is never replaced. Under the journal directory lock, the
 /// writer rejects any sequence below the first sealed sequence in a published base table.
+/// If the table records a committed trim, the suffix watermark is advanced as needed
+/// after syncing the sealed segment and before acknowledging publication.
+/// Extending that watermark requires a consecutive sealed suffix and prior rotation
+/// of any earlier active segment.
+/// To restore a required sequence with only a confirmed-end marker, supply independently
+/// verified records that end at its offset. The writer retires the marker after publication.
 /// Publication requires Linux with procfs, directory sync, and filesystem hard links.
 /// `max_record_bytes` bounds the record area that the caller assigns to this segment.
 pub fn write_sealed_segment(
@@ -194,88 +230,106 @@ pub(super) fn write_with_link(
 ) -> Result<(), SealedWriteError> {
     let journal = LockedDirectory::open(dir)?;
     require_no_split(journal.path())?;
-    let bases = BaseStore::open(&journal)?;
-    write_locked(
+    let mut bases = BaseStore::open(&journal)?;
+    let marker = ConfirmedEnd::new(journal.path(), sequence);
+    let publication = write_locked(
         &journal,
-        sequence,
+        SealedTarget {
+            sequence,
+            cut: bases.trim_boundary(&journal)?,
+        },
         records.into_iter().map(Ok),
         max_record_bytes,
         || {
-            bases.require_restore_sequence(&journal, sequence)?;
-            require_active_absent(&journal, sequence)
+            require_standalone_restore(&journal, &bases, sequence)?;
+            restore_end(&journal, &bases, sequence, &marker)
         },
         sync,
         link,
-    )
+    )?;
+    publication
+        .complete_restore(&journal, &mut bases)
+        .map_err(|source| SealedWriteError::Indeterminate {
+            publication,
+            source,
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SealedTarget {
+    pub(super) sequence: NonZeroU64,
+    pub(super) cut: Option<NonZeroU64>,
 }
 
 pub(super) fn write_locked(
     journal: &LockedDirectory,
-    sequence: NonZeroU64,
+    target: SealedTarget,
     records: impl IntoIterator<Item = Result<SegmentRecord, LogError>>,
     max_record_bytes: u64,
-    check_source: impl Fn() -> Result<(), LogError>,
+    check_source: impl Fn() -> Result<Option<u64>, LogError>,
     sync: impl FnOnce(&Path) -> Result<(), LogError>,
     link: impl FnOnce(&LockedDirectory, &File, NonZeroU64) -> Result<(), LogError>,
-) -> Result<(), SealedWriteError> {
+) -> Result<PendingSealedSegment, SealedWriteError> {
+    let SealedTarget { sequence, cut } = target;
     let directory = journal.pin()?;
     let path = segment_path(journal.path(), sequence);
-    journal.require_shared_segments()?;
+    journal.require_shared_segments(cut)?;
     let staging = Staging::open(journal.path())?;
     staging.reconcile(journal)?;
     require_absent(&path)?;
-    check_source()?;
-    let (synced_file, (len, digest)) = write_temp(
+    let expected_end = check_source()?;
+    let (synced_file, contents) = write_temp(
         OpenOptions::new().write(true).create_new(true),
         staging.path(),
         |file| {
-            let written = write_contents(file, sequence, records, max_record_bytes)?;
+            let written = write_contents(file, sequence, records, max_record_bytes, expected_end)?;
             seal_file(file).map_err(|err| write_io(&err))?;
             Ok(written)
         },
     )?;
-    if let Err(error) = preflight_link(journal, &synced_file, &staging, &path, check_source) {
-        staging.reconcile(journal)?;
-        return Err(error.into());
-    }
     let publication = PendingSealedSegment {
         sequence,
-        len,
-        digest,
+        contents: Box::new(contents),
         synced_file,
         directory,
         staging,
     };
+    if let Err(error) = preflight_link(journal, &publication, &path, cut, check_source) {
+        publication.staging.reconcile(journal)?;
+        return Err(error.into());
+    }
     let result = match link(journal, &publication.synced_file, sequence) {
         Err(source) if verify_path_identity(&publication.synced_file, &path).is_err() => {
             Err(source)
         }
-        _ => publication.finish(journal, &path, sync),
+        _ => publication.finish(journal, &path, cut, sync),
     };
-    result.map_err(|source| SealedWriteError::Indeterminate {
-        publication,
-        source,
-    })
+    match result {
+        Ok(()) => Ok(publication),
+        Err(source) => Err(SealedWriteError::Indeterminate {
+            publication,
+            source,
+        }),
+    }
 }
 
 fn preflight_link(
     journal: &LockedDirectory,
-    file: &File,
-    staging: &Staging,
+    publication: &PendingSealedSegment,
     path: &Path,
-    check_source: impl FnOnce() -> Result<(), LogError>,
+    cut: Option<NonZeroU64>,
+    check_source: impl FnOnce() -> Result<Option<u64>, LogError>,
 ) -> Result<(), LogError> {
+    let staging = &publication.staging;
     staging.verify_path(journal.path())?;
-    verify_path_identity(file, staging.path())?;
+    verify_path_identity(&publication.synced_file, staging.path())?;
     journal.verify_path()?;
-    journal.require_shared_segments()?;
+    journal.require_shared_segments(cut)?;
     require_absent(path)?;
-    check_source()
-}
-
-fn require_active_absent(journal: &LockedDirectory, sequence: NonZeroU64) -> Result<(), LogError> {
-    require_absent(&journal.path().join(active_name(sequence)))?;
-    require_absent(&journal.path().join(confirmed_end_name(sequence)))
+    if check_source()? != publication.contents.expected_end {
+        return Err(rotation_mismatch());
+    }
+    Ok(())
 }
 
 pub(super) fn seal_file(file: &File) -> io::Result<()> {
@@ -294,7 +348,8 @@ fn write_contents(
     sequence: NonZeroU64,
     records: impl IntoIterator<Item = Result<SegmentRecord, LogError>>,
     max_record_bytes: u64,
-) -> Result<(u64, [u8; 32]), LogError> {
+    expected_end: Option<u64>,
+) -> Result<PublicationContents, LogError> {
     let mut out = BufWriter::new(file);
     out.seek(SeekFrom::Start(HEADER_BYTES as u64))
         .map_err(|err| write_io(&err))?;
@@ -309,6 +364,9 @@ fn write_contents(
         index.include(&record, &encoded)?;
         body.write_all(&encoded).map_err(|err| write_io(&err))?;
     }
+    if expected_end.is_some_and(|end| end != index.offset) {
+        return Err(rotation_mismatch());
+    }
     let index_checksum = index.finish()?.write_checksummed(&mut body)?;
     // Hash the header last so records can be streamed before the index checksum is known.
     let header = encode_header(sequence, index_checksum);
@@ -318,7 +376,11 @@ fn write_contents(
     out.seek(SeekFrom::Start(0)).map_err(|err| write_io(&err))?;
     out.write_all(&header).map_err(|err| write_io(&err))?;
     out.flush().map_err(|err| write_io(&err))?;
-    Ok((len, digest))
+    Ok(PublicationContents {
+        len,
+        digest,
+        expected_end,
+    })
 }
 
 struct SegmentBody<'a, W> {
