@@ -1,7 +1,7 @@
 use super::proof_contention::timeout_staged_attachment;
 use super::*;
 use crate::archive_runtime::{ProofCancelled, ProofUnavailable};
-use crate::runtime::owner_startup::prepare_and_install_store;
+use crate::runtime::owner_startup::install::prepare_and_install_store;
 
 #[tokio::test]
 async fn preparation_timeout_reloads_before_the_replica_lock_is_released() {
@@ -22,12 +22,12 @@ async fn preparation_timeout_reloads_before_the_replica_lock_is_released() {
         let mut install = Box::pin(prepare_and_install_store(&ctx, store, None));
         assert!(futures::poll!(&mut install).is_pending());
         tokio::time::advance(Duration::from_secs(3)).await;
-        let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut install) else {
+        let std::task::Poll::Ready(Err((error, owner))) = futures::poll!(&mut install) else {
             panic!("preparation timeout did not return while the replica lock was held");
         };
         assert!(error.is::<ProofUnavailable>());
         assert!(matches!(
-            installation_after_error(&ctx, error).unwrap(),
+            installation_after_error(&ctx, error, owner).unwrap(),
             Startup::WaitForArchive(_)
         ));
         assert!(ctx.store.try_read().unwrap().is_none());
@@ -143,7 +143,7 @@ fn shutdown_during_final_head_read_releases_the_runtime() {
                 reading.send(writer).unwrap();
                 ctx.trigger_shutdown();
             };
-            let ((), result) = tokio::join!(biased; cancel, archive.attach(&ctx, store));
+            let ((), result) = tokio::join!(biased; cancel, archive.attach(&ctx, &store));
             let Err(error) = result else {
                 panic!("attachment published coverage with a stalled head read");
             };
@@ -244,7 +244,7 @@ async fn a_successor_head_during_proof_resync_prevents_staged_publication() {
         .record_degraded_commit(cut.position, tokio::time::Instant::now());
     let log = ctx.env.log_device().unwrap();
     interrupt_after_recovery(log, &store).await;
-    let attach = archive.attach(&ctx, store);
+    let attach = archive.attach(&ctx, &store);
     tokio::pin!(attach);
     assert!(futures::poll!(&mut attach).is_pending());
     claim_successor(&ctx, &old_owner).await;
@@ -264,7 +264,7 @@ async fn a_successor_head_during_proof_resync_prevents_staged_publication() {
     assert!(!ctx.archive_durability.accepts_degraded_writes());
     let attempted = (old_owner.head().clone(), old_owner.head_token().clone());
     let Startup::WaitForArchive(pending) =
-        installation_after_error(&ctx, with_install_fence(error, || attempted)).unwrap()
+        installation_after_error(&ctx, with_install_fence(error, || attempted), None).unwrap()
     else {
         panic!("expected a fenced installation to reload the head");
     };
@@ -294,7 +294,7 @@ async fn shutdown_during_staged_proof_resync_cancels_startup() {
     ctx.archive_durability
         .record_degraded_commit(cut.position, tokio::time::Instant::now());
     interrupt_after_recovery(ctx.env.log_device().unwrap(), &store).await;
-    let attach = archive.attach(&ctx, store);
+    let attach = archive.attach(&ctx, &store);
     tokio::pin!(attach);
     assert!(futures::poll!(&mut attach).is_pending());
     ctx.trigger_shutdown();
@@ -304,7 +304,7 @@ async fn shutdown_during_staged_proof_resync_cancels_startup() {
     };
     assert!(error.is::<ProofCancelled>());
     assert!(matches!(
-        installation_after_error(&ctx, error).unwrap(),
+        installation_after_error(&ctx, error, None).unwrap(),
         Startup::Cancelled
     ));
     assert!(!ctx.archive_durability.accepts_degraded_writes());

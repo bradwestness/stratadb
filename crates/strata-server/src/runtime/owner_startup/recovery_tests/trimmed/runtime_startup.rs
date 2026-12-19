@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "runtime_startup/legacy_a5.rs"]
 mod legacy_a5;
+#[path = "runtime_startup/staged_a5.rs"]
+mod staged_a5;
 
 #[tokio::test]
 async fn passive_runtime_reads_the_reclaimed_prefix_and_retained_suffix() {

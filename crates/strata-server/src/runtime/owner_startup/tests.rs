@@ -22,10 +22,14 @@ pub(super) async fn staged_context(
     ctx.staged_a5 = TakeoverPolicy::configured(&cfg)
         .unwrap()
         .map(|policy| policy.streams().clone());
-    let uploader = archive_runtime::prepare_bootstrap(&mut ctx, Some(&head), None)
-        .await
-        .unwrap()
-        .unwrap();
+    let uploader = archive_runtime::prepare_bootstrap(
+        &mut ctx,
+        Some(&mut (head.clone(), token.clone())),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     (
         Arc::new(ctx),
         (head, token),
@@ -37,7 +41,7 @@ pub(super) async fn staged_context(
 async fn pending_shared_shrink_opens_a_staged_worker_for_quorum_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = staged_startup_config(dir.path());
-    let (mut ctx, head, _) = startup_context(&cfg, 7).await;
+    let (mut ctx, head, token) = startup_context(&cfg, 7).await;
     let takeover = TakeoverPolicy::configured(&cfg).unwrap().unwrap();
     ctx.staged_a5 = Some(takeover.streams().clone());
     let mut shared = head.next_activate_at(2, Some(LogPosition(1))).unwrap();
@@ -59,11 +63,11 @@ async fn pending_shared_shrink_opens_a_staged_worker_for_quorum_recovery() {
     assert!(pending.uses_shared_a5());
     assert!(
         !takeover
-            .recovers_on_startup(&pending, ctx.replica.as_ref().unwrap())
+            .recovers_on_startup(&pending, ctx.replica.as_ref().unwrap(), false)
             .await
     );
     assert!(
-        archive_runtime::prepare_bootstrap(&mut ctx, Some(&pending), None)
+        archive_runtime::prepare_bootstrap(&mut ctx, Some(&mut (pending.clone(), token)), None)
             .await
             .unwrap()
             .is_some()

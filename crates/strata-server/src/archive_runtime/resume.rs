@@ -201,11 +201,12 @@ pub(super) async fn find_for_reclaimed_restart(
     ctx: &ServerContext,
     head: &PartitionHead,
     expected: &LogReplayAnchor,
+    promise: Epoch,
 ) -> Result<Option<CommittedResume>> {
     let point = expected.base.point;
     let anchor = retry_proof(
         ctx,
-        head.epoch,
+        promise,
         point,
         || std::future::ready(Ok(())),
         |live| (live.as_ref() == Some(expected)).then_some(live),

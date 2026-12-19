@@ -7,6 +7,8 @@ use strata_substrate::{
 };
 use tokio::sync::Notify;
 
+use crate::ServerEnv;
+
 use super::*;
 
 impl Fixture {
@@ -297,5 +299,56 @@ impl<S: ObjectStore> ObjectStore for PausedReadbackStore<S> {
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
         self.inner.delete(path).await
+    }
+}
+
+pub(super) struct ServerEnvWithStore<S> {
+    pub(super) env: Arc<ServerEnv>,
+    pub(super) store: Arc<S>,
+}
+
+impl<S: ObjectStore + 'static> Env for ServerEnvWithStore<S> {
+    type PrimaryStore = S;
+    type Log = <ServerEnv as Env>::Log;
+    type PeerTransport = <ServerEnv as Env>::PeerTransport;
+    type EnvClock = <ServerEnv as Env>::EnvClock;
+    type Rng = <ServerEnv as Env>::Rng;
+
+    fn primary_store(&self) -> &S {
+        &self.store
+    }
+
+    fn log_device(&self) -> Option<&Self::Log> {
+        self.env.log_device()
+    }
+
+    fn log_device_for_partition(&self, partition: &str) -> Option<&Self::Log> {
+        self.env.log_device_for_partition(partition)
+    }
+
+    fn clock(&self) -> &Self::EnvClock {
+        self.env.clock()
+    }
+
+    fn transport(&self) -> &Self::PeerTransport {
+        self.env.transport()
+    }
+
+    fn local_node_epoch(&self, node: &str) -> Option<NonZeroU64> {
+        self.env.local_node_epoch(node)
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
+        self.env.with_rng(f)
+    }
+}
+
+impl<S: ObjectStore + 'static> SharedPrimaryStore for ServerEnvWithStore<S> {
+    fn shared_primary_store(&self) -> Arc<S> {
+        Arc::clone(&self.store)
+    }
+
+    fn shared_clock(&self) -> Arc<Self::EnvClock> {
+        self.env.shared_clock()
     }
 }

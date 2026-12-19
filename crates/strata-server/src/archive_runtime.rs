@@ -29,9 +29,9 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use bootstrap::prepare_bootstrap_with_readback;
 pub(crate) use bootstrap::{BootstrapArchive, PreparedOwnerArchive, prepare_bootstrap};
+#[cfg(test)]
+pub(crate) use bootstrap::{prepare_bootstrap_with_readback, recover_passive_replica};
 pub(crate) use resume::{ProofCancelled, ProofUnavailable};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);

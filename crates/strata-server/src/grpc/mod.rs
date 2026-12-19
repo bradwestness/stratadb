@@ -275,13 +275,20 @@ impl ServerContext {
         &self,
         mut store: PartitionDocumentStore,
         archive: PreparedOwnerArchive<'_>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), (anyhow::Error, Box<strata_node::repl::PartitionOwner>)> {
         let mut source_slot = self.archive_source.write().await;
         let store_slot = self.store.write().await;
-        if store.owner().head().tier_profile == TierProfile::Full {
-            store.verify_recovered_authority(self.env.as_ref()).await?;
+        let attached = async {
+            if store.owner().head().tier_profile == TierProfile::Full {
+                store.verify_recovered_authority(self.env.as_ref()).await?;
+            }
+            archive.attach(self, &store).await
         }
-        let (store, source) = archive.attach(self, store).await?;
+        .await;
+        let (store, source) = match attached {
+            Ok(attached) => attached.finish(self, store),
+            Err(err) => return Err((err, Box::new(store.into_owner()))),
+        };
         if self.require_degraded_archive {
             self.archive_durability
                 .record_recovered_a5(store.owner().head(), store.last_mutation_position());

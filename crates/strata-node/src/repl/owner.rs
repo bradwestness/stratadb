@@ -16,7 +16,9 @@ use crate::coord::{CoordError, PartitionHead};
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
-use super::quorum_recovery::{PeerProbeOutcome, probe_current_peers, validate_owner_head};
+use super::quorum_recovery::{
+    ActivationProposal, PeerProbeOutcome, probe_current_peers, validate_owner_head,
+};
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
@@ -46,6 +48,7 @@ pub struct PartitionOwner {
     pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
     prepared_activation: Option<PreparedActivation>,
+    ambiguous_activation: Option<Box<ActivationProposal>>,
     pub(super) ready: bool,
     pub(super) stepped_down: bool,
     progress: watch::Sender<OwnerProgress>,
@@ -88,6 +91,7 @@ impl PartitionOwner {
             a5_attempt: None,
             pending_reconfig: None,
             prepared_activation: None,
+            ambiguous_activation: None,
             ready: false,
             stepped_down: false,
             progress,
@@ -140,10 +144,13 @@ impl PartitionOwner {
         if self.stepped_down {
             return Err(ReplError::SteppedDown);
         }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         if self.head.activated && self.ready {
+            // Retried installation can reuse verified recovery state, but a
+            // replica may have promised a newer epoch since activation.
+            self.check_local_not_fenced(log).await?;
             return Ok(self.commit_index);
         }
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         if self.pending_reconfig.is_some() || self.head.activated || self.staged_archive.is_some() {
             self.reconcile_head_from_store(env, true).await?;
         }
@@ -242,6 +249,9 @@ impl PartitionOwner {
         env: &E,
         log: &E::Log,
     ) -> Result<LogPosition, ReplError> {
+        // Recovery has synchronized the durable promise and checked the activation
+        // barrier. Rehydration checks authority and the shared receipt again.
+        self.discard_unconfirmed_activation_uploads();
         let peers = self.peer_ids();
         let recovered_commit = if self.head.degraded {
             let res = self.verify_recovery_authority(env).await;
@@ -288,6 +298,8 @@ impl PartitionOwner {
         }
         self.publish_commit().await;
         StagedArchiveScope::verify_boot(stage_scope, env, &self.node_id).await?;
+        self.prepared_activation = None;
+        self.ambiguous_activation = None;
         self.set_ready(true);
         Ok(self.commit_index)
     }

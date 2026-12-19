@@ -2,16 +2,26 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rand::RngCore;
-use strata_node::coord::{CoordError, PartitionHead, create_head, load_head};
-use strata_node::doc::ReclaimedJournalStartup;
-use strata_node::repl::ReplicaState;
-use strata_substrate::{Env, LogReplayAnchor, VersionToken};
+use strata_node::coord::{
+    CoordError, PartitionHead, create_head, load_head, load_head_for_readback,
+};
+use strata_node::doc::{DocError, ReclaimedJournalStartup};
+use strata_node::repl::{ReplError, ReplicaState};
+use strata_substrate::{Env, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken};
 
 use crate::config::NetworkConfig;
 use crate::env::ServerEnv;
+use crate::protected_takeover::ProtectedStreams;
+
+type HeadRecord = (PartitionHead, VersionToken);
+type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
+
+const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct StartupPartition {
     pub(super) replica: Arc<ReplicaState>,
@@ -24,6 +34,7 @@ impl StartupPartition {
         env: &ServerEnv,
         node_id: &str,
         network: &NetworkConfig,
+        protected_streams: Option<&ProtectedStreams>,
     ) -> Result<Option<Self>> {
         let Some(log) = env.log_device() else {
             return Ok(None);
@@ -38,15 +49,15 @@ impl StartupPartition {
                 None,
             )
         } else {
-            let (head, anchor) = recover_reclaimed_partition(env, node_id, network, &replica)
-                .await
-                .with_context(|| {
-                    format!(
-                        "server startup requires document and metadata history through journal replay base ({}, {})",
-                        base.position.0, base.epoch.0
-                    )
-                })?
-            ;
+            let (head, anchor) =
+                recover_reclaimed_partition(env, node_id, network, &replica, protected_streams)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "server startup requires document and metadata history through journal replay base ({}, {})",
+                            base.position.0, base.epoch.0
+                        )
+                    })?;
             (head, Some(anchor))
         };
         Ok(Some(Self {
@@ -57,26 +68,114 @@ impl StartupPartition {
     }
 }
 
-async fn recover_reclaimed_partition(
-    env: &ServerEnv,
+pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
+    env: &E,
     node_id: &str,
     network: &NetworkConfig,
     replica: &ReplicaState,
-) -> Result<((PartitionHead, VersionToken), LogReplayAnchor)> {
-    ensure!(
-        network.protected_archive.is_none(),
-        "protected archive startup requires a complete local journal prefix"
-    );
-    let proof = ReclaimedJournalStartup::prepare_for_node(env, replica, node_id)
+    protected_streams: Option<&ProtectedStreams>,
+) -> Result<ReclaimedPartition> {
+    Box::pin(retry_reclaimed_proof(env, replica, Some(node_id), |head| {
+        if let Some(streams) = protected_streams {
+            verify_staged_restart(network, streams, head, node_id)?;
+        }
+        Ok(true)
+    }))
+    .await?
+    .context("missing reclaimed startup partition")
+}
+
+pub(crate) async fn retry_reclaimed_proof<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    node_id: Option<&str>,
+    admit: impl Fn(&PartitionHead) -> Result<bool>,
+) -> Result<Option<ReclaimedPartition>> {
+    let load = || load_reclaimed_head(env, replica.partition_id());
+    let mut record = load().await.context("read reclaimed startup head")?;
+    let mut remaining_retries = RECLAIMED_PROOF_ATTEMPTS - 1;
+    loop {
+        if !admit(&record.0)? {
+            return Ok(None);
+        }
+        match install_reclaimed_proof(env, replica, node_id, record.clone()).await {
+            Err(err) if is_proof_fence(&err) && remaining_retries > 0 => {
+                let current = load()
+                    .await
+                    .context("reload fenced reclaimed startup head")?;
+                if current == record {
+                    return Err(err);
+                }
+                record = current;
+                remaining_retries -= 1;
+            }
+            result => return result.map(Some),
+        }
+    }
+}
+
+async fn load_reclaimed_head<E: Env>(env: &E, partition: &str) -> Result<HeadRecord, DocError> {
+    tokio::time::timeout(
+        HEAD_READ_TIMEOUT,
+        load_head_for_readback(env.primary_store(), partition),
+    )
+    .await
+    .map_err(|_| {
+        ReplError::Store(StoreError::Unavailable(
+            "reclaimed startup head read timed out".into(),
+        ))
+    })?
+    .map_err(ReplError::from)
+    .map_err(DocError::from)
+}
+
+fn is_proof_fence(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<DocError>(),
+        Some(DocError::Repl(ReplError::Fenced { .. }))
+    )
+}
+
+async fn install_reclaimed_proof<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    node_id: Option<&str>,
+    record: HeadRecord,
+) -> Result<ReclaimedPartition> {
+    let proof = ReclaimedJournalStartup::prepare_at_head(env, replica, node_id, record)
         .await?
         .context("reclaimed journal changed during startup")?;
     let anchor = proof.replay_anchor().clone();
-    let installed = if proof.head().owner == node_id {
+    let installed = if node_id == Some(proof.head().owner.as_str()) {
         proof.install_for_owner(env, replica).await?
     } else {
         proof.install(env, replica).await?
     };
     Ok((installed, anchor))
+}
+
+fn verify_staged_restart(
+    network: &NetworkConfig,
+    streams: &ProtectedStreams,
+    head: &PartitionHead,
+    node_id: &str,
+) -> Result<()> {
+    ensure!(
+        network.staged_a5 && !network.shared_only_a5,
+        "protected archive startup requires a complete local journal prefix"
+    );
+    if head.owner != node_id {
+        return Ok(());
+    }
+    ensure!(
+        head.degraded && head.shared_a5_since_epoch.is_none() && !head.sealed_recovery_required,
+        "protected archive startup requires a complete local journal prefix"
+    );
+    ensure!(
+        streams.includes(head),
+        "network.staged_a5 requires continuous protection for the head generation and retention class"
+    );
+    Ok(())
 }
 
 pub(super) async fn ensure_partition_head(

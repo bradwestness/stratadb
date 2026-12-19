@@ -218,6 +218,11 @@ pub(super) fn epoch_barrier_entry(
     })
 }
 
+pub(super) struct ActivationProposal {
+    base: VersionToken,
+    pub(super) head: PartitionHead,
+}
+
 /// CAS-activates `head` (`head.activated = true`) with bounded retries for concurrent same-epoch
 /// updates (e.g. `next_add_learner` or retrying after an `Indeterminate` CAS) (`A4`).
 pub(super) async fn activate_head_record<E: Env>(
@@ -227,18 +232,33 @@ pub(super) async fn activate_head_record<E: Env>(
     head_token: &mut VersionToken,
     barrier_pos: LogPosition,
     stage_scope: Option<StagedArchiveScope>,
+    ambiguous_activation: &mut Option<Box<ActivationProposal>>,
 ) -> Result<(), ReplError> {
     for _ in 0..MAX_ACTIVATE_CAS_ATTEMPTS {
         require_activation_incarnation(env, node_id, head)?;
-        let nonce = env.with_rng(RngCore::next_u64);
+        // A delayed CAS can still commit against this token while a retry is in
+        // flight. Publish the same proposal so either write confirms our receipts.
+        let pending = ambiguous_activation
+            .as_ref()
+            .filter(|proposal| proposal.base == *head_token);
+        let nonce = pending.map_or_else(
+            || env.with_rng(RngCore::next_u64),
+            |proposal| proposal.head.write_nonce,
+        );
         let activated_head = head.next_activate_with_node_epoch(
             nonce,
             Some(barrier_pos),
             env.local_node_epoch(node_id),
             StagedArchiveScope::publication_mode(stage_scope),
         )?;
+        if pending.is_some_and(|proposal| proposal.head != activated_head) {
+            return Err(ReplError::QuorumFailed {
+                position: barrier_pos,
+                reason: "staged activation proposal changed for the same head token".into(),
+            });
+        }
         verify_staged_activation_scope(stage_scope, &activated_head, barrier_pos)?;
-        match cas_update_head_checked(
+        let outcome = cas_update_head_checked(
             env.primary_store(),
             head_token,
             &activated_head,
@@ -251,8 +271,14 @@ pub(super) async fn activate_head_record<E: Env>(
                 Ok(())
             },
         )
-        .await?
-        {
+        .await;
+        if matches!(outcome, Err(CoordError::AmbiguousWrite(_))) && stage_scope.is_some() {
+            *ambiguous_activation = Some(Box::new(ActivationProposal {
+                base: head_token.clone(),
+                head: activated_head,
+            }));
+        }
+        match outcome? {
             HeadCasOutcome::Committed {
                 head: next_head,
                 token,
