@@ -5,12 +5,13 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 
-use strata_substrate::LogError;
+use strata_substrate::{LogError, ReplicaMeta};
 
 use crate::journal::segment_io::sync_dir;
 
 use super::active::{PrepareError, find_active_sequence};
 use super::directory::LockedDirectory;
+use super::promises::PromiseStore;
 use super::rotation::{require_no_split, seal_locked};
 use super::staging::Staging;
 use super::{ActiveSegment, SealedSegment, SegmentRecord};
@@ -23,6 +24,7 @@ pub struct NodeJournal {
     journal: Arc<LockedDirectory>,
     sealed: Vec<NonZeroU64>,
     active: Option<CurrentSegment>,
+    promises: PromiseStore,
     max_record_bytes: u64,
 }
 
@@ -42,11 +44,13 @@ impl NodeJournal {
     pub fn open(dir: impl AsRef<Path>, max_record_bytes: u64) -> Result<Self, LogError> {
         let journal = Arc::new(LockedDirectory::open(dir.as_ref())?);
         let (sealed, sequence) = recover_layout(&journal)?;
+        let promises = PromiseStore::open(&journal)?;
         let segment = ActiveSegment::open_locked(Arc::clone(&journal), sequence, max_record_bytes)?;
         Ok(Self {
             journal,
             sealed,
             active: Some(CurrentSegment { sequence, segment }),
+            promises,
             max_record_bytes,
         })
     }
@@ -97,7 +101,28 @@ impl NodeJournal {
         self.journal.verify_path()
     }
 
+    /// Loads this partition's durable promise and witness point.
+    ///
+    /// A missing promise returns `None` even when journal records exist for the partition.
+    pub fn load_replica_meta(&self, partition_id: u64) -> Result<Option<ReplicaMeta>, LogError> {
+        self.current()?.segment.check_writable()?;
+        self.promises.load(&self.journal, partition_id)
+    }
+
+    /// Monotonically advances the durable promise and witness point for a partition.
+    ///
+    /// If publication is uncertain, reopen the journal before serving other operations.
+    pub fn save_replica_meta(
+        &mut self,
+        partition_id: u64,
+        metadata: &ReplicaMeta,
+    ) -> Result<(), LogError> {
+        self.current()?.segment.check_writable()?;
+        self.promises.save(&self.journal, partition_id, metadata)
+    }
+
     fn current(&self) -> Result<&CurrentSegment, LogError> {
+        self.promises.check_healthy()?;
         self.active.as_ref().ok_or_else(reopen_required)
     }
 

@@ -85,6 +85,9 @@ impl Staging {
         file: &File,
         destination: &Path,
     ) -> Result<Metadata, LogError> {
+        let destination_dir = destination
+            .parent()
+            .ok_or_else(|| changed_file(destination))?;
         journal.verify_path()?;
         self.verify_path(journal.path())?;
         let staged = file
@@ -100,7 +103,7 @@ impl Staging {
             return Err(changed_file(destination));
         }
         self.sync()?;
-        sync_dir(journal.path())?;
+        sync_dir(destination_dir)?;
         verify_file(destination, &published)?;
         journal.verify_path()?;
         Ok(published)
