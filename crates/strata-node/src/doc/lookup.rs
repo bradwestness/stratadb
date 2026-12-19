@@ -1,10 +1,17 @@
 //! Captures owner reads and evaluates mutations against the applied document view.
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
+    sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
+    time::Duration,
+};
 
 use strata_keys::{KeyTuple, encode_tuple};
-use strata_substrate::{Clock, Env, MonoTime};
+use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 
+use super::state::DocumentState;
 use super::{
     CommittedMutation, DocError, MutationReads, OwnerRead, PartitionDocumentStore, StoredDocument,
     validate::validate_encoded_key,
@@ -13,6 +20,20 @@ use super::{
 type Evaluation<'a, T> = Pin<Box<dyn Future<Output = Result<T, DocError>> + Send + 'a>>;
 
 const MUTATION_STAGING_LIMIT_NS: u64 = 2_000_000_000;
+
+/// An applied document view protected by one owner read-index confirmation.
+pub struct OwnerReadView<'a> {
+    state: &'a DocumentState,
+    position: LogPosition,
+}
+
+impl OwnerReadView<'_> {
+    /// Captures a point lookup at the confirmed position.
+    pub fn capture(&self, key: &[u8]) -> Result<OwnerRead, DocError> {
+        validate_encoded_key(key)?;
+        Ok(self.state.capture(key, self.position))
+    }
+}
 
 // One budget covers the before-images and any authority check and reevaluation
 // needed to stage a mutation under the owner lock.
@@ -52,7 +73,89 @@ impl PartitionDocumentStore {
     ) -> Result<OwnerRead, DocError> {
         validate_encoded_key(key)?;
         self.confirm_read_authority(env).await?;
-        Ok(self.state.capture(key))
+        Ok(self.state.capture(key, self.applied_position))
+    }
+
+    /// Confirms owner authority once for the requested point lookups in a round.
+    pub async fn confirm_gets<E: Env>(&mut self, env: &E) -> Result<OwnerReadView<'_>, DocError> {
+        self.confirm_read_authority(env).await?;
+        Ok(self.read_view())
+    }
+
+    /// Stops an abandoned confirmation during read-only work.
+    /// Any submitted shrink or resumed recovery still reaches a reconciled local outcome.
+    pub async fn confirm_gets_until_abandoned<E: Env>(
+        &mut self,
+        env: &E,
+        abandoned: impl Future<Output = ()> + Send,
+    ) -> Result<Option<OwnerReadView<'_>>, DocError> {
+        let protected = &AtomicBool::new(false);
+        let mut abandoned = pin!(abandoned);
+        let cancel = poll_fn(|cx| {
+            if protected.load(Ordering::Relaxed) {
+                Poll::Pending
+            } else {
+                abandoned.as_mut().poll(cx)
+            }
+        });
+        let result = tokio::select! {
+            biased;
+            () = cancel => return Ok(None),
+            result = self.confirm_read_authority_protected(env, |value| async move {
+                let was_protected = protected.swap(value, Ordering::Relaxed);
+                if was_protected && !value {
+                    // Poll abandonment before starting the next check or submitting another CAS.
+                    tokio::task::yield_now().await;
+                }
+            }) => result,
+        };
+        result?;
+        Ok(Some(self.read_view()))
+    }
+
+    const fn read_view(&self) -> OwnerReadView<'_> {
+        OwnerReadView {
+            state: &self.state,
+            position: self.applied_position,
+        }
+    }
+
+    pub(super) async fn confirm_read_authority<E: Env>(&mut self, env: &E) -> Result<(), DocError> {
+        self.confirm_read_authority_protected(env, |_| async {})
+            .await
+    }
+
+    async fn confirm_read_authority_protected<E: Env, F: Future<Output = ()> + Send>(
+        &mut self,
+        env: &E,
+        set_protected: impl Fn(bool) -> F + Sync,
+    ) -> Result<(), DocError> {
+        if !self.owner.is_ready() {
+            // Recovery may reconcile a previous CAS and perform durable journal changes.
+            set_protected(true).await;
+            let recovery = self
+                .owner
+                .resume_reconfig_if_needed(env, self.config.reconfig_policy.as_ref())
+                .await;
+            if recovery.is_err() || self.owner.is_ready() {
+                self.finish_owner_operation(recovery).await?;
+            }
+            set_protected(false).await;
+        }
+        let result = match &self.config.reconfig_policy {
+            Some(policy) => self.owner.read_index_or_peer_timeout(env, policy).await,
+            None => self.owner.read_index(env).await.map(Some),
+        };
+        let result = match result {
+            Ok(None) => {
+                let shrink = self.owner.shrink_with_protection(env, &set_protected).await;
+                self.finish_owner_operation(shrink.map(|_| ())).await?;
+                set_protected(false).await;
+                self.owner.read_index(env).await.map(|_| ())
+            }
+            result => result.map(|_| ()),
+        };
+        self.finish_owner_operation(result).await
     }
 
     /// Returns the document at the linearizable owner read position.

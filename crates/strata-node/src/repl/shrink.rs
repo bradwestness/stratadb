@@ -27,6 +27,14 @@ impl PartitionOwner {
     /// locally durable prefix and new epoch-start `Barrier` to object storage (`A4`, `A5`, `RPO 0`),
     /// and CAS-activates the degraded epoch.
     pub async fn shrink_to_degraded<E: Env>(&mut self, env: &E) -> Result<LogPosition, ReplError> {
+        self.shrink_with_protection(env, |_| async {}).await
+    }
+
+    pub(crate) async fn shrink_with_protection<E: Env, F: Future<Output = ()> + Send>(
+        &mut self,
+        env: &E,
+        set_protected: impl Fn(bool) -> F + Sync,
+    ) -> Result<LogPosition, ReplError> {
         if self.stepped_down {
             return Err(ReplError::SteppedDown);
         }
@@ -56,10 +64,14 @@ impl PartitionOwner {
         }
 
         let owner_id = self.node_id.clone();
-        self.cas_epoch_reconfig_head(env, |head, nonce| {
-            head.next_shrink_degraded(&owner_id, nonce)
-        })
+        self.cas_epoch_reconfig_head(
+            env,
+            |head, nonce| head.next_shrink_degraded(&owner_id, nonce),
+            set_protected,
+        )
         .await?;
+        self.verify_owner_boot(env, self.head.owner_node_epoch)
+            .await?;
         self.recover_and_activate(env).await
     }
 
@@ -201,10 +213,22 @@ impl PartitionOwner {
         env: &E,
         policy: &ReconfigPolicy,
     ) -> Result<LogPosition, ReplError> {
+        if let Some(position) = self.read_index_or_peer_timeout(env, policy).await? {
+            return Ok(position);
+        }
+        self.shrink_to_degraded(env).await?;
+        self.read_index(env).await
+    }
+
+    pub(crate) async fn read_index_or_peer_timeout<E: Env>(
+        &mut self,
+        env: &E,
+        policy: &ReconfigPolicy,
+    ) -> Result<Option<LogPosition>, ReplError> {
         policy.validate()?;
         self.require_ready_not_fenced(env).await?;
         if self.head.degraded {
-            return self.degraded_read_index(env).await;
+            return self.degraded_read_index(env).await.map(Some);
         }
 
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
@@ -214,11 +238,8 @@ impl PartitionOwner {
             .confirm_read_index_until_ack_or_timeout(env, log, &peers, target, policy)
             .await?
         {
-            PeerAckStatus::AllAcked => Ok(target),
-            PeerAckStatus::TimedOut => {
-                let _barrier_pos = self.shrink_to_degraded(env).await?;
-                Ok(self.commit_index)
-            }
+            PeerAckStatus::AllAcked => Ok(Some(target)),
+            PeerAckStatus::TimedOut => Ok(None),
         }
     }
 

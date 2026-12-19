@@ -10,7 +10,7 @@ use strata_substrate::{
     Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, MonoTime, VersionToken,
 };
 
-use crate::coord::PartitionHead;
+use crate::coord::{CoordError, PartitionHead};
 
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_degraded_authority;
@@ -344,7 +344,10 @@ impl PartitionOwner {
     }
 
     pub(super) fn map_fenced<T>(&mut self, res: Result<T, ReplError>) -> Result<T, ReplError> {
-        if matches!(res, Err(ReplError::Fenced { .. })) {
+        if matches!(
+            res,
+            Err(ReplError::Fenced { .. } | ReplError::Coord(CoordError::SupersededBoot { .. }))
+        ) {
             self.stepped_down = true;
         }
         res

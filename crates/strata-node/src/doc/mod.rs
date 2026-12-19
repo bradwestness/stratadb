@@ -34,6 +34,7 @@ pub use error::{DocError, PatchError};
 pub use fold::{CommittedFold, FoldAdoption, FoldError, FoldMeasurement, PublishedFold};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
+pub use lookup::OwnerReadView;
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
 pub use state::{ColdMutationRead, MutationReads, OwnerRead};
 pub use store::PartitionDocumentStore;

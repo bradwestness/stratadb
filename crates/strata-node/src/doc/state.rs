@@ -140,7 +140,7 @@ impl DocumentState {
         Ok(None)
     }
 
-    pub(super) fn capture(&self, key: &[u8]) -> OwnerRead {
+    pub(super) fn capture(&self, key: &[u8], position: LogPosition) -> OwnerRead {
         let state = if let Some(document) = self.live.get(key) {
             ReadSource::Applied(Some(document.clone()))
         } else if let Some(base) = self.base_for_key(key) {
@@ -151,7 +151,7 @@ impl DocumentState {
         } else {
             ReadSource::Applied(None)
         };
-        OwnerRead(state)
+        OwnerRead { state, position }
     }
 }
 
@@ -236,12 +236,21 @@ enum ReadSource {
 ///
 /// The capture keeps the resolved overlay value or its immutable base alive so
 /// the caller can release the document-store lock before reading table objects.
-pub struct OwnerRead(ReadSource);
+pub struct OwnerRead {
+    state: ReadSource,
+    position: LogPosition,
+}
 
 impl OwnerRead {
+    /// Applied position represented by this point read, including misses.
+    #[must_use]
+    pub const fn position(&self) -> LogPosition {
+        self.position
+    }
+
     /// Resolves the captured value at the confirmed committed prefix.
     pub async fn resolve(self) -> Result<Option<StoredDocument>, DocError> {
-        match self.0 {
+        match self.state {
             ReadSource::Applied(document) => Ok(document),
             ReadSource::Base { key, base } => base.lookup(&key, FillAdmission::Wait).await,
         }

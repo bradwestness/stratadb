@@ -1,6 +1,7 @@
 //! Prior-epoch quorum fencing and peer recovery helpers (`A1`, `A4`, `I1`, `I3`).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use rand::RngCore;
 use strata_substrate::{
@@ -8,6 +9,7 @@ use strata_substrate::{
 };
 
 use crate::coord::head_store::cas_update_head_checked;
+use crate::coord::liveness::require_current_boot;
 use crate::coord::{
     CoordError, HeadCasOutcome, PartitionHead, PartitionState, PrevQuorumRef, TierProfile,
 };
@@ -339,7 +341,14 @@ pub(super) async fn activate_head_record<E: Env>(
             env.primary_store(),
             head_token,
             &activated_head,
-            async || StagedArchiveScope::verify_boot(stage_scope, env, node_id).await,
+            async || {
+                if activated_head.degraded
+                    && let Some(boot) = NonZeroU64::new(activated_head.owner_node_epoch)
+                {
+                    return require_current_boot(env.primary_store(), node_id, boot).await;
+                }
+                Ok(())
+            },
         )
         .await?
         {

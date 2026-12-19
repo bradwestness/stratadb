@@ -97,14 +97,36 @@ impl PartitionOwner {
         let target = self.commit_index;
         let result = verify_degraded_authority(env, &self.head, &self.node_id, target).await;
         let (current, _) = self.map_fenced(result)?;
+        self.verify_owner_boot(env, current.owner_node_epoch)
+            .await?;
         require_archive_mode(&current, self.staged_archive.is_some())?;
-        if self.staged_archive.is_some() && current.acknowledged_a5_position() > Some(target) {
+        if current.acknowledged_a5_position() > Some(target) {
             self.ready = false;
             return Err(ReplError::EpochNotActivated {
                 epoch: self.head.epoch,
             });
         }
         Ok(target)
+    }
+
+    pub(super) async fn verify_owner_boot<E: Env>(
+        &mut self,
+        env: &E,
+        owner_node_epoch: u64,
+    ) -> Result<(), ReplError> {
+        let Some(boot) = NonZeroU64::new(self.head.owner_node_epoch) else {
+            return Ok(());
+        };
+        if owner_node_epoch != boot.get()
+            || env
+                .local_node_epoch(&self.node_id)
+                .is_some_and(|local| local != boot)
+        {
+            self.stepped_down = true;
+            return Err(ReplError::SteppedDown);
+        }
+        let result = require_current_boot(env.primary_store(), &self.node_id, boot).await;
+        self.map_fenced(result.map_err(ReplError::from))
     }
 
     /// Requires a staged segment receipt before degraded activation and A5 commits.
