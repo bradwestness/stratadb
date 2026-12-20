@@ -29,6 +29,7 @@ mod writer;
 pub(super) use degraded_coverage::verify_activation_uploads;
 pub(crate) use degraded_coverage::verify_trim_uploads;
 pub(super) use planned::uses_planned_sources;
+pub use replay_budget::ReplayBudgetExceeded;
 pub(crate) use replay_budget::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
 };

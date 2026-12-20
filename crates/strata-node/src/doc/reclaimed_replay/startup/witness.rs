@@ -54,6 +54,22 @@ pub(super) async fn startup_witness<E: SharedPrimaryStore>(
     }
 }
 
+pub(super) async fn with_pinned_fold<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    head: &PartitionHead,
+    context: &DocumentReplayContext,
+    witness: LogEntry,
+) -> Result<LogEntry, DocError> {
+    let Some(fold) = context.expiration_fold else {
+        return Ok(witness);
+    };
+    let pinned = verify_pinned_fold(env, replica, head, context, fold).await?;
+    Ok(std::cmp::max_by_key(witness, pinned, |entry| {
+        entry.position
+    }))
+}
+
 pub(in crate::doc::reclaimed_replay) async fn verify_pinned_fold<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,

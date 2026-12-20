@@ -265,7 +265,8 @@ impl RecoveryWorker {
     ) -> Result<Option<PartitionHead>, CoordError> {
         let clock = ctx.env.clock();
         let store = ctx.env.primary_store();
-        let requires_complete = ctx.shared_only_a5 || head.shared_a5_since_epoch.is_some();
+        let requires_complete =
+            (ctx.shared_only_a5 || head.shared_a5_since_epoch.is_some()) && !head.uses_shared_a5();
         if !self.policy.allows_head(&head)
             || head.owner_node_epoch == 0
             || needs_complete_journal(ctx, requires_complete).await

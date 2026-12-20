@@ -118,6 +118,7 @@ pub struct ArchiveFenceCursor<'a, S> {
     target_epoch: Epoch,
     created_at_ms: u64,
     position: FencePosition,
+    require_confirmed_retirement: bool,
 }
 
 enum FencePosition {
@@ -172,7 +173,14 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             target_epoch,
             created_at_ms,
             position: FencePosition::Inspect(1),
+            require_confirmed_retirement: false,
         })
+    }
+
+    /// Revisit a budgeted gap whose uploader must already be durably retired.
+    pub(super) fn prepare_budgeted_gap(&mut self, sequence: u64) {
+        self.position = FencePosition::Inspect(sequence);
+        self.require_confirmed_retirement = true;
     }
 
     pub(super) fn bind_confirmed_seal(&mut self, fence: SegmentFence) -> Result<(), FenceError> {
@@ -376,6 +384,11 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             });
         }
         if let BootRetirement::Pending(cas) = retirement {
+            if self.require_confirmed_retirement {
+                // A racing segment can exhaust the reclaimed plan's replay budget.
+                // Keep boot retirement out of this conditional sealing attempt.
+                return Ok(false);
+            }
             let check_authority = checked.check_authority;
             let reserved = cas
                 .reserve(

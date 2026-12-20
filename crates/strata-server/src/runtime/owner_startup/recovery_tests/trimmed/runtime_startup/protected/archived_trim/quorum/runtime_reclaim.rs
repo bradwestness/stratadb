@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "runtime_reclaim/cloud.rs"]
 mod cloud;
+#[path = "runtime_reclaim/shared.rs"]
+mod shared;
 #[path = "runtime_reclaim/takeover.rs"]
 mod takeover;
 

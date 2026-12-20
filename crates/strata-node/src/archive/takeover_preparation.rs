@@ -6,7 +6,7 @@ use strata_substrate::{Clock, Epoch, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
 use crate::coord::{LivenessTracker, RetentionClass, StormGuard};
-use crate::repl::{MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES};
+use crate::repl::{MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudgetExceeded};
 
 use super::{
     ArchiveFenceCursor, ArchiveIncarnation, FenceError, FenceRetention, FenceStep,
@@ -15,7 +15,7 @@ use super::{
 };
 
 mod reclaimed_budget;
-pub(crate) use reclaimed_budget::verify_trim_replay_budget;
+pub(crate) use reclaimed_budget::{read_claim_suffix, verify_trim_replay_budget};
 
 /// Progress toward a recovery plan for the pinned head.
 #[derive(Debug)]
@@ -52,6 +52,8 @@ pub enum TakeoverPreparationError {
     Fence(#[from] FenceError),
     #[error(transparent)]
     Plan(#[from] SealedPlanError),
+    #[error(transparent)]
+    ReplayBudget(#[from] ReplayBudgetExceeded),
 }
 
 /// Discovers, selects, and seals the physical streams for a pinned takeover.
@@ -166,23 +168,15 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             PreparationPhase::Select { range, class } => self.select(range, class, protection),
             PreparationPhase::Fence(index) => {
                 if let Some(budget) = self.reclaimed_budget {
-                    let retry =
-                        self.inspect_reclaimed_streams(budget)
-                            .await
-                            .inspect_err(|err| {
-                                if reclaimed_budget::is_store_outage(err) {
-                                    storm_guard.record_store_failure(clock.now());
-                                }
-                            })?;
-                    if let Some((upload_epoch, sequence)) = retry {
-                        return Ok(ArchiveTakeoverStep::Fence {
-                            upload_epoch,
-                            step: FenceStep::Retry { sequence },
-                        });
-                    }
-                    check_authority().await?;
-                    self.phase = PreparationPhase::Complete;
-                    return Ok(ArchiveTakeoverStep::Complete);
+                    return self
+                        .prepare_reclaimed_streams(
+                            budget,
+                            tracker,
+                            storm_guard,
+                            clock,
+                            check_authority,
+                        )
+                        .await;
                 }
                 self.fence(index, tracker, storm_guard, clock, check_authority)
                     .await

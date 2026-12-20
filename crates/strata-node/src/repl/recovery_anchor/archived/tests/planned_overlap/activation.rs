@@ -21,6 +21,7 @@ use super::*;
 
 mod claim_races;
 mod preparation;
+mod shared_stream;
 use claim_races::ActivationStore;
 
 #[tokio::test]

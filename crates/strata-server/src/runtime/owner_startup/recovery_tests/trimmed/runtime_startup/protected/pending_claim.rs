@@ -43,7 +43,7 @@ async fn reclaimed_staged_owner_restarts_from_an_interrupted_sealed_claim() {
     let ctx = candidate.context();
     let replica = ctx.replica.as_ref().unwrap();
     let env = activation_env(Arc::clone(&ctx.env), ActivationFault::AfterClaim);
-    interrupt_staged_claim(replica, Arc::new(env), &before, fixture.cut).await;
+    interrupt_staged_claim(replica, Arc::new(env), PEER, &before, fixture.cut).await;
     let (pending, _) = load_head(&store, PARTITION).await.unwrap();
     assert!(!pending.activated && pending.sealed_recovery_required);
     assert_eq!(pending.owner, PEER);

@@ -51,10 +51,10 @@ pub use replay_discovery::{
 pub use run::{RunIndex, SegmentRun};
 pub use segment::{MAX_SEGMENT_BYTES, Segment, SegmentBuilder, SegmentHeader};
 pub use stream_fence::{ArchiveFenceCursor, FenceError, FenceRetention, FenceStep};
-pub(crate) use takeover_preparation::verify_trim_replay_budget;
 pub use takeover_preparation::{
     ArchiveTakeoverPreparation, ArchiveTakeoverStep, TakeoverPreparationError,
 };
+pub(crate) use takeover_preparation::{read_claim_suffix, verify_trim_replay_budget};
 pub(crate) use upload::{JournalUploadHandle, ResumedStream, ResumedUpload};
 pub use upload::{
     LandedPrefix, SegmentUploader, UploadAdmission, UploadError, UploadHandle, UploadReceipt,

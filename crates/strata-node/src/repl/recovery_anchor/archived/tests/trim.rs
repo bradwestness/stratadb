@@ -67,7 +67,7 @@ async fn trim_enforces_the_protected_suffix_byte_budget_after_the_restart_floor(
     );
 }
 
-fn large_batch_payload() -> Bytes {
+pub(super) fn large_batch_payload() -> Bytes {
     // Three documents make each record about 7.5 MiB on the replay wire.
     let json = Bytes::from(format!(
         "\"{}\"",
