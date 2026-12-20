@@ -251,6 +251,16 @@ impl<S: ObjectStore + 'static> TestEnv<PartitionJournal, MemoryLogDevice, S> {
         self.control_readback(path, 1, Some(error))
     }
 
+    pub(super) fn busy_listing(
+        self,
+        prefix: ObjectPath,
+    ) -> TestEnv<PartitionJournal, MemoryLogDevice, PausedReadbackStore<S>> {
+        let mut store = PausedReadbackStore::new(self.shared_primary_store(), prefix, 1);
+        store.trigger.listing = true;
+        store.trigger.error = Some(StoreError::Unavailable("catalog listing busy".into()));
+        self.with_store(store)
+    }
+
     fn control_readback(
         self,
         path: ObjectPath,
@@ -284,6 +294,7 @@ pub(super) struct PausedReadbackStore<S = MemoryObjectStore> {
 
 struct ReadbackTrigger {
     path: ObjectPath,
+    listing: bool,
     reads: AtomicUsize,
     read_number: Option<usize>,
     error: Option<StoreError>,
@@ -304,6 +315,7 @@ impl<S> PausedReadbackStore<S> {
             inner,
             trigger: Box::new(ReadbackTrigger {
                 path,
+                listing: false,
                 reads: AtomicUsize::new(0),
                 read_number: Some(read_number),
                 error: None,
@@ -311,6 +323,22 @@ impl<S> PausedReadbackStore<S> {
             captured: Notify::new(),
             resume: Notify::new(),
         }
+    }
+
+    pub(super) fn with_error(mut self, error: StoreError) -> Self {
+        self.trigger.error = Some(error);
+        self
+    }
+
+    async fn intercept(&self, path: &ObjectPath, listing: bool) -> Result<(), StoreError> {
+        if self.trigger.listing == listing && self.trigger.matches(path) {
+            self.captured.notify_one();
+            if let Some(error) = &self.trigger.error {
+                return Err(error.clone());
+            }
+            self.resume.notified().await;
+        }
+        Ok(())
     }
 }
 
@@ -329,13 +357,7 @@ impl<S: ObjectStore> ObjectStore for PausedReadbackStore<S> {
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
         let object = self.inner.get_for_readback(path, range).await?;
-        if self.trigger.matches(path) {
-            self.captured.notify_one();
-            if let Some(error) = &self.trigger.error {
-                return Err(error.clone());
-            }
-            self.resume.notified().await;
-        }
+        self.intercept(path, false).await?;
         Ok(object)
     }
 
@@ -348,6 +370,9 @@ impl<S: ObjectStore> ObjectStore for PausedReadbackStore<S> {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> Result<Vec<ObjectMeta>, StoreError> {
+        if let Some(prefix) = prefix {
+            self.intercept(prefix, true).await?;
+        }
         self.inner.list(prefix, start_after).await
     }
 

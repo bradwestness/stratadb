@@ -78,9 +78,15 @@ async fn reclaim_fixture_cut(env: &ScopedJournalEnv, documents: &PartitionDocume
     let owner = documents.owner().capture_live_journal_cut_owner();
     let fold = documents.capture_fold().unwrap();
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
-    let result = reclaim_one(env, &env.env.log, &owner, &fold, None, cancel, |_| async {
-        Ok(Some(()))
-    })
+    let result = reclaim_one(
+        env,
+        &env.env.log,
+        &owner,
+        &fold,
+        None,
+        cancel,
+        |_, _| async { Ok(Some(())) },
+    )
     .await
     .unwrap();
     assert!(result.is_some());
@@ -242,7 +248,7 @@ async fn runtime_cut_waits_for_a_mutation_after_the_retry_deadline() {
     let fold = documents.capture_fold().unwrap();
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
     assert_eq!(
-        reclaim_one::<_, (), _>(&env, log, &owner, &fold, None, cancel, async |_| {
+        reclaim_one::<_, (), _>(&env, log, &owner, &fold, None, cancel, async |_, _| {
             panic!("no eligible journal cut reached the final authority check")
         })
         .await
@@ -262,7 +268,7 @@ async fn live_cut_accepts_a_concurrent_legacy_acknowledgement() {
     let log = &env.env.log;
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
     assert!(
-        reclaim_one(&env, log, &owner, &fold, None, cancel, |_| Box::pin(
+        reclaim_one(&env, log, &owner, &fold, None, cancel, |_, _| Box::pin(
             async {
                 documents
                     .put(&env, put_request("suffix-advance"))
@@ -309,7 +315,7 @@ async fn live_cut_survives_takeover_while_waiting_for_local_authority() {
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
     let (waiting, paused) = tokio::sync::oneshot::channel();
     let (resume, ready) = tokio::sync::oneshot::channel();
-    let reclaim = reclaim_one(&env, log, &owner, &fold, None, cancel, |_| async {
+    let reclaim = reclaim_one(&env, log, &owner, &fold, None, cancel, |_, _| async {
         waiting.send(()).unwrap();
         ready.await.unwrap();
         let reservation = store.reserve_writes().await.unwrap();

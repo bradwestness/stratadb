@@ -1,12 +1,14 @@
 //! Obtains authority for a verified cut before queuing local reclamation.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
 use strata_host::FilesystemObjectStore;
 use strata_host::filesystem::FilesystemWriteReservation;
 use strata_node::doc::{DocumentReplayContext, PartitionDocumentStore};
-use strata_node::repl::JournalCutOwner;
+use strata_node::repl::{JournalCutOwner, PartitionOwner};
+use strata_node::sst::manifest::ManifestScope;
 use strata_substrate::{Env, LogError, LogPosition};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -39,7 +41,7 @@ impl ReclaimMode {
         }
     }
 
-    pub(super) async fn reserve(
+    pub(in crate::runtime) async fn reserve(
         &self,
         ctx: &ServerContext,
         store: OwnerStore,
@@ -49,10 +51,14 @@ impl ReclaimMode {
     ) -> Result<Option<CutAuthority>, LogError> {
         let cut = replay.cut_point().position;
         let local_deadline = Instant::now() + LOCAL_AUTHORITY_TIMEOUT;
-        let Some(mut local) =
-            timeout_at(local_deadline, LocalOwner::reserve(ctx, store, owner, cut))
-                .await
-                .map_err(|_| LogError::Io("local journal cut authority check timed out".into()))?
+        let Some(mut local) = timeout_at(
+            local_deadline,
+            LocalOwner::reserve(ctx, Arc::clone(&store), cut, |current| {
+                owner.matches(current)
+            }),
+        )
+        .await
+        .map_err(|_| LogError::Io("local journal cut authority check timed out".into()))?
         else {
             return Ok(None);
         };
@@ -68,8 +74,6 @@ impl ReclaimMode {
                 Some(reserved)
             }
             Self::Pinned => {
-                // The committed reference protects the exact replay evidence across later
-                // head updates. The local owner and journal guard still gate publication.
                 if !timeout(
                     ctx.cloud_journal_reclaim_authority_timeout,
                     local.documents.owner_mut().pin_live_journal_cut(
@@ -84,6 +88,11 @@ impl ReclaimMode {
                 {
                     return Ok(None);
                 }
+                if let Some(evidence) = evidence {
+                    let pinned = local.documents.owner().capture_live_journal_cut_owner();
+                    drop(local);
+                    return revalidate_pin(ctx, store, &pinned, cut, evidence).await;
+                }
                 None
             }
         };
@@ -92,6 +101,55 @@ impl ReclaimMode {
             _filesystem: filesystem,
         }))
     }
+}
+
+async fn revalidate_pin(
+    ctx: &ServerContext,
+    store: OwnerStore,
+    pinned: &JournalCutOwner,
+    cut: LogPosition,
+    evidence: CutEvidence,
+) -> Result<Option<CutAuthority>, LogError> {
+    let head = pinned.head();
+    let generation = NonZeroU64::new(head.generation)
+        .ok_or_else(|| LogError::Io("journal cut generation must be positive".into()))?;
+    let current = ManifestScope::new(generation, &head.partition_id)
+        .and_then(|scope| scope.current_path())
+        .map_err(authority_error)?;
+    let primary = ctx.env.primary_store();
+    // Immutable evidence may take many waves of requests. Each request is
+    // bounded and shutdown cancels the scan. No owner lock is held here.
+    let current = evidence
+        .verify_after_pin(
+            primary,
+            current,
+            ctx.cloud_journal_reclaim_authority_timeout,
+        )
+        .await
+        .map_err(authority_error)?;
+    let Some(local) = timeout(
+        LOCAL_AUTHORITY_TIMEOUT,
+        LocalOwner::reserve(ctx, store, cut, |owner| pinned.matches_installed_pin(owner)),
+    )
+    .await
+    .map_err(|_| LogError::Io("local journal cut publication check timed out".into()))?
+    else {
+        return Ok(None);
+    };
+    timeout(ctx.cloud_journal_reclaim_authority_timeout, async {
+        current.verify(primary).await.map_err(authority_error)?;
+        pinned
+            .verify_installed_pin(ctx.env.as_ref(), primary)
+            .await
+            .map_err(authority_error)
+    })
+    .await
+    .map_err(|_| LogError::Io("cloud journal cut publication check timed out".into()))??;
+    // The journal writer checks the original history guard in queue order.
+    Ok(Some(CutAuthority {
+        _local: local,
+        _filesystem: None,
+    }))
 }
 
 pub(in crate::runtime) async fn reserve_filesystem(
@@ -111,7 +169,7 @@ pub(in crate::runtime) async fn reserve_filesystem(
     Ok(reserved)
 }
 
-pub(super) struct CutAuthority {
+pub(in crate::runtime) struct CutAuthority {
     _local: LocalOwner,
     _filesystem: Option<FilesystemWriteReservation>,
 }
@@ -125,8 +183,8 @@ impl LocalOwner {
     async fn reserve(
         ctx: &ServerContext,
         store: OwnerStore,
-        captured: &JournalCutOwner,
         cut: LogPosition,
+        matches: impl FnOnce(&PartitionOwner) -> bool,
     ) -> Option<Self> {
         let documents = Arc::clone(&store).lock_owned().await;
         let active = Arc::clone(&ctx.store).read_owned().await;
@@ -134,7 +192,7 @@ impl LocalOwner {
             && active
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &store))
-            && captured.matches(documents.owner())
+            && matches(documents.owner())
             && ctx.archive_durability.permits_reclamation(cut)
         {
             return Some(Self {

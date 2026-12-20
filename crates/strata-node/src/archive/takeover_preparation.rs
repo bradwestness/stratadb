@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use strata_substrate::{Clock, Epoch, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
+use crate::coord::storm_guard::is_coord_outage;
 use crate::coord::{LivenessTracker, RetentionClass, StormGuard};
 use crate::repl::{MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudgetExceeded};
 
@@ -54,6 +55,17 @@ pub enum TakeoverPreparationError {
     Plan(#[from] SealedPlanError),
     #[error(transparent)]
     ReplayBudget(#[from] ReplayBudgetExceeded),
+}
+
+impl TakeoverPreparationError {
+    pub(crate) const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Discovery(err) => err.is_store_outage(),
+            Self::Plan(SealedPlanError::Coordination(err)) => is_coord_outage(err),
+            Self::Plan(SealedPlanError::Replay(err)) => err.is_store_outage(),
+            _ => false,
+        }
+    }
 }
 
 /// Discovers, selects, and seals the physical streams for a pinned takeover.

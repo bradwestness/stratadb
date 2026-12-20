@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::future::ready;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt, stream};
+use strata_node::coord::{PartitionHead, head_path, liveness_path};
 use strata_substrate::{
     ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Env, Object, ObjectMeta,
     ObjectPath, ObjectStore, PutMode, Redundancy, SharedPrimaryStore, StoreError, Stored,
@@ -18,14 +21,66 @@ pub(in crate::runtime) struct CutEvidence(BTreeMap<ObjectPath, Option<VersionTok
 impl CutEvidence {
     pub(super) async fn verify(self, store: &impl ObjectStore) -> Result<(), StoreError> {
         for (path, expected) in self.0 {
-            compare_version(
-                &path,
-                expected.as_ref(),
-                version(store.head(&path).await)?.as_ref(),
-            )?;
+            verify_version(store, path, expected).await?;
         }
         Ok(())
     }
+
+    pub(super) fn allow_live_gap_to_fill(&mut self, path: &ObjectPath) {
+        // The active uploader may fill its terminal slot once the verified
+        // watermark is pinned. A slot whose bytes were used stays in evidence.
+        if self.0.get(path).is_some_and(Option::is_none) {
+            self.0.remove(path);
+        }
+    }
+
+    pub(super) async fn verify_after_pin(
+        mut self,
+        store: &impl ObjectStore,
+        current: ObjectPath,
+        request_timeout: Duration,
+    ) -> Result<CurrentEvidence, StoreError> {
+        let expected = self
+            .0
+            .remove(&current)
+            .flatten()
+            .ok_or_else(|| StoreError::Precondition(current.clone()))?;
+        stream::iter(self.0)
+            .map(|(path, expected)| async move {
+                tokio::time::timeout(request_timeout, verify_version(store, path, expected))
+                    .await
+                    .map_err(|_| {
+                        StoreError::Unavailable("journal cut evidence read timed out".into())
+                    })?
+            })
+            .buffer_unordered(16)
+            .try_for_each(|()| ready(Ok(())))
+            .await?;
+        Ok(CurrentEvidence {
+            path: current,
+            expected,
+        })
+    }
+}
+
+pub(super) struct CurrentEvidence {
+    path: ObjectPath,
+    expected: VersionToken,
+}
+
+impl CurrentEvidence {
+    pub(super) async fn verify(self, store: &impl ObjectStore) -> Result<(), StoreError> {
+        verify_version(store, self.path, Some(self.expected)).await
+    }
+}
+
+async fn verify_version(
+    store: &impl ObjectStore,
+    path: ObjectPath,
+    expected: Option<VersionToken>,
+) -> Result<(), StoreError> {
+    let observed = version(store.head(&path).await)?;
+    compare_version(&path, expected.as_ref(), observed.as_ref())
 }
 
 fn compare_version(
@@ -59,9 +114,42 @@ impl<E: SharedPrimaryStore> ProofEnv<E> {
             store: Arc::new(ProofStore {
                 source: env.shared_primary_store(),
                 evidence: Mutex::default(),
+                live_authority: None,
             }),
             env,
         }
+    }
+
+    pub(in crate::runtime) fn for_cloud(
+        env: Arc<E>,
+        head: &PartitionHead,
+    ) -> Result<Self, StoreError> {
+        let live_authority = [
+            head_path(&head.partition_id)
+                .map_err(|error| StoreError::Invalid(error.to_string()))?,
+            liveness_path(&head.owner).map_err(|error| StoreError::Invalid(error.to_string()))?,
+        ];
+        Ok(Self {
+            store: Arc::new(ProofStore {
+                source: env.shared_primary_store(),
+                evidence: Mutex::default(),
+                live_authority: Some(live_authority),
+            }),
+            env,
+        })
+    }
+
+    pub(super) fn follows_acknowledgements(&self) -> bool {
+        self.store.live_authority.is_some()
+    }
+
+    pub(super) fn allow_live_gap_to_fill(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.store
+            .evidence
+            .lock()
+            .map_err(poisoned)?
+            .allow_live_gap_to_fill(path);
+        Ok(())
     }
 
     pub(in crate::runtime) fn take_evidence(&self) -> Result<CutEvidence, StoreError> {
@@ -120,10 +208,20 @@ impl<E: SharedPrimaryStore> SharedPrimaryStore for ProofEnv<E> {
 pub(in crate::runtime) struct ProofStore<S> {
     source: Arc<S>,
     evidence: Mutex<CutEvidence>,
+    live_authority: Option<[ObjectPath; 2]>,
 }
 
 impl<S> ProofStore<S> {
     fn observe(&self, path: &ObjectPath, token: Option<&VersionToken>) -> Result<(), StoreError> {
+        // Pin publication binds the completed suffix to an exact head token.
+        // The final authority check separately verifies the current owner boot.
+        if self
+            .live_authority
+            .as_ref()
+            .is_some_and(|paths| paths.contains(path))
+        {
+            return Ok(());
+        }
         match self
             .evidence
             .lock()
@@ -264,5 +362,117 @@ impl<S: ObjectStore> ObjectStore for ProofStore<S> {
         ready(Err(StoreError::Invalid(
             "journal cut proof is read-only".into(),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_substrate::memory::MemoryObjectStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cloud_evidence_tracks_archive_versions_across_heartbeat_renewal() {
+        let head = head_path("p0").unwrap();
+        let heartbeat = liveness_path("node-a").unwrap();
+        let archive = ObjectPath::parse("segments/p0/history").unwrap();
+        let proof = ProofStore {
+            source: Arc::new(MemoryObjectStore::default()),
+            evidence: Mutex::default(),
+            live_authority: Some([head, heartbeat.clone()]),
+        };
+        let initial = proof
+            .source
+            .put(&heartbeat, Bytes::from_static(b"initial"), PutMode::Create)
+            .await
+            .unwrap();
+        proof.get(&heartbeat, None).await.unwrap();
+        let stored = proof
+            .source
+            .put(&archive, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+        proof.get(&archive, None).await.unwrap();
+        proof
+            .source
+            .put(
+                &heartbeat,
+                Bytes::from_static(b"renewed"),
+                PutMode::Update(initial.token),
+            )
+            .await
+            .unwrap();
+        proof.get(&heartbeat, None).await.unwrap();
+
+        let evidence = proof.evidence.into_inner().unwrap();
+        assert_eq!(evidence.0, BTreeMap::from([(archive, Some(stored.token))]));
+    }
+
+    #[tokio::test]
+    async fn evidence_rechecks_archive_and_defers_current_until_publication() {
+        let store = MemoryObjectStore::default();
+        let archive = ObjectPath::parse("segments/p0/history").unwrap();
+        let current = ObjectPath::parse("gen-1/partitions/p0/manifests/current").unwrap();
+        let archived = store
+            .put(&archive, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+        let manifest = store
+            .put(&current, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+        let evidence = || {
+            CutEvidence(BTreeMap::from([
+                (archive.clone(), Some(archived.token.clone())),
+                (current.clone(), Some(manifest.token.clone())),
+            ]))
+        };
+
+        let final_check = evidence()
+            .verify_after_pin(&store, current.clone(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        store.delete(&current).await.unwrap();
+        assert!(matches!(final_check.verify(&store).await,
+            Err(StoreError::Precondition(path)) if path == current));
+
+        store.delete(&archive).await.unwrap();
+        let result = evidence()
+            .verify_after_pin(&store, current, Duration::from_secs(1))
+            .await;
+        assert!(matches!(result, Err(StoreError::Precondition(path)) if path == archive));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn bulk_recheck_outlasts_the_pin_deadline_when_individual_requests_succeed() {
+        use crate::env::{ConfiguredObjectStore, test_store::PausedMemoryStore};
+
+        let delayed = PausedMemoryStore::default();
+        delayed.set_head_delay_ms(60);
+        let store = ConfiguredObjectStore::PausedMemory(delayed);
+        let mut evidence = CutEvidence::default();
+        for i in 0..48 {
+            let path = ObjectPath::parse(format!("segments/p0/history/{i}")).unwrap();
+            let stored = store
+                .put(&path, Bytes::new(), PutMode::Create)
+                .await
+                .unwrap();
+            evidence.0.insert(path, Some(stored.token));
+        }
+
+        let current = ObjectPath::parse("gen-1/partitions/p0/manifests/current").unwrap();
+        let stored = store
+            .put(&current, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+        evidence.0.insert(current.clone(), Some(stored.token));
+        let budget = Duration::from_millis(100);
+        let start = tokio::time::Instant::now();
+        evidence
+            .verify_after_pin(&store, current, budget)
+            .await
+            .unwrap();
+        assert!(start.elapsed() > budget);
     }
 }

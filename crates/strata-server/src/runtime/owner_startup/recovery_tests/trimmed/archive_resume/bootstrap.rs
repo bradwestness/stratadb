@@ -10,6 +10,7 @@ use super::super::fixture::{PausedReadbackStore, ServerEnvWithStore};
 use super::*;
 
 mod retired_takeover;
+mod retry;
 
 #[tokio::test]
 async fn reclaimed_bootstrap_uses_the_cut_without_a_catalog() {

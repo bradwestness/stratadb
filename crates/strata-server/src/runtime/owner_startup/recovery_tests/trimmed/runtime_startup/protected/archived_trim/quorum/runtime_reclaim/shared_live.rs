@@ -2,6 +2,9 @@ use strata_node::coord::RetentionClass;
 
 use super::*;
 
+#[path = "shared_live/contention.rs"]
+mod contention;
+
 #[tokio::test]
 async fn shared_a5_reclamation_remains_opt_in() {
     let dir = tempfile::tempdir().unwrap();
@@ -70,6 +73,56 @@ async fn shared_a5_reclaims_an_earlier_epoch_and_restarts() {
     );
     assert_recovers_shared_write(&restarted, written).await;
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reclaimed_shared_startup_retries_an_unavailable_archive_slot() {
+    use crate::runtime::partition_startup::recover_reclaimed_partition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (store, cut, _) = prepare_staged_reclaim(path).await;
+    let (prior, _) = load_head(&store, PARTITION).await.unwrap();
+    let node = start_shared_owner(path).await;
+    let fixture = SharedTrimFixture::stop(path, node).await;
+    assert!(fixture.attempt(&store, None).await.unwrap().is_some());
+    drop(fixture);
+    let record = load_head(&store, PARTITION).await.unwrap();
+    assert!(record.0.uses_shared_a5());
+    let barrier = record.0.owner_history[&record.0.epoch.0]
+        .first_position
+        .unwrap();
+
+    let config = shared_config(path);
+    let policy = crate::runtime::TakeoverPolicy::configured(&config)
+        .unwrap()
+        .unwrap();
+    let archived_cut = slot_path(&prior, prior.retention_class, 1);
+    let env = TestEnv::new(open_quorum_journal(&journal_path(path, OWNER)))
+        .await
+        .with_store(store)
+        .busy_readback(archived_cut);
+    let replica = ReplicaState::open(PARTITION, &env.log).await.unwrap();
+    assert_eq!(replica.commit_index().await, LogPosition(0));
+    assert_eq!(replica.replay_base().await, cut);
+
+    let mut startup = std::pin::pin!(recover_reclaimed_partition(
+        &env,
+        OWNER,
+        &config.network,
+        &replica,
+        Some(policy.streams())
+    ));
+    tokio::select! {
+        biased;
+        () = env.primary_store().captured.notified() => {}
+        result = &mut startup => panic!("startup finished before reading the faulted slot: {result:?}"),
+    }
+    assert_eq!(replica.commit_index().await, LogPosition(0));
+    let (installed, anchor) = startup.await.unwrap();
+    assert_eq!(installed, record);
+    assert_eq!(anchor.base.point, cut);
+    assert_eq!(replica.commit_index().await, barrier);
 }
 
 async fn write_after_reclamation(node: &RunningNode) -> LogPoint {
@@ -284,7 +337,7 @@ impl SharedTrimFixture {
             &fold,
             Some(&self.policy),
             cancel,
-            |_| async {
+            |_, _| async {
                 if let Some(path) = delete_before_reservation {
                     store.delete(path).await.unwrap();
                 }
@@ -363,7 +416,7 @@ async fn open_stream<'a>(
         .unwrap()
 }
 
-fn slot_path(
+pub(super) fn slot_path(
     head: &PartitionHead,
     class: RetentionClass,
     sequence: u64,

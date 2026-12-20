@@ -6,7 +6,11 @@ use std::sync::atomic::AtomicBool;
 
 use strata_substrate::{Env, LogPosition, ObjectStore, VersionToken};
 
-use crate::coord::{PartitionHead, liveness::require_current_boot, load_head_for_readback};
+use crate::coord::{
+    CoordError, PartitionHead, cut_scope, liveness::require_current_boot, load_head_for_readback,
+    load_unreserved_cut_head,
+};
+use crate::doc::ArchivedJournalCut;
 
 use super::super::degraded::{StoreCheck, verify_authority_in};
 use super::{PartitionOwner, ReplError, ReplicaState};
@@ -14,6 +18,7 @@ use super::{PartitionOwner, ReplError, ReplicaState};
 mod pin;
 
 /// A partition owner and commit bound observed before verifying a journal cut.
+#[derive(Clone)]
 pub struct JournalCutOwner {
     pub(crate) head: PartitionHead,
     pub(crate) token: VersionToken,
@@ -53,6 +58,21 @@ impl PartitionOwner {
 }
 
 impl JournalCutOwner {
+    pub(crate) fn bind_shared_cut_head(
+        &mut self,
+        head: PartitionHead,
+        token: VersionToken,
+    ) -> Result<(), ReplError> {
+        self.require_same_head(&head, &token)?;
+        self.committed = self
+            .committed
+            .max(head.acknowledged_a5_position().unwrap_or_default());
+        self.head = head;
+        self.token = token;
+        self.allow_acknowledgement_advance = false;
+        Ok(())
+    }
+
     /// The head used to verify archive and fold evidence for this cut.
     #[must_use]
     pub const fn head(&self) -> &PartitionHead {
@@ -69,6 +89,43 @@ impl JournalCutOwner {
     #[must_use]
     pub fn matches(&self, owner: &PartitionOwner) -> bool {
         self.matches_owner_state(owner) && self.accepts_head(owner.head(), owner.head_token())
+    }
+
+    /// Checks that a live owner still holds this installed pin, allowing later acknowledgements.
+    #[must_use]
+    pub fn matches_installed_pin(&self, owner: &PartitionOwner) -> bool {
+        self.head.archived_journal_cut().is_some()
+            && self.matches_owner_state(owner)
+            && (self.accepts_head(owner.head(), owner.head_token())
+                || self.head.acknowledgement_precedes(owner.head()))
+    }
+
+    /// Confirms the installed pin and boot against durable storage after the bulk evidence recheck.
+    pub async fn verify_installed_pin(
+        &self,
+        env: &impl Env,
+        store: &impl ObjectStore,
+    ) -> Result<(), ReplError> {
+        let head = &self.head;
+        let reference = head
+            .archived_journal_cut()
+            .ok_or_else(|| ReplError::InvalidRequest("missing installed journal cut pin".into()))?;
+        let boot = self.local_boot(env)?;
+        let scope = cut_scope(head)?;
+        ArchivedJournalCut::load(store, &scope, reference)
+            .await
+            .map_err(CoordError::from)?;
+        require_current_boot(store, &head.owner, boot).await?;
+        // Takeover writes the successor head before publishing its A6 marker.
+        // Read the physical record so a pending retirement also revokes admission.
+        let (current, token) = load_unreserved_cut_head(store, &head.partition_id).await?;
+        if self.accepts_head(&current, &token) || head.acknowledgement_precedes(&current) {
+            Ok(())
+        } else {
+            Err(ReplError::Fenced {
+                promised_epoch: current.epoch.max(head.epoch),
+            })
+        }
     }
 
     fn matches_owner_state(&self, owner: &PartitionOwner) -> bool {
@@ -90,6 +147,17 @@ impl JournalCutOwner {
         store: &impl ObjectStore,
     ) -> Result<(), ReplError> {
         let head = &self.head;
+        let boot = self.local_boot(env)?;
+        let (current, token) =
+            verify_authority_in(store, head, &head.owner, self.committed, StoreCheck::Live).await?;
+        require_current_boot(store, &head.owner, boot).await?;
+        self.require_same_head(&current, &token)?;
+        let (latest, token) = load_head_for_readback(store, &head.partition_id).await?;
+        self.require_same_head(&latest, &token)
+    }
+
+    fn local_boot(&self, env: &impl Env) -> Result<NonZeroU64, ReplError> {
+        let head = &self.head;
         let Some(boot) = NonZeroU64::new(head.owner_node_epoch) else {
             return Err(ReplError::ActivationIncarnation { epoch: head.epoch });
         };
@@ -99,12 +167,7 @@ impl JournalCutOwner {
         {
             return Err(ReplError::ActivationIncarnation { epoch: head.epoch });
         }
-        let (current, token) =
-            verify_authority_in(store, head, &head.owner, self.committed, StoreCheck::Live).await?;
-        require_current_boot(store, &head.owner, boot).await?;
-        self.require_same_head(&current, &token)?;
-        let (latest, token) = load_head_for_readback(store, &head.partition_id).await?;
-        self.require_same_head(&latest, &token)
+        Ok(boot)
     }
 
     pub(crate) fn require_same_head(

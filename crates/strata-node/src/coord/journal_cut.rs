@@ -36,30 +36,24 @@ impl PartitionHead {
     /// Returns the boundary for local reclamation with owner authority held through publication.
     #[must_use]
     pub fn local_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {
-        if self.activated && self.uses_shared_a5() && !self.sealed_recovery_required {
-            return self
-                .owner_history
-                .get(&self.epoch.0)
-                .and_then(|entry| entry.first_position)
-                .map(ArchivedJournalCutBoundary::BeforeBarrier);
-        }
         self.archived_journal_cut_boundary()
     }
 
     /// Returns the archive mode's cut boundary. A pin also requires active owner authority.
     #[must_use]
     pub fn archived_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {
-        if !self.degraded || self.shared_a5_since_epoch.is_some() || self.sealed_recovery_required {
+        if !self.degraded || self.sealed_recovery_required {
             return None;
         }
-        match self.a5_archive_mode() {
-            A5ArchiveMode::Legacy => Some(ArchivedJournalCutBoundary::Legacy),
-            A5ArchiveMode::Staged => self
-                .owner_history
-                .get(&self.epoch.0)
-                .and_then(|activation| activation.first_position)
-                .map(ArchivedJournalCutBoundary::BeforeBarrier),
-            A5ArchiveMode::Shared => None,
+        match (self.a5_archive_mode(), self.uses_shared_a5()) {
+            (A5ArchiveMode::Legacy, false) => Some(ArchivedJournalCutBoundary::Legacy),
+            (A5ArchiveMode::Staged, false) | (A5ArchiveMode::Shared, true) if self.activated => {
+                self.owner_history
+                    .get(&self.epoch.0)
+                    .and_then(|activation| activation.first_position)
+                    .map(ArchivedJournalCutBoundary::BeforeBarrier)
+            }
+            _ => None,
         }
     }
 }
@@ -103,6 +97,20 @@ pub async fn pin_archived_journal_cut(
             require_current_boot(store, &next.owner, boot).await
         })
         .await
+}
+
+pub(crate) async fn load_unreserved_cut_head(
+    store: &impl ObjectStore,
+    partition_id: &str,
+) -> Result<(PartitionHead, VersionToken), CoordError> {
+    let record = load_head_record(store, partition_id).await?;
+    if record.retirement.is_some() {
+        return Err(StoreError::Unavailable(
+            "head has a boot retirement or stream fence reservation".into(),
+        )
+        .into());
+    }
+    Ok((record.head, record.physical_token))
 }
 
 pub(crate) async fn fence_cut_pin(
@@ -189,7 +197,7 @@ async fn prepare_cut(
     }
     if !boundary.permits(replay.cut_point().position) {
         return Err(CoordError::InvalidTransition(
-            "journal cut must retain the staged A5 activation barrier".into(),
+            "journal cut must retain the current A5 activation barrier".into(),
         ));
     }
     cut.verify_previous(store, &scope, &replay)

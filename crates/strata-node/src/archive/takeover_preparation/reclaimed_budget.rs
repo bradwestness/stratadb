@@ -24,70 +24,13 @@ use super::{
     SealedPlanError, TakeoverPreparationError, slot_budget,
 };
 
+mod trim;
+pub(crate) use trim::verify_trim_replay_budget;
+
 #[derive(Clone, Copy)]
 pub(super) struct ReclaimedBudget {
     pub(super) cut: LogPosition,
     pub(super) scan_reads: u64,
-}
-
-/// Charges the current stream lengths and overlap rereads without fencing the live uploader.
-pub(crate) async fn verify_trim_replay_budget(
-    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
-    anchor: LogPoint,
-    cut: LogPosition,
-    scan_reads: u64,
-    reserved: u64,
-    historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-) -> Result<Vec<LogEntry>, FencedRestoreError> {
-    let mut scan = SlotWalk {
-        budget: ReclaimedBudget { cut, scan_reads },
-        remaining: MAX_PLANNED_RESTORE_SLOTS - slot_budget(0, reserved)?,
-        previous: None,
-    };
-    // Protected takeover cannot use a sealed stream plan while the head is in quorum mode.
-    if !snapshot.head().degraded {
-        return Ok(Vec::new());
-    }
-    let (discovery, classes) = discover_classes(snapshot, anchor, historical_classes).await?;
-    let requirements = discovery
-        .required_uploads()
-        .ok_or(TakeoverPreparationError::Incomplete)?;
-    let mut retained = SuffixBudget::default();
-    let shared = snapshot.head().uses_shared_a5();
-    let watermark = if shared {
-        Some(
-            snapshot
-                .head()
-                .acknowledged_a5_position()
-                .ok_or(FencedRestoreError::MissingA5Watermark)?,
-        )
-    } else {
-        None
-    };
-    let mut suffix = ClaimSuffix::default();
-    for (range, requirement) in discovery.planner().ranges().iter().rev().zip(requirements) {
-        for class in classes.select(&requirement, shared)? {
-            if snapshot
-                .checkpoint_retention
-                .is_some_and(|policy| !policy.allows(requirement.epoch, class))
-            {
-                return Err(
-                    TakeoverPreparationError::UnknownRetentionClass(requirement.epoch).into(),
-                );
-            }
-            // A gap consumes the same slot as the terminal seal that would occupy it.
-            scan.inspect(snapshot, anchor, range, class, |entry| {
-                if let Some(through) = watermark {
-                    suffix.record(anchor.position, through, entry)?;
-                }
-                retained
-                    .charge(anchor, entry)
-                    .map_err(FencedRestoreError::from)
-            })
-            .await?;
-        }
-    }
-    suffix.finish_trim(anchor.position, watermark)
 }
 
 /// Reads already sealed streams through the pin, with no retirement or slot creation.
@@ -105,6 +48,7 @@ pub(crate) async fn read_claim_suffix(
         },
         remaining: MAX_PLANNED_RESTORE_SLOTS - slot_budget(0, reserved)?,
         previous: None,
+        read_pending_trim_frames: false,
     };
     let (discovery, classes) = discover_classes(snapshot, floor, historical_classes).await?;
     let requirements = discovery
@@ -181,7 +125,7 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
             .inspect_reclaimed_streams(budget)
             .await
             .inspect_err(|err| {
-                if is_store_outage(err) {
+                if err.is_store_outage() {
                     guard.record_store_failure(clock.now());
                 }
             })?;
@@ -325,6 +269,7 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
             budget,
             remaining: MAX_PLANNED_RESTORE_SLOTS - self.fences.replay_reads,
             previous: None,
+            read_pending_trim_frames: false,
         }
     }
 }
@@ -342,20 +287,6 @@ struct ClaimSuffix {
 }
 
 impl ClaimSuffix {
-    fn finish_trim(
-        self,
-        floor: LogPosition,
-        watermark: Option<LogPosition>,
-    ) -> Result<Vec<LogEntry>, FencedRestoreError> {
-        // Only unique positions in (floor, through] enter the map.
-        if let Some(through) = watermark
-            && self.entries.len() as u64 != through.0.saturating_sub(floor.0)
-        {
-            return Err(FencedRestoreError::ArchiveFenceCoverage(through));
-        }
-        Ok(self.entries.into_values().collect())
-    }
-
     fn record(
         &mut self,
         floor: LogPosition,
@@ -388,6 +319,7 @@ struct SlotWalk {
     budget: ReclaimedBudget,
     remaining: u64,
     previous: Option<LogPosition>,
+    read_pending_trim_frames: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,7 +346,7 @@ impl SlotWalk {
         class: RetentionClass,
         mut visit: impl FnMut(&LogEntry) -> Result<(), E>,
     ) -> Result<Terminal, E> {
-        let archive = ArchiveReader::open_pinned(
+        let mut archive = ArchiveReader::open_pinned(
             snapshot.store(),
             snapshot.head(),
             class,
@@ -422,6 +354,9 @@ impl SlotWalk {
             range.incarnation.node_epoch,
         )
         .map_err(|error| SealedPlanError::from(FencedReplayError::from(error)))?;
+        if self.read_pending_trim_frames && range.epoch == snapshot.head().epoch {
+            archive.read_pending_trim_frames();
+        }
         let mut replay = CatalogReplay::new(archive, anchor, u64::MAX, range.through)
             .map_err(|error| SealedPlanError::from(FencedReplayError::from(error)))?;
         loop {
@@ -476,14 +411,5 @@ const fn slot_limit(excess: u64) -> SealedPlanError {
     SealedPlanError::SlotLimit {
         required: MAX_PLANNED_RESTORE_SLOTS + excess,
         limit: MAX_PLANNED_RESTORE_SLOTS,
-    }
-}
-
-const fn is_store_outage(error: &TakeoverPreparationError) -> bool {
-    match error {
-        TakeoverPreparationError::Plan(SealedPlanError::Replay(
-            FencedReplayError::Read(error) | FencedReplayError::Replay(ReplayError::Archive(error)),
-        )) => error.is_store_outage(),
-        _ => false,
     }
 }

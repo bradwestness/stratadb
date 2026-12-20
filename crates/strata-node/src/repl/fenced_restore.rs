@@ -10,8 +10,8 @@ use tokio::sync::Mutex;
 
 use crate::TierProfile;
 use crate::archive::{
-    ArchiveFenceCursor, ArchiveIncarnation, CatalogError, FencedReplay, FencedReplayError,
-    FencedReplayStep, ReplayError, TakeoverSnapshot,
+    ArchiveFenceCursor, ArchiveIncarnation, FencedReplay, FencedReplayError, FencedReplayStep,
+    TakeoverSnapshot,
 };
 use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{CoordError, OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
@@ -142,20 +142,14 @@ pub enum FencedRestoreError {
 }
 
 impl FencedRestoreError {
-    pub(super) const fn is_store_outage(&self) -> bool {
+    /// Whether a temporary object store outage interrupted archive verification.
+    #[must_use]
+    pub const fn is_store_outage(&self) -> bool {
         match self {
-            Self::Replay(
-                FencedReplayError::Read(err) | FencedReplayError::Replay(ReplayError::Archive(err)),
-            ) => err.is_store_outage(),
-            Self::Replica(ReplError::Store(err))
-            | Self::Replay(FencedReplayError::Replay(
-                ReplayError::Frame(ReplError::Store(err))
-                | ReplayError::Catalog(CatalogError::Store(err)),
-            )) => is_store_outage(err),
-            Self::Replica(ReplError::Coord(err))
-            | Self::Replay(FencedReplayError::Replay(ReplayError::Frame(ReplError::Coord(err)))) => {
-                is_coord_outage(err)
-            }
+            Self::TrimPreparation(err) => err.is_store_outage(),
+            Self::Replay(err) => err.is_store_outage(),
+            Self::Replica(ReplError::Store(err)) => is_store_outage(err),
+            Self::Replica(ReplError::Coord(err)) => is_coord_outage(err),
             _ => false,
         }
     }

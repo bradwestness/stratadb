@@ -72,10 +72,7 @@ impl ReplayDiscoveryError {
         match self {
             Self::Catalog(CatalogError::Store(err)) => is_store_outage(err),
             Self::Plan(SealedPlanError::Coordination(err)) => is_coord_outage(err),
-            Self::Head(FencedReplayError::Read(err))
-            | Self::Plan(SealedPlanError::Replay(FencedReplayError::Read(err))) => {
-                err.is_store_outage()
-            }
+            Self::Head(err) | Self::Plan(SealedPlanError::Replay(err)) => err.is_store_outage(),
             _ => false,
         }
     }

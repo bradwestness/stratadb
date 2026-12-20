@@ -3,17 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
-use strata_substrate::{Epoch, LogDevice, LogPoint, ObjectStore};
+use strata_substrate::{Epoch, LogDevice, LogPoint, ObjectPath, ObjectStore, VersionToken};
 
 use crate::archive::{
     CheckpointReadPlan, CheckpointRecovery, TakeoverSnapshot, verify_trim_replay_budget,
 };
-use crate::coord::RetentionClass;
 use crate::coord::head::SealedRecoveryAnchor;
+use crate::coord::{PartitionHead, RetentionClass};
 use crate::repl::fenced_restore::verify_trim_uploads;
 use crate::repl::{FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, ReplicaState};
 
 use super::{archived, hash_entry, scoped_digest, selection::reserved_reclaimed_reads};
+
+pub(crate) struct VerifiedTrimPrefix {
+    pub(crate) digest: [u8; 32],
+    pub(crate) observed: (PartitionHead, VersionToken),
+    pub(crate) live_gap: Option<ObjectPath>,
+}
 
 pub(crate) async fn verify_archived_trim_prefix(
     log: &impl LogDevice,
@@ -23,7 +29,7 @@ pub(crate) async fn verify_archived_trim_prefix(
     through: LogPoint,
     restart_floor: LogPoint,
     historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-) -> Result<[u8; 32], FencedRestoreError> {
+) -> Result<VerifiedTrimPrefix, FencedRestoreError> {
     if let Some(previous) = previous
         && local
             .verified_reclaimed_checkpoint(log, snapshot.head(), previous.point)
@@ -47,7 +53,12 @@ pub(crate) async fn verify_archived_trim_prefix(
         scan_reads,
         true,
     );
-    let suffix = verify_trim_replay_budget(
+    let shared = snapshot.head().uses_shared_a5();
+    if shared {
+        // Select the exact shared watermark after checking historical uploads.
+        verify_trim_uploads(snapshot, through.position).await?;
+    }
+    let replay = verify_trim_replay_budget(
         snapshot,
         restart_floor,
         through.position,
@@ -56,7 +67,7 @@ pub(crate) async fn verify_archived_trim_prefix(
         historical_classes,
     )
     .await?;
-    for entry in suffix {
+    for entry in replay.suffix {
         if !local.matches_entry(&entry).await {
             return Err(FencedRestoreError::Anchor(LogPoint {
                 position: entry.position,
@@ -64,10 +75,14 @@ pub(crate) async fn verify_archived_trim_prefix(
             }));
         }
     }
-    // Protected recovery compares historical uploads in bounded windows. The
-    // removed prefix no longer competes with the retained replay entry limit.
-    verify_trim_uploads(snapshot, through.position).await?;
-    Ok(cut.digest)
+    if !shared {
+        verify_trim_uploads(snapshot, through.position).await?;
+    }
+    Ok(VerifiedTrimPrefix {
+        digest: cut.digest,
+        observed: replay.observed,
+        live_gap: replay.live_gap,
+    })
 }
 
 async fn discover_trim(
