@@ -16,8 +16,19 @@ use super::replica_log::{JournalResync, ReplicaInner};
 const PAGE_SIZE: usize = 1024;
 
 pub(super) fn confirmed_anchor(log: &impl LogDevice) -> Result<Option<LogReplayAnchor>, ReplError> {
+    resync_anchor(log, false)
+}
+
+pub(super) fn resync_anchor(
+    log: &impl LogDevice,
+    bound_to_startup: bool,
+) -> Result<Option<LogReplayAnchor>, ReplError> {
     log.with_replay_anchor(std::convert::identity)?
-        .ok_or(ReplError::ReplayAnchorChanged)
+        .ok_or(if bound_to_startup {
+            ReplError::ReplayAnchorUnavailable
+        } else {
+            ReplError::ReplayAnchorChanged
+        })
 }
 
 pub(super) async fn with_cutover_anchor<T>(

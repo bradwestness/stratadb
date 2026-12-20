@@ -97,12 +97,19 @@ impl PublishedPartitions {
         Ok(())
     }
 
-    pub(super) fn partition(&self, partition_id: u64) -> Result<&JournalState, LogError> {
+    pub(super) fn attached_partition(
+        &self,
+        partition_id: u64,
+    ) -> Result<&AttachedPartition, LogError> {
         self.check_healthy()?;
         self.partitions
             .get(&partition_id)
-            .map(|partition| &partition.state)
             .ok_or_else(|| missing_partition(partition_id))
+    }
+
+    pub(super) fn partition(&self, partition_id: u64) -> Result<&JournalState, LogError> {
+        self.attached_partition(partition_id)
+            .map(|partition| &partition.state)
     }
 
     pub(super) fn partition_mut(

@@ -137,6 +137,15 @@ impl LogDevice for ConfiguredLogDevice {
         }
     }
 
+    async fn read_replay_metadata(
+        &self,
+    ) -> Result<Option<(LogReplayAnchor, Option<ReplicaMeta>)>, LogError> {
+        match self {
+            Self::Shared(log) => log.read_replay_metadata().await,
+            Self::Formatted(_) | Self::Memory(_) => Ok(None),
+        }
+    }
+
     fn with_promised_epoch(
         &self,
         epoch: Epoch,

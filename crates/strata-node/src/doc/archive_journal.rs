@@ -31,7 +31,7 @@ pub struct ArchiveJournal<'a> {
     node_epoch: u64,
     epoch: Epoch,
     barrier: LogPosition,
-    limit: ArchiveReadLimit,
+    limit: ArchiveReadLimit<'a>,
     owner_history: &'a BTreeMap<u64, OwnerHistoryEntry>,
 }
 
@@ -69,7 +69,7 @@ impl<'a> ArchiveJournal<'a> {
             node_epoch: head.owner_node_epoch,
             epoch: head.epoch,
             barrier,
-            limit: ArchiveReadLimit::Staged(target),
+            limit: ArchiveReadLimit::Staged { target, head },
             owner_history: &head.owner_history,
         })
     }
@@ -102,13 +102,13 @@ impl<'a> ArchiveJournal<'a> {
 
     pub(super) fn staged_target(&self) -> Option<LogPoint> {
         match self.limit {
-            ArchiveReadLimit::Staged(target) => Some(target),
+            ArchiveReadLimit::Staged { target, .. } => Some(target),
             ArchiveReadLimit::Applied(_) => None,
         }
     }
 
     /// Reads a bounded contiguous batch after an exact predecessor in the durable journal.
-    /// The replica promise, staged target, and staged barrier are checked for each batch.
+    /// Each batch checks the replica promise, staged target, and retained or verified archived barrier.
     pub async fn read<L: LogDevice>(
         &self,
         log: &L,
@@ -171,7 +171,7 @@ impl<'a> ArchiveJournal<'a> {
                 "archive entry {point:?} disagrees with its owner barrier"
             )));
         }
-        if matches!(self.limit, ArchiveReadLimit::Staged(_)) {
+        if matches!(self.limit, ArchiveReadLimit::Staged { .. }) {
             header.flags = STLE_FLAG_STAGED_A5;
         }
         let bytes = encode_stle(&header, &entry.payload)?;

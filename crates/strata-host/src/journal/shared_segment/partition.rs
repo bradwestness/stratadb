@@ -276,6 +276,23 @@ impl PartitionJournal {
             })
     }
 
+    fn with_confirmed_replay_metadata<T>(
+        &self,
+        inspect: impl FnOnce(&AttachedPartition) -> T,
+    ) -> Result<Option<T>, LogError> {
+        let published = match self.runtime.published.try_read() {
+            Ok(published) => published,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(state::poisoned()),
+        };
+        let id = self.partition_id();
+        let partition = published.attached_partition(id)?;
+        if published.writing_meta == Some(id) || published.changing_replay.contains(&id) {
+            return Ok(None);
+        }
+        Ok(Some(inspect(partition)))
+    }
+
     async fn append_entries(
         &self,
         truncate_after: Option<LogPosition>,
@@ -363,11 +380,7 @@ impl LogDevice for PartitionJournal {
             .read()
             .map_err(|_| state::poisoned())?;
         let id = self.partition_id();
-        published.check_healthy()?;
-        let partition = published
-            .partitions
-            .get(&id)
-            .ok_or_else(|| state::missing_partition(id))?;
+        let partition = published.attached_partition(id)?;
         if published.changing_replay.contains(&id) {
             return Ok(None);
         }
@@ -405,6 +418,15 @@ impl LogDevice for PartitionJournal {
             self.runtime
                 .read(self.partition_id(), |state| state.meta.clone()),
         )
+    }
+
+    fn read_replay_metadata(
+        &self,
+    ) -> impl Future<Output = Result<Option<(LogReplayAnchor, Option<ReplicaMeta>)>, LogError>> + Send
+    {
+        ready(self.with_confirmed_replay_metadata(|partition| {
+            (partition.replay_anchor(), partition.state.meta.clone())
+        }))
     }
 
     async fn save_recovery_checkpoint(
@@ -454,17 +476,12 @@ impl LogDevice for PartitionJournal {
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Poisoned(_)) => return Err(state::poisoned()),
         };
-        let state = published.partition(self.partition_id())?;
-        if published.writing_meta == Some(self.partition_id()) {
+        let id = self.partition_id();
+        let partition = published.attached_partition(id)?;
+        if published.writing_meta == Some(id) {
             return Ok(None);
         }
-        Ok(Some(
-            state
-                .meta
-                .as_ref()
-                .is_some_and(|meta| meta.promised_epoch == epoch)
-                && install(),
-        ))
+        Ok(Some(partition.has_promise(epoch) && install()))
     }
 
     fn with_promised_replay_anchor(
@@ -472,27 +489,8 @@ impl LogDevice for PartitionJournal {
         epoch: Epoch,
         inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
     ) -> Result<Option<bool>, LogError> {
-        let published = match self.runtime.published.try_read() {
-            Ok(published) => published,
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Poisoned(_)) => return Err(state::poisoned()),
-        };
-        let id = self.partition_id();
-        published.check_healthy()?;
-        let partition = published
-            .partitions
-            .get(&id)
-            .ok_or_else(|| state::missing_partition(id))?;
-        if published.writing_meta == Some(id) || published.changing_replay.contains(&id) {
-            return Ok(None);
-        }
-        Ok(Some(
-            partition
-                .state
-                .meta
-                .as_ref()
-                .is_some_and(|meta| meta.promised_epoch == epoch)
-                && inspect(Some(partition.replay_anchor())),
-        ))
+        self.with_confirmed_replay_metadata(|partition| {
+            partition.has_promise(epoch) && inspect(Some(partition.replay_anchor()))
+        })
     }
 }
