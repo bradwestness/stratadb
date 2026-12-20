@@ -82,7 +82,9 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         }
     }
 
-    pub(crate) const fn with_checkpoint_retention(
+    /// Restricts checkpoint discovery and rereads to the configured archive protection.
+    #[must_use]
+    pub const fn with_checkpoint_retention(
         mut self,
         policy: Option<&'a super::CheckpointRetentionPolicy>,
     ) -> Self {

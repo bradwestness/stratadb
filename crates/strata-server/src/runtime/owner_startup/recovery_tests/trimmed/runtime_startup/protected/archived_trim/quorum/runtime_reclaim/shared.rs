@@ -385,7 +385,7 @@ async fn prepare_shared_owner(
     (store, head, cut, written)
 }
 
-async fn interrupt_claim(
+pub(super) async fn interrupt_claim(
     dir: &Path,
     store: &FilesystemObjectStore,
     before: &PartitionHead,

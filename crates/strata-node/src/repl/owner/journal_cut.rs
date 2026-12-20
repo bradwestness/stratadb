@@ -44,7 +44,8 @@ impl PartitionOwner {
     #[must_use]
     pub fn capture_live_journal_cut_owner(&self) -> JournalCutOwner {
         JournalCutOwner {
-            allow_acknowledgement_advance: true,
+            // The shared proof covers the exact acknowledged archive suffix.
+            allow_acknowledgement_advance: !self.head.uses_shared_a5(),
             attempt: Some(Arc::default()),
             ..self.capture_journal_cut_owner()
         }

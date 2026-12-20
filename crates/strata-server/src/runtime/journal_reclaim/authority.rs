@@ -16,6 +16,8 @@ use crate::env::ConfiguredObjectStore;
 use crate::grpc::ServerContext;
 use crate::runtime::base_adoption::OwnerStore;
 
+use super::evidence::CutEvidence;
+
 const LOCAL_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -43,6 +45,7 @@ impl ReclaimMode {
         store: OwnerStore,
         owner: &JournalCutOwner,
         replay: DocumentReplayContext,
+        evidence: Option<CutEvidence>,
     ) -> Result<Option<CutAuthority>, LogError> {
         let cut = replay.cut_point().position;
         let local_deadline = Instant::now() + LOCAL_AUTHORITY_TIMEOUT;
@@ -56,12 +59,7 @@ impl ReclaimMode {
         let filesystem = match self {
             Self::Filesystem(primary) => {
                 let reserved = timeout_at(local_deadline, async {
-                    let reserved = primary.reserve_writes().await.map_err(authority_error)?;
-                    owner
-                        .verify_archive_authority(ctx.env.as_ref(), &reserved)
-                        .await
-                        .map_err(authority_error)?;
-                    Ok::<_, LogError>(reserved)
+                    reserve_filesystem(primary, ctx.env.as_ref(), owner, evidence).await
                 })
                 .await
                 .map_err(|_| {
@@ -94,6 +92,23 @@ impl ReclaimMode {
             _filesystem: filesystem,
         }))
     }
+}
+
+pub(in crate::runtime) async fn reserve_filesystem(
+    primary: &FilesystemObjectStore,
+    env: &impl Env,
+    owner: &JournalCutOwner,
+    evidence: Option<CutEvidence>,
+) -> Result<FilesystemWriteReservation, LogError> {
+    let reserved = primary.reserve_writes().await.map_err(authority_error)?;
+    owner
+        .verify_archive_authority(env, &reserved)
+        .await
+        .map_err(authority_error)?;
+    if let Some(evidence) = evidence {
+        evidence.verify(&reserved).await.map_err(authority_error)?;
+    }
+    Ok(reserved)
 }
 
 pub(super) struct CutAuthority {

@@ -47,7 +47,7 @@ pub(crate) async fn verify_archived_trim_prefix(
         scan_reads,
         true,
     );
-    verify_trim_replay_budget(
+    let suffix = verify_trim_replay_budget(
         snapshot,
         restart_floor,
         through.position,
@@ -56,6 +56,14 @@ pub(crate) async fn verify_archived_trim_prefix(
         historical_classes,
     )
     .await?;
+    for entry in suffix {
+        if !local.matches_entry(&entry).await {
+            return Err(FencedRestoreError::Anchor(LogPoint {
+                position: entry.position,
+                epoch: entry.epoch,
+            }));
+        }
+    }
     // Protected recovery compares historical uploads in bounded windows. The
     // removed prefix no longer competes with the retained replay entry limit.
     verify_trim_uploads(snapshot, through.position).await?;

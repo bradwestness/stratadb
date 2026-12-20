@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Protected shared A5 recovery budgets physical slot reads across every activation and charges the deduplicated suffix against the replay entry and byte limits before sealing an already retired uploader's gap. Recovery checks the budgets again if an in-flight segment wins the slot and keeps the recovery controller through an ambiguous activation receipt.
 
 ### Added
+- Shared-only A5 owners using a filesystem primary store can reclaim earlier journal epochs with `staged_a5_journal_reclaim = "enabled"`. The worker keeps the current activation barrier, verifies archive coverage through the acknowledged watermark, and rechecks the archive and fold versions under the filesystem write reservation. Protected recovery uses the same checkpoint retention policy after restart.
 - A degraded owner can switch to shared-only A5 after reclaiming an earlier journal epoch. Startup and cutover verify the exact local cut using configured protected retention classes and historical assignments.
 - A shared-only A5 partition can restart from a verified journal cut before its current activation barrier, including after an interrupted sealed claim. Protected startup verifies the cut and completes sealing once the previous uploader's boot is durably superseded.
 - A standby with a verified reclaimed journal can perform a protected staged A5 takeover. The new uploader starts after the verified cut and archives the retained suffix through activation.

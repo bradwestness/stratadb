@@ -89,6 +89,27 @@ impl ReclaimedJournalStartup {
         node_id: &str,
         record: (PartitionHead, VersionToken),
     ) -> Result<Option<Self>, DocError> {
+        Self::prepare_shared_standby(env, replica, node_id, record, None).await
+    }
+
+    /// Verifies a shared A5 standby using the retention policy of its protected takeover.
+    pub async fn prepare_shared_standby_with_retention<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: &str,
+        record: (PartitionHead, VersionToken),
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<Option<Self>, DocError> {
+        Self::prepare_shared_standby(env, replica, node_id, record, Some(retention)).await
+    }
+
+    async fn prepare_shared_standby<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: &str,
+        record: (PartitionHead, VersionToken),
+        retention: Option<&CheckpointRetentionPolicy>,
+    ) -> Result<Option<Self>, DocError> {
         let head = &record.0;
         if head.owner == node_id || !head.uses_shared_a5() || !head.requires_protected_a5_recovery()
         {
@@ -101,7 +122,7 @@ impl ReclaimedJournalStartup {
         Self::prepare_target_at_head(
             env,
             replica,
-            StartupTarget::SharedA5Standby(successor),
+            StartupTarget::SharedA5Standby(successor, retention),
             record,
         )
         .await

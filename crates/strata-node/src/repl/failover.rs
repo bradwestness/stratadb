@@ -149,7 +149,7 @@ pub struct FencedTakeoverPlan<'a, S> {
     pub(super) local_replica: Arc<ReplicaState>,
     pub(super) sources: &'a [FencedRecoverySource<'a, S>],
     pub(super) anchor: LogPoint,
-    snapshot: &'a TakeoverSnapshot<'a, S>,
+    pub(super) snapshot: &'a TakeoverSnapshot<'a, S>,
     pub(super) checkpoint_plan: Option<Arc<crate::archive::CheckpointReadPlan>>,
 }
 

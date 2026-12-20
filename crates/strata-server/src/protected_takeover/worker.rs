@@ -311,6 +311,11 @@ impl RecoveryWorker {
         if snapshot.head() != head {
             return Ok(None);
         }
+        let retention = head
+            .shared_a5_since_epoch
+            .is_some()
+            .then(|| self.policy.streams.retention().as_ref());
+        let snapshot = snapshot.with_checkpoint_retention(retention);
         let request = ProtectedArchiveTakeover {
             snapshot: &snapshot,
             local_replica: replica,
