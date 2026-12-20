@@ -107,7 +107,7 @@ pub(super) async fn activate_starting_owner(
     {
         if !head.sealed_recovery_required
             || head.shared_a5_since_epoch.is_some()
-            || ctx.staged_a5.is_some()
+            || ctx.shared_only_a5
         {
             require_complete_recovery_journal(ctx).await?;
         }

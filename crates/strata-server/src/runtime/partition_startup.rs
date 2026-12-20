@@ -219,9 +219,7 @@ fn verify_protected_restart(
         return Ok(());
     }
     ensure!(
-        head.degraded
-            && head.shared_a5_since_epoch.is_none()
-            && (!head.sealed_recovery_required || !network.stages_a5()),
+        head.degraded && head.shared_a5_since_epoch.is_none(),
         "protected archive startup requires a complete local journal prefix"
     );
     ensure!(

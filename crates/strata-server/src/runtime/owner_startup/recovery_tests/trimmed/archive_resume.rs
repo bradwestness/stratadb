@@ -4,7 +4,8 @@ mod startup;
 
 use strata_host::{TonicPeerTransport, TonicTransportConfig};
 use strata_node::archive::{
-    ArchivePartition, ArchiveReader, ArchiveStep, SegmentUploader, UploaderConfig,
+    ArchivePartition, ArchiveProgress, ArchiveReader, ArchiveStep, CatalogBuilder, SegmentUploader,
+    UploaderConfig, publish_catalog,
 };
 use strata_node::doc::DocumentVersion;
 use strata_node::repl::{encode_stle, journal_frame_header};
@@ -432,4 +433,22 @@ async fn archive_prefix(fixture: &Fixture) {
     }
     drop(handle);
     uploader.run().await.unwrap();
+}
+
+async fn catalog_stream(store: &impl ObjectStore, head: &PartitionHead, boot: u64) {
+    let mut reader = ArchiveReader::open(store, PARTITION, head.retention_class, OWNER, boot)
+        .await
+        .unwrap();
+    let ArchiveStep::Segment(segment) = reader.next().await.unwrap() else {
+        panic!("expected the archive through the local cut");
+    };
+    let mut catalog = CatalogBuilder::new(head.generation, OWNER, boot, 0).unwrap();
+    catalog.record_verified(&segment).unwrap();
+    let draft = catalog
+        .finish(&ArchiveProgress::new(head.generation))
+        .unwrap();
+    publish_catalog(store, head.generation, &draft)
+        .await
+        .unwrap()
+        .unwrap();
 }

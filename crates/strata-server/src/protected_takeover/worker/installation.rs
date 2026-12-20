@@ -3,7 +3,7 @@
 use std::fmt;
 
 use anyhow::{Context, Result};
-use strata_node::coord::{A5ArchiveMode, CoordError, load_head};
+use strata_node::coord::{CoordError, load_head_for_readback};
 use strata_node::doc::DocError;
 use strata_node::repl::{ArchiveCommitProof, PartitionOwner, ReplError};
 use strata_substrate::{Env, LogPoint, StoreError};
@@ -63,10 +63,10 @@ async fn install_with_retry(
             ctx.protected_install_unavailable.notify_one();
         }
         tracing::warn!(%err, partition = %ctx.partition_id, "reloading head after owner installation deferred");
-        let Some(retained) = retained.filter(|_| unavailable && archive.is_none()) else {
+        let Some(retained) = retained.filter(|_| unavailable) else {
             return Ok(false);
         };
-        if !is_reclaimed_legacy(&retained).await || !wait_for_retry(ctx, &retained).await? {
+        if !is_reclaimed_owner(&retained).await || !wait_for_retry(ctx, &retained).await? {
             return Ok(false);
         }
         // This controller carries the verified upload floor for the removed prefix.
@@ -79,10 +79,9 @@ fn fatal_document_recovery(err: &anyhow::Error) -> bool {
         .is_some_and(|err| !matches!(err, DocError::Repl(ReplError::Fenced { .. })))
 }
 
-async fn is_reclaimed_legacy(owner: &PartitionOwner) -> bool {
+async fn is_reclaimed_owner(owner: &PartitionOwner) -> bool {
     let head = owner.head();
     head.degraded
-        && head.a5_archive_mode() == A5ArchiveMode::Legacy
         && head.shared_a5_since_epoch.is_none()
         && owner.local_replica().replay_base().await.position.0 != 0
 }
@@ -90,10 +89,11 @@ async fn is_reclaimed_legacy(owner: &PartitionOwner) -> bool {
 async fn wait_for_retry(ctx: &ServerContext, owner: &PartitionOwner) -> Result<bool> {
     loop {
         tokio::time::sleep(RECOVERY_INTERVAL).await;
-        let (head, token) = match load_head(ctx.env.primary_store(), &ctx.partition_id).await {
-            Err(CoordError::Store(StoreError::Unavailable(_))) => continue,
-            result => result.context(DocumentRecoveryFailed)?,
-        };
+        let (head, token) =
+            match load_head_for_readback(ctx.env.primary_store(), &ctx.partition_id).await {
+                Err(CoordError::Store(StoreError::Unavailable(_))) => continue,
+                result => result.context(DocumentRecoveryFailed)?,
+            };
         if &head != owner.head() || &token != owner.head_token() {
             return Ok(false);
         }

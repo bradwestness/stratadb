@@ -20,15 +20,16 @@ use strata_node::repl::{
 };
 use strata_substrate::{Clock, Env, StoreError};
 use tokio::sync::{Mutex, oneshot};
-use tokio::task::JoinHandle as TaskHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::archive_runtime::BootstrapArchive;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use super::TakeoverPolicy;
 
+mod archive;
 mod installation;
+pub(crate) use archive::TakeoverUploader;
+use archive::{ArchivePreparation, RecoveryArchive};
 use installation::{DocumentRecoveryFailed, install_recovered_owner};
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
@@ -51,7 +52,7 @@ pub(super) async fn run_until_owner_with_spawner(
     let recovered = recover_owner(ctx, policy, group_depth, &mut archive, &mut spawn).await;
     let result = match recovered {
         Ok(()) if !ctx.is_shutting_down() => {
-            return Ok(archive.started.take().map(|(_, uploader)| uploader));
+            return Ok(archive.take_uploader());
         }
         Err(err) if ctx.staged_a5.is_some() || err.is::<DocumentRecoveryFailed>() => {
             tracing::error!(error = %format_args!("{err:#}"), partition = %ctx.partition_id, "protected recovery failed");
@@ -65,8 +66,8 @@ pub(super) async fn run_until_owner_with_spawner(
         }
         Ok(()) => Ok(()),
     };
-    let joined = match archive.started {
-        Some((_bootstrap, uploader)) => uploader.join(ctx).await,
+    let joined = match archive.take_uploader() {
+        Some(uploader) => uploader.join(ctx).await,
         None => Ok(()),
     };
     result.and(joined).map(|()| None)
@@ -82,9 +83,6 @@ async fn recover_owner(
     let Some(replica) = &ctx.replica else {
         return Ok(());
     };
-    if needs_complete_journal(ctx, ctx.staged_a5.is_some()).await {
-        return Ok(());
-    }
     let mut shutdown = ctx.subscribe_shutdown();
     let mut interval = tokio::time::interval(RECOVERY_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -108,7 +106,14 @@ async fn recover_owner(
         let Some(head) = candidate else {
             continue;
         };
-        let active = archive.ensure(ctx, &head)?;
+        let active = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            result = archive.prepare(ctx, &head, replica) => result?,
+        };
+        let ArchivePreparation::Ready(active) = active else {
+            continue;
+        };
         let queue = active.map(|session| session.queue(&head)).transpose()?;
         let (next, outcome) = run_attempt(
             ctx,
@@ -260,7 +265,7 @@ impl RecoveryWorker {
     ) -> Result<Option<PartitionHead>, CoordError> {
         let clock = ctx.env.clock();
         let store = ctx.env.primary_store();
-        let requires_complete = ctx.staged_a5.is_some() || head.shared_a5_since_epoch.is_some();
+        let requires_complete = ctx.shared_only_a5 || head.shared_a5_since_epoch.is_some();
         if !self.policy.allows_head(&head)
             || head.owner_node_epoch == 0
             || needs_complete_journal(ctx, requires_complete).await
@@ -391,52 +396,4 @@ fn retryable(error: &ProtectedTakeoverError) -> bool {
                     | FenceError::Coordination(CoordError::StormGuardOpen { .. }),
             ))
     )
-}
-
-#[derive(Default)]
-struct RecoveryArchive {
-    started: Option<(BootstrapArchive, TakeoverUploader)>,
-}
-
-impl RecoveryArchive {
-    fn ensure<'a>(
-        &'a mut self,
-        ctx: &'a Arc<ServerContext>,
-        head: &PartitionHead,
-    ) -> Result<Option<&'a BootstrapArchive>> {
-        if ctx.staged_a5.is_none() {
-            return Ok(None);
-        }
-        if let Some(startup) = &ctx.bootstrap_archive {
-            return Ok(Some(startup));
-        }
-        if self.started.is_none() {
-            let (archive, task) = BootstrapArchive::for_takeover(ctx, head)?;
-            self.started = Some((archive, TakeoverUploader(task)));
-        }
-        Ok(self.started.as_ref().map(|(archive, _)| archive))
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct TakeoverUploader(TaskHandle<Result<()>>);
-
-impl TakeoverUploader {
-    pub(crate) async fn join(mut self, ctx: &ServerContext) -> Result<()> {
-        let result = (&mut self.0)
-            .await
-            .context("join recovery archive task")
-            .and_then(|result| result);
-        if result.is_err() {
-            ctx.set_ready(false);
-            ctx.trigger_shutdown();
-        }
-        result
-    }
-}
-
-impl Drop for TakeoverUploader {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }

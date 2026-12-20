@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Protected staged A5 takeover can resume an interrupted claim after restart and retry temporary document installation failures in the same boot. If a peer supersedes staged startup, the retired uploader no longer blocks a later takeover.
 
 - Protected staged A5 standbys start background folding, compaction, and journal reclamation after takeover while the attached uploader continues archiving writes.
 - Legacy journal reclamation can advance beyond 65,536 archived positions. Protected recovery lists legacy uploads once and checks each selected version against bounded historical windows and the retained suffix from a single body read. Trim enforces the protected suffix byte limit. Legacy listings reject cycling cursors, and filesystem restart advances through shallow pages with a deadline per page.
@@ -31,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restarting an interrupted sealed claim verifies the immutable retry-expiration fold required by its reclaimed journal even after `CURRENT` advances. Staged archive attachment and releasing a cut that removes the active barrier are mutually exclusive within an epoch.
 
 ### Added
+- A standby with a verified reclaimed journal can perform a protected staged A5 takeover. The new uploader starts after the verified cut and archives the retained suffix through activation.
 - Protected staged A5 owners can reclaim earlier epochs on cloud primary stores. The head pins the exact replay cut before local deletion and retains the current activation barrier.
 - Staged A5 owners using a filesystem primary store can opt in to reclaiming archived journal segments from earlier epochs. The worker keeps the current activation barrier in the local journal through reclamation and restart. Shared-only cutover requires a complete local journal.
 - Legacy degraded owners can opt in to shared journal reclamation on cloud primary stores. The owner pins the exact replay context in its partition head before local deletion and can reuse the pin after an interrupted attempt. Cloud pin publication and head refresh use a configurable deadline that allows time for their serial metadata requests.
