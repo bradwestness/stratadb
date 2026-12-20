@@ -8,6 +8,7 @@ use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
 use super::*;
 
 mod catalog_cursor;
+mod cutover;
 mod fixture;
 mod planned_overlap;
 mod selection;

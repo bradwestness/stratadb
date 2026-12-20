@@ -59,7 +59,11 @@ impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
         snapshot: &'a TakeoverSnapshot<'a, S>,
         cut: SealedRecoveryAnchor,
     ) -> Result<Self, FencedRestoreError> {
-        let recovery = if let Some(plan) = &snapshot.checkpoint_plan {
+        let recovery = if let Some(plan) = snapshot
+            .checkpoint_plan
+            .as_ref()
+            .filter(|_| snapshot.checkpoint_retention.is_none())
+        {
             TranscriptRecovery::Planned(Box::new(PlannedCheckpointReplay::new(snapshot, plan)))
         } else {
             TranscriptRecovery::Discover(Box::new(

@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use strata_node::TierProfile;
+use strata_node::archive::CheckpointRetentionPolicy;
 use strata_node::coord::{PartitionHead, PartitionState, RetentionClass, load_head};
 use strata_node::repl::{ReplError, ReplicaState};
 use strata_substrate::{Env, Epoch, LogPoint, VersionToken};
@@ -18,13 +20,12 @@ pub(crate) use worker::run_until_owner;
 #[derive(Clone)]
 pub(crate) struct TakeoverPolicy {
     streams: ProtectedStreams,
-    historical: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct ProtectedStreams {
     generation: NonZeroU64,
-    classes: BTreeSet<RetentionClass>,
+    retention: Arc<CheckpointRetentionPolicy>,
 }
 
 impl ProtectedStreams {
@@ -32,7 +33,11 @@ impl ProtectedStreams {
         head.generation == self.generation.get()
             && head.state == PartitionState::Active
             && head.tier_profile == TierProfile::Full
-            && self.classes.contains(&head.retention_class)
+            && self.retention.protects(head.retention_class)
+    }
+
+    pub(crate) fn retention(&self) -> &Arc<CheckpointRetentionPolicy> {
+        &self.retention
     }
 }
 
@@ -68,9 +73,11 @@ impl TryFrom<&ProtectedArchiveConfig> for TakeoverPolicy {
         Ok(Self {
             streams: ProtectedStreams {
                 generation: config.generation,
-                classes: config.retention_classes.clone(),
+                retention: Arc::new(CheckpointRetentionPolicy::new(
+                    config.retention_classes.clone(),
+                    historical,
+                )),
             },
-            historical,
         })
     }
 }
@@ -95,12 +102,8 @@ impl TakeoverPolicy {
         &self.streams
     }
 
-    pub(crate) fn into_historical_classes(self) -> BTreeMap<Epoch, BTreeSet<RetentionClass>> {
-        self.historical
-    }
-
     pub(crate) fn historical_classes(&self) -> &BTreeMap<Epoch, BTreeSet<RetentionClass>> {
-        &self.historical
+        self.streams.retention.historical_classes()
     }
 
     pub(crate) async fn recovers_on_startup(
@@ -201,7 +204,7 @@ mod tests {
         .unwrap();
         let policy = TakeoverPolicy::try_from(network.protected_archive.as_ref().unwrap()).unwrap();
         assert_eq!(
-            policy.historical[&Epoch(1)],
+            policy.historical_classes()[&Epoch(1)],
             BTreeSet::from([RetentionClass::Archive])
         );
         let mut head =

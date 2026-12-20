@@ -20,6 +20,31 @@ pub(super) fn confirmed_anchor(log: &impl LogDevice) -> Result<Option<LogReplayA
         .ok_or(ReplError::ReplayAnchorChanged)
 }
 
+pub(super) async fn with_cutover_anchor<T>(
+    log: &impl LogDevice,
+    epoch: Epoch,
+    inspect: impl FnOnce(Option<LogReplayAnchor>) -> Result<T, ReplError>,
+) -> Result<T, ReplError> {
+    let mut result = None;
+    let checked = log.with_promised_replay_anchor(epoch, |anchor| {
+        result = Some(inspect(anchor));
+        true
+    })?;
+    if checked == Some(true)
+        && let Some(result) = result
+    {
+        return result;
+    }
+    if let Some(meta) = log.load_meta().await?
+        && meta.promised_epoch > epoch
+    {
+        return Err(ReplError::Fenced {
+            promised_epoch: meta.promised_epoch,
+        });
+    }
+    Err(ReplError::ReplayAnchorUnavailable)
+}
+
 pub(super) async fn reconcile_replay_anchor(
     log: &impl LogDevice,
     replica: &mut ReplicaInner,

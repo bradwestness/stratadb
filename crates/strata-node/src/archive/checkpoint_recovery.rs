@@ -7,8 +7,9 @@ use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use super::replay::CheckpointReplay;
 use super::{
-    ArchiveIncarnation, ArchiveReader, CatalogDiscovery, CatalogDiscoveryStep, NodeCatalog,
-    RecoveryError, ReplayError, ReplayStep, TakeoverSnapshot,
+    ArchiveIncarnation, ArchiveReader, CatalogDiscovery, CatalogDiscoveryStep,
+    CheckpointRetentionPolicy, NodeCatalog, RecoveryError, ReplayError, ReplayStep,
+    TakeoverSnapshot,
 };
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass,
@@ -228,7 +229,11 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
     ) -> Result<CheckpointStep, RecoveryError> {
         if self.reading.is_some() {
             return self
-                .read_window(accepted.position, remaining_slots)
+                .read_window(
+                    accepted.position,
+                    remaining_slots,
+                    snapshot.checkpoint_retention,
+                )
                 .await
                 .map_err(Into::into);
         }
@@ -237,7 +242,7 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         }
         match self.discovery.next(snapshot.store()).await? {
             CatalogDiscoveryStep::Catalog(catalog) => {
-                self.record_windows(&catalog, snapshot.head());
+                self.record_windows(&catalog, snapshot);
             }
             CatalogDiscoveryStep::Complete => return Ok(CheckpointStep::Complete),
             CatalogDiscoveryStep::Invalid { path, error } => {
@@ -281,6 +286,7 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         &mut self,
         accepted: LogPosition,
         remaining_slots: Option<&mut u64>,
+        retention: Option<&CheckpointRetentionPolicy>,
     ) -> Result<CheckpointStep, ReplayError> {
         let Some((class, replay)) = &mut self.reading else {
             return Ok(CheckpointStep::Continue);
@@ -290,7 +296,12 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
             return Ok(CheckpointStep::Continue);
         };
         let class = *class;
-        let sequence = match replay.next(remaining_slots).await? {
+        let sequence = match replay
+            .next(remaining_slots, |epoch| {
+                retention.is_none_or(|policy| policy.allows(epoch, class))
+            })
+            .await?
+        {
             ReplayStep::Entry(entry) => {
                 return Ok(CheckpointStep::Entry(
                     entry,
@@ -323,10 +334,14 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         Ok(CheckpointStep::SlotEnd(class, slot_number(sequence)?))
     }
 
-    fn record_windows(&mut self, catalog: &NodeCatalog, head: &PartitionHead) {
-        for segment in &catalog.segments {
+    fn record_windows(&mut self, catalog: &NodeCatalog, snapshot: &TakeoverSnapshot<'_, S>) {
+        for segment in catalog.segments.iter().filter(|segment| {
+            snapshot
+                .checkpoint_retention
+                .is_none_or(|policy| policy.protects(segment.retention_class))
+        }) {
             for span in &segment.partitions {
-                if span.partition_id == head.partition_id {
+                if span.partition_id == snapshot.head().partition_id {
                     self.windows
                         .entry(segment.retention_class)
                         .and_modify(|window| {

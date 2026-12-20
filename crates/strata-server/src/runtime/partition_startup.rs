@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rand::RngCore;
+use strata_node::archive::CheckpointRetentionPolicy;
 use strata_node::coord::{
     CoordError, PartitionHead, RetentionClass, create_head, load_head, load_head_for_readback,
 };
@@ -26,8 +27,9 @@ pub(crate) enum ReclaimedStartupTarget<'a> {
     LocalNode(&'a str),
     Replica,
     PendingSealedOwner(&'a str, &'a BTreeMap<Epoch, BTreeSet<RetentionClass>>),
-    ActiveSharedOwner(&'a str),
+    ActiveSharedOwner(&'a str, &'a CheckpointRetentionPolicy),
     SharedStandby(&'a str),
+    SharedCutover(&'a str, &'a CheckpointRetentionPolicy),
 }
 
 const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
@@ -86,33 +88,31 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
     protected_streams: Option<&ProtectedStreams>,
 ) -> Result<ReclaimedPartition> {
     let promised = replica.promised_epoch().await;
-    let historical_classes = network
-        .protected_archive
-        .iter()
-        .flat_map(|config| &config.historical)
-        .map(|assignment| {
-            (
-                Epoch(assignment.epoch.get()),
-                assignment.retention_classes.clone(),
-            )
-        })
-        .collect();
     Box::pin(retry_reclaimed_proof(env, replica, |head| {
         if let Some(streams) = protected_streams {
             verify_protected_restart(network, streams, head, node_id)?;
             if head.owner == node_id && head.sealed_recovery_required {
                 return Ok(Some(ReclaimedStartupTarget::PendingSealedOwner(
                     node_id,
-                    &historical_classes,
+                    streams.retention().historical_classes(),
                 )));
             }
             if head.uses_shared_a5() {
                 if head.owner == node_id {
-                    return Ok(Some(ReclaimedStartupTarget::ActiveSharedOwner(node_id)));
+                    return Ok(Some(ReclaimedStartupTarget::ActiveSharedOwner(
+                        node_id,
+                        streams.retention(),
+                    )));
                 }
                 if promised > head.epoch {
                     return Ok(Some(ReclaimedStartupTarget::SharedStandby(node_id)));
                 }
+            }
+            if network.shared_only_a5 && head.shared_a5_since_epoch.is_none() {
+                return Ok(Some(ReclaimedStartupTarget::SharedCutover(
+                    node_id,
+                    streams.retention(),
+                )));
             }
         }
         Ok(Some(ReclaimedStartupTarget::LocalNode(node_id)))
@@ -178,7 +178,8 @@ async fn install_reclaimed_proof<E: SharedPrimaryStore>(
     record: HeadRecord,
 ) -> Result<ReclaimedPartition> {
     let node_id = match target {
-        ReclaimedStartupTarget::LocalNode(node_id) => Some(node_id),
+        ReclaimedStartupTarget::LocalNode(node_id)
+        | ReclaimedStartupTarget::SharedCutover(node_id, _) => Some(node_id),
         _ => None,
     };
     let proof = match target {
@@ -192,15 +193,21 @@ async fn install_reclaimed_proof<E: SharedPrimaryStore>(
             )
             .await?
         }
-        ReclaimedStartupTarget::ActiveSharedOwner(node_id) => {
+        ReclaimedStartupTarget::ActiveSharedOwner(node_id, retention) => {
             ReclaimedJournalStartup::prepare_active_shared_owner_at_head(
-                env, replica, node_id, record,
+                env, replica, node_id, record, retention,
             )
             .await?
         }
         ReclaimedStartupTarget::SharedStandby(node_id) => {
             ReclaimedJournalStartup::prepare_shared_standby_at_head(env, replica, node_id, record)
                 .await?
+        }
+        ReclaimedStartupTarget::SharedCutover(node_id, retention) => {
+            ReclaimedJournalStartup::prepare_shared_cutover_at_head(
+                env, replica, node_id, record, retention,
+            )
+            .await?
         }
         _ => ReclaimedJournalStartup::prepare_at_head(env, replica, node_id, record).await?,
     }
@@ -239,7 +246,9 @@ pub async fn capture_archived_recovery_prefix<E: SharedPrimaryStore>(
         .capture_archived_recovery_prefix(
             owner,
             env,
-            policy.map_or_else(Default::default, TakeoverPolicy::into_historical_classes),
+            policy.map_or_else(Default::default, |policy| {
+                policy.historical_classes().clone()
+            }),
         )
         .await?)
 }
@@ -261,7 +270,14 @@ fn verify_protected_restart(
         return Ok(());
     }
     ensure!(
-        !network.shared_only_a5 && (network.staged_a5 || head.shared_a5_since_epoch.is_none()),
+        !network.shared_only_a5
+            || (head.owner == node_id
+                && !head.sealed_recovery_required
+                && head.prev_quorum.is_none()),
+        "protected archive startup requires a complete local journal prefix"
+    );
+    ensure!(
+        network.staged_a5 || head.shared_a5_since_epoch.is_none(),
         "protected archive startup requires a complete local journal prefix"
     );
     if head.owner != node_id {

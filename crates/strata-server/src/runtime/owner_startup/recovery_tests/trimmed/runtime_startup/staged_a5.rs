@@ -155,7 +155,7 @@ async fn reclaimed_staged_owner_retries_installation_after_current_is_unavailabl
     fixture
         .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
         .await;
-    let (ctx, mut owner, worker) = start_reclaimed_archive(dir.path()).await;
+    let (ctx, mut owner, worker) = start_reclaimed_archive(&staged_config(dir.path())).await;
     let activation = try_activate(&ctx, &mut owner, None).await.unwrap();
     assert!(matches!(activation, Activation::Complete));
     let activated = load_head(&store, PARTITION).await.unwrap();
@@ -191,16 +191,15 @@ async fn reclaimed_staged_owner_retries_installation_after_current_is_unavailabl
     worker.await.unwrap().unwrap();
 }
 
-async fn start_reclaimed_archive(
-    path: &Path,
+pub(super) async fn start_reclaimed_archive(
+    config: &ServerConfig,
 ) -> (
     Arc<ServerContext>,
     PartitionOwner,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
-    let config = staged_config(path);
-    let policy = TakeoverPolicy::configured(&config).unwrap().unwrap();
-    let (_, mut env) = boot_node(&config).unwrap().into_parts();
+    let policy = TakeoverPolicy::configured(config).unwrap().unwrap();
+    let (_, mut env) = boot_node(config).unwrap().into_parts();
     let startup = StartupPartition::open(&env, OWNER, &config.network, Some(policy.streams()))
         .await
         .unwrap()
@@ -221,6 +220,7 @@ async fn start_reclaimed_archive(
         Some(Arc::clone(&startup.replica)),
     );
     ctx.staged_a5 = Some(policy.streams().clone());
+    ctx.shared_only_a5 = config.network.shared_only_a5;
     let mut record = startup.head;
     let worker =
         archive_runtime::prepare_bootstrap(&mut ctx, Some(&mut record), startup.reclaimed.as_ref())

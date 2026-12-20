@@ -19,7 +19,7 @@ async fn reclaimed_staged_owner_recognizes_the_first_ambiguous_activation_after_
     fixture
         .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
         .await;
-    let (ctx, mut owner, worker) = start_reclaimed_archive(dir.path()).await;
+    let (ctx, mut owner, worker) = start_reclaimed_archive(&staged_config(dir.path())).await;
     let env = ServerEnvWithStore {
         env: Arc::clone(&ctx.env),
         store: Arc::new(ActivationCasFault {
@@ -81,7 +81,7 @@ async fn reclaimed_staged_startup_rejects_a_corrupt_passive_proof_head_layout() 
     fixture
         .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
         .await;
-    let (ctx, mut owner, worker) = start_reclaimed_archive(dir.path()).await;
+    let (ctx, mut owner, worker) = start_reclaimed_archive(&staged_config(dir.path())).await;
     let activation = try_activate(&ctx, &mut owner, None).await.unwrap();
     assert!(matches!(activation, Activation::Complete));
     let (head, token) = load_head(&store, PARTITION).await.unwrap();
