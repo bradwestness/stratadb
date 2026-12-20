@@ -206,6 +206,19 @@ pub trait LogDevice: Send + Sync {
         entries: &[LogEntry],
     ) -> impl Future<Output = Result<(), LogError>> + Send;
 
+    /// Appends only while the confirmed replay attachment and durable promise match.
+    /// Devices exposing reclaimed history must verify both in the same write order
+    /// as resets, cuts, and metadata updates. An empty append checks the guard.
+    fn append_with_replay_anchor(
+        &self,
+        _anchor: &LogReplayAnchor,
+        _epoch: Epoch,
+        _truncate_after: Option<LogPosition>,
+        _entries: &[LogEntry],
+    ) -> impl Future<Output = Result<(), LogError>> + Send {
+        std::future::ready(Err(LogError::ReplayAnchorChanged))
+    }
+
     /// Durably resets the log to empty at the given base point and discards the recovery checkpoint (`LD4`).
     fn reset(&self, base: LogPoint) -> impl Future<Output = Result<(), LogError>> + Send;
 

@@ -36,10 +36,13 @@ impl<'a, S: ObjectStore> CheckpointReplay<'a, S> {
         self.blocked.take()
     }
 
-    pub(in crate::archive) async fn next(&mut self) -> Result<ReplayStep, ReplayError> {
+    pub(in crate::archive) async fn next(
+        &mut self,
+        remaining_slots: Option<&mut u64>,
+    ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
         let replay = &mut self.replay;
-        if let Some(step) = replay.open_segment(&mut budget).await? {
+        if let Some(step) = replay.open_segment(&mut budget, remaining_slots).await? {
             return Ok(step);
         }
         if let Some(pending) = &mut replay.pending {

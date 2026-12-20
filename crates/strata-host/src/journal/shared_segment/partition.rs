@@ -267,6 +267,26 @@ impl PartitionJournal {
                 entries: state.read(from, max),
             })
     }
+
+    async fn append_entries(
+        &self,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+        guard: Option<(&LogReplayAnchor, Epoch)>,
+    ) -> Result<(), LogError> {
+        let bytes = entries.iter().fold(48_usize, |total, entry| {
+            total.saturating_add(60).saturating_add(entry.payload.len())
+        });
+        let op = JournalOp::Append {
+            truncate_after,
+            entries: entries.to_vec(),
+        };
+        let operation = match guard {
+            Some((anchor, epoch)) => Operation::GuardedAppend(op, anchor.clone(), epoch),
+            None => Operation::Write(op),
+        };
+        self.submit(operation, bytes).await
+    }
 }
 
 impl LogDevice for PartitionJournal {
@@ -279,17 +299,18 @@ impl LogDevice for PartitionJournal {
         truncate_after: Option<LogPosition>,
         entries: &[LogEntry],
     ) -> Result<(), LogError> {
-        let bytes = entries.iter().fold(48_usize, |total, entry| {
-            total.saturating_add(60).saturating_add(entry.payload.len())
-        });
-        self.submit(
-            Operation::Write(JournalOp::Append {
-                truncate_after,
-                entries: entries.to_vec(),
-            }),
-            bytes,
-        )
-        .await
+        self.append_entries(truncate_after, entries, None).await
+    }
+
+    async fn append_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        epoch: Epoch,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<(), LogError> {
+        self.append_entries(truncate_after, entries, Some((anchor, epoch)))
+            .await
     }
 
     async fn reset(&self, base: LogPoint) -> Result<(), LogError> {

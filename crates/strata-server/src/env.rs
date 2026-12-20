@@ -230,6 +230,22 @@ impl LogDevice for ConfiguredLogDevice {
         }
     }
 
+    async fn append_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        epoch: Epoch,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<(), LogError> {
+        match self {
+            Self::Shared(log) => {
+                log.append_with_replay_anchor(anchor, epoch, truncate_after, entries)
+                    .await
+            }
+            Self::Formatted(_) | Self::Memory(_) => Err(LogError::ReplayAnchorChanged),
+        }
+    }
+
     async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
         match self {
             Self::Formatted(l) => l.read(from, max).await,

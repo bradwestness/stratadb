@@ -421,6 +421,13 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
         }
     }
 
+    pub(crate) const fn sealed_slot_count(&self) -> Option<u64> {
+        match &self.position {
+            FencePosition::Sealed(_, fence) => Some(fence.sequence),
+            _ => None,
+        }
+    }
+
     pub(super) fn sealed_stream(&self) -> Option<SealedStream<'a, S>> {
         let FencePosition::Sealed(path, fence) = &self.position else {
             return None;

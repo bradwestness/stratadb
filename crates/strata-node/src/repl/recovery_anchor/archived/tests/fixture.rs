@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
-use std::future::ready;
+use std::future::{Future, ready};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
@@ -32,7 +34,7 @@ pub(super) struct Fixture {
     pub(super) older: SealedRecoveryAnchor,
     pub(super) cut: SealedRecoveryAnchor,
     pub(super) log: CutLog,
-    pub(super) local: ReplicaState,
+    pub(super) local: Arc<ReplicaState>,
 }
 
 impl Fixture {
@@ -74,6 +76,8 @@ impl Fixture {
                 reset_count: 0,
                 incarnation: LogReplayIncarnation::default(),
             },
+            reset_count: AtomicU64::new(0),
+            write_guard: tokio::sync::Mutex::new(()),
         };
         log.reset(cut.point).await.unwrap();
         log.save_meta(&ReplicaMeta {
@@ -83,7 +87,7 @@ impl Fixture {
         .await
         .unwrap();
         log.append(None, &entries[cut_index + 1..]).await.unwrap();
-        let local = ReplicaState::open(PARTITION, &log).await.unwrap();
+        let local = Arc::new(ReplicaState::open(PARTITION, &log).await.unwrap());
         Self {
             store,
             head,
@@ -96,21 +100,30 @@ impl Fixture {
     }
 
     pub(super) async fn install(&self) {
+        self.install_checked(&self.head, ready(Ok(())))
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn install_checked(
+        &self,
+        head: &PartitionHead,
+        confirm_head: impl Future<Output = Result<(), ReplError>>,
+    ) -> Result<(), ReplError> {
         let witness = self.entries.last().unwrap();
         self.local
             .install_reclaimed_startup_commit::<ReplError>(
                 &self.log,
                 ReclaimedStartupCommit {
-                    head: &self.head,
-                    anchor: &self.log.anchor,
+                    head,
+                    anchor: &self.log.live_anchor(),
                     expiration: witness,
                     witness,
                     sealed_digest: Some(self.cut.digest),
                 },
-                ready(Ok(())),
+                confirm_head,
             )
             .await
-            .unwrap();
     }
 
     pub(super) async fn publish(&self, entries: &[LogEntry]) {
@@ -153,7 +166,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn persist_slot(
+    pub(super) async fn persist_slot(
         &self,
         owner: &PartitionHead,
         class: RetentionClass,
@@ -269,6 +282,17 @@ pub(super) fn write(position: u64, key: &'static [u8]) -> LogEntry {
 pub(super) struct CutLog {
     journal: MemoryLogDevice,
     anchor: LogReplayAnchor,
+    reset_count: AtomicU64,
+    write_guard: tokio::sync::Mutex<()>,
+}
+
+impl CutLog {
+    fn live_anchor(&self) -> LogReplayAnchor {
+        LogReplayAnchor {
+            reset_count: self.reset_count.load(Ordering::Relaxed),
+            ..self.anchor.clone()
+        }
+    }
 }
 
 impl LogDevice for CutLog {
@@ -284,9 +308,28 @@ impl LogDevice for CutLog {
         self.journal.append(truncate_after, entries).await
     }
 
+    async fn append_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        epoch: Epoch,
+        truncate_after: Option<LogPosition>,
+        entries: &[LogEntry],
+    ) -> Result<(), LogError> {
+        let _guard = self.write_guard.lock().await;
+        if self.live_anchor() != *anchor
+            || self.load_meta().await?.map(|meta| meta.promised_epoch) != Some(epoch)
+        {
+            return Err(LogError::ReplayAnchorChanged);
+        }
+        self.journal.append(truncate_after, entries).await
+    }
+
     async fn reset(&self, base: LogPoint) -> Result<(), LogError> {
         assert_eq!(base, self.anchor.base.point);
-        self.journal.reset(base).await
+        let _guard = self.write_guard.lock().await;
+        self.journal.reset(base).await?;
+        self.reset_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn read(&self, from: LogPosition, max: usize) -> Result<Vec<LogEntry>, LogError> {
@@ -308,7 +351,10 @@ impl LogDevice for CutLog {
         &self,
         inspect: impl FnOnce(Option<LogReplayAnchor>) -> T,
     ) -> Result<Option<T>, LogError> {
-        Ok(Some(inspect(Some(self.anchor.clone()))))
+        let Ok(_guard) = self.write_guard.try_lock() else {
+            return Ok(None);
+        };
+        Ok(Some(inspect(Some(self.live_anchor()))))
     }
 
     fn with_promised_replay_anchor(
@@ -316,8 +362,11 @@ impl LogDevice for CutLog {
         epoch: Epoch,
         inspect: impl FnOnce(Option<LogReplayAnchor>) -> bool,
     ) -> Result<Option<bool>, LogError> {
+        let Ok(_guard) = self.write_guard.try_lock() else {
+            return Ok(None);
+        };
         self.journal
-            .with_promised_epoch(epoch, || inspect(Some(self.anchor.clone())))
+            .with_promised_epoch(epoch, || inspect(Some(self.live_anchor())))
     }
 
     async fn trim_before(&self, position: LogPosition) -> Result<(), LogError> {
@@ -325,6 +374,7 @@ impl LogDevice for CutLog {
     }
 
     async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
+        let _guard = self.write_guard.lock().await;
         self.journal.save_meta(meta).await
     }
 

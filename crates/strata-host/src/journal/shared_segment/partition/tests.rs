@@ -14,6 +14,8 @@ use crate::journal::shared_segment::{
     JournalEntry, SealedSegment, SegmentRecord, segment_path, write_sealed_segment,
 };
 
+mod guarded_append;
+
 fn entry(position: u64, epoch: u64) -> LogEntry {
     LogEntry {
         position: LogPosition(position),

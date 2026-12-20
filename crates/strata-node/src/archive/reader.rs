@@ -28,6 +28,8 @@ pub enum ArchiveReadError {
     Store(#[from] StoreError),
     #[error("archive partition ID is not a portable path component")]
     PartitionId,
+    #[error("planned restore exhausted its physical archive slot read budget")]
+    SlotReadLimit,
     /// A frame contradicts the recorded activation of its upload epoch.
     #[error("archive frame at position {} conflicts with the upload epoch's activation barrier", .0.0)]
     ActivationConflict(LogPosition),
@@ -310,7 +312,10 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
 
     async fn read_next(&mut self) -> Result<ArchiveStep, ArchiveReadError> {
         loop {
-            if let Some(step) = self.read_bounded(&mut HistoryBudget::default()).await? {
+            if let Some(step) = self
+                .read_bounded(&mut HistoryBudget::default(), None)
+                .await?
+            {
                 return Ok(step);
             }
         }
@@ -319,8 +324,9 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
     pub(super) async fn next_bounded(
         &mut self,
         budget: &mut HistoryBudget,
+        remaining_slots: Option<&mut u64>,
     ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
-        let step = self.read_bounded(budget).await?;
+        let step = self.read_bounded(budget, remaining_slots).await?;
         if let Some(step) = &step {
             self.advance(step);
         }
@@ -337,9 +343,10 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
     async fn read_bounded(
         &mut self,
         budget: &mut HistoryBudget,
+        remaining_slots: Option<&mut u64>,
     ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
         if self.pending.is_none()
-            && let Some(step) = self.open_slot().await?
+            && let Some(step) = self.open_slot(remaining_slots).await?
         {
             return Ok(Some(step));
         }
@@ -352,7 +359,10 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         Ok(Some(ArchiveStep::Segment(self.trusted_segment(pending)?)))
     }
 
-    async fn open_slot(&mut self) -> Result<Option<ArchiveStep>, ArchiveReadError> {
+    async fn open_slot(
+        &mut self,
+        remaining_slots: Option<&mut u64>,
+    ) -> Result<Option<ArchiveStep>, ArchiveReadError> {
         if let Some(fence) = self.fence {
             return Ok(Some(ArchiveStep::Fenced(fence)));
         }
@@ -367,6 +377,11 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             self.node_epoch,
             sequence,
         )?;
+        if let Some(remaining) = remaining_slots {
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or(ArchiveReadError::SlotReadLimit)?;
+        }
         let segment = match read_slot(self.store, &path, self.node_epoch, sequence).await? {
             PhysicalSlot::Missing => return Ok(Some(ArchiveStep::Gap { sequence })),
             PhysicalSlot::Fence(fence) => {

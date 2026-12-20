@@ -1,6 +1,6 @@
 //! Applies the verified replay in bounded replica appends.
 
-use strata_substrate::{LogDevice, LogEntry, LogPoint, ObjectStore};
+use strata_substrate::{LogDevice, LogEntry, LogPoint, LogReplayAnchor, ObjectStore};
 
 use crate::archive::{FencedReplayStep, TakeoverSnapshot};
 use crate::coord::PartitionHead;
@@ -20,6 +20,7 @@ pub(super) struct RestoreWriter<'a, L> {
     target: LogPoint,
     pending: Vec<LogEntry>,
     pending_bytes: usize,
+    attachment: Option<LogReplayAnchor>,
 }
 
 impl<'a, L: LogDevice> RestoreWriter<'a, L> {
@@ -38,6 +39,7 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
             target,
             pending: Vec::new(),
             pending_bytes: 0,
+            attachment: None,
         }
     }
 
@@ -83,7 +85,9 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
     pub(super) async fn append_verified(
         &mut self,
         entries: impl IntoIterator<Item = LogEntry>,
+        attachment: Option<LogReplayAnchor>,
     ) -> Result<(), FencedRestoreError> {
+        self.attachment = attachment;
         for entry in entries {
             self.queue(entry).await?;
         }
@@ -104,9 +108,12 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
             leader_commit: self.local.commit_index().await,
             catchup_target: None,
         };
-        let tip = self.local.append_sealed_replay(self.log, &req).await?;
+        let tip = self
+            .local
+            .append_sealed_replay(self.log, &req, self.attachment.as_ref())
+            .await?;
         self.local
-            .verify_sealed_replay_tip(self.log, &barrier)
+            .verify_sealed_replay_tip(self.log, &barrier, self.attachment.as_ref())
             .await?;
         Ok(tip)
     }
@@ -136,7 +143,10 @@ impl<'a, L: LogDevice> RestoreWriter<'a, L> {
             leader_commit: self.local.commit_index().await,
             catchup_target,
         };
-        self.appended = self.local.append_sealed_replay(self.log, &req).await?;
+        self.appended = self
+            .local
+            .append_sealed_replay(self.log, &req, self.attachment.as_ref())
+            .await?;
         self.pending_bytes = 0;
         Ok(())
     }

@@ -14,37 +14,135 @@ use super::{digest_entries, hash_entry, scoped_digest};
 #[cfg(test)]
 mod tests;
 
-pub(super) async fn reclaimed_digest(
+/// Streams the canonical archive while checking its full transcript at the reclaimed cut.
+/// Entries are provisional until the cursor reaches and validates that cut.
+pub(in crate::repl) struct ArchivedTranscript<'a, S> {
+    recovery: CheckpointRecovery<'a, S>,
+    cut: SealedRecoveryAnchor,
+    digest: Sha256,
+    complete: bool,
+}
+
+impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
+    pub(in crate::repl) async fn open(
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        cut: SealedRecoveryAnchor,
+    ) -> Result<Self, FencedRestoreError> {
+        Ok(Self {
+            recovery: CheckpointRecovery::open(snapshot)
+                .await
+                .map_err(replay_error)?,
+            cut,
+            digest: scoped_digest(snapshot.head()),
+            complete: false,
+        })
+    }
+
+    pub(in crate::repl) async fn next(
+        &mut self,
+        remaining_slots: Option<&mut u64>,
+    ) -> Result<Option<LogEntry>, FencedRestoreError> {
+        if self.complete {
+            return Ok(None);
+        }
+        let entry = self
+            .recovery
+            .next_entry(remaining_slots)
+            .await
+            .map_err(replay_error)?
+            .ok_or(FencedRestoreError::Anchor(self.cut.point))?;
+        hash_entry(&mut self.digest, &entry);
+        if entry.position == self.cut.point.position {
+            verify_digest(&self.cut, &entry, self.digest.clone().finalize().into())?;
+            self.complete = true;
+        }
+        if entry.position.0.is_multiple_of(32) {
+            tokio::task::yield_now().await;
+        }
+        Ok(Some(entry))
+    }
+
+    pub(in crate::repl) async fn finish(
+        &mut self,
+        remaining_slots: &mut u64,
+    ) -> Result<(), FencedRestoreError> {
+        while self.next(Some(remaining_slots)).await?.is_some() {}
+        Ok(())
+    }
+}
+
+pub(super) enum DigestTarget<'a> {
+    Older(&'a SealedRecoveryAnchor),
+    Retained {
+        point: LogPoint,
+        replay: &'a [LogEntry],
+    },
+}
+
+pub(in crate::repl) async fn capture_reclaimed(
     log: &impl LogDevice,
     local: &ReplicaState,
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     base: LogPoint,
     point: LogPoint,
-    older: Option<&SealedRecoveryAnchor>,
-    replay: &[LogEntry],
+    remaining_slots: &mut u64,
+) -> Result<SealedRecoveryAnchor, FencedRestoreError> {
+    let barrier = snapshot.recovery_anchor_barrier(point).await?;
+    let barrier = barrier
+        .filter(|_| point.position >= base.position)
+        .ok_or(FencedRestoreError::Anchor(point))?;
+    if barrier.position > base.position
+        && local.barrier_position_for_epoch(barrier.epoch).await != Some(barrier.position)
+    {
+        return Err(FencedRestoreError::Anchor(point));
+    }
+    let digest = reclaimed_digest(
+        log,
+        local,
+        snapshot,
+        base,
+        DigestTarget::Retained { point, replay: &[] },
+        Some(remaining_slots),
+    )
+    .await?
+    .ok_or(FencedRestoreError::Anchor(point))?;
+    Ok(SealedRecoveryAnchor { point, digest })
+}
+
+pub(super) async fn reclaimed_digest(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    base: LogPoint,
+    target: DigestTarget<'_>,
+    remaining_slots: Option<&mut u64>,
 ) -> Result<Option<[u8; 32]>, FencedRestoreError> {
     let cut = local
         .verified_reclaimed_checkpoint(log, snapshot.head(), base)
-        .await?
-        .ok_or(FencedRestoreError::Anchor(base))?;
+        .await;
     snapshot.verify_current().await?;
+    let cut = cut?.ok_or(FencedRestoreError::Anchor(base))?;
     let digest = async {
-        let prefix = scan_through_cut(snapshot, &cut, older).await?;
-        match older {
-            Some(older) => Ok(Some(older.digest)),
-            None => extend_retained(log, local, point, replay, prefix).await,
+        match target {
+            DigestTarget::Older(older) => {
+                scan_through_cut(snapshot, &cut, Some(older), remaining_slots).await?;
+                Ok(Some(older.digest))
+            }
+            DigestTarget::Retained { point, replay } => {
+                let prefix = scan_through_cut(snapshot, &cut, None, remaining_slots).await?;
+                extend_retained(log, local, point, replay, prefix).await
+            }
         }
     }
     .await;
     // A head handoff invalidates a proof or a failure from the old snapshot.
     snapshot.verify_current().await?;
     let digest = digest?;
-    if local
+    let current = local
         .verified_reclaimed_checkpoint(log, snapshot.head(), base)
-        .await?
-        .as_ref()
-        != Some(&cut)
-    {
+        .await;
+    snapshot.verify_current().await?;
+    if current?.as_ref() != Some(&cut) {
         return Err(ReplError::ReplayAnchorChanged.into());
     }
     Ok(digest)
@@ -81,30 +179,20 @@ async fn scan_through_cut<S: ObjectStore>(
     snapshot: &TakeoverSnapshot<'_, S>,
     cut: &SealedRecoveryAnchor,
     older: Option<&SealedRecoveryAnchor>,
+    mut remaining_slots: Option<&mut u64>,
 ) -> Result<Sha256, FencedRestoreError> {
     if let Some(older) = older
         && (older.point.position.0 == 0 || older.point.position >= cut.point.position)
     {
         return Err(FencedRestoreError::Anchor(older.point));
     }
-    let mut recovery = CheckpointRecovery::open(snapshot)
-        .await
-        .map_err(replay_error)?;
-    let mut digest = scoped_digest(snapshot.head());
-    while let Some(entry) = recovery.next_entry().await.map_err(replay_error)? {
-        hash_entry(&mut digest, &entry);
+    let mut transcript = ArchivedTranscript::open(snapshot, cut.clone()).await?;
+    while let Some(entry) = transcript.next(remaining_slots.as_deref_mut()).await? {
         if let Some(older) = older.filter(|older| entry.position == older.point.position) {
-            verify_digest(older, &entry, digest.clone().finalize().into())?;
-        }
-        if entry.position == cut.point.position {
-            verify_digest(cut, &entry, digest.clone().finalize().into())?;
-            return Ok(digest);
-        }
-        if entry.position.0.is_multiple_of(32) {
-            tokio::task::yield_now().await;
+            verify_digest(older, &entry, transcript.digest.clone().finalize().into())?;
         }
     }
-    Err(FencedRestoreError::Anchor(cut.point))
+    Ok(transcript.digest)
 }
 
 fn verify_digest(

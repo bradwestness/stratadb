@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use strata_substrate::{LogError, LogPoint, ReplicaMeta};
+use strata_substrate::{Epoch, LogError, LogPoint, LogReplayAnchor, ReplicaMeta};
 
 use crate::journal::JournalConfig;
 use crate::journal::codec::JournalOp;
@@ -31,6 +31,7 @@ pub(super) enum Command {
 pub(super) enum Operation {
     Attach,
     Write(JournalOp),
+    GuardedAppend(JournalOp, LogReplayAnchor, Epoch),
     SaveMeta(ReplicaMeta),
 }
 
@@ -62,7 +63,10 @@ impl PartitionWriter {
     fn process_batch(&mut self, batch: Vec<Request>) {
         let mut requests = batch.into_iter().peekable();
         while let Some(first) = requests.next() {
-            if is_write(&first) {
+            if is_guarded_append(&first) {
+                // Check against confirmed state after all preceding writes in the queue.
+                self.write_group(vec![first]);
+            } else if is_write(&first) {
                 let mut group = vec![first];
                 while let Some(next) = requests.next_if(is_write) {
                     group.push(next);
@@ -93,7 +97,7 @@ impl PartitionWriter {
                     attachment.attached.store(true, Ordering::Release);
                 }),
                 Operation::SaveMeta(metadata) => self.save_meta(attachment.partition_id, &metadata),
-                Operation::Write(_) => {
+                Operation::Write(_) | Operation::GuardedAppend(..) => {
                     Err(LogError::Io("expected journal control operation".into()))
                 }
             },
@@ -316,6 +320,26 @@ fn stage_one<'a>(
     records: &mut Vec<SegmentRecord>,
 ) -> Result<bool, StageError> {
     let (id, op) = write_operation(command)?;
+    if let Command::Partition {
+        operation: Operation::GuardedAppend(_, expected, epoch),
+        ..
+    } = command
+    {
+        let partition = published
+            .partitions
+            .get(&id)
+            .ok_or_else(|| super::state::missing_partition(id))?;
+        if partition.replay_anchor() != *expected
+            || partition
+                .state
+                .meta
+                .as_ref()
+                .map(|meta| meta.promised_epoch)
+                != Some(*epoch)
+        {
+            return Err(LogError::ReplayAnchorChanged.into());
+        }
+    }
     if matches!(op, JournalOp::Append { truncate_after: None, entries } if entries.is_empty()) {
         // Replica resync drains earlier work even if its first promise did not persist.
         published.partition(id)?;
@@ -338,10 +362,20 @@ fn is_write(request: &Request) -> bool {
     )
 }
 
+fn is_guarded_append(request: &Request) -> bool {
+    matches!(
+        request.op,
+        Command::Partition {
+            operation: Operation::GuardedAppend(..),
+            ..
+        }
+    )
+}
+
 fn write_operation(command: &Command) -> Result<(u64, &JournalOp), LogError> {
     let Command::Partition {
         attachment,
-        operation: Operation::Write(op),
+        operation: Operation::Write(op) | Operation::GuardedAppend(op, ..),
     } = command
     else {
         return Err(LogError::Io("expected node journal write operation".into()));
@@ -357,6 +391,7 @@ fn fail_group(group: Vec<Request>, error: &LogError) {
 
 fn copy_error(error: &LogError) -> LogError {
     match error {
+        LogError::ReplayAnchorChanged => LogError::ReplayAnchorChanged,
         LogError::Corrupt(reason) => LogError::Corrupt(reason.clone()),
         LogError::OutOfOrder { expected, actual } => LogError::OutOfOrder {
             expected: *expected,

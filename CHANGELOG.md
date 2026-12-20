@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reclaimed staged startup reuses an ambiguous activation proposal against the same head token and retries temporary passive-proof reads before making the replica ready.
 
 ### Added
+- Planned sealed replay compares overlaps at or below a reclaimed cut with the canonical archived entries and verifies their complete transcript through that cut before writing the replayed suffix and barrier under the verified journal attachment. Both passes share one physical slot read budget, including checkpoint reads reserved for activation before claim publication. A head handoff supersedes replay comparison and reclaimed checkpoint attachment failures from the old snapshot.
 - Protected recovery can verify a checkpoint below the reclaimed journal cut by streaming archived entries through the installed cut digest. Verification requires the original journal transcript at both points and the same live journal attachment.
 - Reclaimed startup installs the sealed checkpoint together with its verified commit. Protected recovery can verify a checkpoint at the exact cut against that proof while the same journal attachment and promise remain live.
 - Journal reclamation can retain a sealed recovery digest alongside the exact document cut. Capture checks the committed local prefix and binds the digest to the observed head token and journal incarnation. Startup exposes the digest after verifying the retained document replay evidence.

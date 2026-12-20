@@ -212,7 +212,7 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
-        if let Some(step) = self.open_segment(&mut budget).await? {
+        if let Some(step) = self.open_segment(&mut budget, None).await? {
             return Ok(step);
         }
         self.replay_segment(&mut budget, upload_epoch, matches_prefix)
@@ -222,12 +222,13 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
     async fn open_segment(
         &mut self,
         budget: &mut HistoryBudget,
+        remaining_slots: Option<&mut u64>,
     ) -> Result<Option<ReplayStep>, ReplayError> {
         if self.pending.is_none() {
             if self.sequence >= self.upper_sequence {
                 return Ok(Some(ReplayStep::CatalogEnd));
             }
-            let boundary = match self.archive.next_bounded(budget).await? {
+            let boundary = match self.archive.next_bounded(budget, remaining_slots).await? {
                 None => ReplayStep::HistoryPending {
                     sequence: self.sequence + 1,
                 },
