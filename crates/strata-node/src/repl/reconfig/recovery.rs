@@ -33,7 +33,7 @@ impl PartitionOwner {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         if self.head.degraded {
             self.local_replica
-                .verified_owner_replay_cut(log, self.head.generation)
+                .verified_owner_replay_cut(log, env.clock(), &self.head)
                 .await?;
         }
         let prior = proposed.prev_quorum.as_ref();

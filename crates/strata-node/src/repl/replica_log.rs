@@ -14,7 +14,8 @@ use super::error::ReplError;
 pub(super) use super::replica::promise::ensure_promised_epoch;
 pub(crate) use super::replica::promise::sync_meta_inner;
 use super::replica::{PendingReclaimedCuts, ReclaimedCheckpoint, ReclaimedOwnerStartup};
-use super::replica_replay::{reconcile_replay_anchor, reconcile_tail, resync_anchor};
+pub(crate) use super::replica_replay::resync_from_log_inner;
+pub(super) use super::replica_replay::resync_from_log_with_anchor_error;
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
     estimated_entry_wire_bytes,
@@ -215,56 +216,6 @@ pub(crate) async fn ensure_min_witness_point<L: LogDevice>(
         }
     }
     Ok(Ok(()))
-}
-
-pub(crate) async fn resync_from_log_inner<L: LogDevice>(
-    log: &L,
-    guard: &mut ReplicaInner,
-) -> Result<(), ReplError> {
-    resync_from_log_with_anchor_error(log, guard, None, |_, error| error).await
-}
-
-pub(super) async fn resync_from_log_with_anchor_error(
-    log: &impl LogDevice,
-    guard: &mut ReplicaInner,
-    expected: Option<&LogReplayAnchor>,
-    map_error: impl FnOnce(Option<&LogReplayAnchor>, ReplError) -> ReplError,
-) -> Result<(), ReplError> {
-    if guard.needs_resync() {
-        // Serialize behind any queued append or metadata write from the cancelled operation.
-        log.append(None, &[]).await?;
-    }
-    let anchor = resync_anchor(log, expected.is_some())?;
-    // Pass along the observed anchor so callers can distinguish a reset from reattachment.
-    if expected.is_some()
-        && anchor.as_ref() != expected
-        && !anchor
-            .as_ref()
-            .is_some_and(|observed| guard.admits_staged_replacement(observed))
-    {
-        return Err(map_error(anchor.as_ref(), ReplError::ReplayAnchorChanged));
-    }
-    resync_replay(log, guard, anchor.as_ref())
-        .await
-        .map_err(|error| map_error(anchor.as_ref(), error))
-}
-
-async fn resync_replay(
-    log: &impl LogDevice,
-    guard: &mut ReplicaInner,
-    anchor: Option<&LogReplayAnchor>,
-) -> Result<(), ReplError> {
-    reconcile_replay_anchor(log, guard, anchor).await?;
-    if !guard.needs_resync() {
-        return Ok(());
-    }
-    if let JournalResync::Tail(from) = guard.resync {
-        reconcile_tail(log, guard, from).await?;
-        guard.resync = JournalResync::Metadata;
-    }
-    sync_meta_inner(log, guard).await?;
-    guard.resync = JournalResync::Clean;
-    Ok(())
 }
 
 /// Persists any required witness floor and durably appends `to_append` (with conflict truncation

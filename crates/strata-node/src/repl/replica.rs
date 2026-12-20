@@ -40,7 +40,7 @@ mod reclaimed_checkpoint;
 pub(super) use reclaimed_checkpoint::{PendingReclaimedCuts, ReclaimedCheckpoint};
 pub(crate) use reclaimed_checkpoint::{ReclaimedStartupCommit, VerifiedLiveCut};
 mod reclaimed_owner;
-pub(super) use reclaimed_owner::ReclaimedOwnerStartup;
+pub(super) use reclaimed_owner::{ReclaimedOwnerStartup, VerifiedOwnerReplayCut};
 mod replay_overlap;
 
 /// Thread-safe, durable partition replica backed by a [`LogDevice`].

@@ -12,7 +12,7 @@ use crate::object_io::ArchiveReadback;
 use self::archive::Archive;
 use super::degraded::StoreCheck;
 use super::error::ReplError;
-use super::replica::ReplicaState;
+use super::replica::{ReplicaState, VerifiedOwnerReplayCut};
 use super::rpc::{
     LogRecord, MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES, estimated_entry_wire_bytes,
 };
@@ -34,26 +34,30 @@ impl super::PartitionOwner {
     ) -> Result<(), ReplError> {
         let replica = &self.local_replica;
         let cut = replica
-            .verified_owner_replay_cut(log, self.head.generation)
+            .verified_owner_replay_cut(log, env.clock(), &self.head)
             .await?;
-        if self.head.uses_shared_a5() || cut.position <= self.degraded_committed_uploaded_pos {
+        if self.head.uses_shared_a5() || cut.point.position <= self.degraded_committed_uploaded_pos
+        {
             return Ok(());
         }
-        let digest = replica
-            .verified_reclaimed_checkpoint(log, &self.head, cut)
-            .await?
-            .map(|proof| proof.digest);
-        verify_legacy_archive_startup(env, &self.head, cut, None, digest, Duration::from_secs(10))
-            .await?;
+        verify_legacy_archive_startup(
+            env,
+            &self.head,
+            cut.point,
+            None,
+            cut.digest,
+            Duration::from_secs(10),
+        )
+        .await?;
         if replica
-            .verified_owner_replay_cut(log, self.head.generation)
+            .verified_owner_replay_cut(log, env.clock(), &self.head)
             .await?
             != cut
         {
             return Err(ReplError::ReplayAnchorChanged);
         }
-        self.degraded_committed_uploaded_pos = cut.position;
-        self.degraded_uploaded_pos = cut.position;
+        self.degraded_committed_uploaded_pos = cut.point.position;
+        self.degraded_uploaded_pos = cut.point.position;
         Ok(())
     }
 }
@@ -69,25 +73,21 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     let store = env.primary_store();
     let cut = if head.degraded {
         local_replica
-            .verified_owner_replay_cut(log, head.generation)
+            .verified_owner_replay_cut(log, env.clock(), head)
             .await?
     } else {
-        LogPoint::default()
+        VerifiedOwnerReplayCut::default()
     };
     let archive = Archive::load(store, head, check, LogPosition(u64::MAX)).await?;
-    if cut.position.0 != 0 {
-        let digest = local_replica
-            .verified_reclaimed_checkpoint(log, head, cut)
-            .await?
-            .map(|proof| proof.digest);
+    if cut.point.position.0 != 0 {
         archive
-            .verify_published_prefix(store, head, cut, None, digest)
+            .verify_published_prefix(store, head, cut.point, None, cut.digest)
             .await?;
     }
-    let summary = summarize_archive(store, head, local_replica, &archive, cut).await?;
-    if cut.position.0 != 0
+    let summary = summarize_archive(store, head, local_replica, &archive, cut.point).await?;
+    if cut.point.position.0 != 0
         && local_replica
-            .verified_owner_replay_cut(log, head.generation)
+            .verified_owner_replay_cut(log, env.clock(), head)
             .await?
             != cut
     {
@@ -99,13 +99,13 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     }
     if let RecoveryDecision::Ignore = decision {
         return Ok(DegradedRecoveryResult {
-            recovered_pos: cut.position,
-            verified_uploaded_pos: cut.position,
+            recovered_pos: cut.point.position,
+            verified_uploaded_pos: cut.point.position,
         });
     }
     Ok(DegradedRecoveryResult {
         recovered_pos: summary.last.position,
-        verified_uploaded_pos: summary.reusable_upload_prefix(&archive, head, cut, &decision),
+        verified_uploaded_pos: summary.reusable_upload_prefix(&archive, head, cut.point, &decision),
     })
 }
 

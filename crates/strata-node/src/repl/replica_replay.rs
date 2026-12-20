@@ -11,7 +11,7 @@ use strata_substrate::{
 };
 
 use super::error::ReplError;
-use super::replica_log::{JournalResync, ReplicaInner};
+use super::replica_log::{JournalResync, ReplicaInner, sync_meta_inner};
 
 const PAGE_SIZE: usize = 1024;
 
@@ -29,6 +29,81 @@ pub(super) fn resync_anchor(
         } else {
             ReplError::ReplayAnchorChanged
         })
+}
+
+pub(crate) async fn resync_from_log_inner<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+) -> Result<(), ReplError> {
+    resync_from_log_with_anchor_error(log, guard, None, |_, error| error).await
+}
+
+/// Returns false when the initial replay view is temporarily busy.
+pub(super) async fn try_resync_from_log_inner(
+    log: &impl LogDevice,
+    guard: &mut ReplicaInner,
+) -> Result<bool, ReplError> {
+    let Some(anchor) = read_resync_anchor(log, guard).await? else {
+        return Ok(false);
+    };
+    resync_replay(log, guard, anchor.as_ref()).await?;
+    Ok(true)
+}
+
+pub(super) async fn resync_from_log_with_anchor_error(
+    log: &impl LogDevice,
+    guard: &mut ReplicaInner,
+    expected: Option<&LogReplayAnchor>,
+    map_error: impl FnOnce(Option<&LogReplayAnchor>, ReplError) -> ReplError,
+) -> Result<(), ReplError> {
+    let anchor = read_resync_anchor(log, guard)
+        .await?
+        .ok_or(if expected.is_some() {
+            ReplError::ReplayAnchorUnavailable
+        } else {
+            ReplError::ReplayAnchorChanged
+        })?;
+    // Pass along the observed anchor so callers can distinguish a reset from reattachment.
+    if expected.is_some()
+        && anchor.as_ref() != expected
+        && !anchor
+            .as_ref()
+            .is_some_and(|observed| guard.admits_staged_replacement(observed))
+    {
+        return Err(map_error(anchor.as_ref(), ReplError::ReplayAnchorChanged));
+    }
+    resync_replay(log, guard, anchor.as_ref())
+        .await
+        .map_err(|error| map_error(anchor.as_ref(), error))
+}
+
+async fn read_resync_anchor(
+    log: &impl LogDevice,
+    guard: &ReplicaInner,
+) -> Result<Option<Option<LogReplayAnchor>>, ReplError> {
+    if guard.needs_resync() {
+        // Serialize behind any queued append or metadata write from the cancelled operation.
+        log.append(None, &[]).await?;
+    }
+    Ok(log.with_replay_anchor(std::convert::identity)?)
+}
+
+async fn resync_replay(
+    log: &impl LogDevice,
+    guard: &mut ReplicaInner,
+    anchor: Option<&LogReplayAnchor>,
+) -> Result<(), ReplError> {
+    reconcile_replay_anchor(log, guard, anchor).await?;
+    if !guard.needs_resync() {
+        return Ok(());
+    }
+    if let JournalResync::Tail(from) = guard.resync {
+        reconcile_tail(log, guard, from).await?;
+        guard.resync = JournalResync::Metadata;
+    }
+    sync_meta_inner(log, guard).await?;
+    guard.resync = JournalResync::Clean;
+    Ok(())
 }
 
 pub(super) async fn with_cutover_anchor<T>(
@@ -87,7 +162,7 @@ pub(super) async fn reconcile_replay_anchor(
         replica.replay_base = Some(anchor.base.clone());
         return Ok(());
     }
-    super::replica_log::sync_meta_inner(log, replica).await?;
+    sync_meta_inner(log, replica).await?;
     let recovered = RecoveredReplicaLog::open(log, replica.promised_epoch()).await?;
     require_same_base(Some(&anchor.base), recovered.base.as_ref())?;
     if confirmed_anchor(log)?.as_ref() != Some(anchor) {
