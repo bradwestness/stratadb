@@ -15,7 +15,7 @@ async fn replacement_reuses_unpublished_slot_from_the_landed_cursor() {
 #[tokio::test]
 async fn resumed_queue_blocks_submissions_until_the_owner_reconstructs_coverage() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+    let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
     let activation = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
     let (owner, result) = bounded(activation).await.unwrap();
@@ -55,7 +55,9 @@ async fn resumed_queue_blocks_submissions_until_the_owner_reconstructs_coverage(
 
     let mut owner = PartitionOwner::new(head.owner.clone(), head, token, Arc::clone(&replica))
         .unwrap()
-        .with_staged_archive(Arc::clone(&queue));
+        .with_staged_archive(Arc::clone(&queue))
+        .await
+        .unwrap();
     assert_eq!(
         bounded(owner.recover_and_activate(&*env)).await.unwrap(),
         LogPosition(2)
@@ -188,12 +190,14 @@ async fn resumed_owner(
     let (queue, worker) = run_queue(handle, uploader, cursor);
     let owner = open_owner(env, head, token)
         .await
-        .with_staged_archive(queue);
+        .with_staged_archive(queue)
+        .await
+        .unwrap();
     (owner, worker)
 }
 
 async fn leave_unpublished_slot(env: &Arc<TestEnv>, events: &mut mpsc::UnboundedReceiver<Event>) {
-    let (owner, worker) = with_uploader(env, initial_owner(env).await);
+    let (owner, worker) = with_uploader(env, initial_owner(env).await).await;
     let activation = start_activation(env, owner);
     land_slot(env, events, 1).await;
     let (owner, result) = bounded(activation).await.unwrap();

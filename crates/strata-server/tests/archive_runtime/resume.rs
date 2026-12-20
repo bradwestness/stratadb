@@ -86,7 +86,7 @@ async fn verify_rearchive(failure: ArchiveFailure) {
     let config = || rf1_config(dir.path());
     let (incarnation, version) = publish_prior_archive(config()).await;
     let store = FilesystemObjectStore::open(dir.path().join("store")).unwrap();
-    let catalog = latest_catalog(&store, incarnation).await;
+    latest_catalog(&store, incarnation).await;
     let anchor = match failure {
         ArchiveFailure::Missing => {
             store
@@ -96,16 +96,7 @@ async fn verify_rearchive(failure: ArchiveFailure) {
             LogPoint::default()
         }
         ArchiveFailure::InvalidCatalog => {
-            let path = catalog_path(1, "node-a", incarnation, catalog.created_at_ms).unwrap();
-            let old = store.head(&path).await.unwrap();
-            store
-                .put(
-                    &path,
-                    Bytes::from_static(b"invalid catalog"),
-                    PutMode::Update(old.token),
-                )
-                .await
-                .unwrap();
+            invalidate_catalogs(&store, incarnation).await;
             LogPoint::default()
         }
         ArchiveFailure::PayloadMismatch => {
@@ -130,6 +121,21 @@ async fn verify_rearchive(failure: ArchiveFailure) {
         Epoch(version.epoch)
     );
     restarted.shutdown().await.unwrap();
+}
+
+async fn invalidate_catalogs(store: &FilesystemObjectStore, incarnation: u64) {
+    let prefix = ObjectPath::parse(format!("gen-1/catalogs/node-a/{incarnation}")).unwrap();
+    // If publishing crosses a minute boundary, an older catalog can still cover the barrier.
+    for catalog in store.list(Some(&prefix), None).await.unwrap() {
+        store
+            .put(
+                &catalog.path,
+                Bytes::from_static(b"invalid catalog"),
+                PutMode::Update(catalog.token),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 async fn replace_archived_write(

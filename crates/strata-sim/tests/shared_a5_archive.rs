@@ -163,7 +163,9 @@ impl SimOwner {
         let token = create_head(self.env.primary_store(), &head).await.unwrap();
         let mut owner = PartitionOwner::new(&self.node_id, head, token, self.replica().await)
             .unwrap()
-            .with_shared_a5_archive(Arc::clone(&self.queue));
+            .with_shared_a5_archive(Arc::clone(&self.queue))
+            .await
+            .unwrap();
         drive(clock, owner.recover_and_activate(self.env.as_ref()))
             .await
             .unwrap();

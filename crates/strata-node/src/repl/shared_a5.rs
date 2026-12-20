@@ -22,13 +22,29 @@ impl PartitionOwner {
     /// Run this queue independently of the owner, with a continuously protected
     /// primary store and matching journal and boot. Every eligible reader and writer
     /// must support the shared A5 head format before using this option.
-    #[must_use]
-    pub fn with_shared_a5_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
-        self.staged_archive = Some(staged_authority::StagedArchive::Protected {
-            queue,
-            enable_shared_a5: true,
-        });
-        self
+    ///
+    /// # Errors
+    /// Fails if the local replica is fenced or the activation barrier has been released for trim.
+    pub async fn with_shared_a5_archive(
+        mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<Self, ReplError> {
+        self.attach_shared_a5_archive(queue).await?;
+        Ok(self)
+    }
+
+    pub(crate) async fn attach_shared_a5_archive(
+        &mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<(), ReplError> {
+        self.configure_staged_archive(
+            staged_authority::StagedArchive::Protected {
+                queue,
+                enable_shared_a5: true,
+            },
+            self.head.epoch,
+        )
+        .await
     }
 
     pub(super) async fn enable_configured_shared_a5<E: Env>(

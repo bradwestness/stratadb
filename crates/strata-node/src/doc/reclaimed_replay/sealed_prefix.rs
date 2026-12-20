@@ -10,14 +10,16 @@ use crate::archive::TakeoverSnapshot;
 use crate::coord::{RetentionClass, head::SealedRecoveryAnchor};
 use crate::doc::DocError;
 use crate::object_io::ArchiveReadback;
+use crate::repl::replica::ArchiveBarrierGuard;
 use crate::repl::{
     ArchiveCommitProof, PartitionOwner, ReplError, VerifiedLiveCut, journal_digest,
     verify_archived_trim_prefix, verify_legacy_archive_startup,
 };
 
+use super::startup::owner::VerifiedServingFold;
 use super::{
-    DocumentReplayContext, ReclaimedReplayError, SEALED_DIGEST_BYTES, context_header_bytes, scope,
-    startup,
+    DocumentReplayContext, ExpirationFold, HEADER_BYTES, ReclaimedReplayError, SEALED_DIGEST_BYTES,
+    scope, startup,
 };
 
 /// Provisional digest evidence bound to an observed head and journal incarnation.
@@ -26,11 +28,17 @@ pub struct SealedRecoveryCut {
     context: DocumentReplayContext,
     head_token: VersionToken,
     journal_anchor: LogReplayAnchor,
+    barrier_guard: Option<ArchiveBarrierGuard>,
 }
 
 enum CaptureSource {
     CompleteJournal,
     PublishedArchive,
+}
+
+struct TrimWitness {
+    point: LogPoint,
+    expiration_fold: Option<ExpirationFold>,
 }
 
 impl SealedRecoveryCut {
@@ -43,7 +51,7 @@ impl SealedRecoveryCut {
     /// reserve authority to publish a cut.
     ///
     /// # Errors
-    /// Returns an error if the head or journal anchor differs from the capture.
+    /// Returns an error if the head or anchor differs, or the cut now covers a staged barrier.
     pub fn into_context(
         self,
         head_token: &VersionToken,
@@ -52,6 +60,11 @@ impl SealedRecoveryCut {
         if &self.head_token != head_token || &self.journal_anchor != journal_anchor {
             return Err(ReclaimedReplayError::Invalid(
                 "sealed recovery capture does not match the trim authority",
+            ));
+        }
+        if self.barrier_guard.is_some_and(|guard| !guard.release_cut()) {
+            return Err(ReclaimedReplayError::Invalid(
+                "journal cut must retain the staged A5 activation barrier",
             ));
         }
         Ok(self.context)
@@ -106,12 +119,14 @@ impl DocumentReplayContext {
     /// Verifies the exact-cut fold, restart evidence for retry expiration, and published archive bytes.
     /// A reclaimed journal must still carry a verified digest for its previous cut.
     /// Its retained entries must match the complete published transcript through the new cut.
-    /// The cut must fit protected replay's read budget and retain a published barrier
-    /// through expiration so a replica can restart after the serving fold advances.
+    /// The cut must fit protected replay's read budget. A retained published barrier or a
+    /// pinned immutable fold proves the expiration commit after the serving fold advances.
     /// Supply the historical retention classes used by protected takeover.
     /// The caller also checks deployment-specific owner startup admission before reclamation.
     /// Publication must still recheck head authority and the live journal attachment.
     /// Quorum owners must keep the full journal available for automatic shrink.
+    /// Owners with a staged archive queue or a published receipt requirement must keep
+    /// their current activation barrier in the journal.
     /// The local replica retains evidence for the exact context so it can adopt a live trim.
     pub async fn capture_archived_recovery_prefix<E: SharedPrimaryStore>(
         self,
@@ -134,8 +149,11 @@ impl DocumentReplayContext {
                 let previous = context.previous_cut(anchor)?;
                 context.verify_expiration(owner, log).await?;
                 startup::verify_cut_tables(env, context).await?;
-                startup::owner::verify_serving_fold(env, replica, head, token, context).await?;
-                let restart_floor = context.verify_retained_barrier(owner, env, log).await?;
+                let serving =
+                    startup::owner::verify_serving_fold(env, replica, head, token, context).await?;
+                let witness = context
+                    .verify_trim_witness(owner, env, log, serving)
+                    .await?;
                 let store = ArchiveReadback::new(
                     env.primary_store(),
                     env.clock(),
@@ -148,7 +166,7 @@ impl DocumentReplayContext {
                     &snapshot,
                     previous.as_ref(),
                     context.base,
-                    restart_floor,
+                    witness.point,
                     historical_classes,
                 )
                 .await
@@ -162,18 +180,19 @@ impl DocumentReplayContext {
                     startup::METADATA_READ_TIMEOUT,
                 )
                 .await?;
-                Ok((digest, Some(restart_floor)))
+                Ok((digest, Some(witness)))
             },
         )
         .await
     }
 
-    async fn verify_retained_barrier(
+    async fn verify_trim_witness(
         &self,
         owner: &PartitionOwner,
         env: &impl SharedPrimaryStore,
         log: &impl LogDevice,
-    ) -> Result<LogPoint, DocError> {
+        serving: VerifiedServingFold,
+    ) -> Result<TrimWitness, DocError> {
         let missing = || ReclaimedReplayError::TrimExpirationBarrier(self.expiration_entry);
         let barrier = startup::activation_witness(
             env,
@@ -181,21 +200,39 @@ impl DocumentReplayContext {
             owner.head(),
             self.expiration_entry,
         )
-        .await?
-        .ok_or_else(missing)?;
-        if barrier.position > owner.commit_index()
+        .await?;
+        let (entry, expiration_fold) = if let Some(barrier) = barrier {
+            (barrier, None)
+        } else {
+            let applied = serving
+                .applied
+                .filter(|suffix| {
+                    suffix.entry.position >= self.expiration_entry.position
+                        && suffix.entry.epoch >= self.expiration_entry.epoch
+                })
+                .ok_or_else(missing)?;
+            let fold = ExpirationFold {
+                checkpoint: serving.checkpoint.ok_or_else(missing)?,
+                suffix_digest: applied.digest,
+            };
+            (applied.entry, Some(fold))
+        };
+        if entry.position > owner.commit_index()
             || log
-                .read(barrier.position, 1)
+                .read(entry.position, 1)
                 .await
                 .map_err(ReplError::from)?
                 .first()
-                != Some(&barrier)
+                != Some(&entry)
         {
             return Err(missing().into());
         }
-        Ok(LogPoint {
-            position: barrier.position,
-            epoch: barrier.epoch,
+        Ok(TrimWitness {
+            point: LogPoint {
+                position: entry.position,
+                epoch: entry.epoch,
+            },
+            expiration_fold,
         })
     }
 
@@ -228,8 +265,10 @@ impl DocumentReplayContext {
             &Self,
             &E::Log,
             &LogReplayAnchor,
-        )
-            -> Result<([u8; SEALED_DIGEST_BYTES], Option<LogPoint>), DocError>,
+        ) -> Result<
+            ([u8; SEALED_DIGEST_BYTES], Option<TrimWitness>),
+            DocError,
+        >,
     ) -> Result<SealedRecoveryCut, DocError> {
         let log = self.capture_log(owner, env)?;
         if matches!(source, CaptureSource::PublishedArchive) {
@@ -242,17 +281,19 @@ impl DocumentReplayContext {
         // validates this token when choosing where to publish the cut.
         startup::verify_head(env, owner.head(), owner.head_token()).await?;
         // A concurrent reclaim can cause the scan itself to fail.
-        let (digest, barrier) = with_confirmed_prefix(owner, log, self.base, |current| {
+        let (digest, witness) = with_confirmed_prefix(owner, log, self.base, |current| {
             (current.as_ref() == Some(&anchor)).then_some(digest)
         })
         .await??;
         self.sealed_prefix_digest = Some(digest);
-        if let Some(barrier) = barrier {
+        self.expiration_fold = None;
+        let barrier_guard = if let Some(witness) = witness {
+            if let Some(fold) = witness.expiration_fold {
+                self.pin_expiration_fold(fold)?;
+            }
             owner
-                .local_replica()
                 .stage_verified_live_cut(
                     log,
-                    owner.head(),
                     &anchor,
                     VerifiedLiveCut {
                         cut: SealedRecoveryAnchor {
@@ -260,15 +301,18 @@ impl DocumentReplayContext {
                             digest,
                         },
                         context: self.encode(),
-                        barrier,
+                        witness: witness.point,
                     },
                 )
-                .await?;
-        }
+                .await?
+        } else {
+            None
+        };
         Ok(SealedRecoveryCut {
             context: self,
             head_token: owner.head_token().clone(),
             journal_anchor: anchor,
+            barrier_guard,
         })
     }
 
@@ -278,7 +322,7 @@ impl DocumentReplayContext {
         env: &'a E,
     ) -> Result<&'a E::Log, DocError> {
         if self.scope != scope(owner)?
-            || self.scope.partition_id().len() + context_header_bytes(true)
+            || self.scope.partition_id().len() + HEADER_BYTES + SEALED_DIGEST_BYTES
                 > strata_substrate::MAX_LOG_REPLAY_CONTEXT_BYTES
         {
             return Err(ReclaimedReplayError::Invalid("invalid sealed recovery scope").into());

@@ -247,7 +247,7 @@ fn digest_entries(
     None
 }
 
-pub(super) fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
+pub(crate) fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
     digest.update(entry.position.0.to_le_bytes());
     digest.update(entry.epoch.0.to_le_bytes());
     digest.update((entry.payload.len() as u64).to_le_bytes());

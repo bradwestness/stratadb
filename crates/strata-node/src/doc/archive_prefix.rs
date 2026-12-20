@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::TierProfile;
 use crate::coord::{OwnerHistoryEntry, RetentionClass};
+use crate::repl::ReplError;
 
 use super::{JournalUploadQueue, PartitionDocumentStore};
 
@@ -79,17 +80,25 @@ impl PartitionDocumentStore {
     }
 
     /// Requires shared segment confirmation for subsequent degraded commits and shrinks.
-    #[must_use]
-    pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
-        self.owner = self.owner.with_staged_archive(queue);
-        self
+    ///
+    /// # Errors
+    /// Fails if the local replica cannot retain the activation barrier for staging.
+    pub async fn attach_staged_archive(
+        &mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<(), ReplError> {
+        self.owner.attach_staged_archive(queue).await
     }
 
     /// Enables shared-only A5 with the partition owner's protected staged uploader.
-    #[must_use]
-    pub fn with_shared_a5_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
-        self.owner = self.owner.with_shared_a5_archive(queue);
-        self
+    ///
+    /// # Errors
+    /// Fails if the local replica cannot retain the activation barrier for staging.
+    pub async fn attach_shared_a5_archive(
+        &mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<(), ReplError> {
+        self.owner.attach_shared_a5_archive(queue).await
     }
 
     /// Subscribes to applied activation snapshots. Readers must still check the replica promise.

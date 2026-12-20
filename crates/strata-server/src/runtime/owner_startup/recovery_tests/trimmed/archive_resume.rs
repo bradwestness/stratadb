@@ -162,7 +162,8 @@ async fn prepared_resume_waits_for_replica_resync_before_publishing_coverage() {
         .await
         .unwrap()
         .unwrap();
-    let (_, source) = attached.finish(&ctx, store);
+    let mut store = store;
+    let source = attached.finish(&ctx, &mut store).await.unwrap();
     assert!(source.is_some());
     assert!(ctx.archive_durability.accepts_degraded_writes());
 }

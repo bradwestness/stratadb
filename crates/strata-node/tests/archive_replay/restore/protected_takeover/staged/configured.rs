@@ -117,6 +117,8 @@ async fn configured_owner(
     PartitionOwner::new(SECOND, head, token, replica)
         .unwrap()
         .with_shared_a5_archive(queue)
+        .await
+        .unwrap()
 }
 
 async fn wait_for_barrier_queue(

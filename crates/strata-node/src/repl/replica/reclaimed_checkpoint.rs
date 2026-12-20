@@ -7,8 +7,9 @@ use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogReplayAnchor};
 
 use crate::coord::{PartitionHead, head::SealedRecoveryAnchor};
 use crate::repl::replica_replay::confirmed_anchor;
-use crate::repl::{MAX_FENCED_RESTORE_ENTRIES, ReplError};
+use crate::repl::{MAX_FENCED_RESTORE_ENTRIES, PartitionOwner, ReplError};
 
+use super::archive_barrier::{ArchiveBarrier, ArchiveBarrierGuard};
 use super::{ReclaimedOwnerStartup, ReplicaInner, ReplicaState, sync_meta_inner};
 
 pub(crate) struct ReclaimedStartupCommit<'a> {
@@ -29,63 +30,106 @@ pub(in crate::repl) struct ReclaimedCheckpoint {
 pub(crate) struct VerifiedLiveCut {
     pub(crate) cut: SealedRecoveryAnchor,
     pub(crate) context: Bytes,
-    pub(crate) barrier: LogPoint,
+    pub(crate) witness: LogPoint,
 }
 
 impl VerifiedLiveCut {
     fn advances_committed_base(&self, state: &ReplicaInner) -> bool {
         state.replay_point().position < self.cut.point.position
-            && self.cut.point.position < self.barrier.position
-            && self.barrier.position <= state.commit_index
+            && self.cut.point.position < self.witness.position
+            && self.witness.position <= state.commit_index
             && state.point_at(self.cut.point.position) == Some(self.cut.point)
-            && state.point_at(self.barrier.position) == Some(self.barrier)
+            && state.point_at(self.witness.position) == Some(self.witness)
     }
 }
 
 struct PendingCut {
     cut: SealedRecoveryAnchor,
+    witness: LogPoint,
     barrier: LogPoint,
     generation: u64,
 }
 
 /// Evidence for capture results that can still be published from the current base.
 #[derive(Default)]
-pub(in crate::repl) struct PendingReclaimedCuts(BTreeMap<Bytes, PendingCut>);
+pub(in crate::repl) struct PendingReclaimedCuts {
+    cuts: BTreeMap<Bytes, PendingCut>,
+    pub(super) barrier: ArchiveBarrier,
+}
+
+impl PartitionOwner {
+    pub(crate) async fn stage_verified_live_cut(
+        &self,
+        log: &impl LogDevice,
+        source: &LogReplayAnchor,
+        proof: VerifiedLiveCut,
+    ) -> Result<Option<ArchiveBarrierGuard>, ReplError> {
+        self.local_replica
+            .stage_verified_live_cut(
+                log,
+                &self.head,
+                source,
+                proof,
+                self.staged_archive.is_some(),
+            )
+            .await
+    }
+}
 
 impl ReplicaState {
-    pub(crate) async fn stage_verified_live_cut(
+    pub(in crate::repl) async fn stage_verified_live_cut(
         &self,
         log: &impl LogDevice,
         head: &PartitionHead,
         source: &LogReplayAnchor,
         proof: VerifiedLiveCut,
-    ) -> Result<(), ReplError> {
+        has_staged_archive: bool,
+    ) -> Result<Option<ArchiveBarrierGuard>, ReplError> {
+        let barrier = head
+            .owner_history
+            .get(&head.epoch.0)
+            .and_then(|entry| entry.first_position)
+            .map(|position| LogPoint {
+                position,
+                epoch: head.epoch,
+            })
+            .ok_or(ReplError::ReplayAnchorChanged)?;
         let mut state = self.inner.lock().await;
         if head.partition_id != self.partition_id()
             || state.promised_epoch() != head.epoch
             || state.needs_resync()
             || !matches_startup_anchor(&state, source)
             || !proof.advances_committed_base(&state)
+            || barrier.position > state.commit_index
         {
             return Err(ReplError::ReplayAnchorChanged);
         }
-        if state.pending_reclaimed_cuts.0.len() >= MAX_FENCED_RESTORE_ENTRIES
-            && !state.pending_reclaimed_cuts.0.contains_key(&proof.context)
+        let pending = &mut state.pending_reclaimed_cuts;
+        let guard = pending.barrier.cut_guard(
+            head.epoch,
+            proof.cut.point.position,
+            barrier.position,
+            has_staged_archive || head.a5_archive_mode().requires_shared_receipt(),
+        )?;
+        if pending.cuts.len() >= MAX_FENCED_RESTORE_ENTRIES
+            && !pending.cuts.contains_key(&proof.context)
         {
             return Err(ReplError::InvalidRequest(
                 "too many pending journal cuts".into(),
             ));
         }
         with_startup_anchor(log, head.epoch, source, || {
-            state.pending_reclaimed_cuts.0.insert(
+            pending.cuts.insert(
                 proof.context,
                 PendingCut {
                     cut: proof.cut,
-                    barrier: proof.barrier,
+                    witness: proof.witness,
+                    barrier,
                     generation: head.generation,
                 },
             );
-        })
+        })?;
+        Ok(guard)
     }
 
     /// Returns the matching live anchor for a reclaimed startup, if a prefix was removed.
@@ -186,15 +230,16 @@ impl ReplicaInner {
             .base
             .context
             .as_ref()
-            .and_then(|bytes| self.pending_reclaimed_cuts.0.get(bytes))
+            .and_then(|bytes| self.pending_reclaimed_cuts.cuts.get(bytes))
             .filter(|proof| {
                 observed.reset_count == self.reset_count
                     && observed.base.point == proof.cut.point
-                    && self.commit_index >= proof.barrier.position
+                    && self.commit_index >= proof.witness.position.max(proof.barrier.position)
                     && self.point_at(proof.cut.point.position) == Some(proof.cut.point)
+                    && self.point_at(proof.witness.position) == Some(proof.witness)
             });
         let Some(proof) = proof else {
-            self.pending_reclaimed_cuts.0.clear();
+            self.pending_reclaimed_cuts.cuts.clear();
             self.reclaimed_checkpoint = None;
             self.reclaimed_owner_startup = None;
             return Ok(());
@@ -208,7 +253,7 @@ impl ReplicaInner {
             ReclaimedOwnerStartup::from_live_cut(observed.clone(), proof.generation, proof.barrier);
         let promise = sync_meta_inner(log, self).await?;
         with_startup_anchor(log, promise, observed, || {
-            self.pending_reclaimed_cuts.0.clear();
+            self.pending_reclaimed_cuts.cuts.clear();
             self.reclaimed_checkpoint = Some(installed);
             self.reclaimed_owner_startup = Some(owner);
         })

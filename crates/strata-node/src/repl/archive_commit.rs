@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use strata_substrate::{Clock, Env, LogEntry, LogPoint, LogPosition};
+use strata_substrate::{Clock, Env, Epoch, LogEntry, LogPoint, LogPosition};
 use tokio::sync::Mutex;
 
 use super::degraded::{upload_degraded_range, verify_authority, verify_degraded_authority};
@@ -133,10 +133,70 @@ impl PartitionOwner {
     /// Use the partition's existing journal queue in its continuously protected primary stream.
     /// The collector and uploader must make progress independently of the partition owner.
     /// Legacy A5 objects remain part of this commit path for restart compatibility.
-    #[must_use]
-    pub fn with_staged_archive(mut self, queue: Arc<Mutex<JournalUploadQueue>>) -> Self {
-        self.staged_archive = Some(StagedArchive::Configured(queue));
-        self
+    ///
+    /// # Errors
+    /// Fails if the local replica is fenced or the activation barrier has been released for trim.
+    pub async fn with_staged_archive(
+        mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<Self, ReplError> {
+        self.attach_staged_archive(queue).await?;
+        Ok(self)
+    }
+
+    pub(crate) async fn attach_staged_archive(
+        &mut self,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+    ) -> Result<(), ReplError> {
+        self.configure_staged_archive(StagedArchive::Configured(queue), self.head.epoch)
+            .await
+    }
+
+    /// Attaches a staged queue for startup. A new boot reserves the successor epoch
+    /// so it can stage its new barrier even if the previous barrier was reclaimed.
+    ///
+    /// # Errors
+    /// Fails if startup cannot reserve its activation barrier for staging.
+    pub async fn with_startup_archive<E: Env>(
+        mut self,
+        env: &E,
+        queue: Arc<Mutex<JournalUploadQueue>>,
+        shared_only: bool,
+    ) -> Result<Self, ReplError> {
+        let epoch = if self.restart_boot(env).is_some() {
+            Epoch(
+                self.head
+                    .epoch
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| CoordError::InvalidTransition("epoch overflow".into()))?,
+            )
+        } else {
+            self.head.epoch
+        };
+        let archive = if shared_only {
+            StagedArchive::Protected {
+                queue,
+                enable_shared_a5: true,
+            }
+        } else {
+            StagedArchive::Configured(queue)
+        };
+        self.configure_staged_archive(archive, epoch).await?;
+        Ok(self)
+    }
+
+    pub(super) async fn configure_staged_archive(
+        &mut self,
+        archive: StagedArchive,
+        epoch: Epoch,
+    ) -> Result<(), ReplError> {
+        self.local_replica
+            .protect_staged_archive_barrier(&self.head, epoch)
+            .await?;
+        self.staged_archive = Some(archive);
+        self.staged_archive_min_epoch = epoch;
+        Ok(())
     }
 
     pub(super) fn require_staged_archive_admission(
@@ -277,6 +337,11 @@ impl PartitionOwner {
         archive: &StagedArchive,
         target_pos: LogPosition,
     ) -> Result<StagedArchiveScope, ReplError> {
+        if self.head.epoch < self.staged_archive_min_epoch {
+            return Err(ReplError::EpochNotActivated {
+                epoch: self.staged_archive_min_epoch,
+            });
+        }
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let binding = archive.requires_binding() || self.head.uses_shared_a5();
         let scope = StagedArchiveScope::for_head(env, &self.head, binding)?;

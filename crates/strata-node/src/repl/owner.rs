@@ -45,6 +45,7 @@ pub struct PartitionOwner {
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
     pub(super) staged_archive: Option<StagedArchive>,
+    pub(super) staged_archive_min_epoch: Epoch,
     pub(super) a5_attempt: Option<(LogPoint, MonoTime)>,
     pub(super) pending_reconfig: Option<PendingReconfig>,
     prepared_activation: Option<PreparedActivation>,
@@ -88,6 +89,7 @@ impl PartitionOwner {
             degraded_uploaded_pos: LogPosition(0),
             degraded_committed_uploaded_pos: LogPosition(0),
             staged_archive: None,
+            staged_archive_min_epoch: Epoch(0),
             a5_attempt: None,
             pending_reconfig: None,
             prepared_activation: None,
@@ -256,6 +258,7 @@ impl PartitionOwner {
         let recovered_commit = if self.head.degraded {
             let res = self.verify_recovery_authority(env).await;
             self.map_fenced(res)?;
+            self.recover_reclaimed_upload_progress(env, log).await?;
             self.local_replica.commit_index().await
         } else {
             self.probe_and_reconcile_peers(env, log, &peers)

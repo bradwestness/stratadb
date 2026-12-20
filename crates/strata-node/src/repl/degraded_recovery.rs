@@ -28,6 +28,38 @@ pub(crate) struct DegradedRecoveryResult {
     pub verified_uploaded_pos: LogPosition,
 }
 
+impl super::PartitionOwner {
+    pub(super) async fn recover_reclaimed_upload_progress<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<(), ReplError> {
+        let replica = &self.local_replica;
+        let cut = replica
+            .verified_owner_replay_cut(log, self.head.generation)
+            .await?;
+        if self.head.uses_shared_a5() || cut.position <= self.degraded_committed_uploaded_pos {
+            return Ok(());
+        }
+        let digest = replica
+            .verified_reclaimed_checkpoint(log, &self.head, cut)
+            .await?
+            .map(|proof| proof.digest);
+        verify_legacy_archive_startup(env, &self.head, cut, None, digest, Duration::from_secs(10))
+            .await?;
+        if replica
+            .verified_owner_replay_cut(log, self.head.generation)
+            .await?
+            != cut
+        {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        self.degraded_committed_uploaded_pos = cut.position;
+        self.degraded_uploaded_pos = cut.position;
+        Ok(())
+    }
+}
+
 /// Reconciles the selected archived log with the local journal in bounded chunks.
 pub(super) async fn recover_degraded_segments<E: Env>(
     env: &E,

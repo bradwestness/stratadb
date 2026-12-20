@@ -168,7 +168,7 @@ async fn first_staged_store_error_defers_startup_with_backoff() {
         Arc::clone(ctx.replica.as_ref().unwrap()),
     )
     .unwrap();
-    let owner = attach_bootstrap(&ctx, owner).unwrap();
+    let owner = attach_bootstrap(&ctx, owner).await.unwrap();
     let err = ReplError::Store(StoreError::Unavailable("post-receipt head read".into()));
     let activation = activation_after_error(&ctx, None, &owner, err)
         .await
@@ -213,7 +213,9 @@ async fn shared_cutover_store_error_retries_startup_with_the_bootstrap_worker() 
         .unwrap();
     let mut publisher = PartitionOwner::new(ctx.node_id.clone(), head, token, Arc::clone(replica))
         .unwrap()
-        .with_staged_archive(queue);
+        .with_staged_archive(queue)
+        .await
+        .unwrap();
     let uploader = spawn_uploader(&ctx);
     let barrier = publisher
         .recover_and_activate(ctx.env.as_ref())
@@ -230,7 +232,7 @@ async fn shared_cutover_store_error_retries_startup_with_the_bootstrap_worker() 
         Arc::clone(replica),
     )
     .unwrap();
-    let owner = attach_bootstrap(&ctx, owner).unwrap();
+    let owner = attach_bootstrap(&ctx, owner).await.unwrap();
     let error = ReplError::Store(StoreError::Unavailable("cutover head read".into()));
     let activation = activation_after_error(&ctx, None, &owner, error)
         .await
@@ -274,7 +276,7 @@ async fn ambiguous_staged_cas_reloads_and_rehydrates_the_committed_head() {
     // Model a committed CAS whose result never reached the retained owner.
     let replica = Arc::clone(ctx.replica.as_ref().unwrap());
     let publisher = PartitionOwner::new(ctx.node_id.clone(), head.0, head.1, replica).unwrap();
-    let mut publisher = attach_bootstrap(&ctx, publisher).unwrap();
+    let mut publisher = attach_bootstrap(&ctx, publisher).await.unwrap();
     assert_eq!(
         publisher
             .recover_and_activate(ctx.env.as_ref())

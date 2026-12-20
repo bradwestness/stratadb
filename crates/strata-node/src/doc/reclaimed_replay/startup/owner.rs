@@ -1,17 +1,22 @@
 //! Additional admission checks for a reclaimed journal that must serve as owner.
 
+use sha2::{Digest, Sha256};
 use strata_substrate::{
-    Epoch, LogEntry, LogPoint, LogPosition, ReplicaMeta, SharedPrimaryStore, VersionToken,
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ReplicaMeta, SharedPrimaryStore,
+    VersionToken,
 };
 
 use crate::coord::{PartitionHead, load_owner_history_entry_with_mode};
 use crate::doc::DocError;
 use crate::doc::record::DocLogRecord;
 use crate::object_io::MetadataIo;
-use crate::repl::{LogRecord, ReplError, ReplicaState, verify_legacy_archive_startup};
+use crate::repl::{
+    LogRecord, ReplError, ReplicaState, hash_recovery_entry, verify_legacy_archive_startup,
+};
 use crate::sst::manifest::{ManifestStore, SstManifest};
 use crate::sst::{BaseSnapshot, SstStoreError};
 
+use super::super::{FoldCheckpoint, SEALED_DIGEST_BYTES};
 use super::{
     DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError, read_startup_manifest,
     retry_startup_metadata, startup_scope, with_metadata_deadline,
@@ -55,8 +60,12 @@ impl ReclaimedJournalStartup {
         verify_reclaimed_owner_mode(&self.head)?;
         let scope = startup_scope(&self.head)?;
         let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
-        let applied = verify_serving_fold(env, replica, &self.head, &self.token, &context).await?;
-        if let Some(entry) = applied.filter(|entry| entry.position > self.witness.position) {
+        let serving = verify_serving_fold(env, replica, &self.head, &self.token, &context).await?;
+        if let Some(entry) = serving
+            .applied
+            .map(|suffix| suffix.entry)
+            .filter(|entry| entry.position > self.witness.position)
+        {
             self.witness = entry;
         }
         verify_owner_legacy_prefix(env, &self.head, &context, self.legacy_archive_verified).await?;
@@ -142,13 +151,23 @@ pub(in crate::doc::reclaimed_replay) async fn verify_owner_legacy_prefix<E: Shar
     Ok(())
 }
 
+pub(in crate::doc::reclaimed_replay) struct VerifiedServingFold {
+    pub(in crate::doc::reclaimed_replay) applied: Option<VerifiedFoldedSuffix>,
+    pub(in crate::doc::reclaimed_replay) checkpoint: Option<FoldCheckpoint>,
+}
+
+pub(in crate::doc::reclaimed_replay) struct VerifiedFoldedSuffix {
+    pub(in crate::doc::reclaimed_replay) entry: LogEntry,
+    pub(in crate::doc::reclaimed_replay) digest: [u8; SEALED_DIGEST_BYTES],
+}
+
 pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,
     token: &VersionToken,
     context: &DocumentReplayContext,
-) -> Result<Option<LogEntry>, DocError> {
+) -> Result<VerifiedServingFold, DocError> {
     let scope = &context.scope;
     let missing = || ReclaimedReplayError::BaseCoverage(context.base);
     let manifests = ManifestStore::new(env, scope.clone())
@@ -162,6 +181,7 @@ pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrima
     )
     .await?
     .ok_or_else(missing)?;
+    let checksum = published.current.manifest_crc32c;
     let snapshot = BaseSnapshot::pin_published(
         env.shared_primary_store(),
         scope.clone(),
@@ -174,16 +194,24 @@ pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrima
         .ok_or_else(missing)?;
     context.verify_folded_coverage(manifest.prefix())?;
     context.verify_checkpoint_order(manifest.into())?;
-    let applied = verify_folded_suffix(replica, context, manifest).await?;
+    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+    let applied = verify_folded_suffix(log, replica, context, manifest).await?;
     snapshot.verify_tables(env.clock(), None).await?;
-    Ok(applied)
+    Ok(VerifiedServingFold {
+        applied,
+        checkpoint: checksum.map(|checksum| FoldCheckpoint {
+            version: manifest.manifest_version,
+            checksum,
+        }),
+    })
 }
 
-async fn verify_folded_suffix(
+pub(super) async fn verify_folded_suffix(
+    log: &impl LogDevice,
     replica: &ReplicaState,
     context: &DocumentReplayContext,
     manifest: &SstManifest,
-) -> Result<Option<LogEntry>, DocError> {
+) -> Result<Option<VerifiedFoldedSuffix>, DocError> {
     let target = manifest.applied_position;
     if target == context.base.position {
         return Ok(None);
@@ -193,13 +221,9 @@ async fn verify_folded_suffix(
     let mut point = context.base;
     let mut last_mutation = context.last_mutation_position;
     let mut hlc = context.committed_hlc_us;
+    let mut digest = suffix_digest(context);
     while point.position < target {
-        let entries = replica
-            .entries_from(LogPosition(point.position.0 + 1), REPLAY_PAGE_SIZE)
-            .await;
-        if entries.is_empty() {
-            return Err(mismatch());
-        }
+        let entries = read_folded_page(log, replica, point.position, target).await?;
         for entry in entries {
             let at = LogPoint {
                 position: entry.position,
@@ -213,6 +237,7 @@ async fn verify_folded_suffix(
                 hlc = hlc.max(timestamp);
                 last_mutation = entry.position;
             }
+            hash_recovery_entry(&mut digest, &entry);
             if entry.position == target {
                 if replay.applied_epoch != entry.epoch
                     || replay.last_mutation_position != last_mutation
@@ -220,11 +245,43 @@ async fn verify_folded_suffix(
                 {
                     return Err(mismatch());
                 }
-                return Ok(Some(entry));
+                return Ok(Some(VerifiedFoldedSuffix {
+                    entry,
+                    digest: digest.finalize().into(),
+                }));
             }
             point = at;
         }
         tokio::task::yield_now().await;
     }
     Err(mismatch())
+}
+
+async fn read_folded_page(
+    log: &impl LogDevice,
+    replica: &ReplicaState,
+    after: LogPosition,
+    through: LogPosition,
+) -> Result<Vec<LogEntry>, DocError> {
+    let from = LogPosition(after.0 + 1);
+    let limit = usize::try_from(through.0 - after.0)
+        .unwrap_or(REPLAY_PAGE_SIZE)
+        .min(REPLAY_PAGE_SIZE);
+    let entries = log.read(from, limit).await.map_err(ReplError::from)?;
+    if entries.is_empty() || replica.entries_from(from, entries.len()).await != entries {
+        return Err(DocError::FoldedReplayMismatch(through));
+    }
+    Ok(entries)
+}
+
+fn suffix_digest(context: &DocumentReplayContext) -> Sha256 {
+    let mut digest = Sha256::new();
+    digest.update(b"stratadb expiration fold suffix v1");
+    digest.update(context.scope.generation().get().to_le_bytes());
+    let partition = context.scope.partition_id();
+    digest.update((partition.len() as u64).to_le_bytes());
+    digest.update(partition.as_bytes());
+    digest.update(context.base.position.0.to_le_bytes());
+    digest.update(context.base.epoch.0.to_le_bytes());
+    digest
 }

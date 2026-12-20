@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use strata_substrate::{Env, Epoch};
 
-use crate::coord::{CoordError, PartitionHead};
+use crate::coord::{A5ArchiveMode, CoordError, PartitionHead};
 use crate::repl::quorum_recovery::{
     local_reclaimed_quorum_witness, probe_current_peers, reconcile_prev_quorum_if_needed,
 };
@@ -90,15 +90,7 @@ impl PartitionOwner {
         env: &E,
         log: &E::Log,
     ) -> Result<(), ReplError> {
-        let restart_stamp = env.local_node_epoch(&self.node_id).filter(|epoch| {
-            if self.head.activated {
-                epoch.get() != self.head.owner_node_epoch
-            } else {
-                self.head.owner_node_epoch != 0
-                    && epoch.get() > self.head.owner_node_epoch
-                    && !self.head.sealed_recovery_required
-            }
-        });
+        let restart_stamp = self.restart_boot(env);
         let target = match restart_stamp {
             Some(_) => Some(Epoch(self.head.epoch.0.saturating_add(1))),
             None => (!self.head.activated).then_some(self.head.epoch),
@@ -121,7 +113,7 @@ impl PartitionOwner {
         self.fence_recovery_epoch(log).await?;
         let Some(node_epoch) = restart_stamp else {
             return if self.head.activated {
-                self.require_restart_barrier().await
+                self.require_same_boot_barrier(env, log).await
             } else {
                 Ok(())
             };
@@ -137,6 +129,18 @@ impl PartitionOwner {
             .into());
         }
         self.fence_recovery_epoch(log).await
+    }
+
+    pub(in crate::repl) fn restart_boot<E: Env>(&self, env: &E) -> Option<NonZeroU64> {
+        env.local_node_epoch(&self.node_id).filter(|epoch| {
+            if self.head.activated {
+                epoch.get() != self.head.owner_node_epoch
+            } else {
+                self.head.owner_node_epoch != 0
+                    && epoch.get() > self.head.owner_node_epoch
+                    && !self.head.sealed_recovery_required
+            }
+        })
     }
 
     async fn fence_recovery_epoch(
@@ -163,6 +167,31 @@ impl PartitionOwner {
             )));
         }
         Ok(())
+    }
+
+    async fn require_same_boot_barrier<E: Env>(
+        &self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<(), ReplError> {
+        let retained = self.require_restart_barrier().await;
+        if retained.is_err()
+            && self.head.degraded
+            && self.head.a5_archive_mode() == A5ArchiveMode::Legacy
+            && !self.head.sealed_recovery_required
+            && self.head.shared_a5_since_epoch.is_none()
+            && local_reclaimed_quorum_witness(
+                env,
+                log,
+                &self.head,
+                &self.local_replica,
+                self.head.epoch,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        retained
     }
 
     pub(super) async fn build_restart_head<E: Env>(

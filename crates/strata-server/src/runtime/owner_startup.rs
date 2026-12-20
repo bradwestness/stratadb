@@ -52,15 +52,13 @@ impl Startup {
     }
 }
 
-fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<PartitionOwner> {
+async fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<PartitionOwner> {
     archive_runtime::validate_staged_scope(ctx, owner.head())?;
     if let Some(bootstrap) = &ctx.bootstrap_archive {
         let queue = bootstrap.queue(owner.head())?;
-        if ctx.shared_only_a5 {
-            Ok(owner.with_shared_a5_archive(queue))
-        } else {
-            Ok(owner.with_staged_archive(queue))
-        }
+        Ok(owner
+            .with_startup_archive(ctx.env.as_ref(), queue, ctx.shared_only_a5)
+            .await?)
     } else {
         Ok(owner)
     }
@@ -72,7 +70,7 @@ pub(super) async fn install_owner_store(
     owner: PartitionOwner,
     group_depth: Option<usize>,
 ) -> Result<()> {
-    let mut owner = attach_bootstrap(ctx, owner)?;
+    let mut owner = attach_bootstrap(ctx, owner).await?;
     owner
         .recover_and_activate(ctx.env.as_ref())
         .await
@@ -117,7 +115,7 @@ pub(super) async fn activate_starting_owner(
     }
     let owner = PartitionOwner::new(ctx.node_id.clone(), head, token, Arc::clone(replica))
         .context("construct partition owner")?;
-    let owner = attach_bootstrap(ctx, owner)?;
+    let owner = attach_bootstrap(ctx, owner).await?;
     let mut owner = Box::new(owner);
     let activation = try_activate(ctx, &mut owner, takeover).await?;
     finish_activation(ctx, owner, group_depth, activation).await

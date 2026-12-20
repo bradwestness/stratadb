@@ -25,6 +25,8 @@ use super::rpc::{
 use super::transport::dispatch_replica_rpc;
 
 mod append;
+mod archive_barrier;
+pub(crate) use archive_barrier::ArchiveBarrierGuard;
 pub(super) mod archive_slice;
 mod commit_proof;
 pub use commit_proof::ArchiveCommitProof;

@@ -35,6 +35,7 @@ async fn activated_owner(
         )
         .unwrap(),
     )
+    .await
     .unwrap();
     owner.recover_and_activate(ctx.env.as_ref()).await.unwrap();
     owner

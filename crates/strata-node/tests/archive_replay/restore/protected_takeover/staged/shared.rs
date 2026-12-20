@@ -149,7 +149,7 @@ async fn same_boot_regrow_fallback_requires_the_published_local_prefix() {
     let wiped = Arc::new(wiped);
     let (queue, _receipts, _uploader) = queue(&wiped, SECOND_STAMP);
     let pending = load_head(&wiped.store, PARTITION).await.unwrap();
-    let mut owner = open_owner(&wiped).await.with_staged_archive(queue);
+    let mut owner = open_staged_owner(&wiped, queue).await;
     assert!(matches!(
         owner.shrink_to_degraded(wiped.as_ref()).await,
         Err(ReplError::Coord(CoordError::SealedRecoveryRequired {
@@ -213,9 +213,7 @@ async fn sealed_replay_crosses_the_shrink_epoch_superseded_by_ordinary_restart()
 
 async fn activate_restarted_shrink(env: &Arc<RecoveryEnv>, barrier: LogPosition) {
     let (queue, receipts, uploader) = queue(env, SECOND_STAMP + 1);
-    let mut owner = open_owner(env)
-        .await
-        .with_staged_archive(Arc::clone(&queue));
+    let mut owner = open_staged_owner(env, Arc::clone(&queue)).await;
     let mut restart = Box::pin(owner.recover_and_activate(env.as_ref()));
     wait_for_pending_barrier(&queue, barrier, &mut restart).await;
     let (stop, worker, collector) = land_barrier(env, receipts, uploader).await;
@@ -459,11 +457,19 @@ async fn resume_archive(env: &Arc<RecoveryEnv>) -> UploadQueue<MemoryObjectStore
     (Arc::new(Mutex::new(queue)), receipts, uploader)
 }
 
+async fn open_staged_owner(
+    env: &RecoveryEnv,
+    queue: Arc<Mutex<JournalUploadQueue>>,
+) -> PartitionOwner {
+    let owner = open_owner(env).await;
+    owner.with_staged_archive(queue).await.unwrap()
+}
+
 async fn rehydrate_owner(
     env: &RecoveryEnv,
     queue: Arc<Mutex<JournalUploadQueue>>,
 ) -> PartitionOwner {
-    let mut resumed = open_owner(env).await.with_staged_archive(queue);
+    let mut resumed = open_staged_owner(env, queue).await;
     assert_eq!(
         tokio::time::timeout(LIMIT, resumed.recover_and_activate(env))
             .await

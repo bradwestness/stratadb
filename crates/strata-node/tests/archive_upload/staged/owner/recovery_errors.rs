@@ -25,7 +25,7 @@ async fn staged_restart_retries_transient_reads_before_successor_cas() {
     );
     Arc::get_mut(&mut env).unwrap().boot = NonZeroU64::new(config(1).node_epoch);
     let restarting = open_owner(&env, prior.head().clone(), prior.head_token().clone()).await;
-    let (mut restarting, worker) = with_uploader(&env, restarting);
+    let (mut restarting, worker) = with_uploader(&env, restarting).await;
 
     for path in ["head", "fences"] {
         fail_next_read(&env, path);
@@ -68,7 +68,7 @@ async fn staged_restart_retries_transient_reads_before_successor_cas() {
 #[tokio::test]
 async fn staged_rehydration_retries_fence_reads_after_ambiguous_activation_cas() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+    let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
     *env.store.metadata_put_fault.lock().unwrap() = Some(MetadataPutFault::HeadIndeterminate);
     let activation = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
@@ -105,7 +105,7 @@ async fn staged_activation_retries_legacy_create_and_readback_outages() {
         MetadataPutFault::LegacyIndeterminateAfterCreate,
     ] {
         let (env, mut events) = full_env(Behavior::Normal);
-        let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+        let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
         *env.store.metadata_put_fault.lock().unwrap() = Some(fault);
         let activation = start_activation(&env, owner);
         land_slot(&env, &mut events, 1).await;

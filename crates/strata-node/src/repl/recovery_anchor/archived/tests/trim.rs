@@ -47,8 +47,9 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
                 VerifiedLiveCut {
                     cut: cut.clone(),
                     context: context.clone(),
-                    barrier: witness,
+                    witness,
                 },
+                false,
             )
             .await
             .unwrap();
@@ -135,8 +136,9 @@ async fn archived_trim_rejects_legacy_overlap_above_the_takeover_entry_limit() {
             VerifiedLiveCut {
                 cut: previous.clone(),
                 context: context.clone(),
-                barrier: witness,
+                witness,
             },
+            false,
         )
         .await
         .unwrap();
@@ -178,8 +180,9 @@ async fn live_trim_evidence_cannot_verify_altered_context_or_a_reset_history() {
                 VerifiedLiveCut {
                     cut: cut.clone(),
                     context: context.clone(),
-                    barrier: witness,
+                    witness,
                 },
+                false,
             )
             .await
             .unwrap();

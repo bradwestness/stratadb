@@ -29,7 +29,10 @@ pub(crate) async fn try_install_activated_store(
             Ok(queue) => queue,
             Err(err) => return Err((err, None)),
         };
-        owner = owner.with_shared_a5_archive(queue);
+        owner = match owner.with_shared_a5_archive(queue).await {
+            Ok(owner) => owner,
+            Err(err) => return Err((err.into(), None)),
+        };
         if let Err(err) = Box::pin(owner.recover_and_activate(ctx.env.as_ref()))
             .await
             .context("publish shared A5 cutover before installing recovered owner")
