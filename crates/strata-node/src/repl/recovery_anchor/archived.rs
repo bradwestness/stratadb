@@ -321,18 +321,25 @@ async fn verify_archived_barrier(
         if entry.position < barrier.position {
             continue;
         }
-        if entry.position != barrier.position
-            || entry.epoch != barrier.epoch
-            || LogRecord::decode(&entry.payload).ok()
-                != Some(LogRecord::Barrier {
-                    epoch: barrier.epoch,
-                })
-        {
-            return Err(FencedRestoreError::Anchor(barrier));
-        }
-        return Ok(());
+        return verify_archived_barrier_entry(&entry, barrier);
     }
     Err(FencedRestoreError::Anchor(barrier))
+}
+
+pub(super) fn verify_archived_barrier_entry(
+    entry: &LogEntry,
+    barrier: LogPoint,
+) -> Result<(), FencedRestoreError> {
+    if entry.position != barrier.position
+        || entry.epoch != barrier.epoch
+        || LogRecord::decode(&entry.payload).ok()
+            != Some(LogRecord::Barrier {
+                epoch: barrier.epoch,
+            })
+    {
+        return Err(FencedRestoreError::Anchor(barrier));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_digest(

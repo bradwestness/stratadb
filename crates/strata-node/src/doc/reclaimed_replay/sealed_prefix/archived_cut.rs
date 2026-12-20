@@ -9,7 +9,8 @@ use crate::coord::{ArchivedJournalCutBoundary, RetentionClass};
 use crate::doc::DocError;
 use crate::object_io::ArchiveReadback;
 use crate::repl::{
-    JournalCutOwner, PartitionOwner, verify_archived_trim_prefix, verify_legacy_archive_startup,
+    ArchiveTrimRange, JournalCutOwner, PartitionOwner, verify_archived_trim_prefix,
+    verify_legacy_archive_startup,
 };
 
 use super::{
@@ -19,7 +20,56 @@ use super::{
 
 enum ArchivedCutPolicy<'a> {
     Legacy(BTreeMap<Epoch, BTreeSet<RetentionClass>>),
+    Staged(&'a CheckpointRetentionPolicy),
     Shared(&'a CheckpointRetentionPolicy),
+}
+
+struct CutArchiveCoverage<'a> {
+    historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+    retention: Option<&'a CheckpointRetentionPolicy>,
+    retained_barrier: Option<LogPoint>,
+    staged_barrier: Option<LogPoint>,
+}
+
+impl<'a> ArchivedCutPolicy<'a> {
+    async fn coverage(
+        self,
+        context: &DocumentReplayContext,
+        owner: &JournalCutOwner,
+        env: &impl SharedPrimaryStore,
+    ) -> Result<CutArchiveCoverage<'a>, DocError> {
+        match self {
+            Self::Legacy(historical_classes) => {
+                startup::owner::verify_reclaimed_owner_mode(owner.head())?;
+                Ok(CutArchiveCoverage {
+                    historical_classes,
+                    retention: None,
+                    retained_barrier: None,
+                    staged_barrier: None,
+                })
+            }
+            Self::Staged(retention) => {
+                let barrier = context
+                    .verify_staged_cut_barrier(owner, env, retention)
+                    .await?;
+                Ok(CutArchiveCoverage {
+                    historical_classes: retention.historical_classes().clone(),
+                    retention: Some(retention),
+                    retained_barrier: None,
+                    staged_barrier: Some(barrier),
+                })
+            }
+            Self::Shared(retention) => {
+                let barrier = context.verify_shared_cut_barrier(owner, retention).await?;
+                Ok(CutArchiveCoverage {
+                    historical_classes: retention.historical_classes().clone(),
+                    retention: Some(retention),
+                    retained_barrier: Some(barrier),
+                    staged_barrier: None,
+                })
+            }
+        }
+    }
 }
 
 impl DocumentReplayContext {
@@ -79,6 +129,25 @@ impl DocumentReplayContext {
         .map(|(cut, _)| cut)
     }
 
+    /// Verifies a cut through the current staged A5 activation barrier.
+    /// The protected archive must contain the exact barrier and cut, and the
+    /// attached uploader must already cover the cut. Publication requires the
+    /// exact captured head, queue and journal attachment.
+    pub async fn capture_staged_archived_cut<E: SharedPrimaryStore>(
+        self,
+        owner: &mut JournalCutOwner,
+        env: &E,
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<SealedRecoveryCut, DocError> {
+        let mut candidate = owner.clone();
+        candidate.allow_acknowledgement_advance = false;
+        let (cut, _) = self
+            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Staged(retention))
+            .await?;
+        *owner = candidate;
+        Ok(cut)
+    }
+
     /// Verifies a shared A5 cut while accepting acknowledgement-only head advances during the scan.
     /// On success, the capture is rebound to the exact head covered by the verified suffix.
     /// The optional live gap marks where the active uploader can append after the pin.
@@ -126,20 +195,7 @@ impl DocumentReplayContext {
         let head = owner.head();
         let token = &owner.token;
         let replica = &owner.replica;
-        let (historical_classes, retention, barrier) = match policy {
-            ArchivedCutPolicy::Legacy(classes) => {
-                startup::owner::verify_reclaimed_owner_mode(head)?;
-                (classes, None, None)
-            }
-            ArchivedCutPolicy::Shared(retention) => {
-                let barrier = self.verify_shared_cut_barrier(owner, retention).await?;
-                (
-                    retention.historical_classes().clone(),
-                    Some(retention),
-                    Some(barrier),
-                )
-            }
-        };
+        let coverage = policy.coverage(self, owner, env).await?;
         if !head.degraded {
             return Err(ReclaimedReplayError::TrimQuorumOwner.into());
         }
@@ -150,29 +206,34 @@ impl DocumentReplayContext {
         let exact_token = (!owner.allow_acknowledgement_advance).then_some(token);
         let serving =
             startup::owner::verify_serving_fold(env, replica, head, exact_token, self).await?;
-        let witness = self.verify_trim_witness(owner, env, log, serving).await?;
+        let mut witness = self.verify_trim_witness(owner, env, log, serving).await?;
         let store = ArchiveReadback::new(
             env.primary_store(),
             env.clock(),
             startup::METADATA_READ_TIMEOUT,
         );
         let snapshot = TakeoverSnapshot::from_claim(&store, head.clone(), token.clone())
-            .with_checkpoint_retention(retention)
+            .with_checkpoint_retention(coverage.retention)
             .with_acknowledgement_advance(owner.allow_acknowledgement_advance);
         let verified = verify_archived_trim_prefix(
             log,
             replica,
             &snapshot,
             previous.as_ref(),
-            self.base,
-            barrier.map_or(witness.point, |barrier| {
-                std::cmp::max_by_key(barrier, witness.point, |point| point.position)
-            }),
-            historical_classes,
+            ArchiveTrimRange {
+                staged_barrier: coverage.staged_barrier,
+                ..ArchiveTrimRange::new(
+                    self.base,
+                    coverage.retained_barrier.map_or(witness.point, |barrier| {
+                        std::cmp::max_by_key(barrier, witness.point, |point| point.position)
+                    }),
+                )
+            },
+            coverage.historical_classes,
         )
         .await
         .map_err(ReclaimedReplayError::TrimArchive)?;
-        if retention.is_none() {
+        if coverage.retained_barrier.is_none() {
             verify_legacy_archive_startup(
                 env,
                 head,
@@ -185,7 +246,26 @@ impl DocumentReplayContext {
         } else {
             owner.bind_shared_cut_head(verified.observed.0, verified.observed.1)?;
         }
+        witness.staged_barrier = coverage.staged_barrier;
         Ok((verified.digest, witness, verified.live_gap))
+    }
+
+    async fn verify_staged_cut_barrier(
+        &self,
+        owner: &JournalCutOwner,
+        env: &impl SharedPrimaryStore,
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<LogPoint, DocError> {
+        let head = owner.head();
+        startup::owner::verify_reclaimed_owner_mode(head)?;
+        let barrier = head
+            .covered_staged_activation_barrier(self.base)
+            .filter(|_| retention.protects(head.retention_class))
+            .ok_or(ReclaimedReplayError::Invalid(
+                "staged A5 journal cut requires a protected current activation barrier",
+            ))?;
+        owner.verify_staged_cut_queue(env, self.base).await?;
+        Ok(barrier)
     }
 
     async fn verify_shared_cut_barrier(

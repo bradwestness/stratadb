@@ -14,7 +14,7 @@ mod selection;
 mod trim;
 pub(super) use archived::{ArchivedTranscript, capture_reclaimed};
 pub(super) use selection::prepare_checkpoint;
-pub(crate) use trim::verify_archived_trim_prefix;
+pub(crate) use trim::{ArchiveTrimRange, verify_archived_trim_prefix};
 
 /// Checks the authoritative claim pin before the replica's commit index is restored.
 pub(crate) async fn verify_startup_claim_checkpoint(

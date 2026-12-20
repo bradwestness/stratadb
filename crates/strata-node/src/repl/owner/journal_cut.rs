@@ -1,16 +1,17 @@
 //! Captures the owner state needed for maintenance outside the document store lock.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 
-use strata_substrate::{Env, LogPosition, ObjectStore, VersionToken};
+use strata_substrate::{Env, LogPoint, LogPosition, ObjectStore, VersionToken};
+use tokio::sync::Mutex;
 
 use crate::coord::{
     CoordError, PartitionHead, cut_scope, liveness::require_current_boot, load_head_for_readback,
     load_unreserved_cut_head,
 };
-use crate::doc::ArchivedJournalCut;
+use crate::doc::{ArchivedJournalCut, JournalUploadQueue};
 
 use super::super::degraded::{StoreCheck, verify_authority_in};
 use super::{PartitionOwner, ReplError, ReplicaState};
@@ -26,7 +27,7 @@ pub struct JournalCutOwner {
     pub(crate) committed: LogPosition,
     pub(crate) ready: bool,
     pub(crate) allow_acknowledgement_advance: bool,
-    pub(in crate::repl) has_staged_archive: bool,
+    pub(in crate::repl) staged_archive: Option<Weak<Mutex<JournalUploadQueue>>>,
     pub(in crate::repl) attempt: Option<Arc<AtomicBool>>,
 }
 
@@ -41,7 +42,10 @@ impl PartitionOwner {
             committed: self.commit_index,
             ready: self.is_ready(),
             allow_acknowledgement_advance: false,
-            has_staged_archive: self.staged_archive.is_some(),
+            staged_archive: self
+                .staged_archive
+                .as_ref()
+                .map(|archive| Arc::downgrade(archive.queue_handle())),
             attempt: None,
         }
     }
@@ -132,7 +136,31 @@ impl JournalCutOwner {
         owner.is_ready()
             && Arc::ptr_eq(owner.local_replica(), &self.replica)
             && owner.commit_index() >= self.committed
-            && owner.staged_archive.is_some() == self.has_staged_archive
+            && match (&owner.staged_archive, &self.staged_archive) {
+                (None, None) => true,
+                (Some(current), Some(captured)) => {
+                    std::ptr::eq(Arc::as_ptr(current.queue_handle()), captured.as_ptr())
+                }
+                _ => false,
+            }
+    }
+
+    pub(crate) async fn verify_staged_cut_queue(
+        &self,
+        env: &impl Env,
+        cut: LogPoint,
+    ) -> Result<(), ReplError> {
+        let head = &self.head;
+        let queue = self
+            .staged_archive
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(ReplError::StagedArchiveRequired { epoch: head.epoch })?;
+        let queue = queue.lock().await;
+        queue
+            .verify_takeover_stream(env, head, &head.owner, head.owner_node_epoch)
+            .and_then(|()| queue.verify_cut_coverage(cut))
+            .map_err(|err| ReplError::StagedArchiveAdmission(Box::new(err)))
     }
 
     pub(crate) fn accepts_head(&self, head: &PartitionHead, token: &VersionToken) -> bool {

@@ -9,6 +9,8 @@ use super::*;
 
 #[path = "staged/archive_read.rs"]
 mod archive_read;
+#[path = "staged/live_cut.rs"]
+mod live_cut;
 
 #[tokio::test(start_paused = true)]
 async fn staged_dual_write_rejects_a_fold_backed_cut_through_its_activation_barrier() {
@@ -354,6 +356,10 @@ async fn open_with_staged_archive(
     // Drive archive flushes independently of the owner's retry window and A5 deadline.
     upload_env.clock = Arc::default();
     let upload_clock = upload_env.shared_clock();
+    let upload_env = ScopedJournalEnv {
+        env: upload_env,
+        partition: env.partition,
+    };
     let (handle, uploader) =
         SegmentUploader::new_for_partition(Arc::new(upload_env), config, ArchivePartition::P0)
             .unwrap();

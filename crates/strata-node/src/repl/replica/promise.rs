@@ -3,9 +3,32 @@
 use strata_substrate::{Epoch, LogDevice, LogError, LogReplayAnchor, ReplicaMeta};
 use tokio::sync::watch;
 
-use super::{
-    JournalResync, ReplError, ReplicaInner, ReplicaState, resync_from_log_inner, sync_meta_inner,
-};
+use super::{JournalResync, ReplError, ReplicaInner, ReplicaState, resync_from_log_inner};
+
+impl ReplicaInner {
+    pub(super) fn observe_durable_meta(&mut self, durable: &ReplicaMeta) {
+        self.promise.send_if_modified(|epoch| {
+            if durable.promised_epoch <= *epoch {
+                return false;
+            }
+            *epoch = durable.promised_epoch;
+            true
+        });
+        if ReplicaMeta::point_ge(durable.min_witness_point, self.min_witness_point) {
+            self.min_witness_point = durable.min_witness_point;
+        }
+    }
+}
+
+pub(crate) async fn sync_meta_inner<L: LogDevice>(
+    log: &L,
+    replica: &mut ReplicaInner,
+) -> Result<Epoch, ReplError> {
+    if let Some(durable) = log.load_meta().await? {
+        replica.observe_durable_meta(&durable);
+    }
+    Ok(replica.promised_epoch())
+}
 
 impl ReplicaState {
     /// Returns the replica's cached `promised_epoch`.

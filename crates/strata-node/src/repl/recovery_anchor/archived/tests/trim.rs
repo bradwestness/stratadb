@@ -4,7 +4,10 @@ use bytes::Bytes;
 use strata_substrate::{Epoch, LogReplayBase, PutMode};
 
 use crate::archive::CheckpointRetentionPolicy;
-use crate::doc::{CommittedMutation, DocLogRecord, DocRecordKind, MAX_DOCUMENT_BYTES};
+use crate::coord::A5ArchiveMode;
+use crate::doc::{
+    ArchiveJournal, CommittedMutation, DocLogRecord, DocRecordKind, MAX_DOCUMENT_BYTES,
+};
 use crate::repl::recovery_anchor::{prepare_checkpoint, verify_archived_trim_prefix};
 use crate::repl::{
     AppendRequest, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC, MAX_FENCED_RESTORE_ENTRIES,
@@ -39,8 +42,11 @@ async fn trim_requires_catalog_coverage_even_when_the_protected_slot_is_present(
             &local,
             &snapshot,
             None,
-            fixture.cut.point,
-            point(fixture.entries.last().unwrap()),
+            crate::repl::ArchiveTrimRange {
+                cut: fixture.cut.point,
+                restart_floor: point(fixture.entries.last().unwrap()),
+                staged_barrier: None,
+            },
             BTreeMap::new(),
         )
         .await,
@@ -88,8 +94,11 @@ async fn trim_enforces_the_protected_suffix_byte_budget_after_the_restart_floor(
             &local,
             &snapshot,
             None,
-            fixture.older.point,
-            witness,
+            crate::repl::ArchiveTrimRange {
+                cut: fixture.older.point,
+                restart_floor: witness,
+                staged_barrier: None,
+            },
             BTreeMap::new(),
         )
         .await
@@ -138,7 +147,72 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
         .await
         .unwrap();
     let witness = point(fixture.entries.last().unwrap());
-    verify_successive_trims(&log, &local, &snapshot, witness, &fixture.entries[..2]).await;
+    verify_successive_trims(
+        &log,
+        &local,
+        &snapshot,
+        witness,
+        &fixture.entries[..2],
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn staged_reads_adopt_successive_protected_cuts_in_one_epoch() {
+    let entries = vec![
+        barrier(1, 1),
+        write(2, b"a"),
+        write(3, b"b"),
+        write(4, b"c"),
+    ];
+    let position = point(&entries[0]);
+    let witness = point(entries.last().unwrap());
+    let mut head = initial_head();
+    let history = head.owner_history.get_mut(&head.epoch.0).unwrap();
+    history.a5_archive_mode = A5ArchiveMode::Staged;
+    history.last_position = Some(witness.position);
+    let fixture = Fixture::with_history(head.clone(), entries)
+        .await
+        .with_staged_frames();
+    fixture.publish(&fixture.entries).await;
+    let (log, local) = open_committed(&head, &fixture.entries).await;
+    local
+        .protect_staged_archive_barrier(&head, head.epoch)
+        .await
+        .unwrap();
+    let retention = CheckpointRetentionPolicy::new([head.retention_class].into(), BTreeMap::new());
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap()
+        .with_checkpoint_retention(Some(&retention));
+
+    let data = point(&fixture.entries[1]);
+    assert!(matches!(
+        verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            None,
+            crate::repl::ArchiveTrimRange {
+                cut: data,
+                restart_floor: witness,
+                staged_barrier: Some(data),
+            },
+            BTreeMap::new(),
+        )
+        .await,
+        Err(FencedRestoreError::Anchor(point)) if point == data
+    ));
+    verify_successive_trims(
+        &log,
+        &local,
+        &snapshot,
+        witness,
+        &fixture.entries[1..3],
+        Some(position),
+    )
+    .await;
 }
 
 async fn verify_successive_trims(
@@ -147,6 +221,7 @@ async fn verify_successive_trims(
     snapshot: &TakeoverSnapshot<'_, MemoryObjectStore>,
     witness: LogPoint,
     cuts: &[LogEntry],
+    staged_barrier: Option<LogPoint>,
 ) {
     let mut previous = None;
     for entry in cuts {
@@ -157,8 +232,11 @@ async fn verify_successive_trims(
             local,
             snapshot,
             previous.as_ref(),
-            point,
-            witness,
+            crate::repl::ArchiveTrimRange {
+                cut: point,
+                restart_floor: witness,
+                staged_barrier,
+            },
             BTreeMap::new(),
         )
         .await
@@ -176,9 +254,10 @@ async fn verify_successive_trims(
                     cut: cut.clone(),
                     context: context.clone(),
                     witness,
+                    staged_barrier,
                     attempt: None,
                 },
-                false,
+                staged_barrier.is_some(),
             )
             .await
             .unwrap();
@@ -189,11 +268,19 @@ async fn verify_successive_trims(
         .await;
 
         assert_eq!(log.live_anchor().base.point, point);
-        let epoch = local.sync_promised_epoch(log).await.unwrap();
-        let prepared = prepare_checkpoint(log, local, snapshot, epoch)
-            .await
-            .unwrap();
-        assert_eq!(prepared.anchor.unwrap().point, witness);
+        if let Some(barrier) = staged_barrier {
+            let journal =
+                ArchiveJournal::staged(snapshot.head(), barrier.position, witness).unwrap();
+            let frames = journal.read(log, local, point).await.unwrap();
+            assert_eq!(frames.first().unwrap().after, point);
+            assert_eq!(frames.last().unwrap().point, witness);
+        } else {
+            let epoch = local.sync_promised_epoch(log).await.unwrap();
+            let prepared = prepare_checkpoint(log, local, snapshot, epoch)
+                .await
+                .unwrap();
+            assert_eq!(prepared.anchor.unwrap().point, witness);
+        }
         previous = Some(cut);
     }
 }
@@ -232,6 +319,7 @@ async fn successive_archived_trims_cross_the_retained_replay_entry_limit() {
         &snapshot,
         witness,
         &fixture.entries[MAX_FENCED_RESTORE_ENTRIES - 1..=MAX_FENCED_RESTORE_ENTRIES],
+        None,
     )
     .await;
 }
@@ -253,6 +341,7 @@ async fn live_trim_evidence_cannot_verify_altered_context_or_a_reset_history() {
                     cut: cut.clone(),
                     context: context.clone(),
                     witness,
+                    staged_barrier: None,
                     attempt: None,
                 },
                 false,

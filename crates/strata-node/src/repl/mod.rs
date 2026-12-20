@@ -18,8 +18,9 @@ mod quorum_recovery;
 pub mod reconfig;
 mod recovery_anchor;
 pub(crate) use recovery_anchor::{
-    hash_entry as hash_recovery_entry, inspect_startup_claim_checkpoint, journal_digest,
-    verify_archived_trim_prefix, verify_startup_claim_checkpoint, verify_startup_protected_cut,
+    ArchiveTrimRange, hash_entry as hash_recovery_entry, inspect_startup_claim_checkpoint,
+    journal_digest, verify_archived_trim_prefix, verify_startup_claim_checkpoint,
+    verify_startup_protected_cut,
 };
 pub mod regrow;
 pub mod replica;

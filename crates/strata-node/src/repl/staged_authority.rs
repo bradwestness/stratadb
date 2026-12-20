@@ -22,6 +22,10 @@ pub(super) enum StagedArchive {
 
 impl StagedArchive {
     pub(super) fn queue(&self) -> &Mutex<JournalUploadQueue> {
+        self.queue_handle()
+    }
+
+    pub(super) fn queue_handle(&self) -> &Arc<Mutex<JournalUploadQueue>> {
         match self {
             Self::Configured(queue) | Self::Protected { queue, .. } => queue,
         }

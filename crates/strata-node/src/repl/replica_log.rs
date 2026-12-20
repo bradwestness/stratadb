@@ -12,6 +12,7 @@ use strata_substrate::{
 
 use super::error::ReplError;
 pub(super) use super::replica::promise::ensure_promised_epoch;
+pub(crate) use super::replica::promise::sync_meta_inner;
 use super::replica::{PendingReclaimedCuts, ReclaimedCheckpoint, ReclaimedOwnerStartup};
 use super::replica_replay::{reconcile_replay_anchor, reconcile_tail, resync_anchor};
 use super::rpc::{
@@ -47,19 +48,6 @@ impl ReplicaInner {
 
     pub(crate) fn promised_epoch(&self) -> Epoch {
         *self.promise.borrow()
-    }
-
-    pub(super) fn observe_durable_meta(&mut self, durable: &ReplicaMeta) {
-        self.promise.send_if_modified(|epoch| {
-            if durable.promised_epoch <= *epoch {
-                return false;
-            }
-            *epoch = durable.promised_epoch;
-            true
-        });
-        if ReplicaMeta::point_ge(durable.min_witness_point, self.min_witness_point) {
-            self.min_witness_point = durable.min_witness_point;
-        }
     }
 
     pub(crate) fn last_point(&self) -> LogPoint {
@@ -175,16 +163,6 @@ impl ReplicaInner {
     }
 }
 
-pub(crate) async fn sync_meta_inner<L: LogDevice>(
-    log: &L,
-    guard: &mut ReplicaInner,
-) -> Result<Epoch, ReplError> {
-    if let Some(durable) = log.load_meta().await? {
-        guard.observe_durable_meta(&durable);
-    }
-    Ok(guard.promised_epoch())
-}
-
 /// Computes the minimum witness tip that must be durably recorded before appending `to_append`,
 /// returning `Some(point)` when `to_append` is a partial multi-chunk catch-up or cross-epoch
 /// historical suffix that does not yet reach `required`.
@@ -258,7 +236,12 @@ pub(super) async fn resync_from_log_with_anchor_error(
     }
     let anchor = resync_anchor(log, expected.is_some())?;
     // Pass along the observed anchor so callers can distinguish a reset from reattachment.
-    if expected.is_some() && anchor.as_ref() != expected {
+    if expected.is_some()
+        && anchor.as_ref() != expected
+        && !anchor
+            .as_ref()
+            .is_some_and(|observed| guard.admits_staged_replacement(observed))
+    {
         return Err(map_error(anchor.as_ref(), ReplError::ReplayAnchorChanged));
     }
     resync_replay(log, guard, anchor.as_ref())
