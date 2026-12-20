@@ -2,13 +2,92 @@ use strata_node::coord::{A5ArchiveMode, RetentionClass, reserve_boot_incarnation
 use strata_node::doc::ReclaimedReplayError;
 use strata_substrate::Clock;
 
-use crate::config::HistoricalArchiveConfig;
+use crate::config::{HistoricalArchiveConfig, JournalReclaim};
+use crate::runtime::journal_reclaim::reclaim_boundary;
 
 use super::super::protected_config;
 use super::protected::{
     catch_up_regrow_learner, publish_interrupted_regrow, publish_interrupted_restart,
 };
 use super::*;
+
+#[tokio::test]
+async fn staged_quorum_worker_reclaims_an_earlier_epoch_only_after_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = archived_quorum_fixture(dir.path()).await;
+    let store = copy_store(&fixture, dir.path()).await;
+    let initial = load_head(&store, PARTITION).await.unwrap().0;
+    let peer = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
+    let settings = || staged_config(owner_config(dir.path(), &peer), &initial);
+
+    let disabled = RunningNode::start(settings()).await.unwrap();
+    assert_staged_quorum_cut_is_disabled(&disabled, fixture.cut).await;
+    assert_staged_quorum_head_can_refresh(&disabled).await;
+    disabled.shutdown().await.unwrap();
+
+    let mut enabled = settings();
+    enabled.network.staged_a5_journal_reclaim = JournalReclaim::Enabled;
+    let owner = RunningNode::start(enabled).await.unwrap();
+    let head = load_head(&store, PARTITION).await.unwrap().0;
+    assert!(head.activated && !head.degraded);
+    let barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+    let boundary = reclaim_boundary(owner.context(), &head).unwrap();
+    assert!(boundary.permits(fixture.cut.position));
+    assert!(!boundary.permits(barrier));
+    let log = owner.env().log_device().unwrap();
+    wait_for_quorum_reclamation(log, fixture.cut).await;
+    assert_eq!(log.read(barrier, 1).await.unwrap()[0].position, barrier);
+    {
+        let live = owner.context().owner_store().await.unwrap();
+        live.lock()
+            .await
+            .owner()
+            .local_replica()
+            .resync(log)
+            .await
+            .unwrap();
+    }
+    assert_recovered_reads(&owner, &fixture).await;
+    owner.shutdown().await.unwrap();
+
+    let restarted = RunningNode::start(settings()).await.unwrap();
+    let restarted_head = load_head(&store, PARTITION).await.unwrap().0;
+    assert!(restarted_head.activated && !restarted_head.degraded);
+    peer.shutdown().await.unwrap();
+    assert_reclaimed_quorum_can_shrink(&restarted, &store, &restarted_head).await;
+    let shrunk = load_head(&store, PARTITION).await.unwrap().0;
+    assert_eq!(shrunk.a5_archive_mode(), A5ArchiveMode::Staged);
+    assert_recovered_reads(&restarted, &fixture).await;
+    restarted.shutdown().await.unwrap();
+}
+
+async fn assert_staged_quorum_head_can_refresh(node: &RunningNode) {
+    let live = node.context().owner_store().await.unwrap();
+    let mut documents = live.lock().await;
+    let owner = documents.owner_mut();
+    assert!(owner.head().activated && !owner.head().degraded);
+    assert!(
+        owner
+            .refresh_live_journal_cut_head(node.env().as_ref())
+            .await
+            .unwrap()
+    );
+}
+
+async fn assert_staged_quorum_cut_is_disabled(owner: &RunningNode, cut: LogPoint) {
+    let ctx = owner.context();
+    let Some(ConfiguredLogDevice::Shared(log)) = owner.env().log_device() else {
+        panic!("expected a shared journal");
+    };
+    let documents = ctx.owner_store().await.unwrap();
+    let documents = documents.lock().await;
+    assert!(reclaim_boundary(ctx, documents.owner().head()).is_none());
+    assert!(ctx.archive_durability.permits_reclamation(cut.position));
+    assert_eq!(
+        log.read(cut.position, 1).await.unwrap()[0].position,
+        cut.position
+    );
+}
 
 #[tokio::test]
 async fn staged_a5_can_start_from_an_earlier_quorum_worker_cut() {
@@ -145,7 +224,7 @@ async fn reclaim_before_staged_upgrade(dir: &Path, peer: &RunningNode, cut: LogP
     owner.shutdown().await.unwrap();
 }
 
-fn staged_config(mut settings: ServerConfig, head: &PartitionHead) -> ServerConfig {
+pub(super) fn staged_config(mut settings: ServerConfig, head: &PartitionHead) -> ServerConfig {
     settings.network.staged_a5 = true;
     settings.network.protected_archive = Some(protected_config(head));
     settings
