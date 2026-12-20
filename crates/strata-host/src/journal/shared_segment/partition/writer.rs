@@ -1,10 +1,12 @@
 //! Dedicated node-wide writer and durable publication of partition state.
 
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use strata_substrate::{Epoch, LogError, LogPoint, LogReplayAnchor, ReplicaMeta};
+use tokio::sync::watch;
 
 use crate::journal::JournalConfig;
 use crate::journal::codec::JournalOp;
@@ -40,14 +42,36 @@ type Request = WriteRequest<Command>;
 pub(super) struct PartitionWriter {
     pub(super) journal: NodeJournal,
     pub(super) published: Arc<RwLock<PublishedPartitions>>,
+    rolls: watch::Sender<NonZeroU64>,
+    last_published_sequence: NonZeroU64,
 }
 
 impl PartitionWriter {
-    pub(super) const fn new(
+    pub(super) fn new(
         journal: NodeJournal,
         published: Arc<RwLock<PublishedPartitions>>,
-    ) -> Self {
-        Self { journal, published }
+    ) -> Result<Self, LogError> {
+        let last_published_sequence = journal.active_sequence()?;
+        let (rolls, _) = watch::channel(last_published_sequence);
+        Ok(Self {
+            journal,
+            published,
+            rolls,
+            last_published_sequence,
+        })
+    }
+
+    pub(super) fn subscribe_rolls(&self) -> watch::Receiver<NonZeroU64> {
+        self.rolls.subscribe()
+    }
+
+    fn publish_roll(&mut self) {
+        if let Ok(sequence) = self.journal.active_sequence()
+            && sequence > self.last_published_sequence
+        {
+            self.rolls.send_replace(sequence);
+            self.last_published_sequence = sequence;
+        }
     }
 
     pub(super) fn run(mut self, queue: &WriteQueue<Command>, config: &JournalConfig) {
@@ -182,6 +206,9 @@ impl PartitionWriter {
         if resets_history {
             self.mark_replay_changes(std::iter::empty())?;
         }
+        if result.is_ok() {
+            self.publish_roll();
+        }
         result
     }
 
@@ -253,6 +280,8 @@ impl PartitionWriter {
             .and_then(|durable| self.publish_meta(partition_id, durable));
         if let Err(error) = &result {
             self.fault(error);
+        } else {
+            self.publish_roll();
         }
         result
     }

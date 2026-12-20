@@ -38,7 +38,7 @@ pub use bases::{JournalBase, JournalBases, SaveBasesError};
 pub use node::{JournalTrimPlan, NodeJournal};
 pub use partition::{
     JournalTrimGuard, JournalTrimmer, OldestFoldTargets, PartitionJournal, PartitionJournals,
-    SealedFoldTarget,
+    SealedFoldTarget, SegmentRollWatch,
 };
 pub use record::{JournalEntry, SegmentRecord};
 pub use rotation::{seal_active_segment, seal_active_segment_split};

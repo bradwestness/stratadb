@@ -353,7 +353,9 @@ async fn encoding_errors_leave_other_requests_in_the_group_intact() {
     let successor = enqueue_append(&queue, &left, None, vec![entry(3, 4)]);
     let peer = enqueue_append(&queue, &right, None, vec![entry(1, 4)]);
     queue.close();
-    PartitionWriter::new(raw, Arc::clone(&published)).run(&queue, &config);
+    PartitionWriter::new(raw, Arc::clone(&published))
+        .unwrap()
+        .run(&queue, &config);
     assert!(!published.read().unwrap().partitions.contains_key(&9));
 
     for reply in setup.into_iter().flatten() {
@@ -412,6 +414,7 @@ async fn failed_group_reports_commit_failure_for_tentative_sequence_errors() {
     let barrier = enqueue_append(&queue, &left, None, vec![]);
     queue.close();
     PartitionWriter::new(raw, Arc::new(RwLock::new(PublishedPartitions::default())))
+        .unwrap()
         .run(&queue, &config);
 
     for reply in attached {
