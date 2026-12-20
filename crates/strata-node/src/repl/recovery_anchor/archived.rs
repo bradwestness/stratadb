@@ -223,7 +223,7 @@ pub(super) async fn extend_retained(
     Ok(Some(digest.finalize().into()))
 }
 
-async fn scan_through_cut<S: ObjectStore>(
+pub(super) async fn scan_through_cut<S: ObjectStore>(
     snapshot: &TakeoverSnapshot<'_, S>,
     cut: &SealedRecoveryAnchor,
     older: Option<&SealedRecoveryAnchor>,

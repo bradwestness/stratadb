@@ -20,6 +20,12 @@ use crate::protected_takeover::ProtectedStreams;
 type HeadRecord = (PartitionHead, VersionToken);
 type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
 
+pub(crate) enum ReclaimedStartupTarget<'a> {
+    LocalNode(&'a str),
+    Replica,
+    PendingSealedOwner(&'a str),
+}
+
 const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -75,30 +81,32 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
     replica: &ReplicaState,
     protected_streams: Option<&ProtectedStreams>,
 ) -> Result<ReclaimedPartition> {
-    Box::pin(retry_reclaimed_proof(env, replica, Some(node_id), |head| {
+    Box::pin(retry_reclaimed_proof(env, replica, |head| {
         if let Some(streams) = protected_streams {
             verify_protected_restart(network, streams, head, node_id)?;
+            if head.owner == node_id && head.sealed_recovery_required {
+                return Ok(Some(ReclaimedStartupTarget::PendingSealedOwner(node_id)));
+            }
         }
-        Ok(true)
+        Ok(Some(ReclaimedStartupTarget::LocalNode(node_id)))
     }))
     .await?
     .context("missing reclaimed startup partition")
 }
 
-pub(crate) async fn retry_reclaimed_proof<E: SharedPrimaryStore>(
+pub(crate) async fn retry_reclaimed_proof<'a, E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
-    node_id: Option<&str>,
-    admit: impl Fn(&PartitionHead) -> Result<bool>,
+    admit: impl Fn(&PartitionHead) -> Result<Option<ReclaimedStartupTarget<'a>>>,
 ) -> Result<Option<ReclaimedPartition>> {
     let load = || load_reclaimed_head(env, replica.partition_id());
     let mut record = load().await.context("read reclaimed startup head")?;
     let mut remaining_retries = RECLAIMED_PROOF_ATTEMPTS - 1;
     loop {
-        if !admit(&record.0)? {
+        let Some(target) = admit(&record.0)? else {
             return Ok(None);
-        }
-        match install_reclaimed_proof(env, replica, node_id, record.clone()).await {
+        };
+        match install_reclaimed_proof(env, replica, target, record.clone()).await {
             Err(err) if is_proof_fence(&err) && remaining_retries > 0 => {
                 let current = load()
                     .await
@@ -139,12 +147,23 @@ fn is_proof_fence(err: &anyhow::Error) -> bool {
 async fn install_reclaimed_proof<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
-    node_id: Option<&str>,
+    target: ReclaimedStartupTarget<'_>,
     record: HeadRecord,
 ) -> Result<ReclaimedPartition> {
-    let proof = ReclaimedJournalStartup::prepare_at_head(env, replica, node_id, record)
-        .await?
-        .context("reclaimed journal changed during startup")?;
+    let node_id = match target {
+        ReclaimedStartupTarget::LocalNode(node_id) => Some(node_id),
+        ReclaimedStartupTarget::Replica | ReclaimedStartupTarget::PendingSealedOwner(_) => None,
+    };
+    let proof = match target {
+        ReclaimedStartupTarget::PendingSealedOwner(node_id) => {
+            ReclaimedJournalStartup::prepare_pending_sealed_owner_at_head(
+                env, replica, node_id, record,
+            )
+            .await?
+        }
+        _ => ReclaimedJournalStartup::prepare_at_head(env, replica, node_id, record).await?,
+    }
+    .context("reclaimed journal changed during startup")?;
     let anchor = proof.replay_anchor().clone();
     let installed = if node_id == Some(proof.head().owner.as_str()) {
         proof.install_for_owner(env, replica).await?
@@ -168,7 +187,9 @@ fn verify_protected_restart(
         return Ok(());
     }
     ensure!(
-        head.degraded && head.shared_a5_since_epoch.is_none() && !head.sealed_recovery_required,
+        head.degraded
+            && head.shared_a5_since_epoch.is_none()
+            && (!head.sealed_recovery_required || !network.stages_a5()),
         "protected archive startup requires a complete local journal prefix"
     );
     ensure!(

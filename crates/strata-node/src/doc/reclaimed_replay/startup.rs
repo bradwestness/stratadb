@@ -26,6 +26,12 @@ use crate::sst::{
 use super::{DocumentReplayContext, ReclaimedReplayError};
 
 mod owner;
+mod pending;
+
+enum StartupTarget<'a> {
+    ReplicaOrOwner(Option<&'a str>),
+    PendingSealedOwner(Epoch),
+}
 
 const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -39,6 +45,7 @@ pub struct ReclaimedJournalStartup {
     expiration: LogEntry,
     witness: LogEntry,
     legacy_archive_verified: bool,
+    max_promise: Epoch,
 }
 
 impl ReclaimedJournalStartup {
@@ -94,9 +101,15 @@ impl ReclaimedJournalStartup {
             return Ok(None);
         };
         let record = with_metadata_deadline(env, read_head(env, replica.partition_id())).await?;
-        Self::prepare_with_anchor(env, replica, node_id, record, anchor)
-            .await
-            .map(Some)
+        Self::prepare_with_anchor(
+            env,
+            replica,
+            StartupTarget::ReplicaOrOwner(node_id),
+            record,
+            anchor,
+        )
+        .await
+        .map(Some)
     }
 
     /// Verifies a reclaimed journal against a specific authoritative head observation.
@@ -107,11 +120,21 @@ impl ReclaimedJournalStartup {
         node_id: Option<&str>,
         record: (PartitionHead, VersionToken),
     ) -> Result<Option<Self>, DocError> {
+        Self::prepare_target_at_head(env, replica, StartupTarget::ReplicaOrOwner(node_id), record)
+            .await
+    }
+
+    async fn prepare_target_at_head<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        target: StartupTarget<'_>,
+        record: (PartitionHead, VersionToken),
+    ) -> Result<Option<Self>, DocError> {
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let Some(anchor) = replica.reclaimed_startup_anchor(log).await? else {
             return Ok(None);
         };
-        Self::prepare_with_anchor(env, replica, node_id, record, anchor)
+        Self::prepare_with_anchor(env, replica, target, record, anchor)
             .await
             .map(Some)
     }
@@ -119,7 +142,7 @@ impl ReclaimedJournalStartup {
     async fn prepare_with_anchor<E: SharedPrimaryStore>(
         env: &E,
         replica: &ReplicaState,
-        node_id: Option<&str>,
+        target: StartupTarget<'_>,
         (head, token): (PartitionHead, VersionToken),
         anchor: LogReplayAnchor,
     ) -> Result<Self, DocError> {
@@ -130,8 +153,20 @@ impl ReclaimedJournalStartup {
             .ok_or(ReclaimedReplayError::ExpiryProof(context.expiration_entry))?;
         context.verify_expiration_entry(&expiration)?;
         verify_cut_tables(env, &context).await?;
-        let (witness, legacy_archive_verified) =
-            startup_witness(env, replica, &head, &token, &context, &expiration, node_id).await?;
+        let (node_id, max_promise, sealed_witness) = match target {
+            StartupTarget::ReplicaOrOwner(node_id) => (node_id, head.epoch, None),
+            StartupTarget::PendingSealedOwner(successor) => (
+                None,
+                successor,
+                pending::checkpoint_witness(env, replica, &head, &token, &context).await?,
+            ),
+        };
+        let (witness, legacy_archive_verified) = match sealed_witness {
+            Some(witness) => (witness, false),
+            None => {
+                startup_witness(env, replica, &head, &token, &context, &expiration, node_id).await?
+            }
+        };
         Ok(Self {
             head,
             token,
@@ -139,6 +174,7 @@ impl ReclaimedJournalStartup {
             expiration,
             witness,
             legacy_archive_verified,
+            max_promise,
         })
     }
 
@@ -168,6 +204,7 @@ impl ReclaimedJournalStartup {
                     expiration: &self.expiration,
                     witness: &self.witness,
                     sealed_digest: self.sealed_recovery_anchor().map(|cut| cut.digest),
+                    max_promise: self.max_promise,
                 },
                 async {
                     confirm_head().await?;

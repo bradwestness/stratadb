@@ -1,7 +1,6 @@
 //! Degraded RF-1 segment recovery (`A5`, `A6`, `I1`).
 
 mod archive;
-mod readback;
 
 use std::time::Duration;
 
@@ -10,9 +9,9 @@ use strata_substrate::{
 };
 
 use crate::coord::{PartitionHead, load_owner_history_entry};
+use crate::object_io::ArchiveReadback;
 
 use self::archive::Archive;
-use self::readback::ArchiveReadback;
 use super::degraded::StoreCheck;
 use super::error::ReplError;
 use super::replica::ReplicaState;
