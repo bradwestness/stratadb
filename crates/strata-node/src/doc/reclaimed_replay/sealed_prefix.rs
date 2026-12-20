@@ -7,7 +7,7 @@ use strata_substrate::{
 };
 
 use crate::archive::TakeoverSnapshot;
-use crate::coord::{RetentionClass, head::SealedRecoveryAnchor};
+use crate::coord::{CoordError, RetentionClass, head::SealedRecoveryAnchor};
 use crate::doc::DocError;
 use crate::object_io::ArchiveReadback;
 use crate::repl::replica::ArchiveBarrierGuard;
@@ -18,8 +18,8 @@ use crate::repl::{
 
 use super::startup::owner::VerifiedServingFold;
 use super::{
-    DocumentReplayContext, ExpirationFold, HEADER_BYTES, ReclaimedReplayError, SEALED_DIGEST_BYTES,
-    scope_at_head, startup,
+    ArchivedJournalCut, DocumentReplayContext, ExpirationFold, HEADER_BYTES, ReclaimedReplayError,
+    SEALED_DIGEST_BYTES, scope_at_head, startup,
 };
 
 /// Provisional digest evidence bound to an observed head and journal incarnation.
@@ -34,6 +34,35 @@ pub struct SealedRecoveryCut {
 struct TrimWitness {
     point: LogPoint,
     expiration_fold: Option<ExpirationFold>,
+}
+
+impl JournalCutOwner {
+    /// Loads the exact replay context of a cut already pinned by this owner and boot.
+    /// The caller still verifies the archive and retained journal before reclaiming it.
+    pub async fn pinned_replay_for_cut(
+        &self,
+        env: &impl Env,
+        cut: LogPoint,
+    ) -> Result<Option<DocumentReplayContext>, DocError> {
+        let head = self.head();
+        let Some(reference) = head.archived_journal_cut() else {
+            return Ok(None);
+        };
+        let scope = scope_at_head(head)?;
+        let pinned = ArchivedJournalCut::load(env.primary_store(), &scope, reference)
+            .await
+            .map_err(CoordError::from)
+            .map_err(ReplError::from)?;
+        let (owner, boot, epoch) = pinned.owner();
+        if owner != head.owner || boot.get() != head.owner_node_epoch || epoch != head.epoch {
+            return Ok(None);
+        }
+        let context = pinned
+            .replay_context(&scope)
+            .map_err(CoordError::from)
+            .map_err(ReplError::from)?;
+        Ok((context.base == cut).then_some(context))
+    }
 }
 
 impl SealedRecoveryCut {
@@ -236,24 +265,13 @@ impl DocumentReplayContext {
         serving: VerifiedServingFold,
     ) -> Result<TrimWitness, DocError> {
         let missing = || ReclaimedReplayError::TrimExpirationBarrier(self.expiration_entry);
-        let barrier =
-            startup::activation_witness(env, &owner.replica, owner.head(), self.expiration_entry)
-                .await?;
-        let (entry, expiration_fold) = if let Some(barrier) = barrier {
-            (barrier, None)
+        let (entry, expiration_fold) = if let Some(fold) = self.expiration_fold {
+            (
+                startup::verify_pinned_fold(env, &owner.replica, owner.head(), self, fold).await?,
+                Some(fold),
+            )
         } else {
-            let applied = serving
-                .applied
-                .filter(|suffix| {
-                    suffix.entry.position >= self.expiration_entry.position
-                        && suffix.entry.epoch >= self.expiration_entry.epoch
-                })
-                .ok_or_else(missing)?;
-            let fold = ExpirationFold {
-                checkpoint: serving.checkpoint.ok_or_else(missing)?,
-                suffix_digest: applied.digest,
-            };
-            (applied.entry, Some(fold))
+            self.select_trim_witness(owner, env, serving).await?
         };
         if entry.position > owner.committed
             || log
@@ -272,6 +290,34 @@ impl DocumentReplayContext {
             },
             expiration_fold,
         })
+    }
+
+    async fn select_trim_witness(
+        &self,
+        owner: &JournalCutOwner,
+        env: &impl SharedPrimaryStore,
+        serving: VerifiedServingFold,
+    ) -> Result<(strata_substrate::LogEntry, Option<ExpirationFold>), DocError> {
+        let missing = || ReclaimedReplayError::TrimExpirationBarrier(self.expiration_entry);
+        let barrier =
+            startup::activation_witness(env, &owner.replica, owner.head(), self.expiration_entry)
+                .await?;
+        if let Some(barrier) = barrier {
+            Ok((barrier, None))
+        } else {
+            let applied = serving
+                .applied
+                .filter(|suffix| {
+                    suffix.entry.position >= self.expiration_entry.position
+                        && suffix.entry.epoch >= self.expiration_entry.epoch
+                })
+                .ok_or_else(missing)?;
+            let fold = ExpirationFold {
+                checkpoint: serving.checkpoint.ok_or_else(missing)?,
+                suffix_digest: applied.digest,
+            };
+            Ok((applied.entry, Some(fold)))
+        }
     }
 
     fn previous_cut(
@@ -321,6 +367,15 @@ impl DocumentReplayContext {
             (current.as_ref() == Some(&anchor)).then_some(digest)
         })
         .await??;
+        if self
+            .sealed_prefix_digest
+            .is_some_and(|pinned| pinned != digest)
+        {
+            return Err(ReclaimedReplayError::Invalid(
+                "pinned cut differs from the archived prefix",
+            )
+            .into());
+        }
         self.sealed_prefix_digest = Some(digest);
         self.expiration_fold = None;
         let barrier_guard = if let Some(witness) = witness {

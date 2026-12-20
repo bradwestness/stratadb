@@ -105,7 +105,7 @@ STRATA_CLI="$REPO_ROOT/target/debug/strata-cli"
 certify_s3() {
   echo "==> [s3-compatible] Starting VersityGW ($VERSITYGW_IMAGE) on 127.0.0.1:$S3_PORT"
   local data_dir="$WORK_DIR/versity-data"
-  mkdir -p "$data_dir/strata-test"
+  mkdir -p "$data_dir/strata-test" "$data_dir/strata-journal-reclaim"
 
   local vol_spec="$data_dir:/data"
   local run_args=()
@@ -129,7 +129,8 @@ certify_s3() {
 
   wait_http "VersityGW" "http://127.0.0.1:${S3_PORT}/"
 
-  local store_url="s3://strata-test?endpoint=http://127.0.0.1:${S3_PORT}&region=us-east-1&allow_http=true&redundancy=single-zone"
+  local store_query="endpoint=http://127.0.0.1:${S3_PORT}&region=us-east-1&allow_http=true&redundancy=single-zone"
+  local store_url="s3://strata-test?$store_query"
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
@@ -144,6 +145,12 @@ certify_s3() {
   STRATA_TEST_S3_URL="$store_url" \
   cargo test -p strata-cloud --features all-clouds --test emulator_live \
     s3_compatible_live_emulator_passes_full_64mib_os1_through_os11 -- --ignored --nocapture
+
+  AWS_ACCESS_KEY_ID=strata \
+  AWS_SECRET_ACCESS_KEY=stratapass \
+  STRATA_TEST_S3_URL="s3://strata-journal-reclaim?$store_query" \
+  cargo test -p strata-server --features s3-compatible --lib \
+    pinned_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 }
 
 certify_azure() {

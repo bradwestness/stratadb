@@ -1,4 +1,6 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use strata_substrate::{ObjectPath, memory::MemoryObjectStore};
 use tokio::sync::oneshot;
@@ -7,12 +9,14 @@ use tokio::sync::oneshot;
 pub(crate) enum Operation {
     Read,
     AdmittedWrite,
+    WriteReceipt,
 }
 
 #[derive(Default)]
 pub struct PausedMemoryStore {
     pub(super) inner: MemoryObjectStore,
     next: Mutex<Option<Pause>>,
+    read_delay_ms: AtomicU64,
 }
 
 struct Pause {
@@ -23,6 +27,17 @@ struct Pause {
 }
 
 impl PausedMemoryStore {
+    pub(crate) fn set_read_delay_ms(&self, delay: u64) {
+        self.read_delay_ms.store(delay, Ordering::Relaxed);
+    }
+
+    pub(super) async fn delay_read(&self) {
+        let delay = self.read_delay_ms.load(Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
     pub(crate) fn pause_next(
         &self,
         path: ObjectPath,

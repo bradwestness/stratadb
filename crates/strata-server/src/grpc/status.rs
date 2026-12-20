@@ -200,6 +200,9 @@ pub fn map_repl_error(err: &ReplError) -> Status {
         | ReplError::ReplayEntryMismatch(_)
         | ReplError::Log(_)
         | ReplError::A5Gap { .. }
+        | ReplError::DegradedListingCycle
+        | ReplError::DegradedListingLimit { .. }
+        | ReplError::DegradedListingPageSize
         | ReplError::Codec(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }

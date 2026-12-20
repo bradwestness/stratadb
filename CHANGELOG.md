@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Legacy journal reclamation can advance beyond 65,536 archived positions. Protected recovery lists legacy uploads once and checks each selected version against bounded historical windows and the retained suffix from a single body read. Trim enforces the protected suffix byte limit. Legacy listings reject cycling cursors, and filesystem restart advances through shallow pages with a deadline per page.
+- Reclaimed legacy A5 owners verify the saved journal prefix digest during startup and activation, rejecting archive replacements that preserve positions and epochs but change document bytes.
 - A canceled filesystem-primary journal reclaim leaves the legacy store lock available while the second lock file is still opening. Active journal rotation preserves corruption reports from retained sealed records.
 - Filesystem-primary reclaim serializes writes through aliased object directories and rejects cut admission at shutdown or the queue deadline. Live journal scans tolerate timestamp changes at the start of an append while the writer still verifies the durable file version.
 - Filesystem-primary journal reclaim releases unclaimed cut reservations on a deadline and cancels pending proof cleanup without waiting for journal I/O. Reclaim can rebuild exact checkpoints skipped by ordinary folds from the retained journal.
@@ -27,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restarting an interrupted sealed claim verifies the immutable retry-expiration fold required by its reclaimed journal even after `CURRENT` advances. Staged archive attachment and releasing a cut that removes the active barrier are mutually exclusive within an epoch.
 
 ### Added
+- Legacy degraded owners can opt in to shared journal reclamation on cloud primary stores. The owner pins the exact replay context in its partition head before local deletion and can reuse the pin after an interrupted attempt. Cloud pin publication and head refresh use a configurable deadline that allows time for their serial metadata requests.
 - Live legacy A5 owners can adopt the token of an exact durable journal cut pin, including after a retry observes an already published cut. Later watermark updates preserve the pin.
 - An exact legacy A5 head can pin a verified immutable journal cut record with a conditional update fenced by boot supersession. Head transitions preserve the pinned reference through later acknowledgements and takeover. The cut checksum also protects the owner-history checkpoint reference. Boot fencing verifies the cut registration checksum and rejects heads that have lost their required fence serial or checksum. Cut pins, boot fencing, and ordinary head updates preserve the final six revisions for takeover, activation, shared A5 cutover, recovery from one interrupted successor boot, and the successor’s first A5 acknowledgement.
 - Added immutable archive-backed journal cut records that bind the exact replay context and preceding cut reference to the observed partition owner and head revision.

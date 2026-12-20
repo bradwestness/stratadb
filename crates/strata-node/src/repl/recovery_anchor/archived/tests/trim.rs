@@ -3,13 +3,96 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogReplayBase, PutMode};
 
+use crate::doc::{CommittedMutation, DocLogRecord, DocRecordKind, MAX_DOCUMENT_BYTES};
 use crate::repl::recovery_anchor::{prepare_checkpoint, verify_archived_trim_prefix};
 use crate::repl::{
-    AppendRequest, DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_FENCED_RESTORE_ENTRIES,
+    AppendRequest, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC, MAX_FENCED_RESTORE_ENTRIES,
     VerifiedLiveCut, degraded_segment_path, encode_rpc,
 };
 
 use super::*;
+
+#[tokio::test]
+async fn trim_enforces_the_protected_suffix_byte_budget_after_the_restart_floor() {
+    let mut head = initial_head();
+    head.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(11));
+    let payload = large_batch_payload();
+    let entries = [barrier(1, 1), write(2, b"witness")]
+        .into_iter()
+        .chain((3..=11).map(|position| LogEntry {
+            position: LogPosition(position),
+            epoch: Epoch(1),
+            payload: payload.clone(),
+        }))
+        .collect();
+    let fixture = Fixture::with_history(head, entries).await;
+    let (log, local) = open_committed(&fixture.head, &fixture.entries).await;
+    let windows: Vec<_> = fixture
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            (
+                fixture.head.retention_class,
+                index as u64 + 1,
+                std::slice::from_ref(entry),
+            )
+        })
+        .collect();
+    fixture
+        .publish_windows(&fixture.head, 60_000, &windows)
+        .await;
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let verify = async |witness| {
+        verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            None,
+            fixture.older.point,
+            witness,
+            BTreeMap::new(),
+        )
+        .await
+    };
+    assert!(matches!(
+        verify(point(&fixture.entries[1])).await,
+        Err(FencedRestoreError::ReplayBudgetExceeded { .. })
+    ));
+    assert_eq!(
+        verify(point(&fixture.entries[2])).await.unwrap(),
+        fixture.older.digest
+    );
+}
+
+fn large_batch_payload() -> Bytes {
+    // Three documents make each record about 7.5 MiB on the replay wire.
+    let json = Bytes::from(format!(
+        "\"{}\"",
+        "x".repeat(MAX_DOCUMENT_BYTES - 128 * 1024 - 2)
+    ));
+    let record = DocLogRecord {
+        kind: DocRecordKind::Batch,
+        updated_at_micros: 42,
+        request_fingerprint: 0,
+        idempotency_key: None,
+        mutations: [b"a", b"b", b"c"]
+            .into_iter()
+            .map(|key| CommittedMutation::Put {
+                key: Bytes::from_static(key),
+                new_json: json.clone(),
+                previous: None,
+            })
+            .collect(),
+    };
+    LogRecord::Data {
+        payload: record.encode().unwrap(),
+    }
+    .encode()
+    .unwrap()
+}
 
 #[tokio::test]
 async fn protected_preparation_accepts_two_consecutive_live_trims() {
@@ -18,19 +101,24 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
         .await
         .unwrap();
     let witness = point(fixture.entries.last().unwrap());
-    let mut previous = None;
+    verify_successive_trims(&log, &local, &snapshot, witness, &fixture.entries[..2]).await;
+}
 
-    for (point, context) in [
-        (point(&fixture.entries[0]), Bytes::from_static(b"first cut")),
-        (
-            point(&fixture.entries[1]),
-            Bytes::from_static(b"successor cut"),
-        ),
-    ] {
+async fn verify_successive_trims(
+    log: &CutLog,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, MemoryObjectStore>,
+    witness: LogPoint,
+    cuts: &[LogEntry],
+) {
+    let mut previous = None;
+    for entry in cuts {
+        let point = point(entry);
+        let context = Bytes::copy_from_slice(&point.position.0.to_le_bytes());
         let digest = verify_archived_trim_prefix(
-            &log,
-            &local,
-            &snapshot,
+            log,
+            local,
+            snapshot,
             previous.as_ref(),
             point,
             witness,
@@ -41,7 +129,7 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
         let cut = SealedRecoveryAnchor { point, digest };
         local
             .stage_verified_live_cut(
-                &log,
+                log,
                 snapshot.head(),
                 &log.live_anchor(),
                 VerifiedLiveCut {
@@ -60,8 +148,9 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
         })
         .await;
 
-        let epoch = local.sync_promised_epoch(&log).await.unwrap();
-        let prepared = prepare_checkpoint(&log, &local, &snapshot, epoch)
+        assert_eq!(log.live_anchor().base.point, point);
+        let epoch = local.sync_promised_epoch(log).await.unwrap();
+        let prepared = prepare_checkpoint(log, local, snapshot, epoch)
             .await
             .unwrap();
         assert_eq!(prepared.anchor.unwrap().point, witness);
@@ -70,7 +159,7 @@ async fn protected_preparation_accepts_two_consecutive_live_trims() {
 }
 
 #[tokio::test]
-async fn archived_trim_rejects_legacy_overlap_above_the_takeover_entry_limit() {
+async fn successive_archived_trims_cross_the_retained_replay_entry_limit() {
     let limit = u64::try_from(MAX_FENCED_RESTORE_ENTRIES).unwrap();
     let (fixture, log, local) = published_history(limit + 1).await;
     for entries in fixture.entries[..=MAX_FENCED_RESTORE_ENTRIES].chunks(MAX_ENTRIES_PER_RPC) {
@@ -97,73 +186,14 @@ async fn archived_trim_rejects_legacy_overlap_above_the_takeover_entry_limit() {
         .await
         .unwrap();
     let witness = point(fixture.entries.last().unwrap());
-    let cut = |index| point(&fixture.entries[index]);
-    let boundary = cut(MAX_FENCED_RESTORE_ENTRIES - 1);
-    let digest = verify_archived_trim_prefix(
+    verify_successive_trims(
         &log,
         &local,
         &snapshot,
-        None,
-        boundary,
         witness,
-        BTreeMap::new(),
+        &fixture.entries[MAX_FENCED_RESTORE_ENTRIES - 1..=MAX_FENCED_RESTORE_ENTRIES],
     )
-    .await
-    .unwrap();
-    assert!(matches!(
-        verify_archived_trim_prefix(
-            &log,
-            &local,
-            &snapshot,
-            None,
-            cut(MAX_FENCED_RESTORE_ENTRIES),
-            witness,
-            BTreeMap::new(),
-        )
-        .await,
-        Err(FencedRestoreError::ReplayBudgetExceeded { .. })
-    ));
-    assert_eq!(log.live_anchor().base.point, LogPoint::default());
-    let previous = SealedRecoveryAnchor {
-        point: boundary,
-        digest,
-    };
-    let context = Bytes::from_static(b"cut at the overlap limit");
-    local
-        .stage_verified_live_cut(
-            &log,
-            snapshot.head(),
-            &log.live_anchor(),
-            VerifiedLiveCut {
-                cut: previous.clone(),
-                context: context.clone(),
-                witness,
-                attempt: None,
-            },
-            false,
-        )
-        .await
-        .unwrap();
-    log.trim(LogReplayBase {
-        point: boundary,
-        context: Some(context),
-    })
     .await;
-    local.sync_promised_epoch(&log).await.unwrap();
-    assert!(matches!(
-        verify_archived_trim_prefix(
-            &log,
-            &local,
-            &snapshot,
-            Some(&previous),
-            cut(MAX_FENCED_RESTORE_ENTRIES),
-            witness,
-            BTreeMap::new(),
-        )
-        .await,
-        Err(FencedRestoreError::ReplayBudgetExceeded { .. })
-    ));
-    assert_eq!(log.live_anchor().base.point, boundary);
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use strata_substrate::{
-    ByteRange, ChildObjectPage, ChildPrefixPage, Clock, Object, ObjectMeta, ObjectPath,
-    ObjectStore, PutMode, Redundancy, StoreError, Stored,
+    ByteRange, ChildObjectListing, ChildObjectPage, ChildObjectPageFuture, ChildPrefixPage, Clock,
+    Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored,
 };
 
 pub(crate) struct ArchiveReadback<'a, S, C> {
@@ -36,6 +36,17 @@ impl<'a, S, C: Clock> ArchiveReadback<'a, S, C> {
             }
             result = request => result,
         }
+    }
+}
+
+struct ReadbackListing<'a, 's, S, C> {
+    readback: &'a ArchiveReadback<'s, S, C>,
+    listing: Box<dyn ChildObjectListing + 'a>,
+}
+
+impl<S: ObjectStore, C: Clock> ChildObjectListing for ReadbackListing<'_, '_, S, C> {
+    fn next_page(&mut self) -> ChildObjectPageFuture<'_> {
+        Box::pin(self.readback.read(self.listing.next_page()))
     }
 }
 
@@ -75,6 +86,18 @@ impl<S: ObjectStore, C: Clock> ObjectStore for ArchiveReadback<'_, S, C> {
         prefix: &ObjectPath,
     ) -> Result<Vec<ObjectPath>, StoreError> {
         self.read(self.store.list_child_prefixes(prefix)).await
+    }
+
+    fn child_object_listing(
+        &self,
+        prefix: &ObjectPath,
+        limit: NonZeroUsize,
+        _: bool,
+    ) -> Box<dyn ChildObjectListing + '_> {
+        Box::new(ReadbackListing {
+            readback: self,
+            listing: self.store.child_object_listing(prefix, limit, true),
+        })
     }
 
     async fn list_child_prefixes_page(
@@ -184,15 +207,11 @@ mod tests {
         let clock = ManualClock::default();
         let readback = ArchiveReadback::new(&PagedStore, &clock, Duration::from_secs(2));
         let prefix = ObjectPath::parse("partitions/p0/degraded").unwrap();
-        let first = readback
-            .list_child_objects_page(&prefix, None, NonZeroUsize::MIN)
-            .await
-            .unwrap();
+        let mut listing = readback.child_object_listing(&prefix, NonZeroUsize::MIN, false);
+        let first = listing.next_page().await.unwrap();
         assert_eq!(first.paths, [prefix.child("first").unwrap()]);
-        let second = readback
-            .list_child_objects_page(&prefix, first.continuation.as_deref(), NonZeroUsize::MIN)
-            .await
-            .unwrap();
+        assert_eq!(first.continuation.as_deref(), Some("opaque cursor"));
+        let second = listing.next_page().await.unwrap();
         assert_eq!(second.paths, [prefix.child("second").unwrap()]);
         assert!(second.continuation.is_none());
     }

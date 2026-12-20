@@ -368,8 +368,10 @@ enum LegacyAction {
         after_reads: u64,
     },
     ReverseAfterFirstList(AtomicBool),
-    SingleEntryPages {
-        reverse: bool,
+    SingleEntryPages(paging::SingleEntryPages),
+    ScriptedPages {
+        tokens: &'static [&'static str],
+        requests: AtomicU64,
     },
 }
 
@@ -406,7 +408,10 @@ impl ObjectStore for LegacyStore<'_> {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let object = self.fixture.store.get(path, range).await?;
+        let mut object = self.fixture.store.get(path, range).await?;
+        if let LegacyAction::SingleEntryPages(pages) = &self.action {
+            pages.replace_on_reread(path, &mut object);
+        }
         if self.action.resets_on(path) {
             let fixture = self.fixture;
             fixture.log.reset(fixture.cut.point).await.unwrap();
@@ -446,18 +451,20 @@ impl ObjectStore for LegacyStore<'_> {
         continuation: Option<&str>,
         limit: NonZeroUsize,
     ) -> Result<ChildObjectPage, StoreError> {
-        if let LegacyAction::SingleEntryPages { reverse } = self.action
-            && prefix.as_str().ends_with("/degraded")
-        {
-            let mut uploads = self.fixture.store.list(Some(prefix), None).await?;
-            if reverse {
-                uploads.reverse();
+        if prefix.as_str().ends_with("/degraded") {
+            match &self.action {
+                LegacyAction::SingleEntryPages(pages) => {
+                    return pages.list(self.fixture, prefix, continuation).await;
+                }
+                LegacyAction::ScriptedPages { tokens, requests } => {
+                    let index = usize::try_from(requests.fetch_add(1, Ordering::Relaxed)).unwrap();
+                    return Ok(ChildObjectPage {
+                        paths: Vec::new(),
+                        continuation: tokens.get(index).map(ToString::to_string),
+                    });
+                }
+                _ => {}
             }
-            let index = continuation.map_or(0, |cursor| cursor.parse::<usize>().unwrap());
-            return Ok(ChildObjectPage {
-                paths: vec![uploads[index].path.clone()],
-                continuation: (index + 1 < uploads.len()).then(|| (index + 1).to_string()),
-            });
         }
         let mut page = self
             .fixture

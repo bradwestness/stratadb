@@ -1,8 +1,11 @@
-use crate::runtime::journal_reclaim::{reclaim_current_owner, reclaim_one};
+use crate::runtime::journal_reclaim::{ReclaimMode, reclaim_current_owner, reclaim_one};
 use strata_node::doc::ReplicaDocumentView;
 use strata_node::sst::manifest::ManifestStore;
 
 use super::*;
+
+#[path = "runtime_reclaim/cloud.rs"]
+mod cloud;
 
 #[tokio::test]
 async fn reclamation_rebuilds_the_exact_cut_skipped_by_an_ordinary_fold() {
@@ -248,6 +251,11 @@ async fn live_cut_survives_takeover_while_waiting_for_local_authority() {
 
 async fn copy_fixture_store(env: &ScopedJournalEnv, dir: &Path) -> FilesystemObjectStore {
     let destination = FilesystemObjectStore::open(dir.join("store")).unwrap();
+    copy_fixture_objects(env, &destination).await;
+    destination
+}
+
+async fn copy_fixture_objects(env: &ScopedJournalEnv, destination: &impl ObjectStore) {
     let source = env.primary_store();
     for meta in source.list(None, None).await.unwrap() {
         let object = source.get(&meta.path, None).await.unwrap();
@@ -256,7 +264,6 @@ async fn copy_fixture_store(env: &ScopedJournalEnv, dir: &Path) -> FilesystemObj
             .await
             .unwrap();
     }
-    destination
 }
 
 async fn wait_for_archive(ctx: &crate::grpc::ServerContext, position: LogPosition) {
@@ -271,18 +278,66 @@ async fn wait_for_archive(ctx: &crate::grpc::ServerContext, position: LogPositio
 
 #[tokio::test]
 async fn reclamation_waits_for_the_deferred_uploader_to_install_its_cursor() {
-    use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore, ServerEnv};
-    use crate::grpc::ServerContext;
-    use strata_host::{TonicPeerTransport, TonicTransportConfig};
+    use crate::env::ConfiguredObjectStore;
 
     let dir = tempfile::tempdir().unwrap();
     let (env, documents, _, cut, _) = legacy_cut(dir.path()).await;
     publish_fold(&documents, &env).await;
     let primary = copy_fixture_store(&env, dir.path()).await;
     let log = &env.env.log;
+    let ctx = reclaim_context(
+        ConfiguredObjectStore::Filesystem(primary.clone()),
+        log,
+        &documents,
+    )
+    .await;
+    let mut shutdown = ctx.subscribe_shutdown();
+    let mode = ReclaimMode::Filesystem(primary);
+    assert_eq!(
+        reclaim_current_owner(&ctx, log, &mode, None, &mut shutdown)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(live_anchor(log).base.point, LogPoint::default());
+
+    let worker = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::archive_runtime::run(&ctx).await })
+    };
+    wait_for_archive(&ctx, cut.position).await;
+    assert!(
+        reclaim_current_owner(&ctx, log, &mode, None, &mut shutdown)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(live_anchor(log).base.point, cut);
+    let owner = ctx.owner_store().await.unwrap();
+    let later = owner
+        .lock()
+        .await
+        .put(ctx.env.as_ref(), put_request("after-deferred-resume"))
+        .await
+        .unwrap()
+        .version
+        .position;
+    wait_for_archive(&ctx, later).await;
+    ctx.trigger_shutdown();
+    worker.await.unwrap().unwrap();
+}
+
+async fn reclaim_context(
+    primary: crate::env::ConfiguredObjectStore,
+    log: &PartitionJournal,
+    documents: &PartitionDocumentStore,
+) -> Arc<crate::grpc::ServerContext> {
+    use crate::env::{ConfiguredLogDevice, ServerEnv};
+    use strata_host::{TonicPeerTransport, TonicTransportConfig};
+
     let replica = Arc::clone(documents.owner().local_replica());
     let mut server = ServerEnv::new(
-        ConfiguredObjectStore::Filesystem(primary.clone()),
+        primary,
         Some(ConfiguredLogDevice::Shared(log.clone())),
         TonicPeerTransport::new(TonicTransportConfig::default()),
     )
@@ -303,7 +358,15 @@ async fn reclamation_waits_for_the_deferred_uploader_to_install_its_cursor() {
     )
     .await
     .unwrap();
-    let ctx = Arc::new(ServerContext::new(
+    install_reclaim_context(server, documents).await
+}
+
+async fn install_reclaim_context(
+    server: crate::env::ServerEnv,
+    documents: PartitionDocumentStore,
+) -> Arc<crate::grpc::ServerContext> {
+    let replica = Arc::clone(documents.owner().local_replica());
+    let ctx = Arc::new(crate::grpc::ServerContext::new(
         OWNER.into(),
         "zone-a".into(),
         "http://127.0.0.1:9000".into(),
@@ -315,37 +378,5 @@ async fn reclamation_waits_for_the_deferred_uploader_to_install_its_cursor() {
     ));
     ctx.set_owner_store(documents).await;
     ctx.set_ready(true);
-    let mut shutdown = ctx.subscribe_shutdown();
-    assert_eq!(
-        reclaim_current_owner(&ctx, log, &primary, None, &mut shutdown)
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(live_anchor(log).base.point, LogPoint::default());
-
-    let worker = {
-        let ctx = Arc::clone(&ctx);
-        tokio::spawn(async move { crate::archive_runtime::run(&ctx).await })
-    };
-    wait_for_archive(&ctx, cut.position).await;
-    assert!(
-        reclaim_current_owner(&ctx, log, &primary, None, &mut shutdown)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(live_anchor(log).base.point, cut);
-    let owner = ctx.owner_store().await.unwrap();
-    let later = owner
-        .lock()
-        .await
-        .put(ctx.env.as_ref(), put_request("after-deferred-resume"))
-        .await
-        .unwrap()
-        .version
-        .position;
-    wait_for_archive(&ctx, later).await;
-    ctx.trigger_shutdown();
-    worker.await.unwrap().unwrap();
+    ctx
 }

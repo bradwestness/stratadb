@@ -12,6 +12,42 @@ use crate::sst::manifest::ManifestScope;
 use super::{JournalCutOwner, PartitionOwner, ReplError, StoreCheck, verify_authority_in};
 
 impl PartitionOwner {
+    /// Refreshes a cut pin that reached storage before the live owner installed its token.
+    /// A newer pin must extend the locally observed pin in the same owner epoch and boot.
+    pub async fn refresh_live_journal_cut_head(
+        &mut self,
+        env: &impl Env,
+    ) -> Result<bool, ReplError> {
+        let captured = self.capture_live_journal_cut_owner();
+        let Some((head, token)) = self.read_journal_cut_head(env, &captured).await? else {
+            return Ok(false);
+        };
+        if head == self.head && token == self.head_token {
+            return Ok(true);
+        }
+        let previous = self.head.archived_journal_cut();
+        if head.archived_journal_cut() != previous {
+            let Some(reference) = head.archived_journal_cut() else {
+                return Ok(false);
+            };
+            let scope = crate::coord::cut_scope(&head)?;
+            let pinned = ArchivedJournalCut::load(env.primary_store(), &scope, reference)
+                .await
+                .map_err(CoordError::from)?;
+            let (owner, boot, epoch) = pinned.owner();
+            if owner != head.owner
+                || boot.get() != head.owner_node_epoch
+                || epoch != head.epoch
+                || pinned.previous() != previous
+            {
+                return Ok(false);
+            }
+        }
+        self.verify_owner_boot(env, head.owner_node_epoch).await?;
+        self.set_head(head, token);
+        Ok(true)
+    }
+
     /// Publishes a verified replay context and pins it to this owner's head.
     /// A retry can reuse an already pinned identical context. The owner adopts
     /// the durable head token before returning success, so later writes retain the pin.

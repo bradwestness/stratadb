@@ -163,7 +163,7 @@ fn require_legacy_cut_head(
     })
 }
 
-fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {
+pub(crate) fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {
     let generation = NonZeroU64::new(head.generation)
         .ok_or_else(|| CoordError::Codec("head generation must be positive".into()))?;
     ManifestScope::new(generation, &head.partition_id)

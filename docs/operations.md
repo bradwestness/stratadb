@@ -29,6 +29,12 @@ The shared adapter binds the configured partition name to its numeric journal sl
 
 Keep `bases.bin` and the `trimmed` marker together when restoring a reclaimed journal. With a filesystem primary store, a full-profile server serving as a legacy degraded owner checks the oldest sealed segment after confirmed segment rolls and every 10 seconds and drains eligible backlogs in batches. Before reclaiming a segment, the server verifies the exact published fold, archived prefix, and a retained committed mutation beyond the five-minute retry window. The live uploader must also have resumed and archived through the cut. The filesystem store serializes cut publication with head, fence, and boot updates. Reclaimed startup verifies the persisted cut against those durable records before serving traffic. Keep the referenced manifests, SSTs, and archive objects available for recovery.
 
+For a cloud primary store, set `cloud_journal_reclaim = "enabled"` under `[network]` on legacy degraded owners using a shared journal. Upgrade eligible nodes and head readers before enabling it so they understand archived cut references, checked boot fencing, and journal recovery. Before local deletion, the server pins the immutable replay context in the partition head. Keep those cut records and the manifests, SSTs, and archive objects they reference available for recovery. The worker uses the same segment-roll and periodic schedule as filesystem reclamation.
+
+Set `cloud_journal_reclaim_authority_timeout_secs` under `[network]` to tune the time allowed for each cloud pin or durable head refresh. The default is 15 seconds. Pins and head refreshes hold the local owner mutex while reading cloud metadata. Slow storage requests during those checks can delay foreground requests. Local authority acquisition and journal writer admission have their own deadlines.
+
+Legacy archive verification bounds each listing traversal to 65,536 pages and 262,144 object paths. Protected takeover checks historical overlaps in bounded position windows and separately accounts for the retained suffix and physical archive reads.
+
 Filesystem store handles lock `.store-objects@lock` in the resolved object directory and retain `.store.lock` in the store root for rolling upgrades. Keep both files in place while the store is open. During a mixed-version rollout, use a single resolved store root for each object directory until all writers support the object-directory lock.
 
 ## 2. Graduated Backpressure

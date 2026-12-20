@@ -1,3 +1,7 @@
+use strata_substrate::LogEntry;
+
+use crate::repl::estimated_entry_wire_bytes;
+
 use super::FencedRestoreError;
 
 pub(crate) const MAX_FENCED_RESTORE_ENTRIES: usize = 65_536;
@@ -61,16 +65,19 @@ impl CanonicalReadBudget {
     }
 }
 
-/// Bounds payloads and index entries retained by the replica and journal
-/// across all streams. The wire estimate includes payload expansion and
-/// per-entry overhead. Existing entries at or before the anchor are excluded.
+/// Bounds retained replay data. Suffix replay charges estimated wire bytes,
+/// while historical overlap charges only its fixed-size index entries.
 #[derive(Default)]
-pub(super) struct ReplayBudget {
+pub(crate) struct ReplayBudget {
     entries: usize,
     estimated_bytes: usize,
 }
 
 impl ReplayBudget {
+    pub(crate) fn add_entry(&mut self, entry: &LogEntry) -> Result<(), FencedRestoreError> {
+        self.add(estimated_entry_wire_bytes(entry))
+    }
+
     pub(super) fn add(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
         if self.entries == MAX_FENCED_RESTORE_ENTRIES {
             return Err(Self::exceeded());
@@ -80,7 +87,7 @@ impl ReplayBudget {
         Ok(())
     }
 
-    pub(super) fn grow(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
+    fn grow(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
         let estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         if estimated_bytes > MAX_ESTIMATED_BYTES {
             return Err(Self::exceeded());

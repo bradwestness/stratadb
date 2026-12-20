@@ -27,14 +27,14 @@ mod replica_readiness;
 mod writer;
 
 pub(super) use degraded_coverage::verify_activation_uploads;
-pub(crate) use degraded_coverage::verify_trim_upload_budget;
+pub(crate) use degraded_coverage::verify_trim_uploads;
 pub(super) use planned::uses_planned_sources;
 pub(crate) use replay_budget::{
-    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
+    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
 };
 
 use degraded_coverage::{UploadCheck, verify_replay_uploads};
-use replay_budget::{CanonicalReadBudget, ReplayBudget};
+use replay_budget::CanonicalReadBudget;
 use replica_readiness::verify_claim_anchor;
 use writer::RestoreWriter;
 
@@ -166,6 +166,12 @@ impl From<CoordError> for FencedRestoreError {
             CoordError::SealedPlanHeadChanged => FencedReplayError::HeadChanged.into(),
             other => ReplError::from(other).into(),
         }
+    }
+}
+
+impl From<crate::archive::SealedPlanError> for FencedRestoreError {
+    fn from(error: crate::archive::SealedPlanError) -> Self {
+        Self::TrimPreparation(error.into())
     }
 }
 

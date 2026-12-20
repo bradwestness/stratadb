@@ -3,14 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use strata_substrate::{
-    Epoch, LogEntry, LogPosition, ObjectMeta, ObjectPath, ObjectStore, VersionToken,
-};
+use strata_substrate::{Epoch, LogEntry, LogPosition, ObjectPath, ObjectStore, VersionToken};
 
 use crate::coord::PartitionHead;
 
 use super::super::degraded::{
-    DegradedHistory, StoreCheck, parse_degraded_segment_path, validate_degraded_segment,
+    DegradedHistory, DegradedListing, StoreCheck, parse_degraded_segment_path,
+    validate_degraded_segment,
 };
 use super::super::error::ReplError;
 use super::super::rpc::{DegradedSegment, LogRecord, MAX_REPL_RPC_BYTES, decode_rpc};
@@ -30,6 +29,45 @@ struct Segment {
 }
 
 impl Segment {
+    async fn select(
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+        history: &mut DegradedHistory,
+        prefix: &str,
+        path: ObjectPath,
+        through: LogPosition,
+    ) -> Result<Option<Self>, ReplError> {
+        let (epoch, start, end) = parse_degraded_segment_path(prefix, &path)?;
+        // Even uploads beyond the cut can reveal a successor.
+        if epoch > head.epoch {
+            return Err(ReplError::Fenced {
+                promised_epoch: epoch,
+            });
+        }
+        if start > through {
+            return Ok(None);
+        }
+        let limit = history.upload_limit(store, head, epoch).await?;
+        let retained = limit.retained_end(end.min(through));
+        Ok(retained
+            .or_else(|| limit.copied_end(head, end.min(through)))
+            .filter(|&limit| limit >= start)
+            .map(|retained_end| Self {
+                path,
+                read_token: None,
+                epoch,
+                start,
+                end,
+                retained_end,
+                // An activation also publishes preceding entries copied
+                // into its upload, before the barrier for that epoch.
+                published_end: retained
+                    .zip(limit.committed_range())
+                    .map(|(end, committed)| end.min(*committed.end())),
+                copied_only: retained.is_none(),
+            }))
+    }
+
     async fn read<S: ObjectStore>(
         &self,
         store: &S,
@@ -97,48 +135,13 @@ impl Archive {
     pub(super) async fn load<S: ObjectStore>(
         store: &S,
         head: &PartitionHead,
-        prefix: &str,
-        listed: Vec<ObjectMeta>,
         check: StoreCheck,
         through: LogPosition,
     ) -> Result<Self, ReplError> {
-        let mut segments = Vec::new();
         let mut history = DegradedHistory::default();
-        for object in listed {
-            let (epoch, start, end) = parse_degraded_segment_path(prefix, &object.path)?;
-            if epoch > head.epoch {
-                return Err(ReplError::Fenced {
-                    promised_epoch: epoch,
-                });
-            }
-            if start > through {
-                continue;
-            }
-            let limit = history.upload_limit(store, head, epoch).await?;
-            let retained = limit.retained_end(end.min(through));
-            let Some(retained_end) = retained
-                .or_else(|| limit.copied_end(head, end.min(through)))
-                .filter(|&limit| limit >= start)
-            else {
-                continue;
-            };
-            segments.push(Segment {
-                path: object.path,
-                read_token: None,
-                epoch,
-                start,
-                end,
-                retained_end,
-                // An activation also publishes any preceding entries copied
-                // into its upload. The barrier is only a lower bound for
-                // entries written in that epoch, not for the upload itself.
-                published_end: retained
-                    .zip(limit.committed_range())
-                    .map(|(end, committed)| end.min(*committed.end())),
-                copied_only: retained.is_none(),
-            });
-        }
+        let mut segments = discover(store, head, &mut history, check, through).await?;
         segments.sort_by_key(|s| (s.copied_only, s.epoch, s.start, s.end));
+        segments.dedup_by(|a, b| a.path == b.path);
         let mut archive = Self {
             segments,
             check,
@@ -416,4 +419,29 @@ impl Archive {
         entries.retain(|entry| entry.position >= start && entry.position <= span.end);
         Ok((seg.epoch, entries))
     }
+}
+
+async fn discover(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+    history: &mut DegradedHistory,
+    check: StoreCheck,
+    through: LogPosition,
+) -> Result<Vec<Segment>, ReplError> {
+    let mut listing = DegradedListing::new(store, &head.partition_id)?;
+    let mut segments = Vec::new();
+    while let Some(paths) = listing
+        .next(|err| check.store_error(err, LogPosition(0), "degraded segment list failed"))
+        .await?
+    {
+        for path in paths {
+            if let Some(segment) =
+                Segment::select(store, head, history, &listing.prefix_slash, path, through).await?
+            {
+                segments.push(segment);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(segments)
 }

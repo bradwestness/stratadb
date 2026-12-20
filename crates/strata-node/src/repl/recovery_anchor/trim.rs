@@ -10,7 +10,7 @@ use crate::archive::{
 };
 use crate::coord::RetentionClass;
 use crate::coord::head::SealedRecoveryAnchor;
-use crate::repl::fenced_restore::verify_trim_upload_budget;
+use crate::repl::fenced_restore::verify_trim_uploads;
 use crate::repl::{FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, ReplicaState};
 
 use super::{archived, hash_entry, scoped_digest, selection::reserved_reclaimed_reads};
@@ -56,7 +56,9 @@ pub(crate) async fn verify_archived_trim_prefix(
         historical_classes,
     )
     .await?;
-    verify_trim_upload_budget(snapshot, through.position).await?;
+    // Protected recovery compares historical uploads in bounded windows. The
+    // removed prefix no longer competes with the retained replay entry limit.
+    verify_trim_uploads(snapshot, through.position).await?;
     Ok(cut.digest)
 }
 

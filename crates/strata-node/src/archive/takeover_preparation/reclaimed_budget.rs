@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::archive::checkpoint_recovery::starts_checkpoint_scan;
 use crate::archive::recovery_plan::Range;
@@ -11,7 +11,9 @@ use crate::archive::{
     ReplayError, ReplayStep, ReplayStreamDiscovery, SegmentFence, TakeoverSnapshot,
 };
 use crate::coord::RetentionClass;
-use crate::repl::{MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES};
+use crate::repl::{
+    FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
+};
 
 use super::{
     ArchiveTakeoverPreparation, RetentionSelection, SealedPlanError, TakeoverPreparationError,
@@ -32,7 +34,7 @@ pub(crate) async fn verify_trim_replay_budget(
     scan_reads: u64,
     reserved: u64,
     historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-) -> Result<(), TakeoverPreparationError> {
+) -> Result<(), FencedRestoreError> {
     let mut scan = SlotWalk {
         budget: ReclaimedBudget { cut, scan_reads },
         remaining: MAX_PLANNED_RESTORE_SLOTS - slot_budget(0, reserved)?,
@@ -42,14 +44,19 @@ pub(crate) async fn verify_trim_replay_budget(
     if !snapshot.head().degraded {
         return Ok(());
     }
-    let mut discovery = ReplayStreamDiscovery::new(snapshot, anchor).await?;
+    let mut discovery = ReplayStreamDiscovery::new(snapshot, anchor)
+        .await
+        .map_err(TakeoverPreparationError::from)?;
     let mut classes = RetentionSelection {
         explicit: historical_classes,
         hints: BTreeMap::new(),
         selected: BTreeMap::new(),
     };
     loop {
-        let step = discovery.next().await?;
+        let step = discovery
+            .next()
+            .await
+            .map_err(TakeoverPreparationError::from)?;
         if matches!(step, ReplayDiscoveryStep::Complete) {
             break;
         }
@@ -59,13 +66,32 @@ pub(crate) async fn verify_trim_replay_budget(
     let requirements = discovery
         .required_uploads()
         .ok_or(TakeoverPreparationError::Incomplete)?;
+    let mut retained = TrimSuffix::default();
     for (range, requirement) in discovery.planner().ranges().iter().rev().zip(requirements) {
         for class in classes.select(&requirement, false)? {
             // A gap consumes the same slot as the terminal seal that would occupy it.
-            scan.inspect(snapshot, anchor, range, class).await?;
+            scan.inspect(snapshot, anchor, range, class, |entry| {
+                retained.charge(anchor, entry)
+            })
+            .await?;
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct TrimSuffix {
+    positions: BTreeSet<LogPosition>,
+    budget: ReplayBudget,
+}
+
+impl TrimSuffix {
+    fn charge(&mut self, anchor: LogPoint, entry: &LogEntry) -> Result<(), FencedRestoreError> {
+        if entry.position > anchor.position && self.positions.insert(entry.position) {
+            self.budget.add_entry(entry)?;
+        }
+        Ok(())
+    }
 }
 
 impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
@@ -100,7 +126,9 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
                 // Selection already reserved a first slot for this logical range.
                 scan.remaining += PLANNED_RESTORE_PASSES;
                 let fence = match scan
-                    .inspect(self.snapshot, self.anchor, range, class)
+                    .inspect(self.snapshot, self.anchor, range, class, |_| {
+                        Ok::<(), SealedPlanError>(())
+                    })
                     .await?
                 {
                     Terminal::Sealed(fence) => fence,
@@ -141,13 +169,14 @@ enum Terminal {
 }
 
 impl SlotWalk {
-    async fn inspect(
+    async fn inspect<E: From<SealedPlanError>>(
         &mut self,
         snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         anchor: LogPoint,
         range: &Range,
         class: RetentionClass,
-    ) -> Result<Terminal, SealedPlanError> {
+        mut visit: impl FnMut(&LogEntry) -> Result<(), E>,
+    ) -> Result<Terminal, E> {
         let archive = ArchiveReader::open_pinned(
             snapshot.store(),
             snapshot.head(),
@@ -155,9 +184,9 @@ impl SlotWalk {
             &range.incarnation.node_id,
             range.incarnation.node_epoch,
         )
-        .map_err(FencedReplayError::from)?;
+        .map_err(|error| SealedPlanError::from(FencedReplayError::from(error)))?;
         let mut replay = CatalogReplay::new(archive, anchor, u64::MAX, range.through)
-            .map_err(FencedReplayError::from)?;
+            .map_err(|error| SealedPlanError::from(FencedReplayError::from(error)))?;
         loop {
             let allowance = self.remaining / PLANNED_RESTORE_PASSES;
             let mut remaining = allowance;
@@ -166,10 +195,15 @@ impl SlotWalk {
                 .await;
             self.remaining -= (allowance - remaining) * PLANNED_RESTORE_PASSES;
             match result.map_err(|err| slot_error(err, self.remaining))? {
-                ReplayStep::Entry(entry) => self.charge_overlap(entry.position)?,
+                ReplayStep::Entry(entry) => {
+                    self.charge_overlap(entry.position)?;
+                    visit(&entry)?;
+                }
                 ReplayStep::Gap { sequence } => return Ok(Terminal::Gap(sequence)),
                 ReplayStep::Fenced(fence) => return Ok(Terminal::Sealed(fence)),
-                ReplayStep::CatalogEnd => return Err(FencedReplayError::Unsealed.into()),
+                ReplayStep::CatalogEnd => {
+                    return Err(SealedPlanError::from(FencedReplayError::Unsealed).into());
+                }
                 ReplayStep::SegmentEnd { .. } | ReplayStep::HistoryPending { .. } => {
                     tokio::task::yield_now().await;
                 }

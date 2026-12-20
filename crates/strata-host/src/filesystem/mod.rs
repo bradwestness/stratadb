@@ -26,8 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use strata_substrate::{
-    ByteRange, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode,
-    Redundancy, StoreError, Stored, UnguardedPut, VersionToken, WallTime,
+    ByteRange, ChildObjectListing, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore,
+    PutAdmission, PutMode, Redundancy, StoreError, Stored, UnguardedPut, VersionToken, WallTime,
 };
 use uuid::Uuid;
 
@@ -419,6 +419,28 @@ impl ObjectStore for FilesystemObjectStore {
     ) -> Result<ChildObjectPage, StoreError> {
         self.child_object_page(ReadMode::Readback, prefix, continuation, limit)
             .await
+    }
+
+    fn child_object_listing(
+        &self,
+        prefix: &ObjectPath,
+        limit: NonZeroUsize,
+        for_readback: bool,
+    ) -> Box<dyn ChildObjectListing + '_> {
+        let mode = if for_readback {
+            ReadMode::Readback
+        } else {
+            self.read_mode
+        };
+        Box::new(listing::DirectoryListing {
+            prefix: prefix.clone(),
+            limit,
+            mode,
+            cursor: Some(listing::DirectoryCursor::Start(
+                self.inner.objects_root.join(prefix.as_str()),
+            )),
+            page: 0,
+        })
     }
 
     async fn list_child_prefixes(
