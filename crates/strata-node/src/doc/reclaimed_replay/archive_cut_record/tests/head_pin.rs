@@ -8,6 +8,7 @@ use crate::coord::{
 
 use super::*;
 
+mod quorum;
 mod races;
 mod staged;
 

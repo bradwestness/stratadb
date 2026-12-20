@@ -29,6 +29,7 @@ pub use head::{
 };
 pub(crate) use head_retirement::reserve_stream_fence;
 pub use head_store::load_head_for_readback;
+pub(crate) use journal_cut::pin_verified_quorum_journal_cut;
 pub(crate) use journal_cut::pin_verified_staged_journal_cut;
 pub use journal_cut::{ArchivedJournalCutBoundary, pin_archived_journal_cut};
 pub(crate) use journal_cut::{cut_scope, fence_cut_pin, load_unreserved_cut_head};

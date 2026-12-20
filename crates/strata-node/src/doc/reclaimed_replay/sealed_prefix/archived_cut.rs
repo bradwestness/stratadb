@@ -125,12 +125,17 @@ impl DocumentReplayContext {
     /// The publisher must hold the exact owner authority and object versions through the local cut.
     pub async fn capture_quorum_archived_cut<E: SharedPrimaryStore>(
         self,
-        owner: &JournalCutOwner,
+        owner: &mut JournalCutOwner,
         env: &E,
     ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_cut_with_policy(&mut owner.clone(), env, ArchivedCutPolicy::Quorum)
-            .await
-            .map(|(cut, _)| cut)
+        let mut candidate = owner.clone();
+        candidate.allow_acknowledgement_advance = false;
+        let (cut, _) = self
+            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Quorum)
+            .await?;
+        candidate.bind_verified_pin(&cut.context, &cut.journal_anchor);
+        *owner = candidate;
+        Ok(cut)
     }
 
     /// Verifies a shared A5 journal cut that retains the current activation barrier.
@@ -175,7 +180,7 @@ impl DocumentReplayContext {
                 ArchivedCutPolicy::Staged(retention),
             )
             .await?;
-        candidate.bind_verified_staged_pin(&cut.context, &cut.journal_anchor);
+        candidate.bind_verified_pin(&cut.context, &cut.journal_anchor);
         *owner = candidate;
         Ok(cut)
     }

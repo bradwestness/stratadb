@@ -12,6 +12,7 @@ use crate::coord::{
     load_unreserved_cut_head,
 };
 use crate::doc::{ArchivedJournalCut, DocumentReplayContext, JournalUploadQueue};
+use crate::sst::manifest::boot_fence;
 
 use super::super::degraded::{StoreCheck, verify_authority_in};
 use super::{PartitionOwner, ReplError, ReplicaState};
@@ -29,11 +30,11 @@ pub struct JournalCutOwner {
     pub(crate) allow_acknowledgement_advance: bool,
     pub(in crate::repl) staged_archive: Option<Weak<Mutex<JournalUploadQueue>>>,
     pub(in crate::repl) attempt: Option<Arc<AtomicBool>>,
-    pub(in crate::repl) verified_staged_pin: Option<VerifiedStagedPin>,
+    pub(in crate::repl) verified_pin: Option<VerifiedJournalCutPin>,
 }
 
 #[derive(Clone)]
-pub(in crate::repl) struct VerifiedStagedPin {
+pub(in crate::repl) struct VerifiedJournalCutPin {
     replay: DocumentReplayContext,
     anchor: LogReplayAnchor,
 }
@@ -54,7 +55,7 @@ impl PartitionOwner {
                 .as_ref()
                 .map(|archive| Arc::downgrade(archive.queue_handle())),
             attempt: None,
-            verified_staged_pin: None,
+            verified_pin: None,
         }
     }
     /// Captures a live cut while allowing later legacy A5 acknowledgements.
@@ -70,12 +71,12 @@ impl PartitionOwner {
 }
 
 impl JournalCutOwner {
-    pub(crate) fn bind_verified_staged_pin(
+    pub(crate) fn bind_verified_pin(
         &mut self,
         replay: &DocumentReplayContext,
         anchor: &LogReplayAnchor,
     ) {
-        self.verified_staged_pin = Some(VerifiedStagedPin {
+        self.verified_pin = Some(VerifiedJournalCutPin {
             replay: replay.clone(),
             anchor: anchor.clone(),
         });
@@ -139,6 +140,9 @@ impl JournalCutOwner {
             .await
             .map_err(CoordError::from)?;
         require_current_boot(store, &head.owner, boot).await?;
+        // A retry may have adopted the rewritten token while the old heartbeat
+        // was still visible. The registry closes admission before the rewrite.
+        boot_fence::require_cut_pin_admission(store, &head.owner, boot).await?;
         // Takeover writes the successor head before publishing its A6 marker.
         // Read the physical record so a pending retirement also revokes admission.
         let (current, token) = load_unreserved_cut_head(store, &head.partition_id).await?;

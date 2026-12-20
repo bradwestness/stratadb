@@ -18,10 +18,8 @@ pub(in crate::runtime) fn reclaim_boundary(
     }
     let boundary = head.local_journal_cut_boundary()?;
     if !head.degraded {
-        return (matches!(
-            ReclaimMode::for_context(ctx),
-            Some(ReclaimMode::Filesystem(_))
-        ) && ctx.staged_a5.is_none()
+        return (ReclaimMode::for_context(ctx).is_some()
+            && ctx.staged_a5.is_none()
             && ctx.bootstrap_archive.is_none())
         .then_some(boundary);
     }
