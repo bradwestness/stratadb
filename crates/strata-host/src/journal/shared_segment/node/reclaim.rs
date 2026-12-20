@@ -87,13 +87,7 @@ impl NodeJournal {
         let plan = &prepared.plan;
         let sequence = plan.bases.sealed_through();
         validate_trim_promises(&self.journal, &self.promises, &plan.bases, check)?;
-        let directory = self.journal.path();
-        // The writer accepts the scan only while its oldest and active
-        // sequences still match, so this is exactly the scanned sealed range.
-        for sealed in &self.sealed {
-            check()?;
-            sealed.verify_path(directory)?;
-        }
+        self.verify_trim_segments(check)?;
         let active = self.current()?;
         active.segment.confirmed_version()?;
         let suffix_through = active.sequence;
@@ -114,6 +108,20 @@ impl NodeJournal {
         self.sealed.pop_front();
         self.active = active;
         Ok(sequence)
+    }
+
+    pub(in crate::journal::shared_segment) fn verify_trim_segments(
+        &self,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        self.journal.verify_path()?;
+        // Writer-ordered maintenance only calls this after its snapshot rechecks the
+        // boundary. The current sealed range is exactly the scanned range.
+        for sealed in &self.sealed {
+            check()?;
+            sealed.verify_path(self.journal.path())?;
+        }
+        Ok(())
     }
 }
 

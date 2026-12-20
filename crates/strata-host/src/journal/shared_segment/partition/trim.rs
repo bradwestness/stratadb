@@ -25,6 +25,33 @@ type ScanCheck<'a> = dyn Fn() -> Result<(), LogError> + 'a;
 
 const DEFAULT_MAX_RETAINED_SEGMENTS: usize = 1024;
 
+/// Where a fold can stop to prepare for reclamation of the oldest sealed segment.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OldestFoldTargets {
+    /// The writer had no sealed segment when it took the snapshot.
+    NoSealedSegment,
+    /// The applied points did not cover the boundary, or the snapshot became stale.
+    Pending,
+    /// Exact sealed replay points, including any bases carried from earlier cuts.
+    Ready(JournalBases),
+}
+
+#[derive(Debug)]
+enum ScanOutcome<T> {
+    NoSealedSegment,
+    Changed,
+    Current(Option<T>),
+}
+
+impl<T> ScanOutcome<T> {
+    fn current(self) -> Option<T> {
+        match self {
+            Self::Current(result) => result,
+            Self::NoSealedSegment | Self::Changed => None,
+        }
+    }
+}
+
 /// Plans and commits oldest-first trim through the running node journal writer.
 #[derive(Clone)]
 pub struct JournalTrimmer {
@@ -67,6 +94,30 @@ impl JournalTrimmer {
             |_, plan, _| Ok(plan),
         )
         .await
+        .map(ScanOutcome::current)
+    }
+
+    /// Finds the oldest sealed segment's exact fold endpoints from applied commit points.
+    /// An applied point can equal a segment's endpoint. Each new nonzero endpoint
+    /// must survive in the retained journal through the supplied applied point.
+    /// Reclamation still needs independently verified archive, fold, and expiration evidence.
+    /// A concurrent maintenance request returns [`LogError::Io`].
+    pub async fn oldest_fold_targets(
+        &self,
+        applied: BTreeMap<u64, LogPoint>,
+    ) -> Result<OldestFoldTargets, LogError> {
+        let outcome = self
+            .verify(
+                applied,
+                |snapshot, applied, check| snapshot.fold_targets(applied, check),
+                PartitionWriter::finish_fold_targets,
+            )
+            .await?;
+        Ok(match outcome {
+            ScanOutcome::NoSealedSegment => OldestFoldTargets::NoSealedSegment,
+            ScanOutcome::Changed | ScanOutcome::Current(None) => OldestFoldTargets::Pending,
+            ScanOutcome::Current(Some(bases)) => OldestFoldTargets::Ready(bases),
+        })
     }
 
     /// Commits the planned cut with verified context for each nonzero base.
@@ -92,6 +143,7 @@ impl JournalTrimmer {
             PartitionWriter::reclaim_trim,
         )
         .await
+        .map(ScanOutcome::current)
     }
 
     async fn verify<T: Send + 'static, R: Send + 'static>(
@@ -107,7 +159,7 @@ impl JournalTrimmer {
         ) -> Result<Option<R>, LogError>
         + Send
         + 'static,
-    ) -> Result<Option<R>, LogError> {
+    ) -> Result<ScanOutcome<R>, LogError> {
         if frontiers.len() > MAX_BASE_PARTITIONS {
             return Err(LogError::Io(
                 "too many shared journal trim frontiers".into(),
@@ -126,7 +178,7 @@ impl JournalTrimmer {
             })
             .await?
         else {
-            return Ok(None);
+            return Ok(ScanOutcome::NoSealedSegment);
         };
 
         // Keep the permit with the blocking job even if its caller goes away.
@@ -147,9 +199,9 @@ impl JournalTrimmer {
 
         self.run_on_writer(move |writer, check| {
             let outcome = if writer.journal.trim_snapshot_is_current(&snapshot)? {
-                finish(writer, scanned?, check)
+                finish(writer, scanned?, check).map(ScanOutcome::Current)
             } else {
-                Ok(None)
+                Ok(ScanOutcome::Changed)
             };
             drop(permit);
             outcome
@@ -190,6 +242,17 @@ impl JournalTrimmer {
 pub(super) type TrimCommand = Box<dyn FnOnce(&mut PartitionWriter) + Send>;
 
 impl PartitionWriter {
+    fn finish_fold_targets(
+        &mut self,
+        bases: Option<JournalBases>,
+        check: &ScanCheck<'_>,
+    ) -> Result<Option<JournalBases>, LogError> {
+        if bases.is_some() {
+            self.journal.verify_trim_segments(check)?;
+        }
+        Ok(bases)
+    }
+
     fn check_trim_health(&self) -> Result<(), LogError> {
         self.published
             .read()

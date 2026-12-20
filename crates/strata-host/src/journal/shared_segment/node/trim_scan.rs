@@ -12,8 +12,8 @@ use crate::journal::segment_names::active_name;
 use super::super::active_scan::visit_prefix;
 use super::super::directory::{LockedDirectory, PinnedDirectory, same_file_version};
 use super::super::promises::PromiseStore;
-use super::super::trim::plan_oldest;
-use super::super::{JournalBases, SegmentRecord, open_segment_file, segment_io};
+use super::super::trim::{PlanFrontiers, plan_oldest, verify_surviving_suffix};
+use super::super::{JournalBases, SealedSegment, SegmentRecord, open_segment_file, segment_io};
 use super::{JournalTrimPlan, NodeJournal, SealedVersion};
 
 pub(in crate::journal::shared_segment) struct TrimSnapshot {
@@ -90,6 +90,54 @@ impl TrimSnapshot {
         frontiers: &BTreeMap<u64, LogPoint>,
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<Option<JournalTrimPlan>, LogError> {
+        self.plan_bases(PlanFrontiers::Retained(frontiers), check)
+            .map(|bases| {
+                bases.map(|bases| JournalTrimPlan {
+                    journal: self.owner.clone(),
+                    segment: self.first.version.clone(),
+                    bases,
+                })
+            })
+    }
+
+    pub(in crate::journal::shared_segment) fn fold_targets(
+        &self,
+        applied: &BTreeMap<u64, LogPoint>,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<Option<JournalBases>, LogError> {
+        self.plan_bases(PlanFrontiers::Applied(applied), check)
+    }
+
+    fn fold_targets_survive(
+        &self,
+        oldest: &SealedSegment,
+        bases: &JournalBases,
+        applied: &BTreeMap<u64, LogPoint>,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<bool, LogError> {
+        let Some(surviving) = verify_surviving_suffix(
+            bases,
+            self.committed.as_ref(),
+            applied,
+            |visit| self.visit_records(false, visit, check),
+            |visit| self.visit_records(true, visit, check),
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(oldest.index().extents().iter().all(|extent| {
+            let slot = extent.partition_id;
+            bases.partitions().get(&slot).is_some_and(|base| {
+                base.point.position.0 == 0 || surviving.binary_search(&slot).is_ok()
+            })
+        }))
+    }
+
+    fn plan_bases(
+        &self,
+        frontiers: PlanFrontiers<'_>,
+        check: &dyn Fn() -> Result<(), LogError>,
+    ) -> Result<Option<JournalBases>, LogError> {
         check()?;
         self.journal.verify_path()?;
         let oldest = self.first.open(self.journal.path())?;
@@ -107,11 +155,12 @@ impl TrimSnapshot {
         )?;
         self.journal.verify_path()?;
         self.first.verify_path(self.journal.path())?;
-        Ok(plan.map(|bases| JournalTrimPlan {
-            journal: self.owner.clone(),
-            segment: self.first.version.clone(),
-            bases,
-        }))
+        if let (PlanFrontiers::Applied(applied), Some(bases)) = (frontiers, &plan)
+            && !self.fold_targets_survive(&oldest, bases, applied, check)?
+        {
+            return Ok(None);
+        }
+        Ok(plan)
     }
 
     pub(super) fn visit_records(
