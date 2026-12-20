@@ -186,19 +186,26 @@ impl Worker {
             } else {
                 oldest_fold_boundary(ctx, &fold, schedule.folded_through()).await?
             };
-            if matches!(boundary, FoldBoundary::Pending)
-                && self.boundary_retry == BoundaryRetry::None
-            {
+            self.capture_boundary(fold, boundary)?;
+        }
+        Ok(())
+    }
+
+    fn capture_boundary(
+        &mut self,
+        fold: CommittedFold,
+        boundary: FoldBoundary,
+    ) -> Result<(), FoldError> {
+        self.pending = Some(match boundary {
+            FoldBoundary::Pending if self.boundary_retry == BoundaryRetry::None => {
                 self.boundary_retry = BoundaryRetry::ObserveAgain;
                 return Ok(());
             }
-            if self.boundary_retry == BoundaryRetry::ObserveAgain {
-                self.boundary_retry = BoundaryRetry::None;
-            }
-            self.pending = Some(match boundary {
-                FoldBoundary::Cut(point) => fold.limit_to_cut(point)?,
-                FoldBoundary::Pending | FoldBoundary::Unrestricted => fold,
-            });
+            FoldBoundary::Cut(point) => fold.limit_to_cut(point)?,
+            FoldBoundary::Pending | FoldBoundary::Unrestricted => fold,
+        });
+        if self.boundary_retry == BoundaryRetry::ObserveAgain {
+            self.boundary_retry = BoundaryRetry::None;
         }
         Ok(())
     }

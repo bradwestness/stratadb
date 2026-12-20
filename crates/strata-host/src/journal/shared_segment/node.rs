@@ -2,13 +2,14 @@
 
 mod layout;
 mod reclaim;
+mod sealed_history;
 mod trim_scan;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLock, Weak};
 
 use bytes::Bytes;
 use strata_substrate::{LogError, LogPoint, ReplicaMeta};
@@ -18,7 +19,7 @@ use super::bases::{
     BaseStore, Coverage, CoveredBases, JournalBase, JournalBases, SaveBasesError,
     confirm_trim_marker,
 };
-use super::directory::{LockedDirectory, same_file_version};
+use super::directory::LockedDirectory;
 use super::identity::{PartitionIdentity, has_partition_binding, has_published_bindings};
 use super::promises::{PromiseDirectory, PromiseStore};
 use super::provision::Ancestry;
@@ -29,6 +30,7 @@ use crate::journal::segment_io::sync_dir;
 use layout::{recover_layout, successor};
 pub(super) use reclaim::PreparedTrim;
 use reclaim::remove_retired_segment;
+use sealed_history::{SealedVersion, sealed_history_poisoned};
 pub(super) use trim_scan::TrimSnapshot;
 
 /// Owns the shared journal directory and orders durable batches across partitions.
@@ -37,7 +39,8 @@ pub(super) use trim_scan::TrimSnapshot;
 /// stays held across append, rotation, and successor creation.
 pub struct NodeJournal {
     journal: Arc<LockedDirectory>,
-    sealed: VecDeque<SealedVersion>,
+    sealed: Arc<RwLock<VecDeque<SealedVersion>>>,
+    rewrite_revision: u64,
     active: Option<CurrentSegment>,
     bases: BaseStore,
     promises: PromiseStore,
@@ -74,37 +77,6 @@ impl JournalTrimPlan {
 struct CurrentSegment {
     sequence: NonZeroU64,
     segment: ActiveSegment,
-}
-
-#[derive(Clone)]
-struct SealedVersion {
-    sequence: NonZeroU64,
-    version: Metadata,
-}
-
-impl SealedVersion {
-    fn open(&self, directory: &Path) -> Result<SealedSegment, LogError> {
-        let segment = SealedSegment::open(directory, self.sequence)?;
-        let opened = segment.file.metadata().map_err(|err| segment_io(&err))?;
-        self.verify(&opened)?;
-        Ok(segment)
-    }
-
-    fn verify_path(&self, directory: &Path) -> Result<(), LogError> {
-        let current = fs::symlink_metadata(segment_path(directory, self.sequence))
-            .map_err(|err| segment_io(&err))?;
-        self.verify(&current)
-    }
-
-    fn verify(&self, current: &Metadata) -> Result<(), LogError> {
-        if !same_file_version(&self.version, current) {
-            return Err(LogError::Corrupt(format!(
-                "sealed segment changed since confirmation: sequence {}",
-                self.sequence
-            )));
-        }
-        Ok(())
-    }
 }
 
 impl NodeJournal {
@@ -157,7 +129,8 @@ impl NodeJournal {
         )?;
         let node = Self {
             journal,
-            sealed,
+            sealed: Arc::new(RwLock::new(sealed)),
+            rewrite_revision: 0,
             active: Some(CurrentSegment { sequence, segment }),
             bases,
             promises,
@@ -193,6 +166,13 @@ impl NodeJournal {
     /// The entire batch must fit in an empty segment. Invalid and oversized batches
     /// leave the journal unchanged. Reopen after an uncertain write or rotation.
     pub fn append(&mut self, records: &[SegmentRecord]) -> Result<(), LogError> {
+        let rewrites_history = records
+            .iter()
+            .any(|record| !matches!(record, SegmentRecord::Entry(_)));
+        let rewrite_revision = self
+            .rewrite_revision
+            .checked_add(u64::from(rewrites_history))
+            .ok_or_else(|| LogError::Io("shared journal rewrite revision overflow".into()))?;
         let current = self.current()?;
         let batch = match current.segment.prepare(records) {
             Ok(batch) => batch,
@@ -207,7 +187,9 @@ impl NodeJournal {
             .as_mut()
             .ok_or_else(reopen_required)?
             .segment
-            .write_prepared(&batch, File::sync_data)
+            .write_prepared(&batch, File::sync_data)?;
+        self.rewrite_revision = rewrite_revision;
+        Ok(())
     }
 
     /// Visits a partition's records in journal order from sealed runs and the active segment.
@@ -253,7 +235,7 @@ impl NodeJournal {
         mut visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         let directory = self.journal.path();
-        for sealed in &self.sealed {
+        for sealed in &*self.sealed.read().map_err(|_| sealed_history_poisoned())? {
             let mut segment = confirm_sealed_scan(&mut self.active, sealed.open(directory))?;
             // Extent or replay errors can be local to this partition. A
             // changed sealed file or an invalid shared index affects the node.
@@ -361,11 +343,11 @@ impl NodeJournal {
     pub fn save_bases(&mut self, table: JournalBases) -> Result<(), SaveBasesError> {
         self.check_writable()?;
         let sequence = table.sealed_through();
-        let first_sealed = self
-            .sealed
+        let sealed = self.sealed.read().map_err(|_| sealed_history_poisoned())?;
+        let first_sealed = sealed
             .front()
             .filter(|_| {
-                self.sealed
+                sealed
                     .binary_search_by_key(&sequence, |sealed| sealed.sequence)
                     .is_ok()
             })
@@ -430,7 +412,10 @@ impl NodeJournal {
             next,
             self.max_record_bytes,
         )?;
-        self.sealed.push_back(SealedVersion { sequence, version });
+        self.sealed
+            .write()
+            .map_err(|_| sealed_history_poisoned())?
+            .push_back(SealedVersion { sequence, version });
         self.active = Some(CurrentSegment {
             sequence: next,
             segment,

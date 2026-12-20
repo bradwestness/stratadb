@@ -17,7 +17,9 @@ use super::super::directory::{LockedDirectory, same_file_version};
 use super::super::segment_path;
 use super::super::trim::verify_surviving_suffix;
 use super::trim_scan::TrimSnapshot;
-use super::{JournalBases, JournalTrimPlan, NodeJournal, validate_trim_promises};
+use super::{
+    JournalBases, JournalTrimPlan, NodeJournal, sealed_history_poisoned, validate_trim_promises,
+};
 
 pub(in crate::journal::shared_segment) struct PreparedTrim {
     pub plan: JournalTrimPlan,
@@ -120,7 +122,10 @@ impl NodeJournal {
         let active = self.active.take();
         confirm_trim_marker(&self.journal)?;
         remove(&self.journal, sequence)?;
-        self.sealed.pop_front();
+        self.sealed
+            .write()
+            .map_err(|_| sealed_history_poisoned())?
+            .pop_front();
         self.active = active;
         Ok(sequence)
     }
@@ -130,9 +135,9 @@ impl NodeJournal {
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<(), LogError> {
         self.journal.verify_path()?;
-        // Writer-ordered maintenance only calls this after its snapshot rechecks the
-        // boundary. The current sealed range is exactly the scanned range.
-        for sealed in &self.sealed {
+        // Recheck every sealed file, including any confirmed suffix that rolled
+        // after the scan, before changing the durable replay boundary.
+        for sealed in &*self.sealed.read().map_err(|_| sealed_history_poisoned())? {
             check()?;
             sealed.verify_path(self.journal.path())?;
         }

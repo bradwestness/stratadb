@@ -12,14 +12,14 @@ use crate::doc::DocError;
 use crate::object_io::ArchiveReadback;
 use crate::repl::replica::ArchiveBarrierGuard;
 use crate::repl::{
-    ArchiveCommitProof, PartitionOwner, ReplError, VerifiedLiveCut, journal_digest,
-    verify_archived_trim_prefix, verify_legacy_archive_startup,
+    ArchiveCommitProof, JournalCutOwner, PartitionOwner, ReplError, VerifiedLiveCut,
+    journal_digest, verify_archived_trim_prefix, verify_legacy_archive_startup,
 };
 
 use super::startup::owner::VerifiedServingFold;
 use super::{
     DocumentReplayContext, ExpirationFold, HEADER_BYTES, ReclaimedReplayError, SEALED_DIGEST_BYTES,
-    scope, startup,
+    scope_at_head, startup,
 };
 
 /// Provisional digest evidence bound to an observed head and journal incarnation.
@@ -29,11 +29,6 @@ pub struct SealedRecoveryCut {
     head_token: VersionToken,
     journal_anchor: LogReplayAnchor,
     barrier_guard: Option<ArchiveBarrierGuard>,
-}
-
-enum CaptureSource {
-    CompleteJournal,
-    PublishedArchive,
 }
 
 struct TrimWitness {
@@ -69,6 +64,19 @@ impl SealedRecoveryCut {
         }
         Ok(self.context)
     }
+
+    /// Releases a live cut and clears its attempt's evidence if the attachment changed.
+    pub fn into_live_context(
+        self,
+        owner: &JournalCutOwner,
+        journal_anchor: &LogReplayAnchor,
+    ) -> Result<DocumentReplayContext, ReclaimedReplayError> {
+        let released = self.into_context(owner.head_token(), journal_anchor);
+        if released.is_err() {
+            owner.discard_unpublished_cut();
+        }
+        released
+    }
 }
 
 impl DocumentReplayContext {
@@ -85,33 +93,16 @@ impl DocumentReplayContext {
         owner: &PartitionOwner,
         env: &E,
     ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_prefix(
-            owner,
+        let owner = owner.capture_journal_cut_owner();
+        let log = self.capture_log(&owner, env)?;
+        let anchor = self.observe_prefix(&owner, env, log).await?;
+        let digest = self.complete_digest(&owner, log, &anchor).await;
+        self.finish_prefix(
+            &owner,
             env,
-            CaptureSource::CompleteJournal,
-            async |context, log, anchor| {
-                if anchor.base.point != LogPoint::default() {
-                    return Err(ReclaimedReplayError::Invalid(
-                        "sealed recovery capture requires the complete journal prefix",
-                    )
-                    .into());
-                }
-                journal_digest(
-                    log,
-                    owner.head(),
-                    context.base,
-                    &[],
-                    Some(owner.local_replica()),
-                )
-                .await?
-                .map(|digest| (digest, None))
-                .ok_or_else(|| {
-                    ReclaimedReplayError::Invalid(
-                        "sealed recovery prefix does not match the committed journal",
-                    )
-                    .into()
-                })
-            },
+            log,
+            anchor,
+            digest.map(|digest| (digest, None)),
         )
         .await
     }
@@ -134,73 +125,120 @@ impl DocumentReplayContext {
         env: &E,
         historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
     ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_prefix(
+        self.capture_archived_cut(&owner.capture_journal_cut_owner(), env, historical_classes)
+            .await
+    }
+
+    /// Verifies an archive-backed cut using a captured owner and committed prefix.
+    /// The publisher rechecks the current head and live journal before publication.
+    pub async fn capture_archived_cut<E: SharedPrimaryStore>(
+        self,
+        owner: &JournalCutOwner,
+        env: &E,
+        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+    ) -> Result<SealedRecoveryCut, DocError> {
+        let log = self.capture_log(owner, env)?;
+        owner.replica.sync_promised_epoch(log).await?;
+        let anchor = self.observe_prefix(owner, env, log).await?;
+        let digest = self
+            .archived_digest(owner, env, log, &anchor, historical_classes)
+            .await;
+        self.finish_prefix(
             owner,
             env,
-            CaptureSource::PublishedArchive,
-            async |context, log, anchor| {
-                let head = owner.head();
-                let token = owner.head_token();
-                let replica = owner.local_replica();
-                startup::owner::verify_reclaimed_owner_mode(head)?;
-                if !head.degraded {
-                    return Err(ReclaimedReplayError::TrimQuorumOwner.into());
-                }
-                let previous = context.previous_cut(anchor)?;
-                context.verify_expiration(owner, log).await?;
-                startup::verify_cut_tables(env, context).await?;
-                let serving =
-                    startup::owner::verify_serving_fold(env, replica, head, token, context).await?;
-                let witness = context
-                    .verify_trim_witness(owner, env, log, serving)
-                    .await?;
-                let store = ArchiveReadback::new(
-                    env.primary_store(),
-                    env.clock(),
-                    startup::METADATA_READ_TIMEOUT,
-                );
-                let snapshot = TakeoverSnapshot::from_claim(&store, head.clone(), token.clone());
-                let digest = verify_archived_trim_prefix(
-                    log,
-                    replica,
-                    &snapshot,
-                    previous.as_ref(),
-                    context.base,
-                    witness.point,
-                    historical_classes,
-                )
-                .await
-                .map_err(ReclaimedReplayError::TrimArchive)?;
-                verify_legacy_archive_startup(
-                    env,
-                    head,
-                    context.base,
-                    None,
-                    Some(digest),
-                    startup::METADATA_READ_TIMEOUT,
-                )
-                .await?;
-                Ok((digest, Some(witness)))
-            },
+            log,
+            anchor,
+            digest.map(|(digest, witness)| (digest, Some(witness))),
         )
         .await
     }
 
+    async fn complete_digest(
+        &self,
+        owner: &JournalCutOwner,
+        log: &impl LogDevice,
+        anchor: &LogReplayAnchor,
+    ) -> Result<[u8; SEALED_DIGEST_BYTES], DocError> {
+        if anchor.base.point != LogPoint::default() {
+            return Err(ReclaimedReplayError::Invalid(
+                "sealed recovery capture requires the complete journal prefix",
+            )
+            .into());
+        }
+        journal_digest(log, owner.head(), self.base, &[], Some(&owner.replica))
+            .await?
+            .ok_or_else(|| {
+                ReclaimedReplayError::Invalid(
+                    "sealed recovery prefix does not match the committed journal",
+                )
+                .into()
+            })
+    }
+
+    async fn archived_digest<E: SharedPrimaryStore>(
+        &self,
+        owner: &JournalCutOwner,
+        env: &E,
+        log: &E::Log,
+        anchor: &LogReplayAnchor,
+        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+    ) -> Result<([u8; SEALED_DIGEST_BYTES], TrimWitness), DocError> {
+        let head = owner.head();
+        let token = &owner.token;
+        let replica = &owner.replica;
+        startup::owner::verify_reclaimed_owner_mode(head)?;
+        if !head.degraded {
+            return Err(ReclaimedReplayError::TrimQuorumOwner.into());
+        }
+        let previous = self.previous_cut(anchor)?;
+        self.verify_expiration(log, replica, head.epoch, owner.committed)
+            .await?;
+        startup::verify_cut_tables(env, self).await?;
+        let exact_token = (!owner.allow_acknowledgement_advance).then_some(token);
+        let serving =
+            startup::owner::verify_serving_fold(env, replica, head, exact_token, self).await?;
+        let witness = self.verify_trim_witness(owner, env, log, serving).await?;
+        let store = ArchiveReadback::new(
+            env.primary_store(),
+            env.clock(),
+            startup::METADATA_READ_TIMEOUT,
+        );
+        let snapshot = TakeoverSnapshot::from_claim(&store, head.clone(), token.clone())
+            .with_acknowledgement_advance(owner.allow_acknowledgement_advance);
+        let digest = verify_archived_trim_prefix(
+            log,
+            replica,
+            &snapshot,
+            previous.as_ref(),
+            self.base,
+            witness.point,
+            historical_classes,
+        )
+        .await
+        .map_err(ReclaimedReplayError::TrimArchive)?;
+        verify_legacy_archive_startup(
+            env,
+            head,
+            self.base,
+            None,
+            Some(digest),
+            startup::METADATA_READ_TIMEOUT,
+        )
+        .await?;
+        Ok((digest, witness))
+    }
+
     async fn verify_trim_witness(
         &self,
-        owner: &PartitionOwner,
+        owner: &JournalCutOwner,
         env: &impl SharedPrimaryStore,
         log: &impl LogDevice,
         serving: VerifiedServingFold,
     ) -> Result<TrimWitness, DocError> {
         let missing = || ReclaimedReplayError::TrimExpirationBarrier(self.expiration_entry);
-        let barrier = startup::activation_witness(
-            env,
-            owner.local_replica(),
-            owner.head(),
-            self.expiration_entry,
-        )
-        .await?;
+        let barrier =
+            startup::activation_witness(env, &owner.replica, owner.head(), self.expiration_entry)
+                .await?;
         let (entry, expiration_fold) = if let Some(barrier) = barrier {
             (barrier, None)
         } else {
@@ -217,7 +255,7 @@ impl DocumentReplayContext {
             };
             (applied.entry, Some(fold))
         };
-        if entry.position > owner.commit_index()
+        if entry.position > owner.committed
             || log
                 .read(entry.position, 1)
                 .await
@@ -256,30 +294,28 @@ impl DocumentReplayContext {
             ))
     }
 
-    async fn capture_prefix<E: Env>(
-        mut self,
-        owner: &PartitionOwner,
+    async fn observe_prefix<E: Env>(
+        &self,
+        owner: &JournalCutOwner,
         env: &E,
-        source: CaptureSource,
-        read_digest: impl AsyncFnOnce(
-            &Self,
-            &E::Log,
-            &LogReplayAnchor,
-        ) -> Result<
-            ([u8; SEALED_DIGEST_BYTES], Option<TrimWitness>),
-            DocError,
-        >,
-    ) -> Result<SealedRecoveryCut, DocError> {
-        let log = self.capture_log(owner, env)?;
-        if matches!(source, CaptureSource::PublishedArchive) {
-            owner.local_replica().sync_promised_epoch(log).await?;
-        }
+        log: &E::Log,
+    ) -> Result<LogReplayAnchor, DocError> {
         let anchor = with_confirmed_prefix(owner, log, self.base, std::convert::identity).await?;
-        startup::verify_head(env, owner.head(), owner.head_token()).await?;
-        let digest = read_digest(&self, log, &anchor).await;
+        verify_cut_head(env, owner).await?;
+        Ok(anchor)
+    }
+
+    async fn finish_prefix<E: Env>(
+        mut self,
+        owner: &JournalCutOwner,
+        env: &E,
+        log: &E::Log,
+        anchor: LogReplayAnchor,
+        digest: Result<([u8; SEALED_DIGEST_BYTES], Option<TrimWitness>), DocError>,
+    ) -> Result<SealedRecoveryCut, DocError> {
         // Observe the head again after the digest scan. The consumer still
         // validates this token when choosing where to publish the cut.
-        startup::verify_head(env, owner.head(), owner.head_token()).await?;
+        verify_cut_head(env, owner).await?;
         // A concurrent reclaim can cause the scan itself to fail.
         let (digest, witness) = with_confirmed_prefix(owner, log, self.base, |current| {
             (current.as_ref() == Some(&anchor)).then_some(digest)
@@ -302,6 +338,7 @@ impl DocumentReplayContext {
                         },
                         context: self.encode(),
                         witness: witness.point,
+                        attempt: None,
                     },
                 )
                 .await?
@@ -310,7 +347,7 @@ impl DocumentReplayContext {
         };
         Ok(SealedRecoveryCut {
             context: self,
-            head_token: owner.head_token().clone(),
+            head_token: owner.token.clone(),
             journal_anchor: anchor,
             barrier_guard,
         })
@@ -318,10 +355,10 @@ impl DocumentReplayContext {
 
     fn capture_log<'a, E: Env>(
         &self,
-        owner: &PartitionOwner,
+        owner: &JournalCutOwner,
         env: &'a E,
     ) -> Result<&'a E::Log, DocError> {
-        if self.scope != scope(owner)?
+        if self.scope != scope_at_head(owner.head())?
             || self.scope.partition_id().len() + HEADER_BYTES + SEALED_DIGEST_BYTES
                 > strata_substrate::MAX_LOG_REPLAY_CONTEXT_BYTES
         {
@@ -330,7 +367,7 @@ impl DocumentReplayContext {
         let log = env
             .log_device_for_partition(self.scope.partition_id())
             .ok_or(ReplError::MissingLogDevice)?;
-        if !owner.is_ready() || owner.commit_index() < self.base.position {
+        if !owner.ready || owner.committed < self.base.position {
             return Err(ReclaimedReplayError::Invalid(
                 "sealed recovery cut is not committed by a ready owner",
             )
@@ -350,14 +387,23 @@ impl DocumentReplayContext {
     }
 }
 
+async fn verify_cut_head<E: Env>(env: &E, owner: &JournalCutOwner) -> Result<(), DocError> {
+    startup::with_metadata_deadline(env, async {
+        let (head, token) = startup::read_head(env, &owner.head().partition_id).await?;
+        owner.require_same_head(&head, &token)?;
+        Ok(())
+    })
+    .await
+}
+
 async fn with_confirmed_prefix<T>(
-    owner: &PartitionOwner,
+    owner: &JournalCutOwner,
     log: &impl LogDevice,
     cut: LogPoint,
     inspect: impl FnOnce(Option<LogReplayAnchor>) -> Option<T>,
 ) -> Result<T, ReplError> {
     match owner
-        .local_replica()
+        .replica
         .try_with_archive_commit(log, owner.head().epoch, cut, inspect)
         .await?
     {

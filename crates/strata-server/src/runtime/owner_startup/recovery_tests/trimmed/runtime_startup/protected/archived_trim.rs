@@ -183,7 +183,7 @@ async fn reclaim_cut(
     slot: NonZeroU64,
 ) {
     let checkpoint = context.sealed_recovery_anchor().unwrap();
-    let trimmer = log.trimmer();
+    let trimmer = log.trimmer().for_live_maintenance();
     let frontiers = BTreeMap::from([(0, witness)]);
     let mut plan = trimmer
         .plan_oldest_trim(frontiers.clone())
@@ -423,13 +423,23 @@ async fn capture_cut(
     owner: &PartitionOwner,
     env: &crate::ServerEnv,
 ) -> Result<SealedRecoveryCut, DocError> {
+    let log = shared_log(env);
+    let observed = live_anchor(log);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let result = context
                 .clone()
                 .capture_archived_recovery_prefix(owner, env, BTreeMap::new())
                 .await;
-            if !result.as_ref().is_err_and(is_busy_readback) {
+            let stable_anchor = || {
+                log.with_replay_anchor(|anchor| anchor.as_ref() == Some(&observed))
+                    .is_ok_and(|same| same != Some(false))
+            };
+            if !result.as_ref().is_err_and(|error| {
+                is_busy_readback(error)
+                    || matches!(error, DocError::Repl(ReplError::ReplayAnchorChanged))
+                        && stable_anchor()
+            }) {
                 return result;
             }
             tokio::task::yield_now().await;
@@ -440,16 +450,9 @@ async fn capture_cut(
 }
 
 fn is_busy_readback(error: &DocError) -> bool {
-    let mut cause: &dyn std::error::Error = error;
-    loop {
-        if cause.downcast_ref::<StoreError>().is_some_and(|error| matches!(error,
-            StoreError::Unavailable(message) if message.starts_with("filesystem advisory read already in progress")
-        )) {
-            return true;
-        }
-        let Some(source) = cause.source() else {
-            return false;
-        };
-        cause = source;
-    }
+    // Archive wrappers can transparently forward the diagnostic while omitting
+    // the underlying StoreError from the source chain.
+    error
+        .to_string()
+        .contains("filesystem advisory read already in progress")
 }

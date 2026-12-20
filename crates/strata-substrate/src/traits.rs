@@ -115,6 +115,17 @@ pub trait ObjectStore: Send + Sync {
         start_after: Option<&ObjectPath>,
     ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send;
 
+    /// Lists objects for verification whose caller may cancel on a deadline.
+    /// Adapters can isolate blocking enumeration from writes and runtime teardown.
+    /// Callers confirm selected objects with [`Self::get_for_readback`].
+    fn list_for_readback(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send {
+        self.list(prefix, start_after)
+    }
+
     /// Lists up to `limit` immediate object children.
     ///
     /// Use `None` for the first page, then pass the returned opaque continuation with the
@@ -138,6 +149,17 @@ pub trait ObjectStore: Send + Sync {
                 limit,
             ))
         }
+    }
+
+    /// Lists a shallow object page for verification whose caller may cancel.
+    /// Uses the same continuation tokens as [`Self::list_child_objects_page`].
+    fn list_child_objects_page_for_readback(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<ChildObjectPage, StoreError>> + Send {
+        self.list_child_objects_page(prefix, continuation, limit)
     }
 
     /// Lists immediate child prefixes, without returning objects below them.

@@ -380,17 +380,13 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
     }
 
     fn candidate(&self, prefix: ManifestPrefix, levels: Vec<Vec<SstRef>>) -> SstManifest {
-        SstManifest {
-            generation: self.writer.store.scope.generation(),
-            partition_id: self.writer.store.scope.partition_id().to_owned(),
-            manifest_version: self.reserved.version,
-            writer_epoch: self.writer.authority.epoch,
-            applied_position: prefix.applied_position,
-            applied_hlc_us: prefix.applied_hlc_us,
-            folded_replay: prefix.folded_replay,
-            table_refs_verified: true,
+        SstManifest::candidate(
+            &self.writer.store.scope,
+            self.version(),
+            self.writer.authority.epoch,
+            prefix,
             levels,
-        }
+        )
     }
 
     async fn publish_from(

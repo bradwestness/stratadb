@@ -2,19 +2,20 @@
 //!
 //! Stores each object's version token and payload inside a single framed file
 //! (`<root>/objects/.../<leaf>@obj`) committed via `sync_data` + `rename` + directory
-//! `fsync`, serialized across threads, handles, and processes via `<root>/.store.lock`.
+//! `fsync`, serialized via locks in the resolved object tree and legacy store root.
 //!
 //! Enables zero-container laptop development and single-host testing while
 //! satisfying `OS1`–`OS12`.
 
 mod io;
+mod listing;
 mod lock;
+mod reservation;
+pub use reservation::FilesystemWriteReservation;
 mod reads;
 #[cfg(unix)]
 mod root;
 
-#[cfg(unix)]
-use std::fs::TryLockError;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
@@ -24,7 +25,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use strata_substrate::memory::matches_prefix;
 use strata_substrate::{
     ByteRange, ChildObjectPage, Object, ObjectMeta, ObjectPath, ObjectStore, PutAdmission, PutMode,
     Redundancy, StoreError, Stored, UnguardedPut, VersionToken, WallTime,
@@ -32,15 +32,14 @@ use strata_substrate::{
 use uuid::Uuid;
 
 use self::io::{
-    object_file_path, open_object, prune_empty_parents, read_header, sync_dir, walk_objects,
-    write_framed_atomic,
+    object_file_path, open_object, prune_empty_parents, read_header, sync_dir, write_framed_atomic,
 };
 use self::lock::{LockExecution, LockMode, StoreLock};
 use self::reads::ReadMode;
 #[cfg(unix)]
 use self::{
     io::sweep_tmp_dir,
-    lock::{LOCK_FILE_NAME, open_lock_file},
+    lock::{LOCK_FILE_NAME, OBJECT_LOCK_FILE_NAME, open_lock_file, try_lock_files},
 };
 
 #[derive(Debug)]
@@ -55,6 +54,8 @@ struct FsStoreInner {
     payload_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
     #[cfg(all(test, unix))]
     cas_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
+    #[cfg(all(test, unix))]
+    listing_stall: std::sync::Mutex<Option<tests::PayloadStall>>,
 }
 
 /// Local-directory [`ObjectStore`] implementation (`filesystem` adapter).
@@ -118,8 +119,13 @@ impl FilesystemObjectStore {
         mut sync_directory: impl FnMut(&Path) -> std::io::Result<()>,
     ) -> Result<Self, StoreError> {
         let dirs = root::StoreDirectories::create(root)?;
-        let lock_path = dirs.root.join(LOCK_FILE_NAME);
-        let lock_file = open_lock_file(&lock_path)?;
+        let lock_paths = [
+            dirs.root.join(LOCK_FILE_NAME),
+            dirs.objects.join(OBJECT_LOCK_FILE_NAME),
+        ];
+        for path in &lock_paths {
+            open_lock_file(path)?;
+        }
 
         // Visible directories can belong to a concurrent or failed open. Sync the
         // whole path on every open so the store is reachable after a crash.
@@ -133,26 +139,17 @@ impl FilesystemObjectStore {
         }
 
         // Safely reclaim abandoned staging files only when no other handle/process is active.
-        match lock_file.try_lock() {
-            Ok(()) => {
-                sweep_tmp_dir(&dirs.staging)
-                    .map_err(|e| StoreError::Unavailable(format!("sweep tmp dir: {e}")))?;
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => {
-                return Err(StoreError::Unavailable(format!(
-                    "try-lock store for tmp sweep: {e}"
-                )));
-            }
+        if let Some(_locks) = try_lock_files(&lock_paths, LockMode::Exclusive)? {
+            sweep_tmp_dir(&dirs.staging)
+                .map_err(|e| StoreError::Unavailable(format!("sweep tmp dir: {e}")))?;
         }
-        drop(lock_file);
 
         Ok(Self {
             read_mode: ReadMode::Normal,
             inner: Arc::new(FsStoreInner {
                 objects_root: dirs.objects,
                 tmp_root: dirs.staging,
-                lock: StoreLock::new(lock_path),
+                lock: StoreLock::new(lock_paths),
                 version_seq: AtomicU64::new(1),
                 #[cfg(test)]
                 fail_object_dir_sync: std::sync::atomic::AtomicBool::new(false),
@@ -160,6 +157,8 @@ impl FilesystemObjectStore {
                 payload_stall: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 cas_stall: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                listing_stall: std::sync::Mutex::new(None),
             }),
         })
     }
@@ -265,45 +264,6 @@ impl FsStoreInner {
             token,
             server_time: Some(Self::now_wall()),
         })
-    }
-
-    fn list_blocking(
-        &self,
-        prefix: Option<&ObjectPath>,
-        start_after: Option<&ObjectPath>,
-    ) -> Result<Vec<ObjectMeta>, StoreError> {
-        let walk_root = match prefix {
-            Some(p) => self.objects_root.join(p.as_str()),
-            None => self.objects_root.clone(),
-        };
-        let mut collected = Vec::new();
-        walk_objects(&self.objects_root, &walk_root, &mut collected)?;
-        collected.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let prefix_str = prefix.map(ObjectPath::as_str);
-        let mut out = Vec::new();
-        for (path, file_path) in collected {
-            if let Some(p) = prefix_str
-                && !matches_prefix(path.as_str(), p)
-            {
-                continue;
-            }
-            if let Some(after) = start_after
-                && &path <= after
-            {
-                continue;
-            }
-            let mut file = File::open(&file_path)
-                .map_err(|e| StoreError::Unavailable(format!("open listed object {path}: {e}")))?;
-            let header = read_header(&mut file, &path, ReadMode::Normal)?;
-            out.push(ObjectMeta {
-                path,
-                size: header.payload_len,
-                token: header.token,
-                server_time: Some(Self::now_wall()),
-            });
-        }
-        Ok(out)
     }
 
     fn delete_blocking(&self, path: &ObjectPath) -> Result<(), StoreError> {
@@ -414,10 +374,18 @@ impl ObjectStore for FilesystemObjectStore {
             .lock
             .run(
                 LockMode::Shared,
-                move || inner.list_blocking(prefix.as_ref(), start_after.as_ref()),
+                move || inner.list_blocking(prefix.as_ref(), start_after.as_ref(), &|| Ok(())),
                 || StoreError::Unavailable("filesystem list task failed".to_owned()),
             )
             .await
+    }
+
+    async fn list_for_readback(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.readback_listing(prefix, start_after).await
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
@@ -439,21 +407,17 @@ impl ObjectStore for FilesystemObjectStore {
         continuation: Option<&str>,
         limit: NonZeroUsize,
     ) -> Result<ChildObjectPage, StoreError> {
-        // Directory pages discover names from atomic publishes. A later GET
-        // confirms the object and may see deletion between page and body reads.
-        let directory = self.inner.objects_root.join(prefix.as_str());
-        let prefix = prefix.clone();
-        let continuation = continuation.map(str::to_owned);
-        self.read_mode
-            .run(move |check_cancelled| {
-                self::io::child_object_page(
-                    &directory,
-                    &prefix,
-                    continuation.as_deref(),
-                    limit,
-                    check_cancelled,
-                )
-            })
+        self.child_object_page(self.read_mode, prefix, continuation, limit)
+            .await
+    }
+
+    async fn list_child_objects_page_for_readback(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        self.child_object_page(ReadMode::Readback, prefix, continuation, limit)
             .await
     }
 

@@ -26,7 +26,9 @@ use super::staged_authority::StagedArchive;
 use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
 
 mod activation;
+mod journal_cut;
 mod progress;
+pub use journal_cut::JournalCutOwner;
 pub use progress::OwnerProgress;
 
 use self::activation::PreparedActivation;

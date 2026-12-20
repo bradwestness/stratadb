@@ -185,6 +185,20 @@ impl PartitionHead {
             .cloned())
     }
 
+    pub(crate) fn acknowledgement_precedes(&self, next: &Self) -> bool {
+        let Some(position) = next.acknowledged_a5_position() else {
+            return false;
+        };
+        next.revision > self.revision
+            && self.acknowledged_a5_position() <= Some(position)
+            && self
+                .next_acknowledge_a5(next.write_nonce, position)
+                .is_ok_and(|mut expected| {
+                    expected.revision = next.revision;
+                    &expected == next
+                })
+    }
+
     pub(crate) fn next_acknowledge_a5(
         &self,
         write_nonce: u64,

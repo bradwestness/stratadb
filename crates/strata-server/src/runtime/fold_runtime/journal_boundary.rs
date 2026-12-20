@@ -5,16 +5,18 @@ use std::time::Duration;
 
 use strata_host::PartitionJournal;
 use strata_host::journal::shared_segment::SealedFoldTarget;
-use strata_node::coord::A5ArchiveMode;
 use strata_node::doc::{CommittedFold, FoldError};
 use strata_node::repl::ReplError;
 use strata_substrate::{Env, LogError, LogPoint, LogPosition};
 
-use crate::env::ConfiguredLogDevice;
+use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 use crate::grpc::ServerContext;
 
-const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
+use super::super::journal_reclaim::{supports_archived_trim, supports_legacy_boundary};
 
+pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
 pub(super) enum FoldBoundary {
     Unrestricted,
     Pending,
@@ -29,12 +31,16 @@ pub(super) async fn oldest_fold_boundary(
     let Some(ConfiguredLogDevice::Shared(log)) = ctx.env.log_device() else {
         return Ok(FoldBoundary::Unrestricted);
     };
-    if !supports_archived_trim(ctx, fold) {
+    if !supports_legacy_boundary(ctx, fold.head()) {
         return Ok(FoldBoundary::Unrestricted);
     }
+    let live = matches!(
+        ctx.env.primary_store(),
+        ConfiguredObjectStore::Filesystem(_)
+    ) && supports_archived_trim(ctx, fold.head());
     observe_with_budget(
         &ctx.partition_id,
-        observe_boundary(ctx, fold, log, folded_through),
+        observe_boundary(ctx, fold, log, folded_through, live),
     )
     .await
 }
@@ -64,10 +70,16 @@ async fn observe_boundary(
     fold: &CommittedFold,
     log: &PartitionJournal,
     folded_through: LogPosition,
+    live: bool,
 ) -> Result<FoldBoundary, FoldError> {
     let applied = fold.applied_point(ctx.env.as_ref()).await?;
-    let target = log
-        .trimmer()
+    let trimmer = log.trimmer();
+    let trimmer = if live {
+        trimmer.for_live_maintenance()
+    } else {
+        trimmer
+    };
+    let target = trimmer
         .sealed_fold_target(log.partition_id(), applied, folded_through)
         .await
         .map_err(ReplError::from)?;
@@ -86,17 +98,6 @@ fn observation_unavailable(error: &FoldError) -> bool {
                 | ReplError::Log(LogError::Io(_) | LogError::ReplayAnchorChanged)
         )
     )
-}
-
-fn supports_archived_trim(ctx: &ServerContext, fold: &CommittedFold) -> bool {
-    let head = fold.head();
-    head.degraded
-        && head.a5_archive_mode() == A5ArchiveMode::Legacy
-        && head.shared_a5_since_epoch.is_none()
-        && !head.sealed_recovery_required
-        && ctx.staged_a5.is_none()
-        && !ctx.shared_only_a5
-        && ctx.bootstrap_archive.is_none()
 }
 
 #[cfg(test)]

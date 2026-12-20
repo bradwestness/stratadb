@@ -1,0 +1,351 @@
+use crate::runtime::journal_reclaim::{reclaim_current_owner, reclaim_one};
+use strata_node::doc::ReplicaDocumentView;
+use strata_node::sst::manifest::ManifestStore;
+
+use super::*;
+
+#[tokio::test]
+async fn reclamation_rebuilds_the_exact_cut_skipped_by_an_ordinary_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = quorum_env(dir.path()).await;
+    let mut documents = open_legacy_documents(&env).await;
+    let json = Bytes::from(format!(r#"{{"value":"{}"}}"#, "a".repeat(9_000)));
+    let mut first = put_request("cut");
+    first.json = json.clone();
+    let cut = put_point(documents.put(&env, first).await.unwrap().version);
+    env.clock().advance(Duration::from_secs(301));
+    let mut second = put_request("expiration");
+    second.json = json.clone();
+    let later_cut = put_point(documents.put(&env, second).await.unwrap().version);
+    publish_fold(&documents, &env).await;
+    env.clock().advance(Duration::from_secs(301));
+    let mut third = put_request("later-expiration");
+    third.json = json;
+    let expiration = put_point(documents.put(&env, third).await.unwrap().version);
+    let entries = env.env.log.read(LogPosition(1), 3).await.unwrap();
+    publish_sealed_entries(&env.env, documents.owner().head(), &entries).await;
+
+    let ordinary = publish_fold(&documents, &env).await;
+    assert_eq!(ordinary.current.applied_position, expiration.position);
+    let fold = documents.capture_fold().unwrap();
+    let metadata = ManifestStore::new(&env, fold.scope().unwrap()).unwrap();
+    assert!(metadata.load_cut_checkpoint(cut).await.unwrap().is_none());
+
+    let log = &env.env.log;
+    reclaim_fixture_cut(&env, &documents).await;
+    assert_eq!(live_anchor(log).base.point, cut);
+    let exact = metadata.load_cut_checkpoint(cut).await.unwrap().unwrap();
+    let serving = metadata.load().await.unwrap().unwrap();
+    assert_eq!(exact.point(), cut);
+    assert_eq!(serving.current.applied_position, expiration.position);
+    assert!(serving.current.manifest_version > exact.manifest().manifest_version.get());
+    assert_eq!(
+        serving.manifest.unwrap().levels,
+        ordinary.manifest.unwrap().levels
+    );
+    let later_exact = metadata
+        .load_cut_checkpoint(later_cut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(later_exact.manifest().manifest_version < exact.manifest().manifest_version);
+
+    let replica = Arc::clone(documents.owner().local_replica());
+    let view = ReplicaDocumentView::new(NonZeroU64::MIN, replica).unwrap();
+    let current = fold.scope().unwrap().current_path().unwrap();
+    refresh_without_current(&env, &view, &current).await;
+    reclaim_fixture_cut(&env, &documents).await;
+    assert_eq!(live_anchor(log).base.point, later_cut);
+    refresh_without_current(&env, &view, &current).await;
+}
+
+async fn reclaim_fixture_cut(env: &ScopedJournalEnv, documents: &PartitionDocumentStore) {
+    let owner = documents.owner().capture_live_journal_cut_owner();
+    let fold = documents.capture_fold().unwrap();
+    let (_shutdown, cancel) = tokio::sync::watch::channel(false);
+    let result = reclaim_one(env, &env.env.log, &owner, &fold, None, cancel, |_| async {
+        Ok(Some(()))
+    })
+    .await
+    .unwrap();
+    assert!(result.is_some());
+}
+
+async fn refresh_without_current(
+    env: &ScopedJournalEnv,
+    view: &ReplicaDocumentView,
+    path: &strata_substrate::ObjectPath,
+) {
+    let store = env.primary_store();
+    let saved = store.get(path, None).await.unwrap().bytes;
+    store.delete(path).await.unwrap();
+    assert!(view.refresh_base(&env.env.log, env).await.unwrap());
+    store.put(path, saved, PutMode::Create).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_server_reclaims_the_oldest_archived_cut_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, documents, _, cut, expiration) = legacy_cut(&journal_path(dir.path(), OWNER)).await;
+    publish_fold(&documents, &env).await;
+    copy_fixture_store(&env, dir.path()).await;
+    drop((documents, env));
+
+    let node = RunningNode::start(config(dir.path(), OWNER)).await.unwrap();
+    let log = node.context().env.log_device().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let base = log
+                .with_replay_anchor(|anchor| anchor.unwrap().base.point)
+                .unwrap();
+            if base == Some(cut) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server's maintenance worker advances the confirmed journal base");
+    assert_eq!(
+        log.read(expiration.position, 1).await.unwrap()[0].position,
+        expiration.position
+    );
+    let owner = node.context().owner_store().await.unwrap();
+    let later = owner
+        .lock()
+        .await
+        .put(node.env().as_ref(), put_request("after-live-reclaim"))
+        .await
+        .unwrap()
+        .version
+        .position;
+    drop(owner);
+    wait_for_archive(node.context(), later).await;
+    node.shutdown().await.unwrap();
+
+    let restarted = RunningNode::start(config(dir.path(), OWNER)).await.unwrap();
+    let owner = restarted.context().owner_store().await.unwrap();
+    assert!(owner.lock().await.applied_position() >= expiration.position);
+    assert_eq!(
+        restarted
+            .context()
+            .replica
+            .as_ref()
+            .unwrap()
+            .replay_base()
+            .await,
+        cut
+    );
+    drop(owner);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn runtime_cut_waits_for_a_mutation_after_the_retry_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, documents, _, _, _) = legacy_cut_after(dir.path(), Duration::from_secs(300)).await;
+    publish_fold(&documents, &env).await;
+    let owner = documents.owner().capture_live_journal_cut_owner();
+    let log = &env.env.log;
+    let fold = documents.capture_fold().unwrap();
+    let (_shutdown, cancel) = tokio::sync::watch::channel(false);
+    assert_eq!(
+        reclaim_one::<_, (), _>(&env, log, &owner, &fold, None, cancel, async |_| {
+            panic!("no eligible journal cut reached the final authority check")
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(live_anchor(log).base.point, LogPoint::default());
+}
+
+#[tokio::test]
+async fn live_cut_accepts_a_concurrent_legacy_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, mut documents, _, cut, _) = legacy_cut(dir.path()).await;
+    publish_fold(&documents, &env).await;
+    let owner = documents.owner().capture_live_journal_cut_owner();
+    let fold = documents.capture_fold().unwrap();
+    let log = &env.env.log;
+    let (_shutdown, cancel) = tokio::sync::watch::channel(false);
+    assert!(
+        reclaim_one(&env, log, &owner, &fold, None, cancel, |_| Box::pin(
+            async {
+                documents
+                    .put(&env, put_request("suffix-advance"))
+                    .await
+                    .unwrap();
+                assert_ne!(documents.owner().head_token(), owner.head_token());
+                assert!(owner.matches(documents.owner()));
+                owner
+                    .verify_archive_authority(&env, env.primary_store())
+                    .await
+                    .unwrap();
+                Ok(Some(()))
+            }
+        ))
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(live_anchor(log).base.point, cut);
+}
+
+#[tokio::test]
+async fn live_cut_survives_takeover_while_waiting_for_local_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, documents, _, cut, expiration) = legacy_cut(dir.path()).await;
+    publish_fold(&documents, &env).await;
+    let store = FilesystemObjectStore::open(dir.path().join("coordination")).unwrap();
+    let owner = documents.owner().capture_live_journal_cut_owner();
+    let head = owner.head();
+    let token = create_head(&store, head).await.unwrap();
+    let next = head
+        .next_takeover_with_node_epoch(
+            "successor",
+            1,
+            42,
+            Some(strata_node::coord::ArchiveFenceRef {
+                survivor_node: head.owner.clone(),
+                next_seq: expiration.position.0 + 1,
+            }),
+        )
+        .unwrap();
+    let fold = documents.capture_fold().unwrap();
+    let log = &env.env.log;
+    let (_shutdown, cancel) = tokio::sync::watch::channel(false);
+    let (waiting, paused) = tokio::sync::oneshot::channel();
+    let (resume, ready) = tokio::sync::oneshot::channel();
+    let reclaim = reclaim_one(&env, log, &owner, &fold, None, cancel, |_| async {
+        waiting.send(()).unwrap();
+        ready.await.unwrap();
+        let reservation = store.reserve_writes().await.unwrap();
+        owner
+            .verify_archive_authority(&env, &reservation)
+            .await
+            .map_err(|error| strata_substrate::LogError::Io(error.to_string()))?;
+        Ok(Some(reservation))
+    });
+    let takeover = async {
+        paused.await.unwrap();
+        assert!(matches!(
+            strata_node::coord::cas_update_head(&store, &token, &next)
+                .await
+                .unwrap(),
+            strata_node::coord::HeadCasOutcome::Committed { .. }
+        ));
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(reclaim, takeover);
+    assert!(result.unwrap_err().to_string().contains("fenced"));
+    assert_eq!(live_anchor(log).base.point, LogPoint::default());
+    assert_eq!(
+        log.read(cut.position, 1).await.unwrap()[0].position,
+        cut.position
+    );
+}
+
+async fn copy_fixture_store(env: &ScopedJournalEnv, dir: &Path) -> FilesystemObjectStore {
+    let destination = FilesystemObjectStore::open(dir.join("store")).unwrap();
+    let source = env.primary_store();
+    for meta in source.list(None, None).await.unwrap() {
+        let object = source.get(&meta.path, None).await.unwrap();
+        destination
+            .put(&meta.path, object.bytes, PutMode::Create)
+            .await
+            .unwrap();
+    }
+    destination
+}
+
+async fn wait_for_archive(ctx: &crate::grpc::ServerContext, position: LogPosition) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ctx.archive_durability.permits_reclamation(position) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the uploader archives through the expected position");
+}
+
+#[tokio::test]
+async fn reclamation_waits_for_the_deferred_uploader_to_install_its_cursor() {
+    use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore, ServerEnv};
+    use crate::grpc::ServerContext;
+    use strata_host::{TonicPeerTransport, TonicTransportConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (env, documents, _, cut, _) = legacy_cut(dir.path()).await;
+    publish_fold(&documents, &env).await;
+    let primary = copy_fixture_store(&env, dir.path()).await;
+    let log = &env.env.log;
+    let replica = Arc::clone(documents.owner().local_replica());
+    let mut server = ServerEnv::new(
+        ConfiguredObjectStore::Filesystem(primary.clone()),
+        Some(ConfiguredLogDevice::Shared(log.clone())),
+        TonicPeerTransport::new(TonicTransportConfig::default()),
+    )
+    .with_log_partition(PARTITION.into());
+    server.set_local_identity(
+        OWNER.into(),
+        NonZeroU64::new(documents.owner().head().owner_node_epoch)
+            .unwrap()
+            .saturating_add(1),
+    );
+    let (head, token) = load_head(server.primary_store(), PARTITION).await.unwrap();
+    let mut owner = PartitionOwner::new(OWNER, head, token, Arc::clone(&replica)).unwrap();
+    owner.recover_and_activate(&server).await.unwrap();
+    let documents = PartitionDocumentStore::open_recovered_with_overlay(
+        owner,
+        &server,
+        DocStoreConfig::default(),
+    )
+    .await
+    .unwrap();
+    let ctx = Arc::new(ServerContext::new(
+        OWNER.into(),
+        "zone-a".into(),
+        "http://127.0.0.1:9000".into(),
+        PARTITION.into(),
+        "default".into(),
+        "default".into(),
+        Arc::new(server),
+        Some(replica),
+    ));
+    ctx.set_owner_store(documents).await;
+    ctx.set_ready(true);
+    let mut shutdown = ctx.subscribe_shutdown();
+    assert_eq!(
+        reclaim_current_owner(&ctx, log, &primary, None, &mut shutdown)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(live_anchor(log).base.point, LogPoint::default());
+
+    let worker = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::archive_runtime::run(&ctx).await })
+    };
+    wait_for_archive(&ctx, cut.position).await;
+    assert!(
+        reclaim_current_owner(&ctx, log, &primary, None, &mut shutdown)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(live_anchor(log).base.point, cut);
+    let owner = ctx.owner_store().await.unwrap();
+    let later = owner
+        .lock()
+        .await
+        .put(ctx.env.as_ref(), put_request("after-deferred-resume"))
+        .await
+        .unwrap()
+        .version
+        .position;
+    wait_for_archive(&ctx, later).await;
+    ctx.trigger_shutdown();
+    worker.await.unwrap().unwrap();
+}

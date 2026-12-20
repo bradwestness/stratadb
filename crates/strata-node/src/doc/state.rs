@@ -87,11 +87,12 @@ impl DocumentState {
             return false;
         };
         let covered = manifest.applied_position;
+        let previous = self
+            .base_prefix
+            .map_or(LogPosition(0), |prefix| prefix.applied_position);
+        // Rebuilt checkpoints can have newer object versions than folds at later log positions.
         if !self.keep_tombstones
-            || manifest.manifest_version.get() <= self.base_version
-            || self
-                .base_prefix
-                .is_some_and(|prefix| covered < prefix.applied_position)
+            || (covered, manifest.manifest_version.get()) <= (previous, self.base_version)
         {
             return false;
         }

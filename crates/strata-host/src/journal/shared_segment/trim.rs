@@ -65,6 +65,14 @@ impl PartitionFrontier {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PlanError {
+    #[error(transparent)]
+    SealedPrefix(LogError),
+    #[error(transparent)]
+    Other(#[from] LogError),
+}
+
 pub(super) fn plan_oldest(
     sequence: NonZeroU64,
     segment: &SealedSegment,
@@ -73,7 +81,7 @@ pub(super) fn plan_oldest(
     load_promise: impl FnMut(u64) -> Result<Option<ReplicaMeta>, LogError>,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
     check: &dyn Fn() -> Result<(), LogError>,
-) -> Result<Option<JournalBases>, LogError> {
+) -> Result<Option<JournalBases>, PlanError> {
     let Some(mut partitions) = eligible_partitions(segment, frontiers, load_promise)? else {
         return Ok(None);
     };
@@ -84,29 +92,20 @@ pub(super) fn plan_oldest(
             }
         }
     }
-    let plan = replay_plan(
-        sequence,
-        segment,
-        partitions,
-        ReplayBudget::default(),
-        visit_suffix,
-        check,
-    )?;
+    replay_prefix(segment, &mut partitions, ReplayBudget::default(), check)
+        .map_err(PlanError::SealedPrefix)?;
+    let plan = finish_plan(sequence, partitions, visit_suffix)?;
     match (plan, previous) {
-        (Some(plan), Some(previous)) => plan.carry_forward(previous).map(Some),
+        (Some(plan), Some(previous)) => Ok(Some(plan.carry_forward(previous)?)),
         (plan, _) => Ok(plan),
     }
 }
 
-fn replay_plan(
+fn finish_plan(
     sequence: NonZeroU64,
-    segment: &SealedSegment,
     mut partitions: BTreeMap<u64, PartitionPrefix>,
-    budget: ReplayBudget,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
-    check: &dyn Fn() -> Result<(), LogError>,
 ) -> Result<Option<JournalBases>, LogError> {
-    replay_prefix(segment, &mut partitions, budget, check)?;
     if partitions.values().any(PartitionPrefix::has_logical_error) {
         verify_suffix_resets(&mut partitions, visit_suffix)?;
     }

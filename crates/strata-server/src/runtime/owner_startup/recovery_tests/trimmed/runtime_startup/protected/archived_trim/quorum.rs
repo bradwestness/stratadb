@@ -6,6 +6,8 @@ use strata_node::doc::{DocLogRecord, ReclaimedJournalStartup};
 mod fold_selection;
 #[path = "quorum/pending_fold.rs"]
 mod pending_fold;
+#[path = "quorum/runtime_reclaim.rs"]
+mod runtime_reclaim;
 #[path = "quorum/same_boot.rs"]
 mod same_boot;
 #[path = "quorum/staged.rs"]
@@ -372,18 +374,21 @@ async fn legacy_cut(dir: &Path) -> LegacyCutFixture {
 
 async fn legacy_cut_after(dir: &Path, delay: Duration) -> LegacyCutFixture {
     let env = quorum_env(dir).await;
-    let head = PartitionHead::initial(PARTITION, OWNER, [OWNER.into()].into(), 1).unwrap();
-    create_head(env.primary_store(), &head).await.unwrap();
-    let owner = activate(&env.env).await;
-    let documents =
-        PartitionDocumentStore::open_recovered_with_overlay(owner, &env, DocStoreConfig::default())
-            .await
-            .unwrap();
+    let documents = open_legacy_documents(&env).await;
     let (documents, context, cut, expiration) = write_cut_after(&env, documents, delay).await;
     let entries = env.env.log.read(LogPosition(1), 2).await.unwrap();
     assert_eq!(entries.last().unwrap().position, cut.position);
     publish_sealed_entries(&env.env, documents.owner().head(), &entries).await;
     (env, documents, context, cut, expiration)
+}
+
+async fn open_legacy_documents(env: &ScopedJournalEnv) -> PartitionDocumentStore {
+    let head = PartitionHead::initial(PARTITION, OWNER, [OWNER.into()].into(), 1).unwrap();
+    create_head(env.primary_store(), &head).await.unwrap();
+    let owner = activate(&env.env).await;
+    PartitionDocumentStore::open_recovered_with_overlay(owner, env, DocStoreConfig::default())
+        .await
+        .unwrap()
 }
 
 async fn quorum_env(dir: &Path) -> ScopedJournalEnv {

@@ -1,16 +1,19 @@
 //! Preserves a previously visible fold before its serving replay evidence changes.
 
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_substrate::{Env, LogPoint, ObjectPath, PutMode, StoreError};
 
 use super::super::{attempts::prevents_readback, read_manifest_checkpoint};
-use super::{ManifestError, ManifestStore, ObservedCurrent, SstManifest};
+use super::{
+    ManifestError, ManifestPrefix, ManifestReservation, ManifestStore, ManifestWriter,
+    ObservedCurrent, Publication, PublicationMode, SstManifest, SstRef,
+};
 
 const REFERENCE_BYTES: usize = size_of::<u64>() + size_of::<u32>();
 
-/// The verified immutable manifest of a previously published exact fold.
+/// The verified immutable manifest of a published exact cut.
 #[derive(Debug)]
 pub struct PublishedCutCheckpoint {
     point: LogPoint,
@@ -62,7 +65,7 @@ impl CutReference {
 }
 
 impl<E: Env> ManifestStore<'_, E> {
-    /// Loads the checkpoint of a superseded fold, if its original publisher preserved it.
+    /// Loads a preserved or rebuilt exact fold checkpoint.
     /// Verifies the exact scoped manifest and its journal point independently of `CURRENT`.
     pub async fn load_cut_checkpoint(
         &self,
@@ -170,6 +173,155 @@ impl<E: Env> ManifestStore<'_, E> {
             }
             Ok(_) => Err(ManifestError::ImmutableConflict(path)),
             Err(error) => Err(error),
+        }
+    }
+}
+
+impl<E: Env> ManifestWriter<'_, '_, E> {
+    pub(crate) async fn needs_cut_checkpoint(
+        &self,
+        point: LogPoint,
+    ) -> Result<bool, ManifestError> {
+        Ok(self.cut_checkpoint_base(point).await?.is_some())
+    }
+
+    async fn cut_checkpoint_base(
+        &self,
+        point: LogPoint,
+    ) -> Result<Option<ObservedCurrent>, ManifestError> {
+        let Some(current) = self.store.read_current().await? else {
+            return Ok(None);
+        };
+        if current.value.applied_position <= point.position
+            || self.store.load_cut_checkpoint(point).await?.is_some()
+        {
+            return Ok(None);
+        }
+        if current.value.writer_epoch != self.authority.epoch {
+            return Err(ManifestError::Fenced(self.authority.epoch));
+        }
+        let serving = self.store.read_visible(&current.value).await?;
+        if serving.is_none_or(|manifest| {
+            !manifest.is_content_bound()
+                || manifest
+                    .folded_replay
+                    .is_none_or(|replay| replay.last_mutation_position <= point.position)
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(current))
+    }
+
+    pub(crate) async fn verify_checkpoint_upload(
+        &self,
+        prefix: ManifestPrefix,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<(), ManifestError> {
+        SstManifest::candidate(
+            &self.store.scope,
+            NonZeroU64::MAX,
+            self.authority.epoch,
+            prefix,
+            levels,
+        )
+        .check_verified_size(&self.store.scope)?;
+        self.journal_admission(true).await?.check().await
+    }
+
+    pub(crate) async fn publish_rebuilt_checkpoint(
+        &self,
+        point: LogPoint,
+        prefix: ManifestPrefix,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<bool, ManifestError> {
+        let store = self.store;
+        let mut cut = SstManifest::candidate(
+            &store.scope,
+            NonZeroU64::MAX,
+            self.authority.epoch,
+            prefix,
+            levels,
+        );
+        cut.validate(&store.scope)?;
+        if cut.applied_position != point.position
+            || cut
+                .folded_replay
+                .is_none_or(|replay| replay.applied_epoch != point.epoch)
+        {
+            return Err(ManifestError::Invalid(
+                "rebuilt fold checkpoint point mismatch",
+            ));
+        }
+        // Keep rebuilding and reading tables independent of CURRENT's CAS.
+        PublicationMode::Fold
+            .verify_tables(store, &mut cut, None)
+            .await?;
+        let Some(base) = self.cut_checkpoint_base(point).await? else {
+            return Ok(false);
+        };
+        let reservation = self.reserve_current(base, true).await?;
+        cut.manifest_version = reservation.version();
+        let publication = Publication::new(&cut, &store.scope, store.io_mode)?;
+        publication.create(store.env.primary_store()).await?;
+
+        // Recovery requires the cut version to precede the serving fold. Make
+        // the same serving prefix visible at a newer version before exposing
+        // the checkpoint for reclamation.
+        reservation.renew_serving_fold().await?;
+        store.publish_rebuilt_reference(point, &publication).await
+    }
+}
+
+impl<E: Env> ManifestReservation<'_, '_, '_, E> {
+    async fn renew_serving_fold(&self) -> Result<(), ManifestError> {
+        let base = self.writer.read_fenced().await?;
+        if base.value.manifest_version > self.version().get() {
+            return Ok(());
+        }
+        if base.token != self.reserved.base.token {
+            return Err(ManifestError::Conflict);
+        }
+        let serving = self.base_manifest().await?.ok_or(ManifestError::Conflict)?;
+        let reservation = self.writer.reserve_current(base, true).await?;
+        reservation
+            .publish_with(
+                serving.prefix(),
+                serving.levels,
+                PublicationMode::Compaction(&mut BTreeSet::new()),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl<E: Env> ManifestStore<'_, E> {
+    async fn publish_rebuilt_reference(
+        &self,
+        point: LogPoint,
+        publication: &Publication<'_>,
+    ) -> Result<bool, ManifestError> {
+        let path = self.scope.cut_checkpoint_path(point)?;
+        let body = CutReference {
+            version: publication.manifest.manifest_version,
+            checksum: publication.checksum,
+        }
+        .encode();
+        match self
+            .io_mode
+            .put(self.env.primary_store(), &path, body, PutMode::Create)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(
+                StoreError::AlreadyExists(_)
+                | StoreError::Precondition(_)
+                | StoreError::Indeterminate(_),
+            ) => self
+                .read_cut_checkpoint(point, &path)
+                .await?
+                .map(|_| true)
+                .ok_or(ManifestError::Ambiguous(path)),
+            Err(error) => Err(error.into()),
         }
     }
 }

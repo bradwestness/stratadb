@@ -348,7 +348,7 @@ async fn check_head<E: Env>(
     Ok(())
 }
 
-async fn read_head<E: Env>(
+pub(super) async fn read_head<E: Env>(
     env: &E,
     partition: &str,
 ) -> Result<(PartitionHead, VersionToken), DocError> {
@@ -358,7 +358,7 @@ async fn read_head<E: Env>(
         .map_err(DocError::from)
 }
 
-async fn with_metadata_deadline<E: Env, T>(
+pub(super) async fn with_metadata_deadline<E: Env, T>(
     env: &E,
     operation: impl Future<Output = Result<T, DocError>>,
 ) -> Result<T, DocError> {

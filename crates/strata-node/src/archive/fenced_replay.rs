@@ -59,6 +59,7 @@ pub struct TakeoverSnapshot<'a, S> {
     store: &'a S,
     head: PartitionHead,
     token: VersionToken,
+    allow_acknowledgement_advance: bool,
     pub(crate) checkpoint_plan: Option<Arc<super::CheckpointReadPlan>>,
 }
 
@@ -74,12 +75,19 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
             store,
             head,
             token,
+            allow_acknowledgement_advance: false,
             checkpoint_plan: None,
         }
     }
 
+    pub(crate) const fn with_acknowledgement_advance(mut self, allowed: bool) -> Self {
+        self.allow_acknowledgement_advance = allowed;
+        self
+    }
+
     pub(crate) fn with_checkpoint_plan(&self, plan: Arc<super::CheckpointReadPlan>) -> Self {
         let mut snapshot = Self::from_claim(self.store, self.head.clone(), self.token.clone());
+        snapshot.allow_acknowledgement_advance = self.allow_acknowledgement_advance;
         snapshot.checkpoint_plan = Some(plan);
         snapshot
     }
@@ -137,6 +145,9 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         let (head, token) = load_head(self.store, &self.head.partition_id)
             .await
             .map_err(ArchiveReadError::from)?;
+        if self.allow_acknowledgement_advance && self.head.acknowledgement_precedes(&head) {
+            return Ok(());
+        }
         self.verify_head(head.generation, &token)
     }
 
@@ -240,7 +251,13 @@ impl<'a, S: ObjectStore> FencedReplay<'a, S> {
             incarnation.node_epoch,
         )
         .await?;
-        snapshot.verify_head(archive.generation(), &head_token)?;
+        if snapshot.allow_acknowledgement_advance
+            && archive.generation() == snapshot.head.generation
+        {
+            snapshot.verify_current().await?;
+        } else {
+            snapshot.verify_head(archive.generation(), &head_token)?;
+        }
         // The reserved terminal slot must contain the fence, so never pass its
         // bytes through the entry decoder even if it has been replaced by data.
         let replay = CatalogReplay::new(archive, after, stream.fence.sequence - 1, through)?;

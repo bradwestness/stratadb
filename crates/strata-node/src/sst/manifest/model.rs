@@ -153,6 +153,26 @@ pub struct SstManifest {
 }
 
 impl SstManifest {
+    pub(super) fn candidate(
+        scope: &ManifestScope,
+        version: NonZeroU64,
+        writer_epoch: Epoch,
+        prefix: ManifestPrefix,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Self {
+        Self {
+            generation: scope.generation(),
+            partition_id: scope.partition_id().to_owned(),
+            manifest_version: version,
+            writer_epoch,
+            applied_position: prefix.applied_position,
+            applied_hlc_us: prefix.applied_hlc_us,
+            folded_replay: prefix.folded_replay,
+            table_refs_verified: true,
+            levels,
+        }
+    }
+
     pub(crate) const fn prefix(&self) -> ManifestPrefix {
         ManifestPrefix {
             applied_position: self.applied_position,

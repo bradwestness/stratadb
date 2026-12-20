@@ -4,6 +4,7 @@ mod adoption;
 mod attempt;
 mod batch;
 mod compaction;
+mod cut_checkpoint;
 
 use std::num::NonZeroU64;
 use std::sync::Arc;

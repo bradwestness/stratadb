@@ -365,7 +365,7 @@ async fn trim_budget_rejects_a_backlog_that_grows_after_planning() {
             .exists()
     );
 
-    let trimmer = trimmer.with_max_retained_segments(1);
+    let trimmer = trimmer.for_live_maintenance();
     let mut plan = trimmer
         .plan_oldest_trim(frontiers.clone())
         .await

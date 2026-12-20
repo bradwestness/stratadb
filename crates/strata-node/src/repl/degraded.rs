@@ -239,7 +239,16 @@ pub(super) async fn verify_authority<E: Env>(
     target_pos: LogPosition,
     check: StoreCheck,
 ) -> Result<(PartitionHead, VersionToken), ReplError> {
-    let store = env.primary_store();
+    verify_authority_in(env.primary_store(), head, node_id, target_pos, check).await
+}
+
+pub(super) async fn verify_authority_in(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+    node_id: &str,
+    target_pos: LogPosition,
+    check: StoreCheck,
+) -> Result<(PartitionHead, VersionToken), ReplError> {
     let (current, token) = match load_head(store, &head.partition_id).await {
         Ok(loaded) => loaded,
         Err(CoordError::Store(err)) => {

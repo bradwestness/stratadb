@@ -138,6 +138,16 @@ impl Default for ArchiveDurability {
 }
 
 impl ArchiveDurability {
+    /// The legacy uploader has installed its resume plan and durably passed this cut.
+    pub(crate) fn permits_reclamation(&self, cut: LogPosition) -> bool {
+        let coverage = self.coverage.borrow();
+        coverage.is_open()
+            && coverage.resumed.as_ref().is_some_and(|resume| {
+                resume.point().position >= cut
+                    || coverage.live.back().is_some_and(|slot| slot.through >= cut)
+            })
+    }
+
     pub(crate) fn check_profile(profile: TierProfile) -> Result<(), Status> {
         if profile != TierProfile::Full {
             return Err(Status::unimplemented(

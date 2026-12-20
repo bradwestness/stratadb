@@ -3,6 +3,9 @@ use crate::journal::segment_names::BASES_FILE;
 use super::*;
 use strata_substrate::LogReplayAnchor;
 
+mod admission;
+mod rotation;
+
 const SLOT: u64 = 7;
 const CARRIED_SLOT: u64 = 9;
 
@@ -56,19 +59,38 @@ fn assert_unpublished(dir: &TempDir) {
 }
 
 #[tokio::test]
+async fn guarded_cut_rechecks_the_promise_after_external_authorization() {
+    let dir = TempDir::new().unwrap();
+    let (_, log) = open_partition(&dir).await;
+    let guard = log.capture_trim_guard(Epoch(1)).unwrap().unwrap();
+    let planned = plan(&log).await;
+    assert_eq!(
+        log.reclaim_oldest_guarded_if(point(2), planned, &guard, async {
+            log.save_meta(&promise(2)).await?;
+            Ok(true)
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_unpublished(&dir);
+    assert_eq!(log.load_meta().await.unwrap(), Some(promise(2)));
+}
+
+#[tokio::test]
 async fn guarded_cut_accepts_the_same_authority_after_a_suffix_append() {
     let dir = TempDir::new().unwrap();
     let (_, log) = open_partition(&dir).await;
     let guard = guard(&log);
     let plan = plan(&log).await;
-    log.append(Some(point(2).position), &[entry(3, b"later")])
-        .await
-        .unwrap();
-
     assert_eq!(
-        log.reclaim_oldest_guarded(point(2), plan, &guard)
-            .await
-            .unwrap(),
+        log.reclaim_oldest_guarded_if(point(2), plan, &guard, async {
+            log.append(Some(point(2).position), &[entry(3, b"later")])
+                .await?;
+            Ok(true)
+        })
+        .await
+        .unwrap(),
         Some(FIRST)
     );
     assert!(!segment_path(dir.path(), FIRST).exists());
@@ -77,6 +99,37 @@ async fn guarded_cut_accepts_the_same_authority_after_a_suffix_append() {
         point(1),
         Some(b"verified"),
         &[entry(2, b"retained"), entry(3, b"later")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn guarded_cut_accepts_append_only_rotation_after_verification() {
+    static PAYLOAD: [u8; 700] = [b'a'; 700];
+    let dir = TempDir::new().unwrap();
+    let (_, log) = open_partition(&dir).await;
+    let guard = guard(&log);
+    let plan = plan(&log).await;
+    assert_eq!(
+        log.reclaim_oldest_guarded_if(point(2), plan, &guard, async {
+            log.append(None, &[entry(3, &PAYLOAD)]).await?;
+            log.append(None, &[entry(4, &PAYLOAD)]).await?;
+            Ok(true)
+        })
+        .await
+        .unwrap(),
+        Some(FIRST)
+    );
+    assert!(segment_path(dir.path(), SECOND).is_file());
+    assert_view(
+        &log,
+        point(1),
+        Some(b"verified"),
+        &[
+            entry(2, b"retained"),
+            entry(3, &PAYLOAD),
+            entry(4, &PAYLOAD),
+        ],
     )
     .await;
 }
@@ -284,4 +337,59 @@ async fn guarded_cut_preserves_committed_context_for_a_carried_partition() {
     let pool = PartitionJournals::open(dir.path(), config).unwrap();
     let carried = pool.partition(CARRIED_SLOT).await.unwrap();
     assert_view(&carried, point(1), Some(b"right"), &[entry(2, b"active")]).await;
+}
+
+#[tokio::test]
+async fn fold_scan_waits_for_maintenance_and_observes_the_exact_boundary() {
+    let dir = TempDir::new().unwrap();
+    let (_, log) = open_partition(&dir).await;
+    let trimmer = log.trimmer().for_live_maintenance();
+    let permit = trimmer.runtime.trim_permit.acquire().await.unwrap();
+    let mut observation =
+        std::pin::pin!(trimmer.sealed_fold_target(SLOT, point(2), LogPosition(0)));
+    assert!(futures::poll!(&mut observation).is_pending());
+    assert!(futures::poll!(&mut observation).is_pending());
+    drop(permit);
+    assert_eq!(
+        observation.await.unwrap(),
+        SealedFoldTarget::Ready(point(1))
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_queued_reclaim_and_the_journal_reopens() {
+    let dir = TempDir::new().unwrap();
+    let (pool, log) = open_partition(&dir).await;
+    let planned = plan(&log).await;
+    let guard = guard(&log);
+    let trimmer = log.trimmer();
+    let permit = trimmer.runtime.trim_permit.acquire().await.unwrap();
+    let (shutdown, cancel) = tokio::sync::watch::channel(false);
+    {
+        let mut reclaim = std::pin::pin!(log.reclaim_oldest_reserved(
+            point(2),
+            planned,
+            &guard,
+            async { Err::<Option<()>, _>(LogError::Io("unexpected authorization".into())) },
+            Some(cancel),
+        ));
+        assert!(futures::poll!(&mut reclaim).is_pending());
+        shutdown.send(true).unwrap();
+        assert_eq!(reclaim.await.unwrap(), None);
+    }
+    drop(permit);
+    drop((trimmer, log, pool));
+    let reopened = PartitionJournals::open(
+        dir.path(),
+        JournalConfig {
+            max_segment_bytes: LIMIT,
+            ..JournalConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        anchor(&reopened.partition(SLOT).await.unwrap()).base.point,
+        LogPoint::default()
+    );
+    assert_unpublished(&dir);
 }

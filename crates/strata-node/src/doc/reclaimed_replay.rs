@@ -8,12 +8,12 @@ mod startup;
 use std::num::NonZeroU64;
 
 use strata_substrate::{
-    Env, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
-    ObjectStore,
+    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase,
+    MAX_LOG_REPLAY_CONTEXT_BYTES, ObjectStore,
 };
 use thiserror::Error;
 
-use crate::repl::{LogRecord, PartitionOwner, ReplError};
+use crate::repl::{LogRecord, PartitionOwner, ReplError, ReplicaState};
 use crate::sst::{
     SstStoreError,
     manifest::{
@@ -22,7 +22,7 @@ use crate::sst::{
     },
 };
 
-use super::base_recovery::{RecoveredFold, scope};
+use super::base_recovery::{RecoveredFold, scope, scope_at_head};
 use super::idempotency::idempotency_cutoff;
 use super::{DocError, DocLogRecord};
 
@@ -117,7 +117,7 @@ impl DocumentReplayContext {
         Self::from_cut_manifest(scope, base, expiration_entry, manifest, checksum)
     }
 
-    /// Describes a cut whose exact fold was preserved before the serving prefix advanced.
+    /// Describes a cut with a published exact fold checkpoint.
     /// Archive coverage and the retained expiry evidence still need verification before trimming.
     pub fn from_published_cut(
         scope: ManifestScope,
@@ -213,7 +213,14 @@ impl DocumentReplayContext {
         let context =
             Self::verify_coverage(base, &scope(owner)?, fold, env.primary_store()).await?;
         let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-        context.verify_expiration(owner, log).await?;
+        context
+            .verify_expiration(
+                log,
+                owner.local_replica(),
+                owner.head().epoch,
+                owner.commit_index(),
+            )
+            .await?;
         Ok(context)
     }
 
@@ -295,10 +302,6 @@ impl DocumentReplayContext {
         Ok(())
     }
 
-    pub(super) const fn checkpoint_version(&self) -> NonZeroU64 {
-        self.checkpoint.version
-    }
-
     pub(super) async fn load_checkpoint(
         &self,
         store: &impl ObjectStore,
@@ -317,15 +320,16 @@ impl DocumentReplayContext {
 
     async fn verify_expiration(
         &self,
-        owner: &PartitionOwner,
         log: &impl LogDevice,
+        replica: &ReplicaState,
+        epoch: Epoch,
+        committed: LogPosition,
     ) -> Result<(), DocError> {
         let point = self.expiration_entry;
-        let entry = owner
-            .local_replica()
-            .committed_document_entry(log, owner.head().epoch, point)
+        let entry = replica
+            .committed_document_entry(log, epoch, point)
             .await?
-            .filter(|_| owner.commit_index() >= point.position)
+            .filter(|_| committed >= point.position)
             .ok_or(ReclaimedReplayError::ExpiryProof(point))?;
         self.verify_expiration_entry(&entry)
     }

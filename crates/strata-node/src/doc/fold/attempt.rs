@@ -221,7 +221,10 @@ impl FoldAttempt {
     }
 }
 
-fn prepend_tables(mut levels: Vec<Vec<SstRef>>, tables: &[PreparedTable]) -> Vec<Vec<SstRef>> {
+pub(super) fn prepend_tables(
+    mut levels: Vec<Vec<SstRef>>,
+    tables: &[PreparedTable],
+) -> Vec<Vec<SstRef>> {
     if tables.is_empty() {
         return levels;
     }
@@ -234,7 +237,7 @@ fn prepend_tables(mut levels: Vec<Vec<SstRef>>, tables: &[PreparedTable]) -> Vec
     levels
 }
 
-fn prepare_tables<E: Env>(
+pub(super) fn prepare_tables<E: Env>(
     store: &SstStore<'_, E>,
     records: impl Iterator<Item = SstRecord>,
 ) -> Result<Vec<PreparedTable>, FoldError> {

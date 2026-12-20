@@ -3,14 +3,16 @@
 use strata_substrate::{Env, LogEntry, LogPoint, LogPosition, ReplicaMeta};
 
 use crate::doc::DocError;
-use crate::repl::{PartitionOwner, ReplError, ReplicaState, replica::DocumentBoundary};
+use crate::repl::{
+    JournalCutOwner, PartitionOwner, ReplError, ReplicaState, replica::DocumentBoundary,
+};
 use crate::sst::{
     SstStoreError,
     manifest::{ManifestPrefix, ManifestScope, ManifestStore, PublishedCutCheckpoint, SstManifest},
 };
 
 use super::startup::{read_startup_manifest, retry_startup_metadata};
-use super::{DocumentReplayContext, expiration_timestamp, scope};
+use super::{DocumentReplayContext, expiration_timestamp, scope_at_head};
 
 impl DocumentReplayContext {
     /// Prepares a proposed cut using its retained exact fold and the serving fold.
@@ -23,22 +25,37 @@ impl DocumentReplayContext {
         env: &E,
         cut: LogPoint,
     ) -> Result<Option<Self>, DocError> {
-        if !owner.is_ready() || cut.position.0 == 0 || cut.position >= owner.commit_index() {
+        owner
+            .capture_journal_cut_owner()
+            .select_fold_cut(env, cut)
+            .await
+    }
+}
+
+impl JournalCutOwner {
+    /// Verifies the exact-cut and serving folds against the captured committed prefix.
+    /// Returns `None` until a retained mutation proves expiry for this cut.
+    pub async fn select_fold_cut<E: Env>(
+        &self,
+        env: &E,
+        cut: LogPoint,
+    ) -> Result<Option<DocumentReplayContext>, DocError> {
+        if !self.ready || cut.position.0 == 0 || cut.position >= self.committed {
             return Ok(None);
         }
-        let scope = scope(owner)?;
+        let scope = scope_at_head(&self.head)?;
         let store = ManifestStore::new(env, scope.clone())
             .map_err(SstStoreError::from)?
             .with_background_readback();
-        let head = owner.head();
-        let authority = Some((head, owner.head_token()));
+        let head = &self.head;
+        let authority = Some((head, &self.token));
         let serving =
             retry_startup_metadata(env, || read_startup_manifest(&store, head.epoch), authority)
                 .await?;
         let Some(serving) = serving
             .and_then(|snapshot| snapshot.manifest)
             .filter(|manifest| {
-                manifest.is_content_bound() && manifest.applied_position <= owner.commit_index()
+                manifest.is_content_bound() && manifest.applied_position <= self.committed
             })
         else {
             return Ok(None);
@@ -65,12 +82,12 @@ impl DocumentReplayContext {
         let Some(exact) = exact else {
             return Ok(None);
         };
-        select_fold_candidate(owner, env, scope, &exact, &serving, expiration).await
+        select_fold_candidate(self, env, scope, &exact, &serving, expiration).await
     }
 }
 
 async fn select_fold_candidate<E: Env>(
-    owner: &PartitionOwner,
+    owner: &JournalCutOwner,
     env: &E,
     scope: ManifestScope,
     exact: &PublishedCutCheckpoint,
@@ -81,7 +98,7 @@ async fn select_fold_candidate<E: Env>(
     let log = env
         .log_device_for_partition(&head.partition_id)
         .ok_or(ReplError::MissingLogDevice)?;
-    let replica = owner.local_replica();
+    let replica = &owner.replica;
     let Some((boundary, entry)) = replica
         .committed_entry_for_cut(log, head.epoch, exact.point(), expiration)
         .await?

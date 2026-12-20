@@ -43,7 +43,7 @@ pub use fenced_restore::{
 pub(crate) use fenced_restore::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
 };
-pub use owner::PartitionOwner;
+pub use owner::{JournalCutOwner, PartitionOwner};
 pub use protected_takeover::{
     ProtectedArchiveTakeover, ProtectedTakeoverError, takeover_and_activate_protected,
     takeover_and_activate_protected_staged,

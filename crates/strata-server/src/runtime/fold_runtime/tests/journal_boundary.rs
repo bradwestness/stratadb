@@ -141,6 +141,101 @@ async fn a_boundary_that_cannot_be_scheduled_does_not_block_ordinary_folds() {
 }
 
 #[tokio::test]
+async fn filesystem_boundary_timeouts_fall_back_to_publishing_an_ordinary_fold() {
+    verify_fold_while_maintenance_is_busy(true).await;
+}
+
+#[tokio::test]
+async fn non_filesystem_folds_keep_the_nonblocking_maintenance_probe() {
+    verify_fold_while_maintenance_is_busy(false).await;
+}
+
+async fn verify_fold_while_maintenance_is_busy(filesystem: bool) {
+    use std::collections::BTreeMap;
+    use tokio::{sync::oneshot, time::Instant};
+
+    use super::super::journal_boundary::OBSERVATION_BUDGET;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = PartitionJournal::open_bound(dir.path().join("journal"), small_segments(), 0, "p0")
+        .unwrap();
+    let objects = if filesystem {
+        ConfiguredObjectStore::Filesystem(
+            FilesystemObjectStore::open(dir.path().join("primary")).unwrap(),
+        )
+    } else {
+        ConfiguredObjectStore::Memory(MemoryObjectStore::default())
+    };
+    let ctx = owner_with_storage(objects, ConfiguredLogDevice::Shared(log.clone())).await;
+    let fold = append_documents(&ctx).await;
+    let scope = fold.scope().unwrap();
+    let applied = fold.applied_point(ctx.env.as_ref()).await.unwrap();
+    let guard = log.capture_trim_guard(applied.epoch).unwrap().unwrap();
+    let slot = log.partition_id();
+    let mut plan = log
+        .trimmer()
+        .plan_oldest_trim(BTreeMap::from([(slot, applied)]))
+        .await
+        .unwrap()
+        .unwrap();
+    let cut = plan.bases().partitions()[&slot].point;
+    plan.set_replay_context(slot, cut, b"unused test context")
+        .unwrap();
+    let (entered, waiting) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let reclaim = log.reclaim_oldest_guarded_if(applied, plan, &guard, async {
+        entered.send(()).unwrap();
+        resume.await.unwrap();
+        Ok(false)
+    });
+    let folding = async {
+        waiting.await.unwrap();
+        tokio::time::pause();
+        let start = Instant::now();
+        let metadata = ManifestStore::new(ctx.env.as_ref(), scope.clone()).unwrap();
+        let mut worker = Worker::default();
+        let publication = Mutex::new(());
+        worker.tick(&ctx, &publication, immediate()).await.unwrap();
+        assert_eq!(start.elapsed() >= OBSERVATION_BUDGET, filesystem);
+        assert!(worker.boundary_retry == BoundaryRetry::ObserveAgain);
+        assert!(metadata.load_current().await.unwrap().is_none());
+        worker.tick(&ctx, &publication, immediate()).await.unwrap();
+        assert_eq!(
+            metadata
+                .load_current()
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_position,
+            applied.position
+        );
+        tokio::time::resume();
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(reclaim, folding);
+    assert_eq!(result.unwrap(), None);
+    if filesystem {
+        let metadata = ManifestStore::new(ctx.env.as_ref(), scope).unwrap();
+        assert!(metadata.load_cut_checkpoint(cut).await.unwrap().is_none());
+        assert!(
+            fold.rebuild_cut_checkpoint(ctx.env.as_ref(), cut, guard.replay_anchor())
+                .await
+                .unwrap()
+        );
+        assert!(metadata.load_cut_checkpoint(cut).await.unwrap().is_some());
+        assert_eq!(
+            metadata
+                .load_current()
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_position,
+            applied.position
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_oversized_capped_fold_retries_with_a_fresh_unrestricted_capture() {
     let dir = tempfile::tempdir().unwrap();
     let config = JournalConfig {

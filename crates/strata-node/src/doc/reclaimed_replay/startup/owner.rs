@@ -60,7 +60,8 @@ impl ReclaimedJournalStartup {
         verify_reclaimed_owner_mode(&self.head)?;
         let scope = startup_scope(&self.head)?;
         let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
-        let serving = verify_serving_fold(env, replica, &self.head, &self.token, &context).await?;
+        let serving =
+            verify_serving_fold(env, replica, &self.head, Some(&self.token), &context).await?;
         if let Some(entry) = serving
             .applied
             .map(|suffix| suffix.entry)
@@ -165,7 +166,7 @@ pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrima
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,
-    token: &VersionToken,
+    token: Option<&VersionToken>,
     context: &DocumentReplayContext,
 ) -> Result<VerifiedServingFold, DocError> {
     let scope = &context.scope;
@@ -177,7 +178,7 @@ pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrima
     let published = retry_startup_metadata(
         env,
         || read_startup_manifest(&manifests, head.epoch),
-        Some((head, token)),
+        token.map(|token| (head, token)),
     )
     .await?
     .ok_or_else(missing)?;
