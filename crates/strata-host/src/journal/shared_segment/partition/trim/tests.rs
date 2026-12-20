@@ -1,4 +1,5 @@
 mod faults;
+mod fold_targets;
 
 use bytes::Bytes;
 use strata_node::doc::{CommittedMutation, DocLogRecord, DocRecordKind};
@@ -66,6 +67,13 @@ const CHECKPOINT: LogRecoveryCheckpoint = LogRecoveryCheckpoint {
 };
 
 fn prepare(dir: &TempDir) -> JournalConfig {
+    prepare_with_second(dir, [record(7, 2)])
+}
+
+fn prepare_with_second(
+    dir: &TempDir,
+    second: impl IntoIterator<Item = SegmentRecord>,
+) -> JournalConfig {
     let checkpoint = SegmentRecord::Checkpoint(CheckpointRecord {
         partition_id: 7,
         checkpoint: CHECKPOINT,
@@ -77,7 +85,7 @@ fn prepare(dir: &TempDir) -> JournalConfig {
         LIMIT,
     )
     .unwrap();
-    write_sealed_segment(dir.path(), SECOND, [record(7, 2)], LIMIT).unwrap();
+    write_sealed_segment(dir.path(), SECOND, second, LIMIT).unwrap();
     let mut journal = NodeJournal::open(dir.path(), LIMIT).unwrap();
     for id in [7, 9] {
         journal
@@ -481,7 +489,7 @@ async fn writer_advances_during_verification_and_rejects_the_stale_cut() {
         .await
         .unwrap();
     resume.send(()).unwrap();
-    assert_eq!(trim.await.unwrap().unwrap(), None);
+    assert!(matches!(trim.await.unwrap().unwrap(), ScanOutcome::Changed));
     assert!(segment_path(dir.path(), FIRST).exists());
     assert_view(&right, point(1), None, &[entry(2, b"after reset")]).await;
 }

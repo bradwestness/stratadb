@@ -338,7 +338,8 @@ fn plan_with_one_epoch_run(
     write_sealed_segment(dir.path(), FIRST, records, LIMIT).unwrap();
     let oldest = SealedSegment::open(dir.path(), FIRST).unwrap();
     let frontiers = BTreeMap::from([(7, point(5, 4)), (8, point(5, 4)), (9, point(5, 4))]);
-    let partitions = eligible_partitions(&oldest, &frontiers, |_| {
+    let bounds = PlanFrontiers::Retained(&frontiers);
+    let partitions = eligible_partitions(&oldest, bounds, |_| {
         Ok(Some(ReplicaMeta {
             promised_epoch: Epoch(4),
             ..ReplicaMeta::default()
@@ -449,7 +450,7 @@ fn a_reset_in_the_oldest_segment_clears_workspace_exhaustion() {
 fn repeated_tip_replacements_after_budget_exhaustion_use_one_lookup() {
     let mut budget = ReplayBudget::with_run_limit(0);
     let mut partition = PartitionPrefix {
-        frontier: point(3, 4),
+        frontier: PartitionFrontier::Retained(point(3, 4)),
         state: Prefix::default(),
         logical_error: None,
         reset_in_suffix: false,

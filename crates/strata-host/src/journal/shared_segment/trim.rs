@@ -20,10 +20,55 @@ pub(super) use suffix::verify_surviving_suffix;
 
 type SuffixVisitor<'a> = dyn FnMut(SegmentRecord) -> Result<(), LogError> + 'a;
 
+#[derive(Clone, Copy)]
+pub(super) enum PlanFrontiers<'a> {
+    Retained(&'a BTreeMap<u64, LogPoint>),
+    Applied(&'a BTreeMap<u64, LogPoint>),
+}
+
+impl PlanFrontiers<'_> {
+    fn for_extent(self, slot: u64, position: LogPosition) -> Option<PartitionFrontier> {
+        match self {
+            Self::Retained(points) => points
+                .get(&slot)
+                .filter(|point| point.position > position && point.epoch.0 != 0)
+                .copied()
+                .map(PartitionFrontier::Retained),
+            Self::Applied(points) => points
+                .get(&slot)
+                .filter(|point| (point.position.0 == 0) == (point.epoch.0 == 0))
+                .copied()
+                .map(PartitionFrontier::Applied),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PartitionFrontier {
+    Retained(LogPoint),
+    Applied(LogPoint),
+}
+
+impl PartitionFrontier {
+    const fn point(self) -> LogPoint {
+        match self {
+            Self::Retained(point) | Self::Applied(point) => point,
+        }
+    }
+
+    fn covers(self, base: LogPoint) -> bool {
+        match self {
+            Self::Retained(point) => base.epoch <= point.epoch,
+            Self::Applied(point) if base.position == point.position => base == point,
+            Self::Applied(point) => base.position < point.position && base.epoch <= point.epoch,
+        }
+    }
+}
+
 pub(super) fn plan_oldest(
     sequence: NonZeroU64,
     segment: &SealedSegment,
-    frontiers: &BTreeMap<u64, LogPoint>,
+    frontiers: PlanFrontiers<'_>,
     previous: Option<&JournalBases>,
     load_promise: impl FnMut(u64) -> Result<Option<ReplicaMeta>, LogError>,
     visit_suffix: impl FnOnce(&mut SuffixVisitor<'_>) -> Result<(), LogError>,
@@ -135,16 +180,13 @@ fn collect_bases(
 
 fn eligible_partitions(
     segment: &SealedSegment,
-    frontiers: &BTreeMap<u64, LogPoint>,
+    frontiers: PlanFrontiers<'_>,
     mut load_promise: impl FnMut(u64) -> Result<Option<ReplicaMeta>, LogError>,
 ) -> Result<Option<BTreeMap<u64, PartitionPrefix>>, LogError> {
     let mut partitions = BTreeMap::new();
     for extent in segment.index().extents() {
         let slot = extent.partition_id;
-        let Some(&frontier) = frontiers
-            .get(&slot)
-            .filter(|point| point.position > extent.max_position && point.epoch.0 != 0)
-        else {
+        let Some(frontier) = frontiers.for_extent(slot, extent.max_position) else {
             return Ok(None);
         };
         if partitions.contains_key(&slot) {
@@ -153,7 +195,7 @@ fn eligible_partitions(
         let Some(meta) = load_promise(slot)? else {
             return Ok(None);
         };
-        if frontier.epoch > meta.promised_epoch || partitions.len() == MAX_BASE_PARTITIONS {
+        if frontier.point().epoch > meta.promised_epoch || partitions.len() == MAX_BASE_PARTITIONS {
             return Ok(None);
         }
         partitions.insert(
@@ -170,7 +212,7 @@ fn eligible_partitions(
 }
 
 struct PartitionPrefix {
-    frontier: LogPoint,
+    frontier: PartitionFrontier,
     state: Prefix,
     logical_error: Option<LogError>,
     reset_in_suffix: bool,
@@ -217,6 +259,6 @@ impl PartitionPrefix {
             return Err(error);
         }
         let base = self.state.journal_base()?;
-        Ok((base.point.epoch <= self.frontier.epoch).then_some(base))
+        Ok(self.frontier.covers(base.point).then_some(base))
     }
 }
