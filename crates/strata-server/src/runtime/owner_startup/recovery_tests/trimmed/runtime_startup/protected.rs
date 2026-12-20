@@ -12,8 +12,10 @@ use crate::protected_takeover::{TakeoverPolicy, run_until_owner};
 use super::super::sealed_checkpoint::reclaim_sealed_journal;
 use super::*;
 
-#[path = "protected/ambiguous_activation.rs"]
-mod ambiguous_activation;
+#[path = "protected/activation_write.rs"]
+mod activation_write;
+#[path = "protected/pending_claim.rs"]
+mod pending_claim;
 
 #[tokio::test]
 async fn reclaimed_legacy_replica_recovers_from_confirmed_seals_and_restarts() {

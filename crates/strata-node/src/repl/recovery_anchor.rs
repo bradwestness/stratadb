@@ -13,6 +13,26 @@ mod selection;
 pub(super) use archived::{ArchivedTranscript, capture_reclaimed};
 pub(super) use selection::prepare_checkpoint;
 
+/// Checks the authoritative claim pin before the replica's commit index is restored.
+pub(crate) async fn verify_startup_claim_checkpoint(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: &SealedRecoveryAnchor,
+    pin: &SealedRecoveryAnchor,
+) -> Result<(), FencedRestoreError> {
+    if !matches_history(local, snapshot, pin.point, cut.point.position).await? {
+        return Err(FencedRestoreError::Anchor(pin.point));
+    }
+    let mut remaining_slots = super::MAX_PLANNED_RESTORE_SLOTS;
+    let prefix =
+        archived::scan_through_cut(snapshot, cut, None, Some(&mut remaining_slots)).await?;
+    if archived::extend_retained(log, local, pin.point, &[], prefix).await? != Some(pin.digest) {
+        return Err(FencedRestoreError::Anchor(pin.point));
+    }
+    Ok(())
+}
+
 pub(super) async fn capture(
     log: &impl LogDevice,
     local: &ReplicaState,

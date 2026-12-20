@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::grpc::ServerContext;
-use crate::runtime::retry_reclaimed_proof;
+use crate::runtime::{ReclaimedStartupTarget, retry_reclaimed_proof};
 
 use super::{
     ArchiveDrive, ArchiveSource, ArchiveWorker, ProofCancelled, resume, validate_staged_scope,
@@ -276,8 +276,8 @@ pub(crate) async fn recover_passive_replica<E: SharedPrimaryStore>(
     fenced: anyhow::Error,
 ) -> Result<(PartitionHead, VersionToken)> {
     // A previous owner's legacy coverage alone cannot establish a passive commit floor.
-    Box::pin(retry_reclaimed_proof(env, replica, None, |head| {
-        Ok(head.owner != node_id)
+    Box::pin(retry_reclaimed_proof(env, replica, |head| {
+        Ok((head.owner != node_id).then_some(ReclaimedStartupTarget::Replica))
     }))
     .await
     .context("verify reclaimed replica after startup archive was fenced")?

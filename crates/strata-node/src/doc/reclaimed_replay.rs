@@ -51,6 +51,8 @@ pub enum ReclaimedReplayError {
     ExpiryProof(LogPoint),
     #[error("no authoritative commit evidence covers the retained expiration entry at {0:?}")]
     StartupCommitProof(LogPoint),
+    #[error("pending sealed claim checkpoint: {0}")]
+    StartupSealedCheckpoint(crate::repl::FencedRestoreError),
 }
 
 /// Document metadata captured at a journal cut whose records have been folded and archived.

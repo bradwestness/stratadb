@@ -9,14 +9,14 @@ use strata_substrate::{
     Stored,
 };
 
-pub(super) struct ArchiveReadback<'a, S, C> {
+pub(crate) struct ArchiveReadback<'a, S, C> {
     store: &'a S,
     clock: &'a C,
     timeout: Duration,
 }
 
 impl<'a, S, C: Clock> ArchiveReadback<'a, S, C> {
-    pub(super) const fn new(store: &'a S, clock: &'a C, timeout: Duration) -> Self {
+    pub(crate) const fn new(store: &'a S, clock: &'a C, timeout: Duration) -> Self {
         Self {
             store,
             clock,

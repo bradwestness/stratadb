@@ -1,5 +1,8 @@
 //! Selects the store's execution path without changing its durability guarantees.
 
+mod archive_readback;
+pub(crate) use archive_readback::ArchiveReadback;
+
 use bytes::Bytes;
 use strata_substrate::{
     ByteRange, Object, ObjectPath, ObjectStore, PutAdmission, PutMode, StoreError, Stored,

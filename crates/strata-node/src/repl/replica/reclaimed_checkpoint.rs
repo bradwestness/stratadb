@@ -16,6 +16,7 @@ pub(crate) struct ReclaimedStartupCommit<'a> {
     pub(crate) expiration: &'a LogEntry,
     pub(crate) witness: &'a LogEntry,
     pub(crate) sealed_digest: Option<[u8; 32]>,
+    pub(crate) max_promise: Epoch,
 }
 
 pub(in crate::repl) struct ReclaimedCheckpoint {
@@ -54,7 +55,7 @@ impl ReplicaState {
     ) -> Result<(), R> {
         let mut state = self.inner.lock().await;
         let promised_epoch = state.promised_epoch();
-        if promised_epoch > proof.head.epoch {
+        if promised_epoch > proof.max_promise {
             return Err(ReplError::Fenced { promised_epoch }.into());
         }
         if proof.head.partition_id != self.partition_id()

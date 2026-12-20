@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use strata_node::archive::TakeoverSnapshot;
 use strata_node::coord::{A5ArchiveMode, LivenessTracker, StormGuard};
 use strata_node::repl::{
-    FailoverOutcome, ProtectedArchiveTakeover, takeover_and_activate_protected,
+    FailoverOutcome, ProtectedArchiveTakeover, ProtectedTakeoverError,
+    takeover_and_activate_protected,
 };
 use strata_substrate::{ByteRange, Object, ObjectMeta, Redundancy, Stored};
 
@@ -24,41 +25,8 @@ async fn reclaimed_legacy_takeover_installs_after_losing_its_activation_receipt(
     let replica = ctx.replica.as_ref().unwrap();
     assert_eq!(replica.replay_base().await, fixture.cut);
     assert!(ctx.owner_store().await.is_none());
-    let env = ServerEnvWithStore {
-        env: Arc::clone(&ctx.env),
-        store: Arc::new(LostActivationReceipt {
-            inner: ctx.env.shared_primary_store(),
-            head: head_path(PARTITION).unwrap(),
-            unavailable_reads: AtomicUsize::new(0),
-            failed_reads: AtomicUsize::new(0),
-        }),
-    };
-    let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
-        .await
-        .unwrap();
-    let request = ProtectedArchiveTakeover {
-        snapshot: &snapshot,
-        local_replica: Arc::clone(replica),
-        historical_classes: BTreeMap::new(),
-        base_stagger: Duration::ZERO,
-    };
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(10),
-        Box::pin(takeover_and_activate_protected(
-            &env,
-            PEER,
-            &mut LivenessTracker::default(),
-            &mut StormGuard::default(),
-            request,
-            |_, class| {
-                assert_eq!(class, before.retention_class);
-                FenceRetention::Protected(env.primary_store())
-            },
-        )),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let env = activation_env(Arc::clone(&ctx.env), ActivationFault::LostReceipt);
+    let outcome = attempt_takeover(replica, &env, &before).await.unwrap();
     let FailoverOutcome::BecameOwner {
         owner, barrier_pos, ..
     } = outcome
@@ -101,14 +69,70 @@ async fn reclaimed_legacy_takeover_installs_after_losing_its_activation_receipt(
     candidate.shutdown().await.unwrap();
 }
 
-struct LostActivationReceipt {
+pub(super) enum ActivationFault {
+    LostReceipt,
+    Reject,
+    RejectClaim,
+    AfterClaim,
+}
+
+pub(super) fn activation_env(
+    env: Arc<crate::env::ServerEnv>,
+    fault: ActivationFault,
+) -> ServerEnvWithStore<ActivationWriteStore> {
+    ServerEnvWithStore {
+        store: Arc::new(ActivationWriteStore {
+            inner: env.shared_primary_store(),
+            head: head_path(PARTITION).unwrap(),
+            fault,
+            unavailable_reads: AtomicUsize::new(0),
+            failed_reads: AtomicUsize::new(0),
+        }),
+        env,
+    }
+}
+
+pub(super) async fn attempt_takeover(
+    replica: &Arc<ReplicaState>,
+    env: &ServerEnvWithStore<ActivationWriteStore>,
+    before: &PartitionHead,
+) -> Result<FailoverOutcome, ProtectedTakeoverError> {
+    let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
+        .await
+        .unwrap();
+    let request = ProtectedArchiveTakeover {
+        snapshot: &snapshot,
+        local_replica: Arc::clone(replica),
+        historical_classes: BTreeMap::new(),
+        base_stagger: Duration::ZERO,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(takeover_and_activate_protected(
+            env,
+            PEER,
+            &mut LivenessTracker::default(),
+            &mut StormGuard::default(),
+            request,
+            |_, class| {
+                assert_eq!(class, before.retention_class);
+                FenceRetention::Protected(env.primary_store())
+            },
+        )),
+    )
+    .await
+    .unwrap()
+}
+
+pub(super) struct ActivationWriteStore {
     inner: Arc<ConfiguredObjectStore>,
     head: ObjectPath,
+    fault: ActivationFault,
     unavailable_reads: AtomicUsize,
     failed_reads: AtomicUsize,
 }
 
-impl ObjectStore for LostActivationReceipt {
+impl ObjectStore for ActivationWriteStore {
     fn redundancy(&self) -> Redundancy {
         self.inner.redundancy()
     }
@@ -136,11 +160,29 @@ impl ObjectStore for LostActivationReceipt {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        let activation = path == &self.head
-            && matches!(mode, PutMode::Update(_))
-            && PartitionHead::from_json_bytes(&body).unwrap().activated;
+        let mut lose_receipt = false;
+        let mut interrupt_claim = false;
+        if path == &self.head && matches!(mode, PutMode::Update(_)) {
+            let head = PartitionHead::from_json_bytes(&body).unwrap();
+            match (&self.fault, head.activated) {
+                (ActivationFault::Reject, true) => {
+                    return Err(StoreError::Unavailable(
+                        "activation write interrupted".into(),
+                    ));
+                }
+                (ActivationFault::RejectClaim, false) => {
+                    return Err(StoreError::Unavailable("claim write interrupted".into()));
+                }
+                (ActivationFault::LostReceipt, true) => lose_receipt = true,
+                (ActivationFault::AfterClaim, false) => interrupt_claim = true,
+                _ => {}
+            }
+        }
         let stored = self.inner.put(path, body, mode).await?;
-        if activation {
+        if interrupt_claim {
+            return Err(StoreError::Unavailable("claim receipt interrupted".into()));
+        }
+        if lose_receipt {
             self.unavailable_reads.store(2, Ordering::Relaxed);
             return Err(StoreError::Indeterminate("activation receipt lost".into()));
         }

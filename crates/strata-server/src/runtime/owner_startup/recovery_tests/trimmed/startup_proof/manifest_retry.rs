@@ -5,7 +5,7 @@ use strata_node::sst::{
 };
 use strata_substrate::{Clock, ObjectPath};
 
-use crate::runtime::retry_reclaimed_proof;
+use crate::runtime::{ReclaimedStartupTarget, retry_reclaimed_proof};
 
 use super::*;
 
@@ -188,10 +188,9 @@ async fn reclaimed_owner_recovers_as_passive_when_head_changes_during_manifest_b
             manifest_path
         };
         let env = env.always_busy_readback(busy_path);
-        let mut startup =
-            std::pin::pin!(retry_reclaimed_proof(&env, &replica, Some(OWNER), |_| Ok(
-                true
-            )));
+        let mut startup = std::pin::pin!(retry_reclaimed_proof(&env, &replica, |_| Ok(Some(
+            ReclaimedStartupTarget::LocalNode(OWNER)
+        ))));
         tokio::select! {
             biased;
             _ = &mut startup => panic!("startup finished before the serving manifest was busy"),
@@ -234,9 +233,9 @@ async fn reclaimed_owner_recovers_as_passive_when_busy_current_reveals_a_success
     let env = env.pause_readback(manifest_path, 1);
     let checkpoint = env.shared_primary_store();
     let env = env.busy_readback(current_path.clone());
-    let mut startup = std::pin::pin!(retry_reclaimed_proof(&env, &replica, Some(OWNER), |_| Ok(
-        true
-    )));
+    let mut startup = std::pin::pin!(retry_reclaimed_proof(&env, &replica, |_| Ok(Some(
+        ReclaimedStartupTarget::LocalNode(OWNER)
+    ))));
     tokio::select! {
         biased;
         _ = &mut startup => panic!("startup finished before CURRENT was busy"),
@@ -305,10 +304,9 @@ async fn reclaimed_fold_witness_reloads_activation_published_during_manifest_bac
         let current_path = scope.current_path().unwrap();
         let current = env.primary_store().get(&current_path, None).await.unwrap();
         let env = env.busy_readback(current_path.clone());
-        let mut startup =
-            std::pin::pin!(retry_reclaimed_proof(&env, &replica, Some(OWNER), |_| Ok(
-                true
-            )));
+        let mut startup = std::pin::pin!(retry_reclaimed_proof(&env, &replica, |_| Ok(Some(
+            ReclaimedStartupTarget::LocalNode(OWNER)
+        ))));
         tokio::select! {
             biased;
             _ = &mut startup => panic!("startup finished before the fold witness CURRENT was busy"),

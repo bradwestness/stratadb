@@ -121,6 +121,7 @@ impl Fixture {
                     expiration: witness,
                     witness,
                     sealed_digest: Some(self.cut.digest),
+                    max_promise: head.epoch,
                 },
                 confirm_head,
             )

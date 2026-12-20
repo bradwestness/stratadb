@@ -111,7 +111,12 @@ pub(super) async fn activate_starting_owner(
             .recovers_on_startup(&head, replica, verified_reclaimed_restart)
             .await
     {
-        require_complete_recovery_journal(ctx).await?;
+        if !head.sealed_recovery_required
+            || head.shared_a5_since_epoch.is_some()
+            || ctx.staged_a5.is_some()
+        {
+            require_complete_recovery_journal(ctx).await?;
+        }
         return Ok(Startup::RecoverProtected);
     }
     let owner = PartitionOwner::new(ctx.node_id.clone(), head, token, Arc::clone(replica))
