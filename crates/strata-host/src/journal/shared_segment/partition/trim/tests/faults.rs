@@ -124,7 +124,7 @@ async fn revalidation_faults_readers_when_the_confirmed_marker_moves_back() {
                 fs::write(marker, empty_end).unwrap();
                 Ok(Some(cut))
             },
-            PartitionWriter::reclaim_trim,
+            |writer, prepared, check| writer.reclaim_trim(prepared, None, check),
         )
         .await;
     assert!(matches!(result, Err(LogError::Corrupt(_))));
@@ -172,7 +172,7 @@ async fn cut_rejects_retained_sealed_file_truncated_after_scan() {
                     .unwrap();
                 Ok(Some(cut))
             },
-            PartitionWriter::reclaim_trim,
+            |writer, prepared, check| writer.reclaim_trim(prepared, None, check),
         )
         .await;
     assert!(
@@ -482,7 +482,7 @@ async fn cancelled_scan_releases_the_directory_lock_on_writer_shutdown() {
                 observed.send(matches!(&result, Err(LogError::Io(reason)) if reason.contains("cancelled"))).unwrap();
                 result
             },
-            PartitionWriter::reclaim_trim,
+            |writer, prepared, check| writer.reclaim_trim(prepared, None, check),
         ).await
     });
     ready.await.unwrap();

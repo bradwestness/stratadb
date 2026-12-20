@@ -319,12 +319,7 @@ fn apply_confirmed(
                 .partitions
                 .get_mut(&id)
                 .ok_or_else(|| super::state::missing_partition(id))?;
-            partition.state.apply_op(op)?;
-            if matches!(op, JournalOp::Reset(_)) {
-                partition.reset_count = partition.reset_count.checked_add(1).ok_or_else(|| {
-                    LogError::Io("shared partition reset counter exhausted".into())
-                })?;
-            }
+            partition.apply_confirmed(op)?;
         }
     }
     Ok(())
@@ -346,14 +341,7 @@ fn stage_one<'a>(
             .partitions
             .get(&id)
             .ok_or_else(|| super::state::missing_partition(id))?;
-        if partition.replay_anchor() != *expected
-            || partition
-                .state
-                .meta
-                .as_ref()
-                .map(|meta| meta.promised_epoch)
-                != Some(*epoch)
-        {
+        if !partition.matches_replay_authority(*epoch, expected) {
             return Err(LogError::ReplayAnchorChanged.into());
         }
     }

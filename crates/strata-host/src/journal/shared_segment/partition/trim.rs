@@ -1,5 +1,6 @@
 //! Oldest-first maintenance ordered with the live journal writer.
 
+mod guard;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -19,6 +20,7 @@ use super::super::{JournalBases, JournalTrimPlan};
 use super::Runtime;
 use super::state::poisoned;
 use super::writer::{Command, PartitionWriter};
+pub use guard::JournalTrimGuard;
 
 type Frontiers = BTreeMap<u64, LogPoint>;
 type ScanCheck<'a> = dyn Fn() -> Result<(), LogError> + 'a;
@@ -174,10 +176,19 @@ impl JournalTrimmer {
         frontiers: BTreeMap<u64, LogPoint>,
         plan: JournalTrimPlan,
     ) -> Result<Option<NonZeroU64>, LogError> {
+        self.reclaim_ordered(frontiers, plan, None).await
+    }
+
+    async fn reclaim_ordered(
+        &self,
+        frontiers: Frontiers,
+        plan: JournalTrimPlan,
+        guard: Option<JournalTrimGuard>,
+    ) -> Result<Option<NonZeroU64>, LogError> {
         self.verify(
             frontiers,
             move |snapshot, frontiers, check| snapshot.prepare_cut(frontiers, Some(&plan), check),
-            PartitionWriter::reclaim_trim,
+            move |writer, prepared, check| writer.reclaim_trim(prepared, guard.as_ref(), check),
         )
         .await
         .map(ScanOutcome::current)
@@ -319,12 +330,18 @@ impl PartitionWriter {
     fn reclaim_trim(
         &mut self,
         prepared: Option<PreparedTrim>,
+        guard: Option<&JournalTrimGuard>,
         check: &ScanCheck<'_>,
     ) -> Result<Option<NonZeroU64>, LogError> {
         self.validate_attached_promises(check)?;
         let Some(prepared) = prepared else {
             return Ok(None);
         };
+        if let Some(guard) = guard
+            && !self.confirms_trim_guard(guard, &prepared)?
+        {
+            return Ok(None);
+        }
         self.mark_replay_changes(prepared.uses_cut.iter().copied())?;
         let result = self
             .journal

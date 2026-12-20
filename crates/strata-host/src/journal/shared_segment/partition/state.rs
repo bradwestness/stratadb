@@ -24,7 +24,8 @@ pub(super) struct PublishedPartitions {
 pub(super) struct AttachedPartition {
     pub(super) state: JournalState,
     pub(super) attachments: usize,
-    pub(super) reset_count: u64,
+    reset_count: u64,
+    history_revision: u64,
     incarnation: LogReplayIncarnation,
 }
 
@@ -34,6 +35,7 @@ impl AttachedPartition {
             state,
             attachments: 1,
             reset_count: 0,
+            history_revision: 0,
             incarnation: LogReplayIncarnation::default(),
         }
     }
@@ -47,6 +49,41 @@ impl AttachedPartition {
             incarnation: self.incarnation.clone(),
             reset_count: self.reset_count,
         }
+    }
+
+    pub(super) fn matches_replay_authority(&self, epoch: Epoch, anchor: &LogReplayAnchor) -> bool {
+        self.has_promise(epoch) && self.replay_anchor() == *anchor
+    }
+
+    pub(super) fn has_promise(&self, epoch: Epoch) -> bool {
+        self.state
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.promised_epoch == epoch)
+    }
+
+    pub(super) fn history_revision(&self) -> u64 {
+        self.history_revision
+    }
+
+    pub(super) fn apply_confirmed(&mut self, op: &JournalOp) -> Result<(), LogError> {
+        // Compare to the tail immediately before this operation, including any
+        // preceding writes in the same durable group.
+        let rewrites_suffix = matches!(op, JournalOp::Append { truncate_after: Some(keep), .. }
+            if (*keep).max(self.state.base.position) < self.state.last_position);
+        self.state.apply_op(op)?;
+        if rewrites_suffix {
+            self.history_revision = self.history_revision.checked_add(1).ok_or_else(|| {
+                LogError::Io("shared partition history revision exhausted".into())
+            })?;
+        }
+        if matches!(op, JournalOp::Reset(_)) {
+            self.reset_count = self
+                .reset_count
+                .checked_add(1)
+                .ok_or_else(|| LogError::Io("shared partition reset counter exhausted".into()))?;
+        }
+        Ok(())
     }
 }
 

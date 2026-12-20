@@ -32,7 +32,7 @@ use crate::journal::state::JournalState;
 use super::NodeJournal;
 use super::provision::provision;
 use state::{AttachedPartition, PublishedPartitions};
-pub use trim::{JournalTrimmer, OldestFoldTargets, SealedFoldTarget};
+pub use trim::{JournalTrimGuard, JournalTrimmer, OldestFoldTargets, SealedFoldTarget};
 use writer::{Command, Operation, PartitionWriter};
 
 /// Owns the writer and shared state for all partition log handles in a node journal.
