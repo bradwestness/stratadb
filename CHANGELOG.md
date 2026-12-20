@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restarting an interrupted sealed claim verifies the immutable retry-expiration fold required by its reclaimed journal even after `CURRENT` advances. Staged archive attachment and releasing a cut that removes the active barrier are mutually exclusive within an epoch.
 
 ### Added
+- Added immutable archive-backed journal cut records that bind the exact replay context and preceding cut reference to the observed partition owner and head revision.
 - The filesystem-primary runtime checks for eligible sealed journal reclamation after confirmed segment rolls as well as on its periodic schedule.
 - A full-profile legacy degraded owner with a shared journal and filesystem primary store drains eligible sealed segments in batches. Reclamation verifies the exact fold, archived records, retained retry-expiration evidence, and the live uploader cursor. The filesystem store orders cut publication with ownership, fence, and boot updates.
 - Live reclamation can rebuild an exact checkpoint from retained records when the serving fold has already advanced past the sealed boundary.
