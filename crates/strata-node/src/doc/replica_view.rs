@@ -271,7 +271,11 @@ impl ReplicaDocumentView {
         previous: Option<&BaseSnapshot<'static, E::PrimaryStore>>,
     ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
         let reclaimed = boundary.base.as_ref().filter(|base| base.context.is_some());
-        let committed_cut = reclaimed.filter(|base| base.point.position <= boundary.committed);
+        let committed_cut = reclaimed.filter(|base| {
+            base.point.position <= boundary.committed
+                && previous
+                    .is_none_or(|installed| installed.applied_position() < base.point.position)
+        });
         let preferred = manifest_read(
             env.clock(),
             self.load_current_base(env, boundary.committed, reclaimed, previous_version),
@@ -287,12 +291,9 @@ impl ReplicaDocumentView {
         // The local cut names an independent checkpoint. Give it a fresh
         // deadline even if reading CURRENT used its entire budget.
         if let Some(cut) = committed_cut {
-            let checkpoint =
-                manifest_read(env.clock(), self.load_cut_base(env, cut, previous_version)).await?;
-            if let Some(base) = checkpoint {
-                base.verify_tables(env.clock(), previous).await?;
-                return Ok(Some(base));
-            }
+            let base = manifest_read(env.clock(), self.load_cut_base(env, cut)).await?;
+            base.verify_tables(env.clock(), previous).await?;
+            return Ok(Some(base));
         }
         preferred
     }
@@ -351,19 +352,15 @@ impl ReplicaDocumentView {
         &self,
         env: &E,
         cut: &LogReplayBase,
-        previous_version: u64,
-    ) -> Result<Option<BaseSnapshot<'static, E::PrimaryStore>>, DocError> {
+    ) -> Result<BaseSnapshot<'static, E::PrimaryStore>, DocError> {
         let context = DocumentReplayContext::from_base(cut, &self.scope)?;
-        if context.checkpoint_version().get() <= previous_version {
-            return Ok(None);
-        }
         let checkpoint = context.load_checkpoint(env.primary_store()).await?;
-        Ok(Some(BaseSnapshot::pin_checkpoint(
+        Ok(BaseSnapshot::pin_checkpoint(
             env.shared_primary_store(),
             self.scope.clone(),
             env.shared_clock(),
             checkpoint,
-        )?))
+        )?)
     }
 
     fn try_applied(&self) -> Option<MutexGuard<'_, AppliedPrefix>> {

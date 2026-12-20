@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 use bytes::Bytes;
 use strata_substrate::{Env, ObjectStore, SharedPrimaryStore};
 
+use crate::coord::PartitionHead;
 use crate::repl::{PartitionOwner, ReplError};
 use crate::sst::{
     BaseSnapshot, MAX_SST_BYTES, SstRecord, SstStoreError,
@@ -91,7 +92,10 @@ impl RecoveredBase {
 }
 
 pub(super) fn scope(owner: &PartitionOwner) -> Result<ManifestScope, DocError> {
-    let head = owner.head();
+    scope_at_head(owner.head())
+}
+
+pub(super) fn scope_at_head(head: &PartitionHead) -> Result<ManifestScope, DocError> {
     let generation = NonZeroU64::new(head.generation)
         .ok_or_else(|| DocError::Codec("zero generation during base recovery".into()))?;
     ManifestScope::new(generation, &head.partition_id)

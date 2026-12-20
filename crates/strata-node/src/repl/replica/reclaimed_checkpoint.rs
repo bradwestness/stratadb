@@ -1,13 +1,14 @@
 //! Binds a sealed recovery checkpoint to the verified startup commit and live journal.
 
-use std::{collections::BTreeMap, future::Future};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogReplayAnchor};
 
 use crate::coord::{PartitionHead, head::SealedRecoveryAnchor};
 use crate::repl::replica_replay::confirmed_anchor;
-use crate::repl::{MAX_FENCED_RESTORE_ENTRIES, PartitionOwner, ReplError};
+use crate::repl::{JournalCutOwner, MAX_FENCED_RESTORE_ENTRIES, ReplError};
 
 use super::archive_barrier::{ArchiveBarrier, ArchiveBarrierGuard};
 use super::{ReclaimedOwnerStartup, ReplicaInner, ReplicaState, sync_meta_inner};
@@ -31,6 +32,7 @@ pub(crate) struct VerifiedLiveCut {
     pub(crate) cut: SealedRecoveryAnchor,
     pub(crate) context: Bytes,
     pub(crate) witness: LogPoint,
+    pub(crate) attempt: Option<Arc<AtomicBool>>,
 }
 
 impl VerifiedLiveCut {
@@ -48,6 +50,15 @@ struct PendingCut {
     witness: LogPoint,
     barrier: LogPoint,
     generation: u64,
+    attempt: Option<Arc<AtomicBool>>,
+}
+
+impl PendingCut {
+    fn is_abandoned(&self) -> bool {
+        self.attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.load(Ordering::Acquire))
+    }
 }
 
 /// Evidence for capture results that can still be published from the current base.
@@ -57,22 +68,48 @@ pub(in crate::repl) struct PendingReclaimedCuts {
     pub(super) barrier: ArchiveBarrier,
 }
 
-impl PartitionOwner {
+impl PendingReclaimedCuts {
+    fn insert(&mut self, context: Bytes, mut cut: PendingCut) {
+        if let Some(existing) = self.cuts.get(&context)
+            && !belongs_to_attempt(existing, cut.attempt.as_ref())
+        {
+            // Another observer can still publish these same bytes.
+            cut.attempt = None;
+        }
+        self.cuts.insert(context, cut);
+    }
+
+    fn prune_abandoned(&mut self) {
+        self.cuts.retain(|_, cut| !cut.is_abandoned());
+    }
+}
+
+fn belongs_to_attempt(cut: &PendingCut, attempt: Option<&Arc<AtomicBool>>) -> bool {
+    cut.attempt
+        .as_ref()
+        .zip(attempt)
+        .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
+}
+
+impl JournalCutOwner {
     pub(crate) async fn stage_verified_live_cut(
         &self,
         log: &impl LogDevice,
         source: &LogReplayAnchor,
-        proof: VerifiedLiveCut,
+        mut proof: VerifiedLiveCut,
     ) -> Result<Option<ArchiveBarrierGuard>, ReplError> {
-        self.local_replica
-            .stage_verified_live_cut(
-                log,
-                &self.head,
-                source,
-                proof,
-                self.staged_archive.is_some(),
-            )
+        proof.attempt = self.attempt.clone();
+        self.replica
+            .stage_verified_live_cut(log, &self.head, source, proof, self.has_staged_archive)
             .await
+    }
+
+    /// Marks this live attempt's evidence for removal without waiting on replica I/O.
+    /// Call after the publisher confirms no cut was committed or can still be committed.
+    pub fn discard_unpublished_cut(&self) {
+        if let Some(attempt) = &self.attempt {
+            attempt.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -105,6 +142,7 @@ impl ReplicaState {
             return Err(ReplError::ReplayAnchorChanged);
         }
         let pending = &mut state.pending_reclaimed_cuts;
+        pending.prune_abandoned();
         let guard = pending.barrier.cut_guard(
             head.epoch,
             proof.cut.point.position,
@@ -119,13 +157,14 @@ impl ReplicaState {
             ));
         }
         with_startup_anchor(log, head.epoch, source, || {
-            pending.cuts.insert(
+            pending.insert(
                 proof.context,
                 PendingCut {
                     cut: proof.cut,
                     witness: proof.witness,
                     barrier,
                     generation: head.generation,
+                    attempt: proof.attempt,
                 },
             );
         })?;
@@ -232,7 +271,8 @@ impl ReplicaInner {
             .as_ref()
             .and_then(|bytes| self.pending_reclaimed_cuts.cuts.get(bytes))
             .filter(|proof| {
-                observed.reset_count == self.reset_count
+                !proof.is_abandoned()
+                    && observed.reset_count == self.reset_count
                     && observed.base.point == proof.cut.point
                     && self.commit_index >= proof.witness.position.max(proof.barrier.position)
                     && self.point_at(proof.cut.point.position) == Some(proof.cut.point)
@@ -282,4 +322,69 @@ fn with_startup_anchor(
         return Ok(());
     }
     Err(ReplError::ReplayAnchorChanged)
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_substrate::{LogPosition, VersionToken, memory::MemoryLogDevice};
+
+    use super::*;
+
+    fn pending(attempt: Option<Arc<AtomicBool>>) -> PendingCut {
+        PendingCut {
+            cut: SealedRecoveryAnchor {
+                point: LogPoint::default(),
+                digest: [0; 32],
+            },
+            witness: LogPoint::default(),
+            barrier: LogPoint::default(),
+            generation: 1,
+            attempt,
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_cut_marks_only_its_evidence_while_the_replica_is_locked() {
+        let log = MemoryLogDevice::default();
+        let replica = Arc::new(ReplicaState::open("p0", &log).await.unwrap());
+        let owner = JournalCutOwner {
+            head: PartitionHead::initial("p0", "owner", ["owner".into()].into(), 1).unwrap(),
+            token: VersionToken::new("owner"),
+            replica: Arc::clone(&replica),
+            committed: LogPosition(0),
+            ready: true,
+            allow_acknowledgement_advance: true,
+            has_staged_archive: false,
+            attempt: Some(Arc::default()),
+        };
+        let mut state = replica.inner.lock().await;
+        let cuts = &mut state.pending_reclaimed_cuts;
+        let second = Arc::default();
+        let one = Bytes::from_static(b"first");
+        let two = Bytes::from_static(b"second");
+        cuts.insert(one.clone(), pending(owner.attempt.clone()));
+        cuts.insert(two.clone(), pending(Some(Arc::clone(&second))));
+
+        owner.discard_unpublished_cut();
+        assert!(cuts.cuts[&one].is_abandoned());
+        cuts.prune_abandoned();
+        assert!(!cuts.cuts.contains_key(&one));
+        assert!(cuts.cuts.contains_key(&two));
+    }
+
+    #[test]
+    fn aborting_a_live_cut_keeps_evidence_held_by_another_observer() {
+        let mut cuts = PendingReclaimedCuts::default();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        for observer in [None, Some(second)] {
+            first.store(false, Ordering::Release);
+            let context = Bytes::from_static(b"shared");
+            cuts.insert(context.clone(), pending(observer));
+            cuts.insert(context.clone(), pending(Some(Arc::clone(&first))));
+            first.store(true, Ordering::Release);
+            cuts.prune_abandoned();
+            assert!(cuts.cuts.remove(&context).is_some());
+        }
+    }
 }

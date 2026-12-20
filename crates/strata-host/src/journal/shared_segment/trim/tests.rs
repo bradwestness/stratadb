@@ -339,7 +339,7 @@ fn plan_with_one_epoch_run(
     let oldest = SealedSegment::open(dir.path(), FIRST).unwrap();
     let frontiers = BTreeMap::from([(7, point(5, 4)), (8, point(5, 4)), (9, point(5, 4))]);
     let bounds = PlanFrontiers::Retained(&frontiers);
-    let partitions = eligible_partitions(&oldest, bounds, |_| {
+    let mut partitions = eligible_partitions(&oldest, bounds, |_| {
         Ok(Some(ReplicaMeta {
             promised_epoch: Epoch(4),
             ..ReplicaMeta::default()
@@ -351,19 +351,14 @@ fn plan_with_one_epoch_run(
         let reset = control(slot, ControlKind::Reset, LogPoint::default(), 4);
         write_sealed_segment(dir.path(), SECOND, [reset], LIMIT).unwrap();
     }
-    replay_plan(
-        FIRST,
-        &oldest,
-        partitions,
-        ReplayBudget::with_run_limit(1),
-        |visit| {
-            if reset_slot.is_some() {
-                SealedSegment::open(dir.path(), SECOND)?.visit_records(visit)?;
-            }
-            Ok(())
-        },
-        &|| Ok(()),
-    )
+    let budget = ReplayBudget::with_run_limit(1);
+    replay_prefix(&oldest, &mut partitions, budget, &|| Ok(()))?;
+    finish_plan(FIRST, partitions, |visit| {
+        if reset_slot.is_some() {
+            SealedSegment::open(dir.path(), SECOND)?.visit_records(visit)?;
+        }
+        Ok(())
+    })
 }
 
 #[test]

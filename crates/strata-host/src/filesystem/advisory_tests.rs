@@ -47,6 +47,7 @@ enum ReadStage {
     DirectorySync,
     Payload,
     CatalogScan,
+    LegacyListing,
 }
 
 impl ReadStage {
@@ -90,6 +91,11 @@ impl ReadStage {
                         })
                     })
                     .await;
+            }
+            Self::LegacyListing => {
+                *store.inner.listing_stall.lock().unwrap() = Some(stall);
+                let prefix = ObjectPath::parse("segments/node").unwrap();
+                let _ = store.list_for_readback(Some(&prefix), None).await;
             }
         }
     }
@@ -167,6 +173,11 @@ fn cancelled_advisory_catalog_scan_allows_runtime_teardown() {
     verify_cancelled_read(ReadStage::CatalogScan);
 }
 
+#[test]
+fn cancelled_legacy_readback_listing_allows_put_and_runtime_teardown() {
+    verify_cancelled_read(ReadStage::LegacyListing);
+}
+
 fn verify_cancelled_read(stage: ReadStage) {
     let dir = TempDir::new().expect("tempdir");
     let store = FilesystemObjectStore::open(dir.path()).expect("open fs store");
@@ -188,16 +199,17 @@ fn verify_cancelled_read(stage: ReadStage) {
                 .await
                 .expect("read reached stalled operation")
                 .expect("read worker started");
+            let liveness = ObjectPath::parse("liveness/node").expect("liveness path");
+            let mut put = std::pin::pin!(store.put(&liveness, Bytes::new(), PutMode::Create));
+            let polled = futures::poll!(&mut put);
             read.abort();
             assert!(read.await.expect_err("read cancelled").is_cancelled());
-
-            let liveness = ObjectPath::parse("liveness/node").expect("liveness path");
-            tokio::time::timeout(
-                DEADLINE,
-                store.put(&liveness, Bytes::new(), PutMode::Create),
-            )
-            .await
-            .expect("unrelated PUT completes while the read remains stalled")
+            match polled {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => tokio::time::timeout(DEADLINE, put)
+                    .await
+                    .expect("queued PUT completes while the read remains stalled"),
+            }
             .expect("create liveness object");
         });
         drop(runtime);

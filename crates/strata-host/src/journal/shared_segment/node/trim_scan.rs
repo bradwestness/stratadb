@@ -1,33 +1,39 @@
 //! Read-only trim verification against a captured confirmed boundary.
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::Metadata;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLock, Weak};
 
 use strata_substrate::{LogError, LogPoint, LogPosition};
 
 use crate::journal::segment_names::active_name;
 
 use super::super::active_scan::visit_prefix;
-use super::super::directory::{LockedDirectory, PinnedDirectory, same_file_version};
+use super::super::directory::{LockedDirectory, PinnedDirectory, same_file_version, same_inode};
 use super::super::promises::PromiseStore;
-use super::super::trim::{PlanFrontiers, plan_oldest, verify_surviving_suffix};
+use super::super::trim::{PlanError, PlanFrontiers, plan_oldest, verify_surviving_suffix};
 use super::super::{
     JournalBase, JournalBases, SealedFoldTarget, SealedSegment, SegmentRecord, open_segment_file,
     segment_io,
 };
-use super::{JournalTrimPlan, NodeJournal, SealedVersion};
+use super::{JournalTrimPlan, NodeJournal, SealedVersion, sealed_history_poisoned};
 
 pub(in crate::journal::shared_segment) struct TrimSnapshot {
     journal: PinnedDirectory,
     owner: Weak<LockedDirectory>,
     first: SealedVersion,
-    retained: Vec<SealedVersion>,
+    sealed: Arc<RwLock<VecDeque<SealedVersion>>>,
+    rewrite_revision: u64,
+    pub(in crate::journal::shared_segment) allow_appends: bool,
     active: NonZeroU64,
     version: Metadata,
+    corrupt_sealed: Cell<Option<NonZeroU64>>,
+    failed_active_read: Cell<bool>,
     promises: PromiseStore,
     promise_revision: u64,
+    failed_promise_read: Cell<bool>,
     pub(super) committed: Option<JournalBases>,
 }
 
@@ -37,10 +43,11 @@ impl NodeJournal {
         max_retained_segments: usize,
     ) -> Result<Option<TrimSnapshot>, LogError> {
         self.check_writable()?;
-        let Some(first) = self.sealed.front() else {
+        let sealed = self.sealed.read().map_err(|_| sealed_history_poisoned())?;
+        let Some(first) = sealed.front() else {
             return Ok(None);
         };
-        let retained_count = self.sealed.len() - 1;
+        let retained_count = sealed.len() - 1;
         if retained_count > max_retained_segments {
             return Err(LogError::Io(format!(
                 "shared journal trim retained-segment budget exceeded: {retained_count} exceeds {max_retained_segments}"
@@ -48,46 +55,69 @@ impl NodeJournal {
         }
         let current = self.current()?;
         let version = current.segment.confirmed_version()?.clone();
-        let mut retained = Vec::new();
-        retained
-            .try_reserve_exact(retained_count)
-            .map_err(|error| {
-                LogError::Io(format!("track retained journal segment versions: {error}"))
-            })?;
-        retained.extend(self.sealed.iter().skip(1).cloned());
         Ok(Some(TrimSnapshot {
             version,
             journal: self.journal.pin_reader()?,
             owner: Arc::downgrade(&self.journal),
             first: first.clone(),
-            retained,
+            sealed: Arc::clone(&self.sealed),
+            rewrite_revision: self.rewrite_revision,
+            allow_appends: false,
             active: current.sequence,
+            corrupt_sealed: Cell::default(),
+            failed_active_read: Cell::default(),
             promises: self.promises.try_clone()?,
             promise_revision: self.promise_revision,
+            failed_promise_read: Cell::default(),
             committed: self.trimmed_bases()?.cloned(),
         }))
     }
 
-    pub(in crate::journal::shared_segment) fn trim_snapshot_is_current(
+    pub(in crate::journal::shared_segment) fn trim_snapshot_is_current<T>(
         &self,
         snapshot: &TrimSnapshot,
+        scanned: &Result<T, LogError>,
     ) -> Result<bool, LogError> {
+        let sealed = self.sealed.read().map_err(|_| sealed_history_poisoned())?;
+        // Rotation only verifies the prefix it just sealed. Corruption in a
+        // retained sealed file survives changes to the rest of the snapshot.
+        if let (Err(LogError::Corrupt(_)), Some(sequence)) =
+            (scanned, snapshot.corrupt_sealed.get())
+        {
+            return Ok(sealed
+                .binary_search_by_key(&sequence, |sealed| sealed.sequence)
+                .is_ok());
+        }
         let current = self.current()?;
         let version = current.segment.confirmed_version()?;
-        // Promise reads check file versions and can race with atomic
-        // replacement during a scan. Recheck against the writer's revision.
-        if self.promise_revision != snapshot.promise_revision
-            || self.sealed.front().map(|sealed| sealed.sequence) != Some(snapshot.first.sequence)
-            || current.sequence != snapshot.active
-            || current.segment.record_bytes().end != snapshot.version.len()
+        let replay_corrupt = snapshot.has_replay_corruption(scanned);
+        // Promise reads can race with atomic replacement. A verified replay
+        // error still holds when metadata changed without rewriting history.
+        if (self.promise_revision != snapshot.promise_revision && !replay_corrupt)
+            || self.rewrite_revision != snapshot.rewrite_revision
+            || sealed.front().map(|sealed| sealed.sequence) != Some(snapshot.first.sequence)
         {
             return Ok(false);
         }
-        Ok(same_file_version(&snapshot.version, version))
+        if current.sequence == snapshot.active {
+            return Ok(snapshot.accepts_active_version(version));
+        }
+        // Rotation can supersede a failed active-file read. A replay error
+        // reported after reading the complete snapshot still holds when the
+        // writer confirmed only append progress.
+        let usable = scanned.is_ok() || replay_corrupt;
+        Ok(usable && snapshot.allow_appends && current.sequence > snapshot.active)
     }
 }
 
 impl TrimSnapshot {
+    fn has_replay_corruption<T>(&self, scanned: &Result<T, LogError>) -> bool {
+        self.allow_appends
+            && matches!(scanned, Err(LogError::Corrupt(_)))
+            && !self.failed_active_read.get()
+            && !self.failed_promise_read.get()
+    }
+
     pub(in crate::journal::shared_segment) fn plan(
         &self,
         frontiers: &BTreeMap<u64, LogPoint>,
@@ -119,13 +149,13 @@ impl TrimSnapshot {
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<Option<SealedFoldTarget>, LogError> {
         self.journal.verify_path()?;
-        for (index, sealed) in std::iter::once(&self.first)
-            .chain(&self.retained)
-            .enumerate()
-        {
+        for sequence in self.first.sequence.get()..self.active.get() {
             check()?;
-            let segment = sealed.open(self.journal.path())?;
-            let Some(point) = fold_point_after(&segment, slot, folded_through, check)? else {
+            let sealed = self.sealed_version(sequence)?;
+            let segment = self.read_sealed(&sealed, Ok)?;
+            let point = fold_point_after(&segment, slot, folded_through, check)
+                .map_err(|error| self.record_sealed_error(sealed.sequence, error))?;
+            let Some(point) = point else {
                 continue;
             };
             if segment
@@ -148,7 +178,7 @@ impl TrimSnapshot {
                 &bases,
                 self.committed.as_ref(),
                 applied,
-                |visit| self.visit_from(self.retained[index..].iter(), visit, check),
+                |visit| self.visit_from(sequence + 1, visit, check),
                 |visit| self.visit_records(true, visit, check),
             )?;
             return Ok(surviving
@@ -190,7 +220,7 @@ impl TrimSnapshot {
     ) -> Result<Option<JournalBases>, LogError> {
         check()?;
         self.journal.verify_path()?;
-        let oldest = self.first.open(self.journal.path())?;
+        let oldest = self.read_sealed(&self.first, Ok)?;
         let plan = plan_oldest(
             self.first.sequence,
             &oldest,
@@ -198,13 +228,21 @@ impl TrimSnapshot {
             self.committed.as_ref(),
             |slot| {
                 check()?;
-                self.promises.load_from(&self.journal, slot)
+                self.promises
+                    .load_from(&self.journal, slot)
+                    .inspect_err(|_| self.failed_promise_read.set(true))
             },
             |visit| self.visit_records(false, visit, check),
             check,
-        )?;
+        )
+        .map_err(|error| match error {
+            PlanError::SealedPrefix(error) => self.record_sealed_error(self.first.sequence, error),
+            PlanError::Other(error) => error,
+        })?;
         self.journal.verify_path()?;
-        self.first.verify_path(self.journal.path())?;
+        self.first
+            .verify_path(self.journal.path())
+            .map_err(|error| self.record_sealed_error(self.first.sequence, error))?;
         if let (PlanFrontiers::Applied(applied), Some(bases)) = (frontiers, &plan)
             && !self.fold_targets_survive(&oldest, bases, applied, check)?
         {
@@ -219,13 +257,55 @@ impl TrimSnapshot {
         visit: &mut dyn FnMut(SegmentRecord) -> Result<(), LogError>,
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<(), LogError> {
-        let oldest = include_oldest.then_some(&self.first);
-        self.visit_from(oldest.into_iter().chain(&self.retained), visit, check)
+        let start = self.first.sequence.get() + u64::from(!include_oldest);
+        self.visit_from(start, visit, check)
     }
 
-    fn visit_from<'a>(
+    fn sealed_version(&self, sequence: u64) -> Result<SealedVersion, LogError> {
+        self.find_sealed_version(sequence)?.ok_or_else(|| {
+            LogError::Corrupt(format!("missing confirmed sealed sequence {sequence}"))
+        })
+    }
+
+    fn read_sealed<T>(
         &self,
-        sealed: impl IntoIterator<Item = &'a SealedVersion>,
+        sealed: &SealedVersion,
+        read: impl FnOnce(SealedSegment) -> Result<T, LogError>,
+    ) -> Result<T, LogError> {
+        sealed
+            .open(self.journal.path())
+            .and_then(read)
+            .map_err(|error| self.record_sealed_error(sealed.sequence, error))
+    }
+
+    fn record_sealed_error(&self, sequence: NonZeroU64, error: LogError) -> LogError {
+        if matches!(error, LogError::Corrupt(_)) {
+            self.corrupt_sealed.set(Some(sequence));
+        }
+        error
+    }
+
+    fn find_sealed_version(&self, sequence: u64) -> Result<Option<SealedVersion>, LogError> {
+        let sealed = self.sealed.read().map_err(|_| sealed_history_poisoned())?;
+        Ok(sealed
+            .binary_search_by_key(&sequence, |sealed| sealed.sequence.get())
+            .ok()
+            .and_then(|index| sealed.get(index))
+            .cloned())
+    }
+
+    fn accepts_active_version(&self, version: &Metadata) -> bool {
+        same_file_version(&self.version, version)
+            || (self.is_live_active_inode(version) && version.len() > self.version.len())
+    }
+
+    fn is_live_active_inode(&self, version: &Metadata) -> bool {
+        self.allow_appends && version.is_file() && same_inode(&self.version, version)
+    }
+
+    fn visit_from(
+        &self,
+        start: u64,
         visit: &mut dyn FnMut(SegmentRecord) -> Result<(), LogError>,
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<(), LogError> {
@@ -236,21 +316,53 @@ impl TrimSnapshot {
         // Sequences are consecutive under the directory lock. Rotation can
         // supersede the captured active file, which the writer checks before
         // accepting either a result or an error from this scan.
-        for sealed in sealed {
+        for sequence in start..self.active.get() {
             check()?;
-            let segment = sealed.open(self.journal.path())?;
-            segment.visit_records(&mut checked_visit)?;
-            sealed.verify_path(self.journal.path())?;
+            let sealed = self.sealed_version(sequence)?;
+            self.read_sealed(&sealed, |segment| {
+                segment.visit_records(&mut checked_visit)?;
+                sealed.verify_path(self.journal.path())
+            })?;
         }
         check()?;
-        let mut file = open_segment_file(&self.journal.path().join(active_name(self.active)))?;
+        self.visit_active(checked_visit)
+    }
+
+    fn visit_active(
+        &self,
+        visit: impl FnMut(SegmentRecord) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        let active = self.open_active();
+        if self.allow_appends
+            && active.is_err()
+            && let Some(sealed) = self.find_sealed_version(self.active.get())?
+        {
+            return self.read_sealed(&sealed, |mut segment| {
+                visit_prefix(&mut segment.file, self.version.len(), visit)?;
+                sealed.verify_path(self.journal.path())
+            });
+        }
+        let result = active.and_then(|mut file| visit_prefix(&mut file, self.version.len(), visit));
+        if result.is_err() {
+            self.failed_active_read.set(true);
+        }
+        result
+    }
+
+    fn open_active(&self) -> Result<std::fs::File, LogError> {
+        let file = open_segment_file(&self.journal.path().join(active_name(self.active)))?;
         let version = file.metadata().map_err(|err| segment_io(&err))?;
-        if !same_file_version(&self.version, &version) {
+        // A buffered append can change timestamps before extending the file.
+        // Read only the captured prefix. In queue order, the writer verifies
+        // the durable file version and accepts only confirmed append progress.
+        let can_read_prefix = same_file_version(&self.version, &version)
+            || (self.is_live_active_inode(&version) && version.len() >= self.version.len());
+        if !can_read_prefix {
             return Err(LogError::Corrupt(
                 "active journal changed during trim verification".into(),
             ));
         }
-        visit_prefix(&mut file, self.version.len(), checked_visit)
+        Ok(file)
     }
 }
 
@@ -291,42 +403,4 @@ fn fold_point_after(
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use strata_node::repl::LogRecord;
-    use strata_substrate::{Epoch, LogEntry};
-
-    use super::super::super::{JournalEntry, write_sealed_segment};
-    use super::*;
-
-    #[test]
-    fn covered_fold_boundary_needs_only_the_sealed_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let point = LogPoint {
-            position: LogPosition(1),
-            epoch: Epoch(1),
-        };
-        let record = SegmentRecord::Entry(JournalEntry {
-            partition_id: 7,
-            prev_epoch: Epoch(0),
-            entry: LogEntry {
-                position: point.position,
-                epoch: point.epoch,
-                payload: LogRecord::Barrier { epoch: point.epoch }.encode().unwrap(),
-            },
-        });
-        let sequence = NonZeroU64::MIN;
-        write_sealed_segment(dir.path(), sequence, [record], 1024).unwrap();
-        let segment = SealedSegment::open(dir.path(), sequence).unwrap();
-        assert_eq!(
-            fold_point_after(&segment, 7, point.position, &|| panic!(
-                "read covered records"
-            ))
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            fold_point_after(&segment, 7, LogPosition(0), &|| Ok(())).unwrap(),
-            Some(point)
-        );
-    }
-}
+mod tests;

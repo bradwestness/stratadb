@@ -5,8 +5,9 @@ use std::num::NonZeroU64;
 
 use strata_substrate::{Epoch, LogError, LogPoint, LogReplayAnchor};
 
+use super::super::super::node::PreparedTrim;
 use super::super::state::{missing_partition, poisoned};
-use super::{JournalTrimPlan, PartitionWriter, PreparedTrim};
+use super::{AUTHORIZED_QUEUE_BUDGET, JournalTrimPlan, PartitionWriter};
 use crate::journal::shared_segment::PartitionJournal;
 
 /// Process-local guard for the partition history used to verify a physical cut.
@@ -70,15 +71,57 @@ impl PartitionJournal {
         plan: JournalTrimPlan,
         guard: &JournalTrimGuard,
     ) -> Result<Option<NonZeroU64>, LogError> {
+        self.reclaim_oldest_guarded_if(frontier, plan, guard, std::future::ready(Ok(true)))
+            .await
+    }
+
+    /// Runs an external authority check after scanning the cut and before
+    /// queuing publication. The caller bounds the check's duration. Journal writes
+    /// can proceed during it. The writer accepts verified append-only progress.
+    /// Returning false, an error, or cancelling the check skips publication.
+    pub async fn reclaim_oldest_guarded_if(
+        &self,
+        frontier: LogPoint,
+        plan: JournalTrimPlan,
+        guard: &JournalTrimGuard,
+        authorize: impl Future<Output = Result<bool, LogError>> + Send,
+    ) -> Result<Option<NonZeroU64>, LogError> {
+        self.reclaim_oldest_reserved(
+            frontier,
+            plan,
+            guard,
+            async { authorize.await.map(|authorized| authorized.then_some(())) },
+            None,
+        )
+        .await
+    }
+
+    /// Acquires authority after the scan. Shutdown cancels a pending or running
+    /// scan or revokes a queued cut before the writer claims it. The queue
+    /// deadline and dropping the future also revoke an unclaimed cut. Once
+    /// claimed, the writer holds authority through publication and returns
+    /// the actual disposition even after shutdown or the queue deadline.
+    pub async fn reclaim_oldest_reserved<A: Send + 'static>(
+        &self,
+        frontier: LogPoint,
+        plan: JournalTrimPlan,
+        guard: &JournalTrimGuard,
+        authorize: impl Future<Output = Result<Option<A>, LogError>> + Send,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<NonZeroU64>, LogError> {
         let slot = self.partition_id();
         if guard.slot != slot {
             return Ok(None);
         }
-        self.trimmer()
+        let mut trimmer = self.trimmer().for_live_maintenance();
+        trimmer.shutdown = shutdown;
+        trimmer.queue_budget = Some(AUTHORIZED_QUEUE_BUDGET);
+        trimmer
             .reclaim_ordered(
                 BTreeMap::from([(slot, frontier)]),
                 plan,
                 Some(guard.clone()),
+                authorize,
             )
             .await
     }

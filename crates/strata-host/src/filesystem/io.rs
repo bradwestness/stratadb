@@ -360,13 +360,15 @@ pub(super) fn child_object_page(
     Ok(page.finish())
 }
 
-/// Walks `dir` (which must be `objects_root` or a subdirectory of it) collecting framed object files.
+/// Visits framed object files below `dir`, which must be inside `objects_root`.
 pub(super) fn walk_objects(
     objects_root: &Path,
     dir: &Path,
-    out: &mut Vec<(ObjectPath, PathBuf)>,
+    check_cancelled: &dyn Fn() -> io::Result<()>,
+    visit: &mut impl FnMut(ObjectPath, &Path) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let entries = match fs::read_dir(dir) {
+    check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
+    let mut entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
@@ -376,26 +378,36 @@ pub(super) fn walk_objects(
             )));
         }
     };
-    for entry in entries {
+    loop {
+        check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        let Some(entry) = entries.next() else {
+            return Ok(());
+        };
         let entry = entry.map_err(|e| StoreError::Unavailable(format!("dir entry: {e}")))?;
         let path = entry.path();
         let ft = entry
             .file_type()
             .map_err(|e| StoreError::Unavailable(format!("entry file type: {e}")))?;
         if ft.is_dir() {
-            walk_objects(objects_root, &path, out)?;
-        } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(objects_root)
-                .map_err(|e| StoreError::Unavailable(format!("strip prefix: {e}")))?;
-            let normalized = rel.to_string_lossy().replace('\\', "/");
-            let Some(trimmed) = normalized.strip_suffix(OBJECT_SUFFIX) else {
-                continue;
-            };
-            let obj_path = ObjectPath::parse(trimmed)
-                .map_err(|e| StoreError::Invalid(format!("unexpected file path: {e}")))?;
-            out.push((obj_path, path));
+            walk_objects(objects_root, &path, check_cancelled, visit)?;
+        } else if ft.is_file()
+            && let Some(obj_path) = listed_object_path(objects_root, &path)?
+        {
+            visit(obj_path, &path)?;
         }
     }
-    Ok(())
+}
+
+fn listed_object_path(objects_root: &Path, path: &Path) -> Result<Option<ObjectPath>, StoreError> {
+    let rel = path
+        .strip_prefix(objects_root)
+        .map_err(|e| StoreError::Unavailable(format!("strip prefix: {e}")))?;
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    normalized
+        .strip_suffix(OBJECT_SUFFIX)
+        .map(|name| {
+            ObjectPath::parse(name)
+                .map_err(|e| StoreError::Invalid(format!("unexpected file path: {e}")))
+        })
+        .transpose()
 }

@@ -159,6 +159,17 @@ impl ObjectStore for ConfiguredObjectStore {
         }
     }
 
+    async fn list_for_readback(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        match self {
+            Self::Filesystem(store) => store.list_for_readback(prefix, start_after).await,
+            _ => self.list(prefix, start_after).await,
+        }
+    }
+
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
         match self {
             Self::Filesystem(s) => s.delete(path).await,
@@ -195,6 +206,25 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::PausedMemory(s) => {
                 s.inner
                     .list_child_objects_page(prefix, continuation, limit)
+                    .await
+            }
+        }
+    }
+
+    async fn list_child_objects_page_for_readback(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        match self {
+            Self::Filesystem(store) => {
+                store
+                    .list_child_objects_page_for_readback(prefix, continuation, limit)
+                    .await
+            }
+            _ => {
+                self.list_child_objects_page(prefix, continuation, limit)
                     .await
             }
         }

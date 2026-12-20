@@ -15,6 +15,7 @@ use crate::grpc::ServerContext;
 mod worker;
 pub(crate) use worker::run_until_owner;
 
+#[derive(Clone)]
 pub(crate) struct TakeoverPolicy {
     streams: ProtectedStreams,
     historical: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
@@ -96,6 +97,10 @@ impl TakeoverPolicy {
 
     pub(crate) fn into_historical_classes(self) -> BTreeMap<Epoch, BTreeSet<RetentionClass>> {
         self.historical
+    }
+
+    pub(crate) fn historical_classes(&self) -> &BTreeMap<Epoch, BTreeSet<RetentionClass>> {
+        &self.historical
     }
 
     pub(crate) async fn recovers_on_startup(

@@ -12,6 +12,9 @@ use tokio::sync::{
 
 #[cfg(unix)]
 pub(super) const LOCK_FILE_NAME: &str = ".store.lock";
+// The @ keeps this entry outside the portable object path namespace.
+#[cfg(unix)]
+pub(super) const OBJECT_LOCK_FILE_NAME: &str = ".store-objects@lock";
 const RETRY_DELAY: Duration = Duration::from_millis(10);
 
 // A blocked syscall keeps its slot even when the caller gives up. Keep this
@@ -45,9 +48,10 @@ impl Worker {
 
     async fn try_lock(
         execution: LockExecution,
-        path: PathBuf,
+        paths: [PathBuf; 2],
         mode: LockMode,
-    ) -> Result<Option<(File, Self)>, StoreError> {
+        open: impl FnMut(&Path) -> Result<File, StoreError> + Send + 'static,
+    ) -> Result<Option<(StoreFileLocks, Self)>, StoreError> {
         let worker = match execution {
             LockExecution::Direct => Self::Direct,
             LockExecution::Background => Self::Background {
@@ -59,7 +63,8 @@ impl Worker {
         let (done, result) = oneshot::channel();
         worker.spawn(move |worker| {
             if !done.is_closed() {
-                let found = try_lock_file(&path, mode).map(|file| file.map(|file| (file, worker)));
+                let found = try_lock_files_with(&paths, mode, open, || done.is_closed())
+                    .map(|locks| locks.map(|locks| (locks, worker)));
                 let _ = done.send(found);
             }
         })?;
@@ -82,7 +87,7 @@ enum LocalGuard {
 
 #[derive(Debug)]
 pub(super) struct StoreLock {
-    path: PathBuf,
+    paths: [PathBuf; 2],
     local: Arc<RwLock<()>>,
     #[cfg(all(test, unix))]
     pub(super) contended: tokio::sync::Notify,
@@ -90,9 +95,9 @@ pub(super) struct StoreLock {
 
 impl StoreLock {
     #[cfg(unix)]
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(paths: [PathBuf; 2]) -> Self {
         Self {
-            path,
+            paths,
             local: Arc::new(RwLock::new(())),
             #[cfg(test)]
             contended: tokio::sync::Notify::new(),
@@ -147,13 +152,21 @@ impl StoreLock {
         result.await.map_err(|_| task_failed())?.map_err(Into::into)
     }
 
+    pub(super) async fn reserve_shared(&self) -> Result<StoreFileLocks, StoreError> {
+        self.acquire_file(LockMode::Shared, LockExecution::Background)
+            .await
+            .map(|(file, _)| file)
+    }
+
     async fn acquire_file(
         &self,
         mode: LockMode,
         execution: LockExecution,
-    ) -> Result<(File, Worker), StoreError> {
+    ) -> Result<(StoreFileLocks, Worker), StoreError> {
         loop {
-            if let Some(locked) = Worker::try_lock(execution, self.path.clone(), mode).await? {
+            if let Some(locked) =
+                Worker::try_lock(execution, self.paths.clone(), mode, open_lock_file).await?
+            {
                 return Ok(locked);
             }
             #[cfg(all(test, unix))]
@@ -164,8 +177,43 @@ impl StoreLock {
     }
 }
 
-fn try_lock_file(path: &Path, mode: LockMode) -> Result<Option<File>, StoreError> {
-    let file = open_lock_file(path)?;
+pub(super) struct StoreFileLocks {
+    _objects: File,
+    _legacy: File,
+}
+
+pub(super) fn try_lock_files(
+    paths: &[PathBuf; 2],
+    mode: LockMode,
+) -> Result<Option<StoreFileLocks>, StoreError> {
+    try_lock_files_with(paths, mode, open_lock_file, || false)
+}
+
+fn try_lock_files_with(
+    [legacy, objects]: &[PathBuf; 2],
+    mode: LockMode,
+    mut open: impl FnMut(&Path) -> Result<File, StoreError>,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<Option<StoreFileLocks>, StoreError> {
+    // Opening either file can stall after the caller cancels. Hold no locks
+    // across those syscalls.
+    let legacy = open(legacy)?;
+    let objects = open(objects)?;
+    if cancelled() {
+        return Ok(None);
+    }
+    // Keep the legacy lock for older processes using the same root. The object
+    // tree lock also covers upgraded processes using different root layouts.
+    let Some(legacy) = try_lock_file(legacy, mode)? else {
+        return Ok(None);
+    };
+    Ok(try_lock_file(objects, mode)?.map(|objects| StoreFileLocks {
+        _objects: objects,
+        _legacy: legacy,
+    }))
+}
+
+fn try_lock_file(file: File, mode: LockMode) -> Result<Option<File>, StoreError> {
     let result = match mode {
         LockMode::Shared => file.try_lock_shared(),
         LockMode::Exclusive => file.try_lock(),
@@ -185,4 +233,52 @@ pub(super) fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
         .truncate(false)
         .open(lock_path)
         .map_err(|e| StoreError::Unavailable(format!("open store lock file: {e}")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_reservation_during_open_leaves_the_legacy_lock_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            dir.path().join(LOCK_FILE_NAME),
+            dir.path().join(OBJECT_LOCK_FILE_NAME),
+        ];
+        let external = open_lock_file(&paths[0]).unwrap();
+        let (entered, opening) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (opened, finished) = oneshot::channel();
+        let mut stall = Some((entered, paused, opened));
+        let acquisition = tokio::spawn(Worker::try_lock(
+            LockExecution::Background,
+            paths,
+            LockMode::Shared,
+            move |path| {
+                if path.ends_with(OBJECT_LOCK_FILE_NAME) {
+                    let (entered, paused, opened) = stall.take().unwrap();
+                    entered.send(()).unwrap();
+                    let _ = paused.recv();
+                    let file = open_lock_file(path);
+                    opened.send(()).unwrap();
+                    return file;
+                }
+                open_lock_file(path)
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .unwrap()
+            .unwrap();
+        acquisition.abort();
+        assert!(acquisition.await.err().unwrap().is_cancelled());
+        let takeover = external.try_lock();
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        takeover.unwrap();
+    }
 }

@@ -24,6 +24,7 @@ use crate::protected_takeover::TakeoverPolicy;
 mod base_adoption;
 mod compaction_runtime;
 mod fold_runtime;
+mod journal_reclaim;
 mod owner_startup;
 mod partition_startup;
 mod replica_reads;

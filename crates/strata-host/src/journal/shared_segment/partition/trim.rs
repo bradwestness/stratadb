@@ -1,6 +1,8 @@
 //! Oldest-first maintenance ordered with the live journal writer.
 
+mod admission;
 mod guard;
+mod publication;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -8,24 +10,31 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use strata_substrate::{LogError, LogPoint, LogPosition};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::journal::queue::WriteRequest;
 
 use super::super::bases::MAX_BASE_PARTITIONS;
-use super::super::node::{PreparedTrim, TrimSnapshot};
+use super::super::node::TrimSnapshot;
 use super::super::{JournalBases, JournalTrimPlan};
 use super::Runtime;
-use super::state::poisoned;
 use super::writer::{Command, PartitionWriter};
+use admission::{Revocation, TrimAdmission};
 pub use guard::JournalTrimGuard;
 
 type Frontiers = BTreeMap<u64, LogPoint>;
+type ScannedTrim<T> = (
+    TrimSnapshot,
+    Result<Option<T>, LogError>,
+    tokio::sync::OwnedSemaphorePermit,
+);
 type ScanCheck<'a> = dyn Fn() -> Result<(), LogError> + 'a;
 
 const DEFAULT_MAX_RETAINED_SEGMENTS: usize = 1024;
+const AUTHORIZED_QUEUE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Where a fold can stop to prepare for reclamation of the oldest sealed segment.
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +79,9 @@ impl<T> ScanOutcome<T> {
 pub struct JournalTrimmer {
     runtime: Arc<Runtime>,
     max_retained_segments: usize,
+    live: bool,
+    shutdown: Option<watch::Receiver<bool>>,
+    queue_budget: Option<Duration>,
 }
 
 impl JournalTrimmer {
@@ -77,6 +89,9 @@ impl JournalTrimmer {
         Self {
             runtime,
             max_retained_segments: DEFAULT_MAX_RETAINED_SEGMENTS,
+            live: false,
+            shutdown: None,
+            queue_budget: None,
         }
     }
 
@@ -88,6 +103,16 @@ impl JournalTrimmer {
     #[must_use]
     pub const fn with_max_retained_segments(mut self, limit: usize) -> Self {
         self.max_retained_segments = limit;
+        self
+    }
+
+    /// Streams confirmed segment versions from the writer's index, with constant
+    /// snapshot space. Live scans accept append-only extensions and queue for
+    /// the maintenance permit so a competing scan cannot hide a fold boundary.
+    #[must_use]
+    pub const fn for_live_maintenance(mut self) -> Self {
+        self.live = true;
+        self.max_retained_segments = usize::MAX;
         self
     }
 
@@ -176,18 +201,21 @@ impl JournalTrimmer {
         frontiers: BTreeMap<u64, LogPoint>,
         plan: JournalTrimPlan,
     ) -> Result<Option<NonZeroU64>, LogError> {
-        self.reclaim_ordered(frontiers, plan, None).await
+        self.reclaim_ordered(frontiers, plan, None, std::future::ready(Ok(Some(()))))
+            .await
     }
 
-    async fn reclaim_ordered(
+    async fn reclaim_ordered<A: Send + 'static>(
         &self,
         frontiers: Frontiers,
         plan: JournalTrimPlan,
         guard: Option<JournalTrimGuard>,
+        authorize: impl Future<Output = Result<Option<A>, LogError>> + Send,
     ) -> Result<Option<NonZeroU64>, LogError> {
-        self.verify(
+        self.verify_with_authority(
             frontiers,
             move |snapshot, frontiers, check| snapshot.prepare_cut(frontiers, Some(&plan), check),
+            authorize,
             move |writer, prepared, check| writer.reclaim_trim(prepared, guard.as_ref(), check),
         )
         .await
@@ -208,25 +236,113 @@ impl JournalTrimmer {
         + Send
         + 'static,
     ) -> Result<ScanOutcome<R>, LogError> {
+        self.verify_with_authority(frontiers, scan, std::future::ready(Ok(Some(()))), finish)
+            .await
+    }
+
+    async fn verify_with_authority<T: Send + 'static, R: Send + 'static, A: Send + 'static>(
+        &self,
+        frontiers: Frontiers,
+        scan: impl FnOnce(&TrimSnapshot, &Frontiers, &ScanCheck<'_>) -> Result<Option<T>, LogError>
+        + Send
+        + 'static,
+        authorize: impl Future<Output = Result<Option<A>, LogError>> + Send,
+        finish: impl FnOnce(
+            &mut PartitionWriter,
+            Option<T>,
+            &ScanCheck<'_>,
+        ) -> Result<Option<R>, LogError>
+        + Send
+        + 'static,
+    ) -> Result<ScanOutcome<R>, LogError> {
         if frontiers.len() > MAX_BASE_PARTITIONS {
             return Err(LogError::Io(
                 "too many shared journal trim frontiers".into(),
             ));
         }
-        let permit = Arc::clone(&self.runtime.trim_permit)
-            .try_acquire_owned()
-            .map_err(|_| LogError::Io("shared journal maintenance is already running".into()))?;
-        let max_retained_segments = self.max_retained_segments;
+        let result = tokio::select! {
+            biased;
+            () = admission::wait_for_shutdown(self.shutdown.clone()) => return Ok(ScanOutcome::Changed),
+            result = self.scan(frontiers, scan) => result?,
+        };
+        let Some((snapshot, scanned, permit)) = result else {
+            return Ok(ScanOutcome::NoSealedSegment);
+        };
+        let authority = if matches!(scanned, Ok(Some(_))) {
+            let Some(authority) = authorize.await? else {
+                return Ok(ScanOutcome::Changed);
+            };
+            Some(authority)
+        } else {
+            None
+        };
+
+        let queue_budget = self.queue_budget.filter(|_| authority.is_some());
+        self.finish_on_writer(queue_budget, move |writer, check| {
+            let _authority = authority;
+            let outcome = if writer
+                .journal
+                .trim_snapshot_is_current(&snapshot, &scanned)?
+            {
+                finish(writer, scanned?, check).map(ScanOutcome::Current)
+            } else {
+                Ok(ScanOutcome::Changed)
+            };
+            drop(permit);
+            outcome
+        })
+        .await
+    }
+
+    async fn finish_on_writer<R: Send + 'static>(
+        &self,
+        queue_budget: Option<Duration>,
+        finish: impl FnOnce(&mut PartitionWriter, &ScanCheck<'_>) -> Result<ScanOutcome<R>, LogError>
+        + Send
+        + 'static,
+    ) -> Result<ScanOutcome<R>, LogError> {
+        let revocation = Revocation::new(self.shutdown.clone(), queue_budget);
+        let admission = TrimAdmission::new(finish);
+        let pending = admission.writer_claim(revocation.clone());
+        let mut result = std::pin::pin!(self.run_on_writer(move |writer, check| {
+            let Some(finish) = pending() else {
+                return Ok(ScanOutcome::Changed);
+            };
+            finish(writer, check)
+        }));
+        tokio::select! {
+            biased;
+            () = revocation.wait() => {
+                if admission.revoke() {
+                    return Ok(ScanOutcome::Changed);
+                }
+                // The writer claimed the operation. Wait for its actual disposition.
+                result.await
+            }
+            result = &mut result => result,
+        }
+    }
+
+    async fn scan<T: Send + 'static>(
+        &self,
+        frontiers: Frontiers,
+        scan: impl FnOnce(&TrimSnapshot, &Frontiers, &ScanCheck<'_>) -> Result<Option<T>, LogError>
+        + Send
+        + 'static,
+    ) -> Result<Option<ScannedTrim<T>>, LogError> {
+        let permit = self.acquire_permit().await?;
+        let limit = self.max_retained_segments;
+        let live = self.live;
         let Some((snapshot, permit)) = self
             .run_on_writer(move |writer, _| {
-                Ok(writer
-                    .journal
-                    .trim_snapshot(max_retained_segments)?
-                    .map(|snapshot| (snapshot, permit)))
+                Ok(writer.journal.trim_snapshot(limit)?.map(|mut snapshot| {
+                    snapshot.allow_appends = live;
+                    (snapshot, permit)
+                }))
             })
             .await?
         else {
-            return Ok(ScanOutcome::NoSealedSegment);
+            return Ok(None);
         };
 
         // Keep the permit with the blocking job even if its caller goes away.
@@ -241,20 +357,21 @@ impl JournalTrimmer {
             .map_err(|error| {
                 LogError::Io(format!("spawn shared journal trim verification: {error}"))
             })?;
-        let (snapshot, scanned, permit) = scanned.await.map_err(|_| {
+        let result = scanned.await.map_err(|_| {
             LogError::Io("shared journal trim verification exited before replying".into())
         })?;
+        Ok(Some(result))
+    }
 
-        self.run_on_writer(move |writer, check| {
-            let outcome = if writer.journal.trim_snapshot_is_current(&snapshot)? {
-                finish(writer, scanned?, check).map(ScanOutcome::Current)
-            } else {
-                Ok(ScanOutcome::Changed)
-            };
-            drop(permit);
-            outcome
-        })
-        .await
+    async fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, LogError> {
+        let permit = Arc::clone(&self.runtime.trim_permit);
+        if self.live {
+            permit.acquire_owned().await.map_err(|_| writer_stopped())
+        } else {
+            permit
+                .try_acquire_owned()
+                .map_err(|_| LogError::Io("shared journal maintenance is already running".into()))
+        }
     }
 
     async fn run_on_writer<T: Send + 'static>(
@@ -288,132 +405,6 @@ impl JournalTrimmer {
 }
 
 pub(super) type TrimCommand = Box<dyn FnOnce(&mut PartitionWriter) + Send>;
-
-impl PartitionWriter {
-    fn finish_sealed_fold_target(
-        &mut self,
-        slot: u64,
-        target: Option<SealedFoldTarget>,
-        check: &ScanCheck<'_>,
-    ) -> Result<Option<SealedFoldTarget>, LogError> {
-        if let Some(SealedFoldTarget::Ready(point)) = target {
-            self.journal.verify_trim_segments(check)?;
-            let published = self.published.read().map_err(|_| poisoned())?;
-            let state = published.partition(slot)?;
-            if point.position <= state.base.position
-                || state.point_at(point.position) != Some(point)
-            {
-                return Ok(None);
-            }
-        }
-        Ok(target)
-    }
-
-    fn finish_fold_targets(
-        &mut self,
-        bases: Option<JournalBases>,
-        check: &ScanCheck<'_>,
-    ) -> Result<Option<JournalBases>, LogError> {
-        if bases.is_some() {
-            self.journal.verify_trim_segments(check)?;
-        }
-        Ok(bases)
-    }
-
-    fn check_trim_health(&self) -> Result<(), LogError> {
-        self.published
-            .read()
-            .map_err(|_| poisoned())?
-            .check_healthy()
-    }
-
-    fn reclaim_trim(
-        &mut self,
-        prepared: Option<PreparedTrim>,
-        guard: Option<&JournalTrimGuard>,
-        check: &ScanCheck<'_>,
-    ) -> Result<Option<NonZeroU64>, LogError> {
-        self.validate_attached_promises(check)?;
-        let Some(prepared) = prepared else {
-            return Ok(None);
-        };
-        if let Some(guard) = guard
-            && !self.confirms_trim_guard(guard, &prepared)?
-        {
-            return Ok(None);
-        }
-        self.mark_replay_changes(prepared.uses_cut.iter().copied())?;
-        let result = self
-            .journal
-            .commit_live_cut(&prepared, check)
-            .and_then(|sequence| {
-                self.publish_cut(prepared.plan.bases(), &prepared.uses_cut)?;
-                Ok(Some(sequence))
-            });
-        if let Err(error) = &result {
-            if matches!(error, LogError::Corrupt(_)) {
-                self.fault(error);
-            } else {
-                self.publish_journal_fault(error);
-            }
-        }
-        self.mark_replay_changes(std::iter::empty())?;
-        result
-    }
-
-    fn validate_attached_promises(&self, check: &ScanCheck<'_>) -> Result<(), LogError> {
-        check()?;
-        let published = self.published.read().map_err(|_| poisoned())?;
-        if published.partitions.len() > MAX_BASE_PARTITIONS {
-            return Err(LogError::Io(
-                "shared journal trim attached-partition budget exceeded".into(),
-            ));
-        }
-        for (&slot, partition) in &published.partitions {
-            check()?;
-            if self.journal.load_replica_meta(slot)? != partition.state.meta {
-                return Err(LogError::Corrupt(format!(
-                    "durable replica promise disagrees with attached partition {slot}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn publish_cut(&self, bases: &JournalBases, uses_cut: &[u64]) -> Result<(), LogError> {
-        // Drop reclaimed payloads after releasing the lock shared with readers.
-        let mut retired = Vec::new();
-        let mut published = self.published.write().map_err(|_| poisoned())?;
-        for (&slot, journal_base) in bases.partitions() {
-            if uses_cut.binary_search(&slot).is_err() {
-                continue;
-            }
-            let Some(partition) = published.partitions.get_mut(&slot) else {
-                continue;
-            };
-            let state = &mut partition.state;
-            let base = journal_base.point;
-            if state.point_at(base.position) != Some(base) {
-                let reason = format!("confirmed trim does not match live partition {slot}");
-                published.fault = Some(reason.clone());
-                return Err(LogError::Corrupt(reason));
-            }
-            if state.base != base {
-                let retained = base
-                    .position
-                    .0
-                    .checked_add(1)
-                    .map_or_else(BTreeMap::new, |next| {
-                        state.entries.split_off(&LogPosition(next))
-                    });
-                retired.push(std::mem::replace(&mut state.entries, retained));
-            }
-            state.base = base;
-            state.replay_context = bases.replay_context(slot).cloned();
-        }
-        Ok(())
-    }
-}
 
 fn check_cancelled(cancelled: bool) -> Result<(), LogError> {
     if cancelled {

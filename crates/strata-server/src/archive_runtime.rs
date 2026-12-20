@@ -15,7 +15,7 @@ use strata_node::doc::{
     JournalUploadQueue, PartitionDocumentStore,
 };
 use strata_node::repl::ReplError;
-use strata_substrate::{Clock, Env, LogPosition, LogReplayBase};
+use strata_substrate::{Clock, Env, LogError, LogPosition, LogReplayBase};
 use tokio::sync::{Mutex, watch};
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
@@ -402,7 +402,11 @@ async fn queue_committed(
             Ok(false)
             | Err(
                 JournalUploadError::StreamMismatch
-                | JournalUploadError::Journal(DocError::Repl(ReplError::Fenced { .. })),
+                | JournalUploadError::Journal(DocError::Repl(
+                    ReplError::ReplayAnchorChanged
+                    | ReplError::Log(LogError::ReplayAnchorChanged)
+                    | ReplError::Fenced { .. },
+                )),
             ) => {
                 return Ok(());
             }
