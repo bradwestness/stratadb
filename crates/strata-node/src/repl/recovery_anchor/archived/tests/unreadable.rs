@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytes::Bytes;
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
@@ -282,15 +284,17 @@ async fn publish_alternate(fixture: &Fixture, mut catalog: crate::archive::NodeC
         .unwrap();
 }
 
-struct CatalogRead<'a> {
-    store: &'a MemoryObjectStore,
-    path: ObjectPath,
-    action: ReadAction,
+pub(super) struct CatalogRead<'a> {
+    pub(super) store: &'a MemoryObjectStore,
+    pub(super) path: ObjectPath,
+    pub(super) action: ReadAction<'a>,
 }
 
-enum ReadAction {
+pub(super) enum ReadAction<'a> {
     Fail(StoreError),
     HandOff(Box<PartitionHead>, VersionToken),
+    CountSlots(&'a AtomicU64),
+    FinalAttachment(&'a super::planned_overlap::attachment::FinalAttachment),
 }
 
 impl ObjectStore for CatalogRead<'_> {
@@ -299,15 +303,21 @@ impl ObjectStore for CatalogRead<'_> {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        if path == &self.path {
-            match &self.action {
-                ReadAction::Fail(error) => return Err(error.clone()),
-                ReadAction::HandOff(successor, token) => {
-                    commit_head(self.store, token, successor).await;
-                }
+        match &self.action {
+            ReadAction::Fail(error) if path == &self.path => return Err(error.clone()),
+            ReadAction::HandOff(successor, token) if path == &self.path => {
+                commit_head(self.store, token, successor).await;
             }
+            ReadAction::CountSlots(reads) if path.is_direct_child_of(&self.path) => {
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
-        self.store.get(path, range).await
+        let result = self.store.get(path, range).await;
+        if let ReadAction::FinalAttachment(hook) = &self.action {
+            hook.after_read(path, &self.path).await;
+        }
+        result
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {

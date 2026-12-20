@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rand::RngCore;
-use strata_substrate::{Env, LogPosition};
+use strata_substrate::{Env, LogPoint, LogPosition};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot};
 use crate::coord::head::SealedRecoveryAnchor;
@@ -15,7 +15,8 @@ use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_authority;
 use super::failover::FencedTakeoverPlan;
 use super::fenced_restore::{
-    FencedRestoreError, VerifiedPrefix, preflight_restore, verify_activation_uploads, write_restore,
+    FencedRestoreError, VerifiedPrefix, preflight_restore, uses_planned_sources,
+    verify_activation_uploads, write_restore,
 };
 use super::{PartitionOwner, ReplError};
 use super::{recovery_anchor, staged_authority};
@@ -99,7 +100,7 @@ impl PartitionOwner {
         Ok(StagedArchiveScope::publication_mode(uploaded.stage_scope))
     }
 
-    async fn prepare_sealed_restore<'a, E: Env>(
+    pub(super) async fn prepare_sealed_restore<'a, E: Env>(
         &mut self,
         env: &'a E,
         recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
@@ -120,17 +121,21 @@ impl PartitionOwner {
         if promised_epoch > self.head.epoch {
             return Err(ReplError::Fenced { promised_epoch }.into());
         }
+        let base = self.local_replica.replay_base().await;
+        let reclaimed_base =
+            (base.position.0 != 0 && uses_planned_sources(recovery.sources)).then_some(base);
         let checkpoint = match checkpoint {
-            Some(checkpoint) => Some(checkpoint),
-            None => {
+            None if reclaimed_base.is_none() => {
                 recovery_anchor::capture(log, &self.local_replica, &snapshot, recovery.anchor)
                     .await?
             }
+            checkpoint => checkpoint,
         };
         let prefix = preflight_restore(
             &snapshot,
             recovery.sources,
             &self.local_replica,
+            log,
             recovery.anchor,
             true,
             verified_prefix,
@@ -146,15 +151,43 @@ impl PartitionOwner {
                 checkpoint.as_ref(),
             )
             .await?;
+        let snapshot = self
+            .pin_restore_checkpoint(env, log, snapshot, &prefix, reclaimed_base, checkpoint)
+            .await?;
+        Ok((snapshot, prefix))
+    }
+
+    async fn pin_restore_checkpoint<'a, E: Env>(
+        &mut self,
+        env: &'a E,
+        log: &E::Log,
+        snapshot: TakeoverSnapshot<'a, E::PrimaryStore>,
+        prefix: &VerifiedPrefix,
+        reclaimed_base: Option<LogPoint>,
+        checkpoint: Option<SealedRecoveryAnchor>,
+    ) -> Result<TakeoverSnapshot<'a, E::PrimaryStore>, FencedRestoreError> {
+        let checkpoint = if checkpoint.is_none()
+            && self.head.sealed_recovery_anchor.is_none()
+            && let Some(base) = reclaimed_base
+        {
+            Some(
+                prefix
+                    .capture_reclaimed_checkpoint(log, &self.local_replica, &snapshot, base)
+                    .await?,
+            )
+        } else {
+            checkpoint
+        };
         let needs_checkpoint = self.head.sealed_recovery_anchor.is_none() && checkpoint.is_some();
         if !self.head.sealed_recovery_required || needs_checkpoint {
             self.pin_sealed_claim(env, &snapshot, checkpoint).await?;
-            return Ok((
-                TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone()),
-                prefix,
+            return Ok(TakeoverSnapshot::from_claim(
+                env.primary_store(),
+                self.head.clone(),
+                self.head_token.clone(),
             ));
         }
-        Ok((snapshot, prefix))
+        Ok(snapshot)
     }
 
     async fn verify_sealed_admission<E: Env>(&self, env: &E) -> Result<(), FencedRestoreError> {

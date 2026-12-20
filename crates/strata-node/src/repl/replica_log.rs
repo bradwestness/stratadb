@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use tokio::sync::watch;
 
 use strata_substrate::{
-    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase, LogReplayIncarnation,
-    ReplicaMeta,
+    Epoch, LogDevice, LogEntry, LogError, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
+    LogReplayIncarnation, ReplicaMeta,
 };
 
 use super::error::ReplError;
@@ -291,6 +291,7 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
     req: &AppendRequest,
     to_append: &[LogEntry],
     recovery_generation: Option<u64>,
+    replay_anchor: Option<&LogReplayAnchor>,
 ) -> Result<Result<(), Epoch>, ReplError> {
     let diff_pos = to_append[0].position;
     if diff_pos <= guard.commit_index {
@@ -314,7 +315,7 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
         return Ok(Err(promised_epoch));
     }
     guard.resync = JournalResync::Tail(diff_pos);
-    log.append(truncate_after, to_append).await?;
+    append_with_guard(log, replay_anchor, req.epoch, truncate_after, to_append).await?;
 
     if has_conflict {
         drop(guard.entries.split_off(&diff_pos));
@@ -329,6 +330,26 @@ pub(crate) async fn apply_append_entries<L: LogDevice>(
         return Ok(Err(promised_after));
     }
     Ok(Ok(()))
+}
+
+pub(super) async fn append_with_guard(
+    log: &impl LogDevice,
+    anchor: Option<&LogReplayAnchor>,
+    epoch: Epoch,
+    truncate_after: Option<LogPosition>,
+    entries: &[LogEntry],
+) -> Result<(), ReplError> {
+    let result = match anchor {
+        Some(anchor) => {
+            log.append_with_replay_anchor(anchor, epoch, truncate_after, entries)
+                .await
+        }
+        None => log.append(truncate_after, entries).await,
+    };
+    result.map_err(|error| match error {
+        LogError::ReplayAnchorChanged => ReplError::ReplayAnchorChanged,
+        error => error.into(),
+    })
 }
 
 fn validate_conflict_truncation(

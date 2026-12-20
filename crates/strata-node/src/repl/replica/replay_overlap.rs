@@ -1,8 +1,9 @@
 //! Proves sealed replay overlap against confirmed journal bytes.
 
-use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition};
+use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor};
 
 use super::{ReplicaInner, ReplicaState, sync_meta_inner};
+use crate::repl::replica_replay::confirmed_anchor;
 use crate::repl::{FencedRestoreError, ReplError};
 
 const OVERLAP_PAGE_ENTRIES: usize = 32;
@@ -13,6 +14,7 @@ impl ReplicaState {
         &self,
         log: &impl LogDevice,
         barrier: &LogEntry,
+        attachment: Option<&LogReplayAnchor>,
     ) -> Result<(), FencedRestoreError> {
         let mut state = self.inner.lock().await;
         if state.needs_resync() || state.last_point().position != barrier.position {
@@ -30,6 +32,11 @@ impl ReplicaState {
         let promised_epoch = sync_meta_inner(log, &mut state).await?;
         if promised_epoch > barrier.epoch {
             return Err(ReplError::Fenced { promised_epoch }.into());
+        }
+        if let Some(expected) = attachment
+            && confirmed_anchor(log)?.as_ref() != Some(expected)
+        {
+            return Err(ReplError::ReplayAnchorChanged.into());
         }
         Ok(())
     }

@@ -34,7 +34,8 @@ impl VerifiedPrefix {
     ) -> Result<(), FencedRestoreError> {
         fence_replica_epoch(log, local, target).await?;
         self.verify_claim_replica(log, local, target).await?;
-        self.verify_checkpoint(log, local, snapshot, anchor).await?;
+        self.verify_checkpoint(log, local, snapshot, anchor, true)
+            .await?;
         verify_claim_anchor(local, self.anchor).await
     }
 
@@ -70,7 +71,8 @@ impl VerifiedPrefix {
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
         self.fence_replica(log, local, target).await?;
-        self.verify_checkpoint(log, local, snapshot, anchor).await
+        self.verify_checkpoint(log, local, snapshot, anchor, false)
+            .await
     }
 
     async fn verify_checkpoint(
@@ -79,12 +81,54 @@ impl VerifiedPrefix {
         local: &ReplicaState,
         snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         anchor: Option<&SealedRecoveryAnchor>,
+        reserve_recheck: bool,
     ) -> Result<(), FencedRestoreError> {
         local
             .verify_retained_replay_prefix(log, self.anchor)
             .await?;
-        recovery_anchor::verify_durable(log, local, snapshot, anchor).await?;
-        recovery_anchor::verify_pinned(log, local, snapshot, anchor, self.through, &self.entries)
+        let mut budget = self.checkpoint_slots.lock().await;
+        // The successor inherits the pin and rechecks it using this same budget.
+        let allowance = budget.map(|slots| if reserve_recheck { slots / 2 } else { slots });
+        let mut remaining = allowance;
+        let result = async {
+            recovery_anchor::verify_durable_with_budget(
+                log,
+                local,
+                snapshot,
+                anchor,
+                remaining.as_mut(),
+            )
+            .await?;
+            recovery_anchor::verify_pinned(
+                log,
+                local,
+                snapshot,
+                anchor,
+                self.through,
+                &self.entries,
+                remaining.as_mut(),
+            )
+            .await
+        }
+        .await;
+        if let (Some(budget), Some(allowance), Some(remaining)) =
+            (budget.as_mut(), allowance, remaining)
+        {
+            *budget -= allowance - remaining;
+        }
+        result
+    }
+
+    pub(in crate::repl) async fn capture_reclaimed_checkpoint(
+        &self,
+        log: &impl LogDevice,
+        local: &ReplicaState,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+        base: LogPoint,
+    ) -> Result<SealedRecoveryAnchor, FencedRestoreError> {
+        let mut budget = self.checkpoint_slots.lock().await;
+        let remaining_slots = budget.as_mut().ok_or(FencedRestoreError::InvalidTakeover)?;
+        recovery_anchor::capture_reclaimed(log, local, snapshot, base, self.anchor, remaining_slots)
             .await
     }
 }

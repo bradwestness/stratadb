@@ -11,6 +11,7 @@ use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
 
 mod archived;
+pub(super) use archived::{ArchivedTranscript, capture_reclaimed};
 
 pub(super) async fn select(
     log: &impl LogDevice,
@@ -113,15 +114,32 @@ pub(super) async fn verify_durable(
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     anchor: Option<&SealedRecoveryAnchor>,
 ) -> Result<(), FencedRestoreError> {
+    verify_durable_with_budget(log, local, snapshot, anchor, None).await
+}
+
+pub(super) async fn verify_durable_with_budget(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    anchor: Option<&SealedRecoveryAnchor>,
+    remaining_slots: Option<&mut u64>,
+) -> Result<(), FencedRestoreError> {
     let Some(anchor) = anchor else {
         return Ok(());
     };
     let base = local.replay_base().await;
     let digest = if anchor.point.position < base.position {
-        archived::reclaimed_digest(log, local, snapshot, base, anchor.point, Some(anchor), &[])
-            .await?
+        archived::reclaimed_digest(
+            log,
+            local,
+            snapshot,
+            base,
+            archived::DigestTarget::Older(anchor),
+            remaining_slots,
+        )
+        .await?
     } else {
-        digest_at(log, local, snapshot, anchor.point, &[]).await?
+        digest_at(log, local, snapshot, anchor.point, &[], remaining_slots).await?
     };
     if digest != Some(anchor.digest) {
         return Err(FencedRestoreError::Anchor(anchor.point));
@@ -137,6 +155,7 @@ pub(super) async fn verify_pinned(
     selected: Option<&SealedRecoveryAnchor>,
     through: LogPoint,
     replay: &[LogEntry],
+    remaining_slots: Option<&mut u64>,
 ) -> Result<(), FencedRestoreError> {
     let head = snapshot.head();
     let Some(pinned) = head
@@ -150,9 +169,12 @@ pub(super) async fn verify_pinned(
         return Err(FencedRestoreError::Anchor(pinned.point));
     }
     if pinned.point.position <= local.replay_base().await.position {
-        return verify_durable(log, local, snapshot, Some(pinned)).await;
+        return verify_durable_with_budget(log, local, snapshot, Some(pinned), remaining_slots)
+            .await;
     }
-    if digest_at(log, local, snapshot, pinned.point, replay).await? != Some(pinned.digest) {
+    if digest_at(log, local, snapshot, pinned.point, replay, remaining_slots).await?
+        != Some(pinned.digest)
+    {
         return Err(FencedRestoreError::Anchor(pinned.point));
     }
     Ok(())
@@ -164,21 +186,31 @@ async fn digest_at(
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     point: LogPoint,
     replay: &[LogEntry],
+    remaining_slots: Option<&mut u64>,
 ) -> Result<Option<[u8; 32]>, FencedRestoreError> {
     let base = local.replay_base().await;
     if base.position.0 == 0 {
         return Ok(journal_digest(log, snapshot.head(), point, replay, None).await?);
     }
     if point.position == base.position {
-        return Ok(local
+        let cut = local
             .verified_reclaimed_checkpoint(log, snapshot.head(), point)
-            .await?
-            .map(|cut| cut.digest));
+            .await;
+        snapshot.verify_current().await?;
+        return Ok(cut?.map(|cut| cut.digest));
     }
     if point.position < base.position {
         return Ok(None);
     }
-    archived::reclaimed_digest(log, local, snapshot, base, point, None, replay).await
+    archived::reclaimed_digest(
+        log,
+        local,
+        snapshot,
+        base,
+        archived::DigestTarget::Retained { point, replay },
+        remaining_slots,
+    )
+    .await
 }
 
 pub(crate) async fn journal_digest(
@@ -304,11 +336,11 @@ mod tests {
         let local = ReplicaState::open(&head.partition_id, &log).await.unwrap();
         let snapshot = TakeoverSnapshot::from_claim(&store, head, VersionToken::new("test"));
 
-        verify_pinned(&log, &local, &snapshot, None, point, &entries[1..])
+        verify_pinned(&log, &local, &snapshot, None, point, &entries[1..], None)
             .await
             .unwrap();
         assert!(matches!(
-            verify_pinned(&log, &local, &snapshot, None, point, &divergent).await,
+            verify_pinned(&log, &local, &snapshot, None, point, &divergent, None).await,
             Err(FencedRestoreError::Anchor(anchor)) if anchor == point
         ));
     }

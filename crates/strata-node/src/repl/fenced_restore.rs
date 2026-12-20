@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, ObjectStore,
+};
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 use crate::TierProfile;
 use crate::archive::{
@@ -14,15 +17,18 @@ use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{CoordError, OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
 
 use super::quorum_recovery::epoch_barrier_entry;
+use super::replica_replay::confirmed_anchor;
 use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 
 mod degraded_coverage;
 mod planned;
+mod reclaimed_overlap;
 mod replay_budget;
 mod replica_readiness;
 mod writer;
 
 pub(super) use degraded_coverage::verify_activation_uploads;
+pub(super) use planned::uses_planned_sources;
 pub(crate) use replay_budget::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
 };
@@ -176,7 +182,7 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     anchor: LogPoint,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
     local.resync(log).await?;
-    let prefix = preflight_restore(snapshot, sources, local, anchor, false, None).await?;
+    let prefix = preflight_restore(snapshot, sources, local, log, anchor, false, None).await?;
     let head = snapshot.head();
     prefix
         .fence_checkpoint(log, local, snapshot, head.epoch, None)
@@ -188,6 +194,10 @@ pub(super) struct VerifiedPrefix {
     anchor: LogPoint,
     through: LogPoint,
     entries: Vec<LogEntry>,
+    // Checkpoint work can only spend slots left after reserving both replay passes.
+    checkpoint_slots: Mutex<Option<u64>>,
+    second_pass_slots: u64,
+    attachment: Option<LogReplayAnchor>,
 }
 
 /// Check the pinned recovery boundary before publishing a sealed-only claim.
@@ -202,7 +212,7 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
     let head = snapshot.head();
     let activation = final_activation(head, sources.last(), previous)?;
     verify_claim_anchor(local, anchor).await?;
-    let prefix = verify_prefix(snapshot, sources, local, anchor).await?;
+    let prefix = verify_prefix(snapshot, sources, local, log, anchor).await?;
     verify_restore_boundary(head, previous, activation, prefix.through)?;
     let target = strata_substrate::Epoch(head.epoch.0.saturating_add(1));
     prefix.verify_claim_replica(log, local, target).await?;
@@ -235,6 +245,7 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     snapshot: &'a TakeoverSnapshot<'a, S>,
     sources: &[FencedRecoverySource<'a, S>],
     local: &ReplicaState,
+    log: &impl LogDevice,
     anchor: LogPoint,
     activating: bool,
     verified_prefix: Option<Arc<VerifiedPrefix>>,
@@ -250,7 +261,7 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     let activation = final_activation(head, sources.last(), &previous)?;
     let prefix = match verified_prefix {
         Some(prefix) => prefix,
-        None => Arc::new(verify_prefix(snapshot, sources, local, anchor).await?),
+        None => Arc::new(verify_prefix(snapshot, sources, local, log, anchor).await?),
     };
     verify_restore_boundary(head, &previous, activation, prefix.through)?;
     let barrier = epoch_barrier_entry(head, prefix.through)?;
@@ -302,12 +313,15 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
         anchor,
         through,
         ref entries,
+        ..
     } = *prefix;
 
     let mut writer = RestoreWriter::new(log, local, head, anchor, through);
     if planned::uses_planned_sources(sources) {
-        planned::verify_second_pass(snapshot, sources, local, anchor, entries).await?;
-        writer.append_verified(entries.iter().cloned()).await?;
+        let attachment = planned::verify_second_pass(snapshot, sources, local, log, prefix).await?;
+        writer
+            .append_verified(entries.iter().cloned(), attachment)
+            .await?;
     } else {
         writer
             .replay(snapshot, sources, entries.iter().cloned())
@@ -316,6 +330,9 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
     snapshot.verify_current().await?;
     let barrier = writer.stage_barrier().await?.position;
     snapshot.verify_current().await?;
+    if prefix.attachment.is_some() && confirmed_anchor(log)? != prefix.attachment {
+        return Err(ReplError::ReplayAnchorChanged.into());
+    }
     Ok(FencedRestoreOutcome {
         archived_through: through,
         barrier,
@@ -377,15 +394,19 @@ async fn verify_prefix<'a, S: ObjectStore>(
     snapshot: &'a TakeoverSnapshot<'a, S>,
     sources: &[FencedRecoverySource<'a, S>],
     local: &ReplicaState,
+    log: &impl LogDevice,
     anchor: LogPoint,
 ) -> Result<VerifiedPrefix, FencedRestoreError> {
     if planned::uses_planned_sources(sources) {
-        return planned::verify_prefix(snapshot, sources, local, anchor).await;
+        return planned::verify_prefix(snapshot, sources, local, log, anchor).await;
     }
     let mut prefix = VerifiedPrefix {
         anchor,
         through: anchor,
         entries: Vec::new(),
+        checkpoint_slots: None.into(),
+        second_pass_slots: 0,
+        attachment: None,
     };
     let mut budget = ReplayBudget::default();
     for source in sources {

@@ -371,6 +371,8 @@ impl ReplicaMeta {
 /// Errors returned by [`crate::LogDevice`] implementations.
 #[derive(Debug, Error)]
 pub enum LogError {
+    #[error("journal replay attachment or durable promise changed before append")]
+    ReplayAnchorChanged,
     #[error("log corruption detected: {0}")]
     Corrupt(String),
     #[error("log sequence out of order: expected {expected}, got {actual}")]

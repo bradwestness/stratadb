@@ -35,7 +35,10 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
         })
     }
 
-    pub(crate) async fn next_entry(&mut self) -> Result<Option<LogEntry>, RecoveryError> {
+    pub(crate) async fn next_entry(
+        &mut self,
+        mut remaining_slots: Option<&mut u64>,
+    ) -> Result<Option<LogEntry>, RecoveryError> {
         loop {
             if self.active.is_none() {
                 self.active = self.next_stream()?;
@@ -47,7 +50,12 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
                     .map_or(Ok(None), |err| Err(err.into()));
             };
             match stream
-                .next(self.snapshot, self.accepted, &mut self.deferred_error)
+                .next(
+                    self.snapshot,
+                    self.accepted,
+                    &mut self.deferred_error,
+                    remaining_slots.as_deref_mut(),
+                )
                 .await?
             {
                 CheckpointStep::Entry(entry) => {
@@ -150,10 +158,11 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         snapshot: &TakeoverSnapshot<'a, S>,
         accepted: LogPoint,
         deferred_error: &mut Option<ReplayError>,
+        remaining_slots: Option<&mut u64>,
     ) -> Result<CheckpointStep, RecoveryError> {
         if self.reading.is_some() {
             return self
-                .read_window(accepted.position)
+                .read_window(accepted.position, remaining_slots)
                 .await
                 .map_err(Into::into);
         }
@@ -202,7 +211,11 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         Ok(true)
     }
 
-    async fn read_window(&mut self, accepted: LogPosition) -> Result<CheckpointStep, ReplayError> {
+    async fn read_window(
+        &mut self,
+        accepted: LogPosition,
+        remaining_slots: Option<&mut u64>,
+    ) -> Result<CheckpointStep, ReplayError> {
         let Some((class, replay)) = &mut self.reading else {
             return Ok(CheckpointStep::Continue);
         };
@@ -210,7 +223,7 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
             self.reading = None;
             return Ok(CheckpointStep::Continue);
         };
-        match replay.next().await? {
+        match replay.next(remaining_slots).await? {
             ReplayStep::Entry(entry) => return Ok(CheckpointStep::Entry(entry)),
             ReplayStep::HistoryPending { .. } => return Ok(CheckpointStep::Continue),
             ReplayStep::SegmentEnd { sequence } => {
