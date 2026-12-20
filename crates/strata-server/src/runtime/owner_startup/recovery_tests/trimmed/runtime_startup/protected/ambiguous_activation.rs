@@ -1,0 +1,165 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use strata_node::archive::TakeoverSnapshot;
+use strata_node::coord::{A5ArchiveMode, LivenessTracker, StormGuard};
+use strata_node::repl::{
+    FailoverOutcome, ProtectedArchiveTakeover, takeover_and_activate_protected,
+};
+use strata_substrate::{ByteRange, Object, ObjectMeta, Redundancy, Stored};
+
+use crate::ConfiguredObjectStore;
+use crate::runtime::try_install_activated_store;
+
+use super::super::super::fixture::ServerEnvWithStore;
+use super::*;
+
+#[tokio::test]
+async fn reclaimed_legacy_takeover_installs_after_losing_its_activation_receipt() {
+    let fixture = Fixture::legacy_a5_with_fold(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, before) = prepare_protected_takeover(&fixture, dir.path()).await;
+    let candidate = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
+    let ctx = candidate.context();
+    let replica = ctx.replica.as_ref().unwrap();
+    assert_eq!(replica.replay_base().await, fixture.cut);
+    assert!(ctx.owner_store().await.is_none());
+    let env = ServerEnvWithStore {
+        env: Arc::clone(&ctx.env),
+        store: Arc::new(LostActivationReceipt {
+            inner: ctx.env.shared_primary_store(),
+            head: head_path(PARTITION).unwrap(),
+            unavailable_reads: AtomicUsize::new(0),
+            failed_reads: AtomicUsize::new(0),
+        }),
+    };
+    let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
+        .await
+        .unwrap();
+    let request = ProtectedArchiveTakeover {
+        snapshot: &snapshot,
+        local_replica: Arc::clone(replica),
+        historical_classes: BTreeMap::new(),
+        base_stagger: Duration::ZERO,
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(takeover_and_activate_protected(
+            &env,
+            PEER,
+            &mut LivenessTracker::default(),
+            &mut StormGuard::default(),
+            request,
+            |_, class| {
+                assert_eq!(class, before.retention_class);
+                FenceRetention::Protected(env.primary_store())
+            },
+        )),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let FailoverOutcome::BecameOwner {
+        owner, barrier_pos, ..
+    } = outcome
+    else {
+        panic!("expected the passive boot to take over");
+    };
+    let published = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(env.store.failed_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(owner.head(), &published.0);
+    assert_eq!(owner.head_token(), &published.1);
+    assert_eq!(published.0.epoch, Epoch(before.epoch.0 + 1));
+    assert_eq!(
+        published.0.owner_node_epoch,
+        env.local_node_epoch(PEER).unwrap().get()
+    );
+    assert_eq!(published.0.a5_archive_mode(), A5ArchiveMode::Legacy);
+    assert_eq!(owner.commit_index(), barrier_pos);
+
+    try_install_activated_store(ctx, owner, None, None)
+        .await
+        .map_err(|(err, _)| err)
+        .unwrap();
+    let documents = ctx.owner_store().await.unwrap();
+    read_recovered_documents(&candidate, &fixture).await;
+    assert_eq!(load_head(&store, PARTITION).await.unwrap(), published);
+    let written = documents
+        .lock()
+        .await
+        .put(ctx.env.as_ref(), put_request("after-takeover"))
+        .await
+        .unwrap();
+    let point = put_point(written.version);
+    assert_eq!(point.epoch, published.0.epoch);
+    assert!(point.position > barrier_pos);
+    let (current, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(
+        current.owner_history[&point.epoch.0].last_position,
+        Some(point.position)
+    );
+    candidate.shutdown().await.unwrap();
+}
+
+struct LostActivationReceipt {
+    inner: Arc<ConfiguredObjectStore>,
+    head: ObjectPath,
+    unavailable_reads: AtomicUsize,
+    failed_reads: AtomicUsize,
+}
+
+impl ObjectStore for LostActivationReceipt {
+    fn redundancy(&self) -> Redundancy {
+        self.inner.redundancy()
+    }
+
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if path == &self.head
+            && self
+                .unavailable_reads
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_sub(1)
+                })
+                .is_ok()
+        {
+            self.failed_reads.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::Unavailable(
+                "activation readback unavailable".into(),
+            ));
+        }
+        self.inner.get(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        let activation = path == &self.head
+            && matches!(mode, PutMode::Update(_))
+            && PartitionHead::from_json_bytes(&body).unwrap().activated;
+        let stored = self.inner.put(path, body, mode).await?;
+        if activation {
+            self.unavailable_reads.store(2, Ordering::Relaxed);
+            return Err(StoreError::Indeterminate("activation receipt lost".into()));
+        }
+        Ok(stored)
+    }
+
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(path).await
+    }
+
+    async fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        start_after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.inner.list(prefix, start_after).await
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.inner.delete(path).await
+    }
+}

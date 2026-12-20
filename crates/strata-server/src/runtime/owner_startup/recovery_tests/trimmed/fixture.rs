@@ -31,10 +31,14 @@ impl Fixture {
     }
 
     pub(super) async fn legacy_a5() -> Self {
+        Self::legacy_a5_with_fold(false).await
+    }
+
+    pub(super) async fn legacy_a5_with_fold(fold_through_expiration: bool) -> Self {
         Self::with_replicas(
             [OWNER.to_owned()].into(),
             Duration::from_secs(301),
-            false,
+            fold_through_expiration,
             false,
         )
         .await

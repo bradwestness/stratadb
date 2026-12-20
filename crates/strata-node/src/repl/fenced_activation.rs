@@ -1,23 +1,26 @@
 //! Finalizes a degraded takeover after reconstructing its journal.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::RngCore;
-use strata_substrate::{Env, LogPoint, LogPosition};
+use strata_substrate::{Clock, Env, LogPoint, LogPosition, ObjectStore, VersionToken};
 
 use crate::archive::{FencedReplayError, TakeoverSnapshot};
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::liveness::require_current_boot;
 use crate::coord::takeover::confirm_takeover_fence;
-use crate::coord::{A5ArchiveMode, CoordError, HeadCasOutcome};
+use crate::coord::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
 
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_authority;
 use super::failover::FencedTakeoverPlan;
 use super::fenced_restore::{
-    FencedRestoreError, VerifiedPrefix, preflight_restore, uses_planned_sources,
-    verify_activation_uploads, write_restore,
+    FencedRestoreError, FencedRestoreOutcome, VerifiedPrefix, preflight_restore,
+    uses_planned_sources, verify_activation_uploads, write_restore,
 };
+use super::quorum_recovery::epoch_barrier_entry;
 use super::{PartitionOwner, ReplError};
 use super::{recovery_anchor, staged_authority};
 
@@ -47,6 +50,7 @@ impl PartitionOwner {
         .await?;
         verify_activation_uploads(&snapshot, &self.local_replica, outcome.barrier).await?;
         snapshot.verify_current().await?;
+        prefix.verify_attachment(log)?;
         let mode = self
             .upload_sealed_barrier(env, log, outcome.barrier)
             .await?;
@@ -63,24 +67,56 @@ impl PartitionOwner {
             )
             .map_err(ReplError::from)?;
         self.record_a5_attempt(env, outcome.barrier);
+        self.commit_sealed_activation(env, &snapshot, &prefix, &next, node_epoch, outcome)
+            .await?;
+        self.finish_activation(outcome.barrier, outcome.archived_through.position)
+            .await;
+        Ok(outcome.barrier)
+    }
+
+    async fn commit_sealed_activation<E: Env>(
+        &mut self,
+        env: &E,
+        snapshot: &TakeoverSnapshot<'_, E::PrimaryStore>,
+        prefix: &VerifiedPrefix,
+        next: &PartitionHead,
+        node_epoch: NonZeroU64,
+        outcome: FencedRestoreOutcome,
+    ) -> Result<(), FencedRestoreError> {
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         match snapshot
-            .commit_takeover_checked(&next, async || {
+            .commit_takeover_checked(next, async || {
                 if self.protected_staged_queue().is_some() {
                     self.check_local_not_fenced(log).await?;
                     require_current_boot(env.primary_store(), &self.node_id, node_epoch).await?;
                 }
-                Ok::<_, ReplError>(())
+                prefix.verify_activation_attachment(log, self.head.epoch)
             })
-            .await?
+            .await
         {
-            HeadCasOutcome::Committed { head, token } => {
-                self.set_head(head, token);
+            Ok(HeadCasOutcome::Committed { head, token }) => self.set_head(head, token),
+            Ok(HeadCasOutcome::Conflict { .. }) => {
+                return Err(FencedReplayError::HeadChanged.into());
             }
-            HeadCasOutcome::Conflict { .. } => return Err(FencedReplayError::HeadChanged.into()),
+            Err(ReplError::Coord(CoordError::AmbiguousWrite(_)))
+                if next.a5_archive_mode() == A5ArchiveMode::Legacy
+                    && next.shared_a5_since_epoch.is_none()
+                    && self.local_replica.replay_base().await.position.0 != 0 =>
+            {
+                let barrier = epoch_barrier_entry(&self.head, outcome.archived_through)?;
+                let token = resolve_sealed_activation(snapshot, next, env.clock(), async || {
+                    require_current_boot(env.primary_store(), &self.node_id, node_epoch).await?;
+                    prefix
+                        .verify_activation_barrier(log, &self.local_replica, &barrier)
+                        .await
+                })
+                .await?;
+                self.set_head(next.clone(), token);
+            }
+            Err(err) => return Err(err.into()),
         }
-        self.finish_activation(outcome.barrier, outcome.archived_through.position)
-            .await;
-        Ok(outcome.barrier)
+        prefix.verify_activation_attachment(log, self.head.epoch)?;
+        Ok(())
     }
 
     async fn upload_sealed_barrier<E: Env>(
@@ -243,6 +279,37 @@ impl PartitionOwner {
                 Ok(())
             }
             HeadCasOutcome::Conflict { .. } => Err(FencedReplayError::HeadChanged.into()),
+        }
+    }
+}
+
+async fn resolve_sealed_activation(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    next: &PartitionHead,
+    clock: &impl Clock,
+    verify: impl AsyncFn() -> Result<(), FencedRestoreError>,
+) -> Result<VersionToken, FencedRestoreError> {
+    // Keep the verified upload floor in this controller while the receipt is uncertain.
+    // Reusing the original token and proposal also covers a delayed first PUT.
+    loop {
+        let result: Result<_, FencedRestoreError> = async {
+            let (head, token) = match snapshot.commit_takeover_checked(next, &verify).await? {
+                HeadCasOutcome::Committed { head, token }
+                | HeadCasOutcome::Conflict {
+                    current: head,
+                    token,
+                } => (head, token),
+            };
+            if &head != next {
+                return Err(FencedReplayError::HeadChanged.into());
+            }
+            verify().await?;
+            Ok(token)
+        }
+        .await;
+        match result {
+            Err(err) if err.is_store_outage() => clock.sleep(Duration::from_secs(1)).await,
+            result => return result,
         }
     }
 }

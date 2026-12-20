@@ -1,10 +1,61 @@
 use bytes::Bytes;
+use std::sync::atomic::AtomicBool;
 use strata_substrate::{ByteRange, Object, ObjectMeta, PutMode, Redundancy, StoreError, Stored};
 
 use crate::archive::{CatalogDraft, publish_catalog};
 use crate::coord::head::head_path;
 
 use super::*;
+
+#[tokio::test]
+async fn reset_after_the_legacy_upload_prevents_activation() {
+    let mut env = prepared_takeover().await;
+    let upload =
+        degraded_segment_path(PARTITION, Epoch(2), LogPosition(4), LogPosition(6)).unwrap();
+    env.store.reset_after_put = Some(ResetAfterWrite::Upload(upload.clone()));
+
+    let result = take_over(&env, 3).await;
+
+    assert!(matches!(
+        result,
+        Err(FencedRestoreError::Replica(ReplError::ReplayAnchorChanged))
+    ));
+    let fixture = env.fixture();
+    assert!(fixture.store.head(&upload).await.is_ok());
+    let (head, _) = load_head(&fixture.store, PARTITION).await.unwrap();
+    assert_eq!(head.epoch, Epoch(2));
+    assert!(!head.activated);
+}
+
+#[tokio::test]
+async fn reset_during_head_publication_prevents_local_owner_admission() {
+    assert_reset_rejects_activation(false).await;
+}
+
+#[tokio::test]
+async fn reset_during_ambiguous_head_publication_prevents_local_owner_admission() {
+    assert_reset_rejects_activation(true).await;
+}
+
+async fn assert_reset_rejects_activation(lose_receipt: bool) {
+    let mut env = prepared_takeover().await;
+    env.store.reset_after_put = Some(ResetAfterWrite::Activation(Epoch(2)));
+    env.store.lose_reset_receipt = lose_receipt;
+
+    let result = take_over(&env, 3).await;
+
+    assert!(matches!(
+        result,
+        Err(FencedRestoreError::Replica(ReplError::ReplayAnchorChanged))
+    ));
+    let (head, _) = load_head(&env.fixture().store, PARTITION).await.unwrap();
+    assert_eq!(head.epoch, Epoch(2));
+    assert!(head.activated);
+    assert_eq!(
+        env.fixture().log.read(LogPosition(1), 8).await.unwrap(),
+        [] as [strata_substrate::LogEntry; 0]
+    );
+}
 
 #[tokio::test]
 async fn reset_before_fencing_does_not_advance_the_promise_or_publish_the_claim() {
@@ -188,6 +239,27 @@ pub(super) struct ActivationStore {
     pub(super) late_catalog: Mutex<Option<CatalogDraft>>,
     pub(super) late_segment: Mutex<Option<(u64, LogEntry)>>,
     reset: Option<ResetOnRead>,
+    reset_after_put: Option<ResetAfterWrite>,
+    lose_reset_receipt: bool,
+    fail_head_read: AtomicBool,
+}
+
+enum ResetAfterWrite {
+    Upload(ObjectPath),
+    Activation(Epoch),
+}
+
+impl ResetAfterWrite {
+    fn triggers(&self, path: &ObjectPath, body: &[u8]) -> bool {
+        match self {
+            Self::Upload(upload) => path == upload,
+            Self::Activation(epoch) => {
+                path == &head_path(PARTITION).unwrap()
+                    && PartitionHead::from_json_bytes(body)
+                        .is_ok_and(|head| head.activated && head.epoch == *epoch)
+            }
+        }
+    }
 }
 
 impl ActivationStore {
@@ -197,6 +269,9 @@ impl ActivationStore {
             late_catalog: Mutex::new(None),
             late_segment: Mutex::new(None),
             reset: None,
+            reset_after_put: None,
+            lose_reset_receipt: false,
+            fail_head_read: AtomicBool::new(false),
         }
     }
 }
@@ -207,6 +282,13 @@ impl ObjectStore for ActivationStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        if path == &head_path(PARTITION).unwrap()
+            && self.fail_head_read.swap(false, Ordering::Relaxed)
+        {
+            return Err(StoreError::Unavailable(
+                "activation readback unavailable".into(),
+            ));
+        }
         let result = self.fixture.store.get(path, range).await;
         if matches!(result, Err(StoreError::NotFound(_))) {
             let late_segment = {
@@ -250,6 +332,10 @@ impl ObjectStore for ActivationStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        let reset = self
+            .reset_after_put
+            .as_ref()
+            .is_some_and(|reset| reset.triggers(path, &body));
         let written = self.fixture.store.put(path, body, mode).await?;
         if path == &head_path(PARTITION).unwrap() {
             let draft = self.late_catalog.lock().unwrap().take();
@@ -259,6 +345,17 @@ impl ObjectStore for ActivationStore {
                     .unwrap()
                     .unwrap();
             }
+        }
+        if reset {
+            self.fixture
+                .log
+                .reset(self.fixture.cut.point)
+                .await
+                .unwrap();
+        }
+        if reset && self.lose_reset_receipt {
+            self.fail_head_read.store(true, Ordering::Relaxed);
+            return Err(StoreError::Indeterminate("activation receipt lost".into()));
         }
         Ok(written)
     }

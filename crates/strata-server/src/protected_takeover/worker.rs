@@ -1,9 +1,9 @@
 //! Observes admission, runs one protected recovery job at a time, and installs the recovered owner.
 
+use std::io;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow};
 use strata_node::archive::{
@@ -12,7 +12,7 @@ use strata_node::archive::{
 use strata_node::coord::{
     CoordError, DEFAULT_BASE_STAGGER, LivenessTracker, PartitionHead, StormGuard, load_head,
 };
-use strata_node::doc::{DocError, JournalUploadQueue};
+use strata_node::doc::JournalUploadQueue;
 use strata_node::repl::{
     FailoverOutcome, FencedRestoreError, PartitionOwner, ProtectedArchiveTakeover,
     ProtectedTakeoverError, ReplError, ReplicaState, takeover_and_activate_protected,
@@ -23,11 +23,13 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle as TaskHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::archive_runtime::{BootstrapArchive, ProofCancelled};
+use crate::archive_runtime::BootstrapArchive;
 use crate::grpc::{ServerContext, wait_for_shutdown};
-use crate::runtime::{install_activated_store, owner_recovery_unavailable};
 
 use super::TakeoverPolicy;
+
+mod installation;
+use installation::{DocumentRecoveryFailed, install_recovered_owner};
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -74,8 +76,7 @@ async fn recover_owner(
     let Some(replica) = &ctx.replica else {
         return Ok(());
     };
-    // A reclaimed journal can serve passive reads. Sealed replay needs the local prefix.
-    if replica.replay_base().await.position.0 != 0 {
+    if needs_complete_journal(ctx, ctx.staged_a5.is_some()).await {
         return Ok(());
     }
     let mut shutdown = ctx.subscribe_shutdown();
@@ -136,50 +137,6 @@ async fn owner_after_attempt(
         anyhow::bail!("staged recovery archive stopped");
     }
     Ok(report_attempt(outcome, &ctx.partition_id))
-}
-
-#[derive(Debug)]
-struct DocumentRecoveryFailed;
-
-impl fmt::Display for DocumentRecoveryFailed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("recover owner documents")
-    }
-}
-
-async fn install_recovered_owner(
-    ctx: &ServerContext,
-    owner: PartitionOwner,
-    group_depth: Option<usize>,
-    archive: Option<&BootstrapArchive>,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool> {
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown) => Ok(true),
-        installed = Box::pin(install_activated_store(ctx, owner, group_depth, archive)) => {
-            match installed {
-                Ok(()) => {
-                    ctx.set_ready(true);
-                    Ok(true)
-                }
-                Err(err) if err.is::<ProofCancelled>() => Ok(true),
-                Err(err) if fatal_document_recovery(&err) => {
-                    Err(err.context(DocumentRecoveryFailed))
-                }
-                Err(err) => {
-                    tracing::warn!(%err, partition = %ctx.partition_id, "reloading head after owner installation deferred");
-                    Ok(false)
-                }
-            }
-        }
-    }
-}
-
-fn fatal_document_recovery(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<DocError>()
-        .is_some_and(|err| !matches!(err, DocError::Repl(ReplError::Fenced { .. })))
-        && !owner_recovery_unavailable(err)
 }
 
 fn report_attempt<T>(
@@ -297,7 +254,11 @@ impl RecoveryWorker {
     ) -> Result<Option<PartitionHead>, CoordError> {
         let clock = ctx.env.clock();
         let store = ctx.env.primary_store();
-        if !self.policy.allows_head(&head) || head.owner_node_epoch == 0 {
+        let requires_complete = ctx.staged_a5.is_some() || head.shared_a5_since_epoch.is_some();
+        if !self.policy.allows_head(&head)
+            || head.owner_node_epoch == 0
+            || needs_complete_journal(ctx, requires_complete).await
+        {
             self.guard.record_store_success(clock.now());
             return Ok(None);
         }
@@ -380,6 +341,15 @@ impl RecoveryWorker {
             FailoverOutcome::AlreadyTakenOver { .. } | FailoverOutcome::LostRace { .. } => Ok(None),
         }
     }
+}
+
+async fn needs_complete_journal(ctx: &ServerContext, protected_uploads: bool) -> bool {
+    if let Some(replica) = &ctx.replica
+        && protected_uploads
+    {
+        return replica.replay_base().await.position.0 != 0;
+    }
+    false
 }
 
 fn record_outage(error: &CoordError, clock: &impl Clock, guard: &mut StormGuard) {
