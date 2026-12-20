@@ -1,0 +1,245 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use strata_substrate::{Epoch, LogReplayBase, PutMode};
+
+use crate::repl::recovery_anchor::{prepare_checkpoint, verify_archived_trim_prefix};
+use crate::repl::{
+    AppendRequest, DegradedSegment, MAX_ENTRIES_PER_RPC, MAX_FENCED_RESTORE_ENTRIES,
+    VerifiedLiveCut, degraded_segment_path, encode_rpc,
+};
+
+use super::*;
+
+#[tokio::test]
+async fn protected_preparation_accepts_two_consecutive_live_trims() {
+    let (fixture, log, local) = published_history(3).await;
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let witness = point(fixture.entries.last().unwrap());
+    let mut previous = None;
+
+    for (point, context) in [
+        (point(&fixture.entries[0]), Bytes::from_static(b"first cut")),
+        (
+            point(&fixture.entries[1]),
+            Bytes::from_static(b"successor cut"),
+        ),
+    ] {
+        let digest = verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            previous.as_ref(),
+            point,
+            witness,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let cut = SealedRecoveryAnchor { point, digest };
+        local
+            .stage_verified_live_cut(
+                &log,
+                snapshot.head(),
+                &log.live_anchor(),
+                VerifiedLiveCut {
+                    cut: cut.clone(),
+                    context: context.clone(),
+                    barrier: witness,
+                },
+            )
+            .await
+            .unwrap();
+        log.trim(LogReplayBase {
+            point,
+            context: Some(context),
+        })
+        .await;
+
+        let epoch = local.sync_promised_epoch(&log).await.unwrap();
+        let prepared = prepare_checkpoint(&log, &local, &snapshot, epoch)
+            .await
+            .unwrap();
+        assert_eq!(prepared.anchor.unwrap().point, witness);
+        previous = Some(cut);
+    }
+}
+
+#[tokio::test]
+async fn archived_trim_rejects_legacy_overlap_above_the_takeover_entry_limit() {
+    let limit = u64::try_from(MAX_FENCED_RESTORE_ENTRIES).unwrap();
+    let (fixture, log, local) = published_history(limit + 1).await;
+    for entries in fixture.entries[..=MAX_FENCED_RESTORE_ENTRIES].chunks(MAX_ENTRIES_PER_RPC) {
+        let epoch = Epoch(1);
+        let path = degraded_segment_path(
+            PARTITION,
+            epoch,
+            entries[0].position,
+            entries.last().unwrap().position,
+        )
+        .unwrap();
+        let upload = DegradedSegment {
+            partition_id: PARTITION.to_owned(),
+            epoch,
+            entries: entries.to_vec(),
+        };
+        fixture
+            .store
+            .put(&path, encode_rpc(&upload).unwrap(), PutMode::Create)
+            .await
+            .unwrap();
+    }
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let witness = point(fixture.entries.last().unwrap());
+    let cut = |index| point(&fixture.entries[index]);
+    let boundary = cut(MAX_FENCED_RESTORE_ENTRIES - 1);
+    let digest = verify_archived_trim_prefix(
+        &log,
+        &local,
+        &snapshot,
+        None,
+        boundary,
+        witness,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            None,
+            cut(MAX_FENCED_RESTORE_ENTRIES),
+            witness,
+            BTreeMap::new(),
+        )
+        .await,
+        Err(FencedRestoreError::ReplayBudgetExceeded { .. })
+    ));
+    assert_eq!(log.live_anchor().base.point, LogPoint::default());
+    let previous = SealedRecoveryAnchor {
+        point: boundary,
+        digest,
+    };
+    let context = Bytes::from_static(b"cut at the overlap limit");
+    local
+        .stage_verified_live_cut(
+            &log,
+            snapshot.head(),
+            &log.live_anchor(),
+            VerifiedLiveCut {
+                cut: previous.clone(),
+                context: context.clone(),
+                barrier: witness,
+            },
+        )
+        .await
+        .unwrap();
+    log.trim(LogReplayBase {
+        point: boundary,
+        context: Some(context),
+    })
+    .await;
+    local.sync_promised_epoch(&log).await.unwrap();
+    assert!(matches!(
+        verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            Some(&previous),
+            cut(MAX_FENCED_RESTORE_ENTRIES),
+            witness,
+            BTreeMap::new(),
+        )
+        .await,
+        Err(FencedRestoreError::ReplayBudgetExceeded { .. })
+    ));
+    assert_eq!(log.live_anchor().base.point, boundary);
+}
+
+#[tokio::test]
+async fn live_trim_evidence_cannot_verify_altered_context_or_a_reset_history() {
+    let (fixture, _, _) = published_history(3).await;
+    let witness = point(fixture.entries.last().unwrap());
+    for reset in [false, true] {
+        let (log, local) = open_committed(&fixture.head, &fixture.entries).await;
+        let cut = checkpoint(&log, &fixture.head, point(&fixture.entries[0])).await;
+        let context = Bytes::from_static(b"verified cut context");
+        local
+            .stage_verified_live_cut(
+                &log,
+                &fixture.head,
+                &log.live_anchor(),
+                VerifiedLiveCut {
+                    cut: cut.clone(),
+                    context: context.clone(),
+                    barrier: witness,
+                },
+            )
+            .await
+            .unwrap();
+        let context = if reset {
+            context
+        } else {
+            Bytes::from_static(b"different cut context")
+        };
+        log.trim(LogReplayBase {
+            point: cut.point,
+            context: Some(context),
+        })
+        .await;
+        if reset {
+            log.reset(cut.point).await.unwrap();
+        }
+        let epoch = local.sync_promised_epoch(&log).await.unwrap();
+        let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepare_checkpoint(&log, &local, &snapshot, epoch).await,
+            Err(FencedRestoreError::Anchor(point)) if point == cut.point
+        ));
+    }
+}
+
+async fn published_history(through: u64) -> (Fixture, CutLog, ReplicaState) {
+    let mut first = initial_head();
+    first.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(through));
+    let mut head = super::next_owner(&first, "node-b", through + 1);
+    head.owner_history.get_mut(&2).unwrap().last_position = Some(LogPosition(through + 1));
+    let mut entries = vec![barrier(1, 1)];
+    entries.extend((2..=through).map(|position| write(position, b"small")));
+    entries.push(barrier(through + 1, 2));
+    let (log, local) = open_committed(&head, &entries).await;
+    let fixture = Fixture::with_history(head, entries).await;
+    let (last, prefix) = fixture.entries.split_last().unwrap();
+    fixture.publish_for(&first, prefix).await;
+    fixture.publish(std::slice::from_ref(last)).await;
+    (fixture, log, local)
+}
+
+async fn open_committed(head: &PartitionHead, entries: &[LogEntry]) -> (CutLog, ReplicaState) {
+    let log = CutLog::new(LogPoint::default(), head.epoch, entries).await;
+    let local = ReplicaState::open(PARTITION, &log).await.unwrap();
+    let tip = point(entries.last().unwrap());
+    local
+        .handle_append(
+            &log,
+            &AppendRequest {
+                partition_id: PARTITION.to_owned(),
+                epoch: head.epoch,
+                prev: tip,
+                entries: Vec::new(),
+                leader_commit: tip.position,
+                catchup_target: None,
+            },
+        )
+        .await
+        .unwrap();
+    (log, local)
+}

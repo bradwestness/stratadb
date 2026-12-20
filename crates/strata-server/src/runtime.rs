@@ -30,6 +30,7 @@ mod replica_reads;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{owner_recovery_unavailable, try_install_activated_store};
 use partition_startup::StartupPartition;
+pub use partition_startup::capture_archived_recovery_prefix;
 pub(crate) use partition_startup::{ReclaimedStartupTarget, retry_reclaimed_proof};
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.

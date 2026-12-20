@@ -25,7 +25,7 @@ use crate::sst::{
 
 use super::{DocumentReplayContext, ReclaimedReplayError};
 
-mod owner;
+pub(super) mod owner;
 mod pending;
 
 enum StartupTarget<'a> {
@@ -33,7 +33,7 @@ enum StartupTarget<'a> {
     PendingSealedOwner(Epoch),
 }
 
-const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Local and authoritative evidence needed to seed a reclaimed replica at startup.
@@ -217,7 +217,7 @@ impl ReclaimedJournalStartup {
     }
 }
 
-async fn startup_witness<E: SharedPrimaryStore>(
+pub(super) async fn startup_witness<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,
@@ -259,7 +259,7 @@ fn startup_scope(head: &PartitionHead) -> Result<ManifestScope, DocError> {
         .map_err(DocError::from)
 }
 
-async fn verify_cut_tables<E: SharedPrimaryStore>(
+pub(super) async fn verify_cut_tables<E: SharedPrimaryStore>(
     env: &E,
     context: &DocumentReplayContext,
 ) -> Result<(), DocError> {
@@ -276,7 +276,7 @@ async fn verify_cut_tables<E: SharedPrimaryStore>(
     Ok(())
 }
 
-async fn activation_witness<E: Env>(
+pub(super) async fn activation_witness<E: Env>(
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,

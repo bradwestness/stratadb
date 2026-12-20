@@ -17,7 +17,9 @@ mod protected_takeover;
 mod quorum_recovery;
 pub mod reconfig;
 mod recovery_anchor;
-pub(crate) use recovery_anchor::{journal_digest, verify_startup_claim_checkpoint};
+pub(crate) use recovery_anchor::{
+    journal_digest, verify_archived_trim_prefix, verify_startup_claim_checkpoint,
+};
 pub mod regrow;
 pub mod replica;
 mod replica_log;
@@ -52,6 +54,7 @@ pub use reconfig::{
 };
 pub use regrow::select_learner_candidate;
 pub(crate) use replica::ReclaimedStartupCommit;
+pub(crate) use replica::VerifiedLiveCut;
 pub(crate) use replica::archive_slice::ArchiveReadLimit;
 pub use replica::{ArchiveCommitProof, ReplicaState};
 pub use rpc::{

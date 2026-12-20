@@ -10,8 +10,10 @@ use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
 
 mod archived;
 mod selection;
+mod trim;
 pub(super) use archived::{ArchivedTranscript, capture_reclaimed};
 pub(super) use selection::prepare_checkpoint;
+pub(crate) use trim::verify_archived_trim_prefix;
 
 /// Checks the authoritative claim pin before the replica's commit index is restored.
 pub(crate) async fn verify_startup_claim_checkpoint(
@@ -217,7 +219,7 @@ pub(crate) async fn journal_digest(
     }
 }
 
-fn scoped_digest(head: &PartitionHead) -> Sha256 {
+pub(super) fn scoped_digest(head: &PartitionHead) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"stratadb sealed recovery anchor v1");
     digest.update((head.partition_id.len() as u64).to_le_bytes());
@@ -245,7 +247,7 @@ fn digest_entries(
     None
 }
 
-fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
+pub(super) fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
     digest.update(entry.position.0.to_le_bytes());
     digest.update(entry.epoch.0.to_le_bytes());
     digest.update((entry.payload.len() as u64).to_le_bytes());

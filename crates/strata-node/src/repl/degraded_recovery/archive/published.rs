@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use sha2::Digest;
 use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::coord::PartitionHead;
+use crate::repl::recovery_anchor::{hash_entry, scoped_digest};
 use crate::repl::{ReplError, degraded::DegradedHistory};
 
 use super::{Archive, Segment, Span};
@@ -17,6 +19,7 @@ impl Archive {
         head: &PartitionHead,
         cut: LogPoint,
         expiration: Option<&LogEntry>,
+        expected_digest: Option<[u8; 32]>,
     ) -> Result<(), ReplError> {
         let missing = || missing_coverage(cut);
         let through = expiration.map_or(cut.position, |entry| entry.position);
@@ -35,6 +38,7 @@ impl Archive {
             None
         };
 
+        let mut digest = expected_digest.map(|_| scoped_digest(head));
         let mut last = LogPoint::default();
         for (start, span) in prefix() {
             if last.position.0.checked_add(1) != Some(start.0) {
@@ -45,6 +49,14 @@ impl Archive {
                 .read_span(store, &head.partition_id, start, Span { end, ..span })
                 .await?;
             last = verify_span_boundary(&entries, last, cut, expiration)?;
+            if let Some(digest) = &mut digest {
+                for entry in entries
+                    .iter()
+                    .take_while(|entry| entry.position <= cut.position)
+                {
+                    hash_entry(digest, entry);
+                }
+            }
             if let Some(published) = &published
                 && !published
                     .matches_entries(store, &head.partition_id, start, end, &entries)
@@ -55,6 +67,13 @@ impl Archive {
         }
         if last.position != through {
             return Err(missing());
+        }
+        if let Some((digest, expected)) = digest.zip(expected_digest)
+            && <[u8; 32]>::from(digest.finalize()) != expected
+        {
+            return Err(ReplError::InvalidRequest(format!(
+                "legacy A5 archive disagrees with the verified journal digest through {cut:?}"
+            )));
         }
         Ok(())
     }

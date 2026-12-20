@@ -131,6 +131,18 @@ impl ReplicaInner {
 }
 
 impl ReclaimedOwnerStartup {
+    pub(super) fn from_live_cut(
+        anchor: LogReplayAnchor,
+        generation: u64,
+        barrier: LogPoint,
+    ) -> Self {
+        Self {
+            anchor,
+            generation,
+            barrier: Some(barrier),
+        }
+    }
+
     fn still_intact(&self, log: &impl LogDevice, state: &ReplicaInner) -> Result<bool, ReplError> {
         Ok(state.is_witness_complete() && self.proves_barrier(log, state)?)
     }

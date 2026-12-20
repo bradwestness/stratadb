@@ -47,7 +47,7 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     let archive = load_archive(store, head, check, LogPosition(u64::MAX)).await?;
     if cut.position.0 != 0 {
         archive
-            .verify_published_prefix(store, head, cut, None)
+            .verify_published_prefix(store, head, cut, None, None)
             .await?;
     }
     let summary = summarize_archive(store, head, local_replica, &archive, cut).await?;
@@ -81,6 +81,7 @@ pub(crate) async fn verify_legacy_archive_startup<E: Env>(
     head: &PartitionHead,
     cut: LogPoint,
     expiration: Option<&LogEntry>,
+    expected_digest: Option<[u8; 32]>,
     io_timeout: Duration,
 ) -> Result<(), ReplError> {
     let store = ArchiveReadback::new(env.primary_store(), env.clock(), io_timeout);
@@ -90,7 +91,7 @@ pub(crate) async fn verify_legacy_archive_startup<E: Env>(
     let through = expiration.map_or(cut.position, |entry| entry.position);
     load_archive(&store, head, StoreCheck::StagedRecovery, through)
         .await?
-        .verify_published_prefix(&store, head, cut, expiration)
+        .verify_published_prefix(&store, head, cut, expiration, expected_digest)
         .await
 }
 

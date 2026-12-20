@@ -11,7 +11,9 @@ use strata_substrate::{
 
 use crate::archive::{ArchiveTakeoverPreparation, CheckpointReadPlan, TakeoverSnapshot};
 use crate::coord::head::SealedRecoveryAnchor;
-use crate::repl::{FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, ReplError, ReplicaState};
+use crate::repl::{
+    FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplError, ReplicaState,
+};
 
 use super::{archived, capture, journal_digest, matches_history, verify_durable_with_budget};
 
@@ -31,25 +33,21 @@ impl PreparedCheckpoint {
         let Some(attachment) = &self.attachment else {
             return 0;
         };
-        let cut = attachment.base.point.position;
-        let selected_scans = u64::from(
-            self.anchor
-                .as_ref()
-                .is_some_and(|anchor| anchor.point.position > cut),
-        );
-        let head = snapshot.head();
-        let pin_scans = u64::from(
-            head.sealed_recovery_anchor
-                .as_deref()
-                .is_some_and(|pin| Some(pin) != self.anchor.as_ref() && pin.point.position != cut),
-        );
-        // Surviving legacy uploads can overlap the cut even after shared A5
-        // cutover. Each ordered overlap check uses at most one transcript.
-        let legacy_scans = 1;
-        let passes = if before_claim { 2 } else { 1 };
-        self.plan.as_ref().map_or(0, |plan| plan.slot_reads())
-            * (selected_scans + pin_scans + legacy_scans)
-            * passes
+        self.plan.as_ref().map_or(0, |plan| {
+            reserved_reclaimed_reads(
+                attachment.base.point.position,
+                self.anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.point.position > attachment.base.point.position),
+                snapshot
+                    .head()
+                    .sealed_recovery_anchor
+                    .as_deref()
+                    .filter(|pin| Some(*pin) != self.anchor.as_ref()),
+                plan.slot_reads(),
+                before_claim,
+            )
+        })
     }
 
     pub(in crate::repl) fn reserve_reclaimed_overlap(
@@ -95,6 +93,26 @@ impl PreparedCheckpoint {
         }
         Ok(())
     }
+}
+
+pub(super) fn reserved_reclaimed_reads(
+    cut: LogPosition,
+    selected_beyond_cut: bool,
+    pin: Option<&SealedRecoveryAnchor>,
+    scan_reads: u64,
+    before_claim: bool,
+) -> u64 {
+    let selected_scans = u64::from(selected_beyond_cut);
+    let pin_scans = u64::from(pin.is_some_and(|pin| pin.point.position != cut));
+    // Surviving legacy uploads can overlap the cut even after shared A5
+    // cutover. Each ordered overlap check uses at most one transcript.
+    let legacy_scans = 1;
+    let passes = if before_claim {
+        PLANNED_RESTORE_PASSES
+    } else {
+        1
+    };
+    scan_reads * (selected_scans + pin_scans + legacy_scans) * passes
 }
 
 pub(in crate::repl) async fn prepare_checkpoint(

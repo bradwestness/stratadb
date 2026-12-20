@@ -18,6 +18,26 @@ use super::{FencedRestoreError, VerifiedPrefix};
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
+pub(crate) async fn verify_trim_upload_budget(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: LogPosition,
+) -> Result<(), FencedRestoreError> {
+    let mut history = DegradedHistory::default();
+    let mut historical = HistoricalOverlap::default();
+    let epoch = snapshot.head().epoch;
+    visit_uploads(snapshot, async |upload| {
+        let through = match upload.epoch.cmp(&epoch) {
+            Ordering::Equal => Some(upload.end.min(cut)),
+            Ordering::Less => upload.retired_end(snapshot, &mut history, cut).await?,
+            Ordering::Greater => return Err(FencedRestoreError::LaterDegradedUpload(upload.epoch)),
+        };
+        upload
+            .visit_entries(snapshot, through, async |entry| historical.record(entry))
+            .await
+    })
+    .await
+}
+
 pub(super) enum UploadCheck<'a> {
     BeforeClaim,
     Restore,
@@ -169,10 +189,11 @@ async fn scan_upload_coverage<S: ObjectStore>(
             Ordering::Equal => {
                 Some(check.predecessor_end(snapshot, upload.end, prefix.through.position))
             }
-            Ordering::Less => history
-                .retained_end(snapshot.store(), snapshot.head(), upload.epoch, upload.end)
-                .await
-                .map_err(ReplError::from)?,
+            Ordering::Less => {
+                upload
+                    .retired_end(snapshot, &mut history, upload.end)
+                    .await?
+            }
             Ordering::Greater => {
                 if let UploadCheck::Activate(barrier) = check
                     && upload.epoch == barrier.epoch
@@ -199,17 +220,9 @@ async fn scan_upload_coverage<S: ObjectStore>(
                 None
             }
         };
-        if let Some(through) = through.filter(|&through| through >= upload.start) {
-            let segment = upload.read(snapshot).await?;
-            for entry in segment
-                .entries
-                .iter()
-                .take_while(|entry| entry.position <= through)
-            {
-                verify_entry(entry).await?;
-            }
-        }
-        Ok(())
+        upload
+            .visit_entries(snapshot, through, &mut verify_entry)
+            .await
     })
     .await
 }
@@ -222,6 +235,42 @@ struct Upload {
 }
 
 impl Upload {
+    async fn retired_end(
+        &self,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+        history: &mut DegradedHistory,
+        through: LogPosition,
+    ) -> Result<Option<LogPosition>, ReplError> {
+        history
+            .retained_end(
+                snapshot.store(),
+                snapshot.head(),
+                self.epoch,
+                self.end.min(through),
+            )
+            .await
+            .map_err(ReplError::from)
+    }
+
+    async fn visit_entries(
+        &self,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+        through: Option<LogPosition>,
+        mut visit: impl AsyncFnMut(&LogEntry) -> Result<(), FencedRestoreError>,
+    ) -> Result<(), FencedRestoreError> {
+        if let Some(through) = through.filter(|&through| through >= self.start) {
+            let segment = self.read(snapshot).await?;
+            for entry in segment
+                .entries
+                .iter()
+                .take_while(|entry| entry.position <= through)
+            {
+                visit(entry).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn read<S: ObjectStore>(
         &self,
         snapshot: &TakeoverSnapshot<'_, S>,

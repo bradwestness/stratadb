@@ -9,13 +9,15 @@ use rand::RngCore;
 use strata_node::coord::{
     CoordError, PartitionHead, create_head, load_head, load_head_for_readback,
 };
-use strata_node::doc::{DocError, ReclaimedJournalStartup};
-use strata_node::repl::{ReplError, ReplicaState};
+use strata_node::doc::{
+    DocError, DocumentReplayContext, ReclaimedJournalStartup, SealedRecoveryCut,
+};
+use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
 use strata_substrate::{Env, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken};
 
-use crate::config::NetworkConfig;
+use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::ServerEnv;
-use crate::protected_takeover::ProtectedStreams;
+use crate::protected_takeover::{ProtectedStreams, TakeoverPolicy};
 
 type HeadRecord = (PartitionHead, VersionToken);
 type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
@@ -171,6 +173,36 @@ async fn install_reclaimed_proof<E: SharedPrimaryStore>(
         proof.install(env, replica).await?
     };
     Ok((installed, anchor))
+}
+
+/// Captures an archive-backed trim proof using the same admission rules as server restart.
+pub async fn capture_archived_recovery_prefix<E: SharedPrimaryStore>(
+    config: &ServerConfig,
+    owner: &PartitionOwner,
+    env: &E,
+    context: DocumentReplayContext,
+) -> Result<SealedRecoveryCut> {
+    ensure!(
+        owner.head().owner == config.node.node_id
+            && owner.head().partition_id == config.network.partition_id,
+        "journal trim configuration does not match the local owner"
+    );
+    let policy = TakeoverPolicy::configured(config)?;
+    if let Some(policy) = &policy {
+        verify_protected_restart(
+            &config.network,
+            policy.streams(),
+            owner.head(),
+            &config.node.node_id,
+        )?;
+    }
+    Ok(context
+        .capture_archived_recovery_prefix(
+            owner,
+            env,
+            policy.map_or_else(Default::default, TakeoverPolicy::into_historical_classes),
+        )
+        .await?)
 }
 
 fn verify_protected_restart(

@@ -415,3 +415,54 @@ impl<S: ObjectStore + 'static> SharedPrimaryStore for ServerEnvWithStore<S> {
         self.env.shared_clock()
     }
 }
+
+pub(super) struct ScopedJournalEnv<S = MemoryObjectStore> {
+    pub(super) env: TestEnv<PartitionJournal, MemoryLogDevice, S>,
+    pub(super) partition: &'static str,
+}
+
+impl<S: ObjectStore + 'static> Env for ScopedJournalEnv<S> {
+    type PrimaryStore = S;
+    type Log = PartitionJournal;
+    type PeerTransport = TestPeer<MemoryLogDevice>;
+    type EnvClock = ManualClock;
+    type Rng = SmallRng;
+
+    fn primary_store(&self) -> &S {
+        self.env.primary_store()
+    }
+
+    fn log_device(&self) -> Option<&Self::Log> {
+        self.env.log_device()
+    }
+
+    fn log_device_for_partition(&self, partition_id: &str) -> Option<&Self::Log> {
+        (partition_id == self.partition).then_some(&self.env.log)
+    }
+
+    fn transport(&self) -> &Self::PeerTransport {
+        self.env.transport()
+    }
+
+    fn clock(&self) -> &Self::EnvClock {
+        self.env.clock()
+    }
+
+    fn local_node_epoch(&self, node: &str) -> Option<NonZeroU64> {
+        self.env.local_node_epoch(node)
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
+        self.env.with_rng(f)
+    }
+}
+
+impl<S: ObjectStore + 'static> SharedPrimaryStore for ScopedJournalEnv<S> {
+    fn shared_primary_store(&self) -> Arc<S> {
+        self.env.shared_primary_store()
+    }
+
+    fn shared_clock(&self) -> Arc<ManualClock> {
+        self.env.shared_clock()
+    }
+}

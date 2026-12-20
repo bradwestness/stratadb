@@ -36,7 +36,6 @@ pub(super) async fn reconcile_replay_anchor(
     if replica.matches_replay_anchor(&anchor) {
         return Ok(());
     }
-    replica.reclaimed_checkpoint = None;
     if replica.reset_count != anchor.reset_count {
         // A reset can reuse the point and epoch. None of the old suffix or
         // commit evidence speaks for the new history.
@@ -46,6 +45,7 @@ pub(super) async fn reconcile_replay_anchor(
         && replica.point_at(anchor.base.point.position) == Some(anchor.base.point)
     {
         // A live cut preserves the retained suffix and existing commit evidence.
+        replica.adopt_reclaimed_proof(log, &anchor).await?;
         replica.entries = successor(anchor.base.point.position)
             .map_or_else(BTreeMap::new, |from| replica.entries.split_off(&from));
         replica.replay_base = Some(anchor.base);
@@ -57,6 +57,7 @@ pub(super) async fn reconcile_replay_anchor(
     if confirmed_anchor(log)?.as_ref() != Some(&anchor) {
         return Err(ReplError::ReplayAnchorChanged);
     }
+    replica.adopt_reclaimed_proof(log, &anchor).await?;
     replica.replay_base = recovered.base;
     replica.entries = recovered.entries;
     replica.reset_count = anchor.reset_count;

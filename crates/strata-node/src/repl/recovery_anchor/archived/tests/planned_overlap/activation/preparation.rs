@@ -9,13 +9,134 @@ use crate::archive::{
 };
 use crate::coord::{A5ArchiveMode, liveness::liveness_path};
 use crate::doc::JournalUploadQueue;
-use crate::repl::takeover_and_activate_protected_staged;
+use crate::repl::{takeover_and_activate_protected_staged, verify_archived_trim_prefix};
 
 use super::*;
 
 // Two checkpoint scans and two legacy overlap scans leave room for precisely
 // two stream slots in each replay pass.
 const HISTORICAL_SLOTS_AT_LIMIT: u64 = (MAX_PLANNED_RESTORE_SLOTS - 4) / 4;
+
+#[tokio::test]
+async fn oversized_successor_cut_is_rejected_and_protected_takeover_uses_the_prior_cut() {
+    let mut first = initial_head();
+    first.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(3));
+    let mut current = next_owner(&first, "node-c", 4);
+    current.owner_history.get_mut(&2).unwrap().last_position = Some(LogPosition(5));
+    let entries = vec![
+        barrier(1, 1),
+        write(2, b"a"),
+        write(3, b"b"),
+        barrier(4, 2),
+        LogEntry {
+            epoch: Epoch(2),
+            ..write(5, b"expiration")
+        },
+    ];
+    let store = MemoryObjectStore::default();
+    create_head(&store, &current).await.unwrap();
+    let fixture = Fixture::with_cut(store, current, entries, 2).await;
+    fixture.install().await;
+
+    // Both cuts are discoverable within the slot limit. The successor needs
+    // more than a quarter of it, leaving too few reads for two protected passes.
+    let class = first.retention_class;
+    let windows: Vec<_> = [(class, 1, &fixture.entries[..3])]
+        .into_iter()
+        .chain((2..=MAX_PLANNED_RESTORE_SLOTS / 4).map(|slot| (class, slot, &fixture.entries[..1])))
+        .collect();
+    fixture.publish_windows(&first, 60_000, &windows).await;
+    fixture.publish(&fixture.entries[3..]).await;
+    put_upload_in_epoch(&fixture, first.epoch, &fixture.entries[..3]).await;
+    put_upload(&fixture, &fixture.entries[3..]).await;
+    seal(&fixture, &fixture.store, 2).await;
+
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let through = point(&fixture.entries[3]);
+    let witness = point(&fixture.entries[4]);
+    let first_cut = verify_first_trim(&fixture, &snapshot, through, witness).await;
+    let successor = verify_archived_trim_prefix(
+        &fixture.log,
+        &fixture.local,
+        &snapshot,
+        Some(&fixture.cut),
+        through,
+        witness,
+        BTreeMap::new(),
+    )
+    .await;
+    for result in [first_cut, successor] {
+        assert_trim_budget_exceeded(&result);
+    }
+
+    let env = activation_env(fixture);
+    let FailoverOutcome::BecameOwner {
+        owner, barrier_pos, ..
+    } = take_over_protected(&env).await.unwrap()
+    else {
+        panic!("expected protected takeover from the prior cut");
+    };
+    assert!(owner.head().activated);
+    assert_eq!(barrier_pos, LogPosition(6));
+    assert_eq!(
+        env.fixture().local.replay_base().await,
+        env.fixture().cut.point
+    );
+}
+
+#[tokio::test]
+async fn trim_reserves_sealed_stream_reads_in_addition_to_checkpoint_rereads() {
+    for slots in [1, 2] {
+        let (fixture, _) = long_checkpoint_prefix(slots, false).await;
+        seal(&fixture, &fixture.store, slots + 1).await;
+        let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+            .await
+            .unwrap();
+        let witness = point(fixture.entries.last().unwrap());
+        let result = verify_first_trim(&fixture, &snapshot, fixture.cut.point, witness).await;
+        if slots == 1 {
+            assert_eq!(result.unwrap(), fixture.cut.digest);
+        } else {
+            assert_trim_budget_exceeded(&result);
+        }
+    }
+}
+
+async fn verify_first_trim(
+    fixture: &Fixture,
+    snapshot: &TakeoverSnapshot<'_, MemoryObjectStore>,
+    through: LogPoint,
+    witness: LogPoint,
+) -> Result<[u8; 32], FencedRestoreError> {
+    let log = MemoryLogDevice::default();
+    log.append(None, &fixture.entries).await.unwrap();
+    let local = ReplicaState::open(PARTITION, &log).await.unwrap();
+    local.advance_commit_index(witness.position).await;
+    verify_archived_trim_prefix(
+        &log,
+        &local,
+        snapshot,
+        None,
+        through,
+        witness,
+        BTreeMap::new(),
+    )
+    .await
+}
+
+fn assert_trim_budget_exceeded(result: &Result<[u8; 32], FencedRestoreError>) {
+    assert!(
+        matches!(
+            result,
+            Err(FencedRestoreError::TrimPreparation(TakeoverPreparationError::Plan(
+                SealedPlanError::SlotLimit { required, limit: MAX_PLANNED_RESTORE_SLOTS }
+            ))) if *required > MAX_PLANNED_RESTORE_SLOTS
+        ),
+        "{result:?}"
+    );
+}
 
 #[tokio::test]
 async fn protected_takeover_reserves_checkpoint_and_legacy_rereads_before_retirement() {

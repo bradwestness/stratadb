@@ -243,7 +243,7 @@ pub(super) async fn scan_through_cut<S: ObjectStore>(
     Ok(transcript.digest)
 }
 
-fn verify_digest(
+pub(super) fn verify_digest(
     expected: &SealedRecoveryAnchor,
     entry: &LogEntry,
     digest: [u8; 32],
@@ -254,7 +254,7 @@ fn verify_digest(
     Ok(())
 }
 
-fn replay_error(error: RecoveryError) -> FencedRestoreError {
+pub(super) fn replay_error(error: RecoveryError) -> FencedRestoreError {
     match error {
         RecoveryError::History(error) => error.into(),
         RecoveryError::Catalog(error) => {

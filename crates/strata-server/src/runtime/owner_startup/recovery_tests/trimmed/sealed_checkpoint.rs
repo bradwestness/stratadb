@@ -4,6 +4,7 @@ use strata_node::coord::head::SealedRecoveryAnchor;
 use strata_node::coord::{HeadCasOutcome, cas_update_head, load_head_for_readback};
 use strata_node::doc::ReclaimedJournalStartup;
 
+use super::fixture::ScopedJournalEnv;
 use super::*;
 
 #[tokio::test]
@@ -454,41 +455,4 @@ async fn divergent_journal(
     assert_eq!(original.base, replacement.base);
     assert_eq!(original.reset_count, replacement.reset_count);
     log
-}
-
-struct ScopedJournalEnv<S = MemoryObjectStore> {
-    env: TestEnv<PartitionJournal, MemoryLogDevice, S>,
-    partition: &'static str,
-}
-
-impl<S: ObjectStore + 'static> Env for ScopedJournalEnv<S> {
-    type PrimaryStore = S;
-    type Log = PartitionJournal;
-    type PeerTransport = TestPeer<MemoryLogDevice>;
-    type EnvClock = ManualClock;
-    type Rng = SmallRng;
-
-    fn primary_store(&self) -> &S {
-        self.env.primary_store()
-    }
-
-    fn log_device(&self) -> Option<&Self::Log> {
-        self.env.log_device()
-    }
-
-    fn log_device_for_partition(&self, partition_id: &str) -> Option<&Self::Log> {
-        (partition_id == self.partition).then_some(&self.env.log)
-    }
-
-    fn transport(&self) -> &Self::PeerTransport {
-        self.env.transport()
-    }
-
-    fn clock(&self) -> &Self::EnvClock {
-        self.env.clock()
-    }
-
-    fn with_rng<T>(&self, f: impl FnOnce(&mut Self::Rng) -> T) -> T {
-        self.env.with_rng(f)
-    }
 }
