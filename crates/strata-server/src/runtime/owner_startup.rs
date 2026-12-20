@@ -355,28 +355,36 @@ async fn run_owner_tasks(
             }
         }
     }
-    if let Some(policy) = takeover.as_ref()
+    let uploader = if let Some(policy) = takeover.as_ref()
         && ctx.owner_store().await.is_none()
     {
-        protected_takeover::run_until_owner(ctx, policy.clone(), group_depth).await?;
+        protected_takeover::run_until_owner(ctx, policy.clone(), group_depth).await?
+    } else {
+        None
+    };
+    let archive = async {
+        match uploader {
+            Some(uploader) => uploader.join(ctx).await,
+            None if ctx.is_shutting_down() => Ok(()),
+            None => archive_runtime::run(ctx).await,
+        }
+    };
+    if ctx.is_shutting_down() {
+        return archive.await;
     }
-    if !ctx.is_shutting_down() {
-        // The archive worker signals shutdown on a fatal error. Drain the
-        // other workers before returning it so a dispatched cut can finish.
-        let publication = tokio::sync::Mutex::new(());
-        let (archive, fold, compaction, reclaim) = tokio::join!(
-            biased;
-            archive_runtime::run(ctx),
-            super::fold_runtime::run(ctx, &publication),
-            super::compaction_runtime::run(ctx, &publication),
-            super::journal_reclaim::run(ctx, takeover.as_ref()),
-        );
-        archive?;
-        fold?;
-        compaction?;
-        reclaim?;
-    }
-    Ok(())
+    // Drain maintenance after archive failure so a dispatched cut can finish.
+    let publication = tokio::sync::Mutex::new(());
+    let (archive, fold, compaction, reclaim) = tokio::join!(
+        biased;
+        archive,
+        super::fold_runtime::run(ctx, &publication),
+        super::compaction_runtime::run(ctx, &publication),
+        super::journal_reclaim::run(ctx, takeover.as_ref()),
+    );
+    archive?;
+    fold?;
+    compaction?;
+    reclaim
 }
 
 pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, CoordError>>>(

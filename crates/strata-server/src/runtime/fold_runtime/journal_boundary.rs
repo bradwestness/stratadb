@@ -12,9 +12,7 @@ use strata_substrate::{Env, LogError, LogPoint, LogPosition};
 use crate::env::ConfiguredLogDevice;
 use crate::grpc::ServerContext;
 
-use super::super::journal_reclaim::{
-    ReclaimMode, supports_archived_trim, supports_legacy_boundary,
-};
+use super::super::journal_reclaim::{ReclaimBoundary, ReclaimMode, supports_archived_trim};
 
 pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
 
@@ -33,13 +31,16 @@ pub(super) async fn oldest_fold_boundary(
     let Some(ConfiguredLogDevice::Shared(log)) = ctx.env.log_device() else {
         return Ok(FoldBoundary::Unrestricted);
     };
-    if !supports_legacy_boundary(ctx, fold.head()) {
+    let Some(boundary) = ReclaimBoundary::for_context(ctx, fold.head()) else {
+        return Ok(FoldBoundary::Unrestricted);
+    };
+    if !boundary.permits(folded_through) {
         return Ok(FoldBoundary::Unrestricted);
     }
     let live = ReclaimMode::for_context(ctx).is_some() && supports_archived_trim(ctx, fold.head());
     observe_with_budget(
         &ctx.partition_id,
-        observe_boundary(ctx, fold, log, folded_through, live),
+        observe_boundary(ctx, fold, log, folded_through, boundary, live),
     )
     .await
 }
@@ -69,6 +70,7 @@ async fn observe_boundary(
     fold: &CommittedFold,
     log: &PartitionJournal,
     folded_through: LogPosition,
+    boundary: ReclaimBoundary,
     live: bool,
 ) -> Result<FoldBoundary, FoldError> {
     let applied = fold.applied_point(ctx.env.as_ref()).await?;
@@ -83,9 +85,11 @@ async fn observe_boundary(
         .await
         .map_err(ReplError::from)?;
     Ok(match target {
-        SealedFoldTarget::NoCandidate => FoldBoundary::Unrestricted,
         SealedFoldTarget::Pending => FoldBoundary::Pending,
-        SealedFoldTarget::Ready(point) => FoldBoundary::Cut(point),
+        SealedFoldTarget::Ready(point) if boundary.permits(point.position) => {
+            FoldBoundary::Cut(point)
+        }
+        SealedFoldTarget::NoCandidate | SealedFoldTarget::Ready(_) => FoldBoundary::Unrestricted,
     })
 }
 

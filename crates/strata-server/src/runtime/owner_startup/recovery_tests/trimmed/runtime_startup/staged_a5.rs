@@ -276,7 +276,7 @@ async fn reclaimed_staged_startup_rejects_an_unprotected_stream_before_boot_admi
     assert_not_admitted(&store, OWNER).await;
 }
 
-fn staged_config(dir: &Path) -> ServerConfig {
+pub(super) fn staged_config(dir: &Path) -> ServerConfig {
     let mut config = config(dir, OWNER);
     config.network.staged_a5 = true;
     config.network.protected_archive = Some(ProtectedArchiveConfig {

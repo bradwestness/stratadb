@@ -1,11 +1,17 @@
-use crate::runtime::journal_reclaim::{ReclaimMode, reclaim_current_owner, reclaim_one};
+use strata_node::coord::A5ArchiveMode;
 use strata_node::doc::ReplicaDocumentView;
 use strata_node::sst::manifest::ManifestStore;
 
+use crate::config::JournalReclaim;
+use crate::runtime::journal_reclaim::{ReclaimMode, reclaim_current_owner, reclaim_one};
+
+use super::super::super::super::staged_a5::staged_config;
 use super::*;
 
 #[path = "runtime_reclaim/cloud.rs"]
 mod cloud;
+#[path = "runtime_reclaim/takeover.rs"]
+mod takeover;
 
 #[tokio::test]
 async fn reclamation_rebuilds_the_exact_cut_skipped_by_an_ordinary_fold() {
@@ -96,19 +102,7 @@ async fn live_server_reclaims_the_oldest_archived_cut_and_restarts() {
 
     let node = RunningNode::start(config(dir.path(), OWNER)).await.unwrap();
     let log = node.context().env.log_device().unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let base = log
-                .with_replay_anchor(|anchor| anchor.unwrap().base.point)
-                .unwrap();
-            if base == Some(cut) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the server's maintenance worker advances the confirmed journal base");
+    wait_for_reclaimed_base(log, cut).await;
     assert_eq!(
         log.read(expiration.position, 1).await.unwrap()[0].position,
         expiration.position
@@ -141,6 +135,105 @@ async fn live_server_reclaims_the_oldest_archived_cut_and_restarts() {
     );
     drop(owner);
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_server_keeps_a_complete_journal_for_shared_only_cutover_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, cut, _) = prepare_staged_reclaim(dir.path()).await;
+    let config = staged_config(dir.path());
+    let policy = crate::runtime::TakeoverPolicy::configured(&config).unwrap();
+    let node = RunningNode::start(config).await.unwrap();
+    let ctx = node.context();
+    let (head, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(head.a5_archive_mode(), A5ArchiveMode::Staged);
+    wait_for_archive(ctx, cut.position).await;
+    let log = shared_log(node.env().as_ref());
+    let mut shutdown = ctx.subscribe_shutdown();
+    assert_eq!(
+        reclaim_current_owner(
+            ctx,
+            log,
+            &ReclaimMode::Filesystem(store.clone()),
+            policy.as_ref(),
+            &mut shutdown
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(live_anchor(log).base.point, LogPoint::default());
+    node.shutdown().await.unwrap();
+
+    let mut settings = staged_config(dir.path());
+    settings.network.shared_only_a5 = true;
+    let restarted = RunningNode::start(settings).await.unwrap();
+    wait_for_owner(&restarted).await;
+    let (recovered_head, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(recovered_head.a5_archive_mode(), A5ArchiveMode::Shared);
+    assert!(recovered_head.epoch > head.epoch);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_server_reclaims_an_earlier_epoch_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, cut, expiration) = prepare_staged_reclaim(dir.path()).await;
+
+    let mut settings = staged_config(dir.path());
+    settings.network.staged_a5_journal_reclaim = JournalReclaim::Enabled;
+    let node = RunningNode::start(settings).await.unwrap();
+    let (head, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(head.a5_archive_mode(), A5ArchiveMode::Staged);
+    let barrier = head.owner_history[&head.epoch.0].first_position.unwrap();
+    assert!(barrier > expiration.position);
+    let log = node.context().env.log_device().unwrap();
+    wait_for_reclaimed_base(log, cut).await;
+    assert_eq!(log.read(barrier, 1).await.unwrap()[0].position, barrier);
+    node.shutdown().await.unwrap();
+
+    let mut settings = staged_config(dir.path());
+    settings.network.shared_only_a5 = true;
+    let Err(error) = RunningNode::start(settings).await else {
+        panic!("shared-only startup admitted a reclaimed journal");
+    };
+    assert!(
+        format!("{error:#}")
+            .contains("protected archive startup requires a complete local journal prefix")
+    );
+
+    let restarted = RunningNode::start(staged_config(dir.path())).await.unwrap();
+    let (recovered_head, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(recovered_head.a5_archive_mode(), A5ArchiveMode::Staged);
+    assert!(recovered_head.epoch > head.epoch);
+    let replica = restarted.context().replica.as_ref().unwrap();
+    assert_eq!(replica.replay_base().await, cut);
+    assert!(replica.commit_index().await > barrier);
+    assert!(restarted.context().owner_store().await.is_some());
+    restarted.shutdown().await.unwrap();
+}
+
+async fn prepare_staged_reclaim(dir: &Path) -> (FilesystemObjectStore, LogPoint, LogPoint) {
+    let (env, documents, _, cut, expiration) = legacy_cut(&journal_path(dir, OWNER)).await;
+    publish_fold(&documents, &env).await;
+    (copy_fixture_store(&env, dir).await, cut, expiration)
+}
+
+async fn wait_for_reclaimed_base(log: &impl LogDevice, cut: LogPoint) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let base = log
+                .with_replay_anchor(|anchor| anchor.map(|anchor| anchor.base.point))
+                .unwrap()
+                .flatten();
+            if base == Some(cut) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server's maintenance worker advances the confirmed journal base");
 }
 
 #[tokio::test]
