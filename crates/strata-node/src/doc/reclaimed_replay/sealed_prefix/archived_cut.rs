@@ -20,7 +20,7 @@ use super::{
 
 enum ArchivedCutPolicy<'a> {
     Legacy(BTreeMap<Epoch, BTreeSet<RetentionClass>>),
-    Quorum,
+    Quorum(Option<&'a CheckpointRetentionPolicy>),
     Staged(&'a CheckpointRetentionPolicy),
     Shared(&'a CheckpointRetentionPolicy),
 }
@@ -54,9 +54,18 @@ impl<'a> ArchivedCutPolicy<'a> {
                 startup::owner::verify_reclaimed_owner_mode(owner.head())?;
                 Ok(CutArchiveCoverage::legacy(historical_classes))
             }
-            Self::Quorum => {
+            Self::Quorum(retention) => {
                 context.verify_quorum_cut_barrier(owner).await?;
-                Ok(CutArchiveCoverage::legacy(BTreeMap::new()))
+                if retention.is_some_and(|policy| !policy.protects(owner.head().retention_class)) {
+                    return Err(ReclaimedReplayError::Invalid(
+                        "quorum journal cut requires protection for the head retention class",
+                    )
+                    .into());
+                }
+                Ok(CutArchiveCoverage {
+                    retention,
+                    ..CutArchiveCoverage::legacy(BTreeMap::new())
+                })
             }
             Self::Staged(retention) => {
                 let barrier = context.verify_staged_cut_barrier(owner, retention)?;
@@ -128,10 +137,22 @@ impl DocumentReplayContext {
         owner: &mut JournalCutOwner,
         env: &E,
     ) -> Result<SealedRecoveryCut, DocError> {
+        self.capture_quorum_archived_cut_with_retention(owner, env, None)
+            .await
+    }
+
+    /// Verifies a quorum cut against the configured protected archive classes when supplied.
+    /// Published legacy A5 bytes remain required for an offline-peer shrink.
+    pub async fn capture_quorum_archived_cut_with_retention<E: SharedPrimaryStore>(
+        self,
+        owner: &mut JournalCutOwner,
+        env: &E,
+        retention: Option<&CheckpointRetentionPolicy>,
+    ) -> Result<SealedRecoveryCut, DocError> {
         let mut candidate = owner.clone();
         candidate.allow_acknowledgement_advance = false;
         let (cut, _) = self
-            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Quorum)
+            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Quorum(retention))
             .await?;
         candidate.bind_verified_pin(&cut.context, &cut.journal_anchor);
         *owner = candidate;
@@ -232,7 +253,7 @@ impl DocumentReplayContext {
         let head = owner.head();
         let token = &owner.token;
         let replica = &owner.replica;
-        let quorum = matches!(policy, ArchivedCutPolicy::Quorum);
+        let quorum = matches!(policy, ArchivedCutPolicy::Quorum(_));
         let coverage = policy.coverage(self, owner).await?;
         if !head.degraded && !quorum {
             return Err(ReclaimedReplayError::TrimQuorumOwner.into());

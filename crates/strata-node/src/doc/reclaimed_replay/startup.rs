@@ -28,6 +28,7 @@ use super::{DocumentReplayContext, ReclaimedReplayError};
 mod archived;
 pub(super) mod owner;
 mod pending;
+mod regrow;
 mod shared;
 mod staged;
 mod witness;
