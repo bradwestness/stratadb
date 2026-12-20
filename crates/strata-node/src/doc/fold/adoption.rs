@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use strata_substrate::{Env, LogPosition, ObjectStore, SharedPrimaryStore};
+use tokio::sync::Mutex;
 
 use crate::{
     coord::PartitionHead,
@@ -40,7 +41,25 @@ impl CommittedFold {
         &self,
         env: &E,
     ) -> Result<Option<PublishedFold<E::PrimaryStore>>, FoldError> {
-        let Some(published) = self.publish(env).await? else {
+        self.publish_adoptable(env, None).await
+    }
+
+    /// Publishes a fold with a live successor bound for an exact capped cut.
+    /// The owner mutex is sampled before dispatch and released before storage I/O.
+    pub async fn publish_for_adoption_with_owner<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+        owner: &Mutex<PartitionDocumentStore>,
+    ) -> Result<Option<PublishedFold<E::PrimaryStore>>, FoldError> {
+        self.publish_adoptable(env, Some(owner)).await
+    }
+
+    async fn publish_adoptable<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+        owner: Option<&Mutex<PartitionDocumentStore>>,
+    ) -> Result<Option<PublishedFold<E::PrimaryStore>>, FoldError> {
+        let Some(published) = self.publish_inner(env, owner).await? else {
             return Ok(None);
         };
         PublishedFold::pin(env, self.scope()?, &self.head, &self.replica, published).map(Some)

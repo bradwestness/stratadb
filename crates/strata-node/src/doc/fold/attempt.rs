@@ -1,6 +1,7 @@
 //! Retains the immutable names and publication evidence for one bounded fold.
 
-use strata_substrate::{Env, LogPosition};
+use strata_substrate::{Env, LogPoint, LogPosition};
+use tokio::sync::Mutex;
 
 use crate::sst::{
     PreparedTable, SstBuilder, SstError, SstRecord, SstStore,
@@ -10,7 +11,7 @@ use crate::sst::{
     },
 };
 
-use super::{CommittedFold, FoldBatch, FoldError};
+use super::{CommittedFold, FoldBatch, FoldError, PartitionDocumentStore};
 
 pub(super) struct FoldAttempt {
     reserved: ReservedManifest,
@@ -21,6 +22,14 @@ pub(super) struct FoldAttempt {
     levels: Vec<Vec<SstRef>>,
     tables: Vec<PreparedTable>,
     uploaded: usize,
+    progress: FoldProgress,
+}
+
+#[derive(PartialEq, Eq)]
+enum FoldProgress {
+    Prepared,
+    CutChecked(LogPosition),
+    Publishing,
 }
 
 impl FoldAttempt {
@@ -29,10 +38,18 @@ impl FoldAttempt {
         reserved: ReservedManifest,
         previous: Option<SstManifest>,
         batch: FoldBatch,
+        cut: Option<LogPoint>,
     ) -> Result<Self, FoldError> {
+        let legacy = previous.as_ref().filter(|base| !base.is_content_bound());
+        // A partial legacy rebuild cannot become visible. Use an unrestricted fold
+        // before staging tables that a later cut preflight could leave unreferenced.
+        if let Some(cut) = cut
+            && legacy.is_some_and(|base| batch.applied() < base.applied_position)
+        {
+            return Err(FoldError::CutRequiresLegacyRebuild(cut));
+        }
         let (prefix, records) = batch.finish();
         let tables = prepare_tables(store, records)?;
-        let legacy = previous.as_ref().filter(|base| !base.is_content_bound());
         Ok(Self {
             reserved,
             prefix,
@@ -46,6 +63,7 @@ impl FoldAttempt {
                 .map_or_else(Vec::new, |base| base.levels),
             tables,
             uploaded: 0,
+            progress: FoldProgress::Prepared,
         })
     }
 
@@ -55,16 +73,21 @@ impl FoldAttempt {
         env: &E,
         writer: &ManifestWriter<'_, '_, E>,
         store: &SstStore<'_, E>,
+        live_owner: Option<&Mutex<PartitionDocumentStore>>,
     ) -> Result<ManifestSnapshot, FoldError> {
         let reservation = writer.resume_fold(self.reserved.clone());
         loop {
+            let prefix = self.publication_prefix();
             let levels = self.levels();
-            self.upload_batch(&reservation, store, levels.clone())
+            reservation
+                .preflight_fold(prefix, levels.clone())
+                .map_err(|error| self.preflight_error(error))?;
+            self.check_before_dispatch(fold, env, store, &reservation, prefix, live_owner)
                 .await?;
+            self.upload_batch(store).await?;
             if self.prefix.applied_position >= self.rebuild_through {
-                return Ok(reservation
-                    .publish_fold(self.publication_prefix(), levels)
-                    .await?);
+                self.progress = FoldProgress::Publishing;
+                return Ok(reservation.publish_fold(prefix, levels).await?);
             }
 
             // Keep the uploaded batch and its names until the next batch is ready.
@@ -79,29 +102,99 @@ impl FoldAttempt {
         }
     }
 
-    async fn upload_batch<E: Env>(
+    async fn check_before_dispatch<E: Env>(
         &mut self,
-        reservation: &ManifestReservation<'_, '_, '_, E>,
+        fold: &CommittedFold,
+        env: &E,
         store: &SstStore<'_, E>,
-        levels: Vec<Vec<SstRef>>,
+        reservation: &ManifestReservation<'_, '_, '_, E>,
+        prefix: ManifestPrefix,
+        live_owner: Option<&Mutex<PartitionDocumentStore>>,
     ) -> Result<(), FoldError> {
-        reservation
-            .preflight_fold(self.publication_prefix(), levels)
-            .map_err(|error| match error {
-                ManifestError::TooLarge(limit) => FoldError::ManifestPreflightTooLarge {
-                    base_version: self.base_version,
-                    limit,
-                },
-                error => error.into(),
-            })?;
-        if self.uploaded < self.tables.len() {
-            reservation.verify_fold_upload().await?;
+        let mut bound = match self.progress {
+            FoldProgress::CutChecked(checked) => checked.max(fold.applied_through),
+            _ => fold.applied_through,
+        };
+        // Recheck one advance during preflight so a moving endpoint cannot hold
+        // the publication lock indefinitely under sustained writes.
+        for _ in 0..2 {
+            self.check_cut(fold, env, store, reservation, prefix, bound)
+                .await?;
+            if self.uploaded < self.tables.len() {
+                reservation.verify_fold_upload().await?;
+            }
+            let Some(owner) =
+                live_owner.filter(|_| self.progress == FoldProgress::CutChecked(bound))
+            else {
+                return Ok(());
+            };
+            let documents = owner.lock().await;
+            let latest = fold
+                .matching_bound(&documents)
+                .filter(|&latest| latest >= bound)
+                .ok_or(FoldError::CutOwnerChanged)?;
+            if latest == bound {
+                // Freeze the checked bound under the owner lock. The next step
+                // starts publication without waiting on any further preflight I/O.
+                self.progress = FoldProgress::Publishing;
+                return Ok(());
+            }
+            bound = latest;
         }
+        Err(FoldError::CutPreflightAdvanced)
+    }
+
+    async fn check_cut<E: Env>(
+        &mut self,
+        fold: &CommittedFold,
+        env: &E,
+        store: &SstStore<'_, E>,
+        reservation: &ManifestReservation<'_, '_, '_, E>,
+        prefix: ManifestPrefix,
+        bound: LogPosition,
+    ) -> Result<(), FoldError> {
+        let checked = FoldProgress::CutChecked(bound);
+        if !fold.is_cut_limited()
+            || prefix.applied_position != fold.through()
+            || self.progress == checked
+            || self.publication_started()
+        {
+            return Ok(());
+        }
+        if let Some(batch) = fold.successor_batch(env, prefix, bound).await? {
+            let (successor, records) = batch.finish();
+            let tables = prepare_tables(store, records)?;
+            let combined = prepend_tables(self.levels(), &tables);
+            reservation
+                .preflight_successor_fold(successor, combined)
+                .map_err(|error| self.preflight_error(error))?;
+        }
+        self.progress = checked;
+        Ok(())
+    }
+
+    async fn upload_batch<E: Env>(&mut self, store: &SstStore<'_, E>) -> Result<(), FoldError> {
         for table in &self.tables[self.uploaded..] {
+            // An interrupted upload can have created the table even if it never replied.
+            self.progress = FoldProgress::Publishing;
             store.upload(table).await?;
             self.uploaded += 1;
         }
         Ok(())
+    }
+
+    pub(super) fn publication_started(&self) -> bool {
+        self.progress == FoldProgress::Publishing
+    }
+
+    fn preflight_error(&self, error: ManifestError) -> FoldError {
+        match error {
+            ManifestError::TooLarge(limit) => FoldError::ManifestPreflightTooLarge {
+                base_version: self.base_version,
+                limit,
+            },
+            error => error.into(),
+        }
     }
 
     fn publication_prefix(&self) -> ManifestPrefix {
@@ -124,18 +217,21 @@ impl FoldAttempt {
     }
 
     fn levels(&self) -> Vec<Vec<SstRef>> {
-        let mut levels = self.levels.clone();
-        if self.tables.is_empty() {
-            return levels;
-        }
-        let references = self.tables.iter().map(|table| table.reference().clone());
-        if let Some(level_zero) = levels.first_mut() {
-            level_zero.splice(..0, references);
-        } else {
-            levels.push(references.collect());
-        }
-        levels
+        prepend_tables(self.levels.clone(), &self.tables)
     }
+}
+
+fn prepend_tables(mut levels: Vec<Vec<SstRef>>, tables: &[PreparedTable]) -> Vec<Vec<SstRef>> {
+    if tables.is_empty() {
+        return levels;
+    }
+    let references = tables.iter().map(|table| table.reference().clone());
+    if let Some(level_zero) = levels.first_mut() {
+        level_zero.splice(..0, references);
+    } else {
+        levels.push(references.collect());
+    }
+    levels
 }
 
 fn prepare_tables<E: Env>(

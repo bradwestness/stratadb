@@ -275,6 +275,12 @@ async fn fold_rebuilds_unbound_legacy_values_before_pruning_replayed_rows() {
     );
     store.put(&env, put(&key("unrelated"), OLD)).await.unwrap();
     let fold = store.capture_fold().unwrap();
+    let point = fold.applied_point(&env).await.unwrap();
+    let capped = store.capture_fold().unwrap().limit_to_cut(point).unwrap();
+    let rejection = capped.publish(&env).await.unwrap_err();
+    assert_eq!(sst_paths(&env).await, vec![legacy_path.clone()]);
+    assert!(matches!(rejection, FoldError::CutRequiresLegacyRebuild(cut) if cut == point));
+
     let paused = pause_fold(&env, &fold, Pause::TableCreated).await;
     let metadata = ManifestStore::new(&env, scope).unwrap();
     let prior = metadata.load().await.unwrap().unwrap();
@@ -382,7 +388,9 @@ async fn publish_unbound_value(
         .publish(store.applied_position(), 0, vec![vec![table]])
         .await
         .unwrap();
-    published.manifest.as_mut().unwrap().levels[0][0].content_sha256 = None;
+    let manifest = published.manifest.as_mut().unwrap();
+    manifest.levels[0][0].content_sha256 = None;
+    manifest.applied_hlc_us = u64::MAX / 4;
     replace_manifest(env, scope, published).await;
     path
 }

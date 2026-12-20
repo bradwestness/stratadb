@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod journal_boundary;
 #[path = "tests/publication.rs"]
 mod publication;
 
@@ -235,10 +237,10 @@ async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
         ..Limits::default()
     };
     worker
-        .capture_if_due(&ctx.env, &scope, fold, limits)
+        .capture_if_due(&ctx, &scope, fold, limits)
         .await
         .unwrap();
-    assert!(worker.publish_pending(&ctx, through).await.unwrap());
+    assert!(worker.publish_pending(&ctx, &owner, through).await.unwrap());
     let metadata = ManifestStore::new(ctx.env.as_ref(), scope).unwrap();
     let current = metadata.load_current().await.unwrap().unwrap();
 
@@ -323,10 +325,10 @@ async fn a_queued_request_does_not_starve_adoption_of_a_pinned_receipt() {
         ..Limits::default()
     };
     worker
-        .capture_if_due(&ctx.env, &scope, fold, immediate)
+        .capture_if_due(ctx, &scope, fold, immediate)
         .await
         .unwrap();
-    worker.publish_pending(ctx, through).await.unwrap();
+    worker.publish_pending(ctx, &owner, through).await.unwrap();
     let published = metadata.load_current().await.unwrap().unwrap();
     assert_eq!(published.applied_position, through);
 
@@ -370,6 +372,7 @@ async fn fill_manifest(
     scope: ManifestScope,
     writer: &ManifestWriter<'_, '_, ServerEnv>,
     key: Bytes,
+    min_headroom: usize,
 ) -> FoldBase {
     let mut builder = SstBuilder::new();
     builder
@@ -390,7 +393,6 @@ async fn fill_manifest(
         .await
         .unwrap();
     let reservation = writer.reserve().await.unwrap();
-    // Leave space for fewer than one additional reference with maximum-length bounds.
     let reference_size = serde_json::to_vec(&seed).unwrap().len() + 1;
     let header_size = serde_json::to_vec(&serde_json::json!({
         "generation": scope.generation(),
@@ -404,7 +406,7 @@ async fn fill_manifest(
     }))
     .unwrap()
     .len();
-    let count = (MAX_MANIFEST_BYTES - header_size + 1) / reference_size;
+    let count = (MAX_MANIFEST_BYTES - header_size + 1 - min_headroom) / reference_size;
     let mut level = vec![seed];
     for _ in 1..count {
         level.push(
@@ -445,7 +447,7 @@ async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again(
         .await
         .unwrap();
     let writer = metadata.fence(&head).await.unwrap();
-    let filled = fill_manifest(ctx, scope, &writer, key.clone()).await;
+    let filled = fill_manifest(ctx, scope, &writer, key.clone(), 0).await;
     put_document(ctx, key, Bytes::from_static(b"{}")).await;
     let immediate = Limits {
         bytes: 1,
@@ -454,7 +456,13 @@ async fn oversized_fold_waits_for_a_new_visible_manifest_before_reserving_again(
 
     worker.tick(ctx, &publication, immediate).await.unwrap();
     let blocked = metadata.load_current().await.unwrap().unwrap();
-    assert_eq!(worker.blocked_base, Some(filled.version));
+    assert_eq!(
+        worker.blocked_base,
+        Some(BlockedFold {
+            base_version: filled.version,
+            fallback_through: None,
+        })
+    );
     assert_eq!(blocked.reserved_through, filled.version + 1);
     assert_eq!(blocked.manifest_version, filled.version);
 

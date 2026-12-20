@@ -22,12 +22,16 @@ use crate::config::ServerConfig;
 
 mod journal;
 pub use journal::ConfiguredLogDevice;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_store;
 
 /// Static-dispatch enum over compiled-in [`ObjectStore`] adapters.
 pub enum ConfiguredObjectStore {
     Filesystem(FilesystemObjectStore),
     Memory(MemoryObjectStore),
     Cloud(CloudObjectStore),
+    #[cfg(all(test, target_os = "linux"))]
+    PausedMemory(test_store::PausedMemoryStore),
 }
 
 impl ObjectStore for ConfiguredObjectStore {
@@ -36,6 +40,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.redundancy(),
             Self::Memory(s) => s.redundancy(),
             Self::Cloud(s) => s.redundancy(),
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.redundancy(),
         }
     }
 
@@ -44,6 +50,11 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.get(path, range).await,
             Self::Memory(s) => s.get(path, range).await,
             Self::Cloud(s) => s.get(path, range).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => {
+                s.pause(path, test_store::Operation::Read).await;
+                s.inner.get(path, range).await
+            }
         }
     }
 
@@ -55,6 +66,8 @@ impl ObjectStore for ConfiguredObjectStore {
         match self {
             Self::Filesystem(store) => store.get_for_readback(path, range).await,
             Self::Cloud(store) => store.get_for_readback(path, range).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(_) => self.get(path, range).await,
             Self::Memory(store) => store.get_for_readback(path, range).await,
         }
     }
@@ -64,6 +77,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.head(path).await,
             Self::Memory(s) => s.head(path).await,
             Self::Cloud(s) => s.head(path).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.head(path).await,
         }
     }
 
@@ -77,6 +92,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.put(path, body, mode).await,
             Self::Memory(s) => s.put(path, body, mode).await,
             Self::Cloud(s) => s.put(path, body, mode).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.put(path, body, mode).await,
         }
     }
 
@@ -91,6 +108,11 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.put_admitted(path, body, mode, admission).await,
             Self::Memory(s) => s.put_admitted(path, body, mode, admission).await,
             Self::Cloud(s) => s.put_admitted(path, body, mode, admission).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => {
+                s.pause(path, test_store::Operation::AdmittedWrite).await;
+                s.inner.put_admitted(path, body, mode, admission).await
+            }
         }
     }
 
@@ -132,6 +154,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list(prefix, start_after).await,
             Self::Memory(s) => s.list(prefix, start_after).await,
             Self::Cloud(s) => s.list(prefix, start_after).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.list(prefix, start_after).await,
         }
     }
 
@@ -140,6 +164,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.delete(path).await,
             Self::Memory(s) => s.delete(path).await,
             Self::Cloud(s) => s.delete(path).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.delete(path).await,
         }
     }
 
@@ -165,6 +191,12 @@ impl ObjectStore for ConfiguredObjectStore {
                     .list_child_objects_page(prefix, continuation, limit)
                     .await
             }
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => {
+                s.inner
+                    .list_child_objects_page(prefix, continuation, limit)
+                    .await
+            }
         }
     }
 
@@ -176,6 +208,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list_child_prefixes(prefix).await,
             Self::Memory(s) => s.list_child_prefixes(prefix).await,
             Self::Cloud(s) => s.list_child_prefixes(prefix).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.list_child_prefixes(prefix).await,
         }
     }
 
@@ -188,6 +222,8 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list_child_prefixes_page(prefix, continuation).await,
             Self::Memory(s) => s.list_child_prefixes_page(prefix, continuation).await,
             Self::Cloud(s) => s.list_child_prefixes_page(prefix, continuation).await,
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(s) => s.inner.list_child_prefixes_page(prefix, continuation).await,
         }
     }
 }

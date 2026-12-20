@@ -36,6 +36,17 @@ pub enum OldestFoldTargets {
     Ready(JournalBases),
 }
 
+/// A fold observation for one partition of the shared journal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SealedFoldTarget {
+    /// No sealed boundary advances the durable fold.
+    NoCandidate,
+    /// A candidate could not be verified against the applied prefix.
+    Pending,
+    /// The earliest verified sealed point that advances the fold.
+    Ready(LogPoint),
+}
+
 #[derive(Debug)]
 enum ScanOutcome<T> {
     NoSealedSegment,
@@ -117,6 +128,32 @@ impl JournalTrimmer {
             ScanOutcome::NoSealedSegment => OldestFoldTargets::NoSealedSegment,
             ScanOutcome::Changed | ScanOutcome::Current(None) => OldestFoldTargets::Pending,
             ScanOutcome::Current(Some(bases)) => OldestFoldTargets::Ready(bases),
+        })
+    }
+
+    /// Finds the first sealed fold point above an already durable fold.
+    ///
+    /// This is a read-only hint for a single-partition fold. A candidate that
+    /// also needs other partitions, or a stale observation, is pending.
+    pub async fn sealed_fold_target(
+        &self,
+        slot: u64,
+        applied: LogPoint,
+        folded_through: LogPosition,
+    ) -> Result<SealedFoldTarget, LogError> {
+        let outcome = self
+            .verify(
+                BTreeMap::from([(slot, applied)]),
+                move |snapshot, applied, check| {
+                    snapshot.sealed_fold_target(slot, applied, folded_through, check)
+                },
+                move |writer, target, check| writer.finish_sealed_fold_target(slot, target, check),
+            )
+            .await?;
+        Ok(match outcome {
+            ScanOutcome::NoSealedSegment => SealedFoldTarget::NoCandidate,
+            ScanOutcome::Changed | ScanOutcome::Current(None) => SealedFoldTarget::Pending,
+            ScanOutcome::Current(Some(target)) => target,
         })
     }
 
@@ -242,6 +279,25 @@ impl JournalTrimmer {
 pub(super) type TrimCommand = Box<dyn FnOnce(&mut PartitionWriter) + Send>;
 
 impl PartitionWriter {
+    fn finish_sealed_fold_target(
+        &mut self,
+        slot: u64,
+        target: Option<SealedFoldTarget>,
+        check: &ScanCheck<'_>,
+    ) -> Result<Option<SealedFoldTarget>, LogError> {
+        if let Some(SealedFoldTarget::Ready(point)) = target {
+            self.journal.verify_trim_segments(check)?;
+            let published = self.published.read().map_err(|_| poisoned())?;
+            let state = published.partition(slot)?;
+            if point.position <= state.base.position
+                || state.point_at(point.position) != Some(point)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(target)
+    }
+
     fn finish_fold_targets(
         &mut self,
         bases: Option<JournalBases>,

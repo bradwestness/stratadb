@@ -18,6 +18,7 @@ const MAX_FOLD_ENTRIES: usize = 65_536;
 
 pub(super) struct FoldBatch {
     prefix: ManifestPrefix,
+    last_entry_epoch: Option<Epoch>,
     input_bytes: usize,
     entry_count: usize,
     records: BTreeMap<Bytes, SstRecord>,
@@ -41,6 +42,7 @@ impl FoldBatch {
     pub(super) fn after(prefix: ManifestPrefix) -> Self {
         Self {
             prefix,
+            last_entry_epoch: None,
             input_bytes: 0,
             entry_count: 0,
             records: BTreeMap::new(),
@@ -49,6 +51,10 @@ impl FoldBatch {
 
     pub(super) const fn applied(&self) -> LogPosition {
         self.prefix.applied_position
+    }
+
+    pub(super) const fn last_entry_epoch(&self) -> Option<Epoch> {
+        self.last_entry_epoch
     }
 
     /// Charges input before decoding so one batch can never split a journal entry.
@@ -63,6 +69,7 @@ impl FoldBatch {
             replay.applied_epoch = entry.epoch;
         }
         self.prefix.applied_position = entry.position;
+        self.last_entry_epoch = Some(entry.epoch);
         self.input_bytes = total;
         self.entry_count += 1;
         Ok(true)

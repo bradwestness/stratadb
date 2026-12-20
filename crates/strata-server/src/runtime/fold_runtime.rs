@@ -1,5 +1,6 @@
 //! Publishes committed-prefix folds outside the owner mutex and installs them under it.
 
+mod journal_boundary;
 mod schedule;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use crate::env::ServerEnv;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use super::base_adoption::{self, OwnerStore, PublishedBase};
+use journal_boundary::{FoldBoundary, oldest_fold_boundary};
 use schedule::{FoldBase, FoldSchedule, Limits};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -39,7 +41,12 @@ async fn run_live(ctx: &ServerContext, publication: &Mutex<()>, limits: Limits) 
     let mut worker = Worker::default();
     loop {
         let delay = match worker.tick(ctx, publication, limits).await {
-            Ok(()) if worker.blocked_base.is_some() => RETRY_DELAY,
+            Ok(())
+                if worker.blocked_base.is_some()
+                    || worker.boundary_retry == BoundaryRetry::ObserveAgain =>
+            {
+                RETRY_DELAY
+            }
             Ok(()) => POLL_INTERVAL,
             Err(error) => {
                 tracing::warn!(%error, partition = %ctx.partition_id, "memtable fold will retry");
@@ -56,7 +63,23 @@ struct Worker {
     schedule: Option<FoldSchedule>,
     pending: Option<CommittedFold>,
     pending_adoption: Option<PublishedBase>,
-    blocked_base: Option<u64>,
+    blocked_base: Option<BlockedFold>,
+    boundary_retry: BoundaryRetry,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BlockedFold {
+    base_version: u64,
+    fallback_through: Option<LogPosition>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum BoundaryRetry {
+    #[default]
+    None,
+    ObserveAgain,
+    // Also retained while the unrestricted fallback is queued for publication.
+    Unrestricted,
 }
 
 impl Worker {
@@ -73,7 +96,7 @@ impl Worker {
         let scope = fold.scope()?;
         let through = fold.through();
         if self.pending.is_none() {
-            self.capture_if_due(&ctx.env, &scope, fold, limits).await?;
+            self.capture_if_due(ctx, &scope, fold, limits).await?;
         }
         if self.publish_turn(ctx, publication, &owner, through).await? {
             self.resume_adoption(ctx, &owner, owner.lock().await)
@@ -89,15 +112,25 @@ impl Worker {
         owner: &OwnerStore,
         through: LogPosition,
     ) -> Result<bool, FoldError> {
-        if self.pending.is_none() {
+        let Some(pending) = self.pending.as_mut() else {
             return Ok(false);
-        }
+        };
         let _permit = publication.lock().await;
         if !base_adoption::is_active(ctx, owner).await {
             *self = Self::default();
             return Ok(false);
         }
-        self.publish_pending(ctx, through).await
+        let through =
+            if pending.is_cut_limited() || self.boundary_retry == BoundaryRetry::Unrestricted {
+                let Some(bound) = pending.refresh_bound(&*owner.lock().await) else {
+                    *self = Self::default();
+                    return Ok(false);
+                };
+                through.max(bound)
+            } else {
+                through
+            };
+        self.publish_pending(ctx, owner, through).await
     }
 
     async fn observe(
@@ -127,11 +160,12 @@ impl Worker {
 
     async fn capture_if_due(
         &mut self,
-        env: &ServerEnv,
+        ctx: &ServerContext,
         scope: &ManifestScope,
         fold: CommittedFold,
         limits: Limits,
     ) -> Result<(), FoldError> {
+        let env = ctx.env.as_ref();
         let through = fold.through();
         if !self.refresh_schedule(env, scope, through).await? {
             return Ok(());
@@ -147,7 +181,24 @@ impl Worker {
             schedule.add(fold.measure_next(env, schedule.measured()).await?);
         }
         if schedule.due(now, limits) {
-            self.pending = Some(fold);
+            let boundary = if self.boundary_retry == BoundaryRetry::Unrestricted {
+                FoldBoundary::Unrestricted
+            } else {
+                oldest_fold_boundary(ctx, &fold, schedule.folded_through()).await?
+            };
+            if matches!(boundary, FoldBoundary::Pending)
+                && self.boundary_retry == BoundaryRetry::None
+            {
+                self.boundary_retry = BoundaryRetry::ObserveAgain;
+                return Ok(());
+            }
+            if self.boundary_retry == BoundaryRetry::ObserveAgain {
+                self.boundary_retry = BoundaryRetry::None;
+            }
+            self.pending = Some(match boundary {
+                FoldBoundary::Cut(point) => fold.limit_to_cut(point)?,
+                FoldBoundary::Pending | FoldBoundary::Unrestricted => fold,
+            });
         }
         Ok(())
     }
@@ -158,15 +209,20 @@ impl Worker {
         scope: &ManifestScope,
         through: LogPosition,
     ) -> Result<bool, FoldError> {
-        if let Some(blocked) = self.blocked_base {
+        if let Some(blocked) = &self.blocked_base {
             let base = load_base(env, scope).await?;
-            if base.version <= blocked {
-                return Ok(false);
-            }
-            self.blocked_base = None;
-            if let Some(schedule) = &mut self.schedule {
+            if base.version <= blocked.base_version {
+                if blocked
+                    .fallback_through
+                    .is_none_or(|failed| through <= failed)
+                {
+                    return Ok(false);
+                }
+                self.boundary_retry = BoundaryRetry::Unrestricted;
+            } else if let Some(schedule) = &mut self.schedule {
                 schedule.advance(base, through);
             }
+            self.blocked_base = None;
         }
         if self.schedule.is_none() {
             self.schedule = Some(FoldSchedule::at(load_base(env, scope).await?));
@@ -190,12 +246,16 @@ impl Worker {
     async fn publish_pending(
         &mut self,
         ctx: &ServerContext,
+        owner: &OwnerStore,
         through: LogPosition,
     ) -> Result<bool, FoldError> {
         let Some(pending) = self.pending.as_ref() else {
             return Ok(false);
         };
-        match pending.publish_for_adoption(ctx.env.as_ref()).await {
+        match pending
+            .publish_for_adoption_with_owner(ctx.env.as_ref(), owner)
+            .await
+        {
             Ok(Some(folded)) => {
                 if let Some(schedule) = &mut self.schedule {
                     schedule.advance(
@@ -206,25 +266,50 @@ impl Worker {
                         through,
                     );
                 }
-                self.pending = None;
+                self.clear_pending();
                 self.pending_adoption = Some(folded);
                 Ok(true)
             }
             Ok(None) => {
                 self.schedule = None;
-                self.pending = None;
+                self.clear_pending();
+                Ok(false)
+            }
+            Err(
+                error @ (FoldError::CutMissingReplay(_)
+                | FoldError::CutRequiresLegacyRebuild(_)
+                | FoldError::CutPreflightAdvanced),
+            ) => {
+                tracing::debug!(%error, partition = %ctx.partition_id, "retrying fold without a journal cut");
+                self.clear_pending();
+                self.boundary_retry = BoundaryRetry::Unrestricted;
                 Ok(false)
             }
             Err(FoldError::ManifestPreflightTooLarge {
                 base_version,
                 limit,
             }) => {
-                self.pending = None;
-                self.blocked_base = Some(base_version);
+                let capped = pending.is_cut_limited();
+                let fallback_through =
+                    (self.boundary_retry == BoundaryRetry::Unrestricted).then(|| pending.through());
+                self.clear_pending();
+                if capped {
+                    // Later writes can change the table bounds and shrink the manifest.
+                    self.boundary_retry = BoundaryRetry::Unrestricted;
+                    return Ok(false);
+                }
+                self.blocked_base = Some(BlockedFold {
+                    base_version,
+                    fallback_through,
+                });
                 tracing::warn!(
-                    partition = %ctx.partition_id, base_version, limit,
-                    "memtable folding suspended until the visible manifest changes"
+                    partition = %ctx.partition_id, base_version, limit, ?fallback_through,
+                    "memtable fold exceeded the manifest size limit"
                 );
+                Ok(false)
+            }
+            Err(FoldError::CutOwnerChanged) => {
+                *self = Self::default();
                 Ok(false)
             }
             Err(error) => {
@@ -260,9 +345,8 @@ impl Worker {
     ) -> Result<(), FoldError> {
         let superseded = match error {
             FoldError::Manifest(ManifestError::Conflict | ManifestError::Fenced(_))
-            | FoldError::Replica(ReplError::Fenced { .. } | ReplError::EpochNotActivated { .. }) => {
-                true
-            }
+            | FoldError::Replica(ReplError::Fenced { .. } | ReplError::EpochNotActivated { .. })
+            | FoldError::CutChanged(_) => true,
             FoldError::Manifest(ManifestError::Ambiguous(_)) => match &self.pending {
                 Some(pending) => pending.reservation_superseded(env).await?,
                 None => false,
@@ -270,10 +354,15 @@ impl Worker {
             _ => false,
         };
         if superseded {
-            self.pending = None;
+            self.clear_pending();
             self.schedule = None;
         }
         Ok(())
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.boundary_retry = BoundaryRetry::None;
     }
 }
 
