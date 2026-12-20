@@ -21,9 +21,7 @@ pub(in crate::runtime) fn reclaim_boundary(
         ReclaimBoundary::Legacy => ctx.staged_a5.is_none() && ctx.bootstrap_archive.is_none(),
         ReclaimBoundary::BeforeBarrier(_) => {
             ctx.staged_a5_journal_reclaim == JournalReclaim::Enabled
-                && ReclaimMode::for_context(ctx).is_some_and(|mode| {
-                    !head.uses_shared_a5() || matches!(mode, ReclaimMode::Filesystem(_))
-                })
+                && ReclaimMode::for_context(ctx).is_some()
                 && ctx
                     .staged_a5
                     .as_ref()

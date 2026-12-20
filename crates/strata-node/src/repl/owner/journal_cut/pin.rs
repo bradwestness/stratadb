@@ -76,6 +76,9 @@ impl PartitionOwner {
         let Some((head, token)) = self.read_journal_cut_head(env, captured).await? else {
             return Ok(false);
         };
+        if !captured.matches_cut_pin_snapshot(&head, &token) {
+            return Ok(false);
+        }
 
         let store = env.primary_store();
         let action =
@@ -177,6 +180,16 @@ impl PartitionOwner {
             matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_))
                 == self.staged_archive.is_some()
         })
+    }
+}
+
+impl JournalCutOwner {
+    fn matches_cut_pin_snapshot(&self, head: &PartitionHead, token: &VersionToken) -> bool {
+        // Shared proof covers the watermark from the same head revision. A pin
+        // receipt alone may have changed the token before its caller observed it.
+        !self.head.uses_shared_a5()
+            || self.accepts_head(head, token)
+            || (self.head.revision == head.revision && head_after_cut_pin(&self.head, head))
     }
 }
 

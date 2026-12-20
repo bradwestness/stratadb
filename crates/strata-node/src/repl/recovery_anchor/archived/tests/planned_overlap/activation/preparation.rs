@@ -68,7 +68,7 @@ async fn oversized_successor_cut_is_rejected_and_protected_takeover_uses_the_pri
         BTreeMap::new(),
     )
     .await;
-    for result in [first_cut, successor] {
+    for result in [first_cut, successor.map(|proof| proof.digest)] {
         assert_trim_budget_exceeded(&result);
     }
 
@@ -125,6 +125,7 @@ async fn verify_first_trim(
         BTreeMap::new(),
     )
     .await
+    .map(|proof| proof.digest)
 }
 
 fn assert_trim_budget_exceeded(result: &Result<[u8; 32], FencedRestoreError>) {

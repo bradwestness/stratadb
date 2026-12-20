@@ -11,6 +11,8 @@ use super::super::super::super::activation_write::{
 };
 use super::*;
 
+#[path = "shared/inherited_claim.rs"]
+mod inherited_claim;
 #[path = "shared/unpublished_claim.rs"]
 mod unpublished_claim;
 
@@ -28,94 +30,6 @@ async fn reclaimed_shared_only_owner_restarts_after_an_interrupted_sealed_claim(
     let pending = interrupt_claim(dir.path(), &store, &before, cut).await;
     let recovered = assert_restarts_shared_owner(dir.path(), &store, &pending, cut, written).await;
     assert!(recovered.owner_history[&pending.epoch.0].is_abandoned());
-}
-
-#[tokio::test]
-async fn reclaimed_shared_only_owner_restarts_with_an_inherited_pin_at_or_before_the_cut() {
-    Box::pin(assert_restarts_with_inherited_pin(InheritedPin::AtCut)).await;
-    Box::pin(assert_restarts_with_inherited_pin(InheritedPin::BeforeCut)).await;
-}
-
-#[tokio::test]
-async fn reclaimed_shared_only_owner_restarts_with_an_inherited_pin_beyond_its_tip() {
-    Box::pin(assert_restarts_with_inherited_pin(InheritedPin::BeyondTip)).await;
-}
-
-#[tokio::test]
-async fn reclaimed_shared_only_owner_restarts_with_a_stale_entry_at_the_inherited_pin() {
-    Box::pin(assert_restarts_with_inherited_pin(
-        InheritedPin::ConflictingTip,
-    ))
-    .await;
-}
-
-#[derive(Clone, Copy)]
-enum InheritedPin {
-    BeforeCut,
-    AtCut,
-    BeyondTip,
-    ConflictingTip,
-}
-
-async fn assert_restarts_with_inherited_pin(inherited_pin: InheritedPin) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let (store, before, cut, written) = prepare_shared_owner(path, Some(PEER)).await;
-    let (before, peer_tip) = if matches!(inherited_pin, InheritedPin::ConflictingTip) {
-        append_unarchived_entry(path, written).await;
-        activate_peer(path, &store, &before, written).await
-    } else {
-        (before, written)
-    };
-    let pending = publish_peer_claim(path, &store, &before, cut, peer_tip, inherited_pin).await;
-    let pin = pending.sealed_recovery_anchor.as_ref().unwrap();
-    if matches!(inherited_pin, InheritedPin::BeyondTip) {
-        let log = open_quorum_journal(&journal_path(path, OWNER));
-        log.append(Some(LogPosition(written.position.0 - 1)), &[])
-            .await
-            .unwrap();
-    }
-    let (env, startup) = open_reclaimed_startup(&shared_config(path)).await;
-    assert!(startup.replica.commit_index().await > cut.position);
-    let env = reboot_for_claim(env, &store, OWNER, ActivationFault::AfterClaim).await;
-    store.delete(&liveness_path(PEER).unwrap()).await.unwrap();
-    interrupt_staged_claim(&startup.replica, env, OWNER, &pending, cut).await;
-    let (inherited, _) = load_head(&store, PARTITION).await.unwrap();
-    assert_eq!(inherited.owner, OWNER);
-    assert_eq!(inherited.sealed_recovery_anchor.as_ref(), Some(pin));
-    let local_tip = startup.replica.last_point().await;
-    drop(startup);
-
-    assert_replayed_pin_startup(path, inherited_pin, local_tip, pin.point, cut).await;
-    assert_restarts_shared_owner(path, &store, &inherited, cut, written).await;
-}
-
-async fn assert_replayed_pin_startup(
-    path: &Path,
-    inherited_pin: InheritedPin,
-    local_tip: LogPoint,
-    pin: LogPoint,
-    cut: LogPoint,
-) {
-    match inherited_pin {
-        InheritedPin::BeforeCut | InheritedPin::AtCut => return,
-        InheritedPin::BeyondTip => assert!(local_tip.position < pin.position),
-        InheritedPin::ConflictingTip => {
-            assert_eq!(local_tip.position, pin.position);
-            assert!(local_tip.epoch < pin.epoch);
-        }
-    }
-    let (_, restarted) = open_reclaimed_startup(&shared_config(path)).await;
-    assert_eq!(restarted.replica.last_point().await, local_tip);
-    let committed = restarted.replica.commit_index().await;
-    assert!(cut.position < committed && committed < pin.position);
-}
-
-async fn append_unarchived_entry(path: &Path, written: LogPoint) {
-    let log = open_quorum_journal(&journal_path(path, OWNER));
-    let mut entry = log.read(written.position, 1).await.unwrap().remove(0);
-    entry.position = LogPosition(written.position.0 + 1);
-    log.append(None, &[entry]).await.unwrap();
 }
 
 async fn activate_peer(
@@ -151,35 +65,6 @@ async fn open_peer_replica(path: &Path) -> (crate::env::ServerEnv, Arc<ReplicaSt
         .await
         .unwrap();
     (env, Arc::new(replica))
-}
-
-async fn publish_peer_claim(
-    path: &Path,
-    store: &FilesystemObjectStore,
-    before: &PartitionHead,
-    cut: LogPoint,
-    written: LogPoint,
-    inherited_pin: InheritedPin,
-) -> PartitionHead {
-    let (env, replica) = open_peer_replica(path).await;
-    let expected_pin = match inherited_pin {
-        InheritedPin::BeforeCut => LogPoint {
-            position: before.owner_history[&cut.epoch.0].first_position.unwrap(),
-            epoch: cut.epoch,
-        },
-        InheritedPin::AtCut => cut,
-        InheritedPin::BeyondTip | InheritedPin::ConflictingTip => written,
-    };
-    replica.advance_commit_index(expected_pin.position).await;
-    let env = reboot_for_claim(env, store, PEER, ActivationFault::AfterClaim).await;
-    store.delete(&liveness_path(OWNER).unwrap()).await.unwrap();
-    interrupt_staged_claim(&replica, env, PEER, before, LogPoint::default()).await;
-    let (pending, _) = load_head(store, PARTITION).await.unwrap();
-    assert_eq!(pending.owner, PEER);
-    let pin = pending.sealed_recovery_anchor.as_ref().unwrap();
-    assert_eq!(pin.point, expected_pin);
-
-    pending
 }
 
 #[tokio::test]

@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use strata_node::archive::{ArchiveCandidate, ArchiveRecovery, RecoveryError, RecoveryStep};
-use strata_node::coord::PartitionHead;
+use strata_node::coord::{CoordError, PartitionHead};
+use strata_node::doc::DocError;
 use strata_node::repl::{ArchiveCommitProof, ReplError, ReplicaState};
 use strata_substrate::{
-    Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
+    Clock, Env, Epoch, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase, StoreError,
 };
 
 use crate::env::ConfiguredObjectStore;
@@ -265,7 +266,13 @@ async fn retry_proof<T, F: Future<Output = Result<()>> + Send>(
     let mut shutdown = ctx.subscribe_shutdown();
     let check = async {
         loop {
-            before_attempt().await?;
+            if let Err(error) = before_attempt().await {
+                if !temporary_head_read(&error) {
+                    return Err(error);
+                }
+                ctx.env.clock().sleep(PROOF_RETRY_DELAY).await;
+                continue;
+            }
             match replica
                 .try_with_archive_commit(log, epoch, point, &mut inspect)
                 .await?
@@ -288,6 +295,16 @@ async fn retry_proof<T, F: Future<Output = Result<()>> + Send>(
         () = ctx.env.clock().sleep(PROOF_BUDGET) => Err(ProofUnavailable.into()),
         result = check => result,
     }
+}
+
+fn temporary_head_read(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<DocError>(),
+        Some(DocError::Repl(
+            ReplError::Store(StoreError::Unavailable(_))
+                | ReplError::Coord(CoordError::Store(StoreError::Unavailable(_)))
+        ))
+    )
 }
 
 async fn search(

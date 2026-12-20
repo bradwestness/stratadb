@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use strata_substrate::{Epoch, LogPoint, LogReplayAnchor, SharedPrimaryStore};
+use strata_substrate::{Epoch, LogPoint, LogReplayAnchor, ObjectPath, SharedPrimaryStore};
 
 use crate::archive::{CheckpointRetentionPolicy, TakeoverSnapshot};
 use crate::coord::{ArchivedJournalCutBoundary, RetentionClass};
@@ -53,8 +53,13 @@ impl DocumentReplayContext {
         env: &E,
         historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
     ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_cut_with_policy(owner, env, ArchivedCutPolicy::Legacy(historical_classes))
-            .await
+        self.capture_cut_with_policy(
+            &mut owner.clone(),
+            env,
+            ArchivedCutPolicy::Legacy(historical_classes),
+        )
+        .await
+        .map(|(cut, _)| cut)
     }
 
     /// Verifies a shared A5 journal cut that retains the current activation barrier.
@@ -65,38 +70,59 @@ impl DocumentReplayContext {
         env: &E,
         retention: &CheckpointRetentionPolicy,
     ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_cut_with_policy(owner, env, ArchivedCutPolicy::Shared(retention))
-            .await
+        self.capture_cut_with_policy(
+            &mut owner.clone(),
+            env,
+            ArchivedCutPolicy::Shared(retention),
+        )
+        .await
+        .map(|(cut, _)| cut)
+    }
+
+    /// Verifies a shared A5 cut while accepting acknowledgement-only head advances during the scan.
+    /// On success, the capture is rebound to the exact head covered by the verified suffix.
+    /// The optional live gap marks where the active uploader can append after the pin.
+    pub async fn capture_shared_cut_following_acknowledgements<E: SharedPrimaryStore>(
+        self,
+        owner: &mut JournalCutOwner,
+        env: &E,
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<(SealedRecoveryCut, Option<ObjectPath>), DocError> {
+        let mut candidate = owner.clone();
+        candidate.allow_acknowledgement_advance = true;
+        let result = self
+            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Shared(retention))
+            .await?;
+        *owner = candidate;
+        Ok(result)
     }
 
     async fn capture_cut_with_policy<E: SharedPrimaryStore>(
         self,
-        owner: &JournalCutOwner,
+        owner: &mut JournalCutOwner,
         env: &E,
         policy: ArchivedCutPolicy<'_>,
-    ) -> Result<SealedRecoveryCut, DocError> {
+    ) -> Result<(SealedRecoveryCut, Option<ObjectPath>), DocError> {
         let log = self.capture_log(owner, env)?;
         owner.replica.sync_promised_epoch(log).await?;
         let anchor = self.observe_prefix(owner, env, log).await?;
-        let digest = self.archived_digest(owner, env, log, &anchor, policy).await;
-        self.finish_prefix(
-            owner,
-            env,
-            log,
-            anchor,
-            digest.map(|(digest, witness)| (digest, Some(witness))),
-        )
-        .await
+        let (digest, live_gap) = match self.archived_digest(owner, env, log, &anchor, policy).await
+        {
+            Ok((digest, witness, gap)) => (Ok((digest, Some(witness))), gap),
+            Err(error) => (Err(error), None),
+        };
+        let cut = self.finish_prefix(owner, env, log, anchor, digest).await?;
+        Ok((cut, live_gap))
     }
 
     async fn archived_digest<E: SharedPrimaryStore>(
         &self,
-        owner: &JournalCutOwner,
+        owner: &mut JournalCutOwner,
         env: &E,
         log: &E::Log,
         anchor: &LogReplayAnchor,
         policy: ArchivedCutPolicy<'_>,
-    ) -> Result<([u8; SEALED_DIGEST_BYTES], TrimWitness), DocError> {
+    ) -> Result<([u8; SEALED_DIGEST_BYTES], TrimWitness, Option<ObjectPath>), DocError> {
         let head = owner.head();
         let token = &owner.token;
         let replica = &owner.replica;
@@ -133,7 +159,7 @@ impl DocumentReplayContext {
         let snapshot = TakeoverSnapshot::from_claim(&store, head.clone(), token.clone())
             .with_checkpoint_retention(retention)
             .with_acknowledgement_advance(owner.allow_acknowledgement_advance);
-        let digest = verify_archived_trim_prefix(
+        let verified = verify_archived_trim_prefix(
             log,
             replica,
             &snapshot,
@@ -152,12 +178,14 @@ impl DocumentReplayContext {
                 head,
                 self.base,
                 None,
-                Some(digest),
+                Some(verified.digest),
                 startup::METADATA_READ_TIMEOUT,
             )
             .await?;
+        } else {
+            owner.bind_shared_cut_head(verified.observed.0, verified.observed.1)?;
         }
-        Ok((digest, witness))
+        Ok((verified.digest, witness, verified.live_gap))
     }
 
     async fn verify_shared_cut_barrier(

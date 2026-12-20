@@ -12,10 +12,9 @@ use super::{
     SegmentHeader, SegmentRun, segment_path_in,
 };
 use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
-use crate::coord::{
-    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
-    RetentionClass, load_head,
-};
+use crate::coord::{CoordError, OwnerHistoryCursor, PartitionHead, RetentionClass, load_head};
+
+mod visibility;
 
 /// Errors while reading the trusted prefix of an archive stream.
 #[derive(Debug, Error)]
@@ -104,6 +103,7 @@ pub struct ArchiveReader<'a, S> {
     pending: Option<PendingSegment>,
     activation_lookup: Option<ActivationLookup>,
     awaiting_publication: bool,
+    read_pending_trim_frames: bool,
 }
 
 struct PendingSegment {
@@ -111,26 +111,6 @@ struct PendingSegment {
     segment: Segment,
     cursor: OwnerHistoryCursor,
     uploads: BTreeMap<Epoch, Option<UploadBounds>>,
-}
-
-impl PendingSegment {
-    fn record_uploads<'b>(
-        &mut self,
-        entries: impl IntoIterator<Item = &'b OwnerHistoryEntry>,
-        node_id: &str,
-        node_epoch: u64,
-    ) {
-        for entry in entries {
-            if entry.authorizes_upload(node_id, node_epoch)
-                && let Some(bounds) = self.uploads.get_mut(&entry.partition_epoch)
-            {
-                *bounds = entry.first_position.map(|barrier| UploadBounds {
-                    barrier,
-                    acknowledged_through: entry.last_position,
-                });
-            }
-        }
-    }
 }
 
 impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
@@ -182,6 +162,10 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         )
     }
 
+    pub(super) fn read_pending_trim_frames(&mut self) {
+        self.read_pending_trim_frames = true;
+    }
+
     fn with_head(
         store: &'a S,
         head: PartitionHead,
@@ -212,6 +196,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
             pending: None,
             activation_lookup: None,
             awaiting_publication: false,
+            read_pending_trim_frames: false,
         })
     }
 
@@ -436,38 +421,6 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
                 Poll::Pending => return Ok(Poll::Pending),
             }
         }
-    }
-
-    fn trusted_segment(
-        &self,
-        pending: PendingSegment,
-    ) -> Result<ArchivedSegment, ArchiveReadError> {
-        let header = pending.segment.header;
-        let frame_id = self.partition.frame_id();
-        let mut runs = Vec::new();
-        let mut awaiting_publication = false;
-        for run in pending.segment.into_runs() {
-            let index = *run.index();
-            if index.partition_id == frame_id
-                && let Some(&Some(bounds)) = pending.uploads.get(&index.upload_epoch)
-            {
-                let withheld = run.append_trusted(bounds, &mut runs)?;
-                awaiting_publication |= withheld
-                    && index.upload_epoch == self.head.epoch
-                    && self.head.degraded
-                    && self.head.state == PartitionState::Active;
-            }
-        }
-        Ok(ArchivedSegment {
-            header,
-            generation: self.head.generation,
-            partition: self.partition.clone(),
-            partition_head_id: self.head.partition_id.clone(),
-            retention_class: self.retention_class,
-            path: pending.path,
-            runs,
-            awaiting_publication,
-        })
     }
 
     pub(super) async fn activation_bounds(

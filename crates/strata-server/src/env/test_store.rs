@@ -17,6 +17,7 @@ pub struct PausedMemoryStore {
     pub(super) inner: MemoryObjectStore,
     next: Mutex<Option<Pause>>,
     read_delay_ms: AtomicU64,
+    head_delay_ms: AtomicU64,
 }
 
 struct Pause {
@@ -33,6 +34,17 @@ impl PausedMemoryStore {
 
     pub(super) async fn delay_read(&self) {
         let delay = self.read_delay_ms.load(Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
+    pub(crate) fn set_head_delay_ms(&self, delay: u64) {
+        self.head_delay_ms.store(delay, Ordering::Relaxed);
+    }
+
+    pub(super) async fn delay_head(&self) {
+        let delay = self.head_delay_ms.load(Ordering::Relaxed);
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }

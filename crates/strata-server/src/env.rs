@@ -80,7 +80,10 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Memory(s) => s.head(path).await,
             Self::Cloud(s) => s.head(path).await,
             #[cfg(all(test, target_os = "linux"))]
-            Self::PausedMemory(s) => s.inner.head(path).await,
+            Self::PausedMemory(s) => {
+                s.delay_head().await;
+                s.inner.head(path).await
+            }
         }
     }
 

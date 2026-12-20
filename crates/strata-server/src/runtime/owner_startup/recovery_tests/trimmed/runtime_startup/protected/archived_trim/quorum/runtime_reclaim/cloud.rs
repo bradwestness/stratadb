@@ -237,7 +237,7 @@ async fn pinned_owner_restart_rejects_a_replaced_legacy_prefix() {
     let fold = documents.capture_fold().unwrap();
     let log = &env.env.log;
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
-    let result = reclaim_one(&env, log, &captured, &fold, None, cancel, |replay| {
+    let result = reclaim_one(&env, log, &captured, &fold, None, cancel, |_, replay| {
         let documents = &mut documents;
         let env = &env;
         let captured = &captured;
@@ -346,21 +346,29 @@ async fn reclamation_reuses_a_pinned_expiration_fold_after_the_serving_fold_adva
     let log = &env.env.log;
     let (_shutdown, cancel) = tokio::sync::watch::channel(false);
     assert_eq!(
-        reclaim_one(&env, log, &owner, &fold, None, cancel.clone(), |replay| {
-            let documents = &mut documents;
-            let env = &env;
-            let owner = &owner;
-            Box::pin(async move {
-                assert!(
-                    documents
-                        .owner_mut()
-                        .pin_live_journal_cut(env, owner, &replay)
-                        .await
-                        .unwrap()
-                );
-                Ok(None::<()>)
-            })
-        })
+        reclaim_one(
+            &env,
+            log,
+            &owner,
+            &fold,
+            None,
+            cancel.clone(),
+            |_, replay| {
+                let documents = &mut documents;
+                let env = &env;
+                let owner = &owner;
+                Box::pin(async move {
+                    assert!(
+                        documents
+                            .owner_mut()
+                            .pin_live_journal_cut(env, owner, &replay)
+                            .await
+                            .unwrap()
+                    );
+                    Ok(None::<()>)
+                })
+            }
+        )
         .await
         .unwrap(),
         None
@@ -382,7 +390,7 @@ async fn reclamation_reuses_a_pinned_expiration_fold_after_the_serving_fold_adva
     assert!(later.current.manifest_version > first.current.manifest_version);
     let owner = documents.owner().capture_live_journal_cut_owner();
     let fold = documents.capture_fold().unwrap();
-    let result = reclaim_one(&env, log, &owner, &fold, None, cancel, |replay| {
+    let result = reclaim_one(&env, log, &owner, &fold, None, cancel, |_, replay| {
         let documents = &mut documents;
         let env = &env;
         let owner = &owner;

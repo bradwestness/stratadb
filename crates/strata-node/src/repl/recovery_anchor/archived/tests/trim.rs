@@ -62,7 +62,7 @@ async fn trim_enforces_the_protected_suffix_byte_budget_after_the_restart_floor(
         Err(FencedRestoreError::ReplayBudgetExceeded { .. })
     ));
     assert_eq!(
-        verify(point(&fixture.entries[2])).await.unwrap(),
+        verify(point(&fixture.entries[2])).await.unwrap().digest,
         fixture.older.digest
     );
 }
@@ -115,7 +115,7 @@ async fn verify_successive_trims(
     for entry in cuts {
         let point = point(entry);
         let context = Bytes::copy_from_slice(&point.position.0.to_le_bytes());
-        let digest = verify_archived_trim_prefix(
+        let verified = verify_archived_trim_prefix(
             log,
             local,
             snapshot,
@@ -126,7 +126,10 @@ async fn verify_successive_trims(
         )
         .await
         .unwrap();
-        let cut = SealedRecoveryAnchor { point, digest };
+        let cut = SealedRecoveryAnchor {
+            point,
+            digest: verified.digest,
+        };
         local
             .stage_verified_live_cut(
                 log,

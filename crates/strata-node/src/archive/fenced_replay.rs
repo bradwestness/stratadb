@@ -11,12 +11,14 @@ use super::slot::{PhysicalSlot, read_slot};
 use super::stream_fence::SealedStream;
 use super::{
     ArchiveError, ArchiveFenceCursor, ArchiveIncarnation, ArchivePartition, ArchiveReadError,
-    ArchiveReader, CatalogReplay, ReplayError, ReplayStep, segment_path_in,
+    ArchiveReader, CatalogError, CatalogReplay, ReplayError, ReplayStep, segment_path_in,
 };
 use crate::coord::head_store::cas_update_head_checked;
+use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{
     CoordError, HeadCasOutcome, OwnerHistoryEntry, PartitionHead, RetentionClass, load_head,
 };
+use crate::repl::ReplError;
 
 /// One step through a sealed archive stream.
 #[derive(Debug)]
@@ -52,6 +54,20 @@ pub enum FencedReplayError {
     Read(#[from] ArchiveReadError),
     #[error(transparent)]
     Replay(#[from] ReplayError),
+}
+
+impl FencedReplayError {
+    pub(crate) const fn is_store_outage(&self) -> bool {
+        match self {
+            Self::Read(err) | Self::Replay(ReplayError::Archive(err)) => err.is_store_outage(),
+            Self::Replay(
+                ReplayError::Catalog(CatalogError::Store(err))
+                | ReplayError::Frame(ReplError::Store(err)),
+            ) => is_store_outage(err),
+            Self::Replay(ReplayError::Frame(ReplError::Coord(err))) => is_coord_outage(err),
+            _ => false,
+        }
+    }
 }
 
 /// The authoritative head and store for one takeover attempt.
@@ -95,6 +111,10 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
     pub(crate) const fn with_acknowledgement_advance(mut self, allowed: bool) -> Self {
         self.allow_acknowledgement_advance = allowed;
         self
+    }
+
+    pub(super) const fn follows_acknowledgements(&self) -> bool {
+        self.allow_acknowledgement_advance
     }
 
     pub(crate) fn with_checkpoint_plan(&self, plan: Arc<super::CheckpointReadPlan>) -> Self {
@@ -155,13 +175,19 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
     }
 
     pub(crate) async fn verify_current(&self) -> Result<(), FencedReplayError> {
+        self.observe_current().await.map(|_| ())
+    }
+
+    pub(crate) async fn observe_current(
+        &self,
+    ) -> Result<(PartitionHead, VersionToken), FencedReplayError> {
         let (head, token) = load_head(self.store, &self.head.partition_id)
             .await
             .map_err(ArchiveReadError::from)?;
-        if self.allow_acknowledgement_advance && self.head.acknowledgement_precedes(&head) {
-            return Ok(());
+        if !(self.allow_acknowledgement_advance && self.head.acknowledgement_precedes(&head)) {
+            self.verify_head(head.generation, &token)?;
         }
-        self.verify_head(head.generation, &token)
+        Ok((head, token))
     }
 
     pub(crate) async fn recovery_anchor_barrier(

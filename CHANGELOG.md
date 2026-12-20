@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Reclaimed shared A5 startup retries temporary archive read failures with bounded backoff, including catalog listings and sealed suffix reads for interrupted claims. Each retry reloads the current head before verifying the recovery proof. A proof started within the retry window can finish after the window expires.
 - Protected staged A5 takeover can resume an interrupted claim after restart and retry temporary document installation failures in the same boot. If a peer supersedes staged startup, the retired uploader no longer blocks a later takeover.
 
 - Protected staged A5 standbys start background folding, compaction, and journal reclamation after takeover while the attached uploader continues archiving writes.
@@ -35,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Protected shared A5 recovery budgets physical slot reads across every activation and charges the deduplicated suffix against the replay entry and byte limits before sealing an already retired uploader's gap. Recovery checks the budgets again if an in-flight segment wins the slot and keeps the recovery controller through an ambiguous activation receipt.
 
 ### Added
+- Shared-only A5 earlier-epoch reclamation also supports cloud primary stores. The worker verifies the archive through a freshly read acknowledgement watermark, pins the cut to that head, and rechecks retained object versions without holding the owner lock.
 - Shared-only A5 owners using a filesystem primary store can reclaim earlier journal epochs with `staged_a5_journal_reclaim = "enabled"`. The worker keeps the current activation barrier, verifies archive coverage through the acknowledged watermark, and rechecks the archive and fold versions under the filesystem write reservation. Protected recovery uses the same checkpoint retention policy after restart.
 - A degraded owner can switch to shared-only A5 after reclaiming an earlier journal epoch. Startup and cutover verify the exact local cut using configured protected retention classes and historical assignments.
 - A shared-only A5 partition can restart from a verified journal cut before its current activation barrier, including after an interrupted sealed claim. Protected startup verifies the cut and completes sealing once the previous uploader's boot is durably superseded.
@@ -63,7 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Protected recovery can verify a checkpoint below the reclaimed journal cut by streaming archived entries through the installed cut digest. Verification requires the original journal transcript at both points and the same live journal attachment.
 - Reclaimed startup installs the sealed checkpoint together with its verified commit. Protected recovery can verify a checkpoint at the exact cut against that proof while the same journal attachment and promise remain live.
 - Journal reclamation can retain a sealed recovery digest alongside the exact document cut. Capture checks the committed local prefix and binds the digest to the observed head token and journal incarnation. Startup exposes the digest after verifying the retained document replay evidence.
-- Staged dual-write A5 owners can restart after journal reclamation, including when an interrupted claim was published before the local journal promise advanced. Startup checks the serving fold and published legacy upload prefix before opening the staged uploader. Liveness is published after archive preparation.
+- Staged dual-write A5 owners can restart after journal reclamation, including when an interrupted claim was published before the local journal promise advanced. Startup checks the serving fold and published legacy upload prefix before opening the staged uploader. Temporary head read failures during archive preparation are retried before startup publishes liveness.
 - A legacy A5 owner can restart from a verified journal cut when activated legacy uploads still cover that prefix. A matching archive entry and the head's acknowledgment can prove a retained expiration entry newer than the serving fold. Preflight reads only the required archive prefix with a deadline per storage request. Recovery appends and uploads the suffix from the verified coverage boundary.
 - Archive startup planning can begin at a verified journal cut and reuse matching retained commits from the outgoing owner's catalog. It publishes coverage only after fenced activation and a fresh check of the live journal cut.
 - A quorum owner can restart in a new epoch when its verified journal cut covers the prior activation barrier. The published barrier, exact cut, and durable witness floor must agree before the owner claims a successor epoch. Catch-up from an ahead peer preserves the verified witness while appending the prior epoch's suffix.

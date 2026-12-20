@@ -105,7 +105,8 @@ STRATA_CLI="$REPO_ROOT/target/debug/strata-cli"
 certify_s3() {
   echo "==> [s3-compatible] Starting VersityGW ($VERSITYGW_IMAGE) on 127.0.0.1:$S3_PORT"
   local data_dir="$WORK_DIR/versity-data"
-  mkdir -p "$data_dir/strata-test" "$data_dir/strata-journal-reclaim" "$data_dir/strata-staged-journal-reclaim"
+  mkdir -p "$data_dir/strata-test" "$data_dir/strata-journal-reclaim" \
+    "$data_dir/strata-staged-journal-reclaim" "$data_dir/strata-shared-journal-reclaim"
 
   local vol_spec="$data_dir:/data"
   local run_args=()
@@ -157,6 +158,12 @@ certify_s3() {
   STRATA_TEST_S3_URL="s3://strata-staged-journal-reclaim?$store_query" \
   cargo test -p strata-server --features s3-compatible --lib \
     staged_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
+
+  AWS_ACCESS_KEY_ID=strata \
+  AWS_SECRET_ACCESS_KEY=stratapass \
+  STRATA_TEST_S3_URL="s3://strata-shared-journal-reclaim?$store_query" \
+  cargo test -p strata-server --features s3-compatible --lib \
+    shared_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 }
 
 certify_azure() {

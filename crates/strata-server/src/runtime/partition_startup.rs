@@ -11,14 +11,20 @@ use strata_node::coord::{
     CoordError, PartitionHead, create_head, load_head, load_head_for_readback,
 };
 use strata_node::doc::{
-    DocError, DocumentReplayContext, ReclaimedJournalStartup, SealedRecoveryCut,
+    DocError, DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError,
+    SealedRecoveryCut,
 };
 use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
+use strata_node::sst::{SstStoreError, manifest::ManifestError};
 use strata_substrate::{Env, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken};
+use tokio::time::{Instant, sleep_until};
 
 use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::ServerEnv;
 use crate::protected_takeover::{ProtectedStreams, TakeoverPolicy};
+
+#[cfg(test)]
+mod tests;
 
 type HeadRecord = (PartitionHead, VersionToken);
 type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
@@ -33,6 +39,8 @@ pub(crate) enum ReclaimedStartupTarget<'a> {
 }
 
 const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
+const RECLAIMED_STORAGE_RETRIES: usize = 3;
+const RECLAIMED_STORAGE_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct StartupPartition {
@@ -129,6 +137,42 @@ pub(crate) async fn retry_reclaimed_proof<'a, E: SharedPrimaryStore>(
     replica: &ReplicaState,
     admit: impl Fn(&PartitionHead) -> Result<Option<ReclaimedStartupTarget<'a>>>,
 ) -> Result<Option<ReclaimedPartition>> {
+    // A fresh proof reloads the head and repeats admission after waiting.
+    retry_on_storage_outage(|| prove_reclaimed_partition(env, replica, &admit)).await
+}
+
+async fn retry_on_storage_outage<T, F>(mut attempt: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut error = match attempt().await {
+        Err(error) if is_storage_outage(&error) => error,
+        result => return result,
+    };
+
+    // Bound when a retry may start. An admitted proof runs with its own request
+    // timeouts and replay limits, even if the archive scan takes longer.
+    let deadline = Instant::now() + RECLAIMED_STORAGE_RETRY_WINDOW;
+    let mut backoff = Duration::from_millis(50);
+    for _ in 0..RECLAIMED_STORAGE_RETRIES {
+        sleep_until((Instant::now() + backoff).min(deadline)).await;
+        if Instant::now() >= deadline {
+            return Err(error).context("reclaimed startup storage retry deadline elapsed");
+        }
+        match attempt().await {
+            Err(next) if is_storage_outage(&next) => error = next,
+            result => return result,
+        }
+        backoff *= 2;
+    }
+    Err(error)
+}
+
+async fn prove_reclaimed_partition<'a, E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    admit: &impl Fn(&PartitionHead) -> Result<Option<ReclaimedStartupTarget<'a>>>,
+) -> Result<Option<ReclaimedPartition>> {
     let load = || load_reclaimed_head(env, replica.partition_id());
     let mut record = load().await.context("read reclaimed startup head")?;
     let mut remaining_retries = RECLAIMED_PROOF_ATTEMPTS - 1;
@@ -172,6 +216,21 @@ fn is_proof_fence(err: &anyhow::Error) -> bool {
         err.downcast_ref::<DocError>(),
         Some(DocError::Repl(ReplError::Fenced { .. }))
     )
+}
+
+fn is_storage_outage(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<DocError>() {
+        Some(DocError::ReclaimedReplay(ReclaimedReplayError::StartupSealedCheckpoint(err))) => {
+            err.is_store_outage()
+        }
+        Some(
+            DocError::Repl(ReplError::Store(err) | ReplError::Coord(CoordError::Store(err)))
+            | DocError::BaseStore(
+                SstStoreError::Store(err) | SstStoreError::Metadata(ManifestError::Store(err)),
+            ),
+        ) => matches!(err, StoreError::Unavailable(_)),
+        _ => false,
+    }
 }
 
 async fn install_reclaimed_proof<E: SharedPrimaryStore>(
