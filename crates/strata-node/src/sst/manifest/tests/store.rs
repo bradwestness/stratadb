@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 
+use strata_substrate::{PutAdmission, UnguardedPut};
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
@@ -17,6 +18,9 @@ pub(super) struct FaultedStore {
     pub(super) reject_current_write: AtomicBool,
     pub(super) retry_current_write: AtomicBool,
     pub(super) lose_current_reply: AtomicBool,
+    pub(super) hold_cut_checkpoint_write: AtomicBool,
+    pub(super) reject_cut_checkpoint: AtomicBool,
+    pub(super) lose_cut_checkpoint_reply: AtomicBool,
     pub(super) lose_manifest_reply: AtomicBool,
     pub(super) lose_table_reply: AtomicBool,
     pub(super) fail_table_readback: AtomicBool,
@@ -27,6 +31,8 @@ pub(super) struct FaultedStore {
     pub(super) continue_manifest: Notify,
     pub(super) current_paused: Notify,
     pub(super) continue_current: Notify,
+    pub(super) cut_checkpoint_paused: Notify,
+    pub(super) continue_cut_checkpoint: Notify,
 }
 
 impl FaultedStore {
@@ -66,33 +72,36 @@ impl FaultedStore {
         result
     }
 
-    async fn write_current(
+    async fn write_current<A: PutAdmission>(
         &self,
         path: &ObjectPath,
         bytes: Bytes,
         mode: PutMode,
-    ) -> Result<Stored, StoreError> {
+        admission: A,
+    ) -> Result<Stored, A::Error> {
         if self.hold_current_write.swap(false, Ordering::AcqRel) {
             self.pause_current().await;
         }
         if self.reject_current_write.swap(false, Ordering::AcqRel) {
-            return Err(StoreError::Unavailable(
-                "simulated current pointer outage".into(),
-            ));
+            return Err(StoreError::Unavailable("simulated current pointer outage".into()).into());
         }
         let retry = self.retry_current_write.swap(false, Ordering::AcqRel);
         let lose_reply = self.lose_current_reply.swap(false, Ordering::AcqRel);
-        let receipt = self.inner.put(path, bytes.clone(), mode.clone()).await?;
+        let receipt = self
+            .inner
+            .put_admitted(path, bytes.clone(), mode.clone(), admission)
+            .await?;
         if self.hold_current_reply.swap(false, Ordering::AcqRel) {
             self.pause_current().await;
         }
         if retry {
-            return self.inner.put(path, bytes, mode).await;
+            return self.inner.put(path, bytes, mode).await.map_err(Into::into);
         }
         if lose_reply {
             return Err(StoreError::Indeterminate(
                 "simulated dropped current pointer response".into(),
-            ));
+            )
+            .into());
         }
         Ok(receipt)
     }
@@ -100,6 +109,28 @@ impl FaultedStore {
     async fn pause_current(&self) {
         self.current_paused.notify_one();
         self.continue_current.notified().await;
+    }
+
+    async fn write_cut_checkpoint(
+        &self,
+        path: &ObjectPath,
+        bytes: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        if self.hold_cut_checkpoint_write.swap(false, Ordering::AcqRel) {
+            self.cut_checkpoint_paused.notify_one();
+            self.continue_cut_checkpoint.notified().await;
+        }
+        if self.reject_cut_checkpoint.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable("cut checkpoint unavailable".into()));
+        }
+        let receipt = self.inner.put(path, bytes, mode).await?;
+        if self.lose_cut_checkpoint_reply.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Indeterminate(
+                "lost cut checkpoint receipt".into(),
+            ));
+        }
+        Ok(receipt)
     }
 }
 
@@ -162,10 +193,13 @@ impl ObjectStore for FaultedStore {
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
         if path.as_str().ends_with("/manifests/current") {
-            return self.write_current(path, bytes, mode).await;
+            return self.write_current(path, bytes, mode, UnguardedPut).await;
         }
         if path.as_str().contains("/manifests/m-") {
             return self.write_manifest(path, bytes, mode).await;
+        }
+        if path.as_str().contains("/manifests/cuts/") {
+            return self.write_cut_checkpoint(path, bytes, mode).await;
         }
         let stored = self.inner.put(path, bytes, mode).await?;
         if path.as_str().contains("/sst/") && self.lose_table_reply.swap(false, Ordering::AcqRel) {
@@ -174,6 +208,19 @@ impl ObjectStore for FaultedStore {
             ));
         }
         Ok(stored)
+    }
+
+    async fn put_admitted<A: PutAdmission>(
+        &self,
+        path: &ObjectPath,
+        bytes: Bytes,
+        mode: PutMode,
+        admission: A,
+    ) -> Result<Stored, A::Error> {
+        if path.as_str().ends_with("/manifests/current") {
+            return self.write_current(path, bytes, mode, admission).await;
+        }
+        self.inner.put_admitted(path, bytes, mode, admission).await
     }
 
     async fn list(

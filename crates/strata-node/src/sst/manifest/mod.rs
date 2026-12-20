@@ -16,7 +16,7 @@ pub use model::{CurrentManifest, FoldedReplay, SstManifest, SstRef};
 pub use scope::ManifestScope;
 pub use writer::{
     CompactionError, CompactionPlan, ManifestReservation, ManifestSnapshot, ManifestStore,
-    ManifestWriter, ReservedCompaction,
+    ManifestWriter, PublishedCutCheckpoint, ReservedCompaction,
 };
 
 pub(crate) use io::read_manifest_checkpoint;

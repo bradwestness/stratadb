@@ -1,6 +1,7 @@
 //! Reserves immutable versions and publishes them through an exact epoch-fenced CAS.
 
 mod compaction;
+mod cut_checkpoint;
 mod verification;
 
 use std::num::NonZeroU64;
@@ -13,6 +14,7 @@ use crate::coord::PartitionHead;
 use crate::object_io::MetadataIo;
 
 pub use self::compaction::{CompactionError, CompactionPlan, ReservedCompaction};
+pub use self::cut_checkpoint::PublishedCutCheckpoint;
 use self::verification::PublicationMode;
 
 use super::{
@@ -431,6 +433,9 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         let publication = Publication::new(manifest, &store.scope, store.io_mode)?;
         writer.verify_owner().await?;
         let objects = store.env.primary_store();
+        store
+            .preserve_cut_checkpoint(&current, previous.as_ref(), manifest)
+            .await?;
         publication.create(objects).await?;
         self.reserved.attempts.remember_created_tables(manifest);
         let next = CurrentManifest {

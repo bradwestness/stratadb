@@ -16,7 +16,8 @@ use crate::repl::{LogRecord, PartitionOwner, ReplError};
 use crate::sst::{
     SstStoreError,
     manifest::{
-        ManifestPrefix, ManifestScope, ManifestSnapshot, SstManifest, read_manifest_checkpoint,
+        ManifestPrefix, ManifestScope, ManifestSnapshot, PublishedCutCheckpoint, SstManifest,
+        read_manifest_checkpoint,
     },
 };
 
@@ -98,18 +99,47 @@ impl DocumentReplayContext {
         let checksum = current
             .manifest_crc32c
             .ok_or(ReclaimedReplayError::BaseCoverage(base))?;
+        if current.generation != manifest.generation
+            || current.partition_id != manifest.partition_id
+            || current.manifest_version != manifest.manifest_version.get()
+            || current.applied_position != base.position
+            || current.writer_epoch < manifest.writer_epoch
+        {
+            return Err(ReclaimedReplayError::BaseCoverage(base));
+        }
+        Self::from_cut_manifest(scope, base, expiration_entry, manifest, checksum)
+    }
+
+    /// Describes a cut whose exact fold was preserved before the serving prefix advanced.
+    /// Archive coverage and the retained expiry evidence still need verification before trimming.
+    pub fn from_published_cut(
+        scope: ManifestScope,
+        expiration_entry: LogPoint,
+        checkpoint: &PublishedCutCheckpoint,
+    ) -> Result<Self, ReclaimedReplayError> {
+        Self::from_cut_manifest(
+            scope,
+            checkpoint.point(),
+            expiration_entry,
+            checkpoint.manifest(),
+            checkpoint.checksum(),
+        )
+    }
+
+    fn from_cut_manifest(
+        scope: ManifestScope,
+        base: LogPoint,
+        expiration_entry: LogPoint,
+        manifest: &SstManifest,
+        checksum: u32,
+    ) -> Result<Self, ReclaimedReplayError> {
         let replay = manifest
             .folded_replay
             .ok_or(ReclaimedReplayError::BaseCoverage(base))?;
         if manifest.generation != scope.generation()
             || manifest.partition_id != scope.partition_id()
-            || current.generation != manifest.generation
-            || current.partition_id != manifest.partition_id
-            || current.manifest_version != manifest.manifest_version.get()
-            || current.applied_position != base.position
             || manifest.applied_position != base.position
             || replay.applied_epoch != base.epoch
-            || current.writer_epoch < manifest.writer_epoch
             || !manifest.is_content_bound()
         {
             return Err(ReclaimedReplayError::BaseCoverage(base));
