@@ -145,6 +145,13 @@ async fn reclaim_with_sealed_checkpoint(
     path: &Path,
 ) -> (PartitionHead, SealedRecoveryAnchor) {
     fixture.write_journal(path).await;
+    reclaim_sealed_journal(fixture, path).await
+}
+
+pub(super) async fn reclaim_sealed_journal(
+    fixture: &Fixture,
+    path: &Path,
+) -> (PartitionHead, SealedRecoveryAnchor) {
     let (env, owner) = fixture.open_trimmed(path).await;
     let env = ScopedJournalEnv {
         env,

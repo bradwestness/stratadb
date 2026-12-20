@@ -28,7 +28,7 @@ mod owner_startup;
 mod partition_startup;
 mod replica_reads;
 use owner_startup::{activate_starting_owner, spawn_partition_task};
-pub(crate) use owner_startup::{install_activated_store, owner_recovery_unavailable};
+pub(crate) use owner_startup::{owner_recovery_unavailable, try_install_activated_store};
 use partition_startup::StartupPartition;
 pub(crate) use partition_startup::retry_reclaimed_proof;
 

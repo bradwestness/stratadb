@@ -113,6 +113,8 @@ pub struct ServerContext {
     pub(crate) staged_a5: Option<ProtectedStreams>,
     pub(crate) shared_only_a5: bool,
     pub(crate) bootstrap_archive: Option<BootstrapArchive>,
+    #[cfg(all(test, unix))]
+    pub(crate) protected_install_unavailable: tokio::sync::Notify,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -157,6 +159,8 @@ impl ServerContext {
             staged_a5: None,
             shared_only_a5: false,
             bootstrap_archive: None,
+            #[cfg(all(test, unix))]
+            protected_install_unavailable: tokio::sync::Notify::new(),
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
             shutdown_tx,

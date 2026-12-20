@@ -14,10 +14,9 @@ use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::{self, TakeoverPolicy};
 
 mod install;
-use install::try_install_activated_store;
 #[cfg(all(test, unix))]
 use install::with_install_fence;
-pub(crate) use install::{install_activated_store, owner_recovery_unavailable};
+pub(crate) use install::{owner_recovery_unavailable, try_install_activated_store};
 
 const HEAD_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -78,7 +77,9 @@ pub(super) async fn install_owner_store(
         .recover_and_activate(ctx.env.as_ref())
         .await
         .context("activate owner partition")?;
-    install_activated_store(ctx, owner, group_depth, ctx.bootstrap_archive.as_ref()).await
+    try_install_activated_store(ctx, owner, group_depth, ctx.bootstrap_archive.as_ref())
+        .await
+        .map_err(|(err, _)| err)
 }
 
 pub(super) async fn activate_starting_owner(

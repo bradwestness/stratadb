@@ -77,7 +77,7 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
 ) -> Result<ReclaimedPartition> {
     Box::pin(retry_reclaimed_proof(env, replica, Some(node_id), |head| {
         if let Some(streams) = protected_streams {
-            verify_staged_restart(network, streams, head, node_id)?;
+            verify_protected_restart(network, streams, head, node_id)?;
         }
         Ok(true)
     }))
@@ -154,14 +154,14 @@ async fn install_reclaimed_proof<E: SharedPrimaryStore>(
     Ok((installed, anchor))
 }
 
-fn verify_staged_restart(
+fn verify_protected_restart(
     network: &NetworkConfig,
     streams: &ProtectedStreams,
     head: &PartitionHead,
     node_id: &str,
 ) -> Result<()> {
     ensure!(
-        network.staged_a5 && !network.shared_only_a5,
+        !network.shared_only_a5 && (network.staged_a5 || head.shared_a5_since_epoch.is_none()),
         "protected archive startup requires a complete local journal prefix"
     );
     if head.owner != node_id {
@@ -173,7 +173,7 @@ fn verify_staged_restart(
     );
     ensure!(
         streams.includes(head),
-        "network.staged_a5 requires continuous protection for the head generation and retention class"
+        "protected archive startup requires continuous protection for the head generation and retention class"
     );
     Ok(())
 }

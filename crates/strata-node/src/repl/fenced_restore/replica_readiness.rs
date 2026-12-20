@@ -1,6 +1,6 @@
 //! Local epoch, witness, and journal checks for claim and restore.
 
-use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::archive::TakeoverSnapshot;
 use crate::coord::head::SealedRecoveryAnchor;
@@ -41,6 +41,34 @@ impl VerifiedPrefix {
         if self.attachment.is_some() && confirmed_anchor(log)? != self.attachment {
             return Err(ReplError::ReplayAnchorChanged);
         }
+        Ok(())
+    }
+
+    pub(in crate::repl) fn verify_activation_attachment(
+        &self,
+        log: &impl LogDevice,
+        epoch: Epoch,
+    ) -> Result<(), ReplError> {
+        if let Some(expected) = &self.attachment
+            && log.with_promised_replay_anchor(epoch, |anchor| anchor.as_ref() == Some(expected))?
+                != Some(true)
+        {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        Ok(())
+    }
+
+    pub(in crate::repl) async fn verify_activation_barrier(
+        &self,
+        log: &impl LogDevice,
+        local: &ReplicaState,
+        barrier: &LogEntry,
+    ) -> Result<(), FencedRestoreError> {
+        self.verify_attachment(log)?;
+        local
+            .verify_sealed_replay_tip(log, barrier, self.attachment.as_ref())
+            .await?;
+        self.verify_activation_attachment(log, barrier.epoch)?;
         Ok(())
     }
 

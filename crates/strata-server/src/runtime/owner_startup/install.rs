@@ -13,20 +13,9 @@ use crate::grpc::ServerContext;
 
 use super::{InstallFence, owner_head};
 
-pub(crate) async fn install_activated_store(
-    ctx: &ServerContext,
-    owner: PartitionOwner,
-    group_depth: Option<usize>,
-    archive: Option<&BootstrapArchive>,
-) -> Result<()> {
-    try_install_activated_store(ctx, owner, group_depth, archive)
-        .await
-        .map_err(|(error, _)| error)
-}
-
 type InstallResult = Result<(), (anyhow::Error, Option<Box<PartitionOwner>>)>;
 
-pub(super) async fn try_install_activated_store(
+pub(crate) async fn try_install_activated_store(
     ctx: &ServerContext,
     mut owner: PartitionOwner,
     group_depth: Option<usize>,
