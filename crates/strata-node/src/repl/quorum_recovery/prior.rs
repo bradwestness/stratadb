@@ -40,7 +40,7 @@ pub(crate) async fn local_reclaimed_quorum_witness<E: Env>(
         return Ok(false);
     };
     local
-        .confirms_reclaimed_owner_barrier(log, head.generation, LogPoint { position, epoch })
+        .recover_reclaimed_owner_witness(log, env.clock(), head, LogPoint { position, epoch })
         .await
 }
 

@@ -280,6 +280,16 @@ impl ReclaimedCheckpoint {
 }
 
 impl ReplicaInner {
+    pub(super) fn reclaimed_checkpoint_digest(
+        &self,
+        head: &PartitionHead,
+        point: LogPoint,
+    ) -> Result<Option<[u8; 32]>, ReplError> {
+        Ok(self
+            .checkpoint_at(head, point)?
+            .map(|checkpoint| checkpoint.digest))
+    }
+
     fn pending_cut_at(&self, observed: &LogReplayAnchor) -> Option<&PendingCut> {
         let bytes = observed.base.context.as_ref()?;
         self.pending_reclaimed_cuts.cuts.get(bytes).filter(|proof| {

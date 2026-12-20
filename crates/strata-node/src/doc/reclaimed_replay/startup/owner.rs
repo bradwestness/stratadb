@@ -86,9 +86,8 @@ impl ReclaimedJournalStartup {
         };
         let staged_barrier = self.verified_staged_barrier;
         let (head, token) = self.install(env, replica).await?;
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let intact = replica
-            .record_reclaimed_owner_startup(log, anchor, &head, barrier, staged_barrier)
+            .record_reclaimed_owner_startup(env, anchor, &head, barrier, staged_barrier)
             .await?;
         if head.activated && !intact {
             return Err(ReplError::InvalidRequest(format!(

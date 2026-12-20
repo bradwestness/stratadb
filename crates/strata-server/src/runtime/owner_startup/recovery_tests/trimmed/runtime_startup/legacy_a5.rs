@@ -7,6 +7,9 @@ use strata_substrate::{ByteRange, ChildObjectPage, Clock, Object, ObjectMeta, Re
 use super::protected::protected_config;
 use super::*;
 
+#[path = "legacy_a5/reclaimed_shrink.rs"]
+mod reclaimed_shrink;
+
 #[tokio::test]
 async fn legacy_a5_owner_restarts_with_an_acknowledged_expiration_after_the_fold() {
     assert_legacy_restart_after_reclaim(false).await;
@@ -355,23 +358,7 @@ async fn legacy_a5_pending_shrink_can_reuse_identical_published_coverage() {
     let prefix = ObjectPath::parse("partitions/p0/degraded").unwrap();
     let published = source.list(Some(&prefix), None).await.unwrap();
     assert_ne!(published, []);
-    let (head, token) = load_head(source, PARTITION).await.unwrap();
-    let with_learner = head.next_add_learner(PEER, head.write_nonce + 1).unwrap();
-    assert!(matches!(
-        cas_update_head(source, &token, &with_learner)
-            .await
-            .unwrap(),
-        HeadCasOutcome::Committed { .. }
-    ));
-    let (head, token) = load_head(source, PARTITION).await.unwrap();
-    let regrowing = head
-        .next_promote_regrow(PEER, head.write_nonce + 1)
-        .unwrap();
-    assert!(matches!(
-        cas_update_head(source, &token, &regrowing).await.unwrap(),
-        HeadCasOutcome::Committed { .. }
-    ));
-    let _ = activate(&fixture.env).await;
+    regrow_fixture(&fixture).await;
     let pending = stage_interrupted_shrink(&fixture).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -458,6 +445,27 @@ async fn stage_interrupted_shrink(fixture: &Fixture) -> PartitionHead {
     .unwrap();
     store.put(&path, body, PutMode::Create).await.unwrap();
     pending
+}
+
+async fn regrow_fixture(fixture: &Fixture) {
+    let source = fixture.env.primary_store();
+    let (head, token) = load_head(source, PARTITION).await.unwrap();
+    let with_learner = head.next_add_learner(PEER, head.write_nonce + 1).unwrap();
+    assert!(matches!(
+        cas_update_head(source, &token, &with_learner)
+            .await
+            .unwrap(),
+        HeadCasOutcome::Committed { .. }
+    ));
+    let (head, token) = load_head(source, PARTITION).await.unwrap();
+    let regrowing = head
+        .next_promote_regrow(PEER, head.write_nonce + 1)
+        .unwrap();
+    assert!(matches!(
+        cas_update_head(source, &token, &regrowing).await.unwrap(),
+        HeadCasOutcome::Committed { .. }
+    ));
+    let _ = activate(&fixture.env).await;
 }
 
 async fn degraded_fixture() -> Fixture {
