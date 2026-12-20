@@ -1,9 +1,15 @@
 //! Local snapshots for maintaining a replica's applied document view.
 
-use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase};
+#[cfg(test)]
+mod tests;
 
-use super::{ReplicaState, resync_from_log_inner, sync_meta_inner};
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, LogReplayBase,
+};
+
+use super::{ReplicaInner, ReplicaState, resync_from_log_inner, sync_meta_inner};
 use crate::repl::ReplError;
+use crate::repl::replica_log::resync_from_log_with_anchor_error;
 use crate::repl::rpc::{MAX_ENTRIES_PER_RPC, MAX_RPC_ENTRIES_WIRE_BYTES};
 
 pub(crate) struct DocumentBoundary {
@@ -57,10 +63,7 @@ impl ReplicaState {
     ) -> Result<Option<LogEntry>, ReplError> {
         let mut guard = self.inner.lock().await;
         let resync = resync_from_log_inner(log, &mut guard).await;
-        let promised_epoch = sync_meta_inner(log, &mut guard).await?;
-        if promised_epoch > owner_epoch {
-            return Err(ReplError::Fenced { promised_epoch });
-        }
+        confirm_document_owner(log, &mut guard, owner_epoch).await?;
         resync?;
         if point.position > guard.commit_index {
             return Ok(None);
@@ -70,6 +73,46 @@ impl ReplicaState {
             .get(&point.position)
             .filter(|entry| entry.epoch == point.epoch)
             .cloned())
+    }
+
+    pub(crate) async fn committed_entry_for_cut(
+        &self,
+        log: &impl LogDevice,
+        owner_epoch: Epoch,
+        cut: LogPoint,
+        position: LogPosition,
+    ) -> Result<Option<(DocumentBoundary, LogEntry)>, ReplError> {
+        let mut guard = self.inner.lock().await;
+        let resync = resync_from_log_with_anchor_error(log, &mut guard, |anchor, error| {
+            resync_error(log, anchor, error)
+        })
+        .await;
+        confirm_document_owner(log, &mut guard, owner_epoch).await?;
+        resync?;
+        if guard.promised_epoch() < owner_epoch {
+            return Err(ReplError::EpochNotActivated { epoch: owner_epoch });
+        }
+        with_document_cut_anchor(log, &mut guard, owner_epoch, |state| {
+            select_cut_entry(state, cut, position)
+        })
+        .await
+    }
+
+    /// Rechecks the attachment after replaying a candidate in bounded pages.
+    pub(crate) async fn confirm_cut_replay(
+        &self,
+        log: &impl LogDevice,
+        owner_epoch: Epoch,
+        boundary: &DocumentBoundary,
+    ) -> Result<(), ReplError> {
+        let mut guard = self.inner.lock().await;
+        with_document_cut_anchor(log, &mut guard, owner_epoch, |state| {
+            if state.replay_base != boundary.base || state.reset_count != boundary.reset_count {
+                return Err(ReplError::ReplayAnchorChanged);
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn committed_document_page(
@@ -118,16 +161,92 @@ impl ReplicaState {
                 {
                     return Err(ReplError::ReplayAnchorChanged);
                 }
-                Ok(DocumentBoundary {
-                    base: guard.replay_base.clone(),
-                    committed: if guard.needs_resync() {
-                        LogPosition(0)
-                    } else {
-                        guard.commit_index
-                    },
-                    reset_count: guard.reset_count,
-                })
+                Ok(document_boundary(&guard))
             })?
             .ok_or(ReplError::ReplayAnchorChanged)?
     }
+}
+
+fn document_boundary(state: &ReplicaInner) -> DocumentBoundary {
+    DocumentBoundary {
+        base: state.replay_base.clone(),
+        committed: if state.needs_resync() {
+            LogPosition(0)
+        } else {
+            state.commit_index
+        },
+        reset_count: state.reset_count,
+    }
+}
+
+fn resync_error(
+    log: &impl LogDevice,
+    observed: Option<&LogReplayAnchor>,
+    error: ReplError,
+) -> ReplError {
+    // Compare against the anchor used by this attempt. A failed reload can
+    // leave the replica cache on an older, already superseded base.
+    if matches!(
+        log.with_replay_anchor(|anchor| anchor.as_ref() == observed),
+        Ok(None | Some(false))
+    ) {
+        return ReplError::ReplayAnchorChanged;
+    }
+    error
+}
+
+async fn with_document_cut_anchor<T>(
+    log: &impl LogDevice,
+    state: &mut ReplicaInner,
+    owner_epoch: Epoch,
+    inspect: impl FnOnce(&ReplicaInner) -> Result<T, ReplError>,
+) -> Result<T, ReplError> {
+    // Journal trim and promise publication can run independently of the replica mutex.
+    let mut selected = None;
+    let checked = log.with_promised_replay_anchor(owner_epoch, |anchor| {
+        if matches_cut_anchor(state, anchor.as_ref()) {
+            selected = Some(inspect(state));
+        }
+        true
+    })?;
+    // An in-flight trim can hide a successor promise from the combined guard.
+    if checked != Some(true) {
+        confirm_document_owner(log, state, owner_epoch).await?;
+    }
+    selected.ok_or(ReplError::ReplayAnchorChanged)?
+}
+
+async fn confirm_document_owner(
+    log: &impl LogDevice,
+    state: &mut ReplicaInner,
+    owner_epoch: Epoch,
+) -> Result<(), ReplError> {
+    let promised_epoch = sync_meta_inner(log, state).await?;
+    if promised_epoch > owner_epoch {
+        return Err(ReplError::Fenced { promised_epoch });
+    }
+    Ok(())
+}
+
+fn matches_cut_anchor(state: &ReplicaInner, anchor: Option<&LogReplayAnchor>) -> bool {
+    state.replay_incarnation.as_ref() == anchor.map(|anchor| &anchor.incarnation)
+        && anchor.is_none_or(|anchor| state.matches_replay_anchor(anchor))
+}
+
+fn select_cut_entry(
+    state: &ReplicaInner,
+    cut: LogPoint,
+    position: LogPosition,
+) -> Result<Option<(DocumentBoundary, LogEntry)>, ReplError> {
+    if state.replay_point().position >= cut.position || position > state.commit_index {
+        return Ok(None);
+    }
+    if state.point_at(cut.position) != Some(cut) {
+        return Err(ReplError::ReplayAnchorChanged);
+    }
+    let entry = state
+        .entries
+        .get(&position)
+        .ok_or(ReplError::ReplayAnchorChanged)?;
+    Ok(Some((document_boundary(state), entry.clone())))
 }

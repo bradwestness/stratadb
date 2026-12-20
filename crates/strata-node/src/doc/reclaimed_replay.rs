@@ -1,5 +1,6 @@
 //! Verifies document metadata that remains after a committed journal cut.
 
+mod fold_cut;
 mod format;
 mod sealed_prefix;
 mod startup;
@@ -82,6 +83,12 @@ pub struct DocumentReplayContext {
 }
 
 impl DocumentReplayContext {
+    /// The retained document entry that proves expiry for retry responses through this cut.
+    #[must_use]
+    pub const fn expiration_point(&self) -> LogPoint {
+        self.expiration_entry
+    }
+
     /// Describes a verified cut and its retained expiration proof point.
     /// Callers verify that the removed records are committed, folded, and archived before trimming.
     /// Keep the published exact-cut manifest object while any confirmed cut references it.
@@ -328,14 +335,23 @@ impl DocumentReplayContext {
         if entry.position != point.position || entry.epoch != point.epoch {
             return Err(ReclaimedReplayError::ExpiryProof(point).into());
         }
-        let payload = LogRecord::data_payload(&entry.payload)?
-            .ok_or(ReclaimedReplayError::ExpiryProof(point))?;
-        let (timestamp, _) = DocLogRecord::decode_covered(payload)?;
-        if self.committed_hlc_us >= idempotency_cutoff(timestamp) {
+        let timestamp =
+            expiration_timestamp(entry)?.ok_or(ReclaimedReplayError::ExpiryProof(point))?;
+        if !self.proves_expiration(timestamp) {
             return Err(ReclaimedReplayError::ExpiryProof(point).into());
         }
         Ok(())
     }
+
+    fn proves_expiration(&self, timestamp: i64) -> bool {
+        self.committed_hlc_us < idempotency_cutoff(timestamp)
+    }
+}
+
+fn expiration_timestamp(entry: &LogEntry) -> Result<Option<i64>, DocError> {
+    LogRecord::data_payload(&entry.payload)?
+        .map(|payload| DocLogRecord::decode_covered(payload).map(|(timestamp, _)| timestamp))
+        .transpose()
 }
 
 #[cfg(test)]

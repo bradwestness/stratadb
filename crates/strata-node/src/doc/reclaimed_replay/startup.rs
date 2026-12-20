@@ -371,7 +371,7 @@ async fn with_metadata_deadline<E: Env, T>(
     }
 }
 
-async fn read_startup_manifest<E: Env>(
+pub(super) async fn read_startup_manifest<E: Env>(
     manifests: &ManifestStore<'_, E>,
     expected_epoch: Epoch,
 ) -> Result<Option<ManifestSnapshot>, DocError> {
@@ -395,7 +395,7 @@ async fn read_startup_manifest<E: Env>(
     Ok(Some(ManifestSnapshot { current, manifest }))
 }
 
-async fn retry_startup_metadata<E, T, Read>(
+pub(super) async fn retry_startup_metadata<E, T, Read>(
     env: &E,
     mut read: impl FnMut() -> Read,
     observed_head: Option<(&PartitionHead, &VersionToken)>,
