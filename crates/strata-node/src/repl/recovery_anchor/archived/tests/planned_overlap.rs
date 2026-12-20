@@ -14,6 +14,7 @@ use super::*;
 
 mod activation;
 pub(super) mod attachment;
+mod legacy_uploads;
 
 #[tokio::test]
 async fn planned_restore_matches_reclaimed_overlaps_on_both_passes() {
@@ -380,11 +381,20 @@ async fn claim(fixture: &Fixture, next_seq: u64) {
 }
 
 async fn publish_claim(fixture: &Fixture, next_seq: u64, pinned: Option<&SealedRecoveryAnchor>) {
+    publish_claim_for(fixture, next_seq, pinned, 10).await;
+}
+
+async fn publish_claim_for(
+    fixture: &Fixture,
+    next_seq: u64,
+    pinned: Option<&SealedRecoveryAnchor>,
+    boot: u64,
+) {
     let (head, token) = load_head(&fixture.store, PARTITION).await.unwrap();
     let mut successor = head
         .next_takeover_with_node_epoch(
             "node-b",
-            10,
+            boot,
             head.write_nonce + 1,
             Some(ArchiveFenceRef {
                 survivor_node: NODE.to_owned(),

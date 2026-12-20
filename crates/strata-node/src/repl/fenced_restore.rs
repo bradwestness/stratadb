@@ -17,7 +17,6 @@ use crate::coord::storm_guard::{is_coord_outage, is_store_outage};
 use crate::coord::{CoordError, OwnerHistoryEntry, PartitionHead, PartitionState, RetentionClass};
 
 use super::quorum_recovery::epoch_barrier_entry;
-use super::replica_replay::confirmed_anchor;
 use super::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 
 mod degraded_coverage;
@@ -34,7 +33,7 @@ pub(crate) use replay_budget::{
 };
 
 use degraded_coverage::{UploadCheck, verify_replay_uploads};
-use replay_budget::ReplayBudget;
+use replay_budget::{CanonicalReadBudget, ReplayBudget};
 use replica_readiness::verify_claim_anchor;
 use writer::RestoreWriter;
 
@@ -102,6 +101,8 @@ pub enum FencedRestoreError {
     },
     #[error("sealed replay does not cover the degraded upload through {0:?}")]
     DegradedCoverage(LogPoint),
+    #[error("legacy A5 recovery requires upload coverage through reclaimed position {0:?}")]
+    IncompleteLegacyCoverage(LogPosition),
     #[error("sealed replay does not reach the takeover's recorded A5 watermark {0:?}")]
     ArchiveFenceCoverage(LogPosition),
     #[error("the previous activation has no durable A5 acknowledgement watermark")]
@@ -121,7 +122,7 @@ pub enum FencedRestoreError {
     #[error("archive replay changed during journal restore")]
     ReplayChanged,
     #[error(
-        "archive restore suffix exceeds the in-memory budget of {max_entries} entries or \
+        "archive restore exceeds the in-memory budget of {max_entries} entries or \
          {max_estimated_bytes} estimated bytes"
     )]
     ReplayBudgetExceeded {
@@ -182,7 +183,7 @@ pub async fn restore_fenced_journal<'a, S: ObjectStore, L: LogDevice>(
     anchor: LogPoint,
 ) -> Result<FencedRestoreOutcome, FencedRestoreError> {
     local.resync(log).await?;
-    let prefix = preflight_restore(snapshot, sources, local, log, anchor, false, None).await?;
+    let (prefix, _) = preflight_restore(snapshot, sources, local, log, anchor, false, None).await?;
     let head = snapshot.head();
     prefix
         .fence_checkpoint(log, local, snapshot, head.epoch, None)
@@ -194,8 +195,7 @@ pub(super) struct VerifiedPrefix {
     anchor: LogPoint,
     through: LogPoint,
     entries: Vec<LogEntry>,
-    // Checkpoint work can only spend slots left after reserving both replay passes.
-    checkpoint_slots: Mutex<Option<u64>>,
+    canonical_reads: Mutex<CanonicalReadBudget>,
     second_pass_slots: u64,
     attachment: Option<LogReplayAnchor>,
 }
@@ -208,7 +208,7 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
     log: &impl LogDevice,
     anchor: LogPoint,
     previous: &OwnerHistoryEntry,
-) -> Result<VerifiedPrefix, FencedRestoreError> {
+) -> Result<(VerifiedPrefix, LogPosition), FencedRestoreError> {
     let head = snapshot.head();
     let activation = final_activation(head, sources.last(), previous)?;
     verify_claim_anchor(local, anchor).await?;
@@ -216,16 +216,18 @@ pub(super) async fn verify_claim_coverage<'a, S: ObjectStore>(
     verify_restore_boundary(head, previous, activation, prefix.through)?;
     let target = strata_substrate::Epoch(head.epoch.0.saturating_add(1));
     prefix.verify_claim_replica(log, local, target).await?;
-    verify_replay_uploads(
+    let uploaded = verify_replay_uploads(
         snapshot,
         activation.epoch,
         &prefix,
         local,
+        log,
         UploadCheck::BeforeClaim,
     )
     .await?;
     snapshot.verify_current().await?;
-    Ok(prefix)
+    prefix.verify_attachment(log)?;
+    Ok((prefix, uploaded))
 }
 
 impl VerifiedPrefix {
@@ -249,7 +251,7 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     anchor: LogPoint,
     activating: bool,
     verified_prefix: Option<Arc<VerifiedPrefix>>,
-) -> Result<Arc<VerifiedPrefix>, FencedRestoreError> {
+) -> Result<(Arc<VerifiedPrefix>, LogPosition), FencedRestoreError> {
     let head = snapshot.head();
     validate_takeover(head, local, sources.is_empty())?;
     snapshot.verify_current().await?;
@@ -271,9 +273,11 @@ pub(super) async fn preflight_restore<'a, S: ObjectStore>(
     } else {
         UploadCheck::Restore
     };
-    verify_replay_uploads(snapshot, activation.epoch, &prefix, local, check).await?;
+    let uploaded =
+        verify_replay_uploads(snapshot, activation.epoch, &prefix, local, log, check).await?;
     snapshot.verify_current().await?;
-    Ok(prefix)
+    prefix.verify_attachment(log)?;
+    Ok((prefix, uploaded))
 }
 
 async fn verify_staged_activation(
@@ -330,9 +334,7 @@ pub(super) async fn write_restore<'a, S: ObjectStore, L: LogDevice>(
     snapshot.verify_current().await?;
     let barrier = writer.stage_barrier().await?.position;
     snapshot.verify_current().await?;
-    if prefix.attachment.is_some() && confirmed_anchor(log)? != prefix.attachment {
-        return Err(ReplError::ReplayAnchorChanged.into());
-    }
+    prefix.verify_attachment(log)?;
     Ok(FencedRestoreOutcome {
         archived_through: through,
         barrier,
@@ -404,7 +406,7 @@ async fn verify_prefix<'a, S: ObjectStore>(
         anchor,
         through: anchor,
         entries: Vec::new(),
-        checkpoint_slots: None.into(),
+        canonical_reads: CanonicalReadBudget::new(None).into(),
         second_pass_slots: 0,
         attachment: None,
     };

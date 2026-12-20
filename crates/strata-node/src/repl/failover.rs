@@ -19,7 +19,8 @@ use crate::coord::{
 use super::degraded::{DegradedHistory, parse_degraded_segment_path};
 use super::error::ReplError;
 use super::fenced_restore::{
-    FencedRecoverySource, FencedRestoreError, VerifiedPrefix, verify_claim_coverage,
+    FencedRecoverySource, FencedRestoreError, VerifiedPrefix, uses_planned_sources,
+    verify_claim_coverage,
 };
 use super::owner::PartitionOwner;
 use super::recovery_anchor;
@@ -133,8 +134,8 @@ pub async fn takeover_and_activate<E: Env>(
                 .await
                 .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))
         },
-        async |_, (), _| Ok(()),
-        async |_, _| Ok(()),
+        async |_, &(), _| Ok(()),
+        async |_, _, _| Ok(()),
     )
     .await?;
     finish_failover(outcome, self_node_id, local_replica, async |owner| {
@@ -268,30 +269,51 @@ pub async fn takeover_and_activate_from_archive<E: Env>(
         },
         async |head, _, guard| {
             recovery.local_replica.sync_promised_epoch(log).await?;
-            let anchor = recovery_anchor::capture(
-                log,
-                &recovery.local_replica,
-                recovery.snapshot,
-                recovery.anchor,
-            )
-            .await
-            .inspect_err(|err| {
-                if err.is_store_outage() {
-                    guard.record_store_failure(env.clock().now());
-                }
-            })?;
+            let base = recovery.local_replica.replay_base().await;
+            let reclaimed = base.position.0 != 0 && uses_planned_sources(recovery.sources);
+            let anchor = if reclaimed {
+                None
+            } else {
+                recovery_anchor::capture(
+                    log,
+                    &recovery.local_replica,
+                    recovery.snapshot,
+                    recovery.anchor,
+                )
+                .await
+                .inspect_err(|err| record_restore_outage(err, guard, env.clock()))?
+            };
             let (fence, prefix) = preflight_sealed_claim(env, head, &recovery, guard).await?;
+            let anchor = if reclaimed {
+                Some(
+                    prefix
+                        .capture_reclaimed_checkpoint(
+                            log,
+                            &recovery.local_replica,
+                            recovery.snapshot,
+                            base,
+                        )
+                        .await
+                        .inspect_err(|err| record_restore_outage(err, guard, env.clock()))?,
+                )
+            } else {
+                anchor
+            };
             let readiness = ClaimReadiness::new(Arc::clone(&prefix), anchor.clone());
             verified_prefix = Some(prefix);
             checkpoint = anchor;
             Ok::<_, FencedRestoreError>(readiness.with_fence(fence))
         },
-        async |head, readiness: ClaimReadiness, _| {
+        async |head, readiness: &ClaimReadiness, _| {
             readiness
                 .fence(log, &recovery.local_replica, recovery.snapshot, head.epoch)
                 .await
         },
-        async |_, _| Ok(()),
+        async |_, readiness, _| {
+            readiness
+                .map_or(Ok(()), |readiness| readiness.verify_attachment(log))
+                .map_err(Into::into)
+        },
     )
     .await?;
     let local_replica = Arc::clone(&recovery.local_replica);
@@ -324,7 +346,7 @@ impl ClaimReadiness {
     }
 
     pub(super) async fn fence(
-        self,
+        &self,
         log: &impl strata_substrate::LogDevice,
         local: &ReplicaState,
         snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
@@ -333,6 +355,13 @@ impl ClaimReadiness {
         self.prefix
             .fence_claim_checkpoint(log, local, snapshot, target, self.checkpoint.as_ref())
             .await
+    }
+
+    pub(super) fn verify_attachment(
+        &self,
+        log: &impl strata_substrate::LogDevice,
+    ) -> Result<(), ReplError> {
+        self.prefix.verify_attachment(log)
     }
 }
 
@@ -367,7 +396,7 @@ pub(super) async fn preflight_sealed_claim<E: Env>(
     let (fence, previous) = sealed_claim_fence(env.primary_store(), head)
         .await
         .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))?;
-    let prefix = verify_claim_coverage(
+    let (prefix, uploaded) = verify_claim_coverage(
         recovery.snapshot,
         recovery.sources,
         &recovery.local_replica,
@@ -376,12 +405,17 @@ pub(super) async fn preflight_sealed_claim<E: Env>(
         &previous,
     )
     .await
-    .inspect_err(|err| {
-        if err.is_store_outage() {
-            guard.record_store_failure(env.clock().now());
-        }
-    })?;
+    .inspect_err(|err| record_restore_outage(err, guard, env.clock()))?;
+    if head.shared_a5_since_epoch.is_none() {
+        prefix.require_legacy_coverage(uploaded)?;
+    }
     Ok((fence, Arc::new(prefix)))
+}
+
+fn record_restore_outage(err: &FencedRestoreError, guard: &mut StormGuard, clock: &impl Clock) {
+    if err.is_store_outage() {
+        guard.record_store_failure(clock.now());
+    }
 }
 
 fn validate_partition(partition_id: &str, local_replica: &ReplicaState) -> Result<(), ReplError> {

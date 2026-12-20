@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 use std::num::NonZeroUsize;
 
-use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectPath, ObjectStore};
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectPath, ObjectStore,
+};
 
 use crate::archive::TakeoverSnapshot;
 use crate::repl::degraded::{
@@ -11,6 +13,7 @@ use crate::repl::degraded::{
 };
 use crate::repl::{DegradedSegment, MAX_REPL_RPC_BYTES, ReplError, ReplicaState, decode_rpc};
 
+use super::reclaimed_overlap::{HistoricalOverlap, ReplayOverlap};
 use super::{FencedRestoreError, VerifiedPrefix};
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -43,12 +46,120 @@ impl UploadCheck<'_> {
 /// Use ordinary recovery's history bounds for retired uploads. A successor
 /// barrier can commit records beyond the uploading owner's own watermark.
 /// During activation, also verify earlier uploads from this claim against its proposed barrier.
+/// Returns the reclaimed upload floor when prior uploads back every removed entry.
 pub(super) async fn verify_replay_uploads<S: ObjectStore>(
     snapshot: &TakeoverSnapshot<'_, S>,
     activation_epoch: Epoch,
     prefix: &VerifiedPrefix,
     local: &ReplicaState,
+    log: &impl LogDevice,
     check: UploadCheck<'_>,
+) -> Result<LogPosition, FencedRestoreError> {
+    if prefix.attachment.is_some() {
+        return Box::pin(verify_reclaimed_uploads(
+            snapshot,
+            activation_epoch,
+            prefix,
+            local,
+            log,
+            check,
+        ))
+        .await;
+    }
+    scan_upload_coverage(
+        snapshot,
+        activation_epoch,
+        prefix,
+        local,
+        check,
+        async |entry| verify_prefix_entry(prefix, local, entry).await,
+    )
+    .await?;
+    Ok(LogPosition(0))
+}
+
+async fn verify_reclaimed_uploads<S: ObjectStore>(
+    snapshot: &TakeoverSnapshot<'_, S>,
+    activation_epoch: Epoch,
+    prefix: &VerifiedPrefix,
+    local: &ReplicaState,
+    log: &impl LogDevice,
+    check: UploadCheck<'_>,
+) -> Result<LogPosition, FencedRestoreError> {
+    let expected = prefix
+        .attachment
+        .as_ref()
+        .ok_or(FencedRestoreError::InvalidTakeover)?;
+    let mut overlap = ReplayOverlap::new(snapshot, local, log).await?;
+    overlap.require_attachment(expected)?;
+    let before_claim = matches!(check, UploadCheck::BeforeClaim);
+    let mut budget = prefix.canonical_reads.lock().await;
+    let allowance = budget
+        .legacy_allowance(before_claim)
+        .ok_or(FencedRestoreError::InvalidTakeover)?;
+    let mut remaining = allowance;
+    let result: Result<_, FencedRestoreError> = async {
+        let mut historical = HistoricalOverlap::default();
+        scan_upload_coverage(
+            snapshot,
+            activation_epoch,
+            prefix,
+            local,
+            check,
+            async |entry| {
+                if entry.position <= expected.base.point.position {
+                    return historical.record(entry);
+                }
+                verify_prefix_entry(prefix, local, entry).await
+            },
+        )
+        .await?;
+        let cut = expected.base.point.position;
+        let uploaded = if historical.covers_cut(cut) {
+            cut
+        } else {
+            LogPosition(0)
+        };
+        let mismatch = historical.compare(&mut overlap, &mut remaining).await?;
+        // An unequal archived entry is provisional until the complete cut
+        // and the live attachment have been verified.
+        if overlap.finish(&mut remaining).await?.as_ref() != Some(expected) {
+            return Err(ReplError::ReplayAnchorChanged.into());
+        }
+        Ok((mismatch, uploaded))
+    }
+    .await;
+    budget.charge_legacy(before_claim, allowance - remaining);
+    snapshot.verify_current().await?;
+    prefix.verify_attachment(log)?;
+    let (mismatch, uploaded) = result?;
+    match mismatch {
+        Some(point) => Err(FencedRestoreError::DegradedCoverage(point)),
+        None => Ok(uploaded),
+    }
+}
+
+async fn verify_prefix_entry(
+    prefix: &VerifiedPrefix,
+    local: &ReplicaState,
+    entry: &LogEntry,
+) -> Result<(), FencedRestoreError> {
+    if prefix.matches_entry(entry, local).await {
+        return Ok(());
+    }
+    Err(FencedRestoreError::DegradedCoverage(LogPoint {
+        position: entry.position,
+        epoch: entry.epoch,
+    }))
+}
+
+async fn scan_upload_coverage<S: ObjectStore>(
+    snapshot: &TakeoverSnapshot<'_, S>,
+    activation_epoch: Epoch,
+    prefix: &VerifiedPrefix,
+    local: &ReplicaState,
+    check: UploadCheck<'_>,
+    mut verify_entry: impl AsyncFnMut(&LogEntry) -> Result<(), FencedRestoreError>,
 ) -> Result<(), FencedRestoreError> {
     let mut history = DegradedHistory::default();
     visit_uploads(snapshot, async |upload| {
@@ -95,12 +206,7 @@ pub(super) async fn verify_replay_uploads<S: ObjectStore>(
                 .iter()
                 .take_while(|entry| entry.position <= through)
             {
-                if !prefix.matches_entry(entry, local).await {
-                    return Err(FencedRestoreError::DegradedCoverage(LogPoint {
-                        position: entry.position,
-                        epoch: entry.epoch,
-                    }));
-                }
+                verify_entry(entry).await?;
             }
         }
         Ok(())

@@ -10,6 +10,7 @@ use crate::archive::{
 use crate::repl::{ReplicaState, estimated_entry_wire_bytes};
 
 use super::reclaimed_overlap::ReplayOverlap;
+use super::replay_budget::CanonicalReadBudget;
 use super::{
     FencedRecoverySource, FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
     ReplayBudget, VerifiedPrefix,
@@ -51,7 +52,7 @@ pub(super) async fn verify_prefix<'a, S: ObjectStore>(
     )
     .await?;
     let second_pass_slots = canonical_slots - remaining_slots;
-    let checkpoint_slots =
+    let remaining_slots =
         remaining_slots
             .checked_sub(second_pass_slots)
             .ok_or(FencedReplayError::Replay(ReplayError::Archive(
@@ -79,7 +80,7 @@ pub(super) async fn verify_prefix<'a, S: ObjectStore>(
         anchor,
         through,
         entries,
-        checkpoint_slots: Some(checkpoint_slots).into(),
+        canonical_reads: CanonicalReadBudget::new(Some(remaining_slots)).into(),
         second_pass_slots,
         attachment,
     })

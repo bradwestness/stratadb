@@ -131,7 +131,7 @@ impl PartitionOwner {
             }
             checkpoint => checkpoint,
         };
-        let prefix = preflight_restore(
+        let (prefix, uploaded) = preflight_restore(
             &snapshot,
             recovery.sources,
             &self.local_replica,
@@ -141,6 +141,9 @@ impl PartitionOwner {
             verified_prefix,
         )
         .await?;
+        if !self.head.uses_shared_a5() {
+            prefix.require_legacy_coverage(uploaded)?;
+        }
         self.verify_sealed_admission(env).await?;
         prefix
             .fence_checkpoint(
@@ -154,6 +157,8 @@ impl PartitionOwner {
         let snapshot = self
             .pin_restore_checkpoint(env, log, snapshot, &prefix, reclaimed_base, checkpoint)
             .await?;
+        // Earlier uploads already back the reclaimed bytes that activation cannot re-upload.
+        self.degraded_uploaded_pos = self.degraded_uploaded_pos.max(uploaded);
         Ok((snapshot, prefix))
     }
 

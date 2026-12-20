@@ -327,7 +327,7 @@ async fn encoding_errors_leave_other_requests_in_the_group_intact() {
     let setup = [&left, &right].map(|attachment| {
         [
             enqueue(&queue, attachment, Operation::Attach),
-            enqueue(&queue, attachment, Operation::SaveMeta(metadata(4))),
+            enqueue(&queue, attachment, Operation::SaveMeta(metadata(4), None)),
         ]
     });
 
