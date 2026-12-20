@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use strata_node::coord::{PartitionHead, head_path, liveness_path};
+use strata_node::coord::{A5ArchiveMode, PartitionHead, head_path, liveness_path};
 use strata_substrate::{
     ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Env, Object, ObjectMeta,
     ObjectPath, ObjectStore, PutMode, Redundancy, SharedPrimaryStore, StoreError, Stored,
@@ -16,6 +16,8 @@ use strata_substrate::{
 };
 
 mod filesystem;
+
+use super::ReclaimMode;
 
 #[derive(Default)]
 pub(in crate::runtime) struct CutEvidence(BTreeMap<ObjectPath, Option<VersionToken>>);
@@ -104,6 +106,20 @@ pub(in crate::runtime) struct ProofEnv<E: SharedPrimaryStore> {
 }
 
 impl<E: SharedPrimaryStore> ProofEnv<E> {
+    pub(super) fn for_reclamation(
+        env: Arc<E>,
+        head: &PartitionHead,
+        mode: &ReclaimMode,
+    ) -> Result<Option<Self>, StoreError> {
+        if head.degraded && head.a5_archive_mode() == A5ArchiveMode::Legacy {
+            return Ok(None);
+        }
+        match mode {
+            ReclaimMode::Filesystem(_) => Ok(Some(Self::new(env))),
+            ReclaimMode::Pinned => Self::for_cloud(env, head).map(Some),
+        }
+    }
+
     pub(in crate::runtime) fn new(env: Arc<E>) -> Self {
         Self {
             store: Arc::new(ProofStore {

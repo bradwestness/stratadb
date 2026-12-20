@@ -1,5 +1,7 @@
-use strata_node::doc::FoldError;
+use strata_node::doc::{DocError, FoldError};
 use strata_node::repl::FencedRestoreError;
+use strata_node::sst::SstStoreError;
+use strata_node::sst::manifest::ManifestError;
 
 use crate::env::ConfiguredLogDevice;
 use crate::runtime::journal_reclaim::{ReclaimMode, reclaim_current_owner};
@@ -7,28 +9,16 @@ use crate::runtime::journal_reclaim::{ReclaimMode, reclaim_current_owner};
 use super::super::protected::publish_sealed_entries;
 use super::*;
 
+#[cfg(any(feature = "s3-compatible", feature = "all-clouds"))]
+#[path = "quorum_reclaim/cloud.rs"]
+mod cloud;
+
 #[tokio::test]
 async fn filesystem_quorum_reclaims_a_prior_epoch_then_restarts_and_shrinks() {
-    let fixture = Fixture::new(Duration::from_secs(301), true).await;
-    shrink_fixture(&fixture).await;
-    let mut archive_head = load_head(fixture.env.primary_store(), PARTITION)
-        .await
-        .unwrap()
-        .0;
-    let entries = fixture.env.log.read(LogPosition(1), 2).await.unwrap();
-    archive_head.epoch = fixture.cut.epoch;
-    archive_head.owner_node_epoch = archive_head.owner_history[&fixture.cut.epoch.0].node_epoch;
-    publish_sealed_entries(&fixture.env, &archive_head, &entries).await;
-    regrow_fixture(&fixture).await;
-
     let dir = tempfile::tempdir().unwrap();
+    let fixture = archived_quorum_fixture(dir.path()).await;
     let store = copy_store(&fixture, dir.path()).await;
     let legacy_uploads = take_legacy_uploads(&store).await;
-    for node_id in [OWNER, PEER] {
-        fixture
-            .write_bound_journal(&journal_path(dir.path(), node_id))
-            .await;
-    }
     let peer = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
     let owner = RunningNode::start(owner_config(dir.path(), &peer))
         .await
@@ -68,6 +58,26 @@ async fn filesystem_quorum_reclaims_a_prior_epoch_then_restarts_and_shrinks() {
     assert_reclaimed_quorum_can_shrink(&restarted, &store, &head).await;
     assert_reads_both_documents(&mut reader, &fixture).await;
     restarted.shutdown().await.unwrap();
+}
+
+async fn archived_quorum_fixture(dir: &Path) -> Fixture {
+    let fixture = Fixture::new(Duration::from_secs(301), true).await;
+    shrink_fixture(&fixture).await;
+    let mut archive_head = load_head(fixture.env.primary_store(), PARTITION)
+        .await
+        .unwrap()
+        .0;
+    let entries = fixture.env.log.read(LogPosition(1), 2).await.unwrap();
+    archive_head.epoch = fixture.cut.epoch;
+    archive_head.owner_node_epoch = archive_head.owner_history[&fixture.cut.epoch.0].node_epoch;
+    publish_sealed_entries(&fixture.env, &archive_head, &entries).await;
+    regrow_fixture(&fixture).await;
+    for node_id in [OWNER, PEER] {
+        fixture
+            .write_bound_journal(&journal_path(dir, node_id))
+            .await;
+    }
+    fixture
 }
 
 async fn take_legacy_uploads(store: &FilesystemObjectStore) -> Vec<(ObjectPath, Bytes)> {
@@ -121,16 +131,27 @@ fn observation_busy(error: &anyhow::Error) -> bool {
             Some(FencedRestoreError::Replica(error)) => Some(error),
             _ => None,
         };
+        let document_store = match source.downcast_ref::<DocError>() {
+            Some(DocError::BaseStore(
+                SstStoreError::Store(error) | SstStoreError::Metadata(ManifestError::Store(error)),
+            )) => Some(error),
+            _ => None,
+        };
         matches!(
             source
                 .downcast_ref::<ReplError>()
                 .or(fold_replica)
                 .or(archive_replica),
             Some(ReplError::ReplayAnchorChanged | ReplError::ReplayAnchorUnavailable)
-        ) || matches!(
-            source.downcast_ref::<StoreError>(),
-            Some(StoreError::Unavailable(_))
-        ) || archive.is_some_and(FencedRestoreError::is_store_outage)
+        ) || source
+            .downcast_ref::<StoreError>()
+            .or(document_store)
+            .is_some_and(|error| match error {
+                StoreError::Unavailable(_) => true,
+                StoreError::Precondition(path) => path.as_str().ends_with("/manifests/current"),
+                _ => false,
+            })
+            || archive.is_some_and(FencedRestoreError::is_store_outage)
     })
 }
 
@@ -153,7 +174,7 @@ async fn wait_for_quorum_reclamation(log: &impl LogDevice, cut: LogPoint) {
 
 async fn assert_reclaimed_quorum_can_shrink(
     owner: &RunningNode,
-    store: &FilesystemObjectStore,
+    store: &impl ObjectStore,
     quorum: &PartitionHead,
 ) {
     let documents = owner.context().owner_store().await.unwrap();

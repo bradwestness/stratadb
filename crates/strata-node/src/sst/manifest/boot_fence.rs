@@ -99,6 +99,22 @@ pub(crate) async fn register_cut_pin(
     register_target(store, &head.owner, &target, MetadataIo::Direct).await
 }
 
+pub(crate) async fn require_cut_pin_admission(
+    store: &impl ObjectStore,
+    node: &str,
+    boot: NonZeroU64,
+) -> Result<(), CoordError> {
+    let paths = Paths::new(node)?;
+    let (registry, mode) = paths.read_registry(store, MetadataIo::Direct).await?;
+    if matches!(mode, PutMode::Create) {
+        // Installing the pin required a durable registry.
+        return Err(StoreError::NotFound(paths.root).into());
+    }
+    registry
+        .admit(store, node, boot.get(), MetadataIo::Direct)
+        .await
+}
+
 async fn register_target(
     store: &impl ObjectStore,
     node: &str,

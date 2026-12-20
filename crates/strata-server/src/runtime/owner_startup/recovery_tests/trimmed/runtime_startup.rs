@@ -344,8 +344,13 @@ fn save_witness_floor(path: &Path, floor: LogPoint) {
 }
 
 async fn copy_store(fixture: &Fixture, dir: &Path) -> FilesystemObjectStore {
-    let source = fixture.env.primary_store();
     let destination = FilesystemObjectStore::open(dir.join("store")).unwrap();
+    copy_store_objects(fixture, &destination).await;
+    destination
+}
+
+async fn copy_store_objects(fixture: &Fixture, destination: &impl ObjectStore) {
+    let source = fixture.env.primary_store();
     for meta in source.list(None, None).await.unwrap() {
         let object = source.get(&meta.path, None).await.unwrap();
         destination
@@ -353,7 +358,6 @@ async fn copy_store(fixture: &Fixture, dir: &Path) -> FilesystemObjectStore {
             .await
             .unwrap();
     }
-    destination
 }
 
 fn journal_path(dir: &Path, node_id: &str) -> std::path::PathBuf {

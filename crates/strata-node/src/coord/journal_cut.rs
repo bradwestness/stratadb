@@ -6,7 +6,9 @@ use strata_substrate::{
     Epoch, LogPoint, LogPosition, ObjectStore, PutMode, StoreError, VersionToken,
 };
 
-use crate::doc::{ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef};
+use crate::doc::{
+    ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef, DocumentReplayContext,
+};
 use crate::sst::manifest::ManifestScope;
 use crate::sst::manifest::boot_fence;
 
@@ -111,7 +113,7 @@ pub async fn pin_archived_journal_cut(
     expected: &VersionToken,
     reference: ArchivedJournalCutRef,
 ) -> Result<HeadCasOutcome, CoordError> {
-    pin_journal_cut(store, partition_id, expected, reference, None).await
+    pin_journal_cut(store, partition_id, expected, reference, CutPinProof::A5).await
 }
 
 pub(crate) async fn pin_verified_staged_journal_cut(
@@ -121,7 +123,38 @@ pub(crate) async fn pin_verified_staged_journal_cut(
     reference: ArchivedJournalCutRef,
     verified: LogPoint,
 ) -> Result<HeadCasOutcome, CoordError> {
-    pin_journal_cut(store, partition_id, expected, reference, Some(verified)).await
+    pin_journal_cut(
+        store,
+        partition_id,
+        expected,
+        reference,
+        CutPinProof::Staged(verified),
+    )
+    .await
+}
+
+pub(crate) async fn pin_verified_quorum_journal_cut(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    expected: &VersionToken,
+    reference: ArchivedJournalCutRef,
+    verified: &DocumentReplayContext,
+) -> Result<HeadCasOutcome, CoordError> {
+    pin_journal_cut(
+        store,
+        partition_id,
+        expected,
+        reference,
+        CutPinProof::Quorum(verified),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum CutPinProof<'a> {
+    A5,
+    Staged(LogPoint),
+    Quorum(&'a DocumentReplayContext),
 }
 
 async fn pin_journal_cut(
@@ -129,7 +162,7 @@ async fn pin_journal_cut(
     partition_id: &str,
     expected: &VersionToken,
     reference: ArchivedJournalCutRef,
-    staged_cut: Option<LogPoint>,
+    proof: CutPinProof<'_>,
 ) -> Result<HeadCasOutcome, CoordError> {
     let record = load_head_record(store, partition_id).await?;
     let token = record.token().clone();
@@ -146,7 +179,7 @@ async fn pin_journal_cut(
         .into());
     }
 
-    let (next, boot) = prepare_cut(&record.head, store, reference, staged_cut).await?;
+    let (next, boot) = prepare_cut(&record.head, store, reference, proof).await?;
     let update = prepare_head_body(store, record, &next).await?;
     update
         .commit(store, async || {
@@ -236,9 +269,9 @@ async fn prepare_cut(
     head: &PartitionHead,
     store: &impl ObjectStore,
     reference: ArchivedJournalCutRef,
-    staged_cut: Option<LogPoint>,
+    proof: CutPinProof<'_>,
 ) -> Result<(PartitionHead, NonZeroU64), CoordError> {
-    let (boundary, watermark) = require_cut_head(head, reference)?;
+    let (boundary, watermark) = require_cut_head(head, reference, proof)?;
     let scope = cut_scope(head)?;
     let cut = ArchivedJournalCut::load(store, &scope, reference)
         .await
@@ -249,21 +282,12 @@ async fn prepare_cut(
         || boot.get() != head.owner_node_epoch
         || epoch != head.epoch
         || cut.previous() != head.archived_journal_cut()
-        || replay.expiration_point().position > watermark
     {
         return Err(CoordError::InvalidTransition(
-            "journal cut does not match the observed owner, preceding cut, or A5 watermark".into(),
+            "journal cut does not match the observed owner or preceding cut".into(),
         ));
     }
-    let cut_point = replay.cut_point();
-    let verified_staged = cut_point.epoch == head.epoch
-        && staged_cut == Some(cut_point)
-        && head.covered_staged_activation_barrier(cut_point).is_some();
-    if !(boundary.permits(cut_point.position) || verified_staged) {
-        return Err(CoordError::InvalidTransition(
-            "journal cut must retain the current A5 activation barrier".into(),
-        ));
-    }
+    verify_cut_replay(head, &replay, boundary, watermark, proof)?;
     cut.verify_previous(store, &scope, &replay)
         .await
         .map_err(CoordError::from)?;
@@ -275,20 +299,58 @@ async fn prepare_cut(
 fn require_cut_head(
     head: &PartitionHead,
     reference: ArchivedJournalCutRef,
-) -> Result<(ArchivedJournalCutBoundary, LogPosition), CoordError> {
+    proof: CutPinProof<'_>,
+) -> Result<(ArchivedJournalCutBoundary, Option<LogPosition>), CoordError> {
     head.require_active_state()?;
     if reference.head_revision().get() != head.revision {
         return Err(CoordError::InvalidTransition(
-            "journal cut must use the exact A5 head".into(),
+            "journal cut must use the exact head revision".into(),
         ));
+    }
+    if matches!(proof, CutPinProof::Quorum(_)) {
+        return head
+            .quorum_journal_cut_barrier()
+            .map(|barrier| (ArchivedJournalCutBoundary::BeforeBarrier(barrier), None))
+            .ok_or_else(|| {
+                CoordError::InvalidTransition(
+                    "journal cut requires an eligible quorum owner".into(),
+                )
+            });
     }
     head.archived_journal_cut_boundary()
         .zip(head.acknowledged_a5_position())
+        .map(|(boundary, watermark)| (boundary, Some(watermark)))
         .ok_or_else(|| {
             CoordError::InvalidTransition(
                 "journal cut requires an eligible activated A5 owner".into(),
             )
         })
+}
+
+fn verify_cut_replay(
+    head: &PartitionHead,
+    replay: &DocumentReplayContext,
+    boundary: ArchivedJournalCutBoundary,
+    watermark: Option<LogPosition>,
+    proof: CutPinProof<'_>,
+) -> Result<(), CoordError> {
+    if matches!(proof, CutPinProof::Quorum(expected) if expected != replay)
+        || watermark.is_some_and(|position| replay.expiration_point().position > position)
+    {
+        return Err(CoordError::InvalidTransition(
+            "journal cut does not match the verified replay context or A5 watermark".into(),
+        ));
+    }
+    let cut = replay.cut_point();
+    let verified_staged = matches!(proof, CutPinProof::Staged(verified) if verified == cut)
+        && cut.epoch == head.epoch
+        && head.covered_staged_activation_barrier(cut).is_some();
+    if boundary.permits(cut.position) || verified_staged {
+        return Ok(());
+    }
+    Err(CoordError::InvalidTransition(
+        "journal cut must retain the current activation barrier".into(),
+    ))
 }
 
 pub(crate) fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {

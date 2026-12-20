@@ -128,17 +128,7 @@ pub(super) async fn reclaim_current_owner(
     run_isolated(move || {
         let head = owner.head();
         let allow_staged_barrier = head.a5_archive_mode() == A5ArchiveMode::Staged;
-        let proof = match (&mode, head.a5_archive_mode()) {
-            (ReclaimMode::Filesystem(_), archive)
-                if !head.degraded || archive != A5ArchiveMode::Legacy =>
-            {
-                Some(ProofEnv::new(Arc::clone(&ctx.env)))
-            }
-            (ReclaimMode::Pinned, A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
-                Some(ProofEnv::for_cloud(Arc::clone(&ctx.env), owner.head())?)
-            }
-            _ => None,
-        };
+        let proof = ProofEnv::for_reclamation(Arc::clone(&ctx.env), head, &mode)?;
         let ctx = &ctx;
         let proof = proof.as_ref();
         runtime.block_on(reclaim_one(

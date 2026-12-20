@@ -4,7 +4,8 @@ use strata_substrate::{Env, LogDevice, ObjectStore, VersionToken};
 
 use crate::coord::{
     ArchivedJournalCutBoundary, CoordError, HeadCasOutcome, PartitionHead,
-    pin_archived_journal_cut, pin_verified_staged_journal_cut,
+    load_unreserved_cut_head, pin_archived_journal_cut, pin_verified_quorum_journal_cut,
+    pin_verified_staged_journal_cut,
 };
 use crate::doc::{ArchivedJournalCut, ArchivedJournalCutRef, DocumentReplayContext};
 use crate::repl::quorum_recovery::is_active_full_same_epoch_owner;
@@ -50,12 +51,17 @@ impl PartitionOwner {
         let pinned = ArchivedJournalCut::load(store, &scope, reference).await?;
         let (owner, boot, epoch) = pinned.owner();
         let replay = pinned.replay_context(&scope)?;
+        let committed = if head.degraded {
+            head.acknowledged_a5_position()
+        } else {
+            Some(self.commit_index)
+        };
         Ok(owner == head.owner
             && boot.get() == head.owner_node_epoch
             && epoch == head.epoch
             && pinned.previous() == previous
             && self.permits_pinned_cut(head, &replay, true)
-            && head.acknowledged_a5_position() >= Some(replay.expiration_point().position))
+            && committed >= Some(replay.expiration_point().position))
     }
 
     /// Publishes a verified replay context and pins it to this owner's head.
@@ -69,17 +75,17 @@ impl PartitionOwner {
         replay: &DocumentReplayContext,
     ) -> Result<bool, ReplError> {
         let scope = replay.manifest_scope();
-        let staged = captured
-            .verified_staged_pin
+        let verified = captured
+            .verified_pin
             .as_ref()
             .filter(|proof| &proof.replay == replay);
-        if !self.can_pin_live_cut(captured, replay, scope, staged.is_some()) {
+        if !self.can_pin_live_cut(captured, replay, scope, verified.is_some()) {
             return Ok(false);
         }
         let Some((head, token)) = self.read_journal_cut_head(env, captured).await? else {
             return Ok(false);
         };
-        if !captured.matches_cut_pin_snapshot(&head, &token, staged.is_some()) {
+        if !captured.matches_cut_pin_snapshot(&head, &token, verified.is_some()) {
             return Ok(false);
         }
 
@@ -91,7 +97,7 @@ impl PartitionOwner {
         }
 
         self.verify_owner_boot(env, head.owner_node_epoch).await?;
-        if let Some(proof) = staged {
+        if let Some(proof) = verified {
             let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
             if log.with_promised_replay_anchor(head.epoch, |anchor| {
                 anchor.as_ref() == Some(&proof.anchor)
@@ -107,7 +113,7 @@ impl PartitionOwner {
             return Ok(true);
         }
 
-        self.finish_cut_pin(publish_cut_pin(store, &head, &token, replay, staged.is_some()).await)
+        self.finish_cut_pin(publish_cut_pin(store, &head, &token, replay, verified.is_some()).await)
     }
 
     fn finish_cut_pin(
@@ -137,13 +143,11 @@ impl PartitionOwner {
         captured: &JournalCutOwner,
         replay: &DocumentReplayContext,
         scope: &ManifestScope,
-        verified_staged: bool,
+        verified: bool,
     ) -> bool {
         captured.matches_owner_state(self)
-            && (captured.accepts_head(&self.head, &self.head_token)
-                || captured.allow_acknowledgement_advance
-                    && head_after_cut_pin(&captured.head, &self.head))
-            && self.permits_pinned_cut(&self.head, replay, verified_staged)
+            && captured.accepts_local_cut_pin_head(&self.head, &self.head_token, verified)
+            && self.permits_pinned_cut(&self.head, replay, verified)
             && replay.expiration_point().position <= self.commit_index
             && scope.partition_id() == self.head.partition_id
             && scope.generation().get() == self.head.generation
@@ -153,12 +157,13 @@ impl PartitionOwner {
         &self,
         head: &PartitionHead,
         replay: &DocumentReplayContext,
-        verified_staged: bool,
+        verified: bool,
     ) -> bool {
         let cut = replay.cut_point();
         self.cut_boundary(head).is_some_and(|boundary| {
-            boundary.permits(cut.position)
-                || verified_staged && head.covered_staged_activation_barrier(cut).is_some()
+            (head.degraded || verified)
+                && (boundary.permits(cut.position)
+                    || verified && head.covered_staged_activation_barrier(cut).is_some())
         })
     }
 
@@ -168,18 +173,37 @@ impl PartitionOwner {
         captured: &JournalCutOwner,
     ) -> Result<Option<(PartitionHead, VersionToken)>, ReplError> {
         self.require_ready_not_fenced(env).await?;
-        let observed = verify_authority_in(
-            env.primary_store(),
-            &self.head,
-            &self.node_id,
-            self.commit_index,
-            StoreCheck::Live,
-        )
-        .await;
+        let observed = if self.head.degraded {
+            verify_authority_in(
+                env.primary_store(),
+                &self.head,
+                &self.node_id,
+                self.commit_index,
+                StoreCheck::Live,
+            )
+            .await
+        } else {
+            self.read_quorum_cut_head(env.primary_store()).await
+        };
         let (head, token) = self.map_fenced(observed)?;
         Ok(self
             .matches_journal_cut_head(captured, &head)
             .then_some((head, token)))
+    }
+
+    async fn read_quorum_cut_head(
+        &self,
+        store: &impl ObjectStore,
+    ) -> Result<(PartitionHead, VersionToken), ReplError> {
+        let (head, token) = load_unreserved_cut_head(store, &self.head.partition_id).await?;
+        if !is_active_full_same_epoch_owner(&head, self.head.epoch, &self.node_id)
+            || head.owner_node_epoch != self.head.owner_node_epoch
+        {
+            return Err(ReplError::Fenced {
+                promised_epoch: head.epoch.max(self.head.epoch),
+            });
+        }
+        Ok((head, token))
     }
 
     fn matches_journal_cut_head(&self, captured: &JournalCutOwner, head: &PartitionHead) -> bool {
@@ -194,23 +218,35 @@ impl PartitionOwner {
     }
 
     fn cut_boundary(&self, head: &PartitionHead) -> Option<ArchivedJournalCutBoundary> {
-        head.archived_journal_cut_boundary().filter(|boundary| {
-            matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_))
+        head.local_journal_cut_boundary().filter(|boundary| {
+            (head.degraded && matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_)))
                 == self.staged_archive.is_some()
         })
     }
 }
 
 impl JournalCutOwner {
+    pub(crate) fn accepts_local_cut_pin_head(
+        &self,
+        head: &PartitionHead,
+        token: &VersionToken,
+        verified: bool,
+    ) -> bool {
+        let quorum_receipt = verified && !self.head.degraded && self.head.revision == head.revision;
+        self.accepts_head(head, token)
+            || (self.allow_acknowledgement_advance || quorum_receipt)
+                && head_after_cut_pin(&self.head, head)
+    }
+
     fn matches_cut_pin_snapshot(
         &self,
         head: &PartitionHead,
         token: &VersionToken,
-        verified_staged: bool,
+        verified: bool,
     ) -> bool {
         // The protected proof uses the head from the same revision. A pin
         // receipt alone may have changed the token before its caller observed it.
-        !(self.head.uses_shared_a5() || verified_staged)
+        !(self.head.uses_shared_a5() || verified)
             || self.accepts_head(head, token)
             || (self.head.revision == head.revision && head_after_cut_pin(&self.head, head))
     }
@@ -228,7 +264,7 @@ async fn publish_cut_pin(
     head: &PartitionHead,
     token: &VersionToken,
     replay: &DocumentReplayContext,
-    verified_staged: bool,
+    verified: bool,
 ) -> Result<HeadCasOutcome, ReplError> {
     let cut = ArchivedJournalCut::new(head, replay, head.archived_journal_cut())
         .map_err(CoordError::from)?;
@@ -236,7 +272,9 @@ async fn publish_cut_pin(
         .publish(store, replay.manifest_scope())
         .await
         .map_err(CoordError::from)?;
-    let outcome = if verified_staged {
+    let outcome = if !head.degraded && verified {
+        pin_verified_quorum_journal_cut(store, &head.partition_id, token, reference, replay).await
+    } else if verified {
         pin_verified_staged_journal_cut(
             store,
             &head.partition_id,

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use crate::coord::pin_verified_quorum_journal_cut;
 use crate::repl::{PartitionOwner, ReplError, ReplicaState};
+use crate::sst::manifest::boot_fence::fence_older_boots;
 
 use super::*;
 
@@ -51,6 +53,56 @@ async fn retry_adopts_an_identical_cut_committed_before_local_adoption() {
     assert_eq!(owner.head(), &pinned);
     assert_eq!(owner.head_token(), &token);
     assert_eq!(load_head(&env.store, "p0").await.unwrap(), (pinned, token));
+}
+
+#[tokio::test]
+async fn reused_quorum_pin_loses_trim_authority_before_successor_heartbeat() {
+    let env = PinRaceEnv::default();
+    let store = &env.store.inner;
+    let heartbeat = renewer(7).renew(&env).await.unwrap();
+    let active = quorum::quorum_head();
+    let token = create_head(store, &active).await.unwrap();
+    let mut replay = replay(3);
+    replay.expiration_entry = LogPoint {
+        position: LogPosition(6),
+        epoch: active.epoch,
+    };
+    let reference = publish_cut(store, &active, &replay).await;
+    let HeadCasOutcome::Committed { head, token } =
+        pin_verified_quorum_journal_cut(store, "p0", &token, reference, &replay)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the verified quorum cut to commit");
+    };
+    let replica = Arc::new(ReplicaState::open("p0", &env.log).await.unwrap());
+    let owner =
+        PartitionOwner::new("node-a", head.clone(), token.clone(), Arc::clone(&replica)).unwrap();
+    let installed = owner.capture_live_journal_cut_owner();
+    installed.verify_installed_pin(&env, store).await.unwrap();
+
+    // Finish the successor's fencing phase and leave its heartbeat unpublished.
+    fence_older_boots(store, "node-a", 8).await.unwrap();
+    assert_eq!(
+        store
+            .head(&liveness_path("node-a").unwrap())
+            .await
+            .unwrap()
+            .token,
+        heartbeat
+    );
+    let (fenced, rewritten) = load_head(store, "p0").await.unwrap();
+    assert_eq!(fenced, head);
+    assert_ne!(rewritten, token);
+    // Model the retry's capture after it refreshes to this same logical head and pin.
+    let retry = PartitionOwner::new("node-a", fenced, rewritten, replica).unwrap();
+    assert!(matches!(
+        retry
+            .capture_live_journal_cut_owner()
+            .verify_installed_pin(&env, store)
+            .await,
+        Err(ReplError::Coord(CoordError::SupersededBoot { boot: 7, .. }))
+    ));
 }
 
 #[tokio::test]

@@ -461,7 +461,7 @@ mod tests {
             allow_acknowledgement_advance: true,
             staged_archive: None,
             attempt: Some(Arc::default()),
-            verified_staged_pin: None,
+            verified_pin: None,
         };
         let mut state = replica.inner.lock().await;
         let cuts = &mut state.pending_reclaimed_cuts;
