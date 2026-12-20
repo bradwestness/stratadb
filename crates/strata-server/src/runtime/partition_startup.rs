@@ -89,51 +89,8 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
     let promised = replica.promised_epoch().await;
     let base = replica.replay_base().await;
     Box::pin(retry_reclaimed_proof(env, replica, |head| {
-        if head.owner == node_id && head.covered_staged_activation_barrier(base).is_some() {
-            return ReclaimedStartupTarget::for_covered_staged_barrier(
-                network,
-                protected_streams,
-                head,
-                node_id,
-            )
-            .map(Some);
-        }
-        if let Some(streams) = protected_streams {
-            if let Some(watermark) =
-                verify_protected_restart(network, streams, head, node_id, Some(base))?
-            {
-                return Ok(Some(ReclaimedStartupTarget::PendingLegacyRegrow(
-                    node_id, watermark,
-                )));
-            }
-            if head.owner == node_id && head.sealed_recovery_required {
-                return Ok(Some(ReclaimedStartupTarget::PendingSealedOwner(
-                    node_id,
-                    streams.retention(),
-                )));
-            }
-            if head.uses_shared_a5() {
-                if head.owner == node_id {
-                    return Ok(Some(ReclaimedStartupTarget::ActiveSharedOwner(
-                        node_id,
-                        streams.retention(),
-                    )));
-                }
-                if promised > head.epoch {
-                    return Ok(Some(ReclaimedStartupTarget::SharedStandby(
-                        node_id,
-                        streams.retention(),
-                    )));
-                }
-            }
-            if network.shared_only_a5 && head.shared_a5_since_epoch.is_none() {
-                return Ok(Some(ReclaimedStartupTarget::SharedCutover(
-                    node_id,
-                    streams.retention(),
-                )));
-            }
-        }
-        Ok(Some(ReclaimedStartupTarget::LocalNode(node_id)))
+        ReclaimedStartupTarget::for_node(network, protected_streams, head, node_id, base, promised)
+            .map(Some)
     }))
     .await?
     .context("missing reclaimed startup partition")
@@ -324,7 +281,7 @@ fn verify_protected_restart(
     if head.owner != node_id {
         return Ok(None);
     }
-    let regrow_watermark = base.and_then(|base| legacy_regrow_watermark(network, head, base));
+    let regrow_watermark = base.and_then(|base| reclaimed_regrow_watermark(network, head, base));
     ensure!(
         (head.degraded && head.shared_a5_since_epoch.is_none())
             || base.is_some_and(|base| admits_legacy_quorum_restart(network, head, base))
@@ -338,15 +295,16 @@ fn verify_protected_restart(
     Ok(regrow_watermark)
 }
 
-fn legacy_regrow_watermark(
+fn reclaimed_regrow_watermark(
     network: &NetworkConfig,
     head: &PartitionHead,
     base: LogPoint,
 ) -> Option<LogPosition> {
-    if network.stages_a5()
+    if network.shared_only_a5
         || head.degraded
         || head.activated
         || head.sealed_recovery_required
+        || head.shared_a5_since_epoch.is_some()
         || head.prev_quorum.is_some()
     {
         return None;
@@ -362,7 +320,11 @@ fn admits_legacy_quorum_restart(
     head: &PartitionHead,
     base: LogPoint,
 ) -> bool {
-    if network.stages_a5() || head.degraded || head.sealed_recovery_required {
+    if network.shared_only_a5
+        || head.degraded
+        || head.sealed_recovery_required
+        || head.shared_a5_since_epoch.is_some()
+    {
         return false;
     }
     if head.activated {

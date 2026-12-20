@@ -14,6 +14,8 @@ use super::*;
 mod cloud;
 #[path = "quorum_reclaim/protected.rs"]
 mod protected;
+#[path = "quorum_reclaim/staged.rs"]
+mod staged;
 
 #[tokio::test]
 async fn filesystem_quorum_reclaims_a_prior_epoch_then_restarts_and_shrinks() {
