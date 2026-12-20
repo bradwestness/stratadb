@@ -3,7 +3,7 @@
 use strata_substrate::{Env, ObjectStore, VersionToken};
 
 use crate::coord::{
-    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, pin_archived_journal_cut,
+    ArchivedJournalCutBoundary, CoordError, HeadCasOutcome, PartitionHead, pin_archived_journal_cut,
 };
 use crate::doc::{ArchivedJournalCut, ArchivedJournalCutRef, DocumentReplayContext};
 use crate::repl::quorum_recovery::is_active_full_same_epoch_owner;
@@ -25,27 +25,38 @@ impl PartitionOwner {
         if head == self.head && token == self.head_token {
             return Ok(true);
         }
-        let previous = self.head.archived_journal_cut();
-        if head.archived_journal_cut() != previous {
-            let Some(reference) = head.archived_journal_cut() else {
-                return Ok(false);
-            };
-            let scope = crate::coord::cut_scope(&head)?;
-            let pinned = ArchivedJournalCut::load(env.primary_store(), &scope, reference)
-                .await
-                .map_err(CoordError::from)?;
-            let (owner, boot, epoch) = pinned.owner();
-            if owner != head.owner
-                || boot.get() != head.owner_node_epoch
-                || epoch != head.epoch
-                || pinned.previous() != previous
-            {
-                return Ok(false);
-            }
+        if !self.verify_observed_cut(env.primary_store(), &head).await? {
+            return Ok(false);
         }
         self.verify_owner_boot(env, head.owner_node_epoch).await?;
         self.set_head(head, token);
         Ok(true)
+    }
+
+    async fn verify_observed_cut(
+        &self,
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+    ) -> Result<bool, CoordError> {
+        let previous = self.head.archived_journal_cut();
+        let Some(reference) = head.archived_journal_cut() else {
+            return Ok(previous.is_none());
+        };
+        if Some(reference) == previous {
+            return Ok(true);
+        }
+        let scope = crate::coord::cut_scope(head)?;
+        let pinned = ArchivedJournalCut::load(store, &scope, reference).await?;
+        let (owner, boot, epoch) = pinned.owner();
+        let replay = pinned.replay_context(&scope)?;
+        Ok(owner == head.owner
+            && boot.get() == head.owner_node_epoch
+            && epoch == head.epoch
+            && pinned.previous() == previous
+            && self
+                .cut_boundary(head)
+                .is_some_and(|boundary| boundary.permits(replay.cut_point().position))
+            && head.acknowledged_a5_position() >= Some(replay.expiration_point().position))
     }
 
     /// Publishes a verified replay context and pins it to this owner's head.
@@ -122,7 +133,9 @@ impl PartitionOwner {
             && (captured.accepts_head(&self.head, &self.head_token)
                 || captured.allow_acknowledgement_advance
                     && head_after_cut_pin(&captured.head, &self.head))
-            && self.staged_archive.is_none()
+            && self
+                .cut_boundary(&self.head)
+                .is_some_and(|boundary| boundary.permits(replay.cut_point().position))
             && replay.expiration_point().position <= self.commit_index
             && scope.partition_id() == self.head.partition_id
             && scope.generation().get() == self.head.generation
@@ -150,14 +163,20 @@ impl PartitionOwner {
 
     fn matches_journal_cut_head(&self, captured: &JournalCutOwner, head: &PartitionHead) -> bool {
         let local_pin = self.head.archived_journal_cut();
-        head.a5_archive_mode() == A5ArchiveMode::Legacy
-            && head.shared_a5_since_epoch.is_none()
+        self.cut_boundary(head).is_some()
             && head.acknowledged_a5_position() <= Some(self.commit_index)
             && (local_pin == captured.head.archived_journal_cut()
                 || local_pin == head.archived_journal_cut())
             && (head == &self.head
                 || self.head.acknowledgement_precedes(head)
                 || head_after_cut_pin(&self.head, head))
+    }
+
+    fn cut_boundary(&self, head: &PartitionHead) -> Option<ArchivedJournalCutBoundary> {
+        head.archived_journal_cut_boundary().filter(|boundary| {
+            matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_))
+                == self.staged_archive.is_some()
+        })
     }
 }
 

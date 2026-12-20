@@ -23,8 +23,8 @@ use super::base_adoption::OwnerStore;
 mod authority;
 mod boundary;
 pub(super) use authority::ReclaimMode;
-pub(super) use boundary::ReclaimBoundary;
 use boundary::active_full_owner;
+pub(super) use boundary::{ReclaimBoundary, reclaim_boundary};
 
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -186,7 +186,7 @@ async fn capture_owner(
 }
 
 pub(super) fn supports_archived_trim(ctx: &ServerContext, head: &PartitionHead) -> bool {
-    ReclaimBoundary::for_context(ctx, head).is_some()
+    reclaim_boundary(ctx, head).is_some()
         && active_full_owner(head)
         && head.partition_id == ctx.partition_id
         && head.owner == ctx.node_id
@@ -207,7 +207,7 @@ where
     Authority: Future<Output = Result<Option<A>, LogError>> + Send,
 {
     let head = owner.head();
-    let Some(boundary) = ReclaimBoundary::for_head(head) else {
+    let Some(boundary) = head.archived_journal_cut_boundary() else {
         return Ok(None);
     };
     if !active_full_owner(head)

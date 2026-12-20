@@ -11,6 +11,9 @@ use super::*;
 
 #[path = "cloud/default_segment.rs"]
 mod default_segment;
+#[cfg(any(feature = "s3-compatible", feature = "all-clouds"))]
+#[path = "cloud/staged.rs"]
+mod staged;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
