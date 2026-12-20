@@ -311,8 +311,10 @@ impl<L> TestEnv<L> {
             }),
         }
     }
+}
 
-    fn replace_log<R>(&self, log: R) -> TestEnv<R> {
+impl<L, P, S> TestEnv<L, P, S> {
+    fn replace_log<R>(&self, log: R) -> TestEnv<R, P, S> {
         TestEnv {
             store: Arc::clone(&self.store),
             clock: Arc::clone(&self.clock),

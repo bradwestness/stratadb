@@ -38,6 +38,7 @@ async fn shared_cloud_cut_pins_the_watermark_advanced_during_history_scan() {
             ReclaimEnv {
                 env: env.as_ref(),
                 proof: Some(&proof),
+                allow_staged_barrier: false,
             },
             log,
             owner,

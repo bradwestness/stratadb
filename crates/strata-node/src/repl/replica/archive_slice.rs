@@ -21,6 +21,27 @@ pub(crate) enum ArchiveReadLimit<'a> {
 }
 
 impl ReplicaState {
+    pub(in crate::repl) async fn protect_reclaimed_staged_barrier(
+        &self,
+        log: &impl LogDevice,
+        head: &PartitionHead,
+        barrier: LogPosition,
+        cut: LogPoint,
+    ) -> Result<(), ReplError> {
+        let mut state = self.inner.lock().await;
+        let anchor = staged_startup_anchor(&state, head, barrier)
+            .filter(|anchor| anchor.base.point == cut)
+            .cloned()
+            .ok_or(ReplError::ReplayAnchorChanged)?;
+        resync_archive(log, &mut state, head.epoch, Some(&anchor)).await?;
+        refresh_archive_promise(log, &mut state, head.epoch).await?;
+        verify_staged_range(log, &mut state, head, barrier, cut).await?;
+        state
+            .pending_reclaimed_cuts
+            .barrier
+            .protect_staged(head.epoch)
+    }
+
     pub(crate) async fn archive_entries<L: LogDevice>(
         &self,
         log: &L,

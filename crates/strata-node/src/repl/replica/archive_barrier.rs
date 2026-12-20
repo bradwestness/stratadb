@@ -52,6 +52,14 @@ pub(super) enum ArchiveCutBarrier {
 }
 
 impl ArchiveBarrier {
+    pub(super) fn protect_staged(&mut self, epoch: Epoch) -> Result<(), ReplError> {
+        if self.for_epoch(epoch)?.reserve(STAGED) {
+            Ok(())
+        } else {
+            Err(staged_barrier_released(epoch))
+        }
+    }
+
     pub(super) fn for_epoch(&mut self, epoch: Epoch) -> Result<&ArchiveBarrierGuard, ReplError> {
         match &self.0 {
             Some((current, _)) if *current > epoch => return Err(ReplError::ReplayAnchorChanged),
@@ -102,18 +110,16 @@ impl ReplicaState {
             .get(&epoch.0)
             .and_then(|entry| entry.first_position);
         let cut = state.replay_point().position;
-        if barrier.is_none_or(|barrier| barrier > cut)
-            && state
-                .pending_reclaimed_cuts
-                .barrier
-                .for_epoch(epoch)?
-                .reserve(STAGED)
-        {
-            return Ok(());
+        if barrier.is_some_and(|barrier| barrier <= cut) {
+            return Err(staged_barrier_released(epoch));
         }
-        Err(ReplError::InvalidRequest(format!(
-            "cannot attach a staged archive to epoch {} after releasing its activation barrier for reclamation",
-            epoch.0
-        )))
+        state.pending_reclaimed_cuts.barrier.protect_staged(epoch)
     }
+}
+
+fn staged_barrier_released(epoch: Epoch) -> ReplError {
+    ReplError::InvalidRequest(format!(
+        "cannot attach a staged archive to epoch {} after releasing its activation barrier for reclamation",
+        epoch.0
+    ))
 }

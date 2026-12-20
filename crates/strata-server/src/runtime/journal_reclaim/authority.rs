@@ -20,7 +20,8 @@ use crate::runtime::base_adoption::OwnerStore;
 
 use super::evidence::CutEvidence;
 
-const LOCAL_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const LOCAL_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const FILESYSTEM_CUT_AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(in crate::runtime) enum ReclaimMode {
@@ -50,6 +51,13 @@ impl ReclaimMode {
         evidence: Option<CutEvidence>,
     ) -> Result<Option<CutAuthority>, LogError> {
         let cut = replay.cut_point().position;
+        let evidence = match (self, evidence) {
+            (Self::Filesystem(primary), Some(evidence)) => {
+                return reserve_verified_filesystem(ctx, store, owner, cut, primary, evidence)
+                    .await;
+            }
+            (_, evidence) => evidence,
+        };
         let local_deadline = Instant::now() + LOCAL_AUTHORITY_TIMEOUT;
         let Some(mut local) = timeout_at(
             local_deadline,
@@ -63,16 +71,14 @@ impl ReclaimMode {
             return Ok(None);
         };
         let filesystem = match self {
-            Self::Filesystem(primary) => {
-                let reserved = timeout_at(local_deadline, async {
-                    reserve_filesystem(primary, ctx.env.as_ref(), owner, evidence).await
+            Self::Filesystem(primary) => Some(
+                with_filesystem_deadline(local_deadline, async {
+                    let reserved = primary.reserve_writes().await.map_err(authority_error)?;
+                    verify_filesystem_authority(ctx.env.as_ref(), owner, &reserved).await?;
+                    Ok(reserved)
                 })
-                .await
-                .map_err(|_| {
-                    LogError::Io("filesystem journal cut authority check timed out".into())
-                })??;
-                Some(reserved)
-            }
+                .await?,
+            ),
             Self::Pinned => {
                 if !timeout(
                     ctx.cloud_journal_reclaim_authority_timeout,
@@ -152,21 +158,91 @@ async fn revalidate_pin(
     }))
 }
 
+async fn reserve_verified_filesystem(
+    ctx: &ServerContext,
+    store: OwnerStore,
+    owner: &JournalCutOwner,
+    cut: LogPosition,
+    primary: &FilesystemObjectStore,
+    evidence: CutEvidence,
+) -> Result<Option<CutAuthority>, LogError> {
+    let deadline = Instant::now() + FILESYSTEM_CUT_AUTHORITY_TIMEOUT;
+    let reserved = reserve_filesystem_evidence(primary, evidence, deadline).await?;
+    // Keep the same reservation through publication so a verified version
+    // cannot change. An owner operation may be waiting to write to the store.
+    // Only take the local locks if they are immediately available.
+    let Some(local) = LocalOwner::try_reserve(ctx, &store, cut, |current| owner.matches(current))
+    else {
+        return Ok(None);
+    };
+    with_filesystem_deadline(
+        deadline.min(Instant::now() + LOCAL_AUTHORITY_TIMEOUT),
+        verify_filesystem_authority(ctx.env.as_ref(), owner, &reserved),
+    )
+    .await?;
+    Ok(Some(CutAuthority {
+        _local: local,
+        _filesystem: Some(reserved),
+    }))
+}
+
+async fn reserve_filesystem_evidence(
+    primary: &FilesystemObjectStore,
+    evidence: CutEvidence,
+    deadline: Instant,
+) -> Result<FilesystemWriteReservation, LogError> {
+    let reserved = with_filesystem_deadline(
+        deadline.min(Instant::now() + LOCAL_AUTHORITY_TIMEOUT),
+        async { primary.reserve_writes().await.map_err(authority_error) },
+    )
+    .await?;
+    // The batches share one publication deadline. The write reservation also
+    // covers heartbeat publications, so the deadline must survive all phases.
+    with_filesystem_deadline(deadline, async {
+        evidence
+            .verify_filesystem(&reserved)
+            .await
+            .map_err(authority_error)
+    })
+    .await?;
+    Ok(reserved)
+}
+
+async fn verify_filesystem_authority(
+    env: &impl Env,
+    owner: &JournalCutOwner,
+    reserved: &FilesystemWriteReservation,
+) -> Result<(), LogError> {
+    owner
+        .verify_archive_authority(env, reserved)
+        .await
+        .map_err(authority_error)
+}
+
+#[cfg(test)]
 pub(in crate::runtime) async fn reserve_filesystem(
     primary: &FilesystemObjectStore,
     env: &impl Env,
     owner: &JournalCutOwner,
-    evidence: Option<CutEvidence>,
+    evidence: CutEvidence,
 ) -> Result<FilesystemWriteReservation, LogError> {
-    let reserved = primary.reserve_writes().await.map_err(authority_error)?;
-    owner
-        .verify_archive_authority(env, &reserved)
-        .await
-        .map_err(authority_error)?;
-    if let Some(evidence) = evidence {
-        evidence.verify(&reserved).await.map_err(authority_error)?;
-    }
+    let deadline = Instant::now() + FILESYSTEM_CUT_AUTHORITY_TIMEOUT;
+    let reserved = reserve_filesystem_evidence(primary, evidence, deadline).await?;
+    with_filesystem_deadline(
+        deadline.min(Instant::now() + LOCAL_AUTHORITY_TIMEOUT),
+        verify_filesystem_authority(env, owner, &reserved),
+    )
+    .await?;
     Ok(reserved)
+}
+
+pub(super) async fn with_filesystem_deadline<T>(
+    deadline: Instant,
+    check: impl Future<Output = Result<T, LogError>>,
+) -> Result<T, LogError> {
+    timeout_at(deadline, check)
+        .await
+        .map_err(|_| LogError::Io("filesystem journal cut authority check timed out".into()))?
 }
 
 pub(in crate::runtime) struct CutAuthority {
@@ -188,10 +264,32 @@ impl LocalOwner {
     ) -> Option<Self> {
         let documents = Arc::clone(&store).lock_owned().await;
         let active = Arc::clone(&ctx.store).read_owned().await;
+        Self::confirm(ctx, &store, cut, matches, documents, active)
+    }
+
+    fn try_reserve(
+        ctx: &ServerContext,
+        store: &OwnerStore,
+        cut: LogPosition,
+        matches: impl FnOnce(&PartitionOwner) -> bool,
+    ) -> Option<Self> {
+        let documents = Arc::clone(store).try_lock_owned().ok()?;
+        let active = Arc::clone(&ctx.store).try_read_owned().ok()?;
+        Self::confirm(ctx, store, cut, matches, documents, active)
+    }
+
+    fn confirm(
+        ctx: &ServerContext,
+        store: &OwnerStore,
+        cut: LogPosition,
+        matches: impl FnOnce(&PartitionOwner) -> bool,
+        documents: OwnedMutexGuard<PartitionDocumentStore>,
+        active: OwnedRwLockReadGuard<Option<OwnerStore>>,
+    ) -> Option<Self> {
         if ctx.is_ready()
             && active
                 .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &store))
+                .is_some_and(|current| Arc::ptr_eq(current, store))
             && matches(documents.owner())
             && ctx.archive_durability.permits_reclamation(cut)
         {
@@ -204,6 +302,6 @@ impl LocalOwner {
     }
 }
 
-fn authority_error(error: impl std::fmt::Display) -> LogError {
+pub(super) fn authority_error(error: impl std::fmt::Display) -> LogError {
     LogError::Io(format!("reserve owner authority for journal cut: {error}"))
 }

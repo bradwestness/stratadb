@@ -154,6 +154,7 @@ impl PartitionOwner {
 
     /// Attaches a staged queue for startup. A new boot reserves the successor epoch
     /// so it can stage its new barrier even if the previous barrier was reclaimed.
+    /// The current boot can reuse a queue that covers an adopted staged cut.
     ///
     /// # Errors
     /// Fails if startup cannot reserve its activation barrier for staging.
@@ -182,8 +183,45 @@ impl PartitionOwner {
         } else {
             StagedArchive::Configured(queue)
         };
-        self.configure_staged_archive(archive, epoch).await?;
+        // An admitted trim can publish before this controller observes the new base.
+        if epoch == self.head.epoch
+            && self.head.activated
+            && self.head.a5_archive_mode() == A5ArchiveMode::Staged
+        {
+            let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+            self.local_replica.resync(log).await?;
+        }
+        let cut = self.local_replica.replay_base().await;
+        if let Some(barrier) = self.head.covered_staged_activation_barrier(cut)
+            && epoch == self.head.epoch
+        {
+            self.protect_reclaimed_staged_archive(env, &archive, barrier, cut)
+                .await?;
+            self.staged_archive = Some(archive);
+            self.staged_archive_min_epoch = epoch;
+        } else {
+            self.configure_staged_archive(archive, epoch).await?;
+        }
         Ok(self)
+    }
+
+    pub(super) async fn protect_reclaimed_staged_archive(
+        &self,
+        env: &impl Env,
+        archive: &StagedArchive,
+        barrier: LogPoint,
+        cut: LogPoint,
+    ) -> Result<(), ReplError> {
+        let boot = StagedArchiveScope::for_head(env, &self.head, true)?.boot;
+        require_current_boot(env.primary_store(), &self.node_id, boot).await?;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let queue = archive.queue().lock().await;
+        queue
+            .verify_bound_cut(env, &self.head, cut)
+            .map_err(|err| ReplError::StagedArchiveAdmission(Box::new(err)))?;
+        self.local_replica
+            .protect_reclaimed_staged_barrier(log, &self.head, barrier.position, cut)
+            .await
     }
 
     pub(super) async fn configure_staged_archive(

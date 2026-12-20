@@ -324,21 +324,23 @@ async fn assert_staged_barrier_retained(mode: A5ArchiveMode) {
     tasks.finish(documents).await;
 }
 
-struct StagedArchiveTasks {
+pub(super) struct StagedArchiveTasks {
+    queue: Arc<tokio::sync::Mutex<JournalUploadQueue>>,
     uploader: tokio::task::JoinHandle<Result<(), UploadError>>,
     collector: tokio::task::JoinHandle<()>,
 }
 
 impl StagedArchiveTasks {
-    async fn finish(self, documents: PartitionDocumentStore) {
+    pub(super) async fn finish(self, documents: PartitionDocumentStore) {
         drop(documents);
+        drop(self.queue);
         self.collector.await.unwrap();
         self.uploader.await.unwrap().unwrap();
     }
 }
 
-async fn open_with_staged_archive(
-    env: &ScopedJournalEnv,
+pub(super) async fn open_with_staged_archive(
+    env: &ScopedJournalEnv<impl ObjectStore + 'static>,
     mode: A5ArchiveMode,
 ) -> (PartitionDocumentStore, LogPosition, StagedArchiveTasks) {
     let head = PartitionHead::initial(PARTITION, OWNER, [OWNER.into()].into(), 1).unwrap();
@@ -383,9 +385,12 @@ async fn open_with_staged_archive(
     let queue = Arc::new(tokio::sync::Mutex::new(queue));
     let owner = PartitionOwner::new(OWNER, head, token, replica).unwrap();
     let (mut owner, late_queue) = if mode == A5ArchiveMode::Legacy {
-        (owner, Some(queue))
+        (owner, Some(Arc::clone(&queue)))
     } else {
-        (owner.with_staged_archive(queue).await.unwrap(), None)
+        (
+            owner.with_staged_archive(Arc::clone(&queue)).await.unwrap(),
+            None,
+        )
     };
     let barrier = owner.recover_and_activate(env).await.unwrap();
     let mut documents =
@@ -399,13 +404,18 @@ async fn open_with_staged_archive(
         documents,
         barrier,
         StagedArchiveTasks {
+            queue,
             uploader,
             collector,
         },
     )
 }
 
-async fn publish_staged_catalog(env: &ScopedJournalEnv, head: &PartitionHead, slots: usize) {
+pub(super) async fn publish_staged_catalog(
+    env: &ScopedJournalEnv<impl ObjectStore + 'static>,
+    head: &PartitionHead,
+    slots: usize,
+) {
     let store = env.primary_store();
     let mut reader = ArchiveReader::open(
         store,

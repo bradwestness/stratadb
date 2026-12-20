@@ -37,7 +37,13 @@ pub(super) async fn prepare_reclamation<E: SharedPrimaryStore>(
     let Some(cut) = plan.bases().partitions().get(&slot).map(|base| base.point) else {
         return Ok(None);
     };
-    if cut.position <= guard.replay_anchor().base.point.position || !boundary.permits(cut.position)
+    let staged_barrier = env.allow_staged_barrier
+        && owner
+            .head()
+            .covered_staged_activation_barrier(cut)
+            .is_some();
+    if cut.position <= guard.replay_anchor().base.point.position
+        || !(boundary.permits(cut.position) || staged_barrier)
     {
         return Ok(None);
     }
@@ -46,7 +52,8 @@ pub(super) async fn prepare_reclamation<E: SharedPrimaryStore>(
     };
     let frontier = context.expiration_point();
     let mut owner = owner.clone();
-    let replay = capture_live_replay(context, &mut owner, env, policy, &guard).await?;
+    let replay =
+        capture_live_replay(context, &mut owner, env, policy, &guard, staged_barrier).await?;
     let context = replay.encode();
     if let Err(error) = plan.set_replay_context(slot, cut, &context) {
         owner.discard_unpublished_cut();
@@ -68,8 +75,17 @@ async fn capture_live_replay(
     env: ReclaimEnv<'_, impl SharedPrimaryStore>,
     policy: Option<&TakeoverPolicy>,
     guard: &JournalTrimGuard,
+    staged_barrier: bool,
 ) -> Result<DocumentReplayContext> {
-    let captured = if owner.head().uses_shared_a5() {
+    let captured = if staged_barrier {
+        let policy = policy.context("staged A5 reclamation requires a protected archive policy")?;
+        let readback = env
+            .proof
+            .context("staged A5 barrier reclamation requires object version evidence")?;
+        context
+            .capture_staged_archived_cut(owner, env.env, readback, policy.streams().retention())
+            .await?
+    } else if owner.head().uses_shared_a5() {
         let policy = policy.context("shared A5 reclamation requires a protected archive policy")?;
         let proof = env
             .proof

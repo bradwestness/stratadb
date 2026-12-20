@@ -331,6 +331,7 @@ impl SharedTrimFixture {
             ReclaimEnv {
                 env: self.env.as_ref(),
                 proof: Some(&proof),
+                allow_staged_barrier: false,
             },
             self.log(),
             &owner,
@@ -344,7 +345,7 @@ impl SharedTrimFixture {
                 let evidence = proof
                     .take_evidence()
                     .map_err(|error| LogError::Io(error.to_string()))?;
-                reserve_filesystem(store, self.env.as_ref(), &owner, Some(evidence))
+                reserve_filesystem(store, self.env.as_ref(), &owner, evidence)
                     .await
                     .map(Some)
             },

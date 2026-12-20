@@ -175,8 +175,22 @@ impl PartitionOwner {
         log: &E::Log,
     ) -> Result<(), ReplError> {
         let retained = self.require_restart_barrier().await;
-        if retained.is_err()
-            && self.head.degraded
+        if retained.is_ok() {
+            return retained;
+        }
+        let base = self.local_replica.replay_base().await;
+        if let Some(barrier) = self.head.covered_staged_activation_barrier(base) {
+            let archive = self
+                .staged_archive
+                .as_ref()
+                .ok_or(ReplError::StagedArchiveRequired {
+                    epoch: self.head.epoch,
+                })?;
+            return self
+                .protect_reclaimed_staged_archive(env, archive, barrier, base)
+                .await;
+        }
+        if self.head.degraded
             && self.head.a5_archive_mode() == A5ArchiveMode::Legacy
             && !self.head.sealed_recovery_required
             && self.head.shared_a5_since_epoch.is_none()
