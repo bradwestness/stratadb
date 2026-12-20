@@ -51,7 +51,7 @@ async fn protected_legacy_quorum_worker_reclaims_and_restarts() {
     restarted.shutdown().await.unwrap();
 }
 
-async fn publish_interrupted_restart(store: &FilesystemObjectStore) -> Epoch {
+pub(super) async fn publish_interrupted_restart(store: &FilesystemObjectStore) -> Epoch {
     let (head, token) = load_head(store, PARTITION).await.unwrap();
     let mut pending = head
         .next_shrink_degraded(OWNER, head.write_nonce.wrapping_add(1))
@@ -187,7 +187,7 @@ async fn assert_regrow_rejects_archive_digest_mismatch(
     }
 }
 
-async fn catch_up_regrow_learner(owner: &RunningNode) {
+pub(super) async fn catch_up_regrow_learner(owner: &RunningNode) {
     let documents = owner.context().owner_store().await.unwrap();
     let mut documents = documents.lock().await;
     let controller = documents.owner_mut();
@@ -200,7 +200,7 @@ async fn catch_up_regrow_learner(owner: &RunningNode) {
     assert!(progress.ready_to_promote);
 }
 
-async fn publish_interrupted_regrow(store: &FilesystemObjectStore) -> Epoch {
+pub(super) async fn publish_interrupted_regrow(store: &FilesystemObjectStore) -> Epoch {
     let (head, token) = load_head(store, PARTITION).await.unwrap();
     assert!(head.activated && head.degraded);
     let pending = head
