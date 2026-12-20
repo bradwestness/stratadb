@@ -32,9 +32,16 @@ pub(super) async fn verify_legacy_archive<E: SharedPrimaryStore>(
     cut: LogPoint,
     expiration: Option<&LogEntry>,
 ) -> Result<(), DocError> {
-    verify_legacy_archive_startup(env, head, cut, expiration, super::METADATA_READ_TIMEOUT)
-        .await
-        .map_err(DocError::from)
+    verify_legacy_archive_startup(
+        env,
+        head,
+        cut,
+        expiration,
+        None,
+        super::METADATA_READ_TIMEOUT,
+    )
+    .await
+    .map_err(DocError::from)
 }
 
 impl ReclaimedJournalStartup {
@@ -45,16 +52,14 @@ impl ReclaimedJournalStartup {
         env: &E,
         replica: &ReplicaState,
     ) -> Result<(PartitionHead, VersionToken), DocError> {
-        if self.head.sealed_recovery_required || self.head.shared_a5_since_epoch.is_some() {
-            return Err(ReclaimedReplayError::Invalid(
-                "sealed or shared-only owner startup requires a complete local journal prefix",
-            )
-            .into());
+        verify_reclaimed_owner_mode(&self.head)?;
+        let scope = startup_scope(&self.head)?;
+        let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
+        let applied = verify_serving_fold(env, replica, &self.head, &self.token, &context).await?;
+        if let Some(entry) = applied.filter(|entry| entry.position > self.witness.position) {
+            self.witness = entry;
         }
-        self.verify_serving_fold(env, replica).await?;
-        if self.head.degraded && !self.legacy_archive_verified {
-            verify_legacy_archive(env, &self.head, self.anchor.base.point, None).await?;
-        }
+        verify_owner_legacy_prefix(env, &self.head, &context, self.legacy_archive_verified).await?;
         let prior_epoch = if self.head.activated {
             Some(self.head.epoch)
         } else {
@@ -111,45 +116,67 @@ impl ReclaimedJournalStartup {
             .and_then(|entry| entry.first_position)
             .map(|position| LogPoint { position, epoch }))
     }
+}
 
-    async fn verify_serving_fold<E: SharedPrimaryStore>(
-        &mut self,
-        env: &E,
-        replica: &ReplicaState,
-    ) -> Result<(), DocError> {
-        let scope = startup_scope(&self.head)?;
-        let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
-        let missing = || ReclaimedReplayError::BaseCoverage(context.base);
-        let manifests = ManifestStore::new(env, scope.clone())
-            .map_err(SstStoreError::from)?
-            .with_background_readback();
-        // A successor can claim the head before it fences CURRENT.
-        let published = retry_startup_metadata(
-            env,
-            || read_startup_manifest(&manifests, self.head.epoch),
-            Some((&self.head, &self.token)),
+pub(in crate::doc::reclaimed_replay) fn verify_reclaimed_owner_mode(
+    head: &PartitionHead,
+) -> Result<(), DocError> {
+    if head.sealed_recovery_required || head.shared_a5_since_epoch.is_some() {
+        return Err(ReclaimedReplayError::Invalid(
+            "sealed or shared-only owner startup requires a complete local journal prefix",
         )
-        .await?
-        .ok_or_else(missing)?;
-        let snapshot = BaseSnapshot::pin_published(
-            env.shared_primary_store(),
-            scope,
-            env.shared_clock(),
-            published,
-        )?;
-        let manifest = snapshot
-            .manifest()
-            .filter(|manifest| manifest.is_content_bound())
-            .ok_or_else(missing)?;
-        context.verify_folded_coverage(manifest.prefix())?;
-        context.verify_checkpoint_order(manifest.into())?;
-        let applied = verify_folded_suffix(replica, &context, manifest).await?;
-        snapshot.verify_tables(env.clock(), None).await?;
-        if let Some(entry) = applied.filter(|entry| entry.position > self.witness.position) {
-            self.witness = entry;
-        }
-        Ok(())
+        .into());
     }
+    Ok(())
+}
+
+pub(in crate::doc::reclaimed_replay) async fn verify_owner_legacy_prefix<E: SharedPrimaryStore>(
+    env: &E,
+    head: &PartitionHead,
+    context: &DocumentReplayContext,
+    legacy_archive_verified: bool,
+) -> Result<(), DocError> {
+    if head.degraded && !legacy_archive_verified {
+        verify_legacy_archive(env, head, context.base, None).await?;
+    }
+    Ok(())
+}
+
+pub(in crate::doc::reclaimed_replay) async fn verify_serving_fold<E: SharedPrimaryStore>(
+    env: &E,
+    replica: &ReplicaState,
+    head: &PartitionHead,
+    token: &VersionToken,
+    context: &DocumentReplayContext,
+) -> Result<Option<LogEntry>, DocError> {
+    let scope = &context.scope;
+    let missing = || ReclaimedReplayError::BaseCoverage(context.base);
+    let manifests = ManifestStore::new(env, scope.clone())
+        .map_err(SstStoreError::from)?
+        .with_background_readback();
+    // A successor can claim the head before it fences CURRENT.
+    let published = retry_startup_metadata(
+        env,
+        || read_startup_manifest(&manifests, head.epoch),
+        Some((head, token)),
+    )
+    .await?
+    .ok_or_else(missing)?;
+    let snapshot = BaseSnapshot::pin_published(
+        env.shared_primary_store(),
+        scope.clone(),
+        env.shared_clock(),
+        published,
+    )?;
+    let manifest = snapshot
+        .manifest()
+        .filter(|manifest| manifest.is_content_bound())
+        .ok_or_else(missing)?;
+    context.verify_folded_coverage(manifest.prefix())?;
+    context.verify_checkpoint_order(manifest.into())?;
+    let applied = verify_folded_suffix(replica, context, manifest).await?;
+    snapshot.verify_tables(env.clock(), None).await?;
+    Ok(applied)
 }
 
 async fn verify_folded_suffix(

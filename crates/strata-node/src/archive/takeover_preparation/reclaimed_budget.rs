@@ -1,24 +1,71 @@
 //! Checks the full sealed-pass read budget before any uploader can be retired.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore};
 
 use crate::archive::checkpoint_recovery::starts_checkpoint_scan;
 use crate::archive::recovery_plan::Range;
 use crate::archive::{
-    ArchiveReadError, ArchiveReader, CatalogReplay, FencedReplayError, ReplayError, ReplayStep,
-    SegmentFence, TakeoverSnapshot,
+    ArchiveReadError, ArchiveReader, CatalogReplay, FencedReplayError, ReplayDiscoveryStep,
+    ReplayError, ReplayStep, ReplayStreamDiscovery, SegmentFence, TakeoverSnapshot,
 };
 use crate::coord::RetentionClass;
 use crate::repl::{MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES};
 
-use super::{ArchiveTakeoverPreparation, SealedPlanError, TakeoverPreparationError};
+use super::{
+    ArchiveTakeoverPreparation, RetentionSelection, SealedPlanError, TakeoverPreparationError,
+    slot_budget,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct ReclaimedBudget {
     pub(super) cut: LogPosition,
     pub(super) scan_reads: u64,
+}
+
+/// Charges the current stream lengths and overlap rereads without fencing the live uploader.
+pub(crate) async fn verify_trim_replay_budget(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    anchor: LogPoint,
+    cut: LogPosition,
+    scan_reads: u64,
+    reserved: u64,
+    historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+) -> Result<(), TakeoverPreparationError> {
+    let mut scan = SlotWalk {
+        budget: ReclaimedBudget { cut, scan_reads },
+        remaining: MAX_PLANNED_RESTORE_SLOTS - slot_budget(0, reserved)?,
+        previous: None,
+    };
+    // Protected takeover cannot use a sealed stream plan while the head is in quorum mode.
+    if !snapshot.head().degraded {
+        return Ok(());
+    }
+    let mut discovery = ReplayStreamDiscovery::new(snapshot, anchor).await?;
+    let mut classes = RetentionSelection {
+        explicit: historical_classes,
+        hints: BTreeMap::new(),
+        selected: BTreeMap::new(),
+    };
+    loop {
+        let step = discovery.next().await?;
+        if matches!(step, ReplayDiscoveryStep::Complete) {
+            break;
+        }
+        classes.record_hint(step);
+        tokio::task::yield_now().await;
+    }
+    let requirements = discovery
+        .required_uploads()
+        .ok_or(TakeoverPreparationError::Incomplete)?;
+    for (range, requirement) in discovery.planner().ranges().iter().rev().zip(requirements) {
+        for class in classes.select(&requirement, false)? {
+            // A gap consumes the same slot as the terminal seal that would occupy it.
+            scan.inspect(snapshot, anchor, range, class).await?;
+        }
+    }
+    Ok(())
 }
 
 impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
@@ -50,6 +97,8 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
                     .indices
                     .get(&(range.incarnation.clone(), class))
                     .ok_or(TakeoverPreparationError::Incomplete)?;
+                // Selection already reserved a first slot for this logical range.
+                scan.remaining += PLANNED_RESTORE_PASSES;
                 let fence = match scan
                     .inspect(self.snapshot, self.anchor, range, class)
                     .await?
@@ -109,8 +158,6 @@ impl SlotWalk {
         .map_err(FencedReplayError::from)?;
         let mut replay = CatalogReplay::new(archive, anchor, u64::MAX, range.through)
             .map_err(FencedReplayError::from)?;
-        // Selection already reserved a first slot for this logical range.
-        self.remaining += PLANNED_RESTORE_PASSES;
         loop {
             let allowance = self.remaining / PLANNED_RESTORE_PASSES;
             let mut remaining = allowance;

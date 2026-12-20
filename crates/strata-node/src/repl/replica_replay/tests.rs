@@ -195,6 +195,7 @@ async fn tail_reconciliation_checks_the_base_before_discarding_entries() {
         reset_count: 0,
         replay_incarnation: None,
         reclaimed_checkpoint: None,
+        pending_reclaimed_cuts: crate::repl::replica::PendingReclaimedCuts::default(),
         reclaimed_owner_startup: None,
         commit_index: LogPosition(20),
         entries: original

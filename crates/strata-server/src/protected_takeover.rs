@@ -94,6 +94,10 @@ impl TakeoverPolicy {
         &self.streams
     }
 
+    pub(crate) fn into_historical_classes(self) -> BTreeMap<Epoch, BTreeSet<RetentionClass>> {
+        self.historical
+    }
+
     pub(crate) async fn recovers_on_startup(
         &self,
         ctx: &ServerContext,

@@ -35,8 +35,8 @@ mod epoch_barrier;
 mod probe_reply;
 pub(super) mod promise;
 mod reclaimed_checkpoint;
-pub(super) use reclaimed_checkpoint::ReclaimedCheckpoint;
-pub(crate) use reclaimed_checkpoint::ReclaimedStartupCommit;
+pub(super) use reclaimed_checkpoint::{PendingReclaimedCuts, ReclaimedCheckpoint};
+pub(crate) use reclaimed_checkpoint::{ReclaimedStartupCommit, VerifiedLiveCut};
 mod reclaimed_owner;
 pub(super) use reclaimed_owner::ReclaimedOwnerStartup;
 mod replay_overlap;
@@ -77,6 +77,7 @@ impl ReplicaState {
                 reset_count,
                 replay_incarnation: anchor.map(|anchor| anchor.incarnation),
                 reclaimed_checkpoint: None,
+                pending_reclaimed_cuts: PendingReclaimedCuts::default(),
                 reclaimed_owner_startup: None,
                 commit_index: LogPosition(0),
                 entries: recovered.entries,

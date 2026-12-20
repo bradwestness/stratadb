@@ -118,6 +118,7 @@ async fn fresh_planned_takeover_activates_with_a_reclaimed_legacy_upload() {
         owner.head(),
         fixture.cut.point,
         None,
+        None,
         Duration::from_secs(1),
     )
     .await

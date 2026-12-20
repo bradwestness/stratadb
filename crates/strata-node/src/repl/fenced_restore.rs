@@ -27,6 +27,7 @@ mod replica_readiness;
 mod writer;
 
 pub(super) use degraded_coverage::verify_activation_uploads;
+pub(crate) use degraded_coverage::verify_trim_upload_budget;
 pub(super) use planned::uses_planned_sources;
 pub(crate) use replay_budget::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
@@ -119,6 +120,8 @@ pub enum FencedRestoreError {
     Anchor(LogPoint),
     #[error("sealed replay disagrees with the committed journal at {0:?}")]
     CommittedOverlap(LogPosition),
+    #[error("protected replay cannot use the archived journal cut: {0}")]
+    TrimPreparation(#[from] crate::archive::TakeoverPreparationError),
     #[error("archive replay changed during journal restore")]
     ReplayChanged,
     #[error(

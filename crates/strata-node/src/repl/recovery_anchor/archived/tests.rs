@@ -11,6 +11,7 @@ mod catalog_cursor;
 mod fixture;
 mod planned_overlap;
 mod selection;
+mod trim;
 mod unreadable;
 use fixture::*;
 

@@ -15,6 +15,7 @@ use super::{
 };
 
 mod reclaimed_budget;
+pub(crate) use reclaimed_budget::verify_trim_replay_budget;
 
 /// Progress toward a recovery plan for the pinned head.
 #[derive(Debug)]
@@ -235,22 +236,12 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
         {
             storm_guard.record_store_failure(clock.now());
         }
-        match result? {
-            ReplayDiscoveryStep::Hint(hint) => {
-                self.classes
-                    .hints
-                    .entry(hint.upload_epoch)
-                    .or_default()
-                    .insert(hint.retention_class);
-            }
-            ReplayDiscoveryStep::Complete => {
-                storm_guard.record_store_success(clock.now());
-                self.phase = PreparationPhase::Select { range: 0, class: 0 };
-            }
-            ReplayDiscoveryStep::Continue
-            | ReplayDiscoveryStep::MissingCatalog(_)
-            | ReplayDiscoveryStep::InvalidCatalog { .. } => {}
+        let step = result?;
+        if matches!(step, ReplayDiscoveryStep::Complete) {
+            storm_guard.record_store_success(clock.now());
+            self.phase = PreparationPhase::Select { range: 0, class: 0 };
         }
+        self.classes.record_hint(step);
         Ok(ArchiveTakeoverStep::Continue)
     }
 
@@ -380,6 +371,15 @@ struct RetentionSelection {
 }
 
 impl RetentionSelection {
+    fn record_hint(&mut self, step: ReplayDiscoveryStep) {
+        if let ReplayDiscoveryStep::Hint(hint) = step {
+            self.hints
+                .entry(hint.upload_epoch)
+                .or_default()
+                .insert(hint.retention_class);
+        }
+    }
+
     fn select(
         &self,
         requirement: &ReplayUploadRequirement<'_>,

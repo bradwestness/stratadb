@@ -14,6 +14,8 @@ use super::*;
 
 #[path = "protected/activation_write.rs"]
 mod activation_write;
+#[path = "protected/archived_trim.rs"]
+mod archived_trim;
 #[path = "protected/pending_claim.rs"]
 mod pending_claim;
 
@@ -146,7 +148,16 @@ async fn read_recovered_documents(node: &RunningNode, fixture: &Fixture) {
 }
 
 async fn publish_sealed_prefix(fixture: &Fixture, head: &PartitionHead) {
-    let env = Arc::new(fixture.env.replace_log(MemoryLogDevice::default()));
+    let entries = fixture.env.log.read(LogPosition(1), 8).await.unwrap();
+    publish_sealed_entries(&fixture.env, head, &entries).await;
+}
+
+async fn publish_sealed_entries(
+    env: &TestEnv<impl LogDevice>,
+    head: &PartitionHead,
+    entries: &[LogEntry],
+) {
+    let env = Arc::new(env.replace_log(MemoryLogDevice::default()));
     let config = UploaderConfig {
         generation: head.generation,
         retention_class: head.retention_class,
@@ -157,10 +168,9 @@ async fn publish_sealed_prefix(fixture: &Fixture, head: &PartitionHead) {
     };
     let (handle, uploader) =
         SegmentUploader::new_for_partition(Arc::clone(&env), config, ArchivePartition::P0).unwrap();
-    let entries = fixture.env.log.read(LogPosition(1), 8).await.unwrap();
     let mut previous = Epoch(0);
     for entry in entries {
-        let header = journal_frame_header(&entry, 0, previous).unwrap();
+        let header = journal_frame_header(entry, 0, previous).unwrap();
         let frame = encode_stle(&header, &entry.payload).unwrap();
         handle.try_queue(head.epoch, frame).unwrap();
         previous = entry.epoch;

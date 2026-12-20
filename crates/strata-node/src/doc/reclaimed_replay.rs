@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_substrate::{
-    Env, Epoch, LogEntry, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
-    ObjectStore,
+    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase,
+    MAX_LOG_REPLAY_CONTEXT_BYTES, ObjectStore,
 };
 use thiserror::Error;
 
@@ -51,8 +51,16 @@ pub enum ReclaimedReplayError {
     ExpiryProof(LogPoint),
     #[error("no authoritative commit evidence covers the retained expiration entry at {0:?}")]
     StartupCommitProof(LogPoint),
+    #[error(
+        "archive-backed trim requires a retained published barrier through expiration at {0:?}"
+    )]
+    TrimExpirationBarrier(LogPoint),
+    #[error("archive-backed trim requires a legacy degraded owner to preserve automatic shrink")]
+    TrimQuorumOwner,
     #[error("pending sealed claim checkpoint: {0}")]
     StartupSealedCheckpoint(crate::repl::FencedRestoreError),
+    #[error("published archive cannot verify the journal cut: {0}")]
+    TrimArchive(#[source] crate::repl::FencedRestoreError),
 }
 
 /// Document metadata captured at a journal cut whose records have been folded and archived.
@@ -226,7 +234,8 @@ impl DocumentReplayContext {
     ) -> Result<Self, DocError> {
         let context =
             Self::verify_coverage(base, &scope(owner)?, fold, env.primary_store()).await?;
-        context.verify_expiration(owner, env).await?;
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        context.verify_expiration(owner, log).await?;
         Ok(context)
     }
 
@@ -328,13 +337,12 @@ impl DocumentReplayContext {
         Ok(manifest)
     }
 
-    async fn verify_expiration<E: Env>(
+    async fn verify_expiration(
         &self,
         owner: &PartitionOwner,
-        env: &E,
+        log: &impl LogDevice,
     ) -> Result<(), DocError> {
         let point = self.expiration_entry;
-        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
         let entry = owner
             .local_replica()
             .committed_document_entry(log, owner.head().epoch, point)

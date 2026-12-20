@@ -12,7 +12,7 @@ use strata_substrate::{
 
 use super::error::ReplError;
 pub(super) use super::replica::promise::ensure_promised_epoch;
-use super::replica::{ReclaimedCheckpoint, ReclaimedOwnerStartup};
+use super::replica::{PendingReclaimedCuts, ReclaimedCheckpoint, ReclaimedOwnerStartup};
 use super::replica_replay::{reconcile_replay_anchor, reconcile_tail};
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
@@ -26,6 +26,7 @@ pub(crate) struct ReplicaInner {
     pub reset_count: u64,
     pub replay_incarnation: Option<LogReplayIncarnation>,
     pub reclaimed_checkpoint: Option<ReclaimedCheckpoint>,
+    pub pending_reclaimed_cuts: PendingReclaimedCuts,
     pub reclaimed_owner_startup: Option<ReclaimedOwnerStartup>,
     pub commit_index: LogPosition,
     pub entries: BTreeMap<LogPosition, LogEntry>,
