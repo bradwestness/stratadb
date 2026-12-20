@@ -383,6 +383,10 @@ impl NodeJournal {
         self.active.as_ref().ok_or_else(reopen_required)
     }
 
+    pub(super) fn active_sequence(&self) -> Result<NonZeroU64, LogError> {
+        Ok(self.current()?.sequence)
+    }
+
     pub(super) fn check_writable(&self) -> Result<(), LogError> {
         self.current()?.segment.check_writable()
     }

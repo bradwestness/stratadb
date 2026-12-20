@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use strata_host::filesystem::FilesystemWriteReservation;
-use strata_host::journal::shared_segment::{JournalTrimGuard, JournalTrimPlan};
+use strata_host::journal::shared_segment::{JournalTrimGuard, JournalTrimPlan, SegmentRollWatch};
 use strata_host::{FilesystemObjectStore, PartitionJournal};
 use strata_node::TierProfile;
 use strata_node::coord::{A5ArchiveMode, PartitionHead, PartitionState};
@@ -35,6 +35,7 @@ pub(super) async fn run(ctx: &Arc<ServerContext>, policy: Option<&TakeoverPolicy
         return Ok(());
     };
     let mut shutdown = ctx.subscribe_shutdown();
+    let mut rolls = log.trimmer().watch_segment_rolls();
     loop {
         let drained_batch = reclaim_batch(ctx, log, primary, policy, &mut shutdown).await;
         let delay = if drained_batch {
@@ -42,11 +43,28 @@ pub(super) async fn run(ctx: &Arc<ServerContext>, policy: Option<&TakeoverPolicy
         } else {
             RECLAIM_INTERVAL
         };
-        tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
-            () = ctx.env.clock().sleep(delay) => {}
+        if !wait_for_reclaim_tick(ctx.env.clock(), delay, &mut shutdown, &mut rolls).await {
+            return Ok(());
         }
+    }
+}
+
+async fn wait_for_reclaim_tick(
+    clock: &impl Clock,
+    delay: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    rolls: &mut SegmentRollWatch,
+) -> bool {
+    let rolled = async {
+        if rolls.changed().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown) => false,
+        () = rolled => true,
+        () = clock.sleep(delay) => true,
     }
 }
 
@@ -356,4 +374,94 @@ async fn select_fold_cut(
         return Ok(owner.select_fold_cut(env, cut).await?);
     }
     Ok(context)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use strata_host::SystemClock;
+    use strata_host::journal::{JournalConfig, PartitionJournals};
+    use strata_substrate::{Epoch, LogDevice, ReplicaMeta};
+
+    use super::*;
+
+    fn open_journal(dir: &tempfile::TempDir) -> PartitionJournals {
+        PartitionJournals::open(
+            dir.path(),
+            JournalConfig {
+                max_segment_bytes: 48, // One reset record per segment.
+                ..JournalConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    async fn save_first_promise(journal: &PartitionJournals, partition_id: u64) {
+        let journal = journal.clone();
+        let runtime = tokio::runtime::Handle::current();
+        // Keep simulated time paused while the journal's writer thread runs.
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async {
+                journal
+                    .partition(partition_id)
+                    .await
+                    .unwrap()
+                    .save_meta(&ReplicaMeta {
+                        promised_epoch: Epoch(1),
+                        ..ReplicaMeta::default()
+                    })
+                    .await
+                    .unwrap();
+            });
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn segment_roll_wakes_reclamation_before_periodic_check() {
+        let (_shutdown, mut shutdown) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open_journal(&dir);
+        let mut rolls = journal.trimmer().watch_segment_rolls();
+        let clock = SystemClock::new();
+        let mut tick = pin!(wait_for_reclaim_tick(
+            &clock,
+            RECLAIM_INTERVAL,
+            &mut shutdown,
+            &mut rolls,
+        ));
+        assert!(futures::poll!(&mut tick).is_pending());
+        save_first_promise(&journal, 7).await;
+        assert!(futures::poll!(&mut tick).is_pending());
+        save_first_promise(&journal, 19).await;
+        assert_eq!(futures::poll!(&mut tick), Poll::Ready(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_roll_watch_preserves_periodic_checks() {
+        let (_shutdown, mut shutdown) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open_journal(&dir);
+        let mut rolls = journal.trimmer().watch_segment_rolls();
+        drop(journal);
+        let clock = SystemClock::new();
+        let start = tokio::time::Instant::now();
+        assert!(wait_for_reclaim_tick(&clock, RECLAIM_INTERVAL, &mut shutdown, &mut rolls).await);
+        assert!(start.elapsed() >= RECLAIM_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_wins_over_a_pending_roll_notification() {
+        let (_shutdown, mut shutdown) = watch::channel(true);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open_journal(&dir);
+        let mut rolls = journal.trimmer().watch_segment_rolls();
+        save_first_promise(&journal, 7).await;
+        save_first_promise(&journal, 19).await;
+        let clock = SystemClock::new();
+        assert!(!wait_for_reclaim_tick(&clock, Duration::ZERO, &mut shutdown, &mut rolls).await);
+    }
 }

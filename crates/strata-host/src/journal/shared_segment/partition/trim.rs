@@ -74,6 +74,28 @@ impl<T> ScanOutcome<T> {
     }
 }
 
+/// A subscription to the shared journal's confirmed segment rolls.
+/// Multiple rolls can coalesce into a single observation of the latest sequence.
+pub struct SegmentRollWatch {
+    rolls: watch::Receiver<NonZeroU64>,
+}
+
+impl SegmentRollWatch {
+    /// Copies the latest confirmed active sequence without consuming a notification.
+    #[must_use]
+    pub fn latest(&self) -> NonZeroU64 {
+        *self.rolls.borrow()
+    }
+
+    /// Waits for a new confirmed sequence and marks the returned sequence as seen.
+    /// Returns `None` after the writer closes and all updates have been seen.
+    /// This wait is cancel-safe.
+    pub async fn changed(&mut self) -> Option<NonZeroU64> {
+        self.rolls.changed().await.ok()?;
+        Some(*self.rolls.borrow_and_update())
+    }
+}
+
 /// Plans and commits oldest-first trim through the running node journal writer.
 #[derive(Clone)]
 pub struct JournalTrimmer {
@@ -93,6 +115,15 @@ impl JournalTrimmer {
             shutdown: None,
             queue_budget: None,
         }
+    }
+
+    /// Watches the active segment sequence after the writer confirms each roll.
+    /// Slow readers see the latest sequence. The receiver closes with the writer.
+    #[must_use]
+    pub fn watch_segment_rolls(&self) -> SegmentRollWatch {
+        let mut rolls = self.runtime.rolls.clone();
+        rolls.borrow_and_update();
+        SegmentRollWatch { rolls }
     }
 
     /// Sets the maximum number of sealed segments allowed after the proposed cut.

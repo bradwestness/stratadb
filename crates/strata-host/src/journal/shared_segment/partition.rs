@@ -8,9 +8,12 @@ mod writer;
 #[cfg(all(test, target_os = "linux"))]
 mod checkpoint_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod roll_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::future::{Future, ready};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, TryLockError, Weak};
@@ -21,7 +24,7 @@ use strata_substrate::{
     LogRecoveryCheckpoint, LogReplayAnchor, LogReplayBase, LogReplayPage, LogReplayView,
     ReplicaMeta,
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::journal::JournalConfig;
 use crate::journal::codec::JournalOp;
@@ -32,7 +35,9 @@ use crate::journal::state::JournalState;
 use super::NodeJournal;
 use super::provision::provision;
 use state::{AttachedPartition, PublishedPartitions};
-pub use trim::{JournalTrimGuard, JournalTrimmer, OldestFoldTargets, SealedFoldTarget};
+pub use trim::{
+    JournalTrimGuard, JournalTrimmer, OldestFoldTargets, SealedFoldTarget, SegmentRollWatch,
+};
 use writer::{Command, Operation, PartitionWriter};
 
 /// Owns the writer and shared state for all partition log handles in a node journal.
@@ -118,6 +123,7 @@ struct Runtime {
     thread: Option<JoinHandle<()>>,
     durability: DurabilityClass,
     trim_permit: Arc<Semaphore>,
+    rolls: watch::Receiver<NonZeroU64>,
 }
 
 impl Runtime {
@@ -130,7 +136,8 @@ impl Runtime {
         let segment_limit = usize::try_from(config.max_segment_bytes).unwrap_or(usize::MAX);
         config.max_batch_bytes = config.max_batch_bytes.min(segment_limit);
         let published = Arc::new(RwLock::new(published));
-        let writer = PartitionWriter::new(journal, Arc::clone(&published));
+        let writer = PartitionWriter::new(journal, Arc::clone(&published))?;
+        let rolls = writer.subscribe_rolls();
         let writer_queue = Arc::clone(&queue);
         let thread = thread::Builder::new()
             .name("strata-node-journal-writer".into())
@@ -142,6 +149,7 @@ impl Runtime {
             thread: Some(thread),
             durability: config.durability.into(),
             trim_permit: Arc::new(Semaphore::new(1)),
+            rolls,
         }))
     }
 
