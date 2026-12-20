@@ -33,6 +33,19 @@ impl ArchivedJournalCutBoundary {
 }
 
 impl PartitionHead {
+    /// Returns the boundary for local reclamation with owner authority held through publication.
+    #[must_use]
+    pub fn local_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {
+        if self.activated && self.uses_shared_a5() && !self.sealed_recovery_required {
+            return self
+                .owner_history
+                .get(&self.epoch.0)
+                .and_then(|entry| entry.first_position)
+                .map(ArchivedJournalCutBoundary::BeforeBarrier);
+        }
+        self.archived_journal_cut_boundary()
+    }
+
     /// Returns the archive mode's cut boundary. A pin also requires active owner authority.
     #[must_use]
     pub fn archived_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {

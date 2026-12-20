@@ -1,6 +1,5 @@
 //! Establishes a committed document replay floor before startup can publish liveness.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use crate::TierProfile;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
-    RetentionClass, load_head_for_readback,
+    load_head_for_readback,
 };
 use crate::doc::DocError;
 use crate::object_io::MetadataIo;
@@ -36,9 +35,9 @@ use witness::{startup_witness, with_pinned_fold};
 
 enum StartupTarget<'a> {
     ReplicaOrOwner(Option<&'a str>),
-    PendingSealedOwner(Epoch, &'a BTreeMap<Epoch, BTreeSet<RetentionClass>>),
+    PendingSealedOwner(Epoch, pending::CheckpointPolicy<'a>),
     ActivatedSharedA5(Epoch, &'a crate::archive::CheckpointRetentionPolicy),
-    SharedA5Standby(Epoch),
+    SharedA5Standby(Epoch, Option<&'a crate::archive::CheckpointRetentionPolicy>),
 }
 
 fn protected_successor_promise(head: &PartitionHead) -> Result<Epoch, ReclaimedReplayError> {
@@ -178,7 +177,7 @@ impl ReclaimedJournalStartup {
                 startup_witness(env, replica, &head, &token, &context, &expiration, node_id)
                     .await?,
             ),
-            StartupTarget::PendingSealedOwner(successor, historical_classes) => (
+            StartupTarget::PendingSealedOwner(successor, policy) => (
                 successor,
                 pending::startup_witness(
                     env,
@@ -187,7 +186,7 @@ impl ReclaimedJournalStartup {
                     &token,
                     &context,
                     &expiration,
-                    historical_classes,
+                    policy,
                 )
                 .await?,
             ),
@@ -203,8 +202,9 @@ impl ReclaimedJournalStartup {
                     ),
                 )
             }
-            StartupTarget::SharedA5Standby(successor) => {
-                shared::verify_archived_cut(env, replica, &head, &token, &context, None).await?;
+            StartupTarget::SharedA5Standby(successor, retention) => {
+                shared::verify_archived_cut(env, replica, &head, &token, &context, retention)
+                    .await?;
                 // The standby may lack the current owner's barrier. Its local floor
                 // still needs independent evidence before the successor promise is admitted.
                 (

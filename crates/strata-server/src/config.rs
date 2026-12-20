@@ -124,7 +124,7 @@ pub struct NetworkConfig {
     /// Cut over to the continuously protected shared archive for synchronous A5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_only_a5: bool,
-    /// Reclaim verified pre-barrier segments on protected staged A5 owners.
+    /// Reclaim verified pre-barrier segments on protected staged or shared A5 owners.
     #[serde(default)]
     pub staged_a5_journal_reclaim: JournalReclaim,
     /// Reclaim verified shared journal segments when using a cloud primary store.

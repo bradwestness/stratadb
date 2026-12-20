@@ -22,9 +22,13 @@ use super::base_adoption::OwnerStore;
 
 mod authority;
 mod boundary;
+mod evidence;
 pub(super) use authority::ReclaimMode;
+#[cfg(test)]
+pub(super) use authority::reserve_filesystem;
 use boundary::active_full_owner;
 pub(super) use boundary::{ReclaimBoundary, reclaim_boundary};
+pub(super) use evidence::ProofEnv;
 
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -121,14 +125,28 @@ pub(super) async fn reclaim_current_owner(
     let policy = policy.cloned();
     let cancel = shutdown.clone();
     run_isolated(move || {
+        let proof = owner
+            .head()
+            .uses_shared_a5()
+            .then(|| ProofEnv::new(Arc::clone(&ctx.env)));
         runtime.block_on(reclaim_one(
-            ctx.env.as_ref(),
+            ReclaimEnv {
+                env: ctx.env.as_ref(),
+                proof: proof.as_ref(),
+            },
             &log,
             &owner,
             &fold,
             policy.as_ref(),
             cancel,
-            |replay| mode.reserve(&ctx, store, &owner, replay),
+            |replay| async {
+                let evidence = proof
+                    .as_ref()
+                    .map(ProofEnv::take_evidence)
+                    .transpose()
+                    .map_err(|error| LogError::Io(error.to_string()))?;
+                mode.reserve(&ctx, store, &owner, replay, evidence).await
+            },
         ))
     })
     .await
@@ -192,8 +210,20 @@ pub(super) fn supports_archived_trim(ctx: &ServerContext, head: &PartitionHead) 
         && head.owner == ctx.node_id
 }
 
-pub(super) async fn reclaim_one<E, A, Authority>(
-    env: &E,
+#[derive(Clone, Copy)]
+pub(super) struct ReclaimEnv<'a, E: SharedPrimaryStore> {
+    pub(super) env: &'a E,
+    pub(super) proof: Option<&'a ProofEnv<E>>,
+}
+
+impl<'a, E: SharedPrimaryStore> From<&'a E> for ReclaimEnv<'a, E> {
+    fn from(env: &'a E) -> Self {
+        Self { env, proof: None }
+    }
+}
+
+pub(super) async fn reclaim_one<'a, E, A, Authority>(
+    env: impl Into<ReclaimEnv<'a, E>> + Send,
     log: &PartitionJournal,
     owner: &JournalCutOwner,
     fold: &CommittedFold,
@@ -206,8 +236,9 @@ where
     A: Send + 'static,
     Authority: Future<Output = Result<Option<A>, LogError>> + Send,
 {
+    let env = env.into();
     let head = owner.head();
-    let Some(boundary) = head.archived_journal_cut_boundary() else {
+    let Some(boundary) = head.local_journal_cut_boundary() else {
         return Ok(None);
     };
     if !active_full_owner(head)
@@ -274,7 +305,7 @@ impl VerifiedReclamation {
 }
 
 async fn prepare_reclamation<E: SharedPrimaryStore>(
-    env: &E,
+    env: ReclaimEnv<'_, E>,
     log: &PartitionJournal,
     owner: &JournalCutOwner,
     fold: &CommittedFold,
@@ -284,7 +315,7 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
     let Some(guard) = log.capture_trim_guard(owner.head().epoch)? else {
         return Ok(None);
     };
-    let applied = fold.applied_point(env).await?;
+    let applied = fold.applied_point(env.env).await?;
     let slot = log.partition_id();
     let Some(mut plan) = log
         .trimmer()
@@ -301,15 +332,11 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
     {
         return Ok(None);
     }
-    let Some(context) = select_fold_cut(owner, env, fold, cut, &guard).await? else {
+    let Some(context) = select_fold_cut(owner, env.env, fold, cut, &guard).await? else {
         return Ok(None);
     };
     let frontier = context.expiration_point();
-    let classes = policy.map_or_else(BTreeMap::new, |policy| policy.historical_classes().clone());
-    let replay = context
-        .capture_archived_cut(owner, env, classes)
-        .await?
-        .into_live_context(owner, guard.replay_anchor())?;
+    let replay = capture_live_replay(context, owner, env, policy, &guard).await?;
     let context = replay.encode();
     if let Err(error) = plan.set_replay_context(slot, cut, &context) {
         owner.discard_unpublished_cut();
@@ -322,6 +349,31 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
         plan,
         guard,
     }))
+}
+
+async fn capture_live_replay(
+    context: DocumentReplayContext,
+    owner: &JournalCutOwner,
+    env: ReclaimEnv<'_, impl SharedPrimaryStore>,
+    policy: Option<&TakeoverPolicy>,
+    guard: &JournalTrimGuard,
+) -> Result<DocumentReplayContext> {
+    let captured = if owner.head().uses_shared_a5() {
+        let policy = policy.context("shared A5 reclamation requires a protected archive policy")?;
+        let proof = env
+            .proof
+            .context("shared A5 reclamation requires filesystem evidence")?;
+        context
+            .capture_shared_archived_cut(owner, proof, policy.streams().retention())
+            .await?
+    } else {
+        let classes =
+            policy.map_or_else(BTreeMap::new, |policy| policy.historical_classes().clone());
+        context
+            .capture_archived_cut(owner, env.env, classes)
+            .await?
+    };
+    Ok(captured.into_live_context(owner, guard.replay_anchor())?)
 }
 
 async fn select_fold_cut(

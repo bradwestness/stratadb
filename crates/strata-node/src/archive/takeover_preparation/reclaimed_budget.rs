@@ -38,7 +38,7 @@ pub(crate) async fn verify_trim_replay_budget(
     scan_reads: u64,
     reserved: u64,
     historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-) -> Result<(), FencedRestoreError> {
+) -> Result<Vec<LogEntry>, FencedRestoreError> {
     let mut scan = SlotWalk {
         budget: ReclaimedBudget { cut, scan_reads },
         remaining: MAX_PLANNED_RESTORE_SLOTS - slot_budget(0, reserved)?,
@@ -46,17 +46,40 @@ pub(crate) async fn verify_trim_replay_budget(
     };
     // Protected takeover cannot use a sealed stream plan while the head is in quorum mode.
     if !snapshot.head().degraded {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let (discovery, classes) = discover_classes(snapshot, anchor, historical_classes).await?;
     let requirements = discovery
         .required_uploads()
         .ok_or(TakeoverPreparationError::Incomplete)?;
     let mut retained = SuffixBudget::default();
+    let shared = snapshot.head().uses_shared_a5();
+    let watermark = if shared {
+        Some(
+            snapshot
+                .head()
+                .acknowledged_a5_position()
+                .ok_or(FencedRestoreError::MissingA5Watermark)?,
+        )
+    } else {
+        None
+    };
+    let mut suffix = ClaimSuffix::default();
     for (range, requirement) in discovery.planner().ranges().iter().rev().zip(requirements) {
-        for class in classes.select(&requirement, false)? {
+        for class in classes.select(&requirement, shared)? {
+            if snapshot
+                .checkpoint_retention
+                .is_some_and(|policy| !policy.allows(requirement.epoch, class))
+            {
+                return Err(
+                    TakeoverPreparationError::UnknownRetentionClass(requirement.epoch).into(),
+                );
+            }
             // A gap consumes the same slot as the terminal seal that would occupy it.
             scan.inspect(snapshot, anchor, range, class, |entry| {
+                if let Some(through) = watermark {
+                    suffix.record(anchor.position, through, entry)?;
+                }
                 retained
                     .charge(anchor, entry)
                     .map_err(FencedRestoreError::from)
@@ -64,7 +87,7 @@ pub(crate) async fn verify_trim_replay_budget(
             .await?;
         }
     }
-    Ok(())
+    suffix.finish_trim(anchor.position, watermark)
 }
 
 /// Reads already sealed streams through the pin, with no retirement or slot creation.
@@ -319,6 +342,20 @@ struct ClaimSuffix {
 }
 
 impl ClaimSuffix {
+    fn finish_trim(
+        self,
+        floor: LogPosition,
+        watermark: Option<LogPosition>,
+    ) -> Result<Vec<LogEntry>, FencedRestoreError> {
+        // Only unique positions in (floor, through] enter the map.
+        if let Some(through) = watermark
+            && self.entries.len() as u64 != through.0.saturating_sub(floor.0)
+        {
+            return Err(FencedRestoreError::ArchiveFenceCoverage(through));
+        }
+        Ok(self.entries.into_values().collect())
+    }
+
     fn record(
         &mut self,
         floor: LogPosition,

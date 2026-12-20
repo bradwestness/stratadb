@@ -138,7 +138,7 @@ impl PartitionOwner {
     pub(super) async fn prepare_sealed_restore<'a, E: Env>(
         &mut self,
         env: &'a E,
-        recovery: &FencedTakeoverPlan<'_, E::PrimaryStore>,
+        recovery: &FencedTakeoverPlan<'a, E::PrimaryStore>,
         log: &E::Log,
         verified_prefix: Option<Arc<VerifiedPrefix>>,
         checkpoint: Option<SealedRecoveryAnchor>,
@@ -146,7 +146,8 @@ impl PartitionOwner {
     {
         let store = env.primary_store();
         let mut snapshot =
-            TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone());
+            TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone())
+                .with_checkpoint_retention(recovery.snapshot.checkpoint_retention);
         snapshot
             .checkpoint_plan
             .clone_from(&recovery.checkpoint_plan);
@@ -228,7 +229,8 @@ impl PartitionOwner {
                 env.primary_store(),
                 self.head.clone(),
                 self.head_token.clone(),
-            );
+            )
+            .with_checkpoint_retention(snapshot.checkpoint_retention);
             pinned.checkpoint_plan = snapshot.checkpoint_plan;
             return Ok(pinned);
         }

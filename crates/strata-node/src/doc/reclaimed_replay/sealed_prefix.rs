@@ -1,19 +1,14 @@
 //! Captures a sealed recovery digest before the journal discards its prefix.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use strata_substrate::{
-    Env, Epoch, LogDevice, LogPoint, LogReplayAnchor, SharedPrimaryStore, VersionToken,
+    Env, LogDevice, LogPoint, LogReplayAnchor, SharedPrimaryStore, VersionToken,
 };
 
-use crate::archive::TakeoverSnapshot;
-use crate::coord::{CoordError, RetentionClass, head::SealedRecoveryAnchor};
+use crate::coord::{CoordError, head::SealedRecoveryAnchor};
 use crate::doc::DocError;
-use crate::object_io::ArchiveReadback;
 use crate::repl::replica::ArchiveBarrierGuard;
 use crate::repl::{
-    ArchiveCommitProof, JournalCutOwner, PartitionOwner, ReplError, VerifiedLiveCut,
-    journal_digest, verify_archived_trim_prefix, verify_legacy_archive_startup,
+    ArchiveCommitProof, JournalCutOwner, PartitionOwner, ReplError, VerifiedLiveCut, journal_digest,
 };
 
 use super::startup::owner::VerifiedServingFold;
@@ -21,6 +16,8 @@ use super::{
     ArchivedJournalCut, DocumentReplayContext, ExpirationFold, HEADER_BYTES, ReclaimedReplayError,
     SEALED_DIGEST_BYTES, scope_at_head, startup,
 };
+
+mod archived_cut;
 
 /// Provisional digest evidence bound to an observed head and journal incarnation.
 #[derive(Debug)]
@@ -136,52 +133,6 @@ impl DocumentReplayContext {
         .await
     }
 
-    /// Verifies the exact-cut fold, restart evidence for retry expiration, and published archive bytes.
-    /// A reclaimed journal must still carry a verified digest for its previous cut.
-    /// Its retained entries must match the complete published transcript through the new cut.
-    /// The cut must fit protected replay's read budget. A retained published barrier or a
-    /// pinned immutable fold proves the expiration commit after the serving fold advances.
-    /// Supply the historical retention classes used by protected takeover.
-    /// The caller also checks deployment-specific owner startup admission before reclamation.
-    /// Publication must still recheck head authority and the live journal attachment.
-    /// Quorum owners must keep the full journal available for automatic shrink.
-    /// Owners with a staged archive queue or a published receipt requirement must keep
-    /// their current activation barrier in the journal.
-    /// The local replica retains evidence for the exact context so it can adopt a live trim.
-    pub async fn capture_archived_recovery_prefix<E: SharedPrimaryStore>(
-        self,
-        owner: &PartitionOwner,
-        env: &E,
-        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-    ) -> Result<SealedRecoveryCut, DocError> {
-        self.capture_archived_cut(&owner.capture_journal_cut_owner(), env, historical_classes)
-            .await
-    }
-
-    /// Verifies an archive-backed cut using a captured owner and committed prefix.
-    /// The publisher rechecks the current head and live journal before publication.
-    pub async fn capture_archived_cut<E: SharedPrimaryStore>(
-        self,
-        owner: &JournalCutOwner,
-        env: &E,
-        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-    ) -> Result<SealedRecoveryCut, DocError> {
-        let log = self.capture_log(owner, env)?;
-        owner.replica.sync_promised_epoch(log).await?;
-        let anchor = self.observe_prefix(owner, env, log).await?;
-        let digest = self
-            .archived_digest(owner, env, log, &anchor, historical_classes)
-            .await;
-        self.finish_prefix(
-            owner,
-            env,
-            log,
-            anchor,
-            digest.map(|(digest, witness)| (digest, Some(witness))),
-        )
-        .await
-    }
-
     async fn complete_digest(
         &self,
         owner: &JournalCutOwner,
@@ -202,59 +153,6 @@ impl DocumentReplayContext {
                 )
                 .into()
             })
-    }
-
-    async fn archived_digest<E: SharedPrimaryStore>(
-        &self,
-        owner: &JournalCutOwner,
-        env: &E,
-        log: &E::Log,
-        anchor: &LogReplayAnchor,
-        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
-    ) -> Result<([u8; SEALED_DIGEST_BYTES], TrimWitness), DocError> {
-        let head = owner.head();
-        let token = &owner.token;
-        let replica = &owner.replica;
-        startup::owner::verify_reclaimed_owner_mode(head)?;
-        if !head.degraded {
-            return Err(ReclaimedReplayError::TrimQuorumOwner.into());
-        }
-        let previous = self.previous_cut(anchor)?;
-        self.verify_expiration(log, replica, head.epoch, owner.committed)
-            .await?;
-        startup::verify_cut_tables(env, self).await?;
-        let exact_token = (!owner.allow_acknowledgement_advance).then_some(token);
-        let serving =
-            startup::owner::verify_serving_fold(env, replica, head, exact_token, self).await?;
-        let witness = self.verify_trim_witness(owner, env, log, serving).await?;
-        let store = ArchiveReadback::new(
-            env.primary_store(),
-            env.clock(),
-            startup::METADATA_READ_TIMEOUT,
-        );
-        let snapshot = TakeoverSnapshot::from_claim(&store, head.clone(), token.clone())
-            .with_acknowledgement_advance(owner.allow_acknowledgement_advance);
-        let digest = verify_archived_trim_prefix(
-            log,
-            replica,
-            &snapshot,
-            previous.as_ref(),
-            self.base,
-            witness.point,
-            historical_classes,
-        )
-        .await
-        .map_err(ReclaimedReplayError::TrimArchive)?;
-        verify_legacy_archive_startup(
-            env,
-            head,
-            self.base,
-            None,
-            Some(digest),
-            startup::METADATA_READ_TIMEOUT,
-        )
-        .await?;
-        Ok((digest, witness))
     }
 
     async fn verify_trim_witness(

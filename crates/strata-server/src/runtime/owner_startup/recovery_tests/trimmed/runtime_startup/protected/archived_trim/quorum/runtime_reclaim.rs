@@ -14,6 +14,8 @@ mod cloud;
 mod cutover;
 #[path = "runtime_reclaim/shared.rs"]
 mod shared;
+#[path = "runtime_reclaim/shared_live.rs"]
+mod shared_live;
 #[path = "runtime_reclaim/takeover.rs"]
 mod takeover;
 
