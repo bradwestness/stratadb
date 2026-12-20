@@ -102,14 +102,10 @@ pub(super) async fn activate_starting_owner(
             "shared A5 requires staged uploads and matching protected archive settings"
         );
     }
-    let verified_reclaimed_restart = ctx
-        .bootstrap_archive
-        .as_ref()
-        .is_some_and(|archive| archive.can_resume_reclaimed_owner(&token));
     if let Some(policy) = takeover
         && policy
-            .recovers_on_startup(&head, replica, verified_reclaimed_restart)
-            .await
+            .recovers_on_startup(ctx, &head, &token, replica)
+            .await?
     {
         if !head.sealed_recovery_required
             || head.shared_a5_since_epoch.is_some()

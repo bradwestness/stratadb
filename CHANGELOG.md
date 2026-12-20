@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Protected legacy A5 owners can restart when their verified journal cut covers the last activation barrier. Startup rechecks the reclaimed barrier and resumes ordinary legacy recovery using the verified upload coverage.
 - Sealed restore verifies confirmed bytes through its anchor, every replay entry it reuses, the uncommitted tail before truncation, and the successor barrier at the journal tip. It accepts an older anchor when the sealed suffix matches through the local commit and reconciles interrupted appends before preflight. New sealed claims require a checkpoint that matches the replica cache and reject commits that have advanced beyond the prepared anchor.
 - Reclaimed startup retries temporary contention on current and checkpoint manifests within its metadata read deadline. A successor's CURRENT pointer fences startup before the checkpoint read. Manifest access denials and invalid filesystem layouts return immediately with the object path and cause.
 - A stalled filesystem compaction write no longer holds Tokio runtime teardown open. Dispatched writes retain their conditional token and exclusive lock until the filesystem operation completes.

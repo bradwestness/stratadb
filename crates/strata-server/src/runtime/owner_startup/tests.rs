@@ -63,8 +63,9 @@ async fn pending_shared_shrink_opens_a_staged_worker_for_quorum_recovery() {
     assert!(pending.uses_shared_a5());
     assert!(
         !takeover
-            .recovers_on_startup(&pending, ctx.replica.as_ref().unwrap(), false)
+            .recovers_on_startup(&ctx, &pending, &token, ctx.replica.as_ref().unwrap())
             .await
+            .unwrap()
     );
     assert!(
         archive_runtime::prepare_bootstrap(&mut ctx, Some(&mut (pending.clone(), token)), None)
