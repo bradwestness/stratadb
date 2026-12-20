@@ -199,7 +199,7 @@ async fn publish_sealed_prefix(fixture: &Fixture, head: &PartitionHead) {
     publish_sealed_entries(&fixture.env, head, &entries).await;
 }
 
-async fn publish_sealed_entries(
+pub(super) async fn publish_sealed_entries(
     env: &TestEnv<impl LogDevice>,
     head: &PartitionHead,
     entries: &[LogEntry],

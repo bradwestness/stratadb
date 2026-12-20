@@ -7,6 +7,8 @@ use strata_substrate::{ByteRange, ChildObjectPage, Clock, Object, ObjectMeta, Re
 use super::protected::protected_config;
 use super::*;
 
+#[path = "legacy_a5/quorum_reclaim.rs"]
+mod quorum_reclaim;
 #[path = "legacy_a5/reclaimed_shrink.rs"]
 mod reclaimed_shrink;
 
@@ -470,6 +472,11 @@ async fn regrow_fixture(fixture: &Fixture) {
 
 async fn degraded_fixture() -> Fixture {
     let fixture = Fixture::new(Duration::from_secs(301), false).await;
+    shrink_fixture(&fixture).await;
+    fixture
+}
+
+async fn shrink_fixture(fixture: &Fixture) {
     let store = fixture.env.primary_store();
     let (head, token) = load_head(store, PARTITION).await.unwrap();
     let shrunk = head
@@ -480,5 +487,4 @@ async fn degraded_fixture() -> Fixture {
         HeadCasOutcome::Committed { .. }
     ));
     let _owner = activate(&fixture.env).await;
-    fixture
 }

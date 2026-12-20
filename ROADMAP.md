@@ -5,7 +5,7 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Now — Phase 2: Tiered Storage & Base Store
 
 - **Phase 2.3 — Shared `NodeJournal`, oldest-first trimming, lineage-aware GC & backpressure** ([specs/formats.md](specs/formats.md#32-node-wide-local-journal-formattedjournal--nodejournal), [docs/operations.md](docs/operations.md#2-graduated-backpressure))
-  - Extend runtime reclamation to quorum owners and verify restart, shrink, and takeover from worker-generated quorum cuts.
+  - Extend quorum reclamation to cloud primary stores, protected archives, and cuts beyond legacy A5 coverage. Verify takeover from worker-generated quorum cuts.
   - Retire an expired shared-only uploader within a bounded takeover from a reclaimed journal.
   - Implement cluster-wide lineage-aware two-scan `1 h` grace garbage collection (`I10`) before enabling automatic compaction of overlapping SSTs. Add RF-2 regrow flap hysteresis and graduated `RetryAfter` backpressure across upload lag, fold lag, replica lag, memtable memory, and retained journal disk (`I12`).
 - **Phase 2.4 — Stateless `object` & `memory-object` profiles** ([specs/protocol.md](specs/protocol.md#6-stateless-object-store-log-object--memory-object-profiles))

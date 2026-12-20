@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use strata_substrate::{Epoch, LogDevice, LogPoint, ObjectPath, ObjectStore, VersionToken};
 
-use crate::archive::{CheckpointRecovery, TakeoverSnapshot, verify_trim_replay_budget};
+use crate::archive::{
+    CheckpointRecovery, SealedPlanError, TakeoverSnapshot, verify_trim_replay_budget,
+};
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{PartitionHead, RetentionClass};
 use crate::repl::fenced_restore::verify_trim_uploads;
@@ -57,6 +59,35 @@ pub(crate) async fn verify_archived_trim_prefix(
     if archived::extend_retained(log, local, through, &[], start).await? != Some(cut.digest) {
         return Err(FencedRestoreError::Anchor(through));
     }
+    if snapshot
+        .head()
+        .quorum_journal_cut_barrier()
+        .is_some_and(|barrier| through.position < barrier)
+    {
+        // Legacy quorum recovery uses the local suffix and independently checks
+        // legacy A5 uploads through this cut. The live archive tail is not a replay source.
+        let observed = snapshot
+            .observe_current()
+            .await
+            .map_err(SealedPlanError::from)?;
+        return Ok(VerifiedTrimPrefix {
+            digest: cut.digest,
+            observed,
+            live_gap: None,
+        });
+    }
+    verify_trim_replay_suffix(snapshot, local, &range, scan_reads, cut, historical_classes).await
+}
+
+async fn verify_trim_replay_suffix(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    local: &ReplicaState,
+    range: &ArchiveTrimRange,
+    scan_reads: u64,
+    cut: SealedRecoveryAnchor,
+    historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+) -> Result<VerifiedTrimPrefix, FencedRestoreError> {
+    let through = cut.point;
     // Startup commits at least through the retained witness, so the selected
     // checkpoint is beyond the cut. An independent head pin can add a scan.
     let reserved = reserved_reclaimed_reads(

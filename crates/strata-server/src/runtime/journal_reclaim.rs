@@ -126,9 +126,12 @@ pub(super) async fn reclaim_current_owner(
     let policy = policy.cloned();
     let cancel = shutdown.clone();
     run_isolated(move || {
-        let allow_staged_barrier = owner.head().a5_archive_mode() == A5ArchiveMode::Staged;
-        let proof = match (&mode, owner.head().a5_archive_mode()) {
-            (ReclaimMode::Filesystem(_), A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
+        let head = owner.head();
+        let allow_staged_barrier = head.a5_archive_mode() == A5ArchiveMode::Staged;
+        let proof = match (&mode, head.a5_archive_mode()) {
+            (ReclaimMode::Filesystem(_), archive)
+                if !head.degraded || archive != A5ArchiveMode::Legacy =>
+            {
                 Some(ProofEnv::new(Arc::clone(&ctx.env)))
             }
             (ReclaimMode::Pinned, A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
@@ -151,7 +154,8 @@ pub(super) async fn reclaim_current_owner(
             cancel,
             |bound_owner, replay| async move {
                 let head = bound_owner.head();
-                let evidence = if head.uses_shared_a5()
+                let evidence = if !head.degraded
+                    || head.uses_shared_a5()
                     || head
                         .covered_staged_activation_barrier(replay.cut_point())
                         .is_some()
@@ -271,7 +275,10 @@ where
     };
     if !active_full_owner(head)
         || fold.head() != head
-        || matches!(boundary, ReclaimBoundary::BeforeBarrier(_)) && policy.is_none()
+        || !head.degraded && policy.is_some()
+        || head.degraded
+            && matches!(boundary, ReclaimBoundary::BeforeBarrier(_))
+            && policy.is_none()
         || policy.is_some_and(|policy| !policy.streams().includes(head))
     {
         return Ok(None);

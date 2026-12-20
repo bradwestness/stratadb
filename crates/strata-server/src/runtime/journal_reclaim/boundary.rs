@@ -17,6 +17,14 @@ pub(in crate::runtime) fn reclaim_boundary(
         return None;
     }
     let boundary = head.local_journal_cut_boundary()?;
+    if !head.degraded {
+        return (matches!(
+            ReclaimMode::for_context(ctx),
+            Some(ReclaimMode::Filesystem(_))
+        ) && ctx.staged_a5.is_none()
+            && ctx.bootstrap_archive.is_none())
+        .then_some(boundary);
+    }
     let allowed = match boundary {
         ReclaimBoundary::Legacy => ctx.staged_a5.is_none() && ctx.bootstrap_archive.is_none(),
         ReclaimBoundary::BeforeBarrier(_) => {

@@ -20,6 +20,7 @@ use super::{
 
 enum ArchivedCutPolicy<'a> {
     Legacy(BTreeMap<Epoch, BTreeSet<RetentionClass>>),
+    Quorum,
     Staged(&'a CheckpointRetentionPolicy),
     Shared(&'a CheckpointRetentionPolicy),
 }
@@ -31,6 +32,17 @@ struct CutArchiveCoverage<'a> {
     staged_barrier: Option<LogPoint>,
 }
 
+impl CutArchiveCoverage<'_> {
+    fn legacy(historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>) -> Self {
+        Self {
+            historical_classes,
+            retention: None,
+            retained_barrier: None,
+            staged_barrier: None,
+        }
+    }
+}
+
 impl<'a> ArchivedCutPolicy<'a> {
     async fn coverage(
         self,
@@ -40,12 +52,11 @@ impl<'a> ArchivedCutPolicy<'a> {
         match self {
             Self::Legacy(historical_classes) => {
                 startup::owner::verify_reclaimed_owner_mode(owner.head())?;
-                Ok(CutArchiveCoverage {
-                    historical_classes,
-                    retention: None,
-                    retained_barrier: None,
-                    staged_barrier: None,
-                })
+                Ok(CutArchiveCoverage::legacy(historical_classes))
+            }
+            Self::Quorum => {
+                context.verify_quorum_cut_barrier(owner).await?;
+                Ok(CutArchiveCoverage::legacy(BTreeMap::new()))
             }
             Self::Staged(retention) => {
                 let barrier = context.verify_staged_cut_barrier(owner, retention)?;
@@ -107,6 +118,19 @@ impl DocumentReplayContext {
         )
         .await
         .map(|(cut, _)| cut)
+    }
+
+    /// Verifies an earlier cut for a quorum owner whose current barrier remains committed.
+    /// The removed prefix must match the existing legacy uploads used by degraded recovery.
+    /// The publisher must hold the exact owner authority and object versions through the local cut.
+    pub async fn capture_quorum_archived_cut<E: SharedPrimaryStore>(
+        self,
+        owner: &JournalCutOwner,
+        env: &E,
+    ) -> Result<SealedRecoveryCut, DocError> {
+        self.capture_cut_with_policy(&mut owner.clone(), env, ArchivedCutPolicy::Quorum)
+            .await
+            .map(|(cut, _)| cut)
     }
 
     /// Verifies a shared A5 journal cut that retains the current activation barrier.
@@ -203,8 +227,9 @@ impl DocumentReplayContext {
         let head = owner.head();
         let token = &owner.token;
         let replica = &owner.replica;
+        let quorum = matches!(policy, ArchivedCutPolicy::Quorum);
         let coverage = policy.coverage(self, owner).await?;
-        if !head.degraded {
+        if !head.degraded && !quorum {
             return Err(ReclaimedReplayError::TrimQuorumOwner.into());
         }
         let previous = self.previous_cut(anchor)?;
@@ -256,6 +281,23 @@ impl DocumentReplayContext {
         }
         witness.staged_barrier = coverage.staged_barrier;
         Ok((verified.digest, witness, verified.live_gap))
+    }
+
+    async fn verify_quorum_cut_barrier(&self, owner: &JournalCutOwner) -> Result<(), DocError> {
+        let head = owner.head();
+        let retained = head
+            .quorum_journal_cut_barrier()
+            .filter(|&barrier| self.base.position < barrier && barrier <= owner.committed);
+        if retained.is_some()
+            && owner.replica.barrier_position_for_epoch(head.epoch).await == retained
+            && owner.replica.has_intact_barrier_for_epoch(head.epoch).await
+        {
+            return Ok(());
+        }
+        Err(ReclaimedReplayError::Invalid(
+            "quorum journal reclamation requires its retained activation barrier",
+        )
+        .into())
     }
 
     fn verify_staged_cut_barrier(

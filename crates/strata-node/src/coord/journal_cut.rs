@@ -14,7 +14,9 @@ use super::head::head_path;
 use super::head_retirement::HeadRecord;
 use super::head_store::{load_head_record, prepare_head_body};
 use super::liveness::require_current_boot;
-use super::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
+use super::{
+    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, PartitionState, TierProfile,
+};
 
 /// The local journal prefix that an A5 owner can authorize for reclamation.
 #[derive(Clone, Copy)]
@@ -55,7 +57,25 @@ impl PartitionHead {
     /// Returns the boundary for local reclamation with owner authority held through publication.
     #[must_use]
     pub fn local_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {
-        self.archived_journal_cut_boundary()
+        self.archived_journal_cut_boundary().or_else(|| {
+            self.quorum_journal_cut_barrier()
+                .map(ArchivedJournalCutBoundary::BeforeBarrier)
+        })
+    }
+
+    /// Returns the barrier retained by a local cut in a legacy quorum epoch.
+    #[must_use]
+    pub fn quorum_journal_cut_barrier(&self) -> Option<LogPosition> {
+        if self.state != PartitionState::Active
+            || self.tier_profile != TierProfile::Full
+            || !self.activated
+            || self.degraded
+            || self.sealed_recovery_required
+            || self.shared_a5_since_epoch.is_some()
+        {
+            return None;
+        }
+        self.owner_history.get(&self.epoch.0)?.first_position
     }
 
     /// Returns the archive mode's cut boundary. A pin also requires active owner authority.
