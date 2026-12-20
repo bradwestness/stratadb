@@ -219,8 +219,9 @@ impl PartitionOwner {
 
     fn cut_boundary(&self, head: &PartitionHead) -> Option<ArchivedJournalCutBoundary> {
         head.local_journal_cut_boundary().filter(|boundary| {
-            (head.degraded && matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_)))
-                == self.staged_archive.is_some()
+            !head.degraded
+                || matches!(boundary, ArchivedJournalCutBoundary::BeforeBarrier(_))
+                    == self.staged_archive.is_some()
         })
     }
 }

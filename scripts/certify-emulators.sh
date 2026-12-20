@@ -107,7 +107,8 @@ certify_s3() {
   local data_dir="$WORK_DIR/versity-data"
   mkdir -p "$data_dir/strata-test" "$data_dir/strata-journal-reclaim" \
     "$data_dir/strata-staged-journal-reclaim" "$data_dir/strata-shared-journal-reclaim" \
-    "$data_dir/strata-current-staged-journal-reclaim" "$data_dir/strata-quorum-journal-reclaim"
+    "$data_dir/strata-current-staged-journal-reclaim" "$data_dir/strata-quorum-journal-reclaim" \
+    "$data_dir/strata-staged-quorum-journal-reclaim"
 
   local vol_spec="$data_dir:/data"
   local run_args=()
@@ -159,6 +160,12 @@ certify_s3() {
   STRATA_TEST_S3_URL="s3://strata-quorum-journal-reclaim?$store_query" \
   cargo test -p strata-server --features s3-compatible --lib \
     quorum_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
+
+  AWS_ACCESS_KEY_ID=strata \
+  AWS_SECRET_ACCESS_KEY=stratapass \
+  STRATA_TEST_STAGED_QUORUM_S3_URL="s3://strata-staged-quorum-journal-reclaim?$store_query" \
+  cargo test -p strata-server --features s3-compatible --lib \
+    staged_healthy_cut_pins_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
