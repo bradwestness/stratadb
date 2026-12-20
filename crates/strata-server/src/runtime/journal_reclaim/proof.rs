@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use strata_host::PartitionJournal;
 use strata_host::journal::shared_segment::JournalTrimGuard;
-use strata_node::doc::{CommittedFold, DocumentReplayContext};
+use strata_node::doc::{CommittedFold, DocumentReplayContext, SealedRecoveryCut};
 use strata_node::repl::JournalCutOwner;
 use strata_substrate::{LogPoint, SharedPrimaryStore};
 
@@ -77,7 +77,12 @@ async fn capture_live_replay(
     guard: &JournalTrimGuard,
     staged_barrier: bool,
 ) -> Result<DocumentReplayContext> {
-    let captured = if staged_barrier {
+    let captured = if !owner.head().degraded {
+        let readback = env
+            .proof
+            .context("quorum journal reclamation requires object version evidence")?;
+        context.capture_quorum_archived_cut(owner, readback).await?
+    } else if staged_barrier {
         let policy = policy.context("staged A5 reclamation requires a protected archive policy")?;
         let readback = env
             .proof
@@ -86,24 +91,7 @@ async fn capture_live_replay(
             .capture_staged_archived_cut(owner, env.env, readback, policy.streams().retention())
             .await?
     } else if owner.head().uses_shared_a5() {
-        let policy = policy.context("shared A5 reclamation requires a protected archive policy")?;
-        let proof = env
-            .proof
-            .context("shared A5 reclamation requires object version evidence")?;
-        let retention = policy.streams().retention();
-        if proof.follows_acknowledgements() {
-            let (captured, live_gap) = context
-                .capture_shared_cut_following_acknowledgements(owner, proof, retention)
-                .await?;
-            if let Some(path) = live_gap {
-                proof.allow_live_gap_to_fill(&path)?;
-            }
-            captured
-        } else {
-            context
-                .capture_shared_archived_cut(owner, proof, retention)
-                .await?
-        }
+        capture_shared_replay(context, owner, env, policy).await?
     } else {
         let classes =
             policy.map_or_else(BTreeMap::new, |policy| policy.historical_classes().clone());
@@ -112,6 +100,31 @@ async fn capture_live_replay(
             .await?
     };
     Ok(captured.into_live_context(owner, guard.replay_anchor())?)
+}
+
+async fn capture_shared_replay(
+    context: DocumentReplayContext,
+    owner: &mut JournalCutOwner,
+    env: ReclaimEnv<'_, impl SharedPrimaryStore>,
+    policy: Option<&TakeoverPolicy>,
+) -> Result<SealedRecoveryCut> {
+    let policy = policy.context("shared A5 reclamation requires a protected archive policy")?;
+    let proof = env
+        .proof
+        .context("shared A5 reclamation requires object version evidence")?;
+    let retention = policy.streams().retention();
+    if !proof.follows_acknowledgements() {
+        return Ok(context
+            .capture_shared_archived_cut(owner, proof, retention)
+            .await?);
+    }
+    let (captured, live_gap) = context
+        .capture_shared_cut_following_acknowledgements(owner, proof, retention)
+        .await?;
+    if let Some(path) = live_gap {
+        proof.allow_live_gap_to_fill(&path)?;
+    }
+    Ok(captured)
 }
 
 async fn select_fold_cut(
