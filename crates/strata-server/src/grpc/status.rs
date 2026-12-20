@@ -187,7 +187,9 @@ pub fn map_repl_error(err: &ReplError) -> Status {
             "ACTIVATING",
             Some(unavailable_detail(v1::UnavailableReason::Activating, 0)),
         ),
-        ReplError::ReplayAnchorChanged => Status::unavailable(err.to_string()),
+        ReplError::ReplayAnchorChanged | ReplError::ReplayAnchorUnavailable => {
+            Status::unavailable(err.to_string())
+        }
         ReplError::QuorumFailed { .. }
         | ReplError::StagedArchiveTimeout { .. }
         | ReplError::StagedArchiveRequired { .. }
@@ -198,6 +200,7 @@ pub fn map_repl_error(err: &ReplError) -> Status {
         ReplError::LogMismatch { .. }
         | ReplError::MissingLogDevice
         | ReplError::ReplayEntryMismatch(_)
+        | ReplError::SharedCutoverArchive(_)
         | ReplError::Log(_)
         | ReplError::A5Gap { .. }
         | ReplError::DegradedListingCycle

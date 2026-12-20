@@ -4,6 +4,7 @@ mod catalog;
 mod catalog_discovery;
 mod catalog_store;
 mod checkpoint_recovery;
+mod checkpoint_retention;
 mod fence;
 mod fence_slot;
 mod fenced_replay;
@@ -31,6 +32,7 @@ pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
 pub(crate) use checkpoint_recovery::{
     CheckpointReadPlan, CheckpointRecovery, PlannedCheckpointReplay, starts_checkpoint_scan,
 };
+pub use checkpoint_retention::CheckpointRetentionPolicy;
 pub use fence::SegmentFence;
 pub(crate) use fence_slot::StreamFenceIntent;
 pub use fenced_replay::{FencedReplay, FencedReplayError, FencedReplayStep, TakeoverSnapshot};

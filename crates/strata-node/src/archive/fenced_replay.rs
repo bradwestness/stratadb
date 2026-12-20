@@ -61,6 +61,7 @@ pub struct TakeoverSnapshot<'a, S> {
     token: VersionToken,
     allow_acknowledgement_advance: bool,
     pub(crate) checkpoint_plan: Option<Arc<super::CheckpointReadPlan>>,
+    pub(crate) checkpoint_retention: Option<&'a super::CheckpointRetentionPolicy>,
 }
 
 impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
@@ -77,7 +78,16 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
             token,
             allow_acknowledgement_advance: false,
             checkpoint_plan: None,
+            checkpoint_retention: None,
         }
+    }
+
+    pub(crate) const fn with_checkpoint_retention(
+        mut self,
+        policy: Option<&'a super::CheckpointRetentionPolicy>,
+    ) -> Self {
+        self.checkpoint_retention = policy;
+        self
     }
 
     pub(crate) const fn with_acknowledgement_advance(mut self, allowed: bool) -> Self {
@@ -89,6 +99,7 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
         let mut snapshot = Self::from_claim(self.store, self.head.clone(), self.token.clone());
         snapshot.allow_acknowledgement_advance = self.allow_acknowledgement_advance;
         snapshot.checkpoint_plan = Some(plan);
+        snapshot.checkpoint_retention = self.checkpoint_retention;
         snapshot
     }
 

@@ -39,6 +39,10 @@ pub enum ReplError {
     MissingLogDevice,
     #[error("local journal replay anchor changed or is being replaced")]
     ReplayAnchorChanged,
+    #[error("local journal replay anchor is temporarily unavailable")]
+    ReplayAnchorUnavailable,
+    #[error("cannot verify the archived journal cut before shared A5 cutover: {0}")]
+    SharedCutoverArchive(Box<super::FencedRestoreError>),
     #[error(
         "confirmed journal entry at {0:?} disagrees with the replica cache during sealed replay"
     )]

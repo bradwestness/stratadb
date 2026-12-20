@@ -1,22 +1,37 @@
 //! Cuts over an activated protected owner to the shared archive for A5.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::RngCore;
-use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition};
+use strata_substrate::{Env, Epoch, LogDevice, LogPoint, LogPosition, LogReplayAnchor, StoreError};
 use tokio::sync::Mutex;
 
 use crate::doc::JournalUploadQueue;
 
-use crate::archive::previous_activation;
+use crate::archive::{CheckpointRetentionPolicy, TakeoverSnapshot, previous_activation};
 use crate::coord::head_store::cas_update_head_checked;
-use crate::coord::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
+use crate::coord::{
+    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, load_head_for_readback,
+};
+use crate::object_io::ArchiveReadback;
 
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_authority;
+use super::recovery_anchor::verify_startup_claim_checkpoint;
+use super::replica_replay::with_cutover_anchor;
 use super::{PartitionOwner, ReplError, staged_authority};
 
 impl PartitionOwner {
+    /// Sets the retention policy for proving a reclaimed cut before switching to shared A5.
+    /// Without this configuration only the head's retention class is trusted for that proof.
+    #[must_use]
+    pub fn with_cutover_retention(mut self, policy: Arc<CheckpointRetentionPolicy>) -> Self {
+        self.cutover_retention = Some(policy);
+        self
+    }
+
     /// Enables shared-only A5 after the first staged activation proves the journal prefix.
     ///
     /// Run this queue independently of the owner, with a continuously protected
@@ -198,7 +213,56 @@ impl PartitionOwner {
             StagedArchiveScope::verify_boot(Some(scope), env, &self.node_id).await?;
             return Ok(false);
         };
-        self.publish_shared_cutover(env, log, &next, scope).await
+        let anchor = self.verify_archived_cutover_base(env, log).await?;
+        self.publish_shared_cutover(env, log, &next, scope, anchor.as_ref())
+            .await
+    }
+
+    async fn verify_archived_cutover_base<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<Option<LogReplayAnchor>, ReplError> {
+        let checkpoint = self
+            .local_replica
+            .reclaimed_cutover_checkpoint(log, &self.head)
+            .await;
+        let Some((anchor, cut)) = self.map_fenced(checkpoint)? else {
+            return Ok(None);
+        };
+        let readback =
+            ArchiveReadback::new(env.primary_store(), env.clock(), Duration::from_secs(10));
+        let default;
+        let policy = if let Some(policy) = self.cutover_retention.as_deref() {
+            policy
+        } else {
+            default =
+                CheckpointRetentionPolicy::new([self.head.retention_class].into(), BTreeMap::new());
+            &default
+        };
+        let snapshot =
+            TakeoverSnapshot::from_claim(&readback, self.head.clone(), self.head_token.clone())
+                .with_checkpoint_retention(Some(policy));
+        if let Err(err) =
+            verify_startup_claim_checkpoint(log, &self.local_replica, &snapshot, &cut, &cut).await
+        {
+            self.check_local_not_fenced(log).await?;
+            let (head, token) = load_head_for_readback(&readback, &self.head.partition_id).await?;
+            if token != self.head_token {
+                self.set_ready(false);
+                return Err(CoordError::EpochConflict {
+                    current: head.epoch,
+                    current_owner: head.owner,
+                }
+                .into());
+            }
+            return Err(if err.is_store_outage() {
+                ReplError::Store(StoreError::Unavailable(err.to_string()))
+            } else {
+                ReplError::SharedCutoverArchive(Box::new(err))
+            });
+        }
+        Ok(Some(anchor))
     }
 
     async fn publish_shared_cutover<E: Env>(
@@ -207,11 +271,16 @@ impl PartitionOwner {
         log: &E::Log,
         next: &PartitionHead,
         scope: StagedArchiveScope,
+        reclaimed: Option<&LogReplayAnchor>,
     ) -> Result<bool, ReplError> {
         let token = self.head_token.clone();
         let outcome = cas_update_head_checked(env.primary_store(), &token, next, async || {
             self.check_local_not_fenced(log).await?;
             StagedArchiveScope::verify_boot(Some(scope), env, &self.node_id).await?;
+            if let Some(expected) = reclaimed {
+                let verified = verify_cutover_anchor(log, self.head.epoch, expected).await;
+                self.map_fenced(verified)?;
+            }
             Ok::<(), ReplError>(())
         })
         .await;
@@ -236,6 +305,21 @@ impl PartitionOwner {
             Err(err) => Err(err),
         }
     }
+}
+
+pub(super) async fn verify_cutover_anchor(
+    log: &impl LogDevice,
+    epoch: Epoch,
+    expected: &LogReplayAnchor,
+) -> Result<(), ReplError> {
+    with_cutover_anchor(log, epoch, |live| {
+        if live.as_ref() == Some(expected) {
+            Ok(())
+        } else {
+            Err(ReplError::ReplayAnchorChanged)
+        }
+    })
+    .await
 }
 
 async fn require_durable_watermark(

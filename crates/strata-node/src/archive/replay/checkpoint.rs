@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::task::Poll;
 
-use strata_substrate::{LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogPoint, LogPosition, ObjectStore};
 
 use super::{
     ArchiveReadError, ArchiveReader, CatalogReplay, HistoryBudget, ReplayError, ReplayStep,
@@ -43,6 +43,7 @@ impl<'a, S: ObjectStore> CheckpointReplay<'a, S> {
     pub(in crate::archive) async fn next(
         &mut self,
         remaining_slots: Option<&mut u64>,
+        accepts_upload: impl Fn(Epoch) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
         let replay = &mut self.replay;
@@ -50,7 +51,11 @@ impl<'a, S: ObjectStore> CheckpointReplay<'a, S> {
             return Ok(step);
         }
         if let Some(pending) = &mut replay.pending {
-            while let Some((_, frame)) = pending.peek() {
+            while let Some((upload_epoch, frame)) = pending.peek() {
+                if !accepts_upload(upload_epoch) {
+                    pending.advance();
+                    continue;
+                }
                 let (header, entry) = stle_to_log_entry(frame)?;
                 if header.position <= replay.last.position {
                     pending.advance();

@@ -60,7 +60,10 @@ impl<'a, S: ObjectStore> PlannedCheckpointReplay<'a, S> {
             let Some((through, replay)) = &mut self.active else {
                 return Err(RecoveryError::MissingSlot);
             };
-            match replay.next(remaining_slots.as_deref_mut()).await? {
+            match replay
+                .next(remaining_slots.as_deref_mut(), |_| true)
+                .await?
+            {
                 ReplayStep::Entry(entry) if entry.position <= *through => {
                     self.accepted = LogPoint {
                         position: entry.position,

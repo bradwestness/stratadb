@@ -7,7 +7,7 @@ use bytes::Bytes;
 use strata_substrate::{Epoch, LogDevice, LogEntry, LogPoint, LogReplayAnchor};
 
 use crate::coord::{PartitionHead, head::SealedRecoveryAnchor};
-use crate::repl::replica_replay::confirmed_anchor;
+use crate::repl::replica_replay::{confirmed_anchor, with_cutover_anchor};
 use crate::repl::{JournalCutOwner, MAX_FENCED_RESTORE_ENTRIES, ReplError};
 
 use super::archive_barrier::{ArchiveBarrier, ArchiveBarrierGuard};
@@ -177,18 +177,7 @@ impl ReplicaState {
         log: &impl LogDevice,
     ) -> Result<Option<LogReplayAnchor>, ReplError> {
         let state = self.inner.lock().await;
-        let anchor = confirmed_anchor(log)?;
-        if state.replay_point().position.0 == 0
-            && anchor
-                .as_ref()
-                .is_none_or(|anchor| anchor.base.point.position.0 == 0)
-        {
-            return Ok(None);
-        }
-        anchor
-            .filter(|anchor| matches_startup_anchor(&state, anchor))
-            .map(Some)
-            .ok_or(ReplError::ReplayAnchorChanged)
+        state.reclaimed_anchor(confirmed_anchor(log)?)
     }
 
     /// Publishes the proved commit and its sealed checkpoint in the same guarded journal view.
@@ -237,27 +226,82 @@ impl ReplicaState {
             return Ok(None);
         }
         let state = self.inner.lock().await;
-        let Some(checkpoint) = &state.reclaimed_checkpoint else {
+        let Some(checkpoint) = state.checkpoint_at(head, point)? else {
             return Ok(None);
         };
-        if checkpoint.generation != head.generation || checkpoint.anchor.base.point != point {
-            return Ok(None);
-        }
-        if state.needs_resync()
-            || state.commit_index < point.position
-            || !matches_startup_anchor(&state, &checkpoint.anchor)
-        {
-            return Err(ReplError::ReplayAnchorChanged);
-        }
         with_startup_anchor(log, state.promised_epoch(), &checkpoint.anchor, || {})?;
-        Ok(Some(SealedRecoveryAnchor {
-            point,
-            digest: checkpoint.digest,
-        }))
+        Ok(Some(checkpoint.sealed_cut()))
+    }
+
+    /// Binds the checkpoint to the current attachment and the attempted owner's durable promise.
+    pub(in crate::repl) async fn reclaimed_cutover_checkpoint(
+        &self,
+        log: &impl LogDevice,
+        head: &PartitionHead,
+    ) -> Result<Option<(LogReplayAnchor, SealedRecoveryAnchor)>, ReplError> {
+        let state = self.inner.lock().await;
+        with_cutover_anchor(log, head.epoch, |live| {
+            let Some(anchor) = state.reclaimed_anchor(live)? else {
+                return Ok(None);
+            };
+            let checkpoint = state
+                .checkpoint_at(head, anchor.base.point)?
+                .ok_or_else(|| {
+                    ReplError::InvalidRequest(
+                        "shared A5 cutover requires a verified journal checkpoint".into(),
+                    )
+                })?;
+            Ok(Some((anchor, checkpoint.sealed_cut())))
+        })
+        .await
+    }
+}
+
+impl ReclaimedCheckpoint {
+    fn sealed_cut(&self) -> SealedRecoveryAnchor {
+        SealedRecoveryAnchor {
+            point: self.anchor.base.point,
+            digest: self.digest,
+        }
     }
 }
 
 impl ReplicaInner {
+    fn reclaimed_anchor(
+        &self,
+        live: Option<LogReplayAnchor>,
+    ) -> Result<Option<LogReplayAnchor>, ReplError> {
+        if self.replay_point().position.0 == 0
+            && live
+                .as_ref()
+                .is_none_or(|anchor| anchor.base.point.position.0 == 0)
+        {
+            return Ok(None);
+        }
+        live.filter(|anchor| matches_startup_anchor(self, anchor))
+            .map(Some)
+            .ok_or(ReplError::ReplayAnchorChanged)
+    }
+
+    fn checkpoint_at(
+        &self,
+        head: &PartitionHead,
+        point: LogPoint,
+    ) -> Result<Option<&ReclaimedCheckpoint>, ReplError> {
+        let Some(checkpoint) = self.reclaimed_checkpoint.as_ref().filter(|checkpoint| {
+            checkpoint.generation == head.generation && checkpoint.anchor.base.point == point
+        }) else {
+            return Ok(None);
+        };
+        if self.needs_resync()
+            || self.commit_index < point.position
+            || !matches_startup_anchor(self, &checkpoint.anchor)
+        {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        Ok(Some(checkpoint))
+    }
+
     /// Promotes a captured proof only when that exact base was durably published
     /// as an oldest-first trim on the same attachment, without a reset.
     pub(in crate::repl) async fn adopt_reclaimed_proof(

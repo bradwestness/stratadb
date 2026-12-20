@@ -11,7 +11,7 @@ use strata_substrate::StoreError;
 use crate::archive_runtime::{BootstrapArchive, PreparedOwnerArchive};
 use crate::grpc::ServerContext;
 
-use super::{InstallFence, owner_head};
+use super::{InstallFence, owner_head, with_cutover_retention};
 
 type InstallResult = Result<(), (anyhow::Error, Option<Box<PartitionOwner>>)>;
 
@@ -29,7 +29,10 @@ pub(crate) async fn try_install_activated_store(
             Ok(queue) => queue,
             Err(err) => return Err((err, None)),
         };
-        owner = match owner.with_shared_a5_archive(queue).await {
+        owner = match with_cutover_retention(ctx, owner)
+            .with_shared_a5_archive(queue)
+            .await
+        {
             Ok(owner) => owner,
             Err(err) => return Err((err.into(), None)),
         };

@@ -56,11 +56,19 @@ async fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<
     archive_runtime::validate_staged_scope(ctx, owner.head())?;
     if let Some(bootstrap) = &ctx.bootstrap_archive {
         let queue = bootstrap.queue(owner.head())?;
-        Ok(owner
+        Ok(with_cutover_retention(ctx, owner)
             .with_startup_archive(ctx.env.as_ref(), queue, ctx.shared_only_a5)
             .await?)
     } else {
         Ok(owner)
+    }
+}
+
+fn with_cutover_retention(ctx: &ServerContext, owner: PartitionOwner) -> PartitionOwner {
+    if let Some(streams) = &ctx.staged_a5 {
+        owner.with_cutover_retention(Arc::clone(streams.retention()))
+    } else {
+        owner
     }
 }
 
@@ -168,7 +176,8 @@ enum StagedRetry {
 fn staged_retry(err: ReplError, owner: &PartitionOwner) -> Result<StagedRetry, ReplError> {
     match err {
         ReplError::StagedArchiveTimeout { .. } => Ok(StagedRetry::ReceiptTimeout),
-        ReplError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
+        ReplError::ReplayAnchorUnavailable
+        | ReplError::Store(StoreError::Unavailable(_) | StoreError::Indeterminate(_))
         | ReplError::Coord(
             CoordError::Store(StoreError::Unavailable(_))
             | CoordError::AmbiguousWrite(_)
@@ -291,7 +300,13 @@ fn installation_after_error(
             },
             None,
         )
-    } else if err.is::<ProofUnavailable>() || owner_recovery_unavailable(&err) {
+    } else if err.is::<ProofUnavailable>()
+        || matches!(
+            err.downcast_ref::<ReplError>(),
+            Some(ReplError::ReplayAnchorUnavailable)
+        )
+        || owner_recovery_unavailable(&err)
+    {
         (StagedRetry::ReloadAfterTemporaryError(err), owner)
     } else {
         return Err(err);

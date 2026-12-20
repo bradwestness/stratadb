@@ -275,7 +275,7 @@ pub(super) struct CutLog {
     incarnation: LogReplayIncarnation,
     reset_count: AtomicU64,
     pub(super) reset_before_save: AtomicBool,
-    write_guard: tokio::sync::Mutex<()>,
+    pub(super) write_guard: tokio::sync::Mutex<()>,
 }
 
 impl CutLog {

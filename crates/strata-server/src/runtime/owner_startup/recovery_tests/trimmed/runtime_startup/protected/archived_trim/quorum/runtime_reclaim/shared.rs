@@ -245,7 +245,7 @@ async fn reclaimed_shared_a5_rejects_a_missing_archive_cut_before_boot() {
     assert_missing_archive_cut_blocks_boot(dir.path(), &store, &before, cut).await;
 }
 
-async fn assert_missing_archive_cut_blocks_boot(
+pub(super) async fn assert_missing_archive_cut_blocks_boot(
     dir: &Path,
     store: &FilesystemObjectStore,
     before: &PartitionHead,
@@ -401,7 +401,7 @@ async fn interrupt_claim(
     pending
 }
 
-async fn reboot_for_claim(
+pub(super) async fn reboot_for_claim(
     mut env: crate::env::ServerEnv,
     store: &FilesystemObjectStore,
     node_id: &str,

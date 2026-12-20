@@ -37,7 +37,7 @@ use witness::{startup_witness, with_pinned_fold};
 enum StartupTarget<'a> {
     ReplicaOrOwner(Option<&'a str>),
     PendingSealedOwner(Epoch, &'a BTreeMap<Epoch, BTreeSet<RetentionClass>>),
-    ActivatedSharedA5(Epoch),
+    ActivatedSharedA5(Epoch, &'a crate::archive::CheckpointRetentionPolicy),
     SharedA5Standby(Epoch),
 }
 
@@ -191,9 +191,10 @@ impl ReclaimedJournalStartup {
                 )
                 .await?,
             ),
-            StartupTarget::ActivatedSharedA5(successor) => {
+            StartupTarget::ActivatedSharedA5(successor, retention) => {
                 let barrier =
-                    shared::barrier_witness(env, replica, &head, &token, &context).await?;
+                    shared::barrier_witness(env, replica, &head, &token, &context, retention)
+                        .await?;
                 (
                     successor,
                     (
@@ -203,7 +204,7 @@ impl ReclaimedJournalStartup {
                 )
             }
             StartupTarget::SharedA5Standby(successor) => {
-                shared::verify_archived_cut(env, replica, &head, &token, &context).await?;
+                shared::verify_archived_cut(env, replica, &head, &token, &context, None).await?;
                 // The standby may lack the current owner's barrier. Its local floor
                 // still needs independent evidence before the successor promise is admitted.
                 (

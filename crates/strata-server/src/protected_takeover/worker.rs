@@ -314,11 +314,11 @@ impl RecoveryWorker {
         let request = ProtectedArchiveTakeover {
             snapshot: &snapshot,
             local_replica: replica,
-            historical_classes: self.policy.historical.clone(),
+            historical_classes: self.policy.historical_classes().clone(),
             base_stagger: DEFAULT_BASE_STAGGER,
         };
         let protect = |_: &strata_node::archive::ArchiveIncarnation, class| {
-            if self.policy.streams.classes.contains(&class) {
+            if self.policy.streams.retention().protects(class) {
                 FenceRetention::Protected(store)
             } else {
                 FenceRetention::Unverified

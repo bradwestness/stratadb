@@ -10,6 +10,8 @@ use super::*;
 
 #[path = "runtime_reclaim/cloud.rs"]
 mod cloud;
+#[path = "runtime_reclaim/cutover.rs"]
+mod cutover;
 #[path = "runtime_reclaim/shared.rs"]
 mod shared;
 #[path = "runtime_reclaim/takeover.rs"]
@@ -193,16 +195,6 @@ async fn staged_server_reclaims_an_earlier_epoch_and_restarts() {
     wait_for_reclaimed_base(log, cut).await;
     assert_eq!(log.read(barrier, 1).await.unwrap()[0].position, barrier);
     node.shutdown().await.unwrap();
-
-    let mut settings = staged_config(dir.path());
-    settings.network.shared_only_a5 = true;
-    let Err(error) = RunningNode::start(settings).await else {
-        panic!("shared-only startup admitted a reclaimed journal");
-    };
-    assert!(
-        format!("{error:#}")
-            .contains("protected archive startup requires a complete local journal prefix")
-    );
 
     let restarted = RunningNode::start(staged_config(dir.path())).await.unwrap();
     let (recovered_head, _) = load_head(&store, PARTITION).await.unwrap();
