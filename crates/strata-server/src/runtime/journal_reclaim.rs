@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use strata_host::PartitionJournal;
 use strata_host::journal::shared_segment::{JournalTrimGuard, JournalTrimPlan, SegmentRollWatch};
-use strata_node::coord::PartitionHead;
+use strata_node::coord::{A5ArchiveMode, PartitionHead};
 use strata_node::doc::{CommittedFold, DocumentReplayContext};
 use strata_node::repl::JournalCutOwner;
 use strata_substrate::{Clock, Env, LogError, LogPoint, LogPosition, SharedPrimaryStore};
@@ -126,12 +126,16 @@ pub(super) async fn reclaim_current_owner(
     let policy = policy.cloned();
     let cancel = shutdown.clone();
     run_isolated(move || {
-        let proof = if !owner.head().uses_shared_a5() {
-            None
-        } else if matches!(mode, ReclaimMode::Pinned) {
-            Some(ProofEnv::for_cloud(Arc::clone(&ctx.env), owner.head())?)
-        } else {
-            Some(ProofEnv::new(Arc::clone(&ctx.env)))
+        let allow_staged_barrier = matches!(mode, ReclaimMode::Filesystem(_))
+            && owner.head().a5_archive_mode() == A5ArchiveMode::Staged;
+        let proof = match (&mode, owner.head().a5_archive_mode()) {
+            (ReclaimMode::Filesystem(_), A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
+                Some(ProofEnv::new(Arc::clone(&ctx.env)))
+            }
+            (ReclaimMode::Pinned, A5ArchiveMode::Shared) => {
+                Some(ProofEnv::for_cloud(Arc::clone(&ctx.env), owner.head())?)
+            }
+            _ => None,
         };
         let ctx = &ctx;
         let proof = proof.as_ref();
@@ -139,6 +143,7 @@ pub(super) async fn reclaim_current_owner(
             ReclaimEnv {
                 env: ctx.env.as_ref(),
                 proof,
+                allow_staged_barrier,
             },
             &log,
             &owner,
@@ -220,11 +225,16 @@ pub(super) fn supports_archived_trim(ctx: &ServerContext, head: &PartitionHead) 
 pub(super) struct ReclaimEnv<'a, E: SharedPrimaryStore> {
     pub(super) env: &'a E,
     pub(super) proof: Option<&'a ProofEnv<E>>,
+    pub(super) allow_staged_barrier: bool,
 }
 
 impl<'a, E: SharedPrimaryStore> From<&'a E> for ReclaimEnv<'a, E> {
     fn from(env: &'a E) -> Self {
-        Self { env, proof: None }
+        Self {
+            env,
+            proof: None,
+            allow_staged_barrier: false,
+        }
     }
 }
 

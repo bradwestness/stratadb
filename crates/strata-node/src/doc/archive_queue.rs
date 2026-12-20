@@ -240,7 +240,13 @@ impl JournalUploadQueue {
         self.queued
     }
 
-    pub(crate) fn verify_cut_coverage(&self, cut: LogPoint) -> Result<(), JournalUploadError> {
+    pub(crate) fn verify_bound_cut(
+        &self,
+        env: &impl Env,
+        head: &PartitionHead,
+        cut: LogPoint,
+    ) -> Result<(), JournalUploadError> {
+        self.verify_takeover_stream(env, head, &head.owner, head.owner_node_epoch)?;
         let landed = self
             .landed
             .borrow()

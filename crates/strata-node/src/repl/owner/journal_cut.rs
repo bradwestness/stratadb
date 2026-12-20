@@ -158,8 +158,7 @@ impl JournalCutOwner {
             .ok_or(ReplError::StagedArchiveRequired { epoch: head.epoch })?;
         let queue = queue.lock().await;
         queue
-            .verify_takeover_stream(env, head, &head.owner, head.owner_node_epoch)
-            .and_then(|()| queue.verify_cut_coverage(cut))
+            .verify_bound_cut(env, head, cut)
             .map_err(|err| ReplError::StagedArchiveAdmission(Box::new(err)))
     }
 

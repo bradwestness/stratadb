@@ -15,17 +15,12 @@ use strata_substrate::{
     VersionToken,
 };
 
+mod filesystem;
+
 #[derive(Default)]
 pub(in crate::runtime) struct CutEvidence(BTreeMap<ObjectPath, Option<VersionToken>>);
 
 impl CutEvidence {
-    pub(super) async fn verify(self, store: &impl ObjectStore) -> Result<(), StoreError> {
-        for (path, expected) in self.0 {
-            verify_version(store, path, expected).await?;
-        }
-        Ok(())
-    }
-
     pub(super) fn allow_live_gap_to_fill(&mut self, path: &ObjectPath) {
         // The active uploader may fill its terminal slot once the verified
         // watermark is pinned. A slot whose bytes were used stays in evidence.

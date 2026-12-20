@@ -424,12 +424,15 @@ type CutDocuments = (
     LogPoint,
 );
 
-async fn write_cut(env: &ScopedJournalEnv, documents: PartitionDocumentStore) -> CutDocuments {
+async fn write_cut(
+    env: &ScopedJournalEnv<impl ObjectStore + 'static>,
+    documents: PartitionDocumentStore,
+) -> CutDocuments {
     write_cut_after(env, documents, Duration::from_secs(301)).await
 }
 
 async fn write_cut_after(
-    env: &ScopedJournalEnv,
+    env: &ScopedJournalEnv<impl ObjectStore + 'static>,
     mut documents: PartitionDocumentStore,
     delay: Duration,
 ) -> CutDocuments {

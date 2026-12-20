@@ -2,7 +2,8 @@
 
 use std::future::{Future, ready};
 use strata_substrate::{
-    ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored,
+    ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError,
+    Stored, VersionToken,
 };
 
 use super::lock::StoreFileLocks;
@@ -23,6 +24,34 @@ impl FilesystemObjectStore {
             store: self.clone(),
             _lock: lock,
         })
+    }
+}
+
+impl FilesystemWriteReservation {
+    /// Checks a batch of object versions on one readback worker. `None` expects
+    /// the path to be absent. Reads stop between objects if the caller cancels.
+    pub async fn verify_versions(
+        &self,
+        expected: Vec<(ObjectPath, Option<VersionToken>)>,
+    ) -> Result<(), StoreError> {
+        let store = self.store.clone();
+        ReadMode::Readback
+            .run(move |check_cancelled| {
+                for (path, token) in expected {
+                    check_cancelled()
+                        .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                    let observed = match store.inner.head_blocking(&path) {
+                        Ok(meta) => Some(meta.token),
+                        Err(StoreError::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    if token != observed {
+                        return Err(StoreError::Precondition(path));
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -112,6 +141,10 @@ mod tests {
             reservation.get(&path, None).await,
             Err(StoreError::NotFound(_))
         ));
+        reservation
+            .verify_versions(vec![(path.clone(), None)])
+            .await
+            .unwrap();
         drop(reservation);
         tokio::time::timeout(Duration::from_secs(5), put)
             .await

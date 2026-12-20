@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use strata_substrate::{Epoch, LogPoint, LogReplayAnchor, ObjectPath, SharedPrimaryStore};
+use strata_substrate::{Env, Epoch, LogPoint, LogReplayAnchor, ObjectPath, SharedPrimaryStore};
 
 use crate::archive::{CheckpointRetentionPolicy, TakeoverSnapshot};
 use crate::coord::{ArchivedJournalCutBoundary, RetentionClass};
@@ -36,7 +36,6 @@ impl<'a> ArchivedCutPolicy<'a> {
         self,
         context: &DocumentReplayContext,
         owner: &JournalCutOwner,
-        env: &impl SharedPrimaryStore,
     ) -> Result<CutArchiveCoverage<'a>, DocError> {
         match self {
             Self::Legacy(historical_classes) => {
@@ -49,9 +48,7 @@ impl<'a> ArchivedCutPolicy<'a> {
                 })
             }
             Self::Staged(retention) => {
-                let barrier = context
-                    .verify_staged_cut_barrier(owner, env, retention)
-                    .await?;
+                let barrier = context.verify_staged_cut_barrier(owner, retention)?;
                 Ok(CutArchiveCoverage {
                     historical_classes: retention.historical_classes().clone(),
                     retention: Some(retention),
@@ -133,16 +130,26 @@ impl DocumentReplayContext {
     /// The protected archive must contain the exact barrier and cut, and the
     /// attached uploader must already cover the cut. Publication requires the
     /// exact captured head, queue and journal attachment.
+    /// Use the uploader's environment for admission and a readback view of that
+    /// environment's journal and primary store for the proof.
     pub async fn capture_staged_archived_cut<E: SharedPrimaryStore>(
         self,
         owner: &mut JournalCutOwner,
-        env: &E,
+        uploader_env: &impl Env,
+        readback: &E,
         retention: &CheckpointRetentionPolicy,
     ) -> Result<SealedRecoveryCut, DocError> {
         let mut candidate = owner.clone();
         candidate.allow_acknowledgement_advance = false;
+        candidate
+            .verify_staged_cut_queue(uploader_env, self.base)
+            .await?;
         let (cut, _) = self
-            .capture_cut_with_policy(&mut candidate, env, ArchivedCutPolicy::Staged(retention))
+            .capture_cut_with_policy(
+                &mut candidate,
+                readback,
+                ArchivedCutPolicy::Staged(retention),
+            )
             .await?;
         *owner = candidate;
         Ok(cut)
@@ -195,7 +202,7 @@ impl DocumentReplayContext {
         let head = owner.head();
         let token = &owner.token;
         let replica = &owner.replica;
-        let coverage = policy.coverage(self, owner, env).await?;
+        let coverage = policy.coverage(self, owner).await?;
         if !head.degraded {
             return Err(ReclaimedReplayError::TrimQuorumOwner.into());
         }
@@ -250,10 +257,9 @@ impl DocumentReplayContext {
         Ok((verified.digest, witness, verified.live_gap))
     }
 
-    async fn verify_staged_cut_barrier(
+    fn verify_staged_cut_barrier(
         &self,
         owner: &JournalCutOwner,
-        env: &impl SharedPrimaryStore,
         retention: &CheckpointRetentionPolicy,
     ) -> Result<LogPoint, DocError> {
         let head = owner.head();
@@ -264,7 +270,6 @@ impl DocumentReplayContext {
             .ok_or(ReclaimedReplayError::Invalid(
                 "staged A5 journal cut requires a protected current activation barrier",
             ))?;
-        owner.verify_staged_cut_queue(env, self.base).await?;
         Ok(barrier)
     }
 
