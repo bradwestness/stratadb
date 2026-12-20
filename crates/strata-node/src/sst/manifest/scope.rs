@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use strata_substrate::ObjectPath;
+use strata_substrate::{LogPoint, ObjectPath};
 
 use crate::coord::error::validate_segment_id;
 use crate::sst::file_id;
@@ -48,6 +48,17 @@ impl ManifestScope {
 
     pub fn current_path(&self) -> Result<ObjectPath, ManifestError> {
         self.partition_path(&self.partition_id, "manifests/current")
+    }
+
+    /// Builds the immutable published fold reference for an exact journal point.
+    pub fn cut_checkpoint_path(&self, point: LogPoint) -> Result<ObjectPath, ManifestError> {
+        if point.position.0 == 0 || point.epoch.0 == 0 {
+            return Err(ManifestError::Invalid("invalid fold checkpoint point"));
+        }
+        self.partition_path(
+            &self.partition_id,
+            &format!("manifests/cuts/{}-{}.bin", point.position.0, point.epoch.0),
+        )
     }
 
     /// Builds a table's canonical path from its source partition. Manifest

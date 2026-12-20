@@ -358,6 +358,7 @@ async fn a_manifest_with_matching_identity_but_changed_bytes_is_rejected() {
 struct TestEnv {
     node_id: &'static str,
     objects: Arc<FaultedStore>,
+    log: Option<MemoryLogDevice>,
     clock: Arc<ManualClock>,
     rng: Mutex<SmallRng>,
     transport: NoopTransport,
@@ -368,6 +369,7 @@ impl Default for TestEnv {
         Self {
             node_id: OWNER,
             objects: Arc::default(),
+            log: None,
             clock: Arc::default(),
             rng: Mutex::new(SmallRng::seed_from_u64(10)),
             transport: NoopTransport,
@@ -386,7 +388,7 @@ impl Env for TestEnv {
         &self.objects
     }
     fn log_device(&self) -> Option<&MemoryLogDevice> {
-        None
+        self.log.as_ref()
     }
     fn transport(&self) -> &NoopTransport {
         &self.transport
@@ -403,6 +405,7 @@ impl Env for TestEnv {
 }
 
 mod compaction;
+mod cut_checkpoint;
 mod persisted;
 mod publication;
 mod read_cache;
