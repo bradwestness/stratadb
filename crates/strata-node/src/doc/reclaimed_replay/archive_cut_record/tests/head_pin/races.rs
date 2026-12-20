@@ -13,6 +13,7 @@ use crate::coord::LivenessRenewer;
 use super::*;
 
 mod fence_serial;
+mod owner_adoption;
 
 #[tokio::test]
 async fn checked_retirement_on_another_partition_fences_the_pending_pin() {
@@ -399,6 +400,7 @@ impl ObjectStore for PausedPinStore {
 
 struct PinRaceEnv {
     store: PausedPinStore,
+    log: MemoryLogDevice,
     clock: ManualClock,
     rng: Mutex<SmallRng>,
     transport: NoopTransport,
@@ -408,6 +410,7 @@ impl Default for PinRaceEnv {
     fn default() -> Self {
         Self {
             store: PausedPinStore::default(),
+            log: MemoryLogDevice::default(),
             clock: ManualClock::default(),
             rng: Mutex::new(SmallRng::seed_from_u64(1)),
             transport: NoopTransport,
@@ -427,7 +430,11 @@ impl Env for PinRaceEnv {
     }
 
     fn log_device(&self) -> Option<&Self::Log> {
-        None
+        Some(&self.log)
+    }
+
+    fn local_node_epoch(&self, node_id: &str) -> Option<NonZeroU64> {
+        NonZeroU64::new(7).filter(|_| node_id == "node-a")
     }
 
     fn transport(&self) -> &Self::PeerTransport {

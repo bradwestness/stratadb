@@ -1,0 +1,181 @@
+//! Installs a durable cut pin into the same live owner that prepared it.
+
+use strata_substrate::{Env, ObjectStore, VersionToken};
+
+use crate::coord::{
+    A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead, pin_archived_journal_cut,
+};
+use crate::doc::{ArchivedJournalCut, ArchivedJournalCutRef, DocumentReplayContext};
+use crate::repl::quorum_recovery::is_active_full_same_epoch_owner;
+use crate::sst::manifest::ManifestScope;
+
+use super::{JournalCutOwner, PartitionOwner, ReplError, StoreCheck, verify_authority_in};
+
+impl PartitionOwner {
+    /// Publishes a verified replay context and pins it to this owner's head.
+    /// A retry can reuse an already pinned identical context. The owner adopts
+    /// the durable head token before returning success, so later writes retain the pin.
+    /// Returns `false` if authority moved or an existing cut must be handled first.
+    pub async fn pin_live_journal_cut(
+        &mut self,
+        env: &impl Env,
+        captured: &JournalCutOwner,
+        replay: &DocumentReplayContext,
+    ) -> Result<bool, ReplError> {
+        let scope = replay.manifest_scope();
+        if !self.can_pin_live_cut(captured, replay, scope) {
+            return Ok(false);
+        }
+        let Some((head, token)) = self.read_journal_cut_head(env, captured).await? else {
+            return Ok(false);
+        };
+
+        let store = env.primary_store();
+        let action =
+            cut_pin_action(store, captured.head.archived_journal_cut(), &head, replay).await?;
+        if action == CutPinAction::Defer {
+            return Ok(false);
+        }
+
+        self.verify_owner_boot(env, head.owner_node_epoch).await?;
+        if action == CutPinAction::Reuse {
+            if head != self.head || token != self.head_token {
+                self.set_head(head, token);
+            }
+            return Ok(true);
+        }
+
+        let cut = ArchivedJournalCut::new(&head, replay, head.archived_journal_cut())
+            .map_err(CoordError::from)?;
+        let reference = cut.publish(store, scope).await.map_err(CoordError::from)?;
+        let outcome = pin_archived_journal_cut(store, &head.partition_id, &token, reference)
+            .await
+            .map_err(ReplError::from);
+        self.finish_cut_pin(outcome)
+    }
+
+    fn finish_cut_pin(
+        &mut self,
+        outcome: Result<HeadCasOutcome, ReplError>,
+    ) -> Result<bool, ReplError> {
+        match self.map_fenced(outcome)? {
+            HeadCasOutcome::Committed { head, token } => {
+                self.set_head(head, token);
+                Ok(true)
+            }
+            HeadCasOutcome::Conflict { current, .. } => {
+                if !is_active_full_same_epoch_owner(&current, self.head.epoch, &self.node_id)
+                    || current.owner_node_epoch != self.head.owner_node_epoch
+                {
+                    return self.map_fenced(Err(ReplError::Fenced {
+                        promised_epoch: current.epoch.max(self.head.epoch),
+                    }));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn can_pin_live_cut(
+        &self,
+        captured: &JournalCutOwner,
+        replay: &DocumentReplayContext,
+        scope: &ManifestScope,
+    ) -> bool {
+        captured.matches_owner_state(self)
+            && (captured.accepts_head(&self.head, &self.head_token)
+                || captured.allow_acknowledgement_advance
+                    && head_after_cut_pin(&captured.head, &self.head))
+            && self.staged_archive.is_none()
+            && replay.expiration_point().position <= self.commit_index
+            && scope.partition_id() == self.head.partition_id
+            && scope.generation().get() == self.head.generation
+    }
+
+    async fn read_journal_cut_head(
+        &mut self,
+        env: &impl Env,
+        captured: &JournalCutOwner,
+    ) -> Result<Option<(PartitionHead, VersionToken)>, ReplError> {
+        self.require_ready_not_fenced(env).await?;
+        let observed = verify_authority_in(
+            env.primary_store(),
+            &self.head,
+            &self.node_id,
+            self.commit_index,
+            StoreCheck::Live,
+        )
+        .await;
+        let (head, token) = self.map_fenced(observed)?;
+        Ok(self
+            .matches_journal_cut_head(captured, &head)
+            .then_some((head, token)))
+    }
+
+    fn matches_journal_cut_head(&self, captured: &JournalCutOwner, head: &PartitionHead) -> bool {
+        let local_pin = self.head.archived_journal_cut();
+        head.a5_archive_mode() == A5ArchiveMode::Legacy
+            && head.shared_a5_since_epoch.is_none()
+            && head.acknowledged_a5_position() <= Some(self.commit_index)
+            && (local_pin == captured.head.archived_journal_cut()
+                || local_pin == head.archived_journal_cut())
+            && (head == &self.head
+                || self.head.acknowledgement_precedes(head)
+                || head_after_cut_pin(&self.head, head))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CutPinAction {
+    Publish,
+    Reuse,
+    Defer,
+}
+
+async fn cut_pin_action(
+    store: &impl ObjectStore,
+    captured_pin: Option<ArchivedJournalCutRef>,
+    head: &PartitionHead,
+    replay: &DocumentReplayContext,
+) -> Result<CutPinAction, CoordError> {
+    let Some(reference) = head.archived_journal_cut() else {
+        return Ok(CutPinAction::Publish);
+    };
+    let scope = replay.manifest_scope();
+    let pinned = ArchivedJournalCut::load(store, scope, reference).await?;
+    let pinned_replay = pinned.replay_context(scope)?;
+    let (owner, boot, epoch) = pinned.owner();
+    let exact = owner == head.owner
+        && boot.get() == head.owner_node_epoch
+        && epoch == head.epoch
+        && pinned_replay == *replay;
+    if Some(reference) != captured_pin && (!exact || pinned.previous() != captured_pin) {
+        return Ok(CutPinAction::Defer);
+    }
+    if exact {
+        return Ok(CutPinAction::Reuse);
+    }
+    if reference.head_revision().get() == head.revision
+        && pinned_replay.cut_point().position >= replay.cut_point().position
+    {
+        return Ok(CutPinAction::Defer);
+    }
+    Ok(CutPinAction::Publish)
+}
+
+// The evidence read separately checks the predecessor and the exact replay context.
+fn head_after_cut_pin(prior: &PartitionHead, head: &PartitionHead) -> bool {
+    let Some(reference) = head.archived_journal_cut() else {
+        return false;
+    };
+    if reference.head_revision().get() < prior.revision
+        || Some(reference) == prior.archived_journal_cut()
+    {
+        return false;
+    }
+    let mut without_pin = head.clone();
+    without_pin
+        .archived_journal_cut
+        .clone_from(&prior.archived_journal_cut);
+    &without_pin == prior || prior.acknowledgement_precedes(&without_pin)
+}

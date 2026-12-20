@@ -11,6 +11,8 @@ use crate::coord::{PartitionHead, liveness::require_current_boot, load_head_for_
 use super::super::degraded::{StoreCheck, verify_authority_in};
 use super::{PartitionOwner, ReplError, ReplicaState};
 
+mod pin;
+
 /// A partition owner and commit bound observed before verifying a journal cut.
 pub struct JournalCutOwner {
     pub(crate) head: PartitionHead,
@@ -65,8 +67,11 @@ impl JournalCutOwner {
     /// Checks whether the local owner still matches this capture.
     #[must_use]
     pub fn matches(&self, owner: &PartitionOwner) -> bool {
+        self.matches_owner_state(owner) && self.accepts_head(owner.head(), owner.head_token())
+    }
+
+    fn matches_owner_state(&self, owner: &PartitionOwner) -> bool {
         owner.is_ready()
-            && self.accepts_head(owner.head(), owner.head_token())
             && Arc::ptr_eq(owner.local_replica(), &self.replica)
             && owner.commit_index() >= self.committed
             && owner.staged_archive.is_some() == self.has_staged_archive

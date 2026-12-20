@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restarting an interrupted sealed claim verifies the immutable retry-expiration fold required by its reclaimed journal even after `CURRENT` advances. Staged archive attachment and releasing a cut that removes the active barrier are mutually exclusive within an epoch.
 
 ### Added
+- Live legacy A5 owners can adopt the token of an exact durable journal cut pin, including after a retry observes an already published cut. Later watermark updates preserve the pin.
 - An exact legacy A5 head can pin a verified immutable journal cut record with a conditional update fenced by boot supersession. Head transitions preserve the pinned reference through later acknowledgements and takeover. The cut checksum also protects the owner-history checkpoint reference. Boot fencing verifies the cut registration checksum and rejects heads that have lost their required fence serial or checksum. Cut pins, boot fencing, and ordinary head updates preserve the final six revisions for takeover, activation, shared A5 cutover, recovery from one interrupted successor boot, and the successor’s first A5 acknowledgement.
 - Added immutable archive-backed journal cut records that bind the exact replay context and preceding cut reference to the observed partition owner and head revision.
 - The filesystem-primary runtime checks for eligible sealed journal reclamation after confirmed segment rolls as well as on its periodic schedule.

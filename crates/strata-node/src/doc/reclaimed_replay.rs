@@ -85,6 +85,16 @@ pub struct DocumentReplayContext {
 }
 
 impl DocumentReplayContext {
+    /// The exact journal point whose replay metadata is captured here.
+    #[must_use]
+    pub const fn cut_point(&self) -> LogPoint {
+        self.base
+    }
+
+    pub(crate) const fn manifest_scope(&self) -> &ManifestScope {
+        &self.scope
+    }
+
     /// The retained document entry that proves expiry for retry responses through this cut.
     #[must_use]
     pub const fn expiration_point(&self) -> LogPoint {
