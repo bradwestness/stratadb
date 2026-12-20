@@ -81,9 +81,7 @@ fn fatal_document_recovery(err: &anyhow::Error) -> bool {
 
 async fn is_reclaimed_owner(owner: &PartitionOwner) -> bool {
     let head = owner.head();
-    head.degraded
-        && head.shared_a5_since_epoch.is_none()
-        && owner.local_replica().replay_base().await.position.0 != 0
+    head.degraded && owner.local_replica().replay_base().await.position.0 != 0
 }
 
 async fn wait_for_retry(ctx: &ServerContext, owner: &PartitionOwner) -> Result<bool> {

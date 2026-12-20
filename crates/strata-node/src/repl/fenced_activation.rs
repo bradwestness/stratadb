@@ -99,8 +99,7 @@ impl PartitionOwner {
                 return Err(FencedReplayError::HeadChanged.into());
             }
             Err(ReplError::Coord(CoordError::AmbiguousWrite(_)))
-                if next.a5_archive_mode() == A5ArchiveMode::Legacy
-                    && next.shared_a5_since_epoch.is_none()
+                if needs_sealed_activation_receipt(next)
                     && self.local_replica.replay_base().await.position.0 != 0 =>
             {
                 let barrier = epoch_barrier_entry(&self.head, outcome.archived_through)?;
@@ -281,6 +280,11 @@ impl PartitionOwner {
             HeadCasOutcome::Conflict { .. } => Err(FencedReplayError::HeadChanged.into()),
         }
     }
+}
+
+fn needs_sealed_activation_receipt(next: &PartitionHead) -> bool {
+    next.uses_shared_a5()
+        || (next.a5_archive_mode() == A5ArchiveMode::Legacy && next.shared_a5_since_epoch.is_none())
 }
 
 async fn resolve_sealed_activation(

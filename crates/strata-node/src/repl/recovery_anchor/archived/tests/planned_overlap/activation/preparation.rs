@@ -7,7 +7,8 @@ use crate::archive::{
     ArchivePartition, ArchiveProgress, CatalogBuilder, CheckpointRecovery, SealedPlanError,
     SegmentFence, SegmentUploader, TakeoverPreparationError, UploaderConfig, load_catalog,
 };
-use crate::coord::{A5ArchiveMode, liveness::liveness_path};
+use crate::coord::liveness::liveness_path;
+use crate::coord::{A5ArchiveMode, LivenessRenewer, head_path};
 use crate::doc::JournalUploadQueue;
 use crate::repl::{takeover_and_activate_protected_staged, verify_archived_trim_prefix};
 
@@ -253,13 +254,109 @@ async fn shared_cutover_still_reserves_historical_legacy_overlap() {
     let fixture = long_checkpoint_prefix(2, true).await.0;
     seal(&fixture, &fixture.store, 3).await;
     let env = Arc::new(activation_env(fixture));
+    let original = load_head(env.primary_store(), PARTITION).await.unwrap();
+    let result = take_over_shared(&env).await;
+    assert_budget_rejected(result, &env, original, 3).await;
+}
+
+#[tokio::test]
+async fn shared_reclaimed_takeover_checks_the_gap_budget_before_retirement() {
+    let fixture = long_checkpoint_prefix(2, true).await.0;
+    let env = Arc::new(activation_env(fixture));
+    let fixture = env.fixture();
+    let original = load_head(&fixture.store, PARTITION).await.unwrap();
+    let head_token = fixture
+        .store
+        .head(&head_path(PARTITION).unwrap())
+        .await
+        .unwrap()
+        .token;
+
+    assert!(matches!(
+        take_over_shared(&env).await,
+        Err(ProtectedTakeoverError::Preparation(TakeoverPreparationError::Plan(
+            SealedPlanError::SlotLimit { required, limit: MAX_PLANNED_RESTORE_SLOTS }
+        ))) if required > MAX_PLANNED_RESTORE_SLOTS
+    ));
+    let head = fixture
+        .store
+        .head(&head_path(PARTITION).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(head.token, head_token);
+    assert_eq!(
+        load_head(&fixture.store, PARTITION).await.unwrap(),
+        original
+    );
+    assert!(matches!(
+        fixture
+            .store
+            .head(&liveness_path(&fixture.head.owner).unwrap())
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        fixture.store.head(&slot_path(fixture, 3)).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn shared_reclaimed_takeover_rebudgets_when_an_in_flight_segment_fills_the_gap() {
+    let fixture = long_checkpoint_prefix(1, true).await.0;
+    let env = Arc::new(activation_env(fixture));
+    let fixture = env.fixture();
+    let original = load_head(&fixture.store, PARTITION).await.unwrap();
+    let head = &fixture.head;
+    LivenessRenewer::new(
+        &head.owner,
+        "local",
+        "http://127.0.0.1:9000",
+        head.owner_node_epoch + 1,
+    )
+    .unwrap()
+    .renew(env.as_ref())
+    .await
+    .unwrap();
+    let liveness = liveness_path(&head.owner).unwrap();
+    let boot_token = fixture.store.head(&liveness).await.unwrap().token;
+    *env.store.segment_at_fence_create.lock().unwrap() = Some((2, fixture.entries[2].clone()));
+
+    assert!(matches!(
+        take_over_shared(&env).await,
+        Err(ProtectedTakeoverError::RetryFence { sequence: 2, .. })
+    ));
+    assert!(matches!(
+        take_over_shared(&env).await,
+        Err(ProtectedTakeoverError::Preparation(TakeoverPreparationError::Plan(
+            SealedPlanError::SlotLimit { required, limit: MAX_PLANNED_RESTORE_SLOTS }
+        ))) if required > MAX_PLANNED_RESTORE_SLOTS
+    ));
+    assert_eq!(
+        load_head(&fixture.store, PARTITION).await.unwrap(),
+        original
+    );
+    assert_eq!(
+        fixture.store.head(&liveness).await.unwrap().token,
+        boot_token
+    );
+    assert!(fixture.store.head(&slot_path(fixture, 2)).await.is_ok());
+    assert!(matches!(
+        fixture.store.head(&slot_path(fixture, 3)).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+pub(super) async fn take_over_shared(
+    env: &Arc<ActivationEnv>,
+) -> Result<FailoverOutcome, ProtectedTakeoverError> {
     let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
         .await
         .unwrap();
     assert!(snapshot.head().requires_protected_a5_recovery());
     let partition = ArchivePartition::parse(PARTITION).unwrap();
     let (handle, _uploader) = SegmentUploader::new_for_partition(
-        Arc::clone(&env),
+        Arc::clone(env),
         UploaderConfig {
             generation: snapshot.head().generation,
             retention_class: snapshot.head().retention_class,
@@ -278,8 +375,8 @@ async fn shared_cutover_still_reserves_historical_legacy_overlap() {
         NonZeroUsize::new(8).unwrap(),
     )
     .unwrap();
-    let result = Box::pin(takeover_and_activate_protected_staged(
-        &*env,
+    Box::pin(takeover_and_activate_protected_staged(
+        env.as_ref(),
         "node-b",
         &mut LivenessTracker::default(),
         &mut StormGuard::default(),
@@ -292,10 +389,7 @@ async fn shared_cutover_still_reserves_historical_legacy_overlap() {
         |_, _| FenceRetention::Protected(env.primary_store()),
         Arc::new(AsyncMutex::new(queue)),
     ))
-    .await;
-
-    let original = (snapshot.head().clone(), snapshot.token().clone());
-    assert_budget_rejected(result, &env, original, 3).await;
+    .await
 }
 
 #[tokio::test]

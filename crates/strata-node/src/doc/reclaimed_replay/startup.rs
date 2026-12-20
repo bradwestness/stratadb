@@ -1,5 +1,6 @@
 //! Establishes a committed document replay floor before startup can publish liveness.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use crate::TierProfile;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, PartitionState,
-    load_head_for_readback,
+    RetentionClass, load_head_for_readback,
 };
 use crate::doc::DocError;
 use crate::object_io::MetadataIo;
@@ -27,14 +28,28 @@ use super::{DocumentReplayContext, ReclaimedReplayError};
 
 pub(super) mod owner;
 mod pending;
+mod shared;
 mod witness;
 
-use witness::startup_witness;
 pub(super) use witness::verify_pinned_fold;
+use witness::{startup_witness, with_pinned_fold};
 
 enum StartupTarget<'a> {
     ReplicaOrOwner(Option<&'a str>),
-    PendingSealedOwner(Epoch),
+    PendingSealedOwner(Epoch, &'a BTreeMap<Epoch, BTreeSet<RetentionClass>>),
+    ActivatedSharedA5(Epoch),
+    SharedA5Standby(Epoch),
+}
+
+fn protected_successor_promise(head: &PartitionHead) -> Result<Epoch, ReclaimedReplayError> {
+    // The claim CAS can be interrupted after a durable successor promise.
+    head.epoch
+        .0
+        .checked_add(1)
+        .map(Epoch)
+        .ok_or(ReclaimedReplayError::Invalid(
+            "protected owner epoch exhausted",
+        ))
 }
 
 pub(super) const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -157,26 +172,45 @@ impl ReclaimedJournalStartup {
             .ok_or(ReclaimedReplayError::ExpiryProof(context.expiration_entry))?;
         context.verify_expiration_entry(&expiration)?;
         verify_cut_tables(env, &context).await?;
-        let (node_id, max_promise, sealed_witness) = match target {
-            StartupTarget::ReplicaOrOwner(node_id) => (node_id, head.epoch, None),
-            StartupTarget::PendingSealedOwner(successor) => (
-                None,
-                successor,
-                pending::checkpoint_witness(env, replica, &head, &token, &context).await?,
+        let (max_promise, (witness, legacy_archive_verified)) = match target {
+            StartupTarget::ReplicaOrOwner(node_id) => (
+                head.epoch,
+                startup_witness(env, replica, &head, &token, &context, &expiration, node_id)
+                    .await?,
             ),
-        };
-        let (witness, legacy_archive_verified) = match sealed_witness {
-            Some(witness) => {
-                let witness = if let Some(fold) = context.expiration_fold {
-                    let pinned = verify_pinned_fold(env, replica, &head, &context, fold).await?;
-                    std::cmp::max_by_key(witness, pinned, |entry| entry.position)
-                } else {
-                    witness
-                };
-                (witness, false)
+            StartupTarget::PendingSealedOwner(successor, historical_classes) => (
+                successor,
+                pending::startup_witness(
+                    env,
+                    replica,
+                    &head,
+                    &token,
+                    &context,
+                    &expiration,
+                    historical_classes,
+                )
+                .await?,
+            ),
+            StartupTarget::ActivatedSharedA5(successor) => {
+                let barrier =
+                    shared::barrier_witness(env, replica, &head, &token, &context).await?;
+                (
+                    successor,
+                    (
+                        with_pinned_fold(env, replica, &head, &context, barrier).await?,
+                        false,
+                    ),
+                )
             }
-            None => {
-                startup_witness(env, replica, &head, &token, &context, &expiration, node_id).await?
+            StartupTarget::SharedA5Standby(successor) => {
+                shared::verify_archived_cut(env, replica, &head, &token, &context).await?;
+                // The standby may lack the current owner's barrier. Its local floor
+                // still needs independent evidence before the successor promise is admitted.
+                (
+                    successor,
+                    startup_witness(env, replica, &head, &token, &context, &expiration, None)
+                        .await?,
+                )
             }
         };
         Ok(Self {

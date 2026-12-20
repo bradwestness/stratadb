@@ -1,4 +1,5 @@
 use strata_substrate::LogEntry;
+use thiserror::Error;
 
 use crate::repl::estimated_entry_wire_bytes;
 
@@ -9,6 +10,23 @@ pub(crate) const MAX_FENCED_RESTORE_ENTRIES: usize = 65_536;
 pub(crate) const MAX_PLANNED_RESTORE_SLOTS: u64 = 65_536;
 pub(crate) const PLANNED_RESTORE_PASSES: u64 = 2;
 const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
+
+/// The replay suffix exceeds its in-memory entry or wire-byte limit.
+#[derive(Debug, Error)]
+#[error(
+    "archive restore exceeds the in-memory budget of {MAX_FENCED_RESTORE_ENTRIES} entries or \
+     {MAX_ESTIMATED_BYTES} estimated bytes"
+)]
+pub struct ReplayBudgetExceeded;
+
+impl From<ReplayBudgetExceeded> for FencedRestoreError {
+    fn from(_: ReplayBudgetExceeded) -> Self {
+        Self::ReplayBudgetExceeded {
+            max_entries: MAX_FENCED_RESTORE_ENTRIES,
+            max_estimated_bytes: MAX_ESTIMATED_BYTES,
+        }
+    }
+}
 
 /// Tracks archive reads after both sealed passes have been reserved.
 pub(super) struct CanonicalReadBudget {
@@ -74,33 +92,21 @@ pub(crate) struct ReplayBudget {
 }
 
 impl ReplayBudget {
-    pub(crate) fn add_entry(&mut self, entry: &LogEntry) -> Result<(), FencedRestoreError> {
+    pub(crate) fn add_entry(&mut self, entry: &LogEntry) -> Result<(), ReplayBudgetExceeded> {
         self.add(estimated_entry_wire_bytes(entry))
     }
 
-    pub(super) fn add(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
+    pub(super) fn add(&mut self, bytes: usize) -> Result<(), ReplayBudgetExceeded> {
         if self.entries == MAX_FENCED_RESTORE_ENTRIES {
-            return Err(Self::exceeded());
+            return Err(ReplayBudgetExceeded);
         }
-        self.grow(bytes)?;
-        self.entries += 1;
-        Ok(())
-    }
-
-    fn grow(&mut self, bytes: usize) -> Result<(), FencedRestoreError> {
         let estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         if estimated_bytes > MAX_ESTIMATED_BYTES {
-            return Err(Self::exceeded());
+            return Err(ReplayBudgetExceeded);
         }
         self.estimated_bytes = estimated_bytes;
+        self.entries += 1;
         Ok(())
-    }
-
-    const fn exceeded() -> FencedRestoreError {
-        FencedRestoreError::ReplayBudgetExceeded {
-            max_entries: MAX_FENCED_RESTORE_ENTRIES,
-            max_estimated_bytes: MAX_ESTIMATED_BYTES,
-        }
     }
 }
 
@@ -129,14 +135,8 @@ mod tests {
     fn byte_budget_accepts_the_limit_and_rejects_the_next_byte() {
         let mut budget = ReplayBudget::default();
         budget.add(MAX_ESTIMATED_BYTES - 1).unwrap();
-        assert!(matches!(
-            budget.add(2),
-            Err(FencedRestoreError::ReplayBudgetExceeded { .. })
-        ));
+        assert!(matches!(budget.add(2), Err(ReplayBudgetExceeded)));
         budget.add(1).unwrap();
-        assert!(matches!(
-            budget.add(1),
-            Err(FencedRestoreError::ReplayBudgetExceeded { .. })
-        ));
+        assert!(matches!(budget.add(1), Err(ReplayBudgetExceeded)));
     }
 }

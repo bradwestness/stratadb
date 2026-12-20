@@ -105,10 +105,7 @@ pub(super) async fn activate_starting_owner(
             .recovers_on_startup(ctx, &head, &token, replica)
             .await?
     {
-        if !head.sealed_recovery_required
-            || head.shared_a5_since_epoch.is_some()
-            || ctx.shared_only_a5
-        {
+        if !head.uses_shared_a5() && (!head.sealed_recovery_required || ctx.shared_only_a5) {
             require_complete_recovery_journal(ctx).await?;
         }
         return Ok(Startup::RecoverProtected);

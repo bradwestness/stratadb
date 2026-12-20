@@ -1,11 +1,12 @@
 //! Verifies journal checkpoints across protected preparation, claim, and restart.
 
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 
-use crate::archive::TakeoverSnapshot;
-use crate::coord::PartitionHead;
+use crate::archive::{TakeoverSnapshot, read_claim_suffix};
 use crate::coord::head::SealedRecoveryAnchor;
+use crate::coord::{PartitionHead, RetentionClass};
 use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
 
 mod archived;
@@ -23,16 +24,85 @@ pub(crate) async fn verify_startup_claim_checkpoint(
     cut: &SealedRecoveryAnchor,
     pin: &SealedRecoveryAnchor,
 ) -> Result<(), FencedRestoreError> {
-    if !matches_history(local, snapshot, pin.point, cut.point.position).await? {
-        return Err(FencedRestoreError::Anchor(pin.point));
-    }
-    let mut remaining_slots = super::MAX_PLANNED_RESTORE_SLOTS;
-    let prefix =
-        archived::scan_through_cut(snapshot, cut, None, Some(&mut remaining_slots)).await?;
-    if archived::extend_retained(log, local, pin.point, &[], prefix).await? != Some(pin.digest) {
+    if inspect_startup_claim_checkpoint(log, local, snapshot, cut, pin)
+        .await?
+        .is_some()
+    {
         return Err(FencedRestoreError::Anchor(pin.point));
     }
     Ok(())
+}
+
+/// Checks the local checkpoint, retaining the archive scan for a replay over a stale tail.
+pub(crate) async fn inspect_startup_claim_checkpoint(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: &SealedRecoveryAnchor,
+    pin: &SealedRecoveryAnchor,
+) -> Result<Option<StartupCheckpointReplay>, FencedRestoreError> {
+    let mut remaining_slots = super::MAX_PLANNED_RESTORE_SLOTS;
+    if pin.point.position < cut.point.position {
+        if !matches_history(local, snapshot, cut.point, cut.point.position).await? {
+            return Err(FencedRestoreError::Anchor(cut.point));
+        }
+        archived::scan_through_cut(snapshot, cut, Some(pin), Some(&mut remaining_slots)).await?;
+        return Ok(None);
+    }
+    let matches = matches_history(local, snapshot, pin.point, cut.point.position).await?;
+    let prefix =
+        archived::scan_through_cut(snapshot, cut, None, Some(&mut remaining_slots)).await?;
+    if matches
+        && archived::extend_retained(log, local, pin.point, &[], prefix.clone()).await?
+            == Some(pin.digest)
+    {
+        return Ok(None);
+    }
+    if pin.point.position == cut.point.position {
+        return Err(FencedRestoreError::Anchor(pin.point));
+    }
+    Ok(Some(StartupCheckpointReplay {
+        prefix,
+        used_slots: super::MAX_PLANNED_RESTORE_SLOTS - remaining_slots,
+    }))
+}
+
+/// Verified archive prefix and consumed reads from checking a reclaimed startup checkpoint.
+pub(crate) struct StartupCheckpointReplay {
+    prefix: Sha256,
+    used_slots: u64,
+}
+
+impl StartupCheckpointReplay {
+    /// Verifies the sealed suffix above an independently proved local commit floor.
+    pub(crate) async fn verify(
+        self,
+        log: &impl LogDevice,
+        local: &ReplicaState,
+        snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+        pin: &SealedRecoveryAnchor,
+        floor: LogPoint,
+        historical_classes: &BTreeMap<strata_substrate::Epoch, BTreeSet<RetentionClass>>,
+    ) -> Result<(), FencedRestoreError> {
+        if pin.point.position <= floor.position {
+            return Err(FencedRestoreError::Anchor(pin.point));
+        }
+        let replay = read_claim_suffix(
+            snapshot,
+            floor,
+            pin.point.position,
+            self.used_slots,
+            historical_classes.clone(),
+        )
+        .await?;
+        if replay.first().map(|entry| entry.position.0) != floor.position.0.checked_add(1)
+            || archived::extend_retained(log, local, pin.point, &replay, self.prefix).await?
+                != Some(pin.digest)
+        {
+            return Err(FencedRestoreError::Anchor(pin.point));
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn capture(

@@ -25,7 +25,10 @@ async fn reclaimed_legacy_takeover_installs_after_losing_its_activation_receipt(
     let replica = ctx.replica.as_ref().unwrap();
     assert_eq!(replica.replay_base().await, fixture.cut);
     assert!(ctx.owner_store().await.is_none());
-    let env = activation_env(Arc::clone(&ctx.env), ActivationFault::LostReceipt);
+    let env = activation_env(
+        Arc::clone(&ctx.env),
+        ActivationFault::LostReceipt(Epoch(before.epoch.0 + 1)),
+    );
     let outcome = attempt_takeover(replica, &env, &before).await.unwrap();
     let FailoverOutcome::BecameOwner {
         owner, barrier_pos, ..
@@ -70,7 +73,8 @@ async fn reclaimed_legacy_takeover_installs_after_losing_its_activation_receipt(
 }
 
 pub(super) enum ActivationFault {
-    LostReceipt,
+    None,
+    LostReceipt(Epoch),
     Reject,
     RejectClaim,
     AfterClaim,
@@ -127,26 +131,44 @@ pub(super) async fn attempt_takeover(
 pub(super) async fn interrupt_staged_claim(
     replica: &Arc<ReplicaState>,
     env: Arc<ServerEnvWithStore<ActivationWriteStore>>,
+    node_id: &str,
     before: &PartitionHead,
     base: LogPoint,
 ) {
+    let err = attempt_staged_claim(replica, env, node_id, before, base)
+        .await
+        .err()
+        .expect("the staged claim should be interrupted after publication");
+    assert!(
+        format!("{err:#}").contains("claim receipt interrupted"),
+        "{err:#}"
+    );
+}
+
+pub(super) async fn attempt_staged_claim(
+    replica: &Arc<ReplicaState>,
+    env: Arc<ServerEnvWithStore<ActivationWriteStore>>,
+    node_id: &str,
+    before: &PartitionHead,
+    base: LogPoint,
+) -> Result<FailoverOutcome, ProtectedTakeoverError> {
     let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
         .await
         .unwrap();
-    let (handle, _uploader) = SegmentUploader::new_for_partition(
+    let (handle, uploader) = SegmentUploader::new_for_partition(
         Arc::clone(&env),
         UploaderConfig {
             generation: before.generation,
             retention_class: before.retention_class,
-            node_id: PEER.into(),
-            node_epoch: env.local_node_epoch(PEER).unwrap().get(),
+            node_id: node_id.into(),
+            node_epoch: env.local_node_epoch(node_id).unwrap().get(),
             flush_tick: Duration::from_millis(100),
             max_in_flight: 1,
         },
         ArchivePartition::P0,
     )
     .unwrap();
-    let (queue, _receipts) = strata_node::doc::JournalUploadQueue::new(
+    let (queue, mut receipts) = strata_node::doc::JournalUploadQueue::new(
         handle,
         ArchivePartition::P0,
         base,
@@ -159,11 +181,23 @@ pub(super) async fn interrupt_staged_claim(
         historical_classes: BTreeMap::new(),
         base_stagger: Duration::ZERO,
     };
-    let result = tokio::time::timeout(
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let uploader = tokio::spawn(uploader.run_until(async {
+        let _ = stopped.await;
+    }));
+    let (stop_collector, collector_stopped) = tokio::sync::oneshot::channel();
+    let collector = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = collector_stopped => {}
+            () = async { while receipts.next().await.unwrap().is_some() {} } => {}
+        }
+    });
+    let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         Box::pin(takeover_and_activate_protected_staged(
             env.as_ref(),
-            PEER,
+            node_id,
             &mut LivenessTracker::default(),
             &mut StormGuard::default(),
             request,
@@ -171,12 +205,12 @@ pub(super) async fn interrupt_staged_claim(
             Arc::new(tokio::sync::Mutex::new(queue)),
         )),
     )
-    .await
-    .unwrap();
-    let err = result
-        .err()
-        .expect("the staged claim should be interrupted after publication");
-    assert!(format!("{err:#}").contains("claim receipt interrupted"));
+    .await;
+    let _ = stop.send(());
+    uploader.await.unwrap().unwrap();
+    let _ = stop_collector.send(());
+    collector.await.unwrap();
+    outcome.unwrap()
 }
 
 pub(super) struct ActivationWriteStore {
@@ -185,6 +219,12 @@ pub(super) struct ActivationWriteStore {
     fault: ActivationFault,
     unavailable_reads: AtomicUsize,
     failed_reads: AtomicUsize,
+}
+
+impl ActivationWriteStore {
+    pub(super) fn failed_reads(&self) -> usize {
+        self.failed_reads.load(Ordering::Relaxed)
+    }
 }
 
 impl ObjectStore for ActivationWriteStore {
@@ -228,7 +268,9 @@ impl ObjectStore for ActivationWriteStore {
                 (ActivationFault::RejectClaim, false) => {
                     return Err(StoreError::Unavailable("claim write interrupted".into()));
                 }
-                (ActivationFault::LostReceipt, true) => lose_receipt = true,
+                (ActivationFault::LostReceipt(epoch), true) if head.epoch == *epoch => {
+                    lose_receipt = true;
+                }
                 (ActivationFault::AfterClaim, false) => interrupt_claim = true,
                 _ => {}
             }

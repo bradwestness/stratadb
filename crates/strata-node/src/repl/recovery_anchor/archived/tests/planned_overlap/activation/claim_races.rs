@@ -238,6 +238,7 @@ pub(super) struct ActivationStore {
     pub(super) fixture: Fixture,
     pub(super) late_catalog: Mutex<Option<CatalogDraft>>,
     pub(super) late_segment: Mutex<Option<(u64, LogEntry)>>,
+    pub(super) segment_at_fence_create: Mutex<Option<(u64, LogEntry)>>,
     reset: Option<ResetOnRead>,
     reset_after_put: Option<ResetAfterWrite>,
     lose_reset_receipt: bool,
@@ -268,10 +269,35 @@ impl ActivationStore {
             fixture,
             late_catalog: Mutex::new(None),
             late_segment: Mutex::new(None),
+            segment_at_fence_create: Mutex::new(None),
             reset: None,
             reset_after_put: None,
             lose_reset_receipt: false,
             fail_head_read: AtomicBool::new(false),
+        }
+    }
+
+    async fn publish_late_segment(
+        &self,
+        path: &ObjectPath,
+        pending: &Mutex<Option<(u64, LogEntry)>>,
+    ) {
+        let segment = {
+            let mut pending = pending.lock().unwrap();
+            pending
+                .as_ref()
+                .is_some_and(|(sequence, _)| path == &slot_path(&self.fixture, *sequence))
+                .then(|| pending.take().unwrap())
+        };
+        if let Some((sequence, entry)) = segment {
+            self.fixture
+                .persist_slot(
+                    &self.fixture.head,
+                    self.fixture.head.retention_class,
+                    sequence,
+                    &[entry],
+                )
+                .await;
         }
     }
 }
@@ -291,23 +317,7 @@ impl ObjectStore for ActivationStore {
         }
         let result = self.fixture.store.get(path, range).await;
         if matches!(result, Err(StoreError::NotFound(_))) {
-            let late_segment = {
-                let mut pending = self.late_segment.lock().unwrap();
-                pending
-                    .as_ref()
-                    .is_some_and(|(sequence, _)| path == &slot_path(&self.fixture, *sequence))
-                    .then(|| pending.take().unwrap())
-            };
-            if let Some((sequence, entry)) = late_segment {
-                self.fixture
-                    .persist_slot(
-                        &self.fixture.head,
-                        self.fixture.head.retention_class,
-                        sequence,
-                        &[entry],
-                    )
-                    .await;
-            }
+            self.publish_late_segment(path, &self.late_segment).await;
         }
         let object = result?;
         if let Some(reset) = &self.reset
@@ -332,6 +342,10 @@ impl ObjectStore for ActivationStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
+        if matches!(mode, PutMode::Create) {
+            self.publish_late_segment(path, &self.segment_at_fence_create)
+                .await;
+        }
         let reset = self
             .reset_after_put
             .as_ref()

@@ -18,8 +18,8 @@ mod quorum_recovery;
 pub mod reconfig;
 mod recovery_anchor;
 pub(crate) use recovery_anchor::{
-    hash_entry as hash_recovery_entry, journal_digest, verify_archived_trim_prefix,
-    verify_startup_claim_checkpoint,
+    hash_entry as hash_recovery_entry, inspect_startup_claim_checkpoint, journal_digest,
+    verify_archived_trim_prefix, verify_startup_claim_checkpoint,
 };
 pub mod regrow;
 pub mod replica;
@@ -37,6 +37,7 @@ pub use failover::{
     FailoverOutcome, FencedTakeoverPlan, compute_archive_fence, takeover_and_activate,
     takeover_and_activate_from_archive,
 };
+pub use fenced_restore::ReplayBudgetExceeded;
 pub use fenced_restore::{
     FencedRecoverySource, FencedRestoreError, FencedRestoreOutcome, restore_fenced_journal,
 };
