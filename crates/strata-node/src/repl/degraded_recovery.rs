@@ -129,6 +129,25 @@ pub(crate) async fn verify_legacy_archive_startup<E: Env>(
         .await
 }
 
+/// Checks a covered activation barrier in the same published archive view as the cut digest.
+pub(crate) async fn verify_legacy_archive_barrier<E: Env>(
+    env: &E,
+    head: &PartitionHead,
+    cut: LogPoint,
+    barrier: LogPoint,
+    expected_digest: [u8; 32],
+    io_timeout: Duration,
+) -> Result<(), ReplError> {
+    let store = ArchiveReadback::new(env.primary_store(), env.clock(), io_timeout);
+    let archive = Archive::load(&store, head, StoreCheck::StagedRecovery, cut.position).await?;
+    archive
+        .verify_published_prefix(&store, head, cut, None, Some(expected_digest))
+        .await?;
+    archive
+        .verify_activation_barrier(&store, head, barrier)
+        .await
+}
+
 async fn require_acknowledged_expiration(
     store: &impl ObjectStore,
     head: &PartitionHead,

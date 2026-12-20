@@ -81,7 +81,13 @@ async fn capture_live_replay(
         let readback = env
             .proof
             .context("quorum journal reclamation requires object version evidence")?;
-        context.capture_quorum_archived_cut(owner, readback).await?
+        context
+            .capture_quorum_archived_cut_with_retention(
+                owner,
+                readback,
+                policy.map(|policy| policy.streams().retention().as_ref()),
+            )
+            .await?
     } else if staged_barrier {
         let policy = policy.context("staged A5 reclamation requires a protected archive policy")?;
         let readback = env

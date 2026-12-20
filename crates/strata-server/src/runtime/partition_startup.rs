@@ -12,7 +12,9 @@ use strata_node::coord::{
 use strata_node::doc::{DocError, DocumentReplayContext, ReclaimedReplayError, SealedRecoveryCut};
 use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
 use strata_node::sst::{SstStoreError, manifest::ManifestError};
-use strata_substrate::{Env, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken};
+use strata_substrate::{
+    Env, LogPoint, LogPosition, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken,
+};
 use tokio::time::{Instant, sleep_until};
 
 use crate::config::{NetworkConfig, ServerConfig};
@@ -30,7 +32,7 @@ type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
 const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
 const RECLAIMED_STORAGE_RETRIES: usize = 3;
 const RECLAIMED_STORAGE_RETRY_WINDOW: Duration = Duration::from_secs(60);
-const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct StartupPartition {
     pub(super) replica: Arc<ReplicaState>,
@@ -97,7 +99,13 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
             .map(Some);
         }
         if let Some(streams) = protected_streams {
-            verify_protected_restart(network, streams, head, node_id)?;
+            if let Some(watermark) =
+                verify_protected_restart(network, streams, head, node_id, Some(base))?
+            {
+                return Ok(Some(ReclaimedStartupTarget::PendingLegacyRegrow(
+                    node_id, watermark,
+                )));
+            }
             if head.owner == node_id && head.sealed_recovery_required {
                 return Ok(Some(ReclaimedStartupTarget::PendingSealedOwner(
                     node_id,
@@ -197,7 +205,7 @@ async fn prove_reclaimed_partition<'a, E: SharedPrimaryStore>(
 
 async fn load_reclaimed_head<E: Env>(env: &E, partition: &str) -> Result<HeadRecord, DocError> {
     tokio::time::timeout(
-        HEAD_READ_TIMEOUT,
+        METADATA_READ_TIMEOUT,
         load_head_for_readback(env.primary_store(), partition),
     )
     .await
@@ -271,6 +279,7 @@ pub async fn capture_archived_recovery_prefix<E: SharedPrimaryStore>(
             policy.streams(),
             owner.head(),
             &config.node.node_id,
+            None,
         )?;
     }
     Ok(context
@@ -289,7 +298,8 @@ fn verify_protected_restart(
     streams: &ProtectedStreams,
     head: &PartitionHead,
     node_id: &str,
-) -> Result<()> {
+    base: Option<LogPoint>,
+) -> Result<Option<LogPosition>> {
     if head.uses_shared_a5() {
         ensure!(
             network.stages_a5()
@@ -298,7 +308,7 @@ fn verify_protected_restart(
                 && streams.includes(head),
             "reclaimed shared A5 startup requires matching protected archive settings"
         );
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
         !network.shared_only_a5
@@ -312,17 +322,57 @@ fn verify_protected_restart(
         "protected archive startup requires a complete local journal prefix"
     );
     if head.owner != node_id {
-        return Ok(());
+        return Ok(None);
     }
+    let regrow_watermark = base.and_then(|base| legacy_regrow_watermark(network, head, base));
     ensure!(
-        head.degraded && head.shared_a5_since_epoch.is_none(),
+        (head.degraded && head.shared_a5_since_epoch.is_none())
+            || base.is_some_and(|base| admits_legacy_quorum_restart(network, head, base))
+            || regrow_watermark.is_some(),
         "protected archive startup requires a complete local journal prefix"
     );
     ensure!(
         streams.includes(head),
         "protected archive startup requires continuous protection for the head generation and retention class"
     );
-    Ok(())
+    Ok(regrow_watermark)
+}
+
+fn legacy_regrow_watermark(
+    network: &NetworkConfig,
+    head: &PartitionHead,
+    base: LogPoint,
+) -> Option<LogPosition> {
+    if network.stages_a5()
+        || head.degraded
+        || head.activated
+        || head.sealed_recovery_required
+        || head.prev_quorum.is_some()
+    {
+        return None;
+    }
+    // Regrow carries the degraded owner's published A5 watermark in the fence.
+    let fence = head.archive_fence.as_ref()?;
+    let watermark = LogPosition(fence.next_seq.checked_sub(1)?);
+    (fence.survivor_node == head.owner && watermark > base.position).then_some(watermark)
+}
+
+fn admits_legacy_quorum_restart(
+    network: &NetworkConfig,
+    head: &PartitionHead,
+    base: LogPoint,
+) -> bool {
+    if network.stages_a5() || head.degraded || head.sealed_recovery_required {
+        return false;
+    }
+    if head.activated {
+        return head
+            .quorum_journal_cut_barrier()
+            .is_some_and(|barrier| base.position < barrier);
+    }
+    head.prev_quorum
+        .as_ref()
+        .is_some_and(|prior| base.epoch < prior.epoch && prior.replicas.contains(&head.owner))
 }
 
 pub(super) async fn ensure_partition_head(

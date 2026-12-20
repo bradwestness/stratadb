@@ -7,11 +7,53 @@ use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::coord::PartitionHead;
 use crate::repl::recovery_anchor::{hash_entry, scoped_digest};
-use crate::repl::{ReplError, degraded::DegradedHistory};
+use crate::repl::{LogRecord, ReplError, degraded::DegradedHistory};
 
 use super::{Archive, Segment, Span};
 
 impl Archive {
+    pub(in crate::repl::degraded_recovery) async fn verify_activation_barrier(
+        &self,
+        store: &impl ObjectStore,
+        head: &PartitionHead,
+        barrier: LogPoint,
+    ) -> Result<(), ReplError> {
+        let missing = || {
+            ReplError::InvalidRequest(format!(
+                "legacy A5 archive has no matching activation barrier at {barrier:?}"
+            ))
+        };
+        let (_, span) = self
+            .spans
+            .range(..=barrier.position)
+            .next_back()
+            .filter(|(_, span)| span.end >= barrier.position)
+            .ok_or_else(missing)?;
+        let (_, entries) = self
+            .read_span(
+                store,
+                &head.partition_id,
+                barrier.position,
+                Span {
+                    end: barrier.position,
+                    ..*span
+                },
+            )
+            .await?;
+        if entries.first().is_some_and(|entry| {
+            entry.epoch == barrier.epoch
+                && LogRecord::decode(&entry.payload).is_ok_and(|record| {
+                    record
+                        == LogRecord::Barrier {
+                            epoch: barrier.epoch,
+                        }
+                })
+        }) {
+            return Ok(());
+        }
+        Err(missing())
+    }
+
     /// Checks that published uploads back the exact cut and any retained A5 witness.
     pub(in crate::repl::degraded_recovery) async fn verify_published_prefix(
         &self,

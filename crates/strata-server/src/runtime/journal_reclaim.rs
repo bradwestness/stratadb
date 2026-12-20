@@ -265,7 +265,6 @@ where
     };
     if !active_full_owner(head)
         || fold.head() != head
-        || !head.degraded && policy.is_some()
         || head.degraded
             && matches!(boundary, ReclaimBoundary::BeforeBarrier(_))
             && policy.is_none()
