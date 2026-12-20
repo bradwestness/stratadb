@@ -7,6 +7,8 @@ use super::super::{ExpirationFold, FoldCheckpoint};
 use super::*;
 use crate::coord::A5ArchiveMode;
 
+mod head_pin;
+
 fn head() -> PartitionHead {
     let initial =
         PartitionHead::initial("p0", "node-a", BTreeSet::from(["node-a".into()]), 1).unwrap();
@@ -344,7 +346,7 @@ async fn ambiguous_create_rejects_mismatched_or_oversized_readback_bytes() {
 }
 
 #[test]
-fn rejects_non_archive_context_future_epoch_and_non_decreasing_chain() {
+fn rejects_non_archive_context_future_epoch_and_future_predecessor() {
     let head = head();
     let replay = replay(3);
     let mut no_digest = replay.clone();
@@ -356,6 +358,7 @@ fn rejects_non_archive_context_future_epoch_and_non_decreasing_chain() {
     future.expiration_entry.epoch = Epoch(2);
     assert!(ArchivedJournalCut::new(&head, &future, None).is_err());
 
-    let same = ArchivedJournalCutRef::for_bytes(NonZeroU64::new(head.revision).unwrap(), b"older");
-    assert!(ArchivedJournalCut::new(&head, &replay, Some(same)).is_err());
+    let future =
+        ArchivedJournalCutRef::for_bytes(NonZeroU64::new(head.revision + 1).unwrap(), b"future");
+    assert!(ArchivedJournalCut::new(&head, &replay, Some(future)).is_err());
 }

@@ -1,4 +1,4 @@
-//! Orders heartbeat supersession and checked retirement against manifest CAS tokens.
+//! Orders heartbeat supersession and checked retirement against registered CAS tokens.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -7,14 +7,16 @@ use strata_substrate::{Epoch, ObjectPath, ObjectStore, PutMode, StoreError, Vers
 
 use crate::coord::liveness::{current_boot_token, liveness_path};
 use crate::coord::{
-    CoordError,
+    CoordError, PartitionHead,
     error::{MAX_COORD_JSON_BYTES, parse_coord_path},
 };
 use crate::object_io::MetadataIo;
-use crate::sst::manifest::{ManifestError, ManifestScope, io};
+use crate::sst::manifest::ManifestScope;
 
 mod records;
-use records::{create_target, put_record, read_record};
+mod targets;
+use records::{create_target, put_record, read_record, read_target};
+use targets::{Target, TargetKind};
 
 const MAX_TARGET_BYTES: usize = 1024;
 const RETRIES: usize = 8;
@@ -61,14 +63,6 @@ struct RetirementBarrier {
     expected: Option<VersionToken>,
 }
 
-#[derive(PartialEq, Serialize, Deserialize)]
-struct Target {
-    boot: u64,
-    generation: NonZeroU64,
-    partition: String,
-    epoch: Epoch,
-}
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Grant {
     slot: NonZeroU64,
@@ -82,14 +76,37 @@ pub(super) async fn register(
     epoch: Epoch,
     io_mode: MetadataIo,
 ) -> Result<(), CoordError> {
-    let paths = Paths::new(node)?;
     let target = Target {
         boot,
         generation: scope.generation(),
         partition: scope.partition_id().to_owned(),
-        epoch,
+        kind: TargetKind::Manifest(epoch),
     };
-    let receipt = paths.receipt(&target)?;
+    register_target(store, node, &target, io_mode).await
+}
+
+pub(crate) async fn register_cut_pin(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+) -> Result<(), CoordError> {
+    let target = Target {
+        boot: head.owner_node_epoch,
+        generation: NonZeroU64::new(head.generation)
+            .ok_or_else(|| CoordError::Codec("head generation must be positive".into()))?,
+        partition: head.partition_id.clone(),
+        kind: TargetKind::JournalCut(head.epoch),
+    };
+    register_target(store, &head.owner, &target, MetadataIo::Direct).await
+}
+
+async fn register_target(
+    store: &impl ObjectStore,
+    node: &str,
+    target: &Target,
+    io_mode: MetadataIo,
+) -> Result<(), CoordError> {
+    let paths = Paths::new(node)?;
+    let receipt = paths.receipt(target)?;
     for _ in 0..RETRIES {
         let (registry, mode) = paths.read_registry(store, io_mode).await?;
         if matches!(mode, PutMode::Create) {
@@ -97,16 +114,16 @@ pub(super) async fn register(
             put_record(store, &paths.root, &registry, mode, io_mode).await?;
             continue;
         }
-        registry.admit(store, node, boot, io_mode).await?;
+        registry.admit(store, node, target.boot, io_mode).await?;
         if let Some((grant, _)) =
             read_record::<Grant>(store, &receipt, MAX_TARGET_BYTES, io_mode).await?
         {
             return paths
-                .verify_grant(store, node, &registry, &target, grant, io_mode)
+                .verify_grant(store, node, &registry, target, grant, io_mode)
                 .await;
         }
         if let Some(slot) = paths
-            .commit_slot(store, registry, mode, &target, io_mode)
+            .commit_slot(store, registry, mode, target, io_mode)
             .await?
         {
             put_record(store, &receipt, &Grant { slot }, PutMode::Create, io_mode).await?;
@@ -124,7 +141,7 @@ pub(crate) async fn fence_older_boots(
     let paths = Paths::new(node)?;
     let registry = paths.close_admission(store, node, boot).await?;
     let fenced = paths
-        .fence_registered(store, &registry, |target| target < boot, None)
+        .fence_registered(store, node, &registry, |target| target < boot, None)
         .await?;
     if let Some(fenced) = fenced {
         paths.record_progress(store, node, boot, fenced).await?;
@@ -149,7 +166,7 @@ pub(crate) async fn fence_retirement(
         return Ok(false);
     };
     Ok(paths
-        .fence_registered(store, &registry, supersedes, Some(&check))
+        .fence_registered(store, node, &registry, supersedes, Some(&check))
         .await?
         .is_some())
 }
@@ -206,9 +223,9 @@ impl Paths {
             registry.registered
         };
         if slot <= registered
-            && read_record::<Target>(store, &self.slot(slot)?, MAX_TARGET_BYTES, io_mode)
+            && read_target(store, &self.slot(slot)?, io_mode)
                 .await?
-                .is_some_and(|(saved, _)| &saved == target)
+                .is_some_and(|saved| &saved == target)
         {
             return Ok(());
         }
@@ -220,6 +237,7 @@ impl Paths {
     async fn fence_registered(
         &self,
         store: &impl ObjectStore,
+        node: &str,
         registry: &Registry,
         supersedes: impl Fn(u64) -> bool + Send,
         retirement: Option<&RetirementCheck<'_>>,
@@ -228,12 +246,11 @@ impl Paths {
         for index in registry.fenced..registry.registered {
             let number = index + 1;
             let slot = self.slot(number)?;
-            let (target, _) =
-                read_record::<Target>(store, &slot, MAX_TARGET_BYTES, MetadataIo::Direct)
-                    .await?
-                    .ok_or(StoreError::NotFound(slot))?;
+            let target = read_target(store, &slot, MetadataIo::Direct)
+                .await?
+                .ok_or(StoreError::NotFound(slot))?;
             if supersedes(target.boot) {
-                if !fence_target(store, &target, retirement).await? {
+                if !target.fence(store, node, retirement).await? {
                     return Ok(None);
                 }
                 if fenced.checked_add(1) == Some(number) {
@@ -275,46 +292,6 @@ impl Paths {
     }
 }
 
-async fn fence_target(
-    store: &impl ObjectStore,
-    target: &Target,
-    retirement: Option<&RetirementCheck<'_>>,
-) -> Result<bool, CoordError> {
-    let scope =
-        ManifestScope::new(target.generation, target.partition.clone()).map_err(manifest_error)?;
-    let path = scope.current_path().map_err(manifest_error)?;
-    for _ in 0..RETRIES {
-        let current = io::read_scoped_current(store, &scope, &path, MetadataIo::Direct)
-            .await
-            .map_err(manifest_error)?;
-        // Pin the exact pointer version first. If renewal wins after this
-        // check, a new reservation and this invalidation compete on that CAS.
-        if let Some(check) = retirement
-            && !check.pending(store).await?
-        {
-            return Ok(false);
-        }
-        let Some(current) = current.filter(|current| current.value.writer_epoch == target.epoch)
-        else {
-            return Ok(true);
-        };
-        match io::invalidate_current(store, &path, &current).await {
-            Ok(()) => return Ok(true),
-            Err(ManifestError::Conflict) => {}
-            Err(err) => return Err(manifest_error(err)),
-        }
-    }
-    Err(contention(scope.partition_id()))
-}
-
-fn manifest_error(error: ManifestError) -> CoordError {
-    match error {
-        ManifestError::Store(error) => error.into(),
-        ManifestError::Ambiguous(path) => CoordError::AmbiguousWrite(path.to_string()),
-        error => CoordError::Codec(error.to_string()),
-    }
-}
-
 fn require_boot(node: &str, boot: u64, registry: &Registry) -> Result<(), CoordError> {
     if boot < registry.minimum_boot {
         return Err(CoordError::SupersededBoot {
@@ -348,7 +325,11 @@ impl Paths {
     fn receipt(&self, target: &Target) -> Result<ObjectPath, CoordError> {
         parse_coord_path(format!(
             "{}/grants/{}/{}/{}/{}",
-            self.base, target.boot, target.generation, target.partition, target.epoch.0
+            self.base,
+            target.boot,
+            target.generation,
+            target.partition,
+            target.kind.receipt_key()
         ))
     }
 

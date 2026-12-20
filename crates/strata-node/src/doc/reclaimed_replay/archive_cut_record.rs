@@ -137,10 +137,8 @@ impl ArchivedJournalCut {
         store: &impl ObjectStore,
         scope: &ManifestScope,
     ) -> Result<ArchivedJournalCutRef, ArchivedJournalCutError> {
-        self.replay_context(scope)?;
-        if let Some(previous) = self.previous {
-            Self::load(store, scope, previous).await?;
-        }
+        let replay = self.replay_context(scope)?;
+        self.verify_previous(store, scope, &replay).await?;
         let bytes = Bytes::from(serde_json::to_vec(self)?);
         check_size(&bytes)?;
         let reference = ArchivedJournalCutRef::for_bytes(self.head_revision, &bytes);
@@ -183,6 +181,27 @@ impl ArchivedJournalCut {
         Ok(record)
     }
 
+    pub(crate) async fn verify_previous(
+        &self,
+        store: &impl ObjectStore,
+        scope: &ManifestScope,
+        replay: &DocumentReplayContext,
+    ) -> Result<(), ArchivedJournalCutError> {
+        let Some(previous) = self.previous else {
+            return Ok(());
+        };
+        let previous = Self::load(store, scope, previous).await?;
+        if previous.head_revision == self.head_revision
+            && (previous.owner() != self.owner()
+                || previous.replay_context(scope)?.base.position >= replay.base.position)
+        {
+            return Err(ArchivedJournalCutError::Invalid(
+                "a cut in the same head revision must advance its owner's prior cut",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(
         &self,
         scope: &ManifestScope,
@@ -199,10 +218,10 @@ impl ArchivedJournalCut {
         }
         if self
             .previous
-            .is_some_and(|prior| prior.head_revision >= self.head_revision)
+            .is_some_and(|prior| prior.head_revision > self.head_revision)
         {
             return Err(ArchivedJournalCutError::Invalid(
-                "predecessor must precede cut revision",
+                "predecessor revision cannot follow the cut revision",
             ));
         }
         if replay.sealed_prefix_digest.is_none()

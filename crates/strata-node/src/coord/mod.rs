@@ -8,6 +8,7 @@ pub mod head;
 mod head_retirement;
 pub(crate) mod head_store;
 mod head_transitions;
+mod journal_cut;
 pub mod liveness;
 mod liveness_state;
 mod liveness_tracker;
@@ -28,6 +29,8 @@ pub use head::{
 };
 pub(crate) use head_retirement::reserve_stream_fence;
 pub use head_store::load_head_for_readback;
+pub(crate) use journal_cut::fence_cut_pin;
+pub use journal_cut::pin_archived_journal_cut;
 pub use liveness::{
     DEFAULT_LIVENESS_EXPIRY, LivenessRecord, LivenessRenewer, LivenessTracker, ObservedPeer,
     liveness_path, read_previous_liveness_incarnation,

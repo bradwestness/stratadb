@@ -48,6 +48,57 @@ fn staged(head: &PartitionHead) -> PartitionHead {
 }
 
 #[test]
+fn fence_serial_requires_a_checksum_bound_to_the_head() {
+    let head = initial();
+    let serial = NonZeroU64::MIN;
+    let bytes = head.encode_with_fence_serial(Some(serial)).unwrap();
+    assert_eq!(
+        PartitionHead::decode_with_fence_serial(&bytes).unwrap(),
+        (head, Some(serial))
+    );
+
+    let wire: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert!(serde_json::from_slice::<PreviousRevision>(&bytes).is_err());
+    for fields in [
+        &["journal_cut_fence_serial"][..],
+        &["journal_cut_fence_crc32c"],
+        &["journal_cut_fence_serial", "journal_cut_fence_crc32c"],
+    ] {
+        let mut incomplete = wire.clone();
+        for field in fields {
+            incomplete.remove(*field).unwrap();
+        }
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        assert!(matches!(
+            PartitionHead::from_json_bytes(&bytes),
+            Err(CoordError::Codec(_))
+        ));
+    }
+    for (field, value) in [
+        ("journal_cut_fence_serial", 2.into()),
+        ("generation", 2.into()),
+        ("partition_id", "p1".into()),
+        ("journal_cut_fence_revision", 2.into()),
+    ] {
+        let mut corrupt = wire.clone();
+        corrupt.insert(field.into(), value);
+        let bytes = serde_json::to_vec(&corrupt).unwrap();
+        assert!(matches!(
+            PartitionHead::from_json_bytes(&bytes),
+            Err(CoordError::Codec(_))
+        ));
+    }
+
+    let mut unmarked = wire;
+    let revision = unmarked.remove("journal_cut_fence_revision").unwrap();
+    unmarked.insert("revision".into(), revision);
+    assert!(matches!(
+        PartitionHead::from_json_bytes(&serde_json::to_vec(&unmarked).unwrap()),
+        Err(CoordError::Codec(_))
+    ));
+}
+
+#[test]
 fn staged_a5_head_requires_the_staged_revision_alias() {
     let original = initial();
     let legacy = original.to_json_bytes().unwrap();
@@ -227,6 +278,27 @@ fn stage_marker_and_checkpoint_checksum_are_both_required() {
     let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     changed["owner_history"]["2"]["last_position"] = serde_json::Value::from(2_u64);
     assert!(PartitionHead::from_json_bytes(&serde_json::to_vec(&changed).unwrap()).is_err());
+}
+
+#[test]
+fn fenced_head_rejects_missing_checkpoint_and_checksum() {
+    let mut head = initial();
+    head.epoch = Epoch(2);
+    head.owner_history = [(2, OwnerHistoryEntry::new(head.epoch, &head.owner))].into();
+    head.history_checkpoint =
+        Some(ObjectPath::parse("gen-1/partitions/p0/history/e-000000000001.json").unwrap());
+    let bytes = head
+        .encode_with_fence_serial(Some(NonZeroU64::MIN))
+        .unwrap();
+    assert_eq!(PartitionHead::from_json_bytes(&bytes).unwrap(), head);
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).unwrap();
+    fields.remove("history_checkpoint").unwrap();
+    fields.remove("history_checkpoint_crc32c").unwrap();
+    assert!(matches!(
+        PartitionHead::from_json_bytes(&serde_json::to_vec(&fields).unwrap()),
+        Err(CoordError::Codec(_))
+    ));
 }
 
 #[tokio::test]

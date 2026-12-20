@@ -7,6 +7,8 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, ObjectPath};
 
+use crate::doc::ArchivedJournalCutRef;
+
 use super::error::{CoordError, parse_coord_path, validate_segment_id};
 pub use super::head_store::{HeadCasOutcome, cas_update_head, create_head, load_head};
 pub(crate) use super::head_transitions::validate_takeover_fence;
@@ -88,7 +90,7 @@ pub struct PartitionHead {
     #[serde(default = "initial_generation")]
     pub generation: u64,
     pub epoch: Epoch,
-    /// Strictly monotonic per-CAS write revision (`head_version`) so bytes always change (`OS3`).
+    /// Strictly monotonic revision of logical head transitions (`head_version`).
     #[serde(
         alias = "head_version",
         alias = "checkpoint_revision",
@@ -97,7 +99,10 @@ pub struct PartitionHead {
         alias = "staged_a5_revision",
         alias = "retirement_staged_a5_revision",
         alias = "shared_a5_revision",
-        alias = "retirement_shared_a5_revision"
+        alias = "retirement_shared_a5_revision",
+        alias = "journal_cut_revision",
+        alias = "retirement_journal_cut_revision",
+        alias = "journal_cut_fence_revision"
     )]
     pub revision: u64,
     /// Deterministic write nonce used to resolve `StoreError::Indeterminate` CAS outcomes.
@@ -117,6 +122,9 @@ pub struct PartitionHead {
     /// Verified local prefix that can be reused when retrying this sealed claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_recovery_anchor: Option<Box<SealedRecoveryAnchor>>,
+    /// Newest pinned journal cut evidence. Successors retain this reference and its chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_journal_cut: Option<Box<ArchivedJournalCutRef>>,
     #[serde(default)]
     pub tier_profile: TierProfile,
     #[serde(default)]
@@ -187,6 +195,7 @@ impl PartitionHead {
             activated: false,
             sealed_recovery_required: false,
             sealed_recovery_anchor: None,
+            archived_journal_cut: None,
             tier_profile: TierProfile::Full,
             retention_class: RetentionClass::Standard,
             state: PartitionState::Active,
@@ -228,7 +237,21 @@ impl PartitionHead {
         self.validate_membership()?;
         self.validate_owner_history()?;
         self.validate_shared_a5()?;
+        if self
+            .archived_journal_cut()
+            .is_some_and(|cut| cut.head_revision().get() > self.revision)
+        {
+            return Err(CoordError::Codec(
+                "journal cut cannot follow head revision".into(),
+            ));
+        }
         self.validate_partition_refs()
+    }
+
+    /// Reads the immutable cut reference while keeping heads without cuts compact.
+    #[must_use]
+    pub fn archived_journal_cut(&self) -> Option<ArchivedJournalCutRef> {
+        self.archived_journal_cut.as_deref().copied()
     }
 
     fn validate_membership(&self) -> Result<(), CoordError> {

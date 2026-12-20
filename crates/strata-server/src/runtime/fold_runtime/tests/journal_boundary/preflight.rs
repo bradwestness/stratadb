@@ -172,7 +172,7 @@ async fn boundary_preflights_latest_suffix(pause_reservation: bool) {
     let updated = Bytes::from_static(br#"{"updated":true}"#);
     let pause =
         pause_reservation.then(|| (scope.current_path().unwrap(), Operation::AdmittedWrite));
-    let published = publish_with_intervening_writes(
+    let published = Box::pin(publish_with_intervening_writes(
         &mut worker,
         &ctx,
         &publication,
@@ -180,7 +180,7 @@ async fn boundary_preflights_latest_suffix(pause_reservation: bool) {
         through,
         pause,
         put_document(&ctx, key.clone(), updated.clone()),
-    )
+    ))
     .await;
     assert!(!published);
     let latest = owner.lock().await.applied_position();
