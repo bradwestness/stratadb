@@ -1,4 +1,4 @@
-//! Tracks the object versions that backed a shared A5 trim proof.
+//! Tracks the object versions that backed a protected A5 trim proof.
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::future::ready;
@@ -148,9 +148,13 @@ impl<E: SharedPrimaryStore> ProofEnv<E> {
     }
 
     pub(in crate::runtime) fn take_evidence(&self) -> Result<CutEvidence, StoreError> {
-        Ok(std::mem::take(
-            &mut *self.store.evidence.lock().map_err(poisoned)?,
-        ))
+        let evidence = std::mem::take(&mut *self.store.evidence.lock().map_err(poisoned)?);
+        if evidence.0.is_empty() {
+            return Err(StoreError::Invalid(
+                "protected journal cut has no observed object versions".into(),
+            ));
+        }
+        Ok(evidence)
     }
 }
 

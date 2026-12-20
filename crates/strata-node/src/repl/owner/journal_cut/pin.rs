@@ -1,9 +1,10 @@
 //! Installs a durable cut pin into the same live owner that prepared it.
 
-use strata_substrate::{Env, ObjectStore, VersionToken};
+use strata_substrate::{Env, LogDevice, ObjectStore, VersionToken};
 
 use crate::coord::{
-    ArchivedJournalCutBoundary, CoordError, HeadCasOutcome, PartitionHead, pin_archived_journal_cut,
+    ArchivedJournalCutBoundary, CoordError, HeadCasOutcome, PartitionHead,
+    pin_archived_journal_cut, pin_verified_staged_journal_cut,
 };
 use crate::doc::{ArchivedJournalCut, ArchivedJournalCutRef, DocumentReplayContext};
 use crate::repl::quorum_recovery::is_active_full_same_epoch_owner;
@@ -53,9 +54,7 @@ impl PartitionOwner {
             && boot.get() == head.owner_node_epoch
             && epoch == head.epoch
             && pinned.previous() == previous
-            && self
-                .cut_boundary(head)
-                .is_some_and(|boundary| boundary.permits(replay.cut_point().position))
+            && self.permits_pinned_cut(head, &replay, true)
             && head.acknowledged_a5_position() >= Some(replay.expiration_point().position))
     }
 
@@ -70,13 +69,17 @@ impl PartitionOwner {
         replay: &DocumentReplayContext,
     ) -> Result<bool, ReplError> {
         let scope = replay.manifest_scope();
-        if !self.can_pin_live_cut(captured, replay, scope) {
+        let staged = captured
+            .verified_staged_pin
+            .as_ref()
+            .filter(|proof| &proof.replay == replay);
+        if !self.can_pin_live_cut(captured, replay, scope, staged.is_some()) {
             return Ok(false);
         }
         let Some((head, token)) = self.read_journal_cut_head(env, captured).await? else {
             return Ok(false);
         };
-        if !captured.matches_cut_pin_snapshot(&head, &token) {
+        if !captured.matches_cut_pin_snapshot(&head, &token, staged.is_some()) {
             return Ok(false);
         }
 
@@ -88,6 +91,15 @@ impl PartitionOwner {
         }
 
         self.verify_owner_boot(env, head.owner_node_epoch).await?;
+        if let Some(proof) = staged {
+            let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+            if log.with_promised_replay_anchor(head.epoch, |anchor| {
+                anchor.as_ref() == Some(&proof.anchor)
+            })? != Some(true)
+            {
+                return Ok(false);
+            }
+        }
         if action == CutPinAction::Reuse {
             if head != self.head || token != self.head_token {
                 self.set_head(head, token);
@@ -95,13 +107,7 @@ impl PartitionOwner {
             return Ok(true);
         }
 
-        let cut = ArchivedJournalCut::new(&head, replay, head.archived_journal_cut())
-            .map_err(CoordError::from)?;
-        let reference = cut.publish(store, scope).await.map_err(CoordError::from)?;
-        let outcome = pin_archived_journal_cut(store, &head.partition_id, &token, reference)
-            .await
-            .map_err(ReplError::from);
-        self.finish_cut_pin(outcome)
+        self.finish_cut_pin(publish_cut_pin(store, &head, &token, replay, staged.is_some()).await)
     }
 
     fn finish_cut_pin(
@@ -131,17 +137,29 @@ impl PartitionOwner {
         captured: &JournalCutOwner,
         replay: &DocumentReplayContext,
         scope: &ManifestScope,
+        verified_staged: bool,
     ) -> bool {
         captured.matches_owner_state(self)
             && (captured.accepts_head(&self.head, &self.head_token)
                 || captured.allow_acknowledgement_advance
                     && head_after_cut_pin(&captured.head, &self.head))
-            && self
-                .cut_boundary(&self.head)
-                .is_some_and(|boundary| boundary.permits(replay.cut_point().position))
+            && self.permits_pinned_cut(&self.head, replay, verified_staged)
             && replay.expiration_point().position <= self.commit_index
             && scope.partition_id() == self.head.partition_id
             && scope.generation().get() == self.head.generation
+    }
+
+    fn permits_pinned_cut(
+        &self,
+        head: &PartitionHead,
+        replay: &DocumentReplayContext,
+        verified_staged: bool,
+    ) -> bool {
+        let cut = replay.cut_point();
+        self.cut_boundary(head).is_some_and(|boundary| {
+            boundary.permits(cut.position)
+                || verified_staged && head.covered_staged_activation_barrier(cut).is_some()
+        })
     }
 
     async fn read_journal_cut_head(
@@ -184,10 +202,15 @@ impl PartitionOwner {
 }
 
 impl JournalCutOwner {
-    fn matches_cut_pin_snapshot(&self, head: &PartitionHead, token: &VersionToken) -> bool {
-        // Shared proof covers the watermark from the same head revision. A pin
+    fn matches_cut_pin_snapshot(
+        &self,
+        head: &PartitionHead,
+        token: &VersionToken,
+        verified_staged: bool,
+    ) -> bool {
+        // The protected proof uses the head from the same revision. A pin
         // receipt alone may have changed the token before its caller observed it.
-        !self.head.uses_shared_a5()
+        !(self.head.uses_shared_a5() || verified_staged)
             || self.accepts_head(head, token)
             || (self.head.revision == head.revision && head_after_cut_pin(&self.head, head))
     }
@@ -198,6 +221,34 @@ enum CutPinAction {
     Publish,
     Reuse,
     Defer,
+}
+
+async fn publish_cut_pin(
+    store: &impl ObjectStore,
+    head: &PartitionHead,
+    token: &VersionToken,
+    replay: &DocumentReplayContext,
+    verified_staged: bool,
+) -> Result<HeadCasOutcome, ReplError> {
+    let cut = ArchivedJournalCut::new(head, replay, head.archived_journal_cut())
+        .map_err(CoordError::from)?;
+    let reference = cut
+        .publish(store, replay.manifest_scope())
+        .await
+        .map_err(CoordError::from)?;
+    let outcome = if verified_staged {
+        pin_verified_staged_journal_cut(
+            store,
+            &head.partition_id,
+            token,
+            reference,
+            replay.cut_point(),
+        )
+        .await
+    } else {
+        pin_archived_journal_cut(store, &head.partition_id, token, reference).await
+    };
+    outcome.map_err(ReplError::from)
 }
 
 async fn cut_pin_action(
