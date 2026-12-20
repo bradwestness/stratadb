@@ -124,9 +124,9 @@ async fn prepare_cut(
     let scope = cut_scope(head)?;
     let cut = ArchivedJournalCut::load(store, &scope, reference)
         .await
-        .map_err(cut_error)?;
+        .map_err(CoordError::from)?;
     let (owner, boot, epoch) = cut.owner();
-    let replay = cut.replay_context(&scope).map_err(cut_error)?;
+    let replay = cut.replay_context(&scope).map_err(CoordError::from)?;
     if owner != head.owner
         || boot.get() != head.owner_node_epoch
         || epoch != head.epoch
@@ -139,7 +139,7 @@ async fn prepare_cut(
     }
     cut.verify_previous(store, &scope, &replay)
         .await
-        .map_err(cut_error)?;
+        .map_err(CoordError::from)?;
     let mut next = head.clone();
     next.archived_journal_cut = Some(Box::new(reference));
     Ok((next, boot))
@@ -170,10 +170,12 @@ fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {
         .map_err(|error| CoordError::Codec(error.to_string()))
 }
 
-fn cut_error(error: ArchivedJournalCutError) -> CoordError {
-    match error {
-        ArchivedJournalCutError::Store(error) => CoordError::Store(error),
-        ArchivedJournalCutError::Coord(error) => error,
-        other => CoordError::Codec(other.to_string()),
+impl From<ArchivedJournalCutError> for CoordError {
+    fn from(error: ArchivedJournalCutError) -> Self {
+        match error {
+            ArchivedJournalCutError::Store(error) => Self::Store(error),
+            ArchivedJournalCutError::Coord(error) => error,
+            other => Self::Codec(other.to_string()),
+        }
     }
 }
