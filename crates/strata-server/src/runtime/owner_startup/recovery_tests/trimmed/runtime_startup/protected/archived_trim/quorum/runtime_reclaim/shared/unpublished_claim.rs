@@ -16,7 +16,19 @@ async fn reclaimed_shared_a5_standby_restarts_after_an_unpublished_claim() {
     assert_eq!(peer.owner, PEER);
 
     interrupt_before_claim(dir.path(), &store, &peer, cut).await;
+    let peer_slot = super::super::shared_live::slot_path(&peer, peer.retention_class, 1);
+    let recovered = store.get(&peer_slot, None).await.unwrap();
+    store.delete(&peer_slot).await.unwrap();
     assert_missing_archive_cut_blocks_boot(dir.path(), &store, &peer, cut).await;
+    store
+        .put(&peer_slot, recovered.bytes, PutMode::Create)
+        .await
+        .unwrap();
+    let original = &peer.owner_history[&cut.epoch.0];
+    let catalog =
+        strata_node::archive::catalog_path(peer.generation, OWNER, original.node_epoch, 0).unwrap();
+    store.get(&catalog, None).await.unwrap();
+    store.delete(&catalog).await.unwrap();
     let successor = assert_restarts_shared_owner(dir.path(), &store, &peer, cut, written).await;
     assert_eq!(successor.owner, OWNER);
 }

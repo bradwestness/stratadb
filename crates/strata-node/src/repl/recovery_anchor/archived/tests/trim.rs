@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogReplayBase, PutMode};
 
+use crate::archive::CheckpointRetentionPolicy;
 use crate::doc::{CommittedMutation, DocLogRecord, DocRecordKind, MAX_DOCUMENT_BYTES};
 use crate::repl::recovery_anchor::{prepare_checkpoint, verify_archived_trim_prefix};
 use crate::repl::{
@@ -11,6 +12,42 @@ use crate::repl::{
 };
 
 use super::*;
+
+#[tokio::test]
+async fn trim_requires_catalog_coverage_even_when_the_protected_slot_is_present() {
+    let fixture = Fixture::new().await;
+    let (log, local) = open_committed(&fixture.head, &fixture.entries).await;
+    fixture.publish(&fixture.entries[..1]).await;
+    fixture
+        .persist_slot(
+            &fixture.head,
+            RetentionClass::Standard,
+            2,
+            &fixture.entries[1..],
+        )
+        .await;
+    let retention =
+        CheckpointRetentionPolicy::new([RetentionClass::Standard].into(), BTreeMap::new());
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap()
+        .with_checkpoint_retention(Some(&retention));
+
+    assert!(matches!(
+        verify_archived_trim_prefix(
+            &log,
+            &local,
+            &snapshot,
+            None,
+            fixture.cut.point,
+            point(fixture.entries.last().unwrap()),
+            BTreeMap::new(),
+        )
+        .await,
+        Err(FencedRestoreError::Anchor(point)) if point == fixture.cut.point
+    ));
+    assert_eq!(log.live_anchor().base.point, LogPoint::default());
+}
 
 #[tokio::test]
 async fn trim_enforces_the_protected_suffix_byte_budget_after_the_restart_floor() {

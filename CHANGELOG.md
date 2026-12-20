@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Protected startup and takeover can verify an existing journal cut from uncataloged or alternate archive copies within the slot-read budget. Recovery uses pinned owner history to bound each uploader's contribution and revisits bookmarked slots when their predecessors are available. Takeover rereads only the slots that supplied verified entries.
+- If no protected copy verifies the cut, recovery reports temporary slot outages ahead of permanent slot errors so startup can retry.
 - Reclaimed shared A5 startup retries temporary archive read failures with bounded backoff, including catalog listings and sealed suffix reads for interrupted claims. Each retry reloads the current head before verifying the recovery proof. A proof started within the retry window can finish after the window expires.
 - Protected staged A5 takeover can resume an interrupted claim after restart and retry temporary document installation failures in the same boot. If a peer supersedes staged startup, the retired uploader no longer blocks a later takeover.
 
@@ -36,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Protected shared A5 recovery budgets physical slot reads across every activation and charges the deduplicated suffix against the replay entry and byte limits before sealing an already retired uploader's gap. Recovery checks the budgets again if an in-flight segment wins the slot and keeps the recovery controller through an ambiguous activation receipt.
 
 ### Added
+- Staged A5 startup can verify an activation barrier covered by the local journal replay base. Restart and shared-only cutover require the protected archive to reproduce the exact barrier and replay cut before the node reserves its boot.
 - Shared-only A5 earlier-epoch reclamation also supports cloud primary stores. The worker verifies the archive through a freshly read acknowledgement watermark, pins the cut to that head, and rechecks retained object versions without holding the owner lock.
 - Shared-only A5 owners using a filesystem primary store can reclaim earlier journal epochs with `staged_a5_journal_reclaim = "enabled"`. The worker keeps the current activation barrier, verifies archive coverage through the acknowledged watermark, and rechecks the archive and fold versions under the filesystem write reservation. Protected recovery uses the same checkpoint retention policy after restart.
 - A degraded owner can switch to shared-only A5 after reclaiming an earlier journal epoch. Startup and cutover verify the exact local cut using configured protected retention classes and historical assignments.

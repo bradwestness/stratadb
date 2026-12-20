@@ -8,7 +8,7 @@ use crate::archive::{
     RecoveryError, ReplayError, TakeoverSnapshot,
 };
 use crate::coord::head::SealedRecoveryAnchor;
-use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
+use crate::repl::{FencedRestoreError, LogRecord, ReplError, ReplicaState};
 
 use super::{digest_entries, hash_entry, matches_history, scoped_digest};
 
@@ -34,9 +34,7 @@ pub(super) async fn checkpoint_read_plan(
     cut: SealedRecoveryAnchor,
     remaining_slots: &mut u64,
 ) -> Result<(CheckpointReadPlan, Sha256), FencedRestoreError> {
-    let mut recovery = CheckpointRecovery::open(snapshot)
-        .await
-        .map_err(replay_error)?;
+    let mut recovery = discover_protected_cut(snapshot).await?;
     recovery.record_plan();
     let mut transcript = ArchivedTranscript {
         recovery: TranscriptRecovery::Discover(Box::new(recovery)),
@@ -54,16 +52,26 @@ pub(super) async fn checkpoint_read_plan(
     }
 }
 
+async fn discover_protected_cut<'a, S: ObjectStore>(
+    snapshot: &'a TakeoverSnapshot<'a, S>,
+) -> Result<CheckpointRecovery<'a, S>, FencedRestoreError> {
+    let mut recovery = CheckpointRecovery::open(snapshot)
+        .await
+        .map_err(replay_error)?;
+    // Startup and takeover planning are reconstructing an existing cut. New trim
+    // proofs use catalog-backed discovery directly.
+    if snapshot.checkpoint_retention.is_some() {
+        recovery.allow_physical_fallback();
+    }
+    Ok(recovery)
+}
+
 impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
     pub(in crate::repl) async fn open(
         snapshot: &'a TakeoverSnapshot<'a, S>,
         cut: SealedRecoveryAnchor,
     ) -> Result<Self, FencedRestoreError> {
-        let recovery = if let Some(plan) = snapshot
-            .checkpoint_plan
-            .as_ref()
-            .filter(|_| snapshot.checkpoint_retention.is_none())
-        {
+        let recovery = if let Some(plan) = &snapshot.checkpoint_plan {
             TranscriptRecovery::Planned(Box::new(PlannedCheckpointReplay::new(snapshot, plan)))
         } else {
             TranscriptRecovery::Discover(Box::new(
@@ -72,12 +80,32 @@ impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
                     .map_err(replay_error)?,
             ))
         };
-        Ok(Self {
+        Ok(Self::with_recovery(snapshot, cut, recovery))
+    }
+
+    async fn open_for_startup(
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        cut: SealedRecoveryAnchor,
+    ) -> Result<Self, FencedRestoreError> {
+        let recovery = discover_protected_cut(snapshot).await?;
+        Ok(Self::with_recovery(
+            snapshot,
+            cut,
+            TranscriptRecovery::Discover(Box::new(recovery)),
+        ))
+    }
+
+    fn with_recovery(
+        snapshot: &TakeoverSnapshot<'_, S>,
+        cut: SealedRecoveryAnchor,
+        recovery: TranscriptRecovery<'a, S>,
+    ) -> Self {
+        Self {
             recovery,
             cut,
             digest: scoped_digest(snapshot.head()),
             complete: false,
-        })
+        }
     }
 
     pub(in crate::repl) async fn next(
@@ -231,20 +259,80 @@ pub(super) async fn scan_through_cut<S: ObjectStore>(
     snapshot: &TakeoverSnapshot<'_, S>,
     cut: &SealedRecoveryAnchor,
     older: Option<&SealedRecoveryAnchor>,
+    remaining_slots: Option<&mut u64>,
+) -> Result<Sha256, FencedRestoreError> {
+    let transcript = ArchivedTranscript::open(snapshot, cut.clone()).await?;
+    scan_cut(transcript, older, remaining_slots).await
+}
+
+pub(super) async fn scan_startup_claim_cut(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: &SealedRecoveryAnchor,
+    older: Option<&SealedRecoveryAnchor>,
+    remaining_slots: &mut u64,
+    physical_fallback: bool,
+) -> Result<Sha256, FencedRestoreError> {
+    let transcript = if physical_fallback {
+        ArchivedTranscript::open_for_startup(snapshot, cut.clone()).await?
+    } else {
+        ArchivedTranscript::open(snapshot, cut.clone()).await?
+    };
+    scan_cut(transcript, older, Some(remaining_slots)).await
+}
+
+async fn scan_cut(
+    mut transcript: ArchivedTranscript<'_, impl ObjectStore>,
+    older: Option<&SealedRecoveryAnchor>,
     mut remaining_slots: Option<&mut u64>,
 ) -> Result<Sha256, FencedRestoreError> {
     if let Some(older) = older
-        && (older.point.position.0 == 0 || older.point.position >= cut.point.position)
+        && (older.point.position.0 == 0 || older.point.position >= transcript.cut.point.position)
     {
         return Err(FencedRestoreError::Anchor(older.point));
     }
-    let mut transcript = ArchivedTranscript::open(snapshot, cut.clone()).await?;
     while let Some(entry) = transcript.next(remaining_slots.as_deref_mut()).await? {
         if let Some(older) = older.filter(|older| entry.position == older.point.position) {
             verify_digest(older, &entry, transcript.digest.clone().finalize().into())?;
         }
     }
     Ok(transcript.digest)
+}
+
+pub(super) async fn scan_startup_cut(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: &SealedRecoveryAnchor,
+    barrier: Option<LogPoint>,
+    remaining_slots: &mut u64,
+) -> Result<Sha256, FencedRestoreError> {
+    let mut transcript = ArchivedTranscript::open_for_startup(snapshot, cut.clone()).await?;
+    if let Some(barrier) = barrier {
+        verify_archived_barrier(&mut transcript, barrier, remaining_slots).await?;
+    }
+    transcript.finish(remaining_slots).await?;
+    Ok(transcript.digest)
+}
+
+async fn verify_archived_barrier(
+    transcript: &mut ArchivedTranscript<'_, impl ObjectStore>,
+    barrier: LogPoint,
+    remaining_slots: &mut u64,
+) -> Result<(), FencedRestoreError> {
+    while let Some(entry) = transcript.next(Some(remaining_slots)).await? {
+        if entry.position < barrier.position {
+            continue;
+        }
+        if entry.position != barrier.position
+            || entry.epoch != barrier.epoch
+            || LogRecord::decode(&entry.payload).ok()
+                != Some(LogRecord::Barrier {
+                    epoch: barrier.epoch,
+                })
+        {
+            return Err(FencedRestoreError::Anchor(barrier));
+        }
+        return Ok(());
+    }
+    Err(FencedRestoreError::Anchor(barrier))
 }
 
 pub(super) fn verify_digest(

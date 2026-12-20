@@ -17,6 +17,39 @@ mod unreadable;
 use fixture::*;
 
 #[tokio::test]
+async fn reclaimed_checkpoint_requires_the_barrier_record_at_its_published_position() {
+    let fixture = Fixture::new().await;
+    fixture.publish(&fixture.entries[..3]).await;
+    fixture.install().await;
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let verify = |barrier| {
+        crate::repl::verify_startup_protected_cut(
+            &fixture.log,
+            &fixture.local,
+            &snapshot,
+            &fixture.cut,
+            Some(barrier),
+        )
+    };
+    let published = LogPoint {
+        position: LogPosition(1),
+        epoch: fixture.head.epoch,
+    };
+    verify(published).await.unwrap();
+
+    let mutation = LogPoint {
+        position: LogPosition(2),
+        ..published
+    };
+    assert!(matches!(
+        verify(mutation).await,
+        Err(FencedRestoreError::Anchor(point)) if point == mutation
+    ));
+}
+
+#[tokio::test]
 async fn archived_checkpoint_spans_historical_retention_classes() {
     let first = initial_head();
     let mut second = next_owner(&first, "node-b", 3);

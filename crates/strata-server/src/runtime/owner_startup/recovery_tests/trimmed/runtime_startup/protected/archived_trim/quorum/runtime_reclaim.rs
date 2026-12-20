@@ -344,23 +344,6 @@ async fn live_cut_survives_takeover_while_waiting_for_local_authority() {
     );
 }
 
-async fn copy_fixture_store(env: &ScopedJournalEnv, dir: &Path) -> FilesystemObjectStore {
-    let destination = FilesystemObjectStore::open(dir.join("store")).unwrap();
-    copy_fixture_objects(env, &destination).await;
-    destination
-}
-
-async fn copy_fixture_objects(env: &ScopedJournalEnv, destination: &impl ObjectStore) {
-    let source = env.primary_store();
-    for meta in source.list(None, None).await.unwrap() {
-        let object = source.get(&meta.path, None).await.unwrap();
-        destination
-            .put(&meta.path, object.bytes, PutMode::Create)
-            .await
-            .unwrap();
-    }
-}
-
 async fn wait_for_archive(ctx: &crate::grpc::ServerContext, position: LogPosition) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !ctx.archive_durability.permits_reclamation(position) {

@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use strata_substrate::{Epoch, LogRecoveryCheckpoint};
 
+use crate::archive::CheckpointRetentionPolicy;
 use crate::repl::recovery_anchor::prepare_checkpoint;
 use crate::repl::rpc::AppendRequest;
 
@@ -27,6 +31,50 @@ async fn protected_preparation_captures_the_committed_point_after_a_cut() {
     assert_eq!(
         fixture.log.read(LogPosition(1), 5).await.unwrap(),
         fixture.entries[3..]
+    );
+}
+
+#[tokio::test]
+async fn protected_preparation_plans_unindexed_slots_and_rechecks_their_retention() {
+    let fixture = Fixture::new().await;
+    fixture.install().await;
+    fixture.publish(&fixture.entries[..1]).await;
+    fixture
+        .persist_slot(
+            &fixture.head,
+            RetentionClass::Standard,
+            2,
+            &fixture.entries[1..3],
+        )
+        .await;
+    let retention =
+        CheckpointRetentionPolicy::new([RetentionClass::Standard].into(), BTreeMap::new());
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap()
+        .with_checkpoint_retention(Some(&retention));
+    let prepared = prepare_checkpoint(&fixture.log, &fixture.local, &snapshot, fixture.head.epoch)
+        .await
+        .unwrap();
+    let plan = prepared.plan.unwrap();
+    let planned = snapshot.with_checkpoint_plan(Arc::clone(&plan));
+    let mut budget = 2;
+    scan_through_cut(&planned, &fixture.cut, None, Some(&mut budget))
+        .await
+        .unwrap();
+    assert_eq!(budget, 0);
+
+    let different_history = CheckpointRetentionPolicy::new(
+        [RetentionClass::Standard, RetentionClass::Hot].into(),
+        [(fixture.head.epoch, [RetentionClass::Hot].into())].into(),
+    );
+    let planned = snapshot
+        .with_checkpoint_retention(Some(&different_history))
+        .with_checkpoint_plan(plan);
+    assert!(
+        scan_through_cut(&planned, &fixture.cut, None, Some(&mut 2))
+            .await
+            .is_err()
     );
 }
 

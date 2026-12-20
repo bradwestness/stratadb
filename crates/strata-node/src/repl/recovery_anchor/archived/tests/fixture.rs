@@ -17,7 +17,8 @@ use crate::archive::{
 use crate::coord::{OwnerHistoryEntry, PartitionHead, RetentionClass, create_head};
 use crate::doc::{CommittedMutation, DocLogRecord, DocRecordKind};
 use crate::repl::{
-    LogRecord, ReclaimedStartupCommit, STLE_VERSION_JOURNAL, StleHeader, StleKind, encode_stle,
+    LogRecord, ReclaimedStartupCommit, STLE_FLAG_STAGED_A5, STLE_VERSION_JOURNAL, StleHeader,
+    StleKind, encode_stle,
 };
 
 use super::*;
@@ -35,6 +36,7 @@ pub(super) struct Fixture {
     pub(super) cut: SealedRecoveryAnchor,
     pub(super) log: CutLog,
     pub(super) local: Arc<ReplicaState>,
+    staged_frames: bool,
 }
 
 impl Fixture {
@@ -85,7 +87,13 @@ impl Fixture {
             cut,
             log,
             local,
+            staged_frames: false,
         }
+    }
+
+    pub(super) fn with_staged_frames(mut self) -> Self {
+        self.staged_frames = true;
+        self
     }
 
     pub(super) async fn install(&self) {
@@ -169,6 +177,11 @@ impl Fixture {
             created_at_ms: 60_000,
         };
         let mut segment = SegmentBuilder::new(header).unwrap();
+        let flags = if self.staged_frames && owner.a5_archive_mode().requires_shared_receipt() {
+            STLE_FLAG_STAGED_A5
+        } else {
+            0
+        };
         for entry in entries {
             let (kind, prior, hlc_us) = match LogRecord::decode(&entry.payload).unwrap() {
                 LogRecord::Barrier { .. } => (StleKind::Barrier, Epoch(entry.epoch.0 - 1), 0),
@@ -178,7 +191,7 @@ impl Fixture {
                 &StleHeader {
                     version: STLE_VERSION_JOURNAL,
                     kind,
-                    flags: 0,
+                    flags,
                     partition_id: 5,
                     epoch: entry.epoch,
                     position: entry.position,

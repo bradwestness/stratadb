@@ -57,7 +57,7 @@ impl ReclaimedJournalStartup {
         env: &E,
         replica: &ReplicaState,
     ) -> Result<(PartitionHead, VersionToken), DocError> {
-        verify_reclaimed_owner_mode(&self.head)?;
+        self.verify_owner_admission()?;
         let scope = startup_scope(&self.head)?;
         let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
         let serving =
@@ -103,6 +103,21 @@ impl ReclaimedJournalStartup {
     #[must_use]
     pub const fn head(&self) -> &PartitionHead {
         &self.head
+    }
+
+    fn verify_owner_admission(&self) -> Result<(), DocError> {
+        verify_reclaimed_owner_mode(&self.head)?;
+        if let Some(barrier) = self
+            .head
+            .covered_staged_activation_barrier(self.anchor.base.point)
+            && self.verified_staged_barrier != Some(barrier)
+        {
+            return Err(ReclaimedReplayError::Invalid(
+                "reclaimed staged owner requires protected archive evidence of its activation barrier",
+            )
+            .into());
+        }
+        Ok(())
     }
 
     async fn published_barrier<E: SharedPrimaryStore>(

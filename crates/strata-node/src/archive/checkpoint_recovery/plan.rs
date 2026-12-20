@@ -10,18 +10,35 @@ use crate::archive::{
 };
 use crate::coord::RetentionClass;
 
-pub(super) struct CheckpointSlot {
-    pub(super) incarnation: ArchiveIncarnation,
-    pub(super) class: RetentionClass,
-    pub(super) sequence: NonZeroU64,
-    pub(super) through: LogPosition,
+struct CheckpointSlot {
+    incarnation: ArchiveIncarnation,
+    class: RetentionClass,
+    sequence: NonZeroU64,
+    through: LogPosition,
 }
 
+#[derive(Default)]
 pub(crate) struct CheckpointReadPlan(Vec<CheckpointSlot>);
 
 impl CheckpointReadPlan {
-    pub(super) const fn new(slots: Vec<CheckpointSlot>) -> Self {
-        Self(slots)
+    pub(super) fn record(
+        &mut self,
+        slot_open: bool,
+        incarnation: &ArchiveIncarnation,
+        class: RetentionClass,
+        sequence: NonZeroU64,
+        through: LogPosition,
+    ) {
+        if slot_open && let Some(slot) = self.0.last_mut() {
+            slot.through = through;
+        } else {
+            self.0.push(CheckpointSlot {
+                incarnation: incarnation.clone(),
+                class,
+                sequence,
+                through,
+            });
+        }
     }
 
     pub(crate) fn slot_reads(&self) -> u64 {
@@ -32,7 +49,7 @@ impl CheckpointReadPlan {
 pub(crate) struct PlannedCheckpointReplay<'a, S> {
     snapshot: &'a TakeoverSnapshot<'a, S>,
     slots: std::slice::Iter<'a, CheckpointSlot>,
-    active: Option<(LogPosition, CheckpointReplay<'a, S>)>,
+    active: Option<(&'a CheckpointSlot, CheckpointReplay<'a, S>)>,
     accepted: LogPoint,
 }
 
@@ -55,31 +72,30 @@ impl<'a, S: ObjectStore> PlannedCheckpointReplay<'a, S> {
                 let Some(slot) = self.slots.next() else {
                     return Ok(None);
                 };
-                self.active = Some((slot.through, self.open_slot(slot)?));
+                self.active = Some((slot, self.open_slot(slot)?));
             }
-            let Some((through, replay)) = &mut self.active else {
+            let Some((slot, replay)) = &mut self.active else {
                 return Err(RecoveryError::MissingSlot);
             };
+            let retention = self.snapshot.checkpoint_retention;
+            let through = slot.through;
             match replay
-                .next(remaining_slots.as_deref_mut(), |_| true)
+                .next(remaining_slots.as_deref_mut(), |epoch| {
+                    retention.is_none_or(|policy| policy.allows(epoch, slot.class))
+                })
                 .await?
             {
-                ReplayStep::Entry(entry) if entry.position <= *through => {
+                ReplayStep::Entry(entry) if entry.position <= through => {
                     self.accepted = LogPoint {
                         position: entry.position,
                         epoch: entry.epoch,
                     };
-                    if entry.position == *through {
+                    if entry.position == through {
                         self.active = None;
                     }
                     return Ok(Some(entry));
                 }
                 ReplayStep::HistoryPending { .. } => {}
-                ReplayStep::Gap { .. } | ReplayStep::Fenced(_) | ReplayStep::SegmentEnd { .. }
-                    if *through == self.accepted.position =>
-                {
-                    self.active = None;
-                }
                 _ => return Err(RecoveryError::MissingSlot),
             }
             tokio::task::yield_now().await;
