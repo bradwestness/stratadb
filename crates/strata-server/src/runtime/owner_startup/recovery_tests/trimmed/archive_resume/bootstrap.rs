@@ -1,15 +1,15 @@
-use strata_node::archive::{ArchiveProgress, CatalogBuilder, publish_catalog};
 use strata_node::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head, head_path};
 use strata_node::doc::ReclaimedJournalStartup;
 use strata_substrate::{SharedPrimaryStore, VersionToken};
 
 use crate::config::ProtectedArchiveConfig;
-use crate::protected_takeover::{self, TakeoverPolicy};
 use crate::runtime::owner_startup::activate_starting_owner;
 use crate::runtime::partition_startup::recover_reclaimed_partition;
 
 use super::super::fixture::{PausedReadbackStore, ServerEnvWithStore};
 use super::*;
+
+mod retired_takeover;
 
 #[tokio::test]
 async fn reclaimed_bootstrap_uses_the_cut_without_a_catalog() {
@@ -93,7 +93,7 @@ async fn reclaimed_activation_retry_rejects_legacy_only_passive_commit_evidence(
     let fixture = Fixture::legacy_a5().await;
     let expiration = fixture.expiration;
     archive_prefix(&fixture).await;
-    let mut startup = reopen_startup(fixture).await;
+    let mut startup = reopen_startup(fixture, false).await;
     let cut = startup.anchor.base.point;
     assert!(startup.barrier.position < cut.position);
     let replica = startup.ctx.replica.as_ref().unwrap();
@@ -201,7 +201,8 @@ fn pause_proof_installation(
 }
 
 async fn assert_successor_during_readback(read_number: usize) {
-    let mut startup = prepared(true).await;
+    let fixture = prepare_fixture(true).await;
+    let mut startup = reopen_startup(fixture, read_number == 2).await;
     startup.record_barrier_commit();
     let readback = PausedReadbackStore::new(
         startup.ctx.env.shared_primary_store(),
@@ -253,7 +254,8 @@ async fn assert_passive_without_bootstrap(
     assert!(ctx.owner_store().await.is_none());
     let replica = ctx.replica.as_ref().unwrap();
     assert_eq!(replica.commit_index().await, startup.barrier.position);
-    assert_passive_with_reclaimed_archive(&ctx, policy(&startup.head)).await;
+    assert!(!ctx.is_shutting_down());
+    assert!(!ctx.archive_durability.accepts_degraded_writes());
 }
 
 async fn assert_superseded_bootstrap_retires(
@@ -262,6 +264,7 @@ async fn assert_superseded_bootstrap_retires(
 ) {
     assert_eq!(startup.queued().await, startup.barrier);
     assert!(!startup.ctx.archive_durability.accepts_degraded_writes());
+    retired_takeover::seed_slot(&startup).await;
     let ctx = Arc::new(startup.ctx);
     let worker = worker(&ctx);
     let state = retry_superseded_activation(&ctx, (startup.head.clone(), startup.token))
@@ -281,7 +284,9 @@ async fn assert_superseded_bootstrap_retires(
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_passive_with_reclaimed_archive(&ctx, policy(&startup.head)).await;
+    assert!(!ctx.is_shutting_down());
+    assert!(!ctx.archive_durability.accepts_degraded_writes());
+    retired_takeover::assert_takeover(&ctx).await;
 }
 
 async fn retry_superseded_activation(
@@ -308,18 +313,6 @@ fn policy(head: &PartitionHead) -> TakeoverPolicy {
     .unwrap()
 }
 
-async fn assert_passive_with_reclaimed_archive(ctx: &Arc<ServerContext>, policy: TakeoverPolicy) {
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        protected_takeover::run_until_owner(ctx, policy, None),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!ctx.is_shutting_down());
-    assert!(!ctx.archive_durability.accepts_degraded_writes());
-}
-
 async fn publish_successor(
     store: &impl ObjectStore,
     head: &PartitionHead,
@@ -330,7 +323,7 @@ async fn publish_successor(
         next_seq: 2,
     };
     let successor = head
-        .next_takeover(PEER, head.write_nonce.wrapping_add(1), Some(fence))
+        .next_takeover_with_node_epoch(PEER, 1, head.write_nonce.wrapping_add(1), Some(fence))
         .unwrap();
     assert!(matches!(
         cas_update_head(store, token, &successor).await.unwrap(),
@@ -393,6 +386,10 @@ impl StartupArchive {
 }
 
 async fn prepared(catalog_outgoing: bool) -> StartupArchive {
+    reopen_startup(prepare_fixture(catalog_outgoing).await, false).await
+}
+
+async fn prepare_fixture(catalog_outgoing: bool) -> Fixture {
     let fixture = Fixture::new(Duration::from_secs(301), false).await;
     archive_prefix(&fixture).await;
     let store = fixture.env.primary_store();
@@ -408,15 +405,19 @@ async fn prepared(catalog_outgoing: bool) -> StartupArchive {
     if catalog_outgoing {
         catalog_retained_suffix(&fixture, owner.head()).await;
     }
-    drop(owner);
-    reopen_startup(fixture).await
+    fixture
 }
 
-async fn reopen_startup(fixture: Fixture) -> StartupArchive {
+async fn reopen_startup(fixture: Fixture, sealed: bool) -> StartupArchive {
     let dir = tempfile::tempdir().unwrap();
-    let mut env = fixture
-        .reopen_without_activation(dir.path(), &fixture.context.encode())
-        .await;
+    if sealed {
+        retired_takeover::catalog_reclaimed_prefix(&fixture).await;
+        fixture.write_journal(dir.path()).await;
+        super::super::sealed_checkpoint::reclaim_sealed_journal(&fixture, dir.path()).await;
+    } else {
+        fixture.reclaim(dir.path(), &fixture.context.encode()).await;
+    }
+    let mut env = fixture.open_trimmed_log(dir.path()).await;
     drop(fixture);
     env.boot = env.boot.checked_add(1).unwrap();
     let replica = Arc::new(ReplicaState::open(PARTITION, &env.log).await.unwrap());
@@ -474,27 +475,5 @@ async fn catalog_retained_suffix(fixture: &Fixture, head: &PartitionHead) {
     drop(handle);
     uploader.run().await.unwrap();
 
-    let store = fixture.env.primary_store();
-    let mut reader = ArchiveReader::open(
-        store,
-        PARTITION,
-        head.retention_class,
-        OWNER,
-        head.owner_node_epoch,
-    )
-    .await
-    .unwrap();
-    let ArchiveStep::Segment(segment) = reader.next().await.unwrap() else {
-        panic!("outgoing archive suffix did not land");
-    };
-    let mut catalog =
-        CatalogBuilder::new(head.generation, OWNER, head.owner_node_epoch, 0).unwrap();
-    catalog.record_verified(&segment).unwrap();
-    let draft = catalog
-        .finish(&ArchiveProgress::new(head.generation))
-        .unwrap();
-    publish_catalog(store, head.generation, &draft)
-        .await
-        .unwrap()
-        .unwrap();
+    catalog_stream(fixture.env.primary_store(), head, head.owner_node_epoch).await;
 }

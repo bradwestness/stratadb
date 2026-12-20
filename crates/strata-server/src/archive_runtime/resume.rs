@@ -52,6 +52,14 @@ pub(super) struct ResumePlan {
 }
 
 impl ResumePlan {
+    /// Starts a new stream after the base covered by a verified protected cut.
+    pub(super) fn from_verified_base(point: LogPoint) -> Self {
+        Self {
+            point,
+            ..Self::default()
+        }
+    }
+
     pub(super) const fn point(&self) -> LogPoint {
         self.point
     }

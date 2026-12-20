@@ -7,6 +7,7 @@ use strata_node::repl::{degraded_segment_path, encode_stle, journal_frame_header
 use strata_substrate::Clock;
 
 use crate::config::ProtectedArchiveConfig;
+use crate::grpc::ServerContext;
 use crate::protected_takeover::{TakeoverPolicy, run_until_owner};
 
 use super::super::sealed_checkpoint::reclaim_sealed_journal;
@@ -62,12 +63,22 @@ async fn reclaimed_legacy_replica_recovers_from_confirmed_seals_and_restarts() {
 
 #[tokio::test]
 async fn reclaimed_legacy_takeover_retries_unavailable_manifest_in_the_same_boot() {
+    assert_reclaimed_takeover_retries_unavailable_manifest(false).await;
+}
+
+#[tokio::test]
+async fn reclaimed_staged_takeover_retries_unavailable_manifest_in_the_same_boot() {
+    assert_reclaimed_takeover_retries_unavailable_manifest(true).await;
+}
+
+async fn assert_reclaimed_takeover_retries_unavailable_manifest(staged: bool) {
     let fixture = Fixture::legacy_a5_with_fold(true).await;
     let dir = tempfile::tempdir().unwrap();
     let (store, before) = prepare_protected_takeover(&fixture, dir.path()).await;
     let candidate = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
-    let ctx = candidate.context();
     let policy = TakeoverPolicy::try_from(&protected_config(&before)).unwrap();
+    let staged_ctx = staged.then(|| staged_takeover_context(candidate.context(), &policy));
+    let ctx = staged_ctx.as_ref().unwrap_or_else(|| candidate.context());
 
     // Boot the passive node first, then obstruct CURRENT before running takeover.
     let manifest = ManifestScope::new(NonZeroU64::new(before.generation).unwrap(), PARTITION)
@@ -100,15 +111,51 @@ async fn reclaimed_legacy_takeover_retries_unavailable_manifest_in_the_same_boot
     assert!(ctx.owner_store().await.is_none());
     std::fs::remove_file(parent).unwrap();
     std::fs::rename(&backup, parent).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), &mut recover)
+    let uploader = tokio::time::timeout(Duration::from_secs(10), &mut recover)
         .await
         .expect("the same boot must install its activated owner once CURRENT recovers")
         .unwrap();
     assert_eq!(load_head(&store, PARTITION).await.unwrap(), published);
     assert!(ctx.owner_store().await.is_some());
-    read_recovered_documents(&candidate, &fixture).await;
+    if let Some(uploader) = uploader {
+        assert!(staged);
+        assert_eq!(
+            published.0.a5_archive_mode(),
+            strata_node::coord::A5ArchiveMode::Staged
+        );
+        let written = ctx
+            .owner_store()
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .put(ctx.env.as_ref(), put_request("after-staged-install-retry"))
+            .await
+            .unwrap();
+        assert_eq!(put_point(written.version).epoch, published.0.epoch);
+        ctx.trigger_shutdown();
+        uploader.join(ctx).await.unwrap();
+    } else {
+        assert!(!staged);
+        read_recovered_documents(&candidate, &fixture).await;
+    }
     drop(recover);
     candidate.shutdown().await.unwrap();
+}
+
+fn staged_takeover_context(ctx: &ServerContext, policy: &TakeoverPolicy) -> Arc<ServerContext> {
+    let mut staged = ServerContext::new(
+        ctx.node_id.clone(),
+        ctx.zone.clone(),
+        ctx.advertise_addr.clone(),
+        ctx.partition_id.clone(),
+        ctx.namespace.clone(),
+        ctx.keyspace.clone(),
+        Arc::clone(&ctx.env),
+        ctx.replica.clone(),
+    );
+    staged.staged_a5 = Some(policy.streams().clone());
+    Arc::new(staged)
 }
 
 async fn prepare_protected_takeover(

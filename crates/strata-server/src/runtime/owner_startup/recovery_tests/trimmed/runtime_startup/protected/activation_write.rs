@@ -5,7 +5,7 @@ use strata_node::archive::TakeoverSnapshot;
 use strata_node::coord::{A5ArchiveMode, LivenessTracker, StormGuard};
 use strata_node::repl::{
     FailoverOutcome, ProtectedArchiveTakeover, ProtectedTakeoverError,
-    takeover_and_activate_protected,
+    takeover_and_activate_protected, takeover_and_activate_protected_staged,
 };
 use strata_substrate::{ByteRange, Object, ObjectMeta, Redundancy, Stored};
 
@@ -122,6 +122,61 @@ pub(super) async fn attempt_takeover(
     )
     .await
     .unwrap()
+}
+
+pub(super) async fn interrupt_staged_claim(
+    replica: &Arc<ReplicaState>,
+    env: Arc<ServerEnvWithStore<ActivationWriteStore>>,
+    before: &PartitionHead,
+    base: LogPoint,
+) {
+    let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
+        .await
+        .unwrap();
+    let (handle, _uploader) = SegmentUploader::new_for_partition(
+        Arc::clone(&env),
+        UploaderConfig {
+            generation: before.generation,
+            retention_class: before.retention_class,
+            node_id: PEER.into(),
+            node_epoch: env.local_node_epoch(PEER).unwrap().get(),
+            flush_tick: Duration::from_millis(100),
+            max_in_flight: 1,
+        },
+        ArchivePartition::P0,
+    )
+    .unwrap();
+    let (queue, _receipts) = strata_node::doc::JournalUploadQueue::new(
+        handle,
+        ArchivePartition::P0,
+        base,
+        std::num::NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let request = ProtectedArchiveTakeover {
+        snapshot: &snapshot,
+        local_replica: Arc::clone(replica),
+        historical_classes: BTreeMap::new(),
+        base_stagger: Duration::ZERO,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(takeover_and_activate_protected_staged(
+            env.as_ref(),
+            PEER,
+            &mut LivenessTracker::default(),
+            &mut StormGuard::default(),
+            request,
+            |_, _| FenceRetention::Protected(env.primary_store()),
+            Arc::new(tokio::sync::Mutex::new(queue)),
+        )),
+    )
+    .await
+    .unwrap();
+    let err = result
+        .err()
+        .expect("the staged claim should be interrupted after publication");
+    assert!(format!("{err:#}").contains("claim receipt interrupted"));
 }
 
 pub(super) struct ActivationWriteStore {

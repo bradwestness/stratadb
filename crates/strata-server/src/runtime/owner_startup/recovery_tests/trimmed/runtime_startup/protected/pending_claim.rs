@@ -4,7 +4,9 @@ use strata_substrate::VersionToken;
 use crate::env::boot_node;
 use crate::runtime::partition_startup::StartupPartition;
 
-use super::activation_write::{ActivationFault, activation_env, attempt_takeover};
+use super::activation_write::{
+    ActivationFault, activation_env, attempt_takeover, interrupt_staged_claim,
+};
 use super::*;
 
 #[tokio::test]
@@ -28,6 +30,48 @@ async fn reclaimed_legacy_owner_restarts_from_an_interrupted_sealed_claim() {
         activated.owner_history[&activated.epoch.0].first_position,
         Some(LogPosition(fixture.expiration.position.0 + 1))
     );
+    read_recovered_documents(&restarted, &fixture).await;
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reclaimed_staged_owner_restarts_from_an_interrupted_sealed_claim() {
+    let fixture = Fixture::legacy_a5_with_fold(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, before) = prepare_protected_takeover(&fixture, dir.path()).await;
+    let candidate = RunningNode::start(config(dir.path(), PEER)).await.unwrap();
+    let ctx = candidate.context();
+    let replica = ctx.replica.as_ref().unwrap();
+    let env = activation_env(Arc::clone(&ctx.env), ActivationFault::AfterClaim);
+    interrupt_staged_claim(replica, Arc::new(env), &before, fixture.cut).await;
+    let (pending, _) = load_head(&store, PARTITION).await.unwrap();
+    assert!(!pending.activated && pending.sealed_recovery_required);
+    assert_eq!(pending.owner, PEER);
+    assert!(pending.shared_a5_since_epoch.is_none());
+    candidate.shutdown().await.unwrap();
+
+    let mut settings = config(dir.path(), PEER);
+    settings.network.staged_a5 = true;
+    settings.network.protected_archive = Some(protected_config(&pending));
+    settings.network.shared_only_a5 = true;
+    let Err(err) = RunningNode::start(settings).await else {
+        panic!("shared-only recovery requires a complete journal");
+    };
+    assert!(format!("{err:#}").contains("requires a complete local journal prefix"));
+    let mut settings = config(dir.path(), PEER);
+    settings.network.staged_a5 = true;
+    settings.network.protected_archive = Some(protected_config(&pending));
+    let restarted = RunningNode::start(settings).await.unwrap();
+    assert!(restarted.context().bootstrap_archive.is_none());
+    wait_for_owner(&restarted).await;
+    let (head, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(
+        head.a5_archive_mode(),
+        strata_node::coord::A5ArchiveMode::Staged
+    );
+    assert_eq!(head.epoch, Epoch(pending.epoch.0 + 1));
+    assert!(head.owner_node_epoch > pending.owner_node_epoch);
+    assert!(head.owner_history[&pending.epoch.0].is_abandoned());
     read_recovered_documents(&restarted, &fixture).await;
     restarted.shutdown().await.unwrap();
 }

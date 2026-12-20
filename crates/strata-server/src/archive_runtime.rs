@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use strata_node::TierProfile;
 use strata_node::archive::{
-    ArchiveIncarnation, ArchivePartition, SegmentUploader, UploadError, UploaderConfig,
+    ArchiveIncarnation, ArchivePartition, SegmentUploader, UploadError, UploadHandle,
+    UploaderConfig,
 };
 use strata_node::coord::PartitionHead;
 use strata_node::doc::{
@@ -198,6 +199,41 @@ impl ArchiveWorker {
         resumed: resume::ResumePlan,
         reporter: impl FnOnce() -> durability::Reporter,
     ) -> Result<Self> {
+        let (config, partition) = Self::scope(ctx, head)?;
+        let upload = SegmentUploader::new_for_partition(
+            Arc::clone(&ctx.env),
+            config.clone(),
+            partition.clone(),
+        )?;
+        Self::with_uploader(config, partition, resumed, upload, reporter)
+    }
+
+    async fn resume_takeover(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+        resumed: resume::ResumePlan,
+        verify_start: impl Future<Output = Result<bool, ReplError>>,
+    ) -> Result<Option<Self>> {
+        let (config, partition) = Self::scope(ctx, head)?;
+        let upload = SegmentUploader::resume(
+            Arc::clone(&ctx.env),
+            config.clone(),
+            Some(partition.clone()),
+        )
+        .await?;
+        if !verify_start.await? {
+            return Ok(None);
+        }
+        Self::with_uploader(config, partition, resumed, upload, || {
+            ctx.archive_durability.reporter()
+        })
+        .map(Some)
+    }
+
+    fn scope(
+        ctx: &ServerContext,
+        head: &PartitionHead,
+    ) -> Result<(UploaderConfig, ArchivePartition)> {
         let node_epoch = ctx
             .env
             .local_node_epoch(&ctx.node_id)
@@ -212,11 +248,16 @@ impl ArchiveWorker {
             flush_tick: FLUSH_TICK,
             max_in_flight: 1,
         };
-        let (handle, uploader) = SegmentUploader::new_for_partition(
-            Arc::clone(&ctx.env),
-            config.clone(),
-            partition.clone(),
-        )?;
+        Ok((config, partition))
+    }
+
+    fn with_uploader(
+        config: UploaderConfig,
+        partition: ArchivePartition,
+        resumed: resume::ResumePlan,
+        (handle, uploader): (UploadHandle, SegmentUploader<ServerEnv>),
+        reporter: impl FnOnce() -> durability::Reporter,
+    ) -> Result<Self> {
         let after = resumed.point();
         let (queue, pending) =
             JournalUploadQueue::new(handle, partition, after, MAX_PENDING_RECEIPTS)?;
@@ -234,7 +275,7 @@ impl ArchiveWorker {
 
     async fn run_applied(self, ctx: &ServerContext, source: ArchiveSource) -> Result<()> {
         let shared = matches!(source.drive, ArchiveDrive::Prepared(_));
-        self.run(ctx, shared, std::future::ready(Some(source.prefix)))
+        self.run(ctx, shared, std::future::ready(Some(source.prefix)), None)
             .await
     }
 
@@ -243,6 +284,7 @@ impl ArchiveWorker {
         ctx: &ServerContext,
         required: bool,
         applied: impl Future<Output = Option<watch::Receiver<Option<ArchivePrefix>>>>,
+        retired: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         let Self {
             config,
@@ -281,13 +323,17 @@ impl ArchiveWorker {
             Ok(())
         };
         let upload = async {
-            let mut stopped_by_shutdown = false;
+            let mut stop_requested = false;
             let stop = async {
-                wait_for_shutdown(&mut upload_stop).await;
-                stopped_by_shutdown = true;
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut upload_stop) => {}
+                    () = wait_for_retirement(retired) => {}
+                }
+                stop_requested = true;
             };
             let result = uploader.run_until(stop).await;
-            let result = finish_uploader(ctx, required && !stopped_by_shutdown, result);
+            let result = finish_uploader(ctx, required && !stop_requested, result);
             upload_done.send_replace(true);
             result
         };
@@ -298,6 +344,13 @@ impl ArchiveWorker {
             catalogs::run(ctx, &config, catalog_rx, after),
         );
         upload_result.and(source_result)
+    }
+}
+
+async fn wait_for_retirement(retired: Option<watch::Receiver<bool>>) {
+    match retired {
+        Some(mut retired) => wait_for_shutdown(&mut retired).await,
+        None => std::future::pending().await,
     }
 }
 
