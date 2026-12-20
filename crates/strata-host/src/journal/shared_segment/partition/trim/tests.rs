@@ -1,5 +1,6 @@
 mod faults;
 mod fold_targets;
+mod guarded;
 
 use bytes::Bytes;
 use strata_node::doc::{CommittedMutation, DocLogRecord, DocRecordKind};
@@ -474,7 +475,7 @@ async fn writer_advances_during_verification_and_rejects_the_stale_cut() {
                     paused.recv().unwrap();
                     Ok(cut)
                 },
-                PartitionWriter::reclaim_trim,
+                |writer, prepared, check| writer.reclaim_trim(prepared, None, check),
             )
             .await
     });

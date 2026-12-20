@@ -15,6 +15,8 @@ async fn selects_a_retained_exact_fold_and_reclaims_with_archive_proof() {
     );
     let latest = publish_fold(&documents, &env).await;
     assert_eq!(latest.current.applied_position, expiration.position);
+    let log = &env.env.log;
+    let guard = log.capture_trim_guard(owner.head().epoch).unwrap().unwrap();
     let captured = DocumentReplayContext::from_retained_folds(owner, &env, cut)
         .await
         .unwrap()
@@ -22,14 +24,29 @@ async fn selects_a_retained_exact_fold_and_reclaims_with_archive_proof() {
     assert_eq!(captured, expected);
     assert_eq!(captured.expiration_point(), expiration);
 
-    let log = &env.env.log;
-    let sealed = captured
+    let prepared = captured
         .capture_archived_recovery_prefix(owner, &env, BTreeMap::new())
         .await
-        .unwrap()
-        .into_context(owner.head_token(), &live_anchor(log))
         .unwrap();
-    reclaim_first_cut(log, &sealed, expiration).await;
+    let mut plan = log
+        .trimmer()
+        .plan_oldest_trim(BTreeMap::from([(log.partition_id(), expiration)]))
+        .await
+        .unwrap()
+        .unwrap();
+    let (head, token) = load_head(env.primary_store(), PARTITION).await.unwrap();
+    assert_eq!(&head, owner.head());
+    let sealed = prepared
+        .into_context(&token, guard.replay_anchor())
+        .unwrap();
+    plan.set_replay_context(log.partition_id(), cut, &sealed.encode())
+        .unwrap();
+    assert_eq!(
+        log.reclaim_oldest_guarded(expiration, plan, &guard)
+            .await
+            .unwrap(),
+        Some(NonZeroU64::MIN)
+    );
     assert_eq!(live_anchor(log).base.point, cut);
     assert!(
         DocumentReplayContext::from_retained_folds(owner, &env, cut)

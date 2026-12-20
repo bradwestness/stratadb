@@ -17,7 +17,7 @@ use super::super::directory::{LockedDirectory, same_file_version};
 use super::super::segment_path;
 use super::super::trim::verify_surviving_suffix;
 use super::trim_scan::TrimSnapshot;
-use super::{JournalTrimPlan, NodeJournal, validate_trim_promises};
+use super::{JournalBases, JournalTrimPlan, NodeJournal, validate_trim_promises};
 
 pub(in crate::journal::shared_segment) struct PreparedTrim {
     pub plan: JournalTrimPlan,
@@ -76,6 +76,21 @@ impl NodeJournal {
         check: &dyn Fn() -> Result<(), LogError>,
     ) -> Result<NonZeroU64, LogError> {
         self.commit_cut(prepared, check, remove_retired_segment)
+    }
+
+    pub(in crate::journal::shared_segment) fn preserves_other_trim_bases(
+        &self,
+        bases: &JournalBases,
+        target: u64,
+    ) -> Result<bool, LogError> {
+        let committed = self.trimmed_bases()?;
+        Ok(bases.partitions().iter().all(|(&slot, base)| {
+            slot == target
+                || committed.is_some_and(|table| {
+                    table.partitions().get(&slot) == Some(base)
+                        && table.replay_context(slot) == bases.replay_context(slot)
+                })
+        }))
     }
 
     fn commit_cut(
