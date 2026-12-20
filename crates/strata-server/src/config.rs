@@ -20,6 +20,11 @@ use url::Url;
 
 use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 
+mod journal_reclaim;
+pub use journal_reclaim::JournalReclaim;
+pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
+pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
+
 /// Default local gRPC listen address (`127.0.0.1:7000`).
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7000";
 
@@ -119,6 +124,9 @@ pub struct NetworkConfig {
     /// Cut over to the continuously protected shared archive for synchronous A5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_only_a5: bool,
+    /// Reclaim verified pre-barrier segments on protected staged A5 filesystem owners.
+    #[serde(default)]
+    pub staged_a5_journal_reclaim: JournalReclaim,
     /// Reclaim verified shared journal segments when using a cloud primary store.
     #[serde(default)]
     pub cloud_journal_reclaim: CloudJournalReclaim,
@@ -129,15 +137,6 @@ pub struct NetworkConfig {
     /// have been continuously protected against deletion and replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_archive: Option<ProtectedArchiveConfig>,
-}
-
-/// Opt-in for removing archived shared journal segments on cloud primary stores.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CloudJournalReclaim {
-    #[default]
-    Disabled,
-    Enabled,
 }
 
 /// Operator-verified protection for full-profile archives in one generation.
@@ -173,16 +172,13 @@ impl Default for NetworkConfig {
             require_degraded_archive: false,
             staged_a5: false,
             shared_only_a5: false,
+            staged_a5_journal_reclaim: JournalReclaim::Disabled,
             cloud_journal_reclaim: CloudJournalReclaim::Disabled,
             cloud_journal_reclaim_authority_timeout_secs:
                 default_cloud_journal_reclaim_authority_timeout_secs(),
             protected_archive: None,
         }
     }
-}
-
-pub(crate) const fn default_cloud_journal_reclaim_authority_timeout_secs() -> NonZeroU32 {
-    NonZeroU32::new(15).unwrap()
 }
 
 impl NetworkConfig {
@@ -477,6 +473,7 @@ partition_id = "p0"
 namespace = "prod"
 keyspace = "orders"
 replicas = ["node-1", "node-2"]
+staged_a5_journal_reclaim = "enabled"
 
 [network.peers]
 node-2 = "127.0.0.1:7102"
@@ -489,6 +486,10 @@ node-2 = "127.0.0.1:7102"
         assert_eq!(cfg.network.listen_addr, "127.0.0.1:7101");
         assert_eq!(cfg.network.namespace, "prod");
         assert_eq!(cfg.network.keyspace, "orders");
+        assert_eq!(
+            cfg.network.staged_a5_journal_reclaim,
+            JournalReclaim::Enabled
+        );
         assert_eq!(
             cfg.network.peers.get("node-2").map(String::as_str),
             Some("127.0.0.1:7102")

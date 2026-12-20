@@ -35,7 +35,9 @@ pub use self::status::{
 use crate::archive_runtime::{
     ArchiveSource, BootstrapArchive, PreparedOwnerArchive, durability::ArchiveDurability,
 };
-use crate::config::{CloudJournalReclaim, default_cloud_journal_reclaim_authority_timeout_secs};
+use crate::config::{
+    CloudJournalReclaim, JournalReclaim, default_cloud_journal_reclaim_authority_timeout_secs,
+};
 use crate::env::ServerEnv;
 use crate::protected_takeover::ProtectedStreams;
 
@@ -113,6 +115,7 @@ pub struct ServerContext {
     pub(crate) require_degraded_archive: bool,
     pub(crate) staged_a5: Option<ProtectedStreams>,
     pub(crate) shared_only_a5: bool,
+    pub(crate) staged_a5_journal_reclaim: JournalReclaim,
     pub(crate) cloud_journal_reclaim: CloudJournalReclaim,
     pub(crate) cloud_journal_reclaim_authority_timeout: Duration,
     pub(crate) bootstrap_archive: Option<BootstrapArchive>,
@@ -161,6 +164,7 @@ impl ServerContext {
             require_degraded_archive: false,
             staged_a5: None,
             shared_only_a5: false,
+            staged_a5_journal_reclaim: JournalReclaim::Disabled,
             cloud_journal_reclaim: CloudJournalReclaim::Disabled,
             cloud_journal_reclaim_authority_timeout: Duration::from_secs(u64::from(
                 default_cloud_journal_reclaim_authority_timeout_secs().get(),

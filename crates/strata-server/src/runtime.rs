@@ -114,6 +114,7 @@ impl RunningNode {
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
         ctx.shared_only_a5 = cfg.network.shared_only_a5;
+        ctx.staged_a5_journal_reclaim = cfg.network.staged_a5_journal_reclaim;
         ctx.cloud_journal_reclaim = cfg.network.cloud_journal_reclaim;
         ctx.cloud_journal_reclaim_authority_timeout = Duration::from_secs(u64::from(
             cfg.network

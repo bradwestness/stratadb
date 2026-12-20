@@ -8,8 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use strata_host::PartitionJournal;
 use strata_host::journal::shared_segment::{JournalTrimGuard, JournalTrimPlan, SegmentRollWatch};
-use strata_node::TierProfile;
-use strata_node::coord::{A5ArchiveMode, PartitionHead, PartitionState};
+use strata_node::coord::PartitionHead;
 use strata_node::doc::{CommittedFold, DocumentReplayContext};
 use strata_node::repl::JournalCutOwner;
 use strata_substrate::{Clock, Env, LogError, LogPoint, LogPosition, SharedPrimaryStore};
@@ -22,7 +21,10 @@ use crate::protected_takeover::TakeoverPolicy;
 use super::base_adoption::OwnerStore;
 
 mod authority;
+mod boundary;
 pub(super) use authority::ReclaimMode;
+pub(super) use boundary::ReclaimBoundary;
+use boundary::active_full_owner;
 
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -184,31 +186,10 @@ async fn capture_owner(
 }
 
 pub(super) fn supports_archived_trim(ctx: &ServerContext, head: &PartitionHead) -> bool {
-    supports_legacy_boundary(ctx, head)
-        && legacy_degraded_head(head)
+    ReclaimBoundary::for_context(ctx, head).is_some()
+        && active_full_owner(head)
         && head.partition_id == ctx.partition_id
         && head.owner == ctx.node_id
-}
-
-pub(super) fn supports_legacy_boundary(ctx: &ServerContext, head: &PartitionHead) -> bool {
-    legacy_archive_head(head)
-        && ctx.staged_a5.is_none()
-        && !ctx.shared_only_a5
-        && ctx.bootstrap_archive.is_none()
-}
-
-fn legacy_degraded_head(head: &PartitionHead) -> bool {
-    legacy_archive_head(head)
-        && head.state == PartitionState::Active
-        && head.tier_profile == TierProfile::Full
-        && head.owner_node_epoch != 0
-}
-
-fn legacy_archive_head(head: &PartitionHead) -> bool {
-    head.degraded
-        && head.a5_archive_mode() == A5ArchiveMode::Legacy
-        && head.shared_a5_since_epoch.is_none()
-        && !head.sealed_recovery_required
 }
 
 pub(super) async fn reclaim_one<E, A, Authority>(
@@ -226,8 +207,12 @@ where
     Authority: Future<Output = Result<Option<A>, LogError>> + Send,
 {
     let head = owner.head();
-    if !legacy_degraded_head(head)
+    let Some(boundary) = ReclaimBoundary::for_head(head) else {
+        return Ok(None);
+    };
+    if !active_full_owner(head)
         || fold.head() != head
+        || matches!(boundary, ReclaimBoundary::BeforeBarrier(_)) && policy.is_none()
         || policy.is_some_and(|policy| !policy.streams().includes(head))
     {
         return Ok(None);
@@ -235,7 +220,7 @@ where
     let Some(verified) = (tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => return Ok(None),
-        result = prepare_reclamation(env, log, owner, fold, policy) => result?,
+        result = prepare_reclamation(env, log, owner, fold, policy, boundary) => result?,
     }) else {
         return Ok(None);
     };
@@ -294,6 +279,7 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
     owner: &JournalCutOwner,
     fold: &CommittedFold,
     policy: Option<&TakeoverPolicy>,
+    boundary: ReclaimBoundary,
 ) -> Result<Option<VerifiedReclamation>> {
     let Some(guard) = log.capture_trim_guard(owner.head().epoch)? else {
         return Ok(None);
@@ -311,7 +297,8 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
     let Some(cut) = plan.bases().partitions().get(&slot).map(|base| base.point) else {
         return Ok(None);
     };
-    if cut.position <= guard.replay_anchor().base.point.position {
+    if cut.position <= guard.replay_anchor().base.point.position || !boundary.permits(cut.position)
+    {
         return Ok(None);
     }
     let Some(context) = select_fold_cut(owner, env, fold, cut, &guard).await? else {
