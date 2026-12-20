@@ -4,6 +4,8 @@
 mod adoption;
 #[path = "base_fold/compaction.rs"]
 mod compaction;
+#[path = "base_fold/cut_retry.rs"]
+mod cut_retry;
 #[path = "base_fold/fixture.rs"]
 mod fixture;
 #[path = "base_fold/overlay.rs"]

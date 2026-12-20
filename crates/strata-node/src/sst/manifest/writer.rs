@@ -317,6 +317,17 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
             .check_verified_size(&self.writer.store.scope)
     }
 
+    pub(crate) fn preflight_successor_fold(
+        &self,
+        prefix: ManifestPrefix,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Result<(), ManifestError> {
+        let mut candidate = self.candidate(prefix, levels);
+        // Allow for any width of the version reserved by the following fold.
+        candidate.manifest_version = NonZeroU64::MAX;
+        candidate.check_verified_size(&self.writer.store.scope)
+    }
+
     pub(crate) async fn verify_fold_upload(&self) -> Result<(), ManifestError> {
         let current = self.writer.read_fenced().await?;
         if current.token != self.reserved.base.token {

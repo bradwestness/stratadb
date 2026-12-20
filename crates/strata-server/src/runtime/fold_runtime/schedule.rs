@@ -47,6 +47,10 @@ impl FoldSchedule {
         self.measured
     }
 
+    pub(super) const fn folded_through(&self) -> LogPosition {
+        self.base.applied
+    }
+
     pub(super) fn observe(&mut self, through: LogPosition, now: MonoTime) -> bool {
         if through <= self.base.applied {
             return false;
