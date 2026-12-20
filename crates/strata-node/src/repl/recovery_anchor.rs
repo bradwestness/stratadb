@@ -1,9 +1,7 @@
 //! Verifies journal checkpoints across protected preparation, claim, and restart.
 
 use sha2::{Digest, Sha256};
-use strata_substrate::{
-    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogRecoveryCheckpoint, ObjectStore,
-};
+use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::archive::TakeoverSnapshot;
 use crate::coord::PartitionHead;
@@ -11,52 +9,9 @@ use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
 
 mod archived;
+mod selection;
 pub(super) use archived::{ArchivedTranscript, capture_reclaimed};
-
-pub(super) async fn select(
-    log: &impl LogDevice,
-    local: &ReplicaState,
-    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
-) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
-    let position = local.commit_index().await;
-    let claim = snapshot.head().sealed_recovery_anchor.as_deref().cloned();
-    let durable = log
-        .load_recovery_checkpoint()
-        .await
-        .map_err(ReplError::from)?;
-    let mut candidates = [
-        claim,
-        durable.map(|saved| SealedRecoveryAnchor {
-            point: saved.point,
-            digest: saved.digest,
-        }),
-    ];
-    candidates
-        .sort_by_key(|saved| std::cmp::Reverse(saved.as_ref().map(|saved| saved.point.position)));
-    for saved in candidates
-        .into_iter()
-        .flatten()
-        .filter(|saved| saved.point.position >= position)
-    {
-        if matches_history(local, snapshot, saved.point).await?
-            && journal_digest(log, snapshot.head(), saved.point, &[], None).await?
-                == Some(saved.digest)
-        {
-            return Ok(Some(saved));
-        }
-    }
-    if position == LogPosition(0) {
-        return Ok(None);
-    }
-    let point = local
-        .point_at(position)
-        .await
-        .ok_or(FencedRestoreError::Anchor(LogPoint {
-            position,
-            epoch: Epoch(0),
-        }))?;
-    capture(log, local, snapshot, point).await
-}
+pub(super) use selection::prepare_checkpoint;
 
 pub(super) async fn capture(
     log: &impl LogDevice,
@@ -67,7 +22,7 @@ pub(super) async fn capture(
     if point == LogPoint::default() {
         return Ok(None);
     }
-    if !matches_history(local, snapshot, point).await? {
+    if !matches_history(local, snapshot, point, LogPosition(0)).await? {
         return Err(FencedRestoreError::Anchor(point));
     }
     if let Some(pinned) = snapshot.head().sealed_recovery_anchor.as_deref()
@@ -85,29 +40,17 @@ async fn matches_history(
     local: &ReplicaState,
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     point: LogPoint,
+    reclaimed_through: LogPosition,
 ) -> Result<bool, FencedRestoreError> {
     let Some(barrier) = snapshot.recovery_anchor_barrier(point).await? else {
         return Ok(false);
     };
     Ok(local.point_at(point.position).await == Some(point)
-        && local.barrier_position_for_epoch(barrier.epoch).await == Some(barrier.position))
+        && (barrier.position <= reclaimed_through
+            || local.barrier_position_for_epoch(barrier.epoch).await == Some(barrier.position)))
 }
 
-pub(super) async fn persist(
-    log: &impl LogDevice,
-    anchor: Option<&SealedRecoveryAnchor>,
-) -> Result<(), FencedRestoreError> {
-    if let Some(anchor) = anchor {
-        log.save_recovery_checkpoint(LogRecoveryCheckpoint {
-            point: anchor.point,
-            digest: anchor.digest,
-        })
-        .await
-        .map_err(ReplError::from)?;
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 pub(super) async fn verify_durable(
     log: &impl LogDevice,
     local: &ReplicaState,
@@ -292,6 +235,7 @@ fn hash_entry(digest: &mut Sha256, entry: &LogEntry) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use strata_substrate::Epoch;
 
     use bytes::Bytes;
     use strata_substrate::VersionToken;

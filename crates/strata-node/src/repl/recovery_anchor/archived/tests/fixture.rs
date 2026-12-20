@@ -412,6 +412,21 @@ impl LogDevice for CutLog {
         self.journal.save_recovery_checkpoint(checkpoint).await
     }
 
+    async fn save_recovery_checkpoint_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        epoch: Epoch,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        let _guard = self.write_guard.lock().await;
+        if self.live_anchor() != *anchor
+            || self.load_meta().await?.map(|meta| meta.promised_epoch) != Some(epoch)
+        {
+            return Err(LogError::ReplayAnchorChanged);
+        }
+        self.journal.save_recovery_checkpoint(checkpoint).await
+    }
+
     async fn load_recovery_checkpoint(&self) -> Result<Option<LogRecoveryCheckpoint>, LogError> {
         self.journal.load_recovery_checkpoint().await
     }

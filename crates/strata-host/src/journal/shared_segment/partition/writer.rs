@@ -31,7 +31,7 @@ pub(super) enum Command {
 pub(super) enum Operation {
     Attach,
     Write(JournalOp),
-    GuardedAppend(JournalOp, LogReplayAnchor, Epoch),
+    GuardedWrite(JournalOp, LogReplayAnchor, Epoch),
     SaveMeta(ReplicaMeta, Option<LogReplayAnchor>),
 }
 
@@ -63,7 +63,7 @@ impl PartitionWriter {
     fn process_batch(&mut self, batch: Vec<Request>) {
         let mut requests = batch.into_iter().peekable();
         while let Some(first) = requests.next() {
-            if is_guarded_append(&first) {
+            if is_guarded_write(&first) {
                 // Check against confirmed state after all preceding writes in the queue.
                 self.write_group(vec![first]);
             } else if is_write(&first) {
@@ -99,7 +99,7 @@ impl PartitionWriter {
                 Operation::SaveMeta(metadata, anchor) => {
                     self.save_meta(attachment.partition_id, &metadata, anchor.as_ref())
                 }
-                Operation::Write(_) | Operation::GuardedAppend(..) => {
+                Operation::Write(_) | Operation::GuardedWrite(..) => {
                     Err(LogError::Io("expected journal control operation".into()))
                 }
             },
@@ -338,7 +338,7 @@ fn stage_one<'a>(
 ) -> Result<bool, StageError> {
     let (id, op) = write_operation(command)?;
     if let Command::Partition {
-        operation: Operation::GuardedAppend(_, expected, epoch),
+        operation: Operation::GuardedWrite(_, expected, epoch),
         ..
     } = command
     {
@@ -379,11 +379,11 @@ fn is_write(request: &Request) -> bool {
     )
 }
 
-fn is_guarded_append(request: &Request) -> bool {
+fn is_guarded_write(request: &Request) -> bool {
     matches!(
         request.op,
         Command::Partition {
-            operation: Operation::GuardedAppend(..),
+            operation: Operation::GuardedWrite(..),
             ..
         }
     )
@@ -392,7 +392,7 @@ fn is_guarded_append(request: &Request) -> bool {
 fn write_operation(command: &Command) -> Result<(u64, &JournalOp), LogError> {
     let Command::Partition {
         attachment,
-        operation: Operation::Write(op) | Operation::GuardedAppend(op, ..),
+        operation: Operation::Write(op) | Operation::GuardedWrite(op, ..),
     } = command
     else {
         return Err(LogError::Io("expected node journal write operation".into()));

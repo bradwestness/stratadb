@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use strata_substrate::{Clock, Epoch, LogPoint, ObjectStore};
+use strata_substrate::{Clock, Epoch, LogPoint, LogPosition, ObjectStore};
 use thiserror::Error;
 
 use crate::coord::{LivenessTracker, RetentionClass, StormGuard};
@@ -13,6 +13,8 @@ use super::{
     ReplayDiscoveryError, ReplayDiscoveryStep, ReplayStreamDiscovery, ReplayUploadRequirement,
     SealedPlanError, SealedRecoveryPlan, TakeoverSnapshot,
 };
+
+mod reclaimed_budget;
 
 /// Progress toward a recovery plan for the pinned head.
 #[derive(Debug)]
@@ -66,6 +68,7 @@ pub struct ArchiveTakeoverPreparation<'a, S> {
     created_at_ms: u64,
     phase: PreparationPhase,
     staged_successor: Option<ArchiveIncarnation>,
+    reclaimed_budget: Option<reclaimed_budget::ReclaimedBudget>,
 }
 
 enum PreparationPhase {
@@ -88,6 +91,16 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
         historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
         created_at_ms: u64,
     ) -> Result<Self, TakeoverPreparationError> {
+        Self::with_reserved_reads(snapshot, anchor, historical_classes, created_at_ms, 0)
+    }
+
+    pub(crate) fn with_reserved_reads(
+        snapshot: &'a TakeoverSnapshot<'a, S>,
+        anchor: LogPoint,
+        historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
+        created_at_ms: u64,
+        canonical_reads: u64,
+    ) -> Result<Self, TakeoverPreparationError> {
         let target_epoch = snapshot
             .head()
             .epoch
@@ -104,12 +117,20 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
                 hints: BTreeMap::new(),
                 selected: BTreeMap::new(),
             },
-            fences: RequiredFences::default(),
+            fences: RequiredFences {
+                replay_reads: slot_budget(0, canonical_reads)?,
+                ..RequiredFences::default()
+            },
             target_epoch,
             created_at_ms,
             phase: PreparationPhase::Discover,
             staged_successor: None,
+            reclaimed_budget: None,
         })
+    }
+
+    pub(crate) fn reserve_reclaimed_overlap(&mut self, cut: LogPosition, scan_reads: u64) {
+        self.reclaimed_budget = Some(reclaimed_budget::ReclaimedBudget { cut, scan_reads });
     }
 
     pub(crate) fn preserve_staged_successor(&mut self, successor: ArchiveIncarnation) {
@@ -143,6 +164,25 @@ impl<'a, S: ObjectStore> ArchiveTakeoverPreparation<'a, S> {
             PreparationPhase::Discover => self.discover(storm_guard, clock).await,
             PreparationPhase::Select { range, class } => self.select(range, class, protection),
             PreparationPhase::Fence(index) => {
+                if let Some(budget) = self.reclaimed_budget {
+                    let retry =
+                        self.inspect_reclaimed_streams(budget)
+                            .await
+                            .inspect_err(|err| {
+                                if reclaimed_budget::is_store_outage(err) {
+                                    storm_guard.record_store_failure(clock.now());
+                                }
+                            })?;
+                    if let Some((upload_epoch, sequence)) = retry {
+                        return Ok(ArchiveTakeoverStep::Fence {
+                            upload_epoch,
+                            step: FenceStep::Retry { sequence },
+                        });
+                    }
+                    check_authority().await?;
+                    self.phase = PreparationPhase::Complete;
+                    return Ok(ArchiveTakeoverStep::Complete);
+                }
                 self.fence(index, tracker, storm_guard, clock, check_authority)
                     .await
             }

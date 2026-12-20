@@ -28,7 +28,9 @@ pub use catalog::{
 };
 pub use catalog_discovery::{CatalogDiscovery, CatalogDiscoveryStep};
 pub use catalog_store::{catalog_path, load_catalog, publish_catalog};
-pub(crate) use checkpoint_recovery::CheckpointRecovery;
+pub(crate) use checkpoint_recovery::{
+    CheckpointReadPlan, CheckpointRecovery, PlannedCheckpointReplay, starts_checkpoint_scan,
+};
 pub use fence::SegmentFence;
 pub(crate) use fence_slot::StreamFenceIntent;
 pub use fenced_replay::{FencedReplay, FencedReplayError, FencedReplayStep, TakeoverSnapshot};

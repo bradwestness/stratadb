@@ -336,6 +336,17 @@ pub trait LogDevice: Send + Sync {
         )))
     }
 
+    /// Saves a recovery checkpoint only while the confirmed attachment and promise match.
+    /// Devices with reclaimed history must check both in the same order as journal writes.
+    fn save_recovery_checkpoint_with_replay_anchor(
+        &self,
+        _anchor: &LogReplayAnchor,
+        _epoch: Epoch,
+        _checkpoint: LogRecoveryCheckpoint,
+    ) -> impl Future<Output = Result<(), LogError>> + Send {
+        std::future::ready(Err(LogError::ReplayAnchorChanged))
+    }
+
     /// Loads the last recovery checkpoint, if the device supports it and has one.
     fn load_recovery_checkpoint(
         &self,

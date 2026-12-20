@@ -211,8 +211,17 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         upload_epoch: Option<Epoch>,
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
+        self.next_bounded(upload_epoch, matches_prefix, None).await
+    }
+
+    pub(super) async fn next_bounded(
+        &mut self,
+        upload_epoch: Option<Epoch>,
+        matches_prefix: impl AsyncFn(&LogEntry) -> bool,
+        remaining_slots: Option<&mut u64>,
+    ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
-        if let Some(step) = self.open_segment(&mut budget, None).await? {
+        if let Some(step) = self.open_segment(&mut budget, remaining_slots).await? {
             return Ok(step);
         }
         self.replay_segment(&mut budget, upload_epoch, matches_prefix)

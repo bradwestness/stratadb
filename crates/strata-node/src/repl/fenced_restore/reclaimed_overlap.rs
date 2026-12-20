@@ -7,7 +7,7 @@ use strata_substrate::{
     Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, ObjectStore,
 };
 
-use crate::archive::TakeoverSnapshot;
+use crate::archive::{TakeoverSnapshot, starts_checkpoint_scan};
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::recovery_anchor::ArchivedTranscript;
 use crate::repl::replica_replay::confirmed_anchor;
@@ -224,7 +224,7 @@ impl<'a, S: ObjectStore> ArchivedOverlap<'a, S> {
         if self
             .entry
             .as_ref()
-            .is_some_and(|saved| saved.position > entry.position)
+            .is_some_and(|saved| starts_checkpoint_scan(Some(saved.position), entry.position))
         {
             // A recovered copy may restart earlier in this same stream. Verify
             // the previous comparisons through the cut before rewinding.

@@ -10,8 +10,8 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::archive::{
-    ArchiveIncarnation, ArchiveTakeoverPreparation, ArchiveTakeoverStep, FenceError,
-    FenceRetention, FenceStep, TakeoverPreparationError, TakeoverSnapshot,
+    ArchiveIncarnation, ArchiveTakeoverPreparation, ArchiveTakeoverStep, CheckpointReadPlan,
+    FenceError, FenceRetention, FenceStep, TakeoverPreparationError, TakeoverSnapshot,
 };
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::takeover::{
@@ -60,7 +60,9 @@ impl From<TakeoverPreparationError> for ProtectedTakeoverError {
             TakeoverPreparationError::Fence(FenceError::Coordination(
                 error @ CoordError::SupersededBoot { .. },
             )) => error.into(),
-            TakeoverPreparationError::Fence(FenceError::StagedAdmission(error)) => error.into(),
+            TakeoverPreparationError::Fence(
+                FenceError::StagedAdmission(error) | FenceError::CheckpointAdmission(error),
+            ) => error.into(),
             other => Self::Preparation(other),
         }
     }
@@ -144,9 +146,14 @@ pub async fn takeover_and_activate_protected_staged<'a, E: Env>(
 }
 
 struct PreparedArchiveClaim<'a, S> {
-    preparation: ArchiveTakeoverPreparation<'a, S>,
+    streams: PreparedArchive<'a, S>,
     prefix: Arc<VerifiedPrefix>,
+}
+
+struct PreparedArchive<'a, S> {
+    preparation: ArchiveTakeoverPreparation<'a, S>,
     checkpoint: Option<SealedRecoveryAnchor>,
+    checkpoint_plan: Option<Arc<CheckpointReadPlan>>,
 }
 
 struct ProtectedRecovery<'a, 'e, E: Env, P> {
@@ -290,18 +297,17 @@ where
         ProtectedTakeoverError,
     > {
         let target = Epoch(head.epoch.0.saturating_add(1));
-        let (preparation, anchor) = self.prepare(node_id, target, tracker, guard).await?;
+        let streams = self.prepare(node_id, target, tracker, guard, true).await?;
         guard.check_allowed(self.env.clock().now())?;
-        let plan = preparation.bind_completed_seals()?;
-        let recovery = plan.for_takeover(Arc::clone(&self.request.local_replica));
+        let plan = streams.preparation.bind_completed_seals()?;
+        let mut recovery = plan.for_takeover(Arc::clone(&self.request.local_replica));
+        recovery
+            .checkpoint_plan
+            .clone_from(&streams.checkpoint_plan);
         let (fence, prefix) = preflight_sealed_claim(self.env, head, &recovery, guard).await?;
         Ok((
-            ClaimReadiness::new(Arc::clone(&prefix), anchor.clone()).with_fence(fence),
-            PreparedArchiveClaim {
-                preparation,
-                prefix,
-                checkpoint: anchor,
-            },
+            ClaimReadiness::new(Arc::clone(&prefix), streams.checkpoint.clone()).with_fence(fence),
+            PreparedArchiveClaim { streams, prefix },
         ))
     }
 
@@ -332,22 +338,20 @@ where
                 .await?;
             return Ok(owner.recover_and_activate(self.env).await?);
         }
-        let (preparation, prefix, checkpoint) = if let Some(prepared) = verified {
-            (
-                prepared.preparation,
-                Some(prepared.prefix),
-                prepared.checkpoint,
-            )
+        let (streams, prefix) = if let Some(prepared) = verified {
+            (prepared.streams, Some(prepared.prefix))
         } else {
-            let (preparation, anchor) = self
-                .prepare(&head.owner, head.epoch, tracker, guard)
-                .await?;
-            (preparation, None, anchor)
+            (
+                self.prepare(&head.owner, head.epoch, tracker, guard, false)
+                    .await?,
+                None,
+            )
         };
-        let plan = preparation.bind_completed_seals()?;
-        let recovery = plan.for_takeover(Arc::clone(&self.request.local_replica));
+        let plan = streams.preparation.bind_completed_seals()?;
+        let mut recovery = plan.for_takeover(Arc::clone(&self.request.local_replica));
+        recovery.checkpoint_plan = streams.checkpoint_plan;
         Ok(owner
-            .activate_from_sealed_archive(self.env, &recovery, prefix, checkpoint)
+            .activate_from_sealed_archive(self.env, &recovery, prefix, streams.checkpoint)
             .await?)
     }
 
@@ -357,13 +361,8 @@ where
         target: Epoch,
         tracker: &mut LivenessTracker,
         guard: &mut StormGuard,
-    ) -> Result<
-        (
-            ArchiveTakeoverPreparation<'a, E::PrimaryStore>,
-            Option<SealedRecoveryAnchor>,
-        ),
-        ProtectedTakeoverError,
-    > {
+        before_claim: bool,
+    ) -> Result<PreparedArchive<'a, E::PrimaryStore>, ProtectedTakeoverError> {
         let boot = self.env.local_node_epoch(node_id);
         self.verify_staged_boot(
             self.request.snapshot.head(),
@@ -379,16 +378,26 @@ where
         if promised_epoch > target {
             return Err(ReplError::Fenced { promised_epoch }.into());
         }
-        let checkpoint = self.checkpoint(log, guard).await?;
+        let checkpoint =
+            recovery_anchor::prepare_checkpoint(log, local, self.request.snapshot, promised_epoch)
+                .await
+                .inspect_err(|err| {
+                    if err.is_store_outage() {
+                        guard.record_store_failure(self.env.clock().now());
+                    }
+                })?;
         let clock = self.env.clock();
-        let mut preparation = ArchiveTakeoverPreparation::new(
+        let mut preparation = ArchiveTakeoverPreparation::with_reserved_reads(
             self.request.snapshot,
             checkpoint
+                .anchor
                 .as_ref()
                 .map_or_else(Default::default, |saved| saved.point),
             self.request.historical_classes.clone(),
             clock.wall().0 / 1_000,
+            checkpoint.reserved_reads(self.request.snapshot, before_claim),
         )?;
+        checkpoint.reserve_reclaimed_overlap(&mut preparation);
         let staged_successor = if let Some(queue) = &self.staged_archive {
             let boot = boot.ok_or(FencedRestoreError::BootIncarnation)?;
             preparation.preserve_staged_successor(ArchiveIncarnation {
@@ -421,41 +430,18 @@ where
                         err => FenceError::StagedAdmission(err),
                     })?;
                 }
-                Ok(())
+                checkpoint
+                    .verify_admission(log, local)
+                    .await
+                    .map_err(FenceError::CheckpointAdmission)
             },
         )
         .await?;
-        Ok((preparation, checkpoint))
-    }
-
-    async fn checkpoint(
-        &self,
-        log: &E::Log,
-        guard: &mut StormGuard,
-    ) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
-        let snapshot = self.request.snapshot;
-        let local = &self.request.local_replica;
-        let result = async {
-            let checkpoint = recovery_anchor::select(log, local, snapshot).await?;
-            if let Some(selected) = checkpoint.as_ref() {
-                recovery_anchor::verify_durable(log, local, snapshot, Some(selected)).await?;
-                if let Some(pinned) = snapshot.head().sealed_recovery_anchor.as_deref()
-                    && pinned.point.position <= selected.point.position
-                    && pinned != selected
-                {
-                    recovery_anchor::verify_durable(log, local, snapshot, Some(pinned)).await?;
-                }
-            }
-            snapshot.verify_current().await?;
-            // Stream retirement can succeed even if the successor head CAS never runs.
-            recovery_anchor::persist(log, checkpoint.as_ref()).await?;
-            Ok(checkpoint)
-        }
-        .await;
-        result.inspect_err(|err: &FencedRestoreError| {
-            if err.is_store_outage() {
-                guard.record_store_failure(self.env.clock().now());
-            }
+        checkpoint.verify_admission(log, local).await?;
+        Ok(PreparedArchive {
+            preparation,
+            checkpoint: checkpoint.anchor,
+            checkpoint_plan: checkpoint.plan,
         })
     }
 }

@@ -10,6 +10,7 @@ use super::*;
 mod catalog_cursor;
 mod fixture;
 mod planned_overlap;
+mod selection;
 mod unreadable;
 use fixture::*;
 

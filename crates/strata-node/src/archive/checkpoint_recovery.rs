@@ -14,6 +14,13 @@ use crate::coord::{
     CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass,
 };
 
+mod plan;
+pub(crate) use plan::{CheckpointReadPlan, PlannedCheckpointReplay};
+
+pub(crate) fn starts_checkpoint_scan(previous: Option<LogPosition>, position: LogPosition) -> bool {
+    previous.is_none_or(|previous| previous > position)
+}
+
 pub(crate) struct CheckpointRecovery<'a, S> {
     snapshot: &'a TakeoverSnapshot<'a, S>,
     remaining: VecDeque<ArchiveIncarnation>,
@@ -21,6 +28,8 @@ pub(crate) struct CheckpointRecovery<'a, S> {
     stalled: VecDeque<CheckpointStream<'a, S>>,
     accepted: LogPoint,
     deferred_error: Option<ReplayError>,
+    recording: Option<Vec<plan::CheckpointSlot>>,
+    slot_open: bool,
 }
 
 impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
@@ -32,7 +41,17 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
             stalled: VecDeque::new(),
             accepted: LogPoint::default(),
             deferred_error: None,
+            recording: None,
+            slot_open: false,
         })
+    }
+
+    pub(crate) fn record_plan(&mut self) {
+        self.recording = Some(Vec::new());
+    }
+
+    pub(crate) fn take_plan(&mut self) -> Option<CheckpointReadPlan> {
+        self.recording.take().map(CheckpointReadPlan::new)
     }
 
     pub(crate) async fn next_entry(
@@ -58,7 +77,18 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
                 )
                 .await?
             {
-                CheckpointStep::Entry(entry) => {
+                CheckpointStep::Entry(entry, class, sequence) => {
+                    if let Some(slots) = &mut self.recording {
+                        record_slot(
+                            slots,
+                            self.slot_open,
+                            stream,
+                            class,
+                            sequence,
+                            entry.position,
+                        );
+                    }
+                    self.slot_open = true;
                     self.accepted = LogPoint {
                         position: entry.position,
                         epoch: entry.epoch,
@@ -66,6 +96,21 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
                     return Ok(Some(entry));
                 }
                 CheckpointStep::Complete => self.park_stream(),
+                CheckpointStep::SlotEnd(class, sequence) => {
+                    if !self.slot_open
+                        && let Some(slots) = &mut self.recording
+                    {
+                        record_slot(
+                            slots,
+                            false,
+                            stream,
+                            class,
+                            sequence,
+                            self.accepted.position,
+                        );
+                    }
+                    self.slot_open = false;
+                }
                 CheckpointStep::Continue => {}
             }
             tokio::task::yield_now().await;
@@ -95,6 +140,26 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
                 self.stalled.push_back(stream);
             }
         }
+    }
+}
+
+fn record_slot<S>(
+    slots: &mut Vec<plan::CheckpointSlot>,
+    slot_open: bool,
+    stream: &CheckpointStream<'_, S>,
+    class: RetentionClass,
+    sequence: NonZeroU64,
+    through: LogPosition,
+) {
+    if slot_open && let Some(slot) = slots.last_mut() {
+        slot.through = through;
+    } else {
+        slots.push(plan::CheckpointSlot {
+            incarnation: stream.incarnation.clone(),
+            class,
+            sequence,
+            through,
+        });
     }
 }
 
@@ -129,7 +194,8 @@ fn prepend_activations<'a>(
 }
 
 enum CheckpointStep {
-    Entry(LogEntry),
+    Entry(LogEntry, RetentionClass, NonZeroU64),
+    SlotEnd(RetentionClass, NonZeroU64),
     Continue,
     Complete,
 }
@@ -223,23 +289,38 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
             self.reading = None;
             return Ok(CheckpointStep::Continue);
         };
-        match replay.next(remaining_slots).await? {
-            ReplayStep::Entry(entry) => return Ok(CheckpointStep::Entry(entry)),
+        let class = *class;
+        let sequence = match replay.next(remaining_slots).await? {
+            ReplayStep::Entry(entry) => {
+                return Ok(CheckpointStep::Entry(
+                    entry,
+                    class,
+                    slot_number(replay.slot_sequence())?,
+                ));
+            }
             ReplayStep::HistoryPending { .. } => return Ok(CheckpointStep::Continue),
             ReplayStep::SegmentEnd { sequence } => {
                 window.finish_slot(sequence, replay.take_blocked());
                 if !window.bookmark_ready(accepted) {
-                    return Ok(CheckpointStep::Continue);
+                    return Ok(CheckpointStep::SlotEnd(class, slot_number(sequence)?));
                 }
+                sequence
             }
             ReplayStep::Gap { sequence } => {
                 window.stop_at(sequence, NonZeroU64::new(sequence), Some(accepted));
+                sequence
             }
-            ReplayStep::Fenced(fence) => window.stop_at(fence.sequence, None, None),
-            ReplayStep::CatalogEnd => {}
-        }
+            ReplayStep::Fenced(fence) => {
+                window.stop_at(fence.sequence, None, None);
+                fence.sequence
+            }
+            ReplayStep::CatalogEnd => {
+                self.reading = None;
+                return Ok(CheckpointStep::Continue);
+            }
+        };
         self.reading = None;
-        Ok(CheckpointStep::Continue)
+        Ok(CheckpointStep::SlotEnd(class, slot_number(sequence)?))
     }
 
     fn record_windows(&mut self, catalog: &NodeCatalog, head: &PartitionHead) {
@@ -262,6 +343,10 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
             }
         }
     }
+}
+
+fn slot_number(sequence: u64) -> Result<NonZeroU64, ReplayError> {
+    NonZeroU64::new(sequence).ok_or(ReplayError::Anchor)
 }
 
 struct PublishedWindow {

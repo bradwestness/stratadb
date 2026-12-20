@@ -110,8 +110,11 @@ impl PartitionOwner {
     ) -> Result<(TakeoverSnapshot<'a, E::PrimaryStore>, Arc<VerifiedPrefix>), FencedRestoreError>
     {
         let store = env.primary_store();
-        let snapshot =
+        let mut snapshot =
             TakeoverSnapshot::from_claim(store, self.head.clone(), self.head_token.clone());
+        snapshot
+            .checkpoint_plan
+            .clone_from(&recovery.checkpoint_plan);
         snapshot.verify_current().await?;
         confirm_takeover_fence(store, &self.head)
             .await
@@ -186,11 +189,13 @@ impl PartitionOwner {
         let needs_checkpoint = self.head.sealed_recovery_anchor.is_none() && checkpoint.is_some();
         if !self.head.sealed_recovery_required || needs_checkpoint {
             self.pin_sealed_claim(env, &snapshot, checkpoint).await?;
-            return Ok(TakeoverSnapshot::from_claim(
+            let mut pinned = TakeoverSnapshot::from_claim(
                 env.primary_store(),
                 self.head.clone(),
                 self.head_token.clone(),
-            ));
+            );
+            pinned.checkpoint_plan = snapshot.checkpoint_plan;
+            return Ok(pinned);
         }
         Ok(snapshot)
     }

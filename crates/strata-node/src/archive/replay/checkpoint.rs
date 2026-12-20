@@ -32,6 +32,10 @@ impl<'a, S: ObjectStore> CheckpointReplay<'a, S> {
         })
     }
 
+    pub(in crate::archive) const fn slot_sequence(&self) -> u64 {
+        self.replay.slot_sequence()
+    }
+
     pub(in crate::archive) fn take_blocked(&mut self) -> Option<LogPosition> {
         self.blocked.take()
     }

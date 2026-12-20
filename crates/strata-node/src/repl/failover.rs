@@ -150,6 +150,7 @@ pub struct FencedTakeoverPlan<'a, S> {
     pub(super) sources: &'a [FencedRecoverySource<'a, S>],
     pub(super) anchor: LogPoint,
     snapshot: &'a TakeoverSnapshot<'a, S>,
+    pub(super) checkpoint_plan: Option<Arc<crate::archive::CheckpointReadPlan>>,
 }
 
 impl<'a, S> FencedTakeoverPlan<'a, S> {
@@ -167,6 +168,7 @@ impl<'a, S> FencedTakeoverPlan<'a, S> {
             sources,
             anchor,
             snapshot,
+            checkpoint_plan: None,
         }
     }
 }
@@ -352,8 +354,19 @@ impl ClaimReadiness {
         snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         target: strata_substrate::Epoch,
     ) -> Result<(), FencedRestoreError> {
+        let planned = self
+            .prefix
+            .checkpoint_plan
+            .as_ref()
+            .map(|plan| snapshot.with_checkpoint_plan(Arc::clone(plan)));
         self.prefix
-            .fence_claim_checkpoint(log, local, snapshot, target, self.checkpoint.as_ref())
+            .fence_claim_checkpoint(
+                log,
+                local,
+                planned.as_ref().unwrap_or(snapshot),
+                target,
+                self.checkpoint.as_ref(),
+            )
             .await
     }
 
@@ -396,8 +409,12 @@ pub(super) async fn preflight_sealed_claim<E: Env>(
     let (fence, previous) = sealed_claim_fence(env.primary_store(), head)
         .await
         .inspect_err(|err| record_if_store_outage(err, guard, env.clock()))?;
+    let planned = recovery
+        .checkpoint_plan
+        .as_ref()
+        .map(|plan| recovery.snapshot.with_checkpoint_plan(Arc::clone(plan)));
     let (prefix, uploaded) = verify_claim_coverage(
-        recovery.snapshot,
+        planned.as_ref().unwrap_or(recovery.snapshot),
         recovery.sources,
         &recovery.local_replica,
         log,
