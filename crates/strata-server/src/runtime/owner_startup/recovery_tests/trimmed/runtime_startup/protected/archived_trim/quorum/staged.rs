@@ -216,7 +216,7 @@ async fn build_covered_staged_barrier(
     (env, head, cut)
 }
 
-fn staged_barrier_slot(head: &PartitionHead) -> ObjectPath {
+pub(super) fn staged_barrier_slot(head: &PartitionHead) -> ObjectPath {
     ObjectPath::parse(format!(
         "gen-{}/segments/{PARTITION}/standard/{OWNER}/{}/000000000001.stsg",
         head.generation, head.owner_node_epoch
@@ -333,6 +333,10 @@ pub(super) struct StagedArchiveTasks {
 impl StagedArchiveTasks {
     pub(super) async fn finish(self, documents: PartitionDocumentStore) {
         drop(documents);
+        self.drain().await;
+    }
+
+    pub(super) async fn drain(self) {
         drop(self.queue);
         self.collector.await.unwrap();
         self.uploader.await.unwrap().unwrap();

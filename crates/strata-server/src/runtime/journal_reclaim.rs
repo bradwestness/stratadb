@@ -126,13 +126,12 @@ pub(super) async fn reclaim_current_owner(
     let policy = policy.cloned();
     let cancel = shutdown.clone();
     run_isolated(move || {
-        let allow_staged_barrier = matches!(mode, ReclaimMode::Filesystem(_))
-            && owner.head().a5_archive_mode() == A5ArchiveMode::Staged;
+        let allow_staged_barrier = owner.head().a5_archive_mode() == A5ArchiveMode::Staged;
         let proof = match (&mode, owner.head().a5_archive_mode()) {
             (ReclaimMode::Filesystem(_), A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
                 Some(ProofEnv::new(Arc::clone(&ctx.env)))
             }
-            (ReclaimMode::Pinned, A5ArchiveMode::Shared) => {
+            (ReclaimMode::Pinned, A5ArchiveMode::Staged | A5ArchiveMode::Shared) => {
                 Some(ProofEnv::for_cloud(Arc::clone(&ctx.env), owner.head())?)
             }
             _ => None,
@@ -151,10 +150,23 @@ pub(super) async fn reclaim_current_owner(
             policy.as_ref(),
             cancel,
             |bound_owner, replay| async move {
-                let evidence = proof
-                    .map(ProofEnv::take_evidence)
-                    .transpose()
-                    .map_err(|error| LogError::Io(error.to_string()))?;
+                let head = bound_owner.head();
+                let evidence = if head.uses_shared_a5()
+                    || head
+                        .covered_staged_activation_barrier(replay.cut_point())
+                        .is_some()
+                {
+                    let proof = proof.ok_or_else(|| {
+                        LogError::Io("protected journal cut lacks version evidence".into())
+                    })?;
+                    Some(
+                        proof
+                            .take_evidence()
+                            .map_err(|error| LogError::Io(error.to_string()))?,
+                    )
+                } else {
+                    None
+                };
                 mode.reserve(ctx, store, &bound_owner, replay, evidence)
                     .await
             },

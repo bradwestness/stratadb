@@ -151,6 +151,7 @@ impl DocumentReplayContext {
                 ArchivedCutPolicy::Staged(retention),
             )
             .await?;
+        candidate.bind_verified_staged_pin(&cut.context, &cut.journal_anchor);
         *owner = candidate;
         Ok(cut)
     }

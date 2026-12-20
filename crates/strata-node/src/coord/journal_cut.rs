@@ -91,6 +91,26 @@ pub async fn pin_archived_journal_cut(
     expected: &VersionToken,
     reference: ArchivedJournalCutRef,
 ) -> Result<HeadCasOutcome, CoordError> {
+    pin_journal_cut(store, partition_id, expected, reference, None).await
+}
+
+pub(crate) async fn pin_verified_staged_journal_cut(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    expected: &VersionToken,
+    reference: ArchivedJournalCutRef,
+    verified: LogPoint,
+) -> Result<HeadCasOutcome, CoordError> {
+    pin_journal_cut(store, partition_id, expected, reference, Some(verified)).await
+}
+
+async fn pin_journal_cut(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    expected: &VersionToken,
+    reference: ArchivedJournalCutRef,
+    staged_cut: Option<LogPoint>,
+) -> Result<HeadCasOutcome, CoordError> {
     let record = load_head_record(store, partition_id).await?;
     let token = record.token().clone();
     if token != *expected {
@@ -106,7 +126,7 @@ pub async fn pin_archived_journal_cut(
         .into());
     }
 
-    let (next, boot) = prepare_cut(&record.head, store, reference).await?;
+    let (next, boot) = prepare_cut(&record.head, store, reference, staged_cut).await?;
     let update = prepare_head_body(store, record, &next).await?;
     update
         .commit(store, async || {
@@ -196,6 +216,7 @@ async fn prepare_cut(
     head: &PartitionHead,
     store: &impl ObjectStore,
     reference: ArchivedJournalCutRef,
+    staged_cut: Option<LogPoint>,
 ) -> Result<(PartitionHead, NonZeroU64), CoordError> {
     let (boundary, watermark) = require_cut_head(head, reference)?;
     let scope = cut_scope(head)?;
@@ -214,7 +235,11 @@ async fn prepare_cut(
             "journal cut does not match the observed owner, preceding cut, or A5 watermark".into(),
         ));
     }
-    if !boundary.permits(replay.cut_point().position) {
+    let cut_point = replay.cut_point();
+    let verified_staged = cut_point.epoch == head.epoch
+        && staged_cut == Some(cut_point)
+        && head.covered_staged_activation_barrier(cut_point).is_some();
+    if !(boundary.permits(cut_point.position) || verified_staged) {
         return Err(CoordError::InvalidTransition(
             "journal cut must retain the current A5 activation barrier".into(),
         ));
