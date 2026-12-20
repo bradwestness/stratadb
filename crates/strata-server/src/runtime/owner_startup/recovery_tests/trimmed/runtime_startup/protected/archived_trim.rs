@@ -183,7 +183,7 @@ async fn reclaim_cut(
     slot: NonZeroU64,
 ) {
     let checkpoint = context.sealed_recovery_anchor().unwrap();
-    let trimmer = log.trimmer();
+    let trimmer = log.trimmer().for_live_maintenance();
     let frontiers = BTreeMap::from([(0, witness)]);
     let mut plan = trimmer
         .plan_oldest_trim(frontiers.clone())
