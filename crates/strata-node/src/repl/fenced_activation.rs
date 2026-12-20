@@ -141,7 +141,7 @@ impl PartitionOwner {
             .fence_checkpoint(
                 log,
                 &self.local_replica,
-                &self.head,
+                &snapshot,
                 self.head.epoch,
                 checkpoint.as_ref(),
             )

@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::task::Poll;
 
 use bytes::Bytes;
-use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectPath, ObjectStore};
 use thiserror::Error;
 
 use super::history::{ActivationBounds, HistoryBudget};
@@ -18,6 +18,9 @@ use super::{
 use crate::coord::RetentionClass;
 use crate::repl::{ReplError, STLE_VERSION_JOURNAL, StleHeader, StleKind, stle_to_log_entry};
 
+mod checkpoint;
+pub(super) use checkpoint::CheckpointReplay;
+
 /// An invalid replay anchor, journal chain, or archive object.
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -25,6 +28,12 @@ pub enum ReplayError {
     Archive(ArchiveReadError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error("cannot use archive catalog {path}: {error}")]
+    InvalidCatalog {
+        path: ObjectPath,
+        #[source]
+        error: CatalogError,
+    },
     #[error(transparent)]
     Frame(#[from] ReplError),
     #[error("replay anchor must have both a nonzero position and epoch or neither")]
@@ -203,27 +212,37 @@ impl<'a, S: ObjectStore> CatalogReplay<'a, S> {
         matches_prefix: impl AsyncFn(&LogEntry) -> bool,
     ) -> Result<ReplayStep, ReplayError> {
         let mut budget = HistoryBudget::default();
-        if self.pending.is_none() {
-            if self.sequence >= self.upper_sequence {
-                return Ok(ReplayStep::CatalogEnd);
-            }
-            match self.archive.next_bounded(&mut budget).await? {
-                None => {
-                    return Ok(ReplayStep::HistoryPending {
-                        sequence: self.sequence + 1,
-                    });
-                }
-                Some(ArchiveStep::Segment(segment)) => {
-                    self.sequence = segment.header.sequence;
-                    self.pending = Some(ReplayFrames::from_segment(segment));
-                }
-                Some(ArchiveStep::Gap { sequence }) => return Ok(ReplayStep::Gap { sequence }),
-                Some(ArchiveStep::Fenced(fence)) => return Ok(ReplayStep::Fenced(fence)),
-                Some(ArchiveStep::Exhausted) => return Ok(ReplayStep::CatalogEnd),
-            }
+        if let Some(step) = self.open_segment(&mut budget).await? {
+            return Ok(step);
         }
         self.replay_segment(&mut budget, upload_epoch, matches_prefix)
             .await
+    }
+
+    async fn open_segment(
+        &mut self,
+        budget: &mut HistoryBudget,
+    ) -> Result<Option<ReplayStep>, ReplayError> {
+        if self.pending.is_none() {
+            if self.sequence >= self.upper_sequence {
+                return Ok(Some(ReplayStep::CatalogEnd));
+            }
+            let boundary = match self.archive.next_bounded(budget).await? {
+                None => ReplayStep::HistoryPending {
+                    sequence: self.sequence + 1,
+                },
+                Some(ArchiveStep::Segment(segment)) => {
+                    self.sequence = segment.header.sequence;
+                    self.pending = Some(ReplayFrames::from_segment(segment));
+                    return Ok(None);
+                }
+                Some(ArchiveStep::Gap { sequence }) => ReplayStep::Gap { sequence },
+                Some(ArchiveStep::Fenced(fence)) => ReplayStep::Fenced(fence),
+                Some(ArchiveStep::Exhausted) => ReplayStep::CatalogEnd,
+            };
+            return Ok(Some(boundary));
+        }
+        Ok(None)
     }
 
     async fn replay_segment(
