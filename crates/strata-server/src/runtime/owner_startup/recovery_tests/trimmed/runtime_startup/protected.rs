@@ -120,7 +120,7 @@ async fn prepare_protected_takeover(
     (copy_store(fixture, dir).await, head)
 }
 
-fn protected_config(head: &PartitionHead) -> ProtectedArchiveConfig {
+pub(super) fn protected_config(head: &PartitionHead) -> ProtectedArchiveConfig {
     ProtectedArchiveConfig {
         generation: NonZeroU64::new(head.generation).unwrap(),
         retention_classes: [head.retention_class].into(),

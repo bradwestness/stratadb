@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 use anyhow::{Context, Result, ensure};
 use strata_node::TierProfile;
 use strata_node::coord::{PartitionHead, PartitionState, RetentionClass, load_head};
-use strata_node::repl::ReplicaState;
-use strata_substrate::{Env, Epoch};
+use strata_node::repl::{ReplError, ReplicaState};
+use strata_substrate::{Env, Epoch, LogPoint, VersionToken};
 
 use crate::config::{ProtectedArchiveConfig, ServerConfig};
 use crate::grpc::ServerContext;
@@ -96,20 +96,49 @@ impl TakeoverPolicy {
 
     pub(crate) async fn recovers_on_startup(
         &self,
+        ctx: &ServerContext,
         head: &PartitionHead,
+        token: &VersionToken,
         replica: &ReplicaState,
-        verified_reclaimed_restart: bool,
-    ) -> bool {
+    ) -> Result<bool, ReplError> {
         if !self.allows_head(head) || head.owner_node_epoch == 0 {
-            return false;
+            return Ok(false);
         }
         if head.requires_protected_a5_recovery() {
-            true
-        } else if head.activated {
-            !verified_reclaimed_restart && !replica.has_intact_barrier_for_epoch(head.epoch).await
-        } else {
-            head.sealed_recovery_required
+            return Ok(true);
         }
+        if !head.activated {
+            return Ok(head.sealed_recovery_required);
+        }
+        if ctx
+            .bootstrap_archive
+            .as_ref()
+            .is_some_and(|archive| archive.can_resume_reclaimed_owner(token))
+            || replica.has_intact_barrier_for_epoch(head.epoch).await
+        {
+            return Ok(false);
+        }
+        if ctx.staged_a5.is_some()
+            || head.shared_a5_since_epoch.is_some()
+            || replica.replay_base().await.position.0 == 0
+        {
+            return Ok(true);
+        }
+        let Some(position) = head
+            .owner_history
+            .get(&head.epoch.0)
+            .and_then(|entry| entry.first_position)
+        else {
+            return Ok(true);
+        };
+        let log = ctx.env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        let barrier = LogPoint {
+            position,
+            epoch: head.epoch,
+        };
+        Ok(!replica
+            .confirms_reclaimed_owner_barrier(log, head.generation, barrier)
+            .await?)
     }
 
     /// Admits a pending claim after ordinary startup recovery has restamped it.

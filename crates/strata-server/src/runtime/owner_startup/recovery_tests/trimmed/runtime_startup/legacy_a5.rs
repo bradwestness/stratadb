@@ -2,10 +2,20 @@ use strata_node::doc::ReclaimedJournalStartup;
 use strata_node::repl::{DegradedSegment, decode_rpc, degraded_segment_path, encode_rpc};
 use strata_substrate::{ByteRange, Clock, Object, ObjectMeta, Redundancy, Stored};
 
+use super::protected::protected_config;
 use super::*;
 
 #[tokio::test]
 async fn legacy_a5_owner_restarts_with_an_acknowledged_expiration_after_the_fold() {
+    assert_legacy_restart_after_reclaim(false).await;
+}
+
+#[tokio::test]
+async fn protected_legacy_a5_owner_restarts_with_a_reclaimed_activation_barrier() {
+    assert_legacy_restart_after_reclaim(true).await;
+}
+
+async fn assert_legacy_restart_after_reclaim(protected: bool) {
     let fixture = Fixture::legacy_a5().await;
     let dir = tempfile::tempdir().unwrap();
     let store = copy_store(&fixture, dir.path()).await;
@@ -18,7 +28,11 @@ async fn legacy_a5_owner_restarts_with_an_acknowledged_expiration_after_the_fold
         .reclaim_bound_journal(&journal_path(dir.path(), OWNER))
         .await;
 
-    let owner = RunningNode::start(config(dir.path(), OWNER)).await.unwrap();
+    let mut settings = config(dir.path(), OWNER);
+    if protected {
+        settings.network.protected_archive = Some(protected_config(&before));
+    }
+    let owner = RunningNode::start(settings).await.unwrap();
     let (after, _) = load_head(&store, PARTITION).await.unwrap();
     assert!(after.activated && after.degraded);
     assert_eq!(after.epoch, Epoch(before.epoch.0 + 1));

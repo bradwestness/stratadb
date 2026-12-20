@@ -72,7 +72,9 @@ impl ReplicaState {
         self.inner.lock().await.reclaimed_owner_startup.is_some()
     }
 
-    pub(in crate::repl) async fn confirms_reclaimed_owner_barrier(
+    /// Rechecks whether the admitted journal still proves the published owner barrier.
+    /// The caller must identify the barrier from the partition head and its owner history.
+    pub async fn confirms_reclaimed_owner_barrier(
         &self,
         log: &impl LogDevice,
         generation: u64,
