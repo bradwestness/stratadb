@@ -83,7 +83,7 @@ impl ReplicaState {
         position: LogPosition,
     ) -> Result<Option<(DocumentBoundary, LogEntry)>, ReplError> {
         let mut guard = self.inner.lock().await;
-        let resync = resync_from_log_with_anchor_error(log, &mut guard, |anchor, error| {
+        let resync = resync_from_log_with_anchor_error(log, &mut guard, None, |anchor, error| {
             resync_error(log, anchor, error)
         })
         .await;

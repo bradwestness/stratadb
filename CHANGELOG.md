@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Staged archive reads can continue from a reclaimed activation barrier after protected owner admission. Each batch checks the verified journal attachment, stream, and exact retained predecessor. A successor promise on the verified journal fences the reader even when it advances again after initial replay contention. A confirmed reset invalidates the startup proof even during further journal contention.
 - Protected startup and takeover can verify an existing journal cut from uncataloged or alternate archive copies within the slot-read budget. Recovery uses pinned owner history to bound each uploader's contribution and revisits bookmarked slots when their predecessors are available. Takeover rereads only the slots that supplied verified entries.
 - If no protected copy verifies the cut, recovery reports temporary slot outages ahead of permanent slot errors so startup can retry.
 - Reclaimed shared A5 startup retries temporary archive read failures with bounded backoff, including catalog listings and sealed suffix reads for interrupted claims. Each retry reloads the current head before verifying the recovery proof. A proof started within the retry window can finish after the window expires.

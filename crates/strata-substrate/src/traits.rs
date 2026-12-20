@@ -341,6 +341,18 @@ pub trait LogDevice: Send + Sync {
     /// Loads durable replica metadata if previously saved.
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
 
+    /// Reads the confirmed replay anchor and durable metadata from the same view.
+    ///
+    /// Devices supporting live replay anchors must read both together with no
+    /// anchor or replica metadata publication in flight. Returns `None` while
+    /// this view is temporarily unavailable or if the device has no live anchor.
+    fn read_replay_metadata(
+        &self,
+    ) -> impl Future<Output = Result<Option<(LogReplayAnchor, Option<ReplicaMeta>)>, LogError>> + Send
+    {
+        std::future::ready(Ok(None))
+    }
+
     /// Runs a short callback while the durable promise equals `epoch` and cannot change.
     /// The callback may install in-memory state or start an operation that completes asynchronously.
     /// The callback must neither reenter the log device nor block on other work.

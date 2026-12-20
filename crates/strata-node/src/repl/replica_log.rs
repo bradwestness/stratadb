@@ -13,7 +13,7 @@ use strata_substrate::{
 use super::error::ReplError;
 pub(super) use super::replica::promise::ensure_promised_epoch;
 use super::replica::{PendingReclaimedCuts, ReclaimedCheckpoint, ReclaimedOwnerStartup};
-use super::replica_replay::{confirmed_anchor, reconcile_replay_anchor, reconcile_tail};
+use super::replica_replay::{reconcile_replay_anchor, reconcile_tail, resync_anchor};
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
     estimated_entry_wire_bytes,
@@ -47,6 +47,19 @@ impl ReplicaInner {
 
     pub(crate) fn promised_epoch(&self) -> Epoch {
         *self.promise.borrow()
+    }
+
+    pub(super) fn observe_durable_meta(&mut self, durable: &ReplicaMeta) {
+        self.promise.send_if_modified(|epoch| {
+            if durable.promised_epoch <= *epoch {
+                return false;
+            }
+            *epoch = durable.promised_epoch;
+            true
+        });
+        if ReplicaMeta::point_ge(durable.min_witness_point, self.min_witness_point) {
+            self.min_witness_point = durable.min_witness_point;
+        }
     }
 
     pub(crate) fn last_point(&self) -> LogPoint {
@@ -167,16 +180,7 @@ pub(crate) async fn sync_meta_inner<L: LogDevice>(
     guard: &mut ReplicaInner,
 ) -> Result<Epoch, ReplError> {
     if let Some(durable) = log.load_meta().await? {
-        guard.promise.send_if_modified(|epoch| {
-            if durable.promised_epoch <= *epoch {
-                return false;
-            }
-            *epoch = durable.promised_epoch;
-            true
-        });
-        if ReplicaMeta::point_ge(durable.min_witness_point, guard.min_witness_point) {
-            guard.min_witness_point = durable.min_witness_point;
-        }
+        guard.observe_durable_meta(&durable);
     }
     Ok(guard.promised_epoch())
 }
@@ -239,19 +243,24 @@ pub(crate) async fn resync_from_log_inner<L: LogDevice>(
     log: &L,
     guard: &mut ReplicaInner,
 ) -> Result<(), ReplError> {
-    resync_from_log_with_anchor_error(log, guard, |_, error| error).await
+    resync_from_log_with_anchor_error(log, guard, None, |_, error| error).await
 }
 
 pub(super) async fn resync_from_log_with_anchor_error(
     log: &impl LogDevice,
     guard: &mut ReplicaInner,
+    expected: Option<&LogReplayAnchor>,
     map_error: impl FnOnce(Option<&LogReplayAnchor>, ReplError) -> ReplError,
 ) -> Result<(), ReplError> {
     if guard.needs_resync() {
         // Serialize behind any queued append or metadata write from the cancelled operation.
         log.append(None, &[]).await?;
     }
-    let anchor = confirmed_anchor(log)?;
+    let anchor = resync_anchor(log, expected.is_some())?;
+    // Pass along the observed anchor so callers can distinguish a reset from reattachment.
+    if expected.is_some() && anchor.as_ref() != expected {
+        return Err(map_error(anchor.as_ref(), ReplError::ReplayAnchorChanged));
+    }
     resync_replay(log, guard, anchor.as_ref())
         .await
         .map_err(|error| map_error(anchor.as_ref(), error))

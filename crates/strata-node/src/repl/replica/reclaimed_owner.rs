@@ -4,6 +4,9 @@ use std::cmp::Ordering;
 
 use strata_substrate::{LogDevice, LogEntry, LogPoint, LogReplayAnchor, ReplicaMeta};
 
+use crate::archive::ArchiveIncarnation;
+use crate::coord::{PartitionHead, RetentionClass};
+
 use super::{ReplicaInner, ReplicaState, resync_from_log_inner};
 use crate::repl::{LogRecord, ReplError};
 
@@ -11,6 +14,30 @@ pub(in crate::repl) struct ReclaimedOwnerStartup {
     anchor: LogReplayAnchor,
     generation: u64,
     barrier: Option<LogPoint>,
+    staged_archive: Option<StagedBarrierArchive>,
+}
+
+struct StagedBarrierArchive {
+    uploader: ArchiveIncarnation,
+    retention: RetentionClass,
+}
+
+impl StagedBarrierArchive {
+    fn from_head(head: &PartitionHead) -> Self {
+        Self {
+            uploader: ArchiveIncarnation {
+                node_id: head.owner.clone(),
+                node_epoch: head.owner_node_epoch,
+            },
+            retention: head.retention_class,
+        }
+    }
+
+    fn matches(&self, head: &PartitionHead) -> bool {
+        self.uploader.node_id == head.owner
+            && self.uploader.node_epoch == head.owner_node_epoch
+            && self.retention == head.retention_class
+    }
 }
 
 impl ReplicaState {
@@ -46,18 +73,26 @@ impl ReplicaState {
         &self,
         log: &impl LogDevice,
         anchor: LogReplayAnchor,
-        generation: u64,
+        head: &PartitionHead,
         barrier: Option<LogPoint>,
+        verified_staged_barrier: Option<LogPoint>,
     ) -> Result<bool, ReplError> {
         let mut state = self.inner.lock().await;
         resync_from_log_inner(log, &mut state).await?;
         if !state.matches_replay_anchor(&anchor) {
             return Err(ReplError::ReplayAnchorChanged);
         }
+        let staged_archive = verified_staged_barrier
+            .filter(|verified| {
+                Some(*verified) == barrier
+                    && Some(*verified) == head.covered_staged_activation_barrier(anchor.base.point)
+            })
+            .map(|_| StagedBarrierArchive::from_head(head));
         let mut witness = ReclaimedOwnerStartup {
             anchor,
-            generation,
+            generation: head.generation,
             barrier,
+            staged_archive,
         };
         let verified = witness.proves_barrier(log, &state)?;
         if !verified {
@@ -140,7 +175,30 @@ impl ReclaimedOwnerStartup {
             anchor,
             generation,
             barrier: Some(barrier),
+            staged_archive: None,
         }
+    }
+
+    pub(super) fn staged_read_anchor(
+        &self,
+        state: &ReplicaInner,
+        head: &PartitionHead,
+        barrier: LogPoint,
+    ) -> Option<&LogReplayAnchor> {
+        let cut = self.anchor.base.point;
+        if self.generation != head.generation
+            || self.barrier != Some(barrier)
+            || head.covered_staged_activation_barrier(cut) != Some(barrier)
+            || head.acknowledged_a5_position() < Some(cut.position)
+            || !self
+                .staged_archive
+                .as_ref()
+                .is_some_and(|proof| proof.matches(head))
+        {
+            return None;
+        }
+        (state.is_witness_complete() && self.covers_committed_prefix(state, barrier))
+            .then_some(&self.anchor)
     }
 
     fn still_intact(&self, log: &impl LogDevice, state: &ReplicaInner) -> Result<bool, ReplError> {

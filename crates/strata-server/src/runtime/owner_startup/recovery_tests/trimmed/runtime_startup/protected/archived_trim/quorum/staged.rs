@@ -7,6 +7,9 @@ use strata_node::doc::JournalUploadQueue;
 use super::super::super::super::staged_a5::staged_config;
 use super::*;
 
+#[path = "staged/archive_read.rs"]
+mod archive_read;
+
 #[tokio::test(start_paused = true)]
 async fn staged_dual_write_rejects_a_fold_backed_cut_through_its_activation_barrier() {
     assert_staged_barrier_retained(A5ArchiveMode::Staged).await;
