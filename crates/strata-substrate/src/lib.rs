@@ -11,7 +11,9 @@ pub mod testkit;
 pub mod traits;
 pub mod types;
 
-pub use listing::{ChildObjectPage, ChildObjectPageBuilder};
+pub use listing::{
+    ChildObjectListing, ChildObjectPage, ChildObjectPageBuilder, ChildObjectPageFuture,
+};
 pub use put::{PutAdmission, UnguardedPut};
 pub use traits::{
     ChildPrefixPage, Clock, Env, LogDevice, ObjectStore, SharedPrimaryStore, Transport,

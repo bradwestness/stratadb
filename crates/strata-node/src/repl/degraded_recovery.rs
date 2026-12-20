@@ -4,9 +4,7 @@ mod archive;
 
 use std::time::Duration;
 
-use strata_substrate::{
-    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectPath, ObjectStore,
-};
+use strata_substrate::{Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::coord::{PartitionHead, load_owner_history_entry};
 use crate::object_io::ArchiveReadback;
@@ -76,10 +74,14 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     } else {
         LogPoint::default()
     };
-    let archive = load_archive(store, head, check, LogPosition(u64::MAX)).await?;
+    let archive = Archive::load(store, head, check, LogPosition(u64::MAX)).await?;
     if cut.position.0 != 0 {
+        let digest = local_replica
+            .verified_reclaimed_checkpoint(log, head, cut)
+            .await?
+            .map(|proof| proof.digest);
         archive
-            .verify_published_prefix(store, head, cut, None, None)
+            .verify_published_prefix(store, head, cut, None, digest)
             .await?;
     }
     let summary = summarize_archive(store, head, local_replica, &archive, cut).await?;
@@ -107,7 +109,7 @@ pub(super) async fn recover_degraded_segments<E: Env>(
     })
 }
 
-/// Verifies legacy coverage before a reclaimed owner can reserve a boot or publish liveness.
+/// Verifies legacy coverage and any saved prefix digest before boot admission or liveness.
 pub(crate) async fn verify_legacy_archive_startup<E: Env>(
     env: &E,
     head: &PartitionHead,
@@ -121,7 +123,7 @@ pub(crate) async fn verify_legacy_archive_startup<E: Env>(
         require_acknowledged_expiration(&store, head, entry).await?;
     }
     let through = expiration.map_or(cut.position, |entry| entry.position);
-    load_archive(&store, head, StoreCheck::StagedRecovery, through)
+    Archive::load(&store, head, StoreCheck::StagedRecovery, through)
         .await?
         .verify_published_prefix(&store, head, cut, expiration, expected_digest)
         .await
@@ -148,22 +150,6 @@ async fn require_acknowledged_expiration(
         "legacy A5 owner history does not acknowledge expiration entry at {} in epoch {}",
         entry.position.0, entry.epoch.0
     )))
-}
-
-async fn load_archive(
-    store: &impl ObjectStore,
-    head: &PartitionHead,
-    check: StoreCheck,
-    through: LogPosition,
-) -> Result<Archive, ReplError> {
-    let partition = &head.partition_id;
-    let prefix = ObjectPath::parse(format!("partitions/{partition}/degraded"))
-        .map_err(|e| ReplError::Codec(format!("invalid degraded prefix: {e}")))?;
-    let listed = store
-        .list(Some(&prefix), None)
-        .await
-        .map_err(|err| check.store_error(err, LogPosition(0), "degraded segment list failed"))?;
-    Archive::load(store, head, &format!("{prefix}/"), listed, check, through).await
 }
 
 #[derive(Default)]

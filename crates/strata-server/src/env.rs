@@ -13,8 +13,9 @@ use strata_host::{FilesystemObjectStore, SystemClock, TonicPeerTransport, TonicT
 use strata_node::{StrataNode, TierProfile};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
-    ByteRange, ChildObjectPage, ChildPrefixPage, Env, Object, ObjectMeta, ObjectPath, ObjectStore,
-    PutAdmission, PutMode, Redundancy, SharedPrimaryStore, StoreError, Stored,
+    ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Env, Object, ObjectMeta,
+    ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy, SharedPrimaryStore, StoreError,
+    Stored,
 };
 use uuid::Uuid;
 
@@ -52,6 +53,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Cloud(s) => s.get(path, range).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
+                s.delay_read().await;
                 s.pause(path, test_store::Operation::Read).await;
                 s.inner.get(path, range).await
             }
@@ -93,7 +95,11 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Memory(s) => s.put(path, body, mode).await,
             Self::Cloud(s) => s.put(path, body, mode).await,
             #[cfg(all(test, target_os = "linux"))]
-            Self::PausedMemory(s) => s.inner.put(path, body, mode).await,
+            Self::PausedMemory(s) => {
+                let stored = s.inner.put(path, body, mode).await?;
+                s.pause(path, test_store::Operation::WriteReceipt).await;
+                Ok(stored)
+            }
         }
     }
 
@@ -226,6 +232,25 @@ impl ObjectStore for ConfiguredObjectStore {
             _ => {
                 self.list_child_objects_page(prefix, continuation, limit)
                     .await
+            }
+        }
+    }
+
+    fn child_object_listing(
+        &self,
+        prefix: &ObjectPath,
+        limit: NonZeroUsize,
+        for_readback: bool,
+    ) -> Box<dyn ChildObjectListing + '_> {
+        match self {
+            Self::Filesystem(store) => store.child_object_listing(prefix, limit, for_readback),
+            Self::Memory(store) => store.child_object_listing(prefix, limit, for_readback),
+            Self::Cloud(store) => store.child_object_listing(prefix, limit, for_readback),
+            #[cfg(all(test, target_os = "linux"))]
+            Self::PausedMemory(store) => {
+                store
+                    .inner
+                    .child_object_listing(prefix, limit, for_readback)
             }
         }
     }

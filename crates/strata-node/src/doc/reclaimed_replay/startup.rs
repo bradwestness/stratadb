@@ -29,7 +29,8 @@ pub(super) mod owner;
 mod pending;
 mod witness;
 
-use witness::{startup_witness, verify_pinned_fold};
+use witness::startup_witness;
+pub(super) use witness::verify_pinned_fold;
 
 enum StartupTarget<'a> {
     ReplicaOrOwner(Option<&'a str>),

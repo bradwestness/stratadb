@@ -306,13 +306,14 @@ async fn archive_scan_failure_after_concurrent_reclamation_reports_a_stale_attac
     let (mut env, documents, context, cut, expiration) = legacy_cut(dir.path()).await;
     publish_fold(&documents, &env).await;
     let owner = documents.owner();
-    let context = context
+    let pinned = context
+        .clone()
         .capture_archived_recovery_prefix(owner, &env, BTreeMap::new())
         .await
         .unwrap()
         .into_context(owner.head_token(), &live_anchor(&env.env.log))
         .unwrap();
-    assert!(context.encode().starts_with(b"STNJDOC3"));
+    assert!(pinned.encode().starts_with(b"STNJDOC3"));
     drop(documents);
     env.env.boot = env.env.boot.saturating_add(1);
     let owner = activate(&env.env).await;
@@ -321,8 +322,9 @@ async fn archive_scan_failure_after_concurrent_reclamation_reports_a_stale_attac
             .await
             .unwrap();
     let owner = documents.owner();
+    // Prepare the competing trim from the original unpinned cut so it uses
+    // the new owner's activation barrier instead of the prior fold witness.
     let installed = context
-        .clone()
         .capture_archived_recovery_prefix(owner, &env, BTreeMap::new())
         .await
         .unwrap()
@@ -344,7 +346,7 @@ async fn archive_scan_failure_after_concurrent_reclamation_reports_a_stale_attac
     };
     let store = env.primary_store();
     let mut capture =
-        std::pin::pin!(context.capture_archived_recovery_prefix(owner, &env, BTreeMap::new()));
+        std::pin::pin!(pinned.capture_archived_recovery_prefix(owner, &env, BTreeMap::new()));
     tokio::select! {
         biased;
         result = &mut capture => panic!("capture returned before the archive slot read paused: {result:?}"),

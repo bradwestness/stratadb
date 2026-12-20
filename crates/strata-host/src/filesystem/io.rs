@@ -339,25 +339,34 @@ pub(super) fn child_object_page(
         let Some(entry) = entries.next() else {
             break;
         };
-        let entry = entry.map_err(|err| StoreError::Unavailable(format!("dir entry: {err}")))?;
         check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
-        let kind = entry
-            .file_type()
-            .map_err(|err| StoreError::Unavailable(format!("entry file type: {err}")))?;
-        if kind.is_file()
-            && let Some(name) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(OBJECT_SUFFIX))
-        {
-            page.push(
-                prefix
-                    .child(name)
-                    .map_err(|err| StoreError::Invalid(err.to_string()))?,
-            );
+        if let Some(path) = child_object_path(prefix, entry)? {
+            page.push(path);
         }
     }
     Ok(page.finish())
+}
+
+pub(super) fn child_object_path(
+    prefix: &ObjectPath,
+    entry: io::Result<fs::DirEntry>,
+) -> Result<Option<ObjectPath>, StoreError> {
+    let entry = entry.map_err(|err| StoreError::Unavailable(format!("dir entry: {err}")))?;
+    let kind = entry
+        .file_type()
+        .map_err(|err| StoreError::Unavailable(format!("entry file type: {err}")))?;
+    let file_name = entry.file_name();
+    let Some(name) = file_name
+        .to_str()
+        .and_then(|name| name.strip_suffix(OBJECT_SUFFIX))
+        .filter(|_| kind.is_file())
+    else {
+        return Ok(None);
+    };
+    prefix
+        .child(name)
+        .map(Some)
+        .map_err(|err| StoreError::Invalid(err.to_string()))
 }
 
 /// Visits framed object files below `dir`, which must be inside `objects_root`.

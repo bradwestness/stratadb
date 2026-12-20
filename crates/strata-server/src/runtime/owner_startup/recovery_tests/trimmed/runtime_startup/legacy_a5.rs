@@ -1,6 +1,8 @@
+use std::num::NonZeroUsize;
 use strata_node::doc::ReclaimedJournalStartup;
 use strata_node::repl::{DegradedSegment, decode_rpc, degraded_segment_path, encode_rpc};
-use strata_substrate::{ByteRange, Clock, Object, ObjectMeta, Redundancy, Stored};
+
+use strata_substrate::{ByteRange, ChildObjectPage, Clock, Object, ObjectMeta, Redundancy, Stored};
 
 use super::protected::protected_config;
 use super::*;
@@ -121,17 +123,26 @@ async fn legacy_a5_archive_preflight_allows_progress_past_the_total_io_deadline(
         .await;
     let (head, _) = load_head(env.primary_store(), PARTITION).await.unwrap();
     let acknowledged = head.owner_history[&head.epoch.0].last_position.unwrap();
-    let next = LogPosition(acknowledged.0 + 1);
-    let suffix = degraded_segment_path(PARTITION, head.epoch, next, next).unwrap();
-    env.store
-        .put(&suffix, Bytes::new(), PutMode::Create)
-        .await
-        .unwrap();
+    let suffix = degraded_segment_path(
+        PARTITION,
+        head.epoch,
+        LogPosition(acknowledged.0 + 1),
+        LogPosition(acknowledged.0 + 1),
+    )
+    .unwrap();
+    for offset in 1..=128 {
+        let next = LogPosition(acknowledged.0 + offset);
+        let path = degraded_segment_path(PARTITION, head.epoch, next, next).unwrap();
+        env.store
+            .put(&path, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+    }
     let env = TestEnv {
         store: Arc::new(DelayedArchiveReads {
             inner: env.store,
             clock: Arc::clone(&env.clock),
-            delay: Duration::from_secs(6),
+            page_delay: Duration::from_secs(6),
             suffix,
         }),
         clock: env.clock,
@@ -149,12 +160,28 @@ async fn legacy_a5_archive_preflight_allows_progress_past_the_total_io_deadline(
     let start = env.clock.now();
     proof.install_for_owner(&env, &replica).await.unwrap();
     assert!(env.clock.now().0 - start.0 > 10_000_000_000);
+
+    let future_epoch = Epoch(head.epoch.0 + 1);
+    let next = LogPosition(acknowledged.0 + 129);
+    let path = degraded_segment_path(PARTITION, future_epoch, next, next).unwrap();
+    env.store
+        .put(&path, Bytes::new(), PutMode::Create)
+        .await
+        .unwrap();
+    let proof = ReclaimedJournalStartup::prepare(&env, &replica)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        proof.install_for_owner(&env, &replica).await,
+        Err(DocError::Repl(ReplError::Fenced { promised_epoch })) if promised_epoch == future_epoch
+    ));
 }
 
 struct DelayedArchiveReads {
     inner: Arc<MemoryObjectStore>,
     clock: Arc<ManualClock>,
-    delay: Duration,
+    page_delay: Duration,
     suffix: ObjectPath,
 }
 
@@ -164,13 +191,11 @@ impl ObjectStore for DelayedArchiveReads {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        assert_ne!(
-            path, &self.suffix,
-            "preflight fetched an archive object beyond the cut"
-        );
         if path.as_str().starts_with("partitions/p0/degraded/") {
-            self.clock.advance(self.delay);
-            tokio::task::yield_now().await;
+            assert!(
+                path < &self.suffix,
+                "preflight fetched an object beyond the cut"
+            );
         }
         self.inner.get(path, range).await
     }
@@ -180,7 +205,27 @@ impl ObjectStore for DelayedArchiveReads {
         prefix: Option<&ObjectPath>,
         start_after: Option<&ObjectPath>,
     ) -> Result<Vec<ObjectMeta>, StoreError> {
+        if prefix.is_some_and(|path| path.as_str() == "partitions/p0/degraded") {
+            // Simulate a recursive cloud LIST that waits for every provider page.
+            self.clock.advance(self.page_delay * 3);
+            tokio::task::yield_now().await;
+        }
         self.inner.list(prefix, start_after).await
+    }
+
+    async fn list_child_objects_page(
+        &self,
+        prefix: &ObjectPath,
+        continuation: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Result<ChildObjectPage, StoreError> {
+        if prefix.as_str() == "partitions/p0/degraded" {
+            self.clock.advance(self.page_delay);
+            tokio::task::yield_now().await;
+        }
+        self.inner
+            .list_child_objects_page(prefix, continuation, limit)
+            .await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {

@@ -1,9 +1,48 @@
 //! Bounded pages of immediate object children.
 
 use std::collections::BinaryHeap;
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 
-use crate::{ObjectPath, StoreError};
+use crate::{ObjectPath, ObjectStore, StoreError};
+
+/// A shallow traversal owned by one caller. Drop it on completion, error, or cancellation.
+pub trait ChildObjectListing: Send {
+    /// Reads the next page. Call again only when the page has a continuation.
+    fn next_page(&mut self) -> ChildObjectPageFuture<'_>;
+}
+
+/// The asynchronous read of one shallow listing page.
+pub type ChildObjectPageFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ChildObjectPage, StoreError>> + Send + 'a>>;
+
+pub(crate) struct PagedChildObjects<'a, S: ?Sized> {
+    pub(crate) store: &'a S,
+    pub(crate) prefix: ObjectPath,
+    pub(crate) limit: NonZeroUsize,
+    pub(crate) for_readback: bool,
+    pub(crate) continuation: Option<String>,
+}
+
+impl<S: ObjectStore + ?Sized> ChildObjectListing for PagedChildObjects<'_, S> {
+    fn next_page(&mut self) -> ChildObjectPageFuture<'_> {
+        Box::pin(async {
+            let cursor = self.continuation.as_deref();
+            let page = if self.for_readback {
+                self.store
+                    .list_child_objects_page_for_readback(&self.prefix, cursor, self.limit)
+                    .await?
+            } else {
+                self.store
+                    .list_child_objects_page(&self.prefix, cursor, self.limit)
+                    .await?
+            };
+            self.continuation.clone_from(&page.continuation);
+            Ok(page)
+        })
+    }
+}
 
 /// One page of immediate object paths with its store-specific continuation.
 #[derive(Debug)]

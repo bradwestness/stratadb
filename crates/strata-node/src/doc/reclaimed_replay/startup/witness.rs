@@ -44,7 +44,7 @@ pub(super) async fn startup_witness<E: SharedPrimaryStore>(
         Err(DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)))
             if owner::can_use_legacy_archive(head, node_id) =>
         {
-            owner::verify_legacy_archive(env, head, context.base, Some(expiration)).await?;
+            owner::verify_legacy_archive(env, head, context, Some(expiration)).await?;
             Ok((expiration.clone(), true))
         }
         Err(error @ DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_))) => {
@@ -54,7 +54,7 @@ pub(super) async fn startup_witness<E: SharedPrimaryStore>(
     }
 }
 
-pub(super) async fn verify_pinned_fold<E: SharedPrimaryStore>(
+pub(in crate::doc::reclaimed_replay) async fn verify_pinned_fold<E: SharedPrimaryStore>(
     env: &E,
     replica: &ReplicaState,
     head: &PartitionHead,

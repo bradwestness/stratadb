@@ -18,7 +18,9 @@ use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::rpc::{DegradedSegment, MAX_ENTRIES_PER_RPC, validate_log_entry_record};
 
+mod listing;
 mod upload;
+pub(super) use listing::DegradedListing;
 pub(super) use upload::upload_degraded_range;
 
 /// Resolves ordinary A5 recovery bounds once per upload epoch against pinned history.

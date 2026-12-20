@@ -60,6 +60,18 @@ pub enum ReplError {
         after: LogPosition,
         found: LogPosition,
     },
+    #[error("degraded upload listing repeated a continuation token")]
+    DegradedListingCycle,
+    #[error(
+        "degraded upload listing exceeds {max_pages} pages, {max_paths} paths, or {max_bytes} metadata bytes"
+    )]
+    DegradedListingLimit {
+        max_pages: usize,
+        max_paths: usize,
+        max_bytes: usize,
+    },
+    #[error("degraded upload listing returned a page larger than the requested limit")]
+    DegradedListingPageSize,
     #[error("replication codec error: {0}")]
     Codec(String),
     #[error("invalid replication request: {0}")]

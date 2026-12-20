@@ -1,7 +1,7 @@
 //! Configuration and `STRATA_STORE_URL` parsing for `strata-node`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -119,10 +119,25 @@ pub struct NetworkConfig {
     /// Cut over to the continuously protected shared archive for synchronous A5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_only_a5: bool,
+    /// Reclaim verified shared journal segments when using a cloud primary store.
+    #[serde(default)]
+    pub cloud_journal_reclaim: CloudJournalReclaim,
+    /// Maximum seconds for each cloud cut pin or durable head refresh.
+    #[serde(default = "default_cloud_journal_reclaim_authority_timeout_secs")]
+    pub cloud_journal_reclaim_authority_timeout_secs: NonZeroU32,
     /// Enable automatic takeover for archive streams that the operator verifies
     /// have been continuously protected against deletion and replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_archive: Option<ProtectedArchiveConfig>,
+}
+
+/// Opt-in for removing archived shared journal segments on cloud primary stores.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudJournalReclaim {
+    #[default]
+    Disabled,
+    Enabled,
 }
 
 /// Operator-verified protection for full-profile archives in one generation.
@@ -158,9 +173,16 @@ impl Default for NetworkConfig {
             require_degraded_archive: false,
             staged_a5: false,
             shared_only_a5: false,
+            cloud_journal_reclaim: CloudJournalReclaim::Disabled,
+            cloud_journal_reclaim_authority_timeout_secs:
+                default_cloud_journal_reclaim_authority_timeout_secs(),
             protected_archive: None,
         }
     }
+}
+
+pub(crate) const fn default_cloud_journal_reclaim_authority_timeout_secs() -> NonZeroU32 {
+    NonZeroU32::new(15).unwrap()
 }
 
 impl NetworkConfig {

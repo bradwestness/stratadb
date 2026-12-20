@@ -1,15 +1,87 @@
 //! Directory discovery for ordinary listings and deadline-bound archive readback.
 
-use std::fs::File;
+use std::fs::{self, File, ReadDir};
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use strata_substrate::memory::matches_prefix;
-use strata_substrate::{ChildObjectPage, ObjectMeta, ObjectPath, StoreError};
+use strata_substrate::{
+    ChildObjectListing, ChildObjectPage, ChildObjectPageFuture, ObjectMeta, ObjectPath, StoreError,
+};
 
-use super::io::{child_object_page, read_header, walk_objects};
+use super::io::{child_object_page, child_object_path, read_header, walk_objects};
 use super::{FilesystemObjectStore, FsStoreInner, ReadMode};
+
+pub(super) struct DirectoryListing {
+    pub(super) prefix: ObjectPath,
+    pub(super) limit: NonZeroUsize,
+    pub(super) mode: ReadMode,
+    pub(super) cursor: Option<DirectoryCursor>,
+    pub(super) page: usize,
+}
+
+pub(super) enum DirectoryCursor {
+    Start(PathBuf),
+    Open(ReadDir),
+}
+
+impl ChildObjectListing for DirectoryListing {
+    fn next_page(&mut self) -> ChildObjectPageFuture<'_> {
+        Box::pin(async {
+            let cursor = self.cursor.take().ok_or_else(|| {
+                StoreError::Invalid("filesystem directory traversal has ended".into())
+            })?;
+            let prefix = self.prefix.clone();
+            let limit = self.limit.get();
+            let (paths, next) = self
+                .mode
+                .run(move |check_cancelled| cursor.read(&prefix, limit, check_cancelled))
+                .await?;
+            self.cursor = next;
+            self.page += 1;
+            Ok(ChildObjectPage {
+                paths,
+                continuation: self.cursor.as_ref().map(|_| self.page.to_string()),
+            })
+        })
+    }
+}
+
+impl DirectoryCursor {
+    fn read(
+        self,
+        prefix: &ObjectPath,
+        limit: usize,
+        check_cancelled: &dyn Fn() -> io::Result<()>,
+    ) -> Result<(Vec<ObjectPath>, Option<Self>), StoreError> {
+        let mut entries = match self {
+            Self::Open(entries) => entries,
+            Self::Start(dir) => match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+                Err(err) => {
+                    return Err(StoreError::Unavailable(format!(
+                        "read dir {}: {err}",
+                        dir.display()
+                    )));
+                }
+            },
+        };
+        let mut paths = Vec::new();
+        // Skipped directory entries also consume work from this page.
+        for _ in 0..limit {
+            check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
+            let Some(entry) = entries.next() else {
+                return Ok((paths, None));
+            };
+            check_cancelled().map_err(|err| StoreError::Unavailable(err.to_string()))?;
+            paths.extend(child_object_path(prefix, entry)?);
+        }
+        Ok((paths, Some(Self::Open(entries))))
+    }
+}
 
 impl FilesystemObjectStore {
     pub(super) async fn readback_listing(

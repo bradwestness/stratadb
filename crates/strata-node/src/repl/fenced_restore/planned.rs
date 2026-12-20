@@ -7,7 +7,7 @@ use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnch
 use crate::archive::{
     ArchiveReadError, FencedReplayError, FencedReplayStep, ReplayError, TakeoverSnapshot,
 };
-use crate::repl::{ReplicaState, estimated_entry_wire_bytes};
+use crate::repl::ReplicaState;
 
 use super::reclaimed_overlap::ReplayOverlap;
 use super::replay_budget::CanonicalReadBudget;
@@ -41,7 +41,7 @@ pub(super) async fn verify_prefix<'a, S: ObjectStore>(
         async |entry| {
             match candidates.entry(entry.position) {
                 Entry::Vacant(slot) => {
-                    budget.add(estimated_entry_wire_bytes(&entry))?;
+                    budget.add_entry(&entry)?;
                     slot.insert(entry);
                 }
                 Entry::Occupied(slot) if slot.get() == &entry => {}

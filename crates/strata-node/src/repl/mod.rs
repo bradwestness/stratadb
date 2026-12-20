@@ -41,7 +41,7 @@ pub use fenced_restore::{
     FencedRecoverySource, FencedRestoreError, FencedRestoreOutcome, restore_fenced_journal,
 };
 pub(crate) use fenced_restore::{
-    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES,
+    MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
 };
 pub use owner::{JournalCutOwner, PartitionOwner};
 pub use protected_takeover::{

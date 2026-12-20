@@ -9,10 +9,12 @@ use strata_node::doc::{CommittedFold, FoldError};
 use strata_node::repl::ReplError;
 use strata_substrate::{Env, LogError, LogPoint, LogPosition};
 
-use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
+use crate::env::ConfiguredLogDevice;
 use crate::grpc::ServerContext;
 
-use super::super::journal_reclaim::{supports_archived_trim, supports_legacy_boundary};
+use super::super::journal_reclaim::{
+    ReclaimMode, supports_archived_trim, supports_legacy_boundary,
+};
 
 pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
 
@@ -34,10 +36,7 @@ pub(super) async fn oldest_fold_boundary(
     if !supports_legacy_boundary(ctx, fold.head()) {
         return Ok(FoldBoundary::Unrestricted);
     }
-    let live = matches!(
-        ctx.env.primary_store(),
-        ConfiguredObjectStore::Filesystem(_)
-    ) && supports_archived_trim(ctx, fold.head());
+    let live = ReclaimMode::for_context(ctx).is_some() && supports_archived_trim(ctx, fold.head());
     observe_with_budget(
         &ctx.partition_id,
         observe_boundary(ctx, fold, log, folded_through, live),

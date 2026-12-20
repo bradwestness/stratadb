@@ -6,24 +6,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use strata_host::filesystem::FilesystemWriteReservation;
+use strata_host::PartitionJournal;
 use strata_host::journal::shared_segment::{JournalTrimGuard, JournalTrimPlan, SegmentRollWatch};
-use strata_host::{FilesystemObjectStore, PartitionJournal};
 use strata_node::TierProfile;
 use strata_node::coord::{A5ArchiveMode, PartitionHead, PartitionState};
 use strata_node::doc::{CommittedFold, DocumentReplayContext};
 use strata_node::repl::JournalCutOwner;
-use strata_substrate::{Clock, Env, LogError, LogPoint, SharedPrimaryStore};
-use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, watch};
+use strata_substrate::{Clock, Env, LogError, LogPoint, LogPosition, SharedPrimaryStore};
+use tokio::sync::watch;
 
-use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
+use crate::env::ConfiguredLogDevice;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::TakeoverPolicy;
 
 use super::base_adoption::OwnerStore;
 
+mod authority;
+pub(super) use authority::ReclaimMode;
+
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(10);
-const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const RECLAIM_BATCH: usize = 8;
 
@@ -31,13 +32,13 @@ pub(super) async fn run(ctx: &Arc<ServerContext>, policy: Option<&TakeoverPolicy
     let Some(ConfiguredLogDevice::Shared(log)) = ctx.env.log_device() else {
         return Ok(());
     };
-    let ConfiguredObjectStore::Filesystem(primary) = ctx.env.primary_store() else {
+    let Some(mode) = ReclaimMode::for_context(ctx) else {
         return Ok(());
     };
     let mut shutdown = ctx.subscribe_shutdown();
     let mut rolls = log.trimmer().watch_segment_rolls();
     loop {
-        let drained_batch = reclaim_batch(ctx, log, primary, policy, &mut shutdown).await;
+        let drained_batch = reclaim_batch(ctx, log, &mode, policy, &mut shutdown).await;
         let delay = if drained_batch {
             Duration::ZERO
         } else {
@@ -71,7 +72,7 @@ async fn wait_for_reclaim_tick(
 async fn reclaim_batch(
     ctx: &Arc<ServerContext>,
     log: &PartitionJournal,
-    primary: &FilesystemObjectStore,
+    mode: &ReclaimMode,
     policy: Option<&TakeoverPolicy>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -79,7 +80,7 @@ async fn reclaim_batch(
         if *shutdown.borrow() {
             return false;
         }
-        match reclaim_current_owner(ctx, log, primary, policy, shutdown).await {
+        match reclaim_current_owner(ctx, log, mode, policy, shutdown).await {
             Ok(Some(sequence)) => {
                 tracing::info!(%sequence, partition = %ctx.partition_id, "reclaimed sealed journal segment");
             }
@@ -97,21 +98,24 @@ async fn reclaim_batch(
 pub(super) async fn reclaim_current_owner(
     ctx: &Arc<ServerContext>,
     log: &PartitionJournal,
-    primary: &FilesystemObjectStore,
+    mode: &ReclaimMode,
     policy: Option<&TakeoverPolicy>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<Option<NonZeroU64>> {
+    if !ctx.archive_durability.permits_reclamation(LogPosition(0)) {
+        return Ok(None);
+    }
     let Some((store, owner, fold)) = (tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown) => None,
-        captured = capture_owner(ctx) => captured,
+        captured = capture_owner(ctx, mode) => captured?,
     }) else {
         return Ok(None);
     };
     let runtime = tokio::runtime::Handle::current();
     let ctx = Arc::clone(ctx);
     let log = log.clone();
-    let primary = primary.clone();
+    let mode = mode.clone();
     let policy = policy.cloned();
     let cancel = shutdown.clone();
     run_isolated(move || {
@@ -122,7 +126,7 @@ pub(super) async fn reclaim_current_owner(
             &fold,
             policy.as_ref(),
             cancel,
-            |cut| reserve_authority(&ctx, store, &owner, &primary, cut),
+            |replay| mode.reserve(&ctx, store, &owner, replay),
         ))
     })
     .await
@@ -150,56 +154,33 @@ async fn run_isolated<T: Send + 'static>(
 
 async fn capture_owner(
     ctx: &ServerContext,
-) -> Option<(OwnerStore, JournalCutOwner, CommittedFold)> {
-    let store = ctx.owner_store().await?;
-    let documents = store.lock().await;
+    mode: &ReclaimMode,
+) -> Result<Option<(OwnerStore, JournalCutOwner, CommittedFold)>> {
+    let Some(store) = ctx.owner_store().await else {
+        return Ok(None);
+    };
+    let mut documents = store.lock().await;
     if !ctx.is_ready() || !supports_archived_trim(ctx, documents.owner().head()) {
-        return None;
+        return Ok(None);
     }
-    let fold = documents.capture_fold()?;
-    let owner = documents.owner().capture_live_journal_cut_owner();
-    drop(documents);
-    Some((store, owner, fold))
-}
-
-struct CutAuthority {
-    _documents: OwnedMutexGuard<strata_node::doc::PartitionDocumentStore>,
-    _active: OwnedRwLockReadGuard<Option<OwnerStore>>,
-    _primary: FilesystemWriteReservation,
-}
-
-async fn reserve_authority(
-    ctx: &ServerContext,
-    store: OwnerStore,
-    owner: &JournalCutOwner,
-    primary: &FilesystemObjectStore,
-    cut: LogPoint,
-) -> Result<Option<CutAuthority>, LogError> {
-    let documents = Arc::clone(&store).lock_owned().await;
-    let active = Arc::clone(&ctx.store).read_owned().await;
-    if !ctx.is_ready()
-        || !active
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &store))
-        || !owner.matches(documents.owner())
-        || !ctx.archive_durability.permits_reclamation(cut.position)
+    if let ReclaimMode::Pinned = mode
+        && !tokio::time::timeout(
+            ctx.cloud_journal_reclaim_authority_timeout,
+            documents
+                .owner_mut()
+                .refresh_live_journal_cut_head(ctx.env.as_ref()),
+        )
+        .await
+        .context("refresh durable journal cut head")??
     {
         return Ok(None);
     }
-    let primary = primary.reserve_writes().await.map_err(authority_error)?;
-    owner
-        .verify_archive_authority(ctx.env.as_ref(), &primary)
-        .await
-        .map_err(authority_error)?;
-    Ok(Some(CutAuthority {
-        _documents: documents,
-        _active: active,
-        _primary: primary,
-    }))
-}
-
-fn authority_error(error: impl std::fmt::Display) -> LogError {
-    LogError::Io(format!("reserve owner authority for journal cut: {error}"))
+    let Some(fold) = documents.capture_fold() else {
+        return Ok(None);
+    };
+    let owner = documents.owner().capture_live_journal_cut_owner();
+    drop(documents);
+    Ok(Some((store, owner, fold)))
 }
 
 pub(super) fn supports_archived_trim(ctx: &ServerContext, head: &PartitionHead) -> bool {
@@ -237,7 +218,7 @@ pub(super) async fn reclaim_one<E, A, Authority>(
     fold: &CommittedFold,
     policy: Option<&TakeoverPolicy>,
     mut shutdown: watch::Receiver<bool>,
-    authorize: impl FnOnce(LogPoint) -> Authority + Send,
+    authorize: impl FnOnce(DocumentReplayContext) -> Authority + Send,
 ) -> Result<Option<NonZeroU64>>
 where
     E: SharedPrimaryStore,
@@ -262,7 +243,7 @@ where
 }
 
 struct VerifiedReclamation {
-    cut: LogPoint,
+    replay: DocumentReplayContext,
     frontier: LogPoint,
     plan: JournalTrimPlan,
     guard: JournalTrimGuard,
@@ -274,7 +255,7 @@ impl VerifiedReclamation {
         log: &PartitionJournal,
         owner: &JournalCutOwner,
         shutdown: watch::Receiver<bool>,
-        authorize: impl FnOnce(LogPoint) -> Authority + Send,
+        authorize: impl FnOnce(DocumentReplayContext) -> Authority + Send,
     ) -> Result<Option<NonZeroU64>>
     where
         A: Send + 'static,
@@ -286,9 +267,7 @@ impl VerifiedReclamation {
             let result = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut cancel_authority) => Ok(None),
-                result = tokio::time::timeout(AUTHORITY_TIMEOUT, authorize(self.cut)) => {
-                    result.unwrap_or_else(|_| Err(LogError::Io("journal cut authority check timed out".into())))
-                }
+                result = authorize(self.replay) => result,
             };
             admitted = matches!(result, Ok(Some(_)));
             result
@@ -351,7 +330,7 @@ async fn prepare_reclamation<E: SharedPrimaryStore>(
     }
 
     Ok(Some(VerifiedReclamation {
-        cut,
+        replay,
         frontier,
         plan,
         guard,
@@ -365,6 +344,9 @@ async fn select_fold_cut(
     cut: LogPoint,
     guard: &JournalTrimGuard,
 ) -> Result<Option<DocumentReplayContext>> {
+    if let Some(pinned) = owner.pinned_replay_for_cut(env, cut).await? {
+        return Ok(Some(pinned));
+    }
     let context = owner.select_fold_cut(env, cut).await?;
     if context.is_none()
         && fold

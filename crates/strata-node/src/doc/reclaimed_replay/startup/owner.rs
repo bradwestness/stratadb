@@ -34,15 +34,15 @@ pub(super) fn can_use_legacy_archive(head: &PartitionHead, node_id: Option<&str>
 pub(super) async fn verify_legacy_archive<E: SharedPrimaryStore>(
     env: &E,
     head: &PartitionHead,
-    cut: LogPoint,
+    context: &DocumentReplayContext,
     expiration: Option<&LogEntry>,
 ) -> Result<(), DocError> {
     verify_legacy_archive_startup(
         env,
         head,
-        cut,
+        context.base,
         expiration,
-        None,
+        context.sealed_prefix_digest,
         super::METADATA_READ_TIMEOUT,
     )
     .await
@@ -147,7 +147,7 @@ pub(in crate::doc::reclaimed_replay) async fn verify_owner_legacy_prefix<E: Shar
     legacy_archive_verified: bool,
 ) -> Result<(), DocError> {
     if head.degraded && !legacy_archive_verified {
-        verify_legacy_archive(env, head, context.base, None).await?;
+        verify_legacy_archive(env, head, context, None).await?;
     }
     Ok(())
 }

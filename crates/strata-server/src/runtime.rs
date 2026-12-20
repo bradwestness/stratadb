@@ -114,6 +114,12 @@ impl RunningNode {
         );
         ctx.require_degraded_archive = cfg.network.require_degraded_archive;
         ctx.shared_only_a5 = cfg.network.shared_only_a5;
+        ctx.cloud_journal_reclaim = cfg.network.cloud_journal_reclaim;
+        ctx.cloud_journal_reclaim_authority_timeout = Duration::from_secs(u64::from(
+            cfg.network
+                .cloud_journal_reclaim_authority_timeout_secs
+                .get(),
+        ));
         if cfg.network.stages_a5() {
             ctx.staged_a5 = protected_streams.cloned();
         }

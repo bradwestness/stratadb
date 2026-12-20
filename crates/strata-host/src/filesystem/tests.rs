@@ -450,3 +450,42 @@ async fn shallow_listing_skips_corrupt_objects_in_partition_subtrees() {
         Bytes::from_static(b"body")
     );
 }
+
+#[tokio::test]
+async fn shallow_readback_keeps_one_directory_open_across_pages() {
+    let dir = TempDir::new().unwrap();
+    let store = FilesystemObjectStore::open(dir.path().join("store")).unwrap();
+    let prefix = ObjectPath::parse("partitions/p1/degraded").unwrap();
+    let expected = ["a", "b", "c"].map(|name| prefix.child(name).unwrap());
+    for path in expected
+        .iter()
+        .cloned()
+        .chain([prefix.child("nested/d").unwrap()])
+    {
+        store
+            .put(&path, Bytes::new(), PutMode::Create)
+            .await
+            .unwrap();
+    }
+    let mut listing = store.child_object_listing(&prefix, NonZeroUsize::MIN, true);
+    let first = listing.next_page().await.unwrap();
+    assert!(first.paths.len() <= 1);
+    assert!(first.continuation.is_some());
+    // The open traversal can continue even after the original name is gone.
+    fs::rename(
+        store.inner.objects_root.join(prefix.as_str()),
+        dir.path().join("renamed"),
+    )
+    .unwrap();
+    let mut paths = first.paths;
+    loop {
+        let page = listing.next_page().await.unwrap();
+        assert!(page.paths.len() <= 1);
+        paths.extend(page.paths);
+        if page.continuation.is_none() {
+            break;
+        }
+    }
+    paths.sort();
+    assert_eq!(paths, expected);
+}

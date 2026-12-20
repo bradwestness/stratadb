@@ -14,7 +14,7 @@ use crate::types::{
     ObjectMeta, ObjectPath, PutMode, Redundancy, ReplicaMeta, StoreError, Stored, TransportError,
     WallTime,
 };
-use crate::{ChildObjectPage, PutAdmission};
+use crate::{ChildObjectListing, ChildObjectPage, PutAdmission, listing::PagedChildObjects};
 
 /// One shallow listing page and its opaque continuation, if more pages may follow.
 #[derive(Debug)]
@@ -160,6 +160,24 @@ pub trait ObjectStore: Send + Sync {
         limit: NonZeroUsize,
     ) -> impl Future<Output = Result<ChildObjectPage, StoreError>> + Send {
         self.list_child_objects_page(prefix, continuation, limit)
+    }
+
+    /// Starts a shallow traversal with pages of up to `limit` paths. Adapters
+    /// can keep the enumeration open across pages. Readback traversals support
+    /// deadline cancellation independently of writes and runtime teardown.
+    fn child_object_listing(
+        &self,
+        prefix: &ObjectPath,
+        limit: NonZeroUsize,
+        for_readback: bool,
+    ) -> Box<dyn ChildObjectListing + '_> {
+        Box::new(PagedChildObjects {
+            store: self,
+            prefix: prefix.clone(),
+            limit,
+            for_readback,
+            continuation: None,
+        })
     }
 
     /// Lists immediate child prefixes, without returning objects below them.
