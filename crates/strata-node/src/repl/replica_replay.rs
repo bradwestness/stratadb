@@ -23,17 +23,17 @@ pub(super) fn confirmed_anchor(log: &impl LogDevice) -> Result<Option<LogReplayA
 pub(super) async fn reconcile_replay_anchor(
     log: &impl LogDevice,
     replica: &mut ReplicaInner,
+    anchor: Option<&LogReplayAnchor>,
 ) -> Result<(), ReplError> {
-    let anchor = confirmed_anchor(log)?;
     // A replacement attachment must open its own replica. It can share the cut
     // and reset count while having a different retained suffix.
-    if replica.replay_incarnation.as_ref() != anchor.as_ref().map(|anchor| &anchor.incarnation) {
+    if replica.replay_incarnation.as_ref() != anchor.map(|anchor| &anchor.incarnation) {
         return Err(ReplError::ReplayAnchorChanged);
     }
     let Some(anchor) = anchor else {
         return Ok(());
     };
-    if replica.matches_replay_anchor(&anchor) {
+    if replica.matches_replay_anchor(anchor) {
         return Ok(());
     }
     if replica.reset_count != anchor.reset_count {
@@ -45,19 +45,19 @@ pub(super) async fn reconcile_replay_anchor(
         && replica.point_at(anchor.base.point.position) == Some(anchor.base.point)
     {
         // A live cut preserves the retained suffix and existing commit evidence.
-        replica.adopt_reclaimed_proof(log, &anchor).await?;
+        replica.adopt_reclaimed_proof(log, anchor).await?;
         replica.entries = successor(anchor.base.point.position)
             .map_or_else(BTreeMap::new, |from| replica.entries.split_off(&from));
-        replica.replay_base = Some(anchor.base);
+        replica.replay_base = Some(anchor.base.clone());
         return Ok(());
     }
     super::replica_log::sync_meta_inner(log, replica).await?;
     let recovered = RecoveredReplicaLog::open(log, replica.promised_epoch()).await?;
     require_same_base(Some(&anchor.base), recovered.base.as_ref())?;
-    if confirmed_anchor(log)?.as_ref() != Some(&anchor) {
+    if confirmed_anchor(log)?.as_ref() != Some(anchor) {
         return Err(ReplError::ReplayAnchorChanged);
     }
-    replica.adopt_reclaimed_proof(log, &anchor).await?;
+    replica.adopt_reclaimed_proof(log, anchor).await?;
     replica.replay_base = recovered.base;
     replica.entries = recovered.entries;
     replica.reset_count = anchor.reset_count;

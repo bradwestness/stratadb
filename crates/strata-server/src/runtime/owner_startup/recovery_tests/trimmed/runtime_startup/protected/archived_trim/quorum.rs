@@ -2,6 +2,8 @@ use super::super::super::super::fixture::ScopedJournalEnv;
 use super::*;
 use strata_node::doc::{DocLogRecord, ReclaimedJournalStartup};
 
+#[path = "quorum/fold_selection.rs"]
+mod fold_selection;
 #[path = "quorum/pending_fold.rs"]
 mod pending_fold;
 #[path = "quorum/same_boot.rs"]
@@ -356,15 +358,19 @@ async fn archive_scan_failure_after_concurrent_reclamation_reports_a_stale_attac
     ));
 }
 
-async fn legacy_cut(
-    dir: &Path,
-) -> (
+type LegacyCutFixture = (
     ScopedJournalEnv,
     PartitionDocumentStore,
     DocumentReplayContext,
     LogPoint,
     LogPoint,
-) {
+);
+
+async fn legacy_cut(dir: &Path) -> LegacyCutFixture {
+    legacy_cut_after(dir, Duration::from_secs(301)).await
+}
+
+async fn legacy_cut_after(dir: &Path, delay: Duration) -> LegacyCutFixture {
     let env = quorum_env(dir).await;
     let head = PartitionHead::initial(PARTITION, OWNER, [OWNER.into()].into(), 1).unwrap();
     create_head(env.primary_store(), &head).await.unwrap();
@@ -373,7 +379,7 @@ async fn legacy_cut(
         PartitionDocumentStore::open_recovered_with_overlay(owner, &env, DocStoreConfig::default())
             .await
             .unwrap();
-    let (documents, context, cut, expiration) = write_cut(&env, documents).await;
+    let (documents, context, cut, expiration) = write_cut_after(&env, documents, delay).await;
     let entries = env.env.log.read(LogPosition(1), 2).await.unwrap();
     assert_eq!(entries.last().unwrap().position, cut.position);
     publish_sealed_entries(&env.env, documents.owner().head(), &entries).await;
@@ -387,15 +393,22 @@ async fn quorum_env(dir: &Path) -> ScopedJournalEnv {
     }
 }
 
-async fn write_cut(
-    env: &ScopedJournalEnv,
-    mut documents: PartitionDocumentStore,
-) -> (
+type CutDocuments = (
     PartitionDocumentStore,
     DocumentReplayContext,
     LogPoint,
     LogPoint,
-) {
+);
+
+async fn write_cut(env: &ScopedJournalEnv, documents: PartitionDocumentStore) -> CutDocuments {
+    write_cut_after(env, documents, Duration::from_secs(301)).await
+}
+
+async fn write_cut_after(
+    env: &ScopedJournalEnv,
+    mut documents: PartitionDocumentStore,
+    delay: Duration,
+) -> CutDocuments {
     // Two records of this size force the bound journal to seal the segment at the cut.
     let json = Bytes::from(format!(r#"{{"value":"{}"}}"#, "a".repeat(9_000)));
     let mut first = put_request("cut");
@@ -404,7 +417,7 @@ async fn write_cut(
     let snapshot = publish_fold(&documents, env).await;
     assert_eq!(snapshot.current.applied_position, cut.position);
     let scope = documents.capture_fold().unwrap().scope().unwrap();
-    env.clock().advance(Duration::from_secs(301));
+    env.clock().advance(delay);
     let mut second = put_request("expiration");
     second.json = json;
     let expiration = put_point(documents.put(env, second).await.unwrap().version);

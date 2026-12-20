@@ -13,7 +13,7 @@ use strata_substrate::{
 use super::error::ReplError;
 pub(super) use super::replica::promise::ensure_promised_epoch;
 use super::replica::{PendingReclaimedCuts, ReclaimedCheckpoint, ReclaimedOwnerStartup};
-use super::replica_replay::{reconcile_replay_anchor, reconcile_tail};
+use super::replica_replay::{confirmed_anchor, reconcile_replay_anchor, reconcile_tail};
 use super::rpc::{
     AppendRequest, CommittedLogSlice, HeartbeatOutcome, LogRecord, MAX_ENTRIES_PER_RPC,
     estimated_entry_wire_bytes,
@@ -239,11 +239,30 @@ pub(crate) async fn resync_from_log_inner<L: LogDevice>(
     log: &L,
     guard: &mut ReplicaInner,
 ) -> Result<(), ReplError> {
+    resync_from_log_with_anchor_error(log, guard, |_, error| error).await
+}
+
+pub(super) async fn resync_from_log_with_anchor_error(
+    log: &impl LogDevice,
+    guard: &mut ReplicaInner,
+    map_error: impl FnOnce(Option<&LogReplayAnchor>, ReplError) -> ReplError,
+) -> Result<(), ReplError> {
     if guard.needs_resync() {
         // Serialize behind any queued append or metadata write from the cancelled operation.
         log.append(None, &[]).await?;
     }
-    reconcile_replay_anchor(log, guard).await?;
+    let anchor = confirmed_anchor(log)?;
+    resync_replay(log, guard, anchor.as_ref())
+        .await
+        .map_err(|error| map_error(anchor.as_ref(), error))
+}
+
+async fn resync_replay(
+    log: &impl LogDevice,
+    guard: &mut ReplicaInner,
+    anchor: Option<&LogReplayAnchor>,
+) -> Result<(), ReplError> {
+    reconcile_replay_anchor(log, guard, anchor).await?;
     if !guard.needs_resync() {
         return Ok(());
     }
