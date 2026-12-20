@@ -33,7 +33,7 @@ mod document_page;
 pub(crate) use document_page::DocumentBoundary;
 mod epoch_barrier;
 mod probe_reply;
-mod promise;
+pub(super) mod promise;
 mod reclaimed_checkpoint;
 pub(super) use reclaimed_checkpoint::ReclaimedCheckpoint;
 pub(crate) use reclaimed_checkpoint::ReclaimedStartupCommit;

@@ -32,7 +32,7 @@ pub(super) enum Operation {
     Attach,
     Write(JournalOp),
     GuardedAppend(JournalOp, LogReplayAnchor, Epoch),
-    SaveMeta(ReplicaMeta),
+    SaveMeta(ReplicaMeta, Option<LogReplayAnchor>),
 }
 
 type Request = WriteRequest<Command>;
@@ -96,7 +96,9 @@ impl PartitionWriter {
                 Operation::Attach => self.attach(attachment.partition_id).inspect(|()| {
                     attachment.attached.store(true, Ordering::Release);
                 }),
-                Operation::SaveMeta(metadata) => self.save_meta(attachment.partition_id, &metadata),
+                Operation::SaveMeta(metadata, anchor) => {
+                    self.save_meta(attachment.partition_id, &metadata, anchor.as_ref())
+                }
                 Operation::Write(_) | Operation::GuardedAppend(..) => {
                     Err(LogError::Io("expected journal control operation".into()))
                 }
@@ -218,9 +220,24 @@ impl PartitionWriter {
         result
     }
 
-    fn save_meta(&mut self, partition_id: u64, metadata: &ReplicaMeta) -> Result<(), LogError> {
+    fn save_meta(
+        &mut self,
+        partition_id: u64,
+        metadata: &ReplicaMeta,
+        anchor: Option<&LogReplayAnchor>,
+    ) -> Result<(), LogError> {
         let initialize = {
             let published = self.published.read().map_err(|_| poisoned())?;
+            published.check_healthy()?;
+            if let Some(expected) = anchor {
+                let partition = published
+                    .partitions
+                    .get(&partition_id)
+                    .ok_or_else(|| super::state::missing_partition(partition_id))?;
+                if partition.replay_anchor() != *expected {
+                    return Err(LogError::ReplayAnchorChanged);
+                }
+            }
             let current = published.partition(partition_id)?.meta.as_ref();
             if ReplicaMeta::merge_monotonic(current, metadata).is_none() {
                 return Ok(());

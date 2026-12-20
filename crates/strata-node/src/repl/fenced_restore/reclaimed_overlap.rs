@@ -1,14 +1,98 @@
-//! Compares planned sealed overlaps with the canonical reclaimed archive.
+//! Compares overlapping records with the canonical reclaimed archive.
 
-use strata_substrate::{LogDevice, LogEntry, LogPoint, LogReplayAnchor, ObjectStore};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, btree_map::Entry};
+
+use strata_substrate::{
+    Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayAnchor, ObjectStore,
+};
 
 use crate::archive::TakeoverSnapshot;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::recovery_anchor::ArchivedTranscript;
 use crate::repl::replica_replay::confirmed_anchor;
-use crate::repl::{ReplError, ReplicaState};
+use crate::repl::{ReplError, ReplicaState, estimated_entry_wire_bytes};
 
-use super::FencedRestoreError;
+use super::{FencedRestoreError, ReplayBudget};
+
+/// Bounded comparisons for reclaimed legacy uploads across unordered listing pages.
+#[derive(Default)]
+pub(super) struct HistoricalOverlap {
+    entries: BTreeMap<LogPosition, UploadedEntry>,
+    budget: ReplayBudget,
+}
+
+struct UploadedEntry {
+    entry: LogEntry,
+    conflicting_epoch: Option<Epoch>,
+    max_bytes: usize,
+}
+
+impl UploadedEntry {
+    fn record_copy(&mut self, entry: &LogEntry) {
+        // Keep the lowest (epoch, payload) and the lowest epoch among copies
+        // that differ from it, so the mismatch names the earliest divergent epoch.
+        match (entry.epoch, &entry.payload).cmp(&(self.entry.epoch, &self.entry.payload)) {
+            Ordering::Less => {
+                self.conflicting_epoch = Some(self.entry.epoch);
+                self.entry = entry.clone();
+            }
+            Ordering::Greater => {
+                self.conflicting_epoch = Some(
+                    self.conflicting_epoch
+                        .map_or(entry.epoch, |epoch| epoch.min(entry.epoch)),
+                );
+            }
+            Ordering::Equal => {}
+        }
+    }
+}
+
+impl HistoricalOverlap {
+    pub(super) fn covers_cut(&self, cut: LogPosition) -> bool {
+        // The scanner only records distinct positive positions through this cut.
+        u64::try_from(self.entries.len()) == Ok(cut.0)
+    }
+
+    pub(super) fn record(&mut self, entry: &LogEntry) -> Result<(), FencedRestoreError> {
+        let bytes = estimated_entry_wire_bytes(entry);
+        match self.entries.entry(entry.position) {
+            Entry::Vacant(slot) => {
+                self.budget.add(bytes)?;
+                slot.insert(UploadedEntry {
+                    entry: entry.clone(),
+                    conflicting_epoch: None,
+                    max_bytes: bytes,
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let saved = slot.get_mut();
+                self.budget.grow(bytes.saturating_sub(saved.max_bytes))?;
+                saved.max_bytes = saved.max_bytes.max(bytes);
+                saved.record_copy(entry);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn compare(
+        self,
+        overlap: &mut ReplayOverlap<'_, '_, impl ObjectStore, impl LogDevice>,
+        remaining_slots: &mut u64,
+    ) -> Result<Option<LogPoint>, FencedRestoreError> {
+        for (position, saved) in self.entries {
+            let mismatch_epoch = if overlap.matches(&saved.entry, remaining_slots).await? {
+                saved.conflicting_epoch
+            } else {
+                Some(saved.entry.epoch)
+            };
+            if let Some(epoch) = mismatch_epoch {
+                return Ok(Some(LogPoint { position, epoch }));
+            }
+        }
+        Ok(None)
+    }
+}
 
 pub(super) struct ReplayOverlap<'a, 'r, S, L> {
     snapshot: &'a TakeoverSnapshot<'a, S>,
@@ -35,6 +119,13 @@ impl<'a, 'r, S: ObjectStore, L: LogDevice> ReplayOverlap<'a, 'r, S, L> {
             attachment: attachment?,
             archived: None,
         })
+    }
+
+    pub(super) fn require_attachment(&self, expected: &LogReplayAnchor) -> Result<(), ReplError> {
+        if self.attachment.as_ref() != Some(expected) {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        Ok(())
     }
 
     pub(super) async fn matches(

@@ -202,8 +202,8 @@ impl<T> ComputedArchiveFence<T> {
 async fn fence_claim<E: Env, R: From<CoordError>, T>(
     env: &E,
     proposed: &PartitionHead,
-    readiness: Option<T>,
-    fence_sealed: impl AsyncFnOnce(&PartitionHead, T) -> Result<(), R>,
+    readiness: Option<&T>,
+    fence_sealed: impl AsyncFnOnce(&PartitionHead, &T) -> Result<(), R>,
 ) -> Result<(), R> {
     if let Some(readiness) = readiness {
         fence_sealed(proposed, readiness).await
@@ -236,8 +236,8 @@ pub async fn attempt_takeover<E: Env>(
         precheck_fence,
         async |_| true,
         async move |_, _, _| Ok(ComputedArchiveFence::ordinary(archive_fence)),
-        async |_, (), _| Ok(()),
-        async |_, _| Ok(()),
+        async |_, &(), _| Ok(()),
+        async |_, _, _| Ok(()),
     ))
     .await
 }
@@ -260,8 +260,8 @@ pub(crate) async fn attempt_takeover_inner<E, R, T>(
         &mut LivenessTracker,
         &mut StormGuard,
     ) -> Result<ComputedArchiveFence<T>, R>,
-    fence_sealed: impl AsyncFnOnce(&PartitionHead, T, &mut StormGuard) -> Result<(), R>,
-    before_submit: impl AsyncFnOnce(&PartitionHead, &mut StormGuard) -> Result<(), R>,
+    fence_sealed: impl AsyncFnOnce(&PartitionHead, &T, &mut StormGuard) -> Result<(), R>,
+    before_submit: impl AsyncFnOnce(&PartitionHead, Option<&T>, &mut StormGuard) -> Result<(), R>,
 ) -> Result<TakeoverOutcome, R>
 where
     E: Env,
@@ -342,12 +342,15 @@ where
         storm_guard,
         &precheck_fence,
         async |guard| {
-            fence_claim(env, &proposed, fences.readiness, async |head, readiness| {
-                fence_sealed(head, readiness, guard).await
-            })
+            fence_claim(
+                env,
+                &proposed,
+                fences.readiness.as_ref(),
+                async |head, readiness| fence_sealed(head, readiness, guard).await,
+            )
             .await
         },
-        async |guard| before_submit(&proposed, guard).await,
+        async |guard| before_submit(&proposed, fences.readiness.as_ref(), guard).await,
     ))
     .await
 }

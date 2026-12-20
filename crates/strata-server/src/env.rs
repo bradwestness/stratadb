@@ -305,6 +305,17 @@ impl LogDevice for ConfiguredLogDevice {
         }
     }
 
+    async fn save_meta_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        meta: &ReplicaMeta,
+    ) -> Result<(), LogError> {
+        match self {
+            Self::Shared(log) => log.save_meta_with_replay_anchor(anchor, meta).await,
+            Self::Formatted(_) | Self::Memory(_) => Err(LogError::ReplayAnchorChanged),
+        }
+    }
+
     async fn load_meta(&self) -> Result<Option<ReplicaMeta>, LogError> {
         match self {
             Self::Formatted(l) => l.load_meta().await,

@@ -1,0 +1,242 @@
+use bytes::Bytes;
+use strata_substrate::{ByteRange, Object, ObjectMeta, PutMode, Redundancy, StoreError, Stored};
+
+use crate::coord::head::head_path;
+
+use super::*;
+
+#[tokio::test]
+async fn reset_before_fencing_does_not_advance_the_promise_or_publish_the_claim() {
+    let env = prepared_takeover().await;
+    let fixture = env.fixture();
+    fixture.log.reset_before_save.store(true, Ordering::Relaxed);
+    assert_reset_rejects_claim(&env, Epoch(1)).await;
+    assert!(!fixture.log.reset_before_save.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn reset_during_final_checkpoint_head_read_rejects_claim_readiness() {
+    let mut env = prepared_takeover().await;
+    env.store.reset = Some(ResetOnRead::new(head_path(PARTITION).unwrap(), 3));
+    let fixture = env.fixture();
+    let cursor = seal(fixture, env.primary_store(), 3).await;
+    let snapshot = TakeoverSnapshot::load(env.primary_store(), PARTITION)
+        .await
+        .unwrap();
+    let anchor = point(fixture.entries.last().unwrap());
+    let plan = plan_sealed_recovery(&snapshot, anchor, &[&cursor])
+        .await
+        .unwrap();
+    let prefix = Arc::new(
+        verify_claim_coverage(
+            &snapshot,
+            plan.sources(),
+            &fixture.local,
+            &fixture.log,
+            anchor,
+            &snapshot.head().owner_history[&1],
+        )
+        .await
+        .unwrap()
+        .0,
+    );
+    let pin = prefix
+        .capture_reclaimed_checkpoint(&fixture.log, &fixture.local, &snapshot, fixture.cut.point)
+        .await
+        .unwrap();
+    let readiness = ClaimReadiness::new(prefix, Some(pin));
+    let result = readiness
+        .fence(&fixture.log, &fixture.local, &snapshot, Epoch(2))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(FencedRestoreError::Replica(ReplError::ReplayAnchorChanged))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        env.store.reset.unwrap().remaining.load(Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn reset_during_stream_fence_resolution_prevents_claim_publication() {
+    let mut env = prepared_takeover().await;
+    let fixture = env.fixture();
+    let snapshot = TakeoverSnapshot::load(&fixture.store, PARTITION)
+        .await
+        .unwrap();
+    let mut cursor = ArchiveFenceCursor::new(
+        PARTITION,
+        fixture.head.generation,
+        fixture.head.retention_class,
+        ArchiveIncarnation {
+            node_id: fixture.head.owner.clone(),
+            node_epoch: fixture.head.owner_node_epoch,
+        },
+        Epoch(2),
+        120_000,
+        &FenceRetention::Protected(&fixture.store),
+    )
+    .unwrap();
+    for _ in 1..3 {
+        assert!(matches!(
+            cursor.next().await.unwrap(),
+            FenceStep::Occupied { .. }
+        ));
+    }
+    assert!(matches!(
+        cursor
+            .next_if_expired(
+                &snapshot,
+                fixture.head.epoch,
+                &mut LivenessTracker::default(),
+                &mut StormGuard::default(),
+                &env.clock,
+            )
+            .await
+            .unwrap(),
+        FenceStep::Sealed { .. }
+    ));
+    assert_eq!(
+        TakeoverSnapshot::load(&fixture.store, PARTITION)
+            .await
+            .unwrap()
+            .token(),
+        snapshot.token()
+    );
+    env.store.reset = Some(ResetOnRead::new(slot_path(fixture, 3), 1));
+    assert_reset_rejects_claim(&env, Epoch(2)).await;
+    assert_eq!(
+        env.store.reset.unwrap().remaining.load(Ordering::Relaxed),
+        0
+    );
+}
+
+async fn prepared_takeover() -> ActivationEnv {
+    let fixture = Fixture::new().await;
+    prepare_overlap(&fixture, fixture.entries[1].clone()).await;
+    put_upload(&fixture, &fixture.entries[..3]).await;
+    activation_env(fixture)
+}
+
+async fn assert_reset_rejects_claim(env: &ActivationEnv, expected_promise: Epoch) {
+    let fixture = env.fixture();
+    let original = load_head(&fixture.store, PARTITION).await.unwrap();
+    let result = take_over(env, 3).await;
+    assert!(
+        matches!(
+            result,
+            Err(FencedRestoreError::Replica(ReplError::ReplayAnchorChanged))
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(
+        fixture
+            .log
+            .load_meta()
+            .await
+            .unwrap()
+            .unwrap()
+            .promised_epoch,
+        expected_promise
+    );
+    assert_eq!(
+        load_head(&fixture.store, PARTITION).await.unwrap(),
+        original
+    );
+}
+
+struct ResetOnRead {
+    path: ObjectPath,
+    remaining: AtomicU64,
+}
+
+impl ResetOnRead {
+    fn new(path: ObjectPath, reads: u64) -> Self {
+        Self {
+            path,
+            remaining: AtomicU64::new(reads),
+        }
+    }
+
+    async fn triggers(&self, fixture: &Fixture, path: &ObjectPath) -> bool {
+        path == &self.path
+            && fixture
+                .log
+                .load_meta()
+                .await
+                .unwrap()
+                .unwrap()
+                .promised_epoch
+                > fixture.head.epoch
+            && self
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_sub(1)
+                })
+                .is_ok_and(|previous| previous == 1)
+    }
+}
+
+pub(super) struct ActivationStore {
+    pub(super) fixture: Fixture,
+    reset: Option<ResetOnRead>,
+}
+
+impl ActivationStore {
+    pub(super) fn new(fixture: Fixture) -> Self {
+        Self {
+            fixture,
+            reset: None,
+        }
+    }
+}
+
+impl ObjectStore for ActivationStore {
+    fn redundancy(&self) -> Redundancy {
+        self.fixture.store.redundancy()
+    }
+
+    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
+        let object = self.fixture.store.get(path, range).await?;
+        if let Some(reset) = &self.reset
+            && reset.triggers(&self.fixture, path).await
+        {
+            self.fixture
+                .log
+                .reset(self.fixture.cut.point)
+                .await
+                .unwrap();
+        }
+        Ok(object)
+    }
+
+    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
+        self.fixture.store.head(path).await
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        body: Bytes,
+        mode: PutMode,
+    ) -> Result<Stored, StoreError> {
+        self.fixture.store.put(path, body, mode).await
+    }
+
+    async fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+        after: Option<&ObjectPath>,
+    ) -> Result<Vec<ObjectMeta>, StoreError> {
+        self.fixture.store.list(prefix, after).await
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.fixture.store.delete(path).await
+    }
+}

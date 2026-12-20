@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::future::{Future, ready};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
@@ -77,6 +77,7 @@ impl Fixture {
                 incarnation: LogReplayIncarnation::default(),
             },
             reset_count: AtomicU64::new(0),
+            reset_before_save: AtomicBool::new(false),
             write_guard: tokio::sync::Mutex::new(()),
         };
         log.reset(cut.point).await.unwrap();
@@ -283,6 +284,7 @@ pub(super) struct CutLog {
     journal: MemoryLogDevice,
     anchor: LogReplayAnchor,
     reset_count: AtomicU64,
+    pub(super) reset_before_save: AtomicBool,
     write_guard: tokio::sync::Mutex<()>,
 }
 
@@ -292,6 +294,13 @@ impl CutLog {
             reset_count: self.reset_count.load(Ordering::Relaxed),
             ..self.anchor.clone()
         }
+    }
+
+    async fn maybe_reset_before_save(&self) -> Result<(), LogError> {
+        if self.reset_before_save.swap(false, Ordering::Relaxed) {
+            self.reset(self.anchor.base.point).await?;
+        }
+        Ok(())
     }
 }
 
@@ -374,7 +383,21 @@ impl LogDevice for CutLog {
     }
 
     async fn save_meta(&self, meta: &ReplicaMeta) -> Result<(), LogError> {
+        self.maybe_reset_before_save().await?;
         let _guard = self.write_guard.lock().await;
+        self.journal.save_meta(meta).await
+    }
+
+    async fn save_meta_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        meta: &ReplicaMeta,
+    ) -> Result<(), LogError> {
+        self.maybe_reset_before_save().await?;
+        let _guard = self.write_guard.lock().await;
+        if self.live_anchor() != *anchor {
+            return Err(LogError::ReplayAnchorChanged);
+        }
         self.journal.save_meta(meta).await
     }
 

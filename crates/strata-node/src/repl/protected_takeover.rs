@@ -202,14 +202,20 @@ where
                 verified = Some(prepared);
                 Ok::<_, ProtectedTakeoverError>(fence)
             },
-            async |proposed, readiness: ClaimReadiness, guard| {
+            async |proposed, readiness: &ClaimReadiness, guard| {
                 self.verify_staged_claim(proposed, guard).await?;
                 readiness
                     .fence(log, local, snapshot, proposed.epoch)
                     .await?;
                 Ok(())
             },
-            async |proposed, guard| self.verify_staged_claim(proposed, guard).await,
+            async |proposed, readiness, guard| {
+                self.verify_staged_claim(proposed, guard).await?;
+                if let Some(readiness) = readiness {
+                    readiness.verify_attachment(log)?;
+                }
+                Ok(())
+            },
         )
         .await?;
         finish_failover(outcome, self_node_id, Arc::clone(local), async |owner| {

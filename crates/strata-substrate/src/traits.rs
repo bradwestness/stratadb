@@ -287,6 +287,17 @@ pub trait LogDevice: Send + Sync {
     /// concurrent or stale calls with a lower epoch never regress durable metadata.
     fn save_meta(&self, meta: &ReplicaMeta) -> impl Future<Output = Result<(), LogError>> + Send;
 
+    /// Saves monotonic replica metadata only if the confirmed replay attachment still matches.
+    /// Devices exposing reclaimed history must check the attachment in the same write order
+    /// as resets, cuts, and metadata updates, even when the metadata would be unchanged.
+    fn save_meta_with_replay_anchor(
+        &self,
+        _anchor: &LogReplayAnchor,
+        _meta: &ReplicaMeta,
+    ) -> impl Future<Output = Result<(), LogError>> + Send {
+        std::future::ready(Err(LogError::ReplayAnchorChanged))
+    }
+
     /// Loads durable replica metadata if previously saved.
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send;
 

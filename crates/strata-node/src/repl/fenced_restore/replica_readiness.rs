@@ -5,6 +5,7 @@ use strata_substrate::{Epoch, LogDevice, LogPoint, LogPosition, ObjectStore};
 use crate::archive::TakeoverSnapshot;
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::recovery_anchor;
+use crate::repl::replica_replay::confirmed_anchor;
 use crate::repl::{ReplError, ReplicaState};
 
 use super::{FencedRestoreError, VerifiedPrefix};
@@ -22,6 +23,27 @@ pub(super) async fn verify_claim_anchor(
 }
 
 impl VerifiedPrefix {
+    pub(in crate::repl) fn require_legacy_coverage(
+        &self,
+        uploaded: LogPosition,
+    ) -> Result<(), FencedRestoreError> {
+        if let Some(attachment) = &self.attachment
+            && uploaded < attachment.base.point.position
+        {
+            return Err(FencedRestoreError::IncompleteLegacyCoverage(
+                attachment.base.point.position,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::repl) fn verify_attachment(&self, log: &impl LogDevice) -> Result<(), ReplError> {
+        if self.attachment.is_some() && confirmed_anchor(log)? != self.attachment {
+            return Err(ReplError::ReplayAnchorChanged);
+        }
+        Ok(())
+    }
+
     /// A claim is prepared against the committed boundary it observed before the transfer.
     /// Recheck it after fencing so a later commit requires a fresh claim preparation.
     pub(in crate::repl) async fn fence_claim_checkpoint(
@@ -32,11 +54,12 @@ impl VerifiedPrefix {
         target: Epoch,
         anchor: Option<&SealedRecoveryAnchor>,
     ) -> Result<(), FencedRestoreError> {
-        fence_replica_epoch(log, local, target).await?;
+        self.fence_epoch(log, local, target).await?;
         self.verify_claim_replica(log, local, target).await?;
         self.verify_checkpoint(log, local, snapshot, anchor, true)
             .await?;
-        verify_claim_anchor(local, self.anchor).await
+        verify_claim_anchor(local, self.anchor).await?;
+        self.verify_attachment(log).map_err(Into::into)
     }
 
     pub(super) async fn verify_claim_replica(
@@ -55,7 +78,7 @@ impl VerifiedPrefix {
         local: &ReplicaState,
         target: Epoch,
     ) -> Result<(), FencedRestoreError> {
-        fence_replica_epoch(log, local, target).await?;
+        self.fence_epoch(log, local, target).await?;
         verify_replica_witness(log, target, self.through).await?;
         local
             .verify_replay_committed_overlap(log, self.anchor, self.through, &self.entries)
@@ -86,9 +109,9 @@ impl VerifiedPrefix {
         local
             .verify_retained_replay_prefix(log, self.anchor)
             .await?;
-        let mut budget = self.checkpoint_slots.lock().await;
+        let mut budget = self.canonical_reads.lock().await;
         // The successor inherits the pin and rechecks it using this same budget.
-        let allowance = budget.map(|slots| if reserve_recheck { slots / 2 } else { slots });
+        let allowance = budget.checkpoint_allowance(reserve_recheck);
         let mut remaining = allowance;
         let result = async {
             recovery_anchor::verify_durable_with_budget(
@@ -111,10 +134,8 @@ impl VerifiedPrefix {
             .await
         }
         .await;
-        if let (Some(budget), Some(allowance), Some(remaining)) =
-            (budget.as_mut(), allowance, remaining)
-        {
-            *budget -= allowance - remaining;
+        if let (Some(allowance), Some(remaining)) = (allowance, remaining) {
+            budget.charge_checkpoint(reserve_recheck, allowance - remaining);
         }
         result
     }
@@ -126,23 +147,45 @@ impl VerifiedPrefix {
         snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
         base: LogPoint,
     ) -> Result<SealedRecoveryAnchor, FencedRestoreError> {
-        let mut budget = self.checkpoint_slots.lock().await;
-        let remaining_slots = budget.as_mut().ok_or(FencedRestoreError::InvalidTakeover)?;
-        recovery_anchor::capture_reclaimed(log, local, snapshot, base, self.anchor, remaining_slots)
-            .await
+        if let Some(pin) = snapshot.head().sealed_recovery_anchor.as_deref()
+            && pin.point == self.anchor
+        {
+            self.verify_attachment(log)?;
+            return Ok(pin.clone());
+        }
+        let mut budget = self.canonical_reads.lock().await;
+        let remaining_slots = budget
+            .remaining
+            .as_mut()
+            .ok_or(FencedRestoreError::InvalidTakeover)?;
+        self.verify_attachment(log)?;
+        let result = recovery_anchor::capture_reclaimed(
+            log,
+            local,
+            snapshot,
+            base,
+            self.anchor,
+            remaining_slots,
+        )
+        .await;
+        self.verify_attachment(log)?;
+        result
     }
-}
-
-async fn fence_replica_epoch(
-    log: &impl LogDevice,
-    local: &ReplicaState,
-    target: Epoch,
-) -> Result<(), FencedRestoreError> {
-    let promised_epoch = local.fence_epoch(log, target).await?;
-    if promised_epoch != target {
-        return Err(ReplError::Fenced { promised_epoch }.into());
+    async fn fence_epoch(
+        &self,
+        log: &impl LogDevice,
+        local: &ReplicaState,
+        target: Epoch,
+    ) -> Result<(), FencedRestoreError> {
+        self.verify_attachment(log)?;
+        let promised_epoch = local
+            .fence_epoch_for_replay(log, target, self.attachment.as_ref())
+            .await?;
+        if promised_epoch != target {
+            return Err(ReplError::Fenced { promised_epoch }.into());
+        }
+        self.verify_attachment(log).map_err(Into::into)
     }
-    Ok(())
 }
 
 async fn verify_replica_witness(

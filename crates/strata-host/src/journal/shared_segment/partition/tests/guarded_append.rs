@@ -37,3 +37,42 @@ async fn guarded_append_checks_the_reset_in_writer_order() {
         .unwrap();
     assert_eq!(read_all(&journal).await, entries);
 }
+
+#[tokio::test]
+async fn guarded_meta_checks_the_reset_in_writer_order() {
+    let dir = TempDir::new().unwrap();
+    let journals = PartitionJournals::open(dir.path(), JournalConfig::default()).unwrap();
+    let journal = journals.partition(7).await.unwrap();
+    let base = LogPoint {
+        position: LogPosition(3),
+        epoch: Epoch(4),
+    };
+    journal.save_meta(&metadata(4)).await.unwrap();
+    journal.reset(base).await.unwrap();
+    let original = journal
+        .with_replay_anchor(|anchor| anchor)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let next = metadata(5);
+    let (reset, save) = tokio::join!(
+        biased;
+        journal.reset(base),
+        journal.save_meta_with_replay_anchor(&original, &next),
+    );
+    reset.unwrap();
+    assert!(matches!(save, Err(LogError::ReplayAnchorChanged)));
+    assert_eq!(journal.load_meta().await.unwrap(), Some(metadata(4)));
+
+    let current = journal
+        .with_replay_anchor(|anchor| anchor)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    journal
+        .save_meta_with_replay_anchor(&current, &next)
+        .await
+        .unwrap();
+    assert_eq!(journal.load_meta().await.unwrap(), Some(next));
+}

@@ -376,7 +376,20 @@ impl LogDevice for PartitionJournal {
     }
 
     async fn save_meta(&self, metadata: &ReplicaMeta) -> Result<(), LogError> {
-        self.submit(Operation::SaveMeta(metadata.clone()), 44).await
+        self.submit(Operation::SaveMeta(metadata.clone(), None), 44)
+            .await
+    }
+
+    async fn save_meta_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        metadata: &ReplicaMeta,
+    ) -> Result<(), LogError> {
+        self.submit(
+            Operation::SaveMeta(metadata.clone(), Some(anchor.clone())),
+            44,
+        )
+        .await
     }
 
     fn load_meta(&self) -> impl Future<Output = Result<Option<ReplicaMeta>, LogError>> + Send {

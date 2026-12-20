@@ -11,6 +11,7 @@ use strata_substrate::{
 };
 
 use super::error::ReplError;
+pub(super) use super::replica::promise::ensure_promised_epoch;
 use super::replica::{ReclaimedCheckpoint, ReclaimedOwnerStartup};
 use super::replica_replay::{reconcile_replay_anchor, reconcile_tail};
 use super::rpc::{
@@ -177,34 +178,6 @@ pub(crate) async fn sync_meta_inner<L: LogDevice>(
         }
     }
     Ok(guard.promised_epoch())
-}
-
-pub(crate) async fn ensure_promised_epoch<L: LogDevice>(
-    log: &L,
-    guard: &mut ReplicaInner,
-    epoch: Epoch,
-) -> Result<Result<Epoch, Epoch>, ReplError> {
-    let current = sync_meta_inner(log, guard).await?;
-    if epoch < current {
-        return Ok(Err(current));
-    }
-    if epoch > current {
-        guard.resync = JournalResync::Metadata;
-        log.save_meta(&ReplicaMeta {
-            promised_epoch: epoch,
-            min_witness_point: guard.min_witness_point,
-        })
-        .await?;
-        let after = sync_meta_inner(log, guard).await?;
-        guard.resync = JournalResync::Clean;
-        if after > epoch {
-            return Ok(Err(after));
-        }
-        if after < epoch {
-            guard.promise.send_replace(epoch);
-        }
-    }
-    Ok(Ok(guard.promised_epoch()))
 }
 
 /// Computes the minimum witness tip that must be durably recorded before appending `to_append`,
