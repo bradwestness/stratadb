@@ -9,6 +9,7 @@ use crate::coord::{
 use super::*;
 
 mod races;
+mod staged;
 
 #[derive(Deserialize)]
 struct PreCutRevision {

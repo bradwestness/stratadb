@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restarting an interrupted sealed claim verifies the immutable retry-expiration fold required by its reclaimed journal even after `CURRENT` advances. Staged archive attachment and releasing a cut that removes the active barrier are mutually exclusive within an epoch.
 
 ### Added
+- Protected staged A5 owners can reclaim earlier epochs on cloud primary stores. The head pins the exact replay cut before local deletion and retains the current activation barrier.
 - Staged A5 owners using a filesystem primary store can opt in to reclaiming archived journal segments from earlier epochs. The worker keeps the current activation barrier in the local journal through reclamation and restart. Shared-only cutover requires a complete local journal.
 - Legacy degraded owners can opt in to shared journal reclamation on cloud primary stores. The owner pins the exact replay context in its partition head before local deletion and can reuse the pin after an interrupted attempt. Cloud pin publication and head refresh use a configurable deadline that allows time for their serial metadata requests.
 - Live legacy A5 owners can adopt the token of an exact durable journal cut pin, including after a retry observes an already published cut. Later watermark updates preserve the pin.

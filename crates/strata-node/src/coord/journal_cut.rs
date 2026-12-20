@@ -14,7 +14,44 @@ use super::head_store::{load_head_record, prepare_head_body};
 use super::liveness::require_current_boot;
 use super::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
 
-/// Pins immutable replay evidence under the exact token of a legacy RF-1 head.
+/// The local journal prefix that an A5 owner can authorize for reclamation.
+#[derive(Clone, Copy)]
+pub enum ArchivedJournalCutBoundary {
+    Legacy,
+    BeforeBarrier(LogPosition),
+}
+
+impl ArchivedJournalCutBoundary {
+    /// Tests whether the proposed cut retains any required activation barrier.
+    #[must_use]
+    pub fn permits(self, cut: LogPosition) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::BeforeBarrier(barrier) => cut < barrier,
+        }
+    }
+}
+
+impl PartitionHead {
+    /// Returns the archive mode's cut boundary. A pin also requires active owner authority.
+    #[must_use]
+    pub fn archived_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {
+        if !self.degraded || self.shared_a5_since_epoch.is_some() || self.sealed_recovery_required {
+            return None;
+        }
+        match self.a5_archive_mode() {
+            A5ArchiveMode::Legacy => Some(ArchivedJournalCutBoundary::Legacy),
+            A5ArchiveMode::Staged => self
+                .owner_history
+                .get(&self.epoch.0)
+                .and_then(|activation| activation.first_position)
+                .map(ArchivedJournalCutBoundary::BeforeBarrier),
+            A5ArchiveMode::Shared => None,
+        }
+    }
+}
+
+/// Pins immutable replay evidence under the exact token of an eligible A5 head.
 /// The pin preserves the partition's logical head revision and changes its physical token.
 /// The writer must verify the archive proof and journal attachment separately
 /// before reclaiming local records. Later head transitions preserve the reference.
@@ -120,7 +157,7 @@ async fn prepare_cut(
     store: &impl ObjectStore,
     reference: ArchivedJournalCutRef,
 ) -> Result<(PartitionHead, NonZeroU64), CoordError> {
-    let watermark = require_legacy_cut_head(head, reference)?;
+    let (boundary, watermark) = require_cut_head(head, reference)?;
     let scope = cut_scope(head)?;
     let cut = ArchivedJournalCut::load(store, &scope, reference)
         .await
@@ -137,6 +174,11 @@ async fn prepare_cut(
             "journal cut does not match the observed owner, preceding cut, or A5 watermark".into(),
         ));
     }
+    if !boundary.permits(replay.cut_point().position) {
+        return Err(CoordError::InvalidTransition(
+            "journal cut must retain the staged A5 activation barrier".into(),
+        ));
+    }
     cut.verify_previous(store, &scope, &replay)
         .await
         .map_err(CoordError::from)?;
@@ -145,22 +187,23 @@ async fn prepare_cut(
     Ok((next, boot))
 }
 
-fn require_legacy_cut_head(
+fn require_cut_head(
     head: &PartitionHead,
     reference: ArchivedJournalCutRef,
-) -> Result<LogPosition, CoordError> {
+) -> Result<(ArchivedJournalCutBoundary, LogPosition), CoordError> {
     head.require_active_state()?;
-    if head.a5_archive_mode() != A5ArchiveMode::Legacy
-        || head.shared_a5_since_epoch.is_some()
-        || reference.head_revision().get() != head.revision
-    {
+    if reference.head_revision().get() != head.revision {
         return Err(CoordError::InvalidTransition(
-            "journal cut must use the exact legacy A5 head".into(),
+            "journal cut must use the exact A5 head".into(),
         ));
     }
-    head.acknowledged_a5_position().ok_or_else(|| {
-        CoordError::InvalidTransition("journal cut requires an activated legacy A5 owner".into())
-    })
+    head.archived_journal_cut_boundary()
+        .zip(head.acknowledged_a5_position())
+        .ok_or_else(|| {
+            CoordError::InvalidTransition(
+                "journal cut requires an eligible activated A5 owner".into(),
+            )
+        })
 }
 
 pub(crate) fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {

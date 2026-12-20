@@ -12,7 +12,9 @@ use strata_substrate::{Env, LogError, LogPoint, LogPosition};
 use crate::env::ConfiguredLogDevice;
 use crate::grpc::ServerContext;
 
-use super::super::journal_reclaim::{ReclaimBoundary, ReclaimMode, supports_archived_trim};
+use super::super::journal_reclaim::{
+    ReclaimBoundary, ReclaimMode, reclaim_boundary, supports_archived_trim,
+};
 
 pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(2);
 
@@ -31,7 +33,7 @@ pub(super) async fn oldest_fold_boundary(
     let Some(ConfiguredLogDevice::Shared(log)) = ctx.env.log_device() else {
         return Ok(FoldBoundary::Unrestricted);
     };
-    let Some(boundary) = ReclaimBoundary::for_context(ctx, fold.head()) else {
+    let Some(boundary) = reclaim_boundary(ctx, fold.head()) else {
         return Ok(FoldBoundary::Unrestricted);
     };
     if !boundary.permits(folded_through) {
