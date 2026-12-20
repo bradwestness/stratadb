@@ -10,7 +10,7 @@ async fn legacy_activation_cannot_adopt_a_staged_winner_without_an_uploader() {
     bounded(env.store.head_cas_entered.notified()).await;
     // Open the winner on the durable barrier the losing attempt already appended.
     let (head, token) = load_head(&env.store, PARTITION).await.unwrap();
-    let (staged, worker) = with_uploader(&env, open_owner(&env, head, token).await);
+    let (staged, worker) = with_uploader(&env, open_owner(&env, head, token).await).await;
     let activate = start_activation(&env, staged);
     land_slot(&env, &mut events, 1).await;
     let (staged, result) = bounded(activate).await.unwrap();
@@ -47,7 +47,7 @@ async fn staged_activation_preserves_transient_authority_read_errors() {
         format!("partitions/{PARTITION}/fences/node-a-e{:020}-s{:020}", 1, 1),
     ] {
         let (env, mut events) = full_env(Behavior::Normal);
-        let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+        let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
         let fence = ObjectPath::parse(format!(
             "partitions/{PARTITION}/fences/node-a-e{:020}-s{:020}",
             1, 1,
@@ -87,7 +87,7 @@ async fn staged_activation_preserves_transient_authority_read_errors() {
     }
 }
 
-fn competing_owner(
+async fn competing_owner(
     env: &Arc<TestEnv>,
     owner: PartitionOwner,
 ) -> (PartitionOwner, PartitionOwner, JoinHandle<()>) {
@@ -101,8 +101,8 @@ fn competing_owner(
     )
     .unwrap();
     (
-        owner.with_staged_archive(Arc::clone(&queue)),
-        other.with_staged_archive(queue),
+        owner.with_staged_archive(Arc::clone(&queue)).await.unwrap(),
+        other.with_staged_archive(queue).await.unwrap(),
         worker,
     )
 }
@@ -111,7 +111,7 @@ fn competing_owner(
 async fn staged_reads_reject_a_stale_watermark() {
     for with_shrink in [false, true] {
         let (env, mut events) = full_env(Behavior::Normal);
-        let (owner, mut stale, worker) = competing_owner(&env, initial_owner(&env).await);
+        let (owner, mut stale, worker) = competing_owner(&env, initial_owner(&env).await).await;
         let activation = start_activation(&env, owner);
         land_slot(&env, &mut events, 1).await;
         let (owner, result) = bounded(activation).await.unwrap();
@@ -146,7 +146,7 @@ async fn staged_reads_reject_a_stale_watermark() {
 #[tokio::test]
 async fn restart_stays_unready_when_post_upload_check_observes_a_newer_watermark() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, restarting, worker) = competing_owner(&env, initial_owner(&env).await);
+    let (owner, restarting, worker) = competing_owner(&env, initial_owner(&env).await).await;
     let activation = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
     let (owner, result) = bounded(activation).await.unwrap();
@@ -185,7 +185,7 @@ async fn restart_stays_unready_when_post_upload_check_observes_a_newer_watermark
 #[tokio::test]
 async fn older_staged_retry_preserves_the_newer_a5_watermark() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, mut other, worker) = competing_owner(&env, initial_owner(&env).await);
+    let (owner, mut other, worker) = competing_owner(&env, initial_owner(&env).await).await;
     let activation = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
     let (owner, result) = bounded(activation).await.unwrap();
@@ -237,7 +237,7 @@ async fn older_staged_retry_preserves_the_newer_a5_watermark() {
 #[tokio::test]
 async fn losing_staged_activation_rehydrates_through_winning_watermark() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, mut other, worker) = competing_owner(&env, initial_owner(&env).await);
+    let (owner, mut other, worker) = competing_owner(&env, initial_owner(&env).await).await;
     env.store.hold_next_head_cas.store(true, Ordering::SeqCst);
     let losing = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
@@ -274,7 +274,9 @@ async fn losing_staged_activation_stays_unready_without_the_winning_journal() {
     let (queue, worker) = run_queue(handle, uploader, LogPoint::default());
     let owner = initial_owner(&env)
         .await
-        .with_staged_archive(Arc::clone(&queue));
+        .with_staged_archive(Arc::clone(&queue))
+        .await
+        .unwrap();
     env.store.hold_next_head_cas.store(true, Ordering::SeqCst);
     let losing = start_activation(&env, owner);
     land_slot(&env, &mut events, 1).await;
@@ -283,7 +285,9 @@ async fn losing_staged_activation_stays_unready_without_the_winning_journal() {
     let (head, token) = load_head(&env.store, PARTITION).await.unwrap();
     let mut winner = open_owner(&env, head, token)
         .await
-        .with_staged_archive(queue);
+        .with_staged_archive(queue)
+        .await
+        .unwrap();
     assert_eq!(
         bounded(winner.recover_and_activate(env.as_ref()))
             .await
@@ -319,7 +323,7 @@ async fn staged_activation_refreshes_retention_after_receipt_timeout() {
 
 async fn retention_change_during_activation(timeout: bool) {
     let (env, mut events) = full_env(Behavior::HoldFirstResponse);
-    let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+    let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
     let activation = start_activation(&env, owner);
     emit_flush(&env).await;
     assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
@@ -381,7 +385,7 @@ async fn recover_after_retention_change(
         1,
     )
     .unwrap();
-    let (owner, retry_worker) = with_uploader_from(env, owner, config, LogPoint::default());
+    let (owner, retry_worker) = with_uploader_from(env, owner, config, LogPoint::default()).await;
     bounded(worker).await.unwrap();
     let activation = start_activation(env, owner);
     emit_flush(env).await;

@@ -450,17 +450,17 @@ pub(crate) struct AttachedOwnerArchive {
 }
 
 impl AttachedOwnerArchive {
-    pub(crate) fn finish(
+    pub(crate) async fn finish(
         self,
         ctx: &ServerContext,
-        store: PartitionDocumentStore,
-    ) -> (PartitionDocumentStore, Option<ArchiveSource>) {
-        let store = match self.queue {
-            Some(queue) if ctx.shared_only_a5 => store.with_shared_a5_archive(queue),
-            Some(queue) => store.with_staged_archive(queue),
-            None => store,
-        };
-        (store, self.source)
+        store: &mut PartitionDocumentStore,
+    ) -> Result<Option<ArchiveSource>> {
+        match self.queue {
+            Some(queue) if ctx.shared_only_a5 => store.attach_shared_a5_archive(queue).await?,
+            Some(queue) => store.attach_staged_archive(queue).await?,
+            None => {}
+        }
+        Ok(self.source)
     }
 }
 

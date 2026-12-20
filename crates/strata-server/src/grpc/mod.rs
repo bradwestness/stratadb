@@ -286,11 +286,15 @@ impl ServerContext {
             if store.owner().head().tier_profile == TierProfile::Full {
                 store.verify_recovered_authority(self.env.as_ref()).await?;
             }
-            archive.attach(self, &store).await
+            archive
+                .attach(self, &store)
+                .await?
+                .finish(self, &mut store)
+                .await
         }
         .await;
-        let (store, source) = match attached {
-            Ok(attached) => attached.finish(self, store),
+        let source = match attached {
+            Ok(source) => source,
             Err(err) => return Err((err, Box::new(store.into_owner()))),
         };
         if self.require_degraded_archive {

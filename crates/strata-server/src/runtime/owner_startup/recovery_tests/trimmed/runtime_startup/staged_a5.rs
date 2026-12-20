@@ -228,7 +228,7 @@ async fn start_reclaimed_archive(
             .unwrap()
             .unwrap();
     let owner = PartitionOwner::new(OWNER, record.0, record.1, startup.replica).unwrap();
-    let owner = attach_bootstrap(&ctx, owner).unwrap();
+    let owner = attach_bootstrap(&ctx, owner).await.unwrap();
     let ctx = Arc::new(ctx);
     let worker = worker.spawn(&ctx);
     (ctx, owner, worker)

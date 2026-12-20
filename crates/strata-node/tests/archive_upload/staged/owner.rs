@@ -51,11 +51,14 @@ async fn open_owner(
     PartitionOwner::new(head.owner.clone(), head, token, Arc::new(replica)).unwrap()
 }
 
-fn with_uploader(env: &Arc<TestEnv>, owner: PartitionOwner) -> (PartitionOwner, JoinHandle<()>) {
-    with_uploader_from(env, owner, config(1), LogPoint::default())
+async fn with_uploader(
+    env: &Arc<TestEnv>,
+    owner: PartitionOwner,
+) -> (PartitionOwner, JoinHandle<()>) {
+    with_uploader_from(env, owner, config(1), LogPoint::default()).await
 }
 
-fn with_uploader_from(
+async fn with_uploader_from(
     env: &Arc<TestEnv>,
     owner: PartitionOwner,
     config: UploaderConfig,
@@ -63,7 +66,7 @@ fn with_uploader_from(
 ) -> (PartitionOwner, JoinHandle<()>) {
     let (handle, uploader) = SegmentUploader::new(Arc::clone(env), config).unwrap();
     let (queue, worker) = run_queue(handle, uploader, after);
-    (owner.with_staged_archive(queue), worker)
+    (owner.with_staged_archive(queue).await.unwrap(), worker)
 }
 
 fn run_queue(
@@ -141,7 +144,7 @@ async fn assert_legacy_copy_absent(env: &TestEnv, position: LogPosition) {
 #[tokio::test]
 async fn degraded_activation_and_commit_wait_for_shared_receipts_before_publishing() {
     let (env, mut events) = full_env(Behavior::HoldFirstResponse);
-    let (mut owner, worker) = with_uploader(&env, initial_owner(&env).await);
+    let (mut owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
     let activation_env = Arc::clone(&env);
     let activation = tokio::spawn(async move {
         let position = owner
@@ -226,7 +229,7 @@ async fn degraded_activation_and_commit_wait_for_shared_receipts_before_publishi
 #[tokio::test]
 async fn staged_owner_rehydrates_at_the_verified_archive_start() {
     let (env, mut events) = full_env(Behavior::Normal);
-    let (owner, worker) = with_uploader(&env, initial_owner(&env).await);
+    let (owner, worker) = with_uploader(&env, initial_owner(&env).await).await;
     let activation = start_activation(&env, owner);
     emit_flush(&env).await;
     assert_eq!(next_event(&mut events).await, Event::Create(slot(1)));
@@ -243,7 +246,7 @@ async fn staged_owner_rehydrates_at_the_verified_archive_start() {
         position,
     };
     let restarted = open_owner(&env, head, token.clone()).await;
-    let (mut restarted, fresh_worker) = with_uploader_from(&env, restarted, config(1), after);
+    let (mut restarted, fresh_worker) = with_uploader_from(&env, restarted, config(1), after).await;
     assert!(matches!(
         bounded(restarted.recover_and_activate(env.as_ref())).await,
         Err(ReplError::QuorumFailed { .. })
@@ -258,7 +261,7 @@ async fn staged_owner_rehydrates_at_the_verified_archive_start() {
         .unwrap();
     assert_eq!(uploader.subscribe_landed().borrow().sequence, 1);
     let (queue, worker) = run_queue(handle, uploader, after);
-    let mut restarted = restarted.with_staged_archive(queue);
+    let mut restarted = restarted.with_staged_archive(queue).await.unwrap();
     bounded(fresh_worker).await.unwrap();
     assert_eq!(
         bounded(restarted.recover_and_activate(env.as_ref()))
@@ -298,7 +301,7 @@ async fn staged_shrink_requires_the_winning_activation_to_publish_a5() {
         .append(None, &[prior_barrier])
         .await
         .unwrap();
-    let (mut owner, worker) = with_uploader(&env, open_owner(&env, head, token).await);
+    let (mut owner, worker) = with_uploader(&env, open_owner(&env, head, token).await).await;
     let shrink_env = Arc::clone(&env);
     let shrink = tokio::spawn(async move {
         let result = owner.shrink_to_degraded(shrink_env.as_ref()).await;
@@ -344,7 +347,7 @@ async fn staged_batches_reject_unencodable_records_before_append() {
     let (env, mut events) = full_env(Behavior::Normal);
     let mut owner = initial_owner(&env).await;
     let barrier = owner.recover_and_activate(env.as_ref()).await.unwrap();
-    let (mut owner, worker) = with_uploader(&env, owner);
+    let (mut owner, worker) = with_uploader(&env, owner).await;
 
     assert!(matches!(
         owner
@@ -395,7 +398,7 @@ async fn staged_timeout_leaves_a5_unpublished_and_retries_without_an_extra_appen
     let (env, mut events) = full_env(Behavior::HoldFirstResponse);
     let mut owner = initial_owner(&env).await;
     owner.recover_and_activate(env.as_ref()).await.unwrap();
-    let (mut owner, worker) = with_uploader(&env, owner);
+    let (mut owner, worker) = with_uploader(&env, owner).await;
     let write_env = Arc::clone(&env);
     let first = tokio::spawn(async move {
         let result = owner

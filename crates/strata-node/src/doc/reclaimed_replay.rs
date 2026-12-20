@@ -1,14 +1,14 @@
 //! Verifies document metadata that remains after a committed journal cut.
 
+mod format;
 mod sealed_prefix;
 mod startup;
 
 use std::num::NonZeroU64;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
 use strata_substrate::{
-    Env, Epoch, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase,
-    MAX_LOG_REPLAY_CONTEXT_BYTES, ObjectStore,
+    Env, LogDevice, LogEntry, LogPoint, LogPosition, LogReplayBase, MAX_LOG_REPLAY_CONTEXT_BYTES,
+    ObjectStore,
 };
 use thiserror::Error;
 
@@ -27,15 +27,18 @@ use super::{DocError, DocLogRecord};
 pub use sealed_prefix::SealedRecoveryCut;
 pub use startup::ReclaimedJournalStartup;
 
-const MAGIC: &[u8; 8] = b"STNJDOC1";
-const SEALED_MAGIC: &[u8; 8] = b"STNJDOC2";
-const HEADER_BYTES: usize = 76;
-const SEALED_DIGEST_BYTES: usize = 32;
+use format::{HEADER_BYTES, SEALED_DIGEST_BYTES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FoldCheckpoint {
     version: NonZeroU64,
     checksum: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpirationFold {
+    checkpoint: FoldCheckpoint,
+    suffix_digest: [u8; SEALED_DIGEST_BYTES],
 }
 
 /// Failure to reconstruct document metadata at a reclaimed log boundary.
@@ -52,7 +55,7 @@ pub enum ReclaimedReplayError {
     #[error("no authoritative commit evidence covers the retained expiration entry at {0:?}")]
     StartupCommitProof(LogPoint),
     #[error(
-        "archive-backed trim requires a retained published barrier through expiration at {0:?}"
+        "archive-backed trim requires a published activation barrier or serving fold through expiration at {0:?}"
     )]
     TrimExpirationBarrier(LogPoint),
     #[error("archive-backed trim requires a legacy degraded owner to preserve automatic shrink")]
@@ -73,6 +76,7 @@ pub struct DocumentReplayContext {
     pub(super) committed_hlc_us: i64,
     expiration_entry: LogPoint,
     checkpoint: FoldCheckpoint,
+    expiration_fold: Option<ExpirationFold>,
     sealed_prefix_digest: Option<[u8; SEALED_DIGEST_BYTES]>,
 }
 
@@ -158,72 +162,9 @@ impl DocumentReplayContext {
             committed_hlc_us,
             expiration_entry,
             checkpoint,
+            expiration_fold: None,
             sealed_prefix_digest: None,
         })
-    }
-
-    /// Encodes the context for atomic storage alongside its journal replay point.
-    #[must_use]
-    pub fn encode(&self) -> Bytes {
-        let partition = self.scope.partition_id().as_bytes();
-        let sealed = self.sealed_prefix_digest.is_some();
-        let mut bytes = BytesMut::with_capacity(context_header_bytes(sealed) + partition.len());
-        bytes.extend_from_slice(if sealed { SEALED_MAGIC } else { MAGIC });
-        bytes.put_u64_le(self.scope.generation().get());
-        put_point(&mut bytes, self.base);
-        bytes.put_u64_le(self.last_mutation_position.0);
-        bytes.put_i64_le(self.committed_hlc_us);
-        put_point(&mut bytes, self.expiration_entry);
-        bytes.put_u64_le(self.checkpoint.version.get());
-        bytes.put_u32_le(self.checkpoint.checksum);
-        if let Some(digest) = self.sealed_prefix_digest {
-            bytes.extend_from_slice(&digest);
-        }
-        bytes.extend_from_slice(partition);
-        bytes.freeze()
-    }
-
-    fn decode(mut bytes: &[u8]) -> Result<Self, ReclaimedReplayError> {
-        let sealed = match bytes.get(..MAGIC.len()) {
-            Some(magic) if magic == MAGIC => false,
-            Some(magic) if magic == SEALED_MAGIC => true,
-            _ => return Err(ReclaimedReplayError::Invalid("invalid encoding or version")),
-        };
-        if !(context_header_bytes(sealed) + 1..=MAX_LOG_REPLAY_CONTEXT_BYTES).contains(&bytes.len())
-        {
-            return Err(ReclaimedReplayError::Invalid("invalid context length"));
-        }
-        bytes.advance(MAGIC.len());
-        let generation = NonZeroU64::new(bytes.get_u64_le())
-            .ok_or(ReclaimedReplayError::Invalid("zero generation"))?;
-        let base = read_point(&mut bytes);
-        let last_mutation_position = LogPosition(bytes.get_u64_le());
-        let committed_hlc_us = bytes.get_i64_le();
-        let expiration_entry = read_point(&mut bytes);
-        let checkpoint = FoldCheckpoint {
-            version: NonZeroU64::new(bytes.get_u64_le())
-                .ok_or(ReclaimedReplayError::Invalid("zero checkpoint version"))?,
-            checksum: bytes.get_u32_le(),
-        };
-        let sealed_prefix_digest = sealed.then(|| {
-            let mut digest = [0; SEALED_DIGEST_BYTES];
-            bytes.copy_to_slice(&mut digest);
-            digest
-        });
-        let partition = std::str::from_utf8(bytes)
-            .map_err(|_| ReclaimedReplayError::Invalid("invalid partition ID"))?;
-        let scope = ManifestScope::new(generation, partition)
-            .map_err(|_| ReclaimedReplayError::Invalid("invalid partition ID"))?;
-        let mut context = Self::from_cut(
-            scope,
-            base,
-            last_mutation_position,
-            committed_hlc_us,
-            expiration_entry,
-            checkpoint,
-        )?;
-        context.sealed_prefix_digest = sealed_prefix_digest;
-        Ok(context)
     }
 
     pub(super) async fn verify<E: Env>(
@@ -259,8 +200,8 @@ impl DocumentReplayContext {
             .context
             .as_deref()
             .ok_or(ReclaimedReplayError::MissingContext(base.point))?;
-        let context = Self::decode(bytes)?;
-        if context.base != base.point || &context.scope != scope {
+        let context = Self::decode(bytes, scope)?;
+        if context.base != base.point {
             return Err(ReclaimedReplayError::Invalid(
                 "context does not match the recovered partition and cut",
             ));
@@ -364,22 +305,6 @@ impl DocumentReplayContext {
             return Err(ReclaimedReplayError::ExpiryProof(point).into());
         }
         Ok(())
-    }
-}
-
-const fn context_header_bytes(sealed: bool) -> usize {
-    HEADER_BYTES + if sealed { SEALED_DIGEST_BYTES } else { 0 }
-}
-
-fn put_point(bytes: &mut BytesMut, point: LogPoint) {
-    bytes.put_u64_le(point.position.0);
-    bytes.put_u64_le(point.epoch.0);
-}
-
-fn read_point(bytes: &mut &[u8]) -> LogPoint {
-    LogPoint {
-        position: LogPosition(bytes.get_u64_le()),
-        epoch: Epoch(bytes.get_u64_le()),
     }
 }
 

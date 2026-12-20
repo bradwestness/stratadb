@@ -27,6 +27,9 @@ use super::{DocumentReplayContext, ReclaimedReplayError};
 
 pub(super) mod owner;
 mod pending;
+mod witness;
+
+use witness::{startup_witness, verify_pinned_fold};
 
 enum StartupTarget<'a> {
     ReplicaOrOwner(Option<&'a str>),
@@ -61,8 +64,8 @@ impl ReclaimedJournalStartup {
     /// the live journal.
     #[must_use]
     pub fn sealed_recovery_anchor(&self) -> Option<SealedRecoveryAnchor> {
-        let context = self.anchor.base.context.as_deref()?;
-        DocumentReplayContext::decode(context)
+        let scope = startup_scope(&self.head).ok()?;
+        DocumentReplayContext::from_base(&self.anchor.base, &scope)
             .ok()?
             .sealed_recovery_anchor()
     }
@@ -162,7 +165,15 @@ impl ReclaimedJournalStartup {
             ),
         };
         let (witness, legacy_archive_verified) = match sealed_witness {
-            Some(witness) => (witness, false),
+            Some(witness) => {
+                let witness = if let Some(fold) = context.expiration_fold {
+                    let pinned = verify_pinned_fold(env, replica, &head, &context, fold).await?;
+                    std::cmp::max_by_key(witness, pinned, |entry| entry.position)
+                } else {
+                    witness
+                };
+                (witness, false)
+            }
             None => {
                 startup_witness(env, replica, &head, &token, &context, &expiration, node_id).await?
             }
@@ -214,35 +225,6 @@ impl ReclaimedJournalStartup {
             )
             .await?;
         Ok((self.head, self.token))
-    }
-}
-
-pub(super) async fn startup_witness<E: SharedPrimaryStore>(
-    env: &E,
-    replica: &ReplicaState,
-    head: &PartitionHead,
-    token: &VersionToken,
-    context: &DocumentReplayContext,
-    expiration: &LogEntry,
-    node_id: Option<&str>,
-) -> Result<(LogEntry, bool), DocError> {
-    let history = activation_witness(env, replica, head, context.expiration_entry).await;
-    if let Ok(Some(witness)) = history {
-        return Ok((witness, false));
-    }
-    // A covering fold can prove the commit independently of owner history.
-    match read_fold_witness(env, replica, head, token, context).await {
-        Ok(witness) => Ok((witness, false)),
-        Err(DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_)))
-            if owner::can_use_legacy_archive(head, node_id) =>
-        {
-            owner::verify_legacy_archive(env, head, context.base, Some(expiration)).await?;
-            Ok((expiration.clone(), true))
-        }
-        Err(error @ DocError::ReclaimedReplay(ReclaimedReplayError::StartupCommitProof(_))) => {
-            Err(history.err().unwrap_or(error))
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -332,45 +314,6 @@ async fn retained_barrier<'a>(
         }
     }
     None
-}
-
-async fn read_fold_witness<E: Env>(
-    env: &E,
-    replica: &ReplicaState,
-    head: &PartitionHead,
-    token: &VersionToken,
-    context: &DocumentReplayContext,
-) -> Result<LogEntry, DocError> {
-    let required = context.expiration_entry;
-    let absent = || ReclaimedReplayError::StartupCommitProof(required);
-    let manifests = ManifestStore::new(env, context.scope.clone())
-        .map_err(SstStoreError::from)?
-        .with_background_readback();
-    let snapshot = retry_startup_metadata(
-        env,
-        || read_startup_manifest(&manifests, head.epoch),
-        Some((head, token)),
-    )
-    .await?
-    .ok_or_else(absent)?;
-    let manifest = snapshot
-        .manifest
-        .filter(|manifest| {
-            manifest.is_content_bound() && manifest.applied_position >= required.position
-        })
-        .ok_or_else(absent)?;
-    context.verify_folded_coverage(manifest.prefix())?;
-    context.verify_checkpoint_order((&manifest).into())?;
-    let replay = manifest.folded_replay.ok_or_else(absent)?;
-    entry_at(
-        replica,
-        LogPoint {
-            position: manifest.applied_position,
-            epoch: replay.applied_epoch,
-        },
-    )
-    .await
-    .ok_or_else(|| absent().into())
 }
 
 async fn entry_at(replica: &ReplicaState, point: LogPoint) -> Option<LogEntry> {

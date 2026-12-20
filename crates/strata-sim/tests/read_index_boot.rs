@@ -208,7 +208,10 @@ async fn staged_shrink_rechecks_boot_before_publishing_activation() {
         NonZeroUsize::new(8).unwrap(),
     )
     .unwrap();
-    let mut owner = owner.with_staged_archive(Arc::new(Mutex::new(queue)));
+    let mut owner = owner
+        .with_staged_archive(Arc::new(Mutex::new(queue)))
+        .await
+        .unwrap();
     let mut upload = pin!(uploader.run_until(pending()));
     let mut receipt = pin!(async { while receipts.next().await.unwrap().is_some() {} });
     let policy = shrink_policy();
