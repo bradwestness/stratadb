@@ -155,9 +155,10 @@ async fn checkpoint_witness<E: SharedPrimaryStore>(
     let verified =
         async {
             if head.uses_shared_a5() {
-                let replay = inspect_startup_claim_checkpoint(log, replica, &snapshot, &cut, pin)
-                    .await
-                    .map_err(ReclaimedReplayError::StartupSealedCheckpoint)?;
+                let replay =
+                    inspect_startup_claim_checkpoint(log, replica, &snapshot, &cut, pin, true)
+                        .await
+                        .map_err(ReclaimedReplayError::StartupSealedCheckpoint)?;
                 if let Some(replay) = replay {
                     let witness = expiration_witness(env, replica, head, context).await?;
                     let floor = LogPoint {

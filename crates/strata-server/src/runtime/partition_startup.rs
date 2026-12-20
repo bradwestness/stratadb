@@ -6,14 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rand::RngCore;
-use strata_node::archive::CheckpointRetentionPolicy;
 use strata_node::coord::{
     CoordError, PartitionHead, create_head, load_head, load_head_for_readback,
 };
-use strata_node::doc::{
-    DocError, DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError,
-    SealedRecoveryCut,
-};
+use strata_node::doc::{DocError, DocumentReplayContext, ReclaimedReplayError, SealedRecoveryCut};
 use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
 use strata_node::sst::{SstStoreError, manifest::ManifestError};
 use strata_substrate::{Env, LogReplayAnchor, SharedPrimaryStore, StoreError, VersionToken};
@@ -23,20 +19,13 @@ use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::ServerEnv;
 use crate::protected_takeover::{ProtectedStreams, TakeoverPolicy};
 
+mod target;
 #[cfg(test)]
 mod tests;
+pub(crate) use target::ReclaimedStartupTarget;
 
 type HeadRecord = (PartitionHead, VersionToken);
 type ReclaimedPartition = (HeadRecord, LogReplayAnchor);
-
-pub(crate) enum ReclaimedStartupTarget<'a> {
-    LocalNode(&'a str),
-    Replica,
-    PendingSealedOwner(&'a str, &'a CheckpointRetentionPolicy),
-    ActiveSharedOwner(&'a str, &'a CheckpointRetentionPolicy),
-    SharedStandby(&'a str, &'a CheckpointRetentionPolicy),
-    SharedCutover(&'a str, &'a CheckpointRetentionPolicy),
-}
 
 const RECLAIMED_PROOF_ATTEMPTS: usize = 4;
 const RECLAIMED_STORAGE_RETRIES: usize = 3;
@@ -96,7 +85,17 @@ pub(super) async fn recover_reclaimed_partition<E: SharedPrimaryStore>(
     protected_streams: Option<&ProtectedStreams>,
 ) -> Result<ReclaimedPartition> {
     let promised = replica.promised_epoch().await;
+    let base = replica.replay_base().await;
     Box::pin(retry_reclaimed_proof(env, replica, |head| {
+        if head.owner == node_id && head.covered_staged_activation_barrier(base).is_some() {
+            return ReclaimedStartupTarget::for_covered_staged_barrier(
+                network,
+                protected_streams,
+                head,
+                node_id,
+            )
+            .map(Some);
+        }
         if let Some(streams) = protected_streams {
             verify_protected_restart(network, streams, head, node_id)?;
             if head.owner == node_id && head.sealed_recovery_required {
@@ -239,39 +238,11 @@ async fn install_reclaimed_proof<E: SharedPrimaryStore>(
     target: ReclaimedStartupTarget<'_>,
     record: HeadRecord,
 ) -> Result<ReclaimedPartition> {
-    let node_id = match target {
-        ReclaimedStartupTarget::LocalNode(node_id)
-        | ReclaimedStartupTarget::SharedCutover(node_id, _) => Some(node_id),
-        _ => None,
-    };
-    let proof = match target {
-        ReclaimedStartupTarget::PendingSealedOwner(node_id, retention) => {
-            ReclaimedJournalStartup::prepare_pending_sealed_owner_with_retention(
-                env, replica, node_id, record, retention,
-            )
-            .await?
-        }
-        ReclaimedStartupTarget::ActiveSharedOwner(node_id, retention) => {
-            ReclaimedJournalStartup::prepare_active_shared_owner_at_head(
-                env, replica, node_id, record, retention,
-            )
-            .await?
-        }
-        ReclaimedStartupTarget::SharedStandby(node_id, retention) => {
-            ReclaimedJournalStartup::prepare_shared_standby_with_retention(
-                env, replica, node_id, record, retention,
-            )
-            .await?
-        }
-        ReclaimedStartupTarget::SharedCutover(node_id, retention) => {
-            ReclaimedJournalStartup::prepare_shared_cutover_at_head(
-                env, replica, node_id, record, retention,
-            )
-            .await?
-        }
-        _ => ReclaimedJournalStartup::prepare_at_head(env, replica, node_id, record).await?,
-    }
-    .context("reclaimed journal changed during startup")?;
+    let node_id = target.ordinary_owner();
+    let proof = target
+        .prepare(env, replica, record)
+        .await?
+        .context("reclaimed journal changed during startup")?;
     let anchor = proof.replay_anchor().clone();
     let installed = if node_id == Some(proof.head().owner.as_str()) {
         proof.install_for_owner(env, replica).await?

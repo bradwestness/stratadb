@@ -1,22 +1,23 @@
-//! Reads a checkpoint transcript from historical catalog windows under a pinned head.
+//! Reads a checkpoint transcript from historical archives under a pinned head.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 
-use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore};
+use strata_substrate::{LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use super::replay::CheckpointReplay;
 use super::{
-    ArchiveIncarnation, ArchiveReader, CatalogDiscovery, CatalogDiscoveryStep,
-    CheckpointRetentionPolicy, NodeCatalog, RecoveryError, ReplayError, ReplayStep,
-    TakeoverSnapshot,
+    ArchiveIncarnation, ArchiveReadError, ArchiveReader, CatalogDiscovery, CatalogDiscoveryStep,
+    CheckpointRetentionPolicy, RecoveryError, ReplayError, ReplayStep, TakeoverSnapshot,
 };
-use crate::coord::{
-    CoordError, OwnerHistoryCursor, OwnerHistoryEntry, PartitionHead, RetentionClass,
-};
+use crate::coord::RetentionClass;
 
+mod history;
 mod plan;
+mod window;
+use history::{CheckpointUploader, checkpoint_uploaders};
 pub(crate) use plan::{CheckpointReadPlan, PlannedCheckpointReplay};
+use window::{PublishedWindow, record_catalog_windows, resume_window};
 
 pub(crate) fn starts_checkpoint_scan(previous: Option<LogPosition>, position: LogPosition) -> bool {
     previous.is_none_or(|previous| previous > position)
@@ -24,35 +25,52 @@ pub(crate) fn starts_checkpoint_scan(previous: Option<LogPosition>, position: Lo
 
 pub(crate) struct CheckpointRecovery<'a, S> {
     snapshot: &'a TakeoverSnapshot<'a, S>,
-    remaining: VecDeque<ArchiveIncarnation>,
+    remaining: VecDeque<CheckpointUploader>,
     active: Option<CheckpointStream<'a, S>>,
     stalled: VecDeque<CheckpointStream<'a, S>>,
     accepted: LogPoint,
-    deferred_error: Option<ReplayError>,
-    recording: Option<Vec<plan::CheckpointSlot>>,
+    catalog_error: Option<ReplayError>,
+    slot_error: Option<RecoveryError>,
+    catalog_gap: bool,
+    recording: Option<CheckpointReadPlan>,
     slot_open: bool,
+    physical_fallback: Option<&'a CheckpointRetentionPolicy>,
+    probes: Vec<PrefixProbe<'a, S>>,
+}
+
+struct PrefixProbe<'a, S> {
+    catalog_stream: CheckpointStream<'a, S>,
+    predecessor: LogPosition,
 }
 
 impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
     pub(crate) async fn open(snapshot: &'a TakeoverSnapshot<'a, S>) -> Result<Self, RecoveryError> {
         Ok(Self {
             snapshot,
-            remaining: checkpoint_incarnations(snapshot.store(), snapshot.head()).await?,
+            remaining: checkpoint_uploaders(snapshot.store(), snapshot.head()).await?,
             active: None,
             stalled: VecDeque::new(),
             accepted: LogPoint::default(),
-            deferred_error: None,
+            catalog_error: None,
+            slot_error: None,
+            catalog_gap: false,
             recording: None,
             slot_open: false,
+            physical_fallback: None,
+            probes: Vec::new(),
         })
     }
 
+    pub(crate) fn allow_physical_fallback(&mut self) {
+        self.physical_fallback = self.snapshot.checkpoint_retention;
+    }
+
     pub(crate) fn record_plan(&mut self) {
-        self.recording = Some(Vec::new());
+        self.recording = Some(CheckpointReadPlan::default());
     }
 
     pub(crate) fn take_plan(&mut self) -> Option<CheckpointReadPlan> {
-        self.recording.take().map(CheckpointReadPlan::new)
+        self.recording.take()
     }
 
     pub(crate) async fn next_entry(
@@ -61,29 +79,30 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
     ) -> Result<Option<LogEntry>, RecoveryError> {
         loop {
             if self.active.is_none() {
-                self.active = self.next_stream()?;
+                self.active = self.next_available_stream()?;
             }
             let Some(stream) = &mut self.active else {
                 return self
-                    .deferred_error
+                    .slot_error
                     .take()
-                    .map_or(Ok(None), |err| Err(err.into()));
+                    .or_else(|| self.catalog_error.take().map(Into::into))
+                    .map_or(Ok(None), Err);
             };
-            match stream
+            let step = stream
                 .next(
                     self.snapshot,
                     self.accepted,
-                    &mut self.deferred_error,
+                    &mut self.catalog_error,
                     remaining_slots.as_deref_mut(),
+                    self.physical_fallback.is_some(),
                 )
-                .await?
-            {
-                CheckpointStep::Entry(entry, class, sequence) => {
-                    if let Some(slots) = &mut self.recording {
-                        record_slot(
-                            slots,
+                .await;
+            match step {
+                Ok(CheckpointStep::Entry(entry, class, sequence)) => {
+                    if let Some(plan) = &mut self.recording {
+                        plan.record(
                             self.slot_open,
-                            stream,
+                            &stream.incarnation,
                             class,
                             sequence,
                             entry.position,
@@ -96,125 +115,213 @@ impl<'a, S: ObjectStore> CheckpointRecovery<'a, S> {
                     };
                     return Ok(Some(entry));
                 }
-                CheckpointStep::Complete => self.park_stream(),
-                CheckpointStep::SlotEnd(class, sequence) => {
-                    if !self.slot_open
-                        && let Some(slots) = &mut self.recording
-                    {
-                        record_slot(
-                            slots,
-                            false,
-                            stream,
-                            class,
-                            sequence,
-                            self.accepted.position,
-                        );
-                    }
-                    self.slot_open = false;
+                Ok(CheckpointStep::Complete) => {
+                    self.park_stream();
+                    self.probe_prefix(None)?;
                 }
-                CheckpointStep::Continue => {}
+                Ok(CheckpointStep::SlotEnd(blocked)) => self.probe_prefix(blocked)?,
+                Ok(CheckpointStep::Gap) => {
+                    self.catalog_gap |= !stream.physical;
+                    self.probe_prefix(None)?;
+                }
+                Ok(CheckpointStep::Continue) => {}
+                Err(error) => {
+                    self.handle_stream_error(error)?;
+                    self.probe_prefix(None)?;
+                }
             }
             tokio::task::yield_now().await;
         }
     }
 
+    fn next_available_stream(&mut self) -> Result<Option<CheckpointStream<'a, S>>, RecoveryError> {
+        if !self.probes.is_empty() {
+            if let Some(index) = self.ready_probe() {
+                let mut stream = self.probes.remove(index).catalog_stream;
+                stream.open_window(self.snapshot, self.accepted, true)?;
+                return Ok(Some(stream));
+            }
+            if let Some(stream) = self.next_prefix_stream()? {
+                return Ok(Some(stream));
+            }
+            return Ok(self.probes.pop().map(|probe| probe.catalog_stream));
+        }
+        Ok(self.next_stream()?.or_else(|| self.next_physical_stream()))
+    }
+
+    fn next_prefix_stream(&mut self) -> Result<Option<CheckpointStream<'a, S>>, RecoveryError> {
+        // After a slot failure or catalog gap, a queued uploader may hold the
+        // only surviving prefix. Keep the blocked catalog cursor parked.
+        if (self.catalog_gap || self.slot_error.is_some())
+            && let Some(stream) = self.next_stream()?
+        {
+            return Ok(Some(stream));
+        }
+        Ok(self.next_physical_stream())
+    }
+
     fn next_stream(&mut self) -> Result<Option<CheckpointStream<'a, S>>, RecoveryError> {
         if let Some(index) = self.stalled.iter().position(|stream| {
-            stream
-                .windows
-                .values()
-                .any(|window| window.is_ready(self.accepted.position))
+            !stream.physical
+                && (stream.discovery.is_some() || stream.is_ready(self.accepted.position))
         }) {
             return Ok(self.stalled.remove(index));
         }
         self.remaining
             .pop_front()
-            .map(|incarnation| CheckpointStream::new(self.snapshot.head().generation, incarnation))
+            .map(|uploader| CheckpointStream::new(self.snapshot.head().generation, uploader))
             .transpose()
     }
 
+    fn next_physical_stream(&mut self) -> Option<CheckpointStream<'a, S>> {
+        let retention = self.physical_fallback?;
+        let after = self.accepted.position;
+        let index = self.stalled.iter_mut().position(|stream| {
+            if after >= stream.through || stream.discovery.is_some() {
+                return false;
+            }
+            if !stream.physical {
+                stream.extend_to_physical_end(retention);
+            }
+            stream.is_ready(after)
+        })?;
+        self.stalled.remove(index)
+    }
+
+    fn ready_probe(&self) -> Option<usize> {
+        self.probes
+            .iter()
+            .position(|probe| self.accepted.position >= probe.predecessor)
+    }
+
+    fn resume_ready_bookmark(&mut self) -> bool {
+        // Try ready bookmarks before another forward slot spends the budget.
+        let after = self.accepted.position;
+        if let Some(stream) = self
+            .active
+            .as_mut()
+            .filter(|stream| stream.bookmark_ready(after))
+        {
+            stream.reading = None;
+            return true;
+        }
+        let Some(index) = self
+            .stalled
+            .iter()
+            .position(|stream| stream.bookmark_ready(after))
+        else {
+            return false;
+        };
+        let stream = self.stalled.remove(index);
+        self.park_stream();
+        self.active = stream;
+        true
+    }
+
+    fn probe_prefix(&mut self, blocked: Option<LogPosition>) -> Result<(), RecoveryError> {
+        self.slot_open = false;
+        if self.ready_probe().is_some() {
+            self.park_stream();
+            return Ok(());
+        }
+        if self.physical_fallback.is_some() && self.resume_ready_bookmark() {
+            return Ok(());
+        }
+        let Some(predecessor) = blocked.map(|position| LogPosition(position.0 - 1)) else {
+            return Ok(());
+        };
+        if self.physical_fallback.is_some()
+            && predecessor > self.accepted.position
+            && self.active.as_ref().is_some_and(|stream| !stream.physical)
+            && let Some(stream) = self.next_prefix_stream()?
+            && let Some(mut catalog_stream) = self.active.replace(stream)
+        {
+            // Resume at the bookmark once its predecessor is available, or
+            // continue the catalog scan if every prefix probe stalls.
+            catalog_stream.reading = None;
+            self.probes.push(PrefixProbe {
+                catalog_stream,
+                predecessor,
+            });
+        }
+        Ok(())
+    }
+
+    fn handle_stream_error(&mut self, error: RecoveryError) -> Result<(), RecoveryError> {
+        if self.physical_fallback.is_none() || !is_slot_read_error(&error) {
+            return Err(error);
+        }
+        let Some(stream) = &mut self.active else {
+            return Err(error);
+        };
+        let Some((class, replay)) = stream.reading.take() else {
+            return Err(error);
+        };
+        // Stop at the failed slot. Earlier bookmarks may still become usable
+        // when another protected copy supplies their predecessors.
+        if let Some(window) = stream.windows.get_mut(&class) {
+            window.stop_at(replay.current_slot(), None, None);
+        }
+        if self
+            .slot_error
+            .as_ref()
+            .is_none_or(|previous| !is_slot_outage(previous) && is_slot_outage(&error))
+        {
+            self.slot_error = Some(error);
+        }
+        Ok(())
+    }
+
     fn park_stream(&mut self) {
+        self.slot_open = false;
         if let Some(mut stream) = self.active.take() {
-            // Discovery is exhausted. Keep only windows a later prefix could unblock.
-            stream.windows.retain(|_, window| window.has_unread_slots());
-            if !stream.windows.is_empty() {
+            stream.reading = None;
+            let can_extend = self.physical_fallback.is_some()
+                && !stream.physical
+                && self.accepted.position < stream.through;
+            if can_extend
+                || stream.discovery.is_some()
+                || stream
+                    .windows
+                    .values()
+                    .any(PublishedWindow::has_unread_slots)
+            {
                 self.stalled.push_back(stream);
             }
         }
     }
 }
 
-fn record_slot<S>(
-    slots: &mut Vec<plan::CheckpointSlot>,
-    slot_open: bool,
-    stream: &CheckpointStream<'_, S>,
-    class: RetentionClass,
-    sequence: NonZeroU64,
-    through: LogPosition,
-) {
-    if slot_open && let Some(slot) = slots.last_mut() {
-        slot.through = through;
-    } else {
-        slots.push(plan::CheckpointSlot {
-            incarnation: stream.incarnation.clone(),
-            class,
-            sequence,
-            through,
-        });
-    }
-}
-
-async fn checkpoint_incarnations(
-    store: &impl ObjectStore,
-    head: &PartitionHead,
-) -> Result<VecDeque<ArchiveIncarnation>, CoordError> {
-    let mut history = OwnerHistoryCursor::new(head)?;
-    let mut ordered = VecDeque::new();
-    prepend_activations(&mut ordered, head.owner_history.values().rev());
-    // The origin can precede the restart horizon. Read one immutable page at a time.
-    while let Some(entries) = history.read_through(store, head, Epoch(1)).await? {
-        prepend_activations(&mut ordered, entries.iter().rev());
-        tokio::task::yield_now().await;
-    }
-    // A physical uploader has one catalog listing across all its activations.
-    let mut seen = BTreeSet::new();
-    ordered.retain(|incarnation| seen.insert(incarnation.clone()));
-    Ok(ordered)
-}
-
-fn prepend_activations<'a>(
-    ordered: &mut VecDeque<ArchiveIncarnation>,
-    entries: impl Iterator<Item = &'a OwnerHistoryEntry>,
-) {
-    for entry in entries.filter(|entry| entry.first_position.is_some() && entry.node_epoch != 0) {
-        ordered.push_front(ArchiveIncarnation {
-            node_id: entry.node_id.clone(),
-            node_epoch: entry.node_epoch,
-        });
-    }
-}
-
 enum CheckpointStep {
     Entry(LogEntry, RetentionClass, NonZeroU64),
-    SlotEnd(RetentionClass, NonZeroU64),
+    SlotEnd(Option<LogPosition>),
+    Gap,
     Continue,
     Complete,
 }
 
 struct CheckpointStream<'a, S> {
     incarnation: ArchiveIncarnation,
-    discovery: CatalogDiscovery,
+    through: LogPosition,
+    physical: bool,
+    discovery: Option<CatalogDiscovery>,
     windows: BTreeMap<RetentionClass, PublishedWindow>,
     reading: Option<(RetentionClass, CheckpointReplay<'a, S>)>,
 }
 
 impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
-    fn new(generation: u64, incarnation: ArchiveIncarnation) -> Result<Self, RecoveryError> {
+    fn new(generation: u64, uploader: CheckpointUploader) -> Result<Self, RecoveryError> {
+        let CheckpointUploader {
+            incarnation,
+            through,
+        } = uploader;
         let discovery =
             CatalogDiscovery::new(generation, &incarnation.node_id, incarnation.node_epoch)?;
         Ok(Self {
             incarnation,
-            discovery,
+            through,
+            physical: false,
+            discovery: Some(discovery),
             windows: BTreeMap::new(),
             reading: None,
         })
@@ -224,9 +331,14 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
         &mut self,
         snapshot: &TakeoverSnapshot<'a, S>,
         accepted: LogPoint,
-        deferred_error: &mut Option<ReplayError>,
+        catalog_error: &mut Option<ReplayError>,
         remaining_slots: Option<&mut u64>,
+        protected_recovery: bool,
     ) -> Result<CheckpointStep, RecoveryError> {
+        if self.physical && accepted.position >= self.through {
+            self.windows.clear();
+            return Ok(CheckpointStep::Complete);
+        }
         if self.reading.is_some() {
             return self
                 .read_window(
@@ -237,37 +349,60 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
                 .await
                 .map_err(Into::into);
         }
-        if self.open_window(snapshot, accepted)? {
+        if self.open_window(snapshot, accepted, protected_recovery)? {
             return Ok(CheckpointStep::Continue);
         }
-        match self.discovery.next(snapshot.store()).await? {
+        let Some(discovery) = &mut self.discovery else {
+            return Ok(CheckpointStep::Complete);
+        };
+        match discovery.next(snapshot.store()).await? {
             CatalogDiscoveryStep::Catalog(catalog) => {
-                self.record_windows(&catalog, snapshot);
+                record_catalog_windows(
+                    &mut self.windows,
+                    &catalog,
+                    &snapshot.head().partition_id,
+                    snapshot.checkpoint_retention,
+                    !protected_recovery,
+                );
             }
-            CatalogDiscoveryStep::Complete => return Ok(CheckpointStep::Complete),
+            CatalogDiscoveryStep::Complete => {
+                self.discovery = None;
+                return Ok(CheckpointStep::Complete);
+            }
             CatalogDiscoveryStep::Invalid { path, error } => {
-                deferred_error.get_or_insert(ReplayError::InvalidCatalog { path, error });
+                catalog_error.get_or_insert(ReplayError::InvalidCatalog { path, error });
             }
             CatalogDiscoveryStep::Continue | CatalogDiscoveryStep::Missing(_) => {}
         }
         Ok(CheckpointStep::Continue)
     }
 
+    fn is_ready(&self, after: LogPosition) -> bool {
+        (!self.physical || after < self.through)
+            && self.windows.values().any(|window| window.is_ready(after))
+    }
+
+    fn bookmark_ready(&self, after: LogPosition) -> bool {
+        (!self.physical || after < self.through)
+            && self
+                .windows
+                .values()
+                .any(|window| window.bookmark_ready(after))
+    }
+
     fn open_window(
         &mut self,
         snapshot: &TakeoverSnapshot<'a, S>,
         accepted: LogPoint,
+        resume_bookmark: bool,
     ) -> Result<bool, ReplayError> {
         let head = snapshot.head();
-        let next = self
-            .windows
-            .iter_mut()
-            .filter(|(_, window)| window.is_ready(accepted.position))
-            .min_by_key(|(class, window)| (window.first, **class != head.retention_class));
-        let Some((&class, window)) = next else {
-            return Ok(false);
-        };
-        let Some((start, limit)) = window.resume(accepted.position) else {
+        let Some((class, start, limit)) = resume_window(
+            &mut self.windows,
+            accepted.position,
+            head.retention_class,
+            resume_bookmark,
+        ) else {
             return Ok(false);
         };
         let archive = ArchiveReader::open_pinned(
@@ -296,7 +431,7 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
             return Ok(CheckpointStep::Continue);
         };
         let class = *class;
-        let sequence = match replay
+        match replay
             .next(remaining_slots, |epoch| {
                 retention.is_none_or(|policy| policy.allows(epoch, class))
             })
@@ -306,131 +441,60 @@ impl<'a, S: ObjectStore> CheckpointStream<'a, S> {
                 return Ok(CheckpointStep::Entry(
                     entry,
                     class,
-                    slot_number(replay.slot_sequence())?,
+                    NonZeroU64::new(replay.slot_sequence()).ok_or(ReplayError::Anchor)?,
                 ));
             }
             ReplayStep::HistoryPending { .. } => return Ok(CheckpointStep::Continue),
             ReplayStep::SegmentEnd { sequence } => {
-                window.finish_slot(sequence, replay.take_blocked());
+                let blocked = replay.take_blocked();
+                window.finish_slot(sequence, blocked);
                 if !window.bookmark_ready(accepted) {
-                    return Ok(CheckpointStep::SlotEnd(class, slot_number(sequence)?));
+                    return Ok(CheckpointStep::SlotEnd(blocked));
                 }
-                sequence
             }
             ReplayStep::Gap { sequence } => {
                 window.stop_at(sequence, NonZeroU64::new(sequence), Some(accepted));
-                sequence
+                self.reading = None;
+                return Ok(CheckpointStep::Gap);
             }
             ReplayStep::Fenced(fence) => {
                 window.stop_at(fence.sequence, None, None);
-                fence.sequence
             }
             ReplayStep::CatalogEnd => {
                 self.reading = None;
                 return Ok(CheckpointStep::Continue);
             }
-        };
+        }
         self.reading = None;
-        Ok(CheckpointStep::SlotEnd(class, slot_number(sequence)?))
+        Ok(CheckpointStep::SlotEnd(None))
     }
 
-    fn record_windows(&mut self, catalog: &NodeCatalog, snapshot: &TakeoverSnapshot<'_, S>) {
-        for segment in catalog.segments.iter().filter(|segment| {
-            snapshot
-                .checkpoint_retention
-                .is_none_or(|policy| policy.protects(segment.retention_class))
-        }) {
-            for span in &segment.partitions {
-                if span.partition_id == snapshot.head().partition_id {
-                    self.windows
-                        .entry(segment.retention_class)
-                        .and_modify(|window| {
-                            window.extend(span.first_pos, segment.seq);
-                        })
-                        .or_insert(PublishedWindow {
-                            first: span.first_pos,
-                            limit: segment.seq,
-                            next_slot: Some(NonZeroU64::MIN),
-                            gap_at: None,
-                            bookmarks: BTreeSet::new(),
-                        });
-                }
-            }
+    fn extend_to_physical_end(&mut self, retention: &CheckpointRetentionPolicy) {
+        self.physical = true;
+        // Keep the verified cursor, including known gaps and fences. Unindexed
+        // classes start at slot one. All new reads still spend the caller's budget.
+        for class in retention.protected_classes() {
+            self.windows
+                .entry(class)
+                .and_modify(PublishedWindow::extend_to_physical_end)
+                .or_insert_with(|| PublishedWindow::new(LogPosition(1), u64::MAX));
         }
     }
 }
 
-fn slot_number(sequence: u64) -> Result<NonZeroU64, ReplayError> {
-    NonZeroU64::new(sequence).ok_or(ReplayError::Anchor)
+fn is_slot_read_error(error: &RecoveryError) -> bool {
+    matches!(
+        error,
+        RecoveryError::Replay(
+            ReplayError::Archive(ArchiveReadError::Format(_) | ArchiveReadError::Store(_))
+                | ReplayError::Frame(_)
+                | ReplayError::JournalChain(_)
+                | ReplayError::Position { .. }
+                | ReplayError::UnsupportedVersion(_)
+        )
+    )
 }
 
-struct PublishedWindow {
-    first: LogPosition,
-    // Recovered copies can appear out of journal order. A cataloged slot
-    // extends the physical scan even when its entries were already hashed.
-    limit: u64,
-    next_slot: Option<NonZeroU64>,
-    gap_at: Option<LogPosition>,
-    // Order blocked slots by their earliest unhashed position. Retain only
-    // bookmarks across windows, so a stalled stream holds no segment bytes.
-    bookmarks: BTreeSet<(LogPosition, NonZeroU64)>,
-}
-
-impl PublishedWindow {
-    fn is_ready(&self, after: LogPosition) -> bool {
-        self.bookmark_ready(after)
-            || (self.gap_at != Some(after) && self.published_slot().is_some())
-    }
-
-    fn has_unread_slots(&self) -> bool {
-        !self.bookmarks.is_empty() || self.published_slot().is_some()
-    }
-
-    fn bookmark_ready(&self, after: LogPosition) -> bool {
-        self.bookmarks
-            .first()
-            .is_some_and(|(position, _)| position.0 <= after.0.saturating_add(1))
-    }
-
-    fn published_slot(&self) -> Option<NonZeroU64> {
-        self.next_slot.filter(|slot| slot.get() <= self.limit)
-    }
-
-    fn resume(&mut self, after: LogPosition) -> Option<(NonZeroU64, u64)> {
-        if self.bookmark_ready(after)
-            && let Some((_, slot)) = self.bookmarks.pop_first()
-        {
-            return Some((slot, slot.get()));
-        }
-        self.published_slot().map(|slot| (slot, self.limit))
-    }
-
-    fn finish_slot(&mut self, sequence: u64, blocked: Option<LogPosition>) {
-        if self.next_slot.is_some_and(|slot| slot.get() == sequence) {
-            self.next_slot = sequence.checked_add(1).and_then(NonZeroU64::new);
-            self.gap_at = None;
-        }
-        if let Some((position, slot)) = blocked.zip(NonZeroU64::new(sequence)) {
-            self.bookmarks.insert((position, slot));
-        }
-    }
-
-    fn stop_at(
-        &mut self,
-        sequence: u64,
-        next_slot: Option<NonZeroU64>,
-        gap_at: Option<LogPosition>,
-    ) {
-        self.next_slot = next_slot;
-        self.gap_at = gap_at;
-        self.bookmarks.retain(|(_, slot)| slot.get() < sequence);
-    }
-
-    fn extend(&mut self, first: LogPosition, limit: u64) {
-        self.first = self.first.min(first);
-        if limit > self.limit {
-            self.limit = limit;
-            self.gap_at = None;
-        }
-    }
+fn is_slot_outage(error: &RecoveryError) -> bool {
+    matches!(error, RecoveryError::Replay(ReplayError::Archive(error)) if error.is_store_outage())
 }

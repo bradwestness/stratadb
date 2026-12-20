@@ -36,6 +36,16 @@ impl<'a, S: ObjectStore> CheckpointReplay<'a, S> {
         self.replay.slot_sequence()
     }
 
+    /// The slot currently being opened or replayed, including a failed read.
+    pub(in crate::archive) const fn current_slot(&self) -> u64 {
+        let sequence = self.slot_sequence();
+        if self.replay.pending.is_some() {
+            sequence
+        } else {
+            sequence.saturating_add(1)
+        }
+    }
+
     pub(in crate::archive) fn take_blocked(&mut self) -> Option<LogPosition> {
         self.blocked.take()
     }

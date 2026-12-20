@@ -24,11 +24,33 @@ pub(crate) async fn verify_startup_claim_checkpoint(
     cut: &SealedRecoveryAnchor,
     pin: &SealedRecoveryAnchor,
 ) -> Result<(), FencedRestoreError> {
-    if inspect_startup_claim_checkpoint(log, local, snapshot, cut, pin)
+    if inspect_startup_claim_checkpoint(log, local, snapshot, cut, pin, false)
         .await?
         .is_some()
     {
         return Err(FencedRestoreError::Anchor(pin.point));
+    }
+    Ok(())
+}
+
+/// Verifies the exact reclaimed checkpoint for protected startup or shared cutover.
+/// Also checks the published activation record when startup has reclaimed it.
+pub(crate) async fn verify_startup_protected_cut(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: &SealedRecoveryAnchor,
+    barrier: Option<LogPoint>,
+) -> Result<(), FencedRestoreError> {
+    if barrier.is_some_and(|point| point.position.0 == 0 || point.position > cut.point.position)
+        || !matches_history(local, snapshot, cut.point, cut.point.position).await?
+    {
+        return Err(FencedRestoreError::Anchor(barrier.unwrap_or(cut.point)));
+    }
+    let mut remaining_slots = super::MAX_PLANNED_RESTORE_SLOTS;
+    let prefix = archived::scan_startup_cut(snapshot, cut, barrier, &mut remaining_slots).await?;
+    if archived::extend_retained(log, local, cut.point, &[], prefix).await? != Some(cut.digest) {
+        return Err(FencedRestoreError::Anchor(cut.point));
     }
     Ok(())
 }
@@ -40,18 +62,32 @@ pub(crate) async fn inspect_startup_claim_checkpoint(
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     cut: &SealedRecoveryAnchor,
     pin: &SealedRecoveryAnchor,
+    physical_fallback: bool,
 ) -> Result<Option<StartupCheckpointReplay>, FencedRestoreError> {
     let mut remaining_slots = super::MAX_PLANNED_RESTORE_SLOTS;
     if pin.point.position < cut.point.position {
         if !matches_history(local, snapshot, cut.point, cut.point.position).await? {
             return Err(FencedRestoreError::Anchor(cut.point));
         }
-        archived::scan_through_cut(snapshot, cut, Some(pin), Some(&mut remaining_slots)).await?;
+        archived::scan_startup_claim_cut(
+            snapshot,
+            cut,
+            Some(pin),
+            &mut remaining_slots,
+            physical_fallback,
+        )
+        .await?;
         return Ok(None);
     }
     let matches = matches_history(local, snapshot, pin.point, cut.point.position).await?;
-    let prefix =
-        archived::scan_through_cut(snapshot, cut, None, Some(&mut remaining_slots)).await?;
+    let prefix = archived::scan_startup_claim_cut(
+        snapshot,
+        cut,
+        None,
+        &mut remaining_slots,
+        physical_fallback,
+    )
+    .await?;
     if matches
         && archived::extend_retained(log, local, pin.point, &[], prefix.clone()).await?
             == Some(pin.digest)

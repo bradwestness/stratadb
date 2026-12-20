@@ -19,7 +19,7 @@ use crate::object_io::ArchiveReadback;
 
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_authority;
-use super::recovery_anchor::verify_startup_claim_checkpoint;
+use super::recovery_anchor::verify_startup_protected_cut;
 use super::replica_replay::with_cutover_anchor;
 use super::{PartitionOwner, ReplError, staged_authority};
 
@@ -244,7 +244,7 @@ impl PartitionOwner {
             TakeoverSnapshot::from_claim(&readback, self.head.clone(), self.head_token.clone())
                 .with_checkpoint_retention(Some(policy));
         if let Err(err) =
-            verify_startup_claim_checkpoint(log, &self.local_replica, &snapshot, &cut, &cut).await
+            verify_startup_protected_cut(log, &self.local_replica, &snapshot, &cut, None).await
         {
             self.check_local_not_fenced(log).await?;
             let (head, token) = load_head_for_readback(&readback, &self.head.partition_id).await?;

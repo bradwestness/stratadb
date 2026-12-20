@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use strata_substrate::{Epoch, LogPosition, ObjectStore, PutMode, StoreError, VersionToken};
+use strata_substrate::{
+    Epoch, LogPoint, LogPosition, ObjectStore, PutMode, StoreError, VersionToken,
+};
 
 use crate::doc::{ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef};
 use crate::sst::manifest::ManifestScope;
@@ -33,6 +35,23 @@ impl ArchivedJournalCutBoundary {
 }
 
 impl PartitionHead {
+    /// Identifies an active staged A5 barrier removed by a journal replay base.
+    #[must_use]
+    pub fn covered_staged_activation_barrier(&self, base: LogPoint) -> Option<LogPoint> {
+        if !self.activated || !self.degraded || self.a5_archive_mode() != A5ArchiveMode::Staged {
+            return None;
+        }
+        let position = self
+            .owner_history
+            .get(&self.epoch.0)?
+            .first_position
+            .filter(|position| *position <= base.position)?;
+        Some(LogPoint {
+            position,
+            epoch: self.epoch,
+        })
+    }
+
     /// Returns the boundary for local reclamation with owner authority held through publication.
     #[must_use]
     pub fn local_journal_cut_boundary(&self) -> Option<ArchivedJournalCutBoundary> {

@@ -25,9 +25,11 @@ use crate::sst::{
 
 use super::{DocumentReplayContext, ReclaimedReplayError};
 
+mod archived;
 pub(super) mod owner;
 mod pending;
 mod shared;
+mod staged;
 mod witness;
 
 pub(super) use witness::verify_pinned_fold;
@@ -63,6 +65,7 @@ pub struct ReclaimedJournalStartup {
     expiration: LogEntry,
     witness: LogEntry,
     legacy_archive_verified: bool,
+    verified_staged_barrier: Option<LogPoint>,
     max_promise: Epoch,
 }
 
@@ -203,8 +206,16 @@ impl ReclaimedJournalStartup {
                 )
             }
             StartupTarget::SharedA5Standby(successor, retention) => {
-                shared::verify_archived_cut(env, replica, &head, &token, &context, retention)
-                    .await?;
+                archived::verify_archived_cut(
+                    env,
+                    replica,
+                    &head,
+                    &token,
+                    &context,
+                    retention,
+                    archived::ArchivedCutEvidence::Standby,
+                )
+                .await?;
                 // The standby may lack the current owner's barrier. Its local floor
                 // still needs independent evidence before the successor promise is admitted.
                 (
@@ -221,6 +232,7 @@ impl ReclaimedJournalStartup {
             expiration,
             witness,
             legacy_archive_verified,
+            verified_staged_barrier: None,
             max_promise,
         })
     }

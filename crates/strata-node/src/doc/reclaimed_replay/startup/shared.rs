@@ -2,15 +2,15 @@
 
 use strata_substrate::{LogEntry, LogPoint, SharedPrimaryStore, VersionToken};
 
-use crate::archive::{CheckpointRetentionPolicy, TakeoverSnapshot};
+use crate::archive::CheckpointRetentionPolicy;
 use crate::coord::PartitionHead;
 use crate::doc::DocError;
-use crate::object_io::ArchiveReadback;
-use crate::repl::{LogRecord, ReplError, ReplicaState, verify_startup_claim_checkpoint};
+use crate::repl::{LogRecord, ReplicaState};
 
+use super::archived::{ArchivedCutEvidence, verify_archived_cut};
 use super::{
-    DocumentReplayContext, METADATA_READ_TIMEOUT, ReclaimedJournalStartup, ReclaimedReplayError,
-    StartupTarget, entry_at, protected_successor_promise, verify_head,
+    DocumentReplayContext, ReclaimedJournalStartup, ReclaimedReplayError, StartupTarget, entry_at,
+    protected_successor_promise,
 };
 
 impl ReclaimedJournalStartup {
@@ -35,12 +35,16 @@ impl ReclaimedJournalStartup {
             )
             .into());
         }
-        let Some(proof) = Self::prepare_at_head(env, replica, Some(node_id), record).await? else {
+        let Some(mut proof) = Self::prepare_at_head(env, replica, Some(node_id), record).await?
+        else {
             return Ok(None);
         };
         let scope = super::startup_scope(&proof.head)?;
         let context = DocumentReplayContext::from_base(&proof.anchor.base, &scope)?;
-        if proof.head.activated {
+        let archived_barrier = proof
+            .head
+            .covered_staged_activation_barrier(context.cut_point());
+        if proof.head.activated && archived_barrier.is_none() {
             local_barrier_witness(replica, &proof.head, &context).await?;
         }
         verify_archived_cut(
@@ -50,8 +54,10 @@ impl ReclaimedJournalStartup {
             &proof.token,
             &context,
             Some(retention),
+            ArchivedCutEvidence::Owner(archived_barrier),
         )
         .await?;
+        proof.verified_staged_barrier = archived_barrier;
         Ok(Some(proof))
     }
 
@@ -138,7 +144,16 @@ pub(super) async fn barrier_witness<E: SharedPrimaryStore>(
     retention: &CheckpointRetentionPolicy,
 ) -> Result<LogEntry, DocError> {
     let barrier = local_barrier_witness(replica, head, context).await?;
-    verify_archived_cut(env, replica, head, token, context, Some(retention)).await?;
+    verify_archived_cut(
+        env,
+        replica,
+        head,
+        token,
+        context,
+        Some(retention),
+        ArchivedCutEvidence::Owner(None),
+    )
+    .await?;
     Ok(barrier)
 }
 
@@ -168,26 +183,4 @@ async fn local_barrier_witness(
                 .is_ok_and(|record| record == LogRecord::Barrier { epoch: point.epoch })
         })
         .ok_or_else(absent)?)
-}
-
-pub(super) async fn verify_archived_cut<E: SharedPrimaryStore>(
-    env: &E,
-    replica: &ReplicaState,
-    head: &PartitionHead,
-    token: &VersionToken,
-    context: &DocumentReplayContext,
-    retention: Option<&CheckpointRetentionPolicy>,
-) -> Result<(), DocError> {
-    let cut = context
-        .sealed_recovery_anchor()
-        .ok_or(ReclaimedReplayError::Invalid(
-            "shared A5 startup requires a reclaimed journal checkpoint",
-        ))?;
-    let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
-    let readback = ArchiveReadback::new(env.primary_store(), env.clock(), METADATA_READ_TIMEOUT);
-    let snapshot = TakeoverSnapshot::from_claim(&readback, head.clone(), token.clone())
-        .with_checkpoint_retention(retention);
-    let verified = verify_startup_claim_checkpoint(log, replica, &snapshot, &cut, &cut).await;
-    verify_head(env, head, token).await?;
-    Ok(verified.map_err(ReclaimedReplayError::StartupSealedCheckpoint)?)
 }

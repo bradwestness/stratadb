@@ -292,6 +292,8 @@ pub(super) struct CatalogRead<'a> {
 
 pub(super) enum ReadAction<'a> {
     Fail(StoreError),
+    FailSlots(std::collections::BTreeMap<ObjectPath, StoreError>),
+    FailReread(&'a AtomicU64),
     HandOff(Box<PartitionHead>, VersionToken),
     CountSlots(&'a AtomicU64),
     FinalAttachment(&'a super::planned_overlap::attachment::FinalAttachment),
@@ -305,6 +307,19 @@ impl ObjectStore for CatalogRead<'_> {
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
         match &self.action {
             ReadAction::Fail(error) if path == &self.path => return Err(error.clone()),
+            ReadAction::FailSlots(errors) => {
+                if let Some(error) = errors.get(path) {
+                    return Err(error.clone());
+                }
+            }
+            ReadAction::FailReread(reads) if path == &self.path => {
+                if reads.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return Err(StoreError::Unreadable {
+                        path: path.clone(),
+                        reason: "slot became unreadable after its first read".into(),
+                    });
+                }
+            }
             ReadAction::HandOff(successor, token) if path == &self.path => {
                 commit_head(self.store, token, successor).await;
             }

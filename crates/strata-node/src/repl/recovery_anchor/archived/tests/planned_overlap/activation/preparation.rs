@@ -10,7 +10,9 @@ use crate::archive::{
 use crate::coord::liveness::liveness_path;
 use crate::coord::{A5ArchiveMode, LivenessRenewer, head_path};
 use crate::doc::JournalUploadQueue;
-use crate::repl::{takeover_and_activate_protected_staged, verify_archived_trim_prefix};
+use crate::repl::{
+    MAX_ENTRIES_PER_RPC, takeover_and_activate_protected_staged, verify_archived_trim_prefix,
+};
 
 use super::*;
 
@@ -163,7 +165,7 @@ async fn protected_takeover_activates_at_the_checkpoint_and_legacy_read_limit() 
         panic!("expected protected takeover and activation");
     };
     assert!(owner.head().activated);
-    assert_eq!(barrier_pos, LogPosition(4));
+    assert_eq!(barrier_pos, LogPosition(HISTORICAL_SLOTS_AT_LIMIT + 2));
 }
 
 #[tokio::test]
@@ -172,7 +174,7 @@ async fn a_late_segment_at_the_observed_gap_does_not_retire_the_uploader() {
     let env = activation_env(fixture);
     let fixture = env.fixture();
     let original = load_head(&fixture.store, PARTITION).await.unwrap();
-    *env.store.late_segment.lock().unwrap() = Some((2, fixture.entries[2].clone()));
+    *env.store.late_segment.lock().unwrap() = Some((2, fixture.entries.last().unwrap().clone()));
 
     let result = take_over_protected(&env).await;
 
@@ -198,28 +200,29 @@ async fn a_late_segment_at_the_observed_gap_does_not_retire_the_uploader() {
 
 async fn long_checkpoint_prefix(current_slots: u64, shared: bool) -> (Fixture, PartitionHead) {
     let mut first = initial_head();
-    first.owner_history.get_mut(&1).unwrap().last_position = Some(LogPosition(2));
-    let mut current = next_owner(&first, "node-c", 3);
-    current.owner_history.get_mut(&2).unwrap().last_position = Some(LogPosition(3));
+    let barrier_at = HISTORICAL_SLOTS_AT_LIMIT + 1;
+    first.owner_history.get_mut(&1).unwrap().last_position =
+        Some(LogPosition(HISTORICAL_SLOTS_AT_LIMIT));
+    let mut current = next_owner(&first, "node-c", barrier_at);
+    current.owner_history.get_mut(&2).unwrap().last_position = Some(LogPosition(barrier_at));
     if shared {
         current.owner_history.get_mut(&2).unwrap().a5_archive_mode = A5ArchiveMode::Staged;
         current = current.next_enable_shared_a5(40).unwrap();
     }
-    let fixture = Fixture::with_history(
-        current,
-        vec![barrier(1, 1), write(2, b"archived"), barrier(3, 2)],
-    )
-    .await;
-    let windows: Vec<_> = (1..HISTORICAL_SLOTS_AT_LIMIT)
-        .map(|sequence| (first.retention_class, sequence, &fixture.entries[..1]))
-        .chain([(
-            first.retention_class,
-            HISTORICAL_SLOTS_AT_LIMIT,
-            &fixture.entries[1..2],
-        )])
+    let entries = std::iter::once(barrier(1, 1))
+        .chain((2..barrier_at).map(|position| write(position, b"archived")))
+        .chain([barrier(barrier_at, 2)])
+        .collect();
+    let fixture = Fixture::with_history(current, entries).await;
+    let (last, prefix) = fixture.entries.split_last().unwrap();
+    let windows: Vec<_> = (1..)
+        .zip(prefix)
+        .map(|(sequence, entry)| (first.retention_class, sequence, std::slice::from_ref(entry)))
         .collect();
     fixture.publish_windows(&first, 60_000, &windows).await;
-    put_upload_in_epoch(&fixture, first.epoch, &fixture.entries[..2]).await;
+    for entries in prefix.chunks(MAX_ENTRIES_PER_RPC) {
+        put_upload_in_epoch(&fixture, first.epoch, entries).await;
+    }
     let current = &fixture.head;
     for sequence in 1..=current_slots {
         fixture
@@ -227,7 +230,7 @@ async fn long_checkpoint_prefix(current_slots: u64, shared: bool) -> (Fixture, P
                 current,
                 current.retention_class,
                 sequence,
-                &fixture.entries[2..],
+                std::slice::from_ref(last),
             )
             .await;
     }
@@ -321,7 +324,8 @@ async fn shared_reclaimed_takeover_rebudgets_when_an_in_flight_segment_fills_the
     .unwrap();
     let liveness = liveness_path(&head.owner).unwrap();
     let boot_token = fixture.store.head(&liveness).await.unwrap().token;
-    *env.store.segment_at_fence_create.lock().unwrap() = Some((2, fixture.entries[2].clone()));
+    *env.store.segment_at_fence_create.lock().unwrap() =
+        Some((2, fixture.entries.last().unwrap().clone()));
 
     assert!(matches!(
         take_over_shared(&env).await,
@@ -417,7 +421,7 @@ async fn late_catalog_cannot_expand_protected_takeover_at_the_read_limit() {
     };
 
     assert!(owner.head().activated);
-    assert_eq!(barrier_pos, LogPosition(4));
+    assert_eq!(barrier_pos, LogPosition(HISTORICAL_SLOTS_AT_LIMIT + 2));
     assert!(
         load_catalog(
             env.primary_store(),

@@ -31,6 +31,10 @@ impl CheckpointRetentionPolicy {
         self.protected.contains(&class)
     }
 
+    pub(super) fn protected_classes(&self) -> impl Iterator<Item = RetentionClass> + '_ {
+        self.protected.iter().copied()
+    }
+
     /// Returns the configured historical assignments.
     #[must_use]
     pub const fn historical_classes(&self) -> &BTreeMap<Epoch, BTreeSet<RetentionClass>> {
