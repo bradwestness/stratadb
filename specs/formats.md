@@ -262,6 +262,10 @@ The witness manifest is newer than the exact-cut manifest and covers the retaine
 
 Recovery checks the context scope and cut point against the confirmed replay base. The verified content-bound serving manifest must cover the cut. Recovery checks the pinned manifest checksum, scope, content binding, and exact cut metadata. When the serving fold ends at the cut, its metadata must also match. When it ends later, the checkpoint must reference an older manifest version. The retained committed entry must prove expiry with a document timestamp strictly more than five minutes past the cut HLC. Recovery seeds the cut metadata, verifies the serving fold by replaying retained entries, and rebuilds retry responses and the overlay from the committed suffix.
 
+An immutable proposed cut record lives at `gen-{g}/partitions/{pid}/journal-cuts/r-{head_revision:020}-{digest}.json`, where `digest` is the lowercase SHA-256 of the complete JSON bytes. The version-1 record contains the generation, partition ID, observed owner node, boot, epoch and head revision, an optional preceding reference, and the exact `STNJDOC2` or `STNJDOC3` context bytes as a JSON array. References identify the observed head revision and the 32 digest bytes. The predecessor revision must be smaller, and publishers verify the predecessor object in the same generation and partition before creating a successor record. Readers bound records to 4096 bytes and verify the digest, revision, partition scope, and context. Use create-only writes and confirm exact bytes on a duplicate or indeterminate result. The record supplies evidence for an authority check before local reclamation.
+
+After an indeterminate create, any store error during readback preserves the original create error. A successful readback that establishes different bytes or an oversized record is rejected.
+
 #### Journal Control Record (`STJC`, 48 bytes fixed)
 
 Appended inline in the same `write` + `fdatasync` batch as the `STLE` entries that follow it so truncations and resets never rewrite bytes shared by other partitions:

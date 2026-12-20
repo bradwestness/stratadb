@@ -1,5 +1,6 @@
 //! Verifies document metadata that remains after a committed journal cut.
 
+mod archive_cut_record;
 mod fold_cut;
 mod format;
 mod sealed_prefix;
@@ -26,6 +27,7 @@ use super::base_recovery::{RecoveredFold, scope, scope_at_head};
 use super::idempotency::idempotency_cutoff;
 use super::{DocError, DocLogRecord};
 
+pub use archive_cut_record::{ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef};
 pub use sealed_prefix::SealedRecoveryCut;
 pub use startup::ReclaimedJournalStartup;
 
