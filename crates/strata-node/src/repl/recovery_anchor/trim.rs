@@ -19,13 +19,28 @@ pub(crate) struct VerifiedTrimPrefix {
     pub(crate) live_gap: Option<ObjectPath>,
 }
 
+pub(crate) struct ArchiveTrimRange {
+    pub(crate) cut: LogPoint,
+    pub(crate) restart_floor: LogPoint,
+    pub(crate) staged_barrier: Option<LogPoint>,
+}
+
+impl ArchiveTrimRange {
+    pub(crate) const fn new(cut: LogPoint, restart_floor: LogPoint) -> Self {
+        Self {
+            cut,
+            restart_floor,
+            staged_barrier: None,
+        }
+    }
+}
+
 pub(crate) async fn verify_archived_trim_prefix(
     log: &impl LogDevice,
     local: &ReplicaState,
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     previous: Option<&SealedRecoveryAnchor>,
-    through: LogPoint,
-    restart_floor: LogPoint,
+    range: ArchiveTrimRange,
     historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
 ) -> Result<VerifiedTrimPrefix, FencedRestoreError> {
     if let Some(previous) = previous
@@ -37,7 +52,8 @@ pub(crate) async fn verify_archived_trim_prefix(
     {
         return Err(FencedRestoreError::Anchor(previous.point));
     }
-    let (scan_reads, start, cut) = discover_trim(snapshot, previous, through).await?;
+    let through = range.cut;
+    let (scan_reads, start, cut) = discover_trim(snapshot, previous, &range).await?;
     if archived::extend_retained(log, local, through, &[], start).await? != Some(cut.digest) {
         return Err(FencedRestoreError::Anchor(through));
     }
@@ -57,7 +73,7 @@ pub(crate) async fn verify_archived_trim_prefix(
     }
     let replay = verify_trim_replay_budget(
         snapshot,
-        restart_floor,
+        range.restart_floor,
         through.position,
         scan_reads,
         reserved,
@@ -85,7 +101,7 @@ pub(crate) async fn verify_archived_trim_prefix(
 async fn discover_trim(
     snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
     previous: Option<&SealedRecoveryAnchor>,
-    through: LogPoint,
+    range: &ArchiveTrimRange,
 ) -> Result<(u64, Sha256, SealedRecoveryAnchor), FencedRestoreError> {
     let mut archive = CheckpointRecovery::open(snapshot)
         .await
@@ -95,17 +111,26 @@ async fn discover_trim(
     let mut remaining_slots = MAX_PLANNED_RESTORE_SLOTS;
     let mut digest = scoped_digest(snapshot.head());
     let mut retained_start = previous.is_none().then(|| digest.clone());
+    let mut staged_barrier = range.staged_barrier;
+    let through = range.cut;
     while let Some(entry) = archive
         .next_entry(Some(&mut remaining_slots))
         .await
         .map_err(archived::replay_error)?
     {
         hash_entry(&mut digest, &entry);
+        if let Some(barrier) = staged_barrier.take_if(|barrier| entry.position >= barrier.position)
+        {
+            archived::verify_archived_barrier_entry(&entry, barrier)?;
+        }
         if let Some(cut) = previous.filter(|cut| cut.point.position == entry.position) {
             archived::verify_digest(cut, &entry, digest.clone().finalize().into())?;
             retained_start = Some(digest.clone());
         }
-        if entry.position == through.position && entry.epoch == through.epoch {
+        if entry.position == through.position
+            && entry.epoch == through.epoch
+            && staged_barrier.is_none()
+        {
             let start = retained_start.ok_or(FencedRestoreError::Anchor(through))?;
             let cut = SealedRecoveryAnchor {
                 point: through,

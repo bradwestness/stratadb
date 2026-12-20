@@ -10,7 +10,8 @@ use crate::coord::{PartitionHead, head::SealedRecoveryAnchor};
 use crate::repl::replica_replay::{confirmed_anchor, with_cutover_anchor};
 use crate::repl::{JournalCutOwner, MAX_FENCED_RESTORE_ENTRIES, ReplError};
 
-use super::archive_barrier::{ArchiveBarrier, ArchiveBarrierGuard};
+use super::archive_barrier::{ArchiveBarrier, ArchiveBarrierGuard, ArchiveCutBarrier};
+use super::reclaimed_owner::StagedBarrierArchive;
 use super::{ReclaimedOwnerStartup, ReplicaInner, ReplicaState, sync_meta_inner};
 
 pub(crate) struct ReclaimedStartupCommit<'a> {
@@ -32,6 +33,7 @@ pub(crate) struct VerifiedLiveCut {
     pub(crate) cut: SealedRecoveryAnchor,
     pub(crate) context: Bytes,
     pub(crate) witness: LogPoint,
+    pub(crate) staged_barrier: Option<LogPoint>,
     pub(crate) attempt: Option<Arc<AtomicBool>>,
 }
 
@@ -50,6 +52,7 @@ struct PendingCut {
     witness: LogPoint,
     barrier: LogPoint,
     generation: u64,
+    staged_archive: Option<StagedBarrierArchive>,
     attempt: Option<Arc<AtomicBool>>,
 }
 
@@ -100,7 +103,13 @@ impl JournalCutOwner {
     ) -> Result<Option<ArchiveBarrierGuard>, ReplError> {
         proof.attempt = self.attempt.clone();
         self.replica
-            .stage_verified_live_cut(log, &self.head, source, proof, self.has_staged_archive)
+            .stage_verified_live_cut(
+                log,
+                &self.head,
+                source,
+                proof,
+                self.staged_archive.is_some(),
+            )
             .await
     }
 
@@ -143,11 +152,14 @@ impl ReplicaState {
         }
         let pending = &mut state.pending_reclaimed_cuts;
         pending.prune_abandoned();
+        let mode = cut_barrier_mode(head, &proof, has_staged_archive)?;
+        let staged_archive = matches!(mode, ArchiveCutBarrier::VerifiedStaged)
+            .then(|| StagedBarrierArchive::from_head(head));
         let guard = pending.barrier.cut_guard(
             head.epoch,
             proof.cut.point.position,
             barrier.position,
-            has_staged_archive || head.a5_archive_mode().requires_shared_receipt(),
+            mode,
         )?;
         if pending.cuts.len() >= MAX_FENCED_RESTORE_ENTRIES
             && !pending.cuts.contains_key(&proof.context)
@@ -164,6 +176,7 @@ impl ReplicaState {
                     witness: proof.witness,
                     barrier,
                     generation: head.generation,
+                    staged_archive,
                     attempt: proof.attempt,
                 },
             );
@@ -267,6 +280,31 @@ impl ReclaimedCheckpoint {
 }
 
 impl ReplicaInner {
+    fn pending_cut_at(&self, observed: &LogReplayAnchor) -> Option<&PendingCut> {
+        let bytes = observed.base.context.as_ref()?;
+        self.pending_reclaimed_cuts.cuts.get(bytes).filter(|proof| {
+            !proof.is_abandoned()
+                && Some(&observed.incarnation) == self.replay_incarnation.as_ref()
+                && observed.reset_count == self.reset_count
+                && observed.base.point == proof.cut.point
+                && self.commit_index >= proof.witness.position.max(proof.barrier.position)
+                && self.point_at(proof.cut.point.position) == Some(proof.cut.point)
+                && self.point_at(proof.witness.position) == Some(proof.witness)
+        })
+    }
+
+    pub(in crate::repl) fn admits_staged_replacement(&self, observed: &LogReplayAnchor) -> bool {
+        let Some(proof) = self.pending_cut_at(observed) else {
+            return false;
+        };
+        let Some(archive) = &proof.staged_archive else {
+            return false;
+        };
+        self.reclaimed_owner_startup
+            .as_ref()
+            .is_some_and(|owner| owner.matches_staged_cut(proof.generation, proof.barrier, archive))
+    }
+
     fn reclaimed_anchor(
         &self,
         live: Option<LogReplayAnchor>,
@@ -309,20 +347,7 @@ impl ReplicaInner {
         log: &impl LogDevice,
         observed: &LogReplayAnchor,
     ) -> Result<(), ReplError> {
-        let proof = observed
-            .base
-            .context
-            .as_ref()
-            .and_then(|bytes| self.pending_reclaimed_cuts.cuts.get(bytes))
-            .filter(|proof| {
-                !proof.is_abandoned()
-                    && observed.reset_count == self.reset_count
-                    && observed.base.point == proof.cut.point
-                    && self.commit_index >= proof.witness.position.max(proof.barrier.position)
-                    && self.point_at(proof.cut.point.position) == Some(proof.cut.point)
-                    && self.point_at(proof.witness.position) == Some(proof.witness)
-            });
-        let Some(proof) = proof else {
+        let Some(proof) = self.pending_cut_at(observed) else {
             self.pending_reclaimed_cuts.cuts.clear();
             self.reclaimed_checkpoint = None;
             self.reclaimed_owner_startup = None;
@@ -333,14 +358,39 @@ impl ReplicaInner {
             generation: proof.generation,
             digest: proof.cut.digest,
         };
-        let owner =
-            ReclaimedOwnerStartup::from_live_cut(observed.clone(), proof.generation, proof.barrier);
+        let owner = ReclaimedOwnerStartup::from_live_cut(
+            observed.clone(),
+            proof.generation,
+            proof.barrier,
+            proof.staged_archive.clone(),
+        );
         let promise = sync_meta_inner(log, self).await?;
         with_startup_anchor(log, promise, observed, || {
             self.pending_reclaimed_cuts.cuts.clear();
             self.reclaimed_checkpoint = Some(installed);
             self.reclaimed_owner_startup = Some(owner);
         })
+    }
+}
+
+fn cut_barrier_mode(
+    head: &PartitionHead,
+    proof: &VerifiedLiveCut,
+    has_staged_archive: bool,
+) -> Result<ArchiveCutBarrier, ReplError> {
+    if let Some(barrier) = proof.staged_barrier {
+        if has_staged_archive
+            && head.covered_staged_activation_barrier(proof.cut.point) == Some(barrier)
+            && head.acknowledged_a5_position() >= Some(proof.witness.position)
+        {
+            return Ok(ArchiveCutBarrier::VerifiedStaged);
+        }
+        return Err(ReplError::ReplayAnchorChanged);
+    }
+    if has_staged_archive || head.a5_archive_mode().requires_shared_receipt() {
+        Ok(ArchiveCutBarrier::Retain)
+    } else {
+        Ok(ArchiveCutBarrier::Unstaged)
     }
 }
 
@@ -383,6 +433,7 @@ mod tests {
             witness: LogPoint::default(),
             barrier: LogPoint::default(),
             generation: 1,
+            staged_archive: None,
             attempt,
         }
     }
@@ -398,7 +449,7 @@ mod tests {
             committed: LogPosition(0),
             ready: true,
             allow_acknowledgement_advance: true,
-            has_staged_archive: false,
+            staged_archive: None,
             attempt: Some(Arc::default()),
         };
         let mut state = replica.inner.lock().await;

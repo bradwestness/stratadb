@@ -44,6 +44,13 @@ impl ArchiveBarrierGuard {
 #[derive(Default)]
 pub(super) struct ArchiveBarrier(Option<(Epoch, ArchiveBarrierGuard)>);
 
+#[derive(Clone, Copy)]
+pub(super) enum ArchiveCutBarrier {
+    Retain,
+    Unstaged,
+    VerifiedStaged,
+}
+
 impl ArchiveBarrier {
     pub(super) fn for_epoch(&mut self, epoch: Epoch) -> Result<&ArchiveBarrierGuard, ReplError> {
         match &self.0 {
@@ -62,19 +69,20 @@ impl ArchiveBarrier {
         epoch: Epoch,
         cut: LogPosition,
         barrier: LogPosition,
-        requires_barrier: bool,
+        mode: ArchiveCutBarrier,
     ) -> Result<Option<ArchiveBarrierGuard>, ReplError> {
         if cut < barrier {
             return Ok(None);
         }
         let guard = self.for_epoch(epoch)?;
-        if requires_barrier || guard.is_staged() {
-            return Err(ReplError::InvalidRequest(format!(
+        match mode {
+            ArchiveCutBarrier::VerifiedStaged if guard.is_staged() => Ok(None),
+            ArchiveCutBarrier::Unstaged if !guard.is_staged() => Ok(Some(guard.clone())),
+            _ => Err(ReplError::InvalidRequest(format!(
                 "journal cut must retain the staged A5 activation barrier at position {}",
                 barrier.0
-            )));
+            ))),
         }
-        Ok(Some(guard.clone()))
     }
 }
 

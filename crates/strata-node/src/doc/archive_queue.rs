@@ -240,6 +240,21 @@ impl JournalUploadQueue {
         self.queued
     }
 
+    pub(crate) fn verify_cut_coverage(&self, cut: LogPoint) -> Result<(), JournalUploadError> {
+        let landed = self
+            .landed
+            .borrow()
+            .is_some_and(|(epoch, position)| epoch == cut.epoch && position >= cut.position);
+        if self.queued.epoch == cut.epoch
+            && self.queued.position >= cut.position
+            && (self.handle.resumed().is_none() || self.resumed.ready_for_submission())
+            && (landed || self.resumed.covers_cut(cut))
+        {
+            return Ok(());
+        }
+        Err(JournalUploadError::UnverifiedStart(cut))
+    }
+
     /// Reports whether applied data or an epoch change needs another journal step.
     #[must_use]
     pub fn needs_applied_prefix(&self, prefix: &ArchivePrefix) -> bool {

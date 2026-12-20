@@ -31,6 +31,7 @@ pub struct SealedRecoveryCut {
 struct TrimWitness {
     point: LogPoint,
     expiration_fold: Option<ExpirationFold>,
+    staged_barrier: Option<LogPoint>,
 }
 
 impl JournalCutOwner {
@@ -187,6 +188,7 @@ impl DocumentReplayContext {
                 epoch: entry.epoch,
             },
             expiration_fold,
+            staged_barrier: None,
         })
     }
 
@@ -291,6 +293,7 @@ impl DocumentReplayContext {
                         },
                         context: self.encode(),
                         witness: witness.point,
+                        staged_barrier: witness.staged_barrier,
                         attempt: None,
                     },
                 )

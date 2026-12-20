@@ -65,8 +65,7 @@ async fn oversized_successor_cut_is_rejected_and_protected_takeover_uses_the_pri
         &fixture.local,
         &snapshot,
         Some(&fixture.cut),
-        through,
-        witness,
+        crate::repl::ArchiveTrimRange::new(through, witness),
         BTreeMap::new(),
     )
     .await;
@@ -122,8 +121,7 @@ async fn verify_first_trim(
         &local,
         snapshot,
         None,
-        through,
-        witness,
+        crate::repl::ArchiveTrimRange::new(through, witness),
         BTreeMap::new(),
     )
     .await

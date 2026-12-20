@@ -17,13 +17,14 @@ pub(in crate::repl) struct ReclaimedOwnerStartup {
     staged_archive: Option<StagedBarrierArchive>,
 }
 
-struct StagedBarrierArchive {
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct StagedBarrierArchive {
     uploader: ArchiveIncarnation,
     retention: RetentionClass,
 }
 
 impl StagedBarrierArchive {
-    fn from_head(head: &PartitionHead) -> Self {
+    pub(super) fn from_head(head: &PartitionHead) -> Self {
         Self {
             uploader: ArchiveIncarnation {
                 node_id: head.owner.clone(),
@@ -170,13 +171,25 @@ impl ReclaimedOwnerStartup {
         anchor: LogReplayAnchor,
         generation: u64,
         barrier: LogPoint,
+        staged_archive: Option<StagedBarrierArchive>,
     ) -> Self {
         Self {
             anchor,
             generation,
             barrier: Some(barrier),
-            staged_archive: None,
+            staged_archive,
         }
+    }
+
+    pub(super) fn matches_staged_cut(
+        &self,
+        generation: u64,
+        barrier: LogPoint,
+        archive: &StagedBarrierArchive,
+    ) -> bool {
+        self.generation == generation
+            && self.barrier == Some(barrier)
+            && self.staged_archive.as_ref() == Some(archive)
     }
 
     pub(super) fn staged_read_anchor(

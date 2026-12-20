@@ -63,6 +63,14 @@ impl ResumedVerification {
             .is_some_and(|(_, prefix)| !prefix.has_later_frames)
     }
 
+    pub(super) fn covers_cut(&self, cut: LogPoint) -> bool {
+        self.verified.as_ref().is_some_and(|(key, prefix)| {
+            key.target.epoch == cut.epoch
+                && prefix.through.epoch == cut.epoch
+                && prefix.through.position >= cut.position
+        })
+    }
+
     fn cached(&self, key: &ScanKey) -> Option<VerifiedPrefix> {
         let (old, prefix) = self.verified.as_ref()?;
         (old.same_epoch(key)
