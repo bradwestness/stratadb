@@ -37,6 +37,11 @@ pub async fn create_head<S: ObjectStore>(
     store: &S,
     head: &PartitionHead,
 ) -> Result<VersionToken, CoordError> {
+    if head.archived_journal_cut.is_some() {
+        return Err(CoordError::InvalidTransition(
+            "initial head cannot pin a journal cut".into(),
+        ));
+    }
     let path = head_path(&head.partition_id)?;
     let body = head.to_json_bytes()?;
     match store.put(&path, body, PutMode::Create).await {
@@ -114,8 +119,9 @@ async fn read_head_record(
     Ok(record)
 }
 
-/// Conditionally updates a partition head record (`OS2`/`OS3`), resolving `Precondition`
-/// conflicts and `Indeterminate` writes deterministically via `write_nonce`.
+/// Conditionally updates a partition head record (`OS2`/`OS3`). Readback resolves
+/// precondition conflicts and checks the attempted head and physical token after
+/// an indeterminate write.
 pub async fn cas_update_head<S: ObjectStore>(
     store: &S,
     expected_token: &VersionToken,
@@ -153,29 +159,30 @@ pub(super) async fn prepare_head_update<S: ObjectStore>(
         }));
     }
     validate_head_transition(&record.head, next)?;
+    prepare_head_body(store, record, next)
+        .await
+        .map(ControlFlow::Continue)
+}
+
+pub(super) async fn prepare_head_body(
+    store: &impl ObjectStore,
+    record: HeadRecord,
+    next: &PartitionHead,
+) -> Result<PreparedHeadUpdate, CoordError> {
     let next = checkpoint_evicted_history(store, &record.head, next).await?;
-    Ok(ControlFlow::Continue(PreparedHeadUpdate {
+    Ok(PreparedHeadUpdate {
         path: head_path(&next.partition_id)?,
         body: next.to_json_bytes()?,
         next: next.into_owned(),
         base: record,
-    }))
+    })
 }
 
 fn validate_head_transition(
     current: &PartitionHead,
     next: &PartitionHead,
 ) -> Result<(), CoordError> {
-    if next.revision <= current.revision {
-        return Err(CoordError::InvalidTransition(
-            "head transition must advance the revision".into(),
-        ));
-    }
-    if current.generation != next.generation || next.epoch < current.epoch {
-        return Err(CoordError::InvalidTransition(
-            "head transition cannot change generation or regress epoch".into(),
-        ));
-    }
+    validate_head_progress(current, next)?;
     if next.epoch > current.epoch && next.activated {
         return Err(CoordError::InvalidTransition(
             "a successor epoch must start unactivated".into(),
@@ -198,6 +205,25 @@ fn validate_head_transition(
         ));
     }
     validate_pending_archive_watermark(current, next)
+}
+
+fn validate_head_progress(current: &PartitionHead, next: &PartitionHead) -> Result<(), CoordError> {
+    if next.revision <= current.revision {
+        return Err(CoordError::InvalidTransition(
+            "head transition must advance the revision".into(),
+        ));
+    }
+    if current.generation != next.generation || next.epoch < current.epoch {
+        return Err(CoordError::InvalidTransition(
+            "head transition cannot change generation or regress epoch".into(),
+        ));
+    }
+    if current.archived_journal_cut != next.archived_journal_cut {
+        return Err(CoordError::InvalidTransition(
+            "head transition must preserve its pinned journal cut".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_sealed_claim_transition(
@@ -314,9 +340,9 @@ impl ResolvedHeadUpdate {
             next,
             base,
         } = self.0;
-        let expected_token = base.token().clone();
+        let expected_token = base.physical_token;
         match store
-            .put(&path, body, PutMode::Update(base.physical_token))
+            .put(&path, body, PutMode::Update(expected_token.clone()))
             .await
         {
             Ok(stored) => Ok(HeadCasOutcome::Committed {
@@ -332,25 +358,39 @@ impl ResolvedHeadUpdate {
                     ))),
                 }
             }
-            Err(StoreError::Indeterminate(msg)) => match load_head(store, &next.partition_id).await
-            {
-                Ok((current, token)) => {
-                    if current == next {
-                        return Ok(HeadCasOutcome::Committed {
-                            head: current,
-                            token,
-                        });
-                    }
-                    if token != expected_token {
-                        return Ok(HeadCasOutcome::Conflict { current, token });
-                    }
-                    Err(CoordError::AmbiguousWrite(msg))
-                }
-                Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
-                Err(_) => Err(CoordError::AmbiguousWrite(msg)),
-            },
+            Err(StoreError::Indeterminate(msg)) => {
+                resolve_indeterminate_head(store, &next, &expected_token, msg).await
+            }
             Err(err) => Err(CoordError::Store(err)),
         }
+    }
+}
+
+async fn resolve_indeterminate_head(
+    store: &impl ObjectStore,
+    next: &PartitionHead,
+    expected_physical_token: &VersionToken,
+    message: String,
+) -> Result<HeadCasOutcome, CoordError> {
+    match load_head_record(store, &next.partition_id).await {
+        Ok(record) => {
+            let token = record.token().clone();
+            if record.head == *next {
+                return Ok(HeadCasOutcome::Committed {
+                    head: record.head,
+                    token,
+                });
+            }
+            if &record.physical_token != expected_physical_token {
+                return Ok(HeadCasOutcome::Conflict {
+                    current: record.head,
+                    token,
+                });
+            }
+            Err(CoordError::AmbiguousWrite(message))
+        }
+        Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+        Err(_) => Err(CoordError::AmbiguousWrite(message)),
     }
 }
 

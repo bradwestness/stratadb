@@ -7,6 +7,7 @@ use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError, VersionToke
 use crate::coord::{CoordError, error::MAX_COORD_JSON_BYTES};
 use crate::object_io::MetadataIo;
 
+use super::targets::TargetWire;
 use super::{MAX_TARGET_BYTES, Target};
 
 pub(super) async fn create_target(
@@ -15,11 +16,21 @@ pub(super) async fn create_target(
     target: &Target,
     io_mode: MetadataIo,
 ) -> Result<Target, CoordError> {
-    put_record(store, slot, target, PutMode::Create, io_mode).await?;
-    read_record(store, slot, MAX_TARGET_BYTES, io_mode)
+    put_record(store, slot, &target.to_wire()?, PutMode::Create, io_mode).await?;
+    read_target(store, slot, io_mode)
         .await?
-        .map(|(entry, _)| entry)
         .ok_or_else(|| StoreError::NotFound(slot.clone()).into())
+}
+
+pub(super) async fn read_target(
+    store: &impl ObjectStore,
+    slot: &ObjectPath,
+    io_mode: MetadataIo,
+) -> Result<Option<Target>, CoordError> {
+    read_record::<TargetWire>(store, slot, MAX_TARGET_BYTES, io_mode)
+        .await?
+        .map(|(wire, _)| wire.validate())
+        .transpose()
 }
 
 pub(super) async fn read_record<T: DeserializeOwned>(

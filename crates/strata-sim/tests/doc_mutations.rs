@@ -1865,8 +1865,8 @@ async fn fenced_a6_zombie_owner_rejects_cached_idempotency_hit_and_conflict_with
     let key = Bytes::from_static(b"zombie-idem-k1");
 
     // Case A: exact cached idempotency hit on A6-fenced zombie must return Fenced & step down.
-    let (_cluster_a, n1_a, mut zombie_a, _n3_a, _store3_a) =
-        setup_a6_fenced_zombie_with_cached_op(9115, key.clone(), "op-1").await;
+    let setup = setup_a6_fenced_zombie_with_cached_op(9115, key.clone(), "op-1");
+    let (_cluster_a, n1_a, mut zombie_a, _n3_a, _store3_a) = Box::pin(setup).await;
     let hit_err = zombie_a
         .put(
             n1_a.env(),
@@ -1879,8 +1879,8 @@ async fn fenced_a6_zombie_owner_rejects_cached_idempotency_hit_and_conflict_with
 
     // Case B: the new owner still detects the conflict after cache eviction.
     // The old owner must report fencing before it answers from its stale cache.
-    let (_cluster_b, n1_b, mut zombie_b, n3_b, mut store3_b) =
-        setup_a6_fenced_zombie_with_cached_op(9116, key.clone(), "op-1").await;
+    let setup = setup_a6_fenced_zombie_with_cached_op(9116, key.clone(), "op-1");
+    let (_cluster_b, n1_b, mut zombie_b, n3_b, mut store3_b) = Box::pin(setup).await;
     let _ = store3_b
         .put(
             n3_b.env(),
@@ -2131,7 +2131,7 @@ async fn setup_a6_fenced_zombie_with_docs(
         .poll_all(n3.env().primary_store(), n3.env().clock())
         .await
         .expect("poll expired");
-    let failover = drive_clock_until(
+    let failover = Box::pin(drive_clock_until(
         Arc::clone(cluster.world_clock()),
         Duration::from_millis(50),
         takeover_and_activate(
@@ -2143,7 +2143,7 @@ async fn setup_a6_fenced_zombie_with_docs(
             DEFAULT_BASE_STAGGER,
             r3,
         ),
-    )
+    ))
     .await
     .expect("A6 takeover");
     let FailoverOutcome::BecameOwner { owner: owner3, .. } = failover else {

@@ -1076,8 +1076,8 @@ async fn run_multi_epoch_scenario(seed: u64) -> (BTreeMap<LogPosition, (Epoch, B
 
 #[tokio::test]
 async fn repeated_shrink_regrow_and_archive_takeover_replays_deterministically() {
-    let (snap_a, time_a) = run_multi_epoch_scenario(8108).await;
-    let (snap_b, time_b) = run_multi_epoch_scenario(8108).await;
+    let (snap_a, time_a) = Box::pin(run_multi_epoch_scenario(8108)).await;
+    let (snap_b, time_b) = Box::pin(run_multi_epoch_scenario(8108)).await;
     assert_eq!(snap_a, snap_b, "identical seed must replay identical log");
     assert_eq!(
         time_a, time_b,

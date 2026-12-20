@@ -1,0 +1,179 @@
+//! Pins a prepared journal cut to the same partition head observed at capture.
+
+use std::num::NonZeroU64;
+
+use strata_substrate::{Epoch, LogPosition, ObjectStore, PutMode, StoreError, VersionToken};
+
+use crate::doc::{ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef};
+use crate::sst::manifest::ManifestScope;
+use crate::sst::manifest::boot_fence;
+
+use super::head::head_path;
+use super::head_retirement::HeadRecord;
+use super::head_store::{load_head_record, prepare_head_body};
+use super::liveness::require_current_boot;
+use super::{A5ArchiveMode, CoordError, HeadCasOutcome, PartitionHead};
+
+/// Pins immutable replay evidence under the exact token of a legacy RF-1 head.
+/// The pin preserves the partition's logical head revision and changes its physical token.
+/// The writer must verify the archive proof and journal attachment separately
+/// before reclaiming local records. Later head transitions preserve the reference.
+///
+/// # Errors
+/// Returns an error if the record is unavailable or inconsistent with the head,
+/// boot, prior cut, or A5 watermark, or if the head update cannot be resolved.
+pub async fn pin_archived_journal_cut(
+    store: &impl ObjectStore,
+    partition_id: &str,
+    expected: &VersionToken,
+    reference: ArchivedJournalCutRef,
+) -> Result<HeadCasOutcome, CoordError> {
+    let record = load_head_record(store, partition_id).await?;
+    let token = record.token().clone();
+    if token != *expected {
+        return Ok(HeadCasOutcome::Conflict {
+            current: record.head,
+            token,
+        });
+    }
+    if record.retirement.is_some() {
+        return Err(StoreError::Unavailable(
+            "head has a boot retirement or stream fence reservation".into(),
+        )
+        .into());
+    }
+
+    let (next, boot) = prepare_cut(&record.head, store, reference).await?;
+    let update = prepare_head_body(store, record, &next).await?;
+    update
+        .commit(store, async || {
+            // Register after observing the head token. Supersession first closes
+            // admission, then spends any head token an admitted pin could use.
+            boot_fence::register_cut_pin(store, &next).await?;
+            require_current_boot(store, &next.owner, boot).await
+        })
+        .await
+}
+
+pub(crate) async fn fence_cut_pin(
+    store: &impl ObjectStore,
+    node: &str,
+    boot: u64,
+    scope: &ManifestScope,
+    epoch: Epoch,
+    can_fence: impl AsyncFnOnce() -> Result<bool, CoordError>,
+) -> Result<bool, CoordError> {
+    let record = match load_head_record(store, scope.partition_id()).await {
+        Ok(record) => record,
+        Err(CoordError::HeadNotFound(_)) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    // Pins cannot start from a reservation. Its CAS already spent the prior token.
+    let head = &record.head;
+    if record.retirement.is_some()
+        || head.generation != scope.generation().get()
+        || head.owner != node
+        || head.owner_node_epoch != boot
+        || head.epoch != epoch
+    {
+        return Ok(true);
+    }
+    invalidate_cut_token(store, record, can_fence).await
+}
+
+async fn invalidate_cut_token(
+    store: &impl ObjectStore,
+    record: HeadRecord,
+    can_fence: impl AsyncFnOnce() -> Result<bool, CoordError>,
+) -> Result<bool, CoordError> {
+    let path = head_path(&record.head.partition_id)?;
+    // A same-revision rewrite must use distinct bytes even for content-based tokens.
+    // A new logical revision or cut reference can drop the serial because it cannot repeat these bytes.
+    let serial = record
+        .journal_cut_fence_serial
+        .map_or(Some(NonZeroU64::MIN), |serial| serial.checked_add(1))
+        .ok_or_else(|| CoordError::Codec("journal cut fence serial overflow".into()))?;
+    let body = record.head.encode_with_fence_serial(Some(serial))?;
+    if !can_fence().await? {
+        return Ok(false);
+    }
+    let expected = record.physical_token;
+    let message = match store
+        .put(&path, body, PutMode::Update(expected.clone()))
+        .await
+    {
+        Ok(_) => return Ok(true),
+        Err(StoreError::Precondition(_)) => format!("journal cut fence conflict at {path}"),
+        Err(StoreError::Indeterminate(message)) => message,
+        Err(err) => return Err(err.into()),
+    };
+    // A conflicting version visible to the write may still need durable readback.
+    match load_head_record(store, &record.head.partition_id).await {
+        Ok(current) if current.physical_token != expected => Ok(true),
+        Err(err @ (CoordError::Codec(_) | CoordError::InvalidId { .. })) => Err(err),
+        _ => Err(CoordError::AmbiguousWrite(message)),
+    }
+}
+
+async fn prepare_cut(
+    head: &PartitionHead,
+    store: &impl ObjectStore,
+    reference: ArchivedJournalCutRef,
+) -> Result<(PartitionHead, NonZeroU64), CoordError> {
+    let watermark = require_legacy_cut_head(head, reference)?;
+    let scope = cut_scope(head)?;
+    let cut = ArchivedJournalCut::load(store, &scope, reference)
+        .await
+        .map_err(cut_error)?;
+    let (owner, boot, epoch) = cut.owner();
+    let replay = cut.replay_context(&scope).map_err(cut_error)?;
+    if owner != head.owner
+        || boot.get() != head.owner_node_epoch
+        || epoch != head.epoch
+        || cut.previous() != head.archived_journal_cut()
+        || replay.expiration_point().position > watermark
+    {
+        return Err(CoordError::InvalidTransition(
+            "journal cut does not match the observed owner, preceding cut, or A5 watermark".into(),
+        ));
+    }
+    cut.verify_previous(store, &scope, &replay)
+        .await
+        .map_err(cut_error)?;
+    let mut next = head.clone();
+    next.archived_journal_cut = Some(Box::new(reference));
+    Ok((next, boot))
+}
+
+fn require_legacy_cut_head(
+    head: &PartitionHead,
+    reference: ArchivedJournalCutRef,
+) -> Result<LogPosition, CoordError> {
+    head.require_active_state()?;
+    if head.a5_archive_mode() != A5ArchiveMode::Legacy
+        || head.shared_a5_since_epoch.is_some()
+        || reference.head_revision().get() != head.revision
+    {
+        return Err(CoordError::InvalidTransition(
+            "journal cut must use the exact legacy A5 head".into(),
+        ));
+    }
+    head.acknowledged_a5_position().ok_or_else(|| {
+        CoordError::InvalidTransition("journal cut requires an activated legacy A5 owner".into())
+    })
+}
+
+fn cut_scope(head: &PartitionHead) -> Result<ManifestScope, CoordError> {
+    let generation = NonZeroU64::new(head.generation)
+        .ok_or_else(|| CoordError::Codec("head generation must be positive".into()))?;
+    ManifestScope::new(generation, &head.partition_id)
+        .map_err(|error| CoordError::Codec(error.to_string()))
+}
+
+fn cut_error(error: ArchivedJournalCutError) -> CoordError {
+    match error {
+        ArchivedJournalCutError::Store(error) => CoordError::Store(error),
+        ArchivedJournalCutError::Coord(error) => error,
+        other => CoordError::Codec(other.to_string()),
+    }
+}

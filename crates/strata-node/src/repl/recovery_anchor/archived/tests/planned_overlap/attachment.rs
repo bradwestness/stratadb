@@ -9,13 +9,13 @@ use super::*;
 
 #[tokio::test]
 async fn planned_restore_reports_handoff_during_final_attachment_before_appending() {
-    handoff_during_final_attachment(false, false).await;
-    handoff_during_final_attachment(true, false).await;
+    Box::pin(handoff_during_final_attachment(false, false)).await;
+    Box::pin(handoff_during_final_attachment(true, false)).await;
 }
 
 #[tokio::test]
 async fn planned_restore_reports_handoff_during_pinned_checkpoint_attachment() {
-    handoff_during_final_attachment(true, true).await;
+    Box::pin(handoff_during_final_attachment(true, true)).await;
 }
 
 #[tokio::test]

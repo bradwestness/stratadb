@@ -1,5 +1,7 @@
 //! Serializes boot retirement and physical stream sealing with head transitions.
 
+use std::num::NonZeroU64;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Object, ObjectStore, PutMode, StoreError, VersionToken};
@@ -26,30 +28,34 @@ pub(super) struct HeadRetirement {
 }
 
 #[derive(Deserialize)]
-struct RetirementFields {
+struct HeadRecordFields {
     boot_retirement: Option<HeadRetirement>,
     retirement_revision: Option<u64>,
     retirement_checkpoint_revision: Option<u64>,
     retirement_staged_a5_revision: Option<u64>,
     retirement_shared_a5_revision: Option<u64>,
+    retirement_journal_cut_revision: Option<u64>,
 }
 
 pub(super) struct HeadRecord {
     pub head: PartitionHead,
     pub physical_token: VersionToken,
     pub retirement: Option<HeadRetirement>,
+    pub journal_cut_fence_serial: Option<NonZeroU64>,
 }
 
 impl HeadRecord {
     pub fn decode(object: Object) -> Result<Self, CoordError> {
-        let head = PartitionHead::from_json_bytes(&object.bytes)?;
-        let fields: RetirementFields = serde_json::from_slice(&object.bytes)
-            .map_err(|err| CoordError::Codec(format!("decode head retirement: {err}")))?;
+        let (head, journal_cut_fence_serial) =
+            PartitionHead::decode_with_fence_serial(&object.bytes)?;
+        let fields: HeadRecordFields = serde_json::from_slice(&object.bytes)
+            .map_err(|err| CoordError::Codec(format!("decode head record fields: {err}")))?;
         let marked = fields
             .retirement_revision
             .or(fields.retirement_checkpoint_revision)
             .or(fields.retirement_staged_a5_revision)
             .or(fields.retirement_shared_a5_revision)
+            .or(fields.retirement_journal_cut_revision)
             .is_some();
         if marked != fields.boot_retirement.is_some() {
             return Err(CoordError::Codec(
@@ -65,6 +71,7 @@ impl HeadRecord {
             head,
             physical_token: object.token,
             retirement: fields.boot_retirement,
+            journal_cut_fence_serial,
         })
     }
 
@@ -176,6 +183,7 @@ impl HeadRetirement {
             ("checkpoint_revision", "retirement_checkpoint_revision"),
             ("staged_a5_revision", "retirement_staged_a5_revision"),
             ("shared_a5_revision", "retirement_shared_a5_revision"),
+            ("journal_cut_revision", "retirement_journal_cut_revision"),
         ] {
             if let Some(revision) = fields.remove(old) {
                 fields.insert(new.into(), revision);
