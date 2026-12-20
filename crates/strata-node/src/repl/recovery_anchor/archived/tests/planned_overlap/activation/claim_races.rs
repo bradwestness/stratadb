@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use strata_substrate::{ByteRange, Object, ObjectMeta, PutMode, Redundancy, StoreError, Stored};
 
+use crate::archive::{CatalogDraft, publish_catalog};
 use crate::coord::head::head_path;
 
 use super::*;
@@ -184,6 +185,8 @@ impl ResetOnRead {
 
 pub(super) struct ActivationStore {
     pub(super) fixture: Fixture,
+    pub(super) late_catalog: Mutex<Option<CatalogDraft>>,
+    pub(super) late_segment: Mutex<Option<(u64, LogEntry)>>,
     reset: Option<ResetOnRead>,
 }
 
@@ -191,6 +194,8 @@ impl ActivationStore {
     pub(super) fn new(fixture: Fixture) -> Self {
         Self {
             fixture,
+            late_catalog: Mutex::new(None),
+            late_segment: Mutex::new(None),
             reset: None,
         }
     }
@@ -202,7 +207,27 @@ impl ObjectStore for ActivationStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let object = self.fixture.store.get(path, range).await?;
+        let result = self.fixture.store.get(path, range).await;
+        if matches!(result, Err(StoreError::NotFound(_))) {
+            let late_segment = {
+                let mut pending = self.late_segment.lock().unwrap();
+                pending
+                    .as_ref()
+                    .is_some_and(|(sequence, _)| path == &slot_path(&self.fixture, *sequence))
+                    .then(|| pending.take().unwrap())
+            };
+            if let Some((sequence, entry)) = late_segment {
+                self.fixture
+                    .persist_slot(
+                        &self.fixture.head,
+                        self.fixture.head.retention_class,
+                        sequence,
+                        &[entry],
+                    )
+                    .await;
+            }
+        }
+        let object = result?;
         if let Some(reset) = &self.reset
             && reset.triggers(&self.fixture, path).await
         {
@@ -225,7 +250,17 @@ impl ObjectStore for ActivationStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        self.fixture.store.put(path, body, mode).await
+        let written = self.fixture.store.put(path, body, mode).await?;
+        if path == &head_path(PARTITION).unwrap() {
+            let draft = self.late_catalog.lock().unwrap().take();
+            if let Some(draft) = draft {
+                publish_catalog(&self.fixture.store, self.fixture.head.generation, &draft)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        Ok(written)
     }
 
     async fn list(

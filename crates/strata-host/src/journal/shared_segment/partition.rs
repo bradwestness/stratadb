@@ -282,7 +282,7 @@ impl PartitionJournal {
             entries: entries.to_vec(),
         };
         let operation = match guard {
-            Some((anchor, epoch)) => Operation::GuardedAppend(op, anchor.clone(), epoch),
+            Some((anchor, epoch)) => Operation::GuardedWrite(op, anchor.clone(), epoch),
             None => Operation::Write(op),
         };
         self.submit(operation, bytes).await
@@ -405,6 +405,23 @@ impl LogDevice for PartitionJournal {
     ) -> Result<(), LogError> {
         self.submit(
             Operation::Write(JournalOp::RecoveryCheckpoint(checkpoint)),
+            CHECKPOINT_RECORD_BYTES,
+        )
+        .await
+    }
+
+    async fn save_recovery_checkpoint_with_replay_anchor(
+        &self,
+        anchor: &LogReplayAnchor,
+        epoch: Epoch,
+        checkpoint: LogRecoveryCheckpoint,
+    ) -> Result<(), LogError> {
+        self.submit(
+            Operation::GuardedWrite(
+                JournalOp::RecoveryCheckpoint(checkpoint),
+                anchor.clone(),
+                epoch,
+            ),
             CHECKPOINT_RECORD_BYTES,
         )
         .await

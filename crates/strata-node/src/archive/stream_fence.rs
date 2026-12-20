@@ -48,6 +48,8 @@ pub enum FenceError {
     Coordination(#[from] CoordError),
     #[error(transparent)]
     StagedAdmission(ReplError),
+    #[error("protected recovery checkpoint admission: {0}")]
+    CheckpointAdmission(ReplError),
     #[error(transparent)]
     Read(#[from] ArchiveReadError),
     #[error(transparent)]
@@ -171,6 +173,19 @@ impl<'a, S: ObjectStore> ArchiveFenceCursor<'a, S> {
             created_at_ms,
             position: FencePosition::Inspect(1),
         })
+    }
+
+    pub(super) fn bind_confirmed_seal(&mut self, fence: SegmentFence) -> Result<(), FenceError> {
+        let path = segment_path_in(
+            Some(&self.partition),
+            self.generation,
+            self.class,
+            &self.incarnation.node_id,
+            self.incarnation.node_epoch,
+            fence.sequence,
+        )?;
+        self.position = FencePosition::Sealed(path, fence);
+        Ok(())
     }
 
     /// Reads one physical slot and seals a gap using the caller's established

@@ -1,5 +1,7 @@
 //! Reads the full trusted journal prefix of a physically sealed stream.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectStore, VersionToken};
 use thiserror::Error;
@@ -57,6 +59,7 @@ pub struct TakeoverSnapshot<'a, S> {
     store: &'a S,
     head: PartitionHead,
     token: VersionToken,
+    pub(crate) checkpoint_plan: Option<Arc<super::CheckpointReadPlan>>,
 }
 
 impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
@@ -67,7 +70,18 @@ impl<'a, S: ObjectStore> TakeoverSnapshot<'a, S> {
     }
 
     pub(crate) const fn from_claim(store: &'a S, head: PartitionHead, token: VersionToken) -> Self {
-        Self { store, head, token }
+        Self {
+            store,
+            head,
+            token,
+            checkpoint_plan: None,
+        }
+    }
+
+    pub(crate) fn with_checkpoint_plan(&self, plan: Arc<super::CheckpointReadPlan>) -> Self {
+        let mut snapshot = Self::from_claim(self.store, self.head.clone(), self.token.clone());
+        snapshot.checkpoint_plan = Some(plan);
+        snapshot
     }
 
     /// Select all streams and build the successor from this head.

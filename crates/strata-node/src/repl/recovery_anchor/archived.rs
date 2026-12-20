@@ -4,12 +4,13 @@ use sha2::{Digest, Sha256};
 use strata_substrate::{LogDevice, LogEntry, LogPoint, LogPosition, ObjectStore};
 
 use crate::archive::{
-    CheckpointRecovery, FencedReplayError, RecoveryError, ReplayError, TakeoverSnapshot,
+    CheckpointReadPlan, CheckpointRecovery, FencedReplayError, PlannedCheckpointReplay,
+    RecoveryError, ReplayError, TakeoverSnapshot,
 };
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::repl::{FencedRestoreError, ReplError, ReplicaState};
 
-use super::{digest_entries, hash_entry, scoped_digest};
+use super::{digest_entries, hash_entry, matches_history, scoped_digest};
 
 #[cfg(test)]
 mod tests;
@@ -17,10 +18,40 @@ mod tests;
 /// Streams the canonical archive while checking its full transcript at the reclaimed cut.
 /// Entries are provisional until the cursor reaches and validates that cut.
 pub(in crate::repl) struct ArchivedTranscript<'a, S> {
-    recovery: CheckpointRecovery<'a, S>,
+    recovery: TranscriptRecovery<'a, S>,
     cut: SealedRecoveryAnchor,
     digest: Sha256,
     complete: bool,
+}
+
+enum TranscriptRecovery<'a, S> {
+    Discover(Box<CheckpointRecovery<'a, S>>),
+    Planned(Box<PlannedCheckpointReplay<'a, S>>),
+}
+
+pub(super) async fn checkpoint_read_plan(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    cut: SealedRecoveryAnchor,
+    remaining_slots: &mut u64,
+) -> Result<(CheckpointReadPlan, Sha256), FencedRestoreError> {
+    let mut recovery = CheckpointRecovery::open(snapshot)
+        .await
+        .map_err(replay_error)?;
+    recovery.record_plan();
+    let mut transcript = ArchivedTranscript {
+        recovery: TranscriptRecovery::Discover(Box::new(recovery)),
+        cut,
+        digest: scoped_digest(snapshot.head()),
+        complete: false,
+    };
+    transcript.finish(remaining_slots).await?;
+    match transcript.recovery {
+        TranscriptRecovery::Discover(mut recovery) => recovery
+            .take_plan()
+            .map(|plan| (plan, transcript.digest))
+            .ok_or(FencedRestoreError::ReplayChanged),
+        TranscriptRecovery::Planned(_) => Err(FencedRestoreError::ReplayChanged),
+    }
 }
 
 impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
@@ -28,10 +59,17 @@ impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
         snapshot: &'a TakeoverSnapshot<'a, S>,
         cut: SealedRecoveryAnchor,
     ) -> Result<Self, FencedRestoreError> {
+        let recovery = if let Some(plan) = &snapshot.checkpoint_plan {
+            TranscriptRecovery::Planned(Box::new(PlannedCheckpointReplay::new(snapshot, plan)))
+        } else {
+            TranscriptRecovery::Discover(Box::new(
+                CheckpointRecovery::open(snapshot)
+                    .await
+                    .map_err(replay_error)?,
+            ))
+        };
         Ok(Self {
-            recovery: CheckpointRecovery::open(snapshot)
-                .await
-                .map_err(replay_error)?,
+            recovery,
             cut,
             digest: scoped_digest(snapshot.head()),
             complete: false,
@@ -45,12 +83,12 @@ impl<'a, S: ObjectStore> ArchivedTranscript<'a, S> {
         if self.complete {
             return Ok(None);
         }
-        let entry = self
-            .recovery
-            .next_entry(remaining_slots)
-            .await
-            .map_err(replay_error)?
-            .ok_or(FencedRestoreError::Anchor(self.cut.point))?;
+        let entry = match &mut self.recovery {
+            TranscriptRecovery::Discover(recovery) => recovery.next_entry(remaining_slots).await,
+            TranscriptRecovery::Planned(recovery) => recovery.next_entry(remaining_slots).await,
+        }
+        .map_err(replay_error)?
+        .ok_or(FencedRestoreError::Anchor(self.cut.point))?;
         hash_entry(&mut self.digest, &entry);
         if entry.position == self.cut.point.position {
             verify_digest(&self.cut, &entry, self.digest.clone().finalize().into())?;
@@ -87,16 +125,27 @@ pub(in crate::repl) async fn capture_reclaimed(
     point: LogPoint,
     remaining_slots: &mut u64,
 ) -> Result<SealedRecoveryAnchor, FencedRestoreError> {
-    let barrier = snapshot.recovery_anchor_barrier(point).await?;
-    let barrier = barrier
-        .filter(|_| point.position >= base.position)
-        .ok_or(FencedRestoreError::Anchor(point))?;
-    if barrier.position > base.position
-        && local.barrier_position_for_epoch(barrier.epoch).await != Some(barrier.position)
+    checkpoint_candidate(log, local, snapshot, base, point, remaining_slots)
+        .await?
+        .ok_or(FencedRestoreError::Anchor(point))
+}
+
+pub(super) async fn checkpoint_candidate(
+    log: &impl LogDevice,
+    local: &ReplicaState,
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    base: LogPoint,
+    point: LogPoint,
+    remaining_slots: &mut u64,
+) -> Result<Option<SealedRecoveryAnchor>, FencedRestoreError> {
+    if point.position < base.position
+        || !matches_history(local, snapshot, point, base.position).await?
     {
-        return Err(FencedRestoreError::Anchor(point));
+        return Ok(None);
     }
-    let digest = reclaimed_digest(
+    // Checkpoint replay starts at position 1 and validates each entry against
+    // the pinned activation bounds, including barriers removed by the cut.
+    Ok(reclaimed_digest(
         log,
         local,
         snapshot,
@@ -105,8 +154,7 @@ pub(in crate::repl) async fn capture_reclaimed(
         Some(remaining_slots),
     )
     .await?
-    .ok_or(FencedRestoreError::Anchor(point))?;
-    Ok(SealedRecoveryAnchor { point, digest })
+    .map(|digest| SealedRecoveryAnchor { point, digest }))
 }
 
 pub(super) async fn reclaimed_digest(
@@ -148,7 +196,7 @@ pub(super) async fn reclaimed_digest(
     Ok(digest)
 }
 
-async fn extend_retained(
+pub(super) async fn extend_retained(
     log: &impl LogDevice,
     local: &ReplicaState,
     point: LogPoint,

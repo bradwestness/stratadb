@@ -340,7 +340,7 @@ pub(super) async fn put_upload(fixture: &Fixture, entries: &[LogEntry]) {
     put_upload_in_epoch(fixture, fixture.head.epoch, entries).await;
 }
 
-async fn put_upload_in_epoch(fixture: &Fixture, epoch: Epoch, entries: &[LogEntry]) {
+pub(super) async fn put_upload_in_epoch(fixture: &Fixture, epoch: Epoch, entries: &[LogEntry]) {
     let path = degraded_segment_path(
         PARTITION,
         epoch,

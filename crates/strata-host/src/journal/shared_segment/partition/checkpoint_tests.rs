@@ -26,6 +26,56 @@ fn entry(position: u64) -> LogEntry {
 }
 
 #[tokio::test]
+async fn guarded_checkpoint_requires_the_same_attachment_and_promise() {
+    let dir = TempDir::new().unwrap();
+    let logs = PartitionJournals::open(dir.path(), JournalConfig::default()).unwrap();
+    let partition = logs.partition(7).await.unwrap();
+    let save = checkpoint(1, 0x42);
+    let epoch = save.point.epoch;
+    partition
+        .save_meta(&ReplicaMeta {
+            promised_epoch: epoch,
+            ..ReplicaMeta::default()
+        })
+        .await
+        .unwrap();
+    partition.reset(save.point).await.unwrap();
+    let anchor = partition
+        .with_replay_anchor(|anchor| anchor)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (reset, write) = tokio::join!(
+        biased;
+        partition.reset(save.point),
+        partition.save_recovery_checkpoint_with_replay_anchor(&anchor, epoch, save),
+    );
+    reset.unwrap();
+    assert!(matches!(write, Err(LogError::ReplayAnchorChanged)));
+    assert_eq!(partition.load_recovery_checkpoint().await.unwrap(), None);
+
+    let current = partition
+        .with_replay_anchor(|anchor| anchor)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        partition
+            .save_recovery_checkpoint_with_replay_anchor(&current, Epoch(3), save)
+            .await,
+        Err(LogError::ReplayAnchorChanged)
+    ));
+    partition
+        .save_recovery_checkpoint_with_replay_anchor(&current, epoch, save)
+        .await
+        .unwrap();
+    assert_eq!(
+        partition.load_recovery_checkpoint().await.unwrap(),
+        Some(save)
+    );
+}
+
+#[tokio::test]
 async fn checkpoint_survives_sealing_and_restart_and_reset_clears_it() {
     let dir = TempDir::new().unwrap();
     let config = JournalConfig {

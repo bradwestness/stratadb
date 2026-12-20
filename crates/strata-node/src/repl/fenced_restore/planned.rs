@@ -83,6 +83,7 @@ pub(super) async fn verify_prefix<'a, S: ObjectStore>(
         canonical_reads: CanonicalReadBudget::new(Some(remaining_slots)).into(),
         second_pass_slots,
         attachment,
+        checkpoint_plan: snapshot.checkpoint_plan.clone(),
     })
 }
 

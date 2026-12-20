@@ -198,6 +198,7 @@ pub(super) struct VerifiedPrefix {
     canonical_reads: Mutex<CanonicalReadBudget>,
     second_pass_slots: u64,
     attachment: Option<LogReplayAnchor>,
+    pub(super) checkpoint_plan: Option<Arc<crate::archive::CheckpointReadPlan>>,
 }
 
 /// Check the pinned recovery boundary before publishing a sealed-only claim.
@@ -409,6 +410,7 @@ async fn verify_prefix<'a, S: ObjectStore>(
         canonical_reads: CanonicalReadBudget::new(None).into(),
         second_pass_slots: 0,
         attachment: None,
+        checkpoint_plan: None,
     };
     let mut budget = ReplayBudget::default();
     for source in sources {

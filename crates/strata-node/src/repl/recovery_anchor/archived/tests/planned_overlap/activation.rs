@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,15 +11,77 @@ use crate::coord::{LivenessTracker, StormGuard};
 use crate::repl::failover::ClaimReadiness;
 use crate::repl::fenced_restore::write_restore;
 use crate::repl::{
-    DegradedSegment, FailoverOutcome, FencedTakeoverPlan, PartitionOwner, decode_rpc,
-    degraded_segment_path, takeover_and_activate_from_archive, verify_legacy_archive_startup,
+    DegradedSegment, FailoverOutcome, FencedTakeoverPlan, PartitionOwner, ProtectedArchiveTakeover,
+    ProtectedTakeoverError, decode_rpc, degraded_segment_path, takeover_and_activate_from_archive,
+    takeover_and_activate_protected, verify_legacy_archive_startup,
 };
 
-use super::legacy_uploads::put_upload;
+use super::legacy_uploads::{put_upload, put_upload_in_epoch};
 use super::*;
 
 mod claim_races;
+mod preparation;
 use claim_races::ActivationStore;
+
+#[tokio::test]
+async fn protected_takeover_uses_confirmed_seals_after_reclaiming_the_local_prefix() {
+    let fixture = Fixture::new().await;
+    prepare_overlap(&fixture, fixture.entries[1].clone()).await;
+    put_upload(&fixture, &fixture.entries[..3]).await;
+    seal(&fixture, &fixture.store, 3).await;
+    let env = activation_env(fixture);
+    let outcome = take_over_protected(&env).await.unwrap();
+
+    let FailoverOutcome::BecameOwner {
+        owner, barrier_pos, ..
+    } = outcome
+    else {
+        panic!("expected a protected takeover");
+    };
+    assert!(owner.head().activated);
+    assert_eq!(barrier_pos, LogPosition(6));
+    let fixture = env.fixture();
+    let saved = fixture
+        .log
+        .load_recovery_checkpoint()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.point, point(&fixture.entries[3]));
+    assert_eq!(
+        fixture.log.read(LogPosition(1), 8).await.unwrap(),
+        [
+            fixture.entries[3].clone(),
+            write(5, b"restored"),
+            barrier(6, 2),
+        ]
+    );
+}
+
+async fn take_over_protected(
+    env: &ActivationEnv,
+) -> Result<FailoverOutcome, ProtectedTakeoverError> {
+    let fixture = env.fixture();
+    let original = TakeoverSnapshot::load(env.primary_store(), PARTITION)
+        .await
+        .unwrap();
+    let request = ProtectedArchiveTakeover {
+        snapshot: &original,
+        local_replica: Arc::clone(&fixture.local),
+        historical_classes: BTreeMap::new(),
+        base_stagger: Duration::ZERO,
+    };
+
+    Box::pin(takeover_and_activate_protected(
+        env,
+        "node-b",
+        &mut LivenessTracker::default(),
+        &mut StormGuard::default(),
+        request,
+        |_, _| FenceRetention::Protected(env.primary_store()),
+    ))
+    .await
+}
 
 #[tokio::test]
 async fn fresh_planned_takeover_activates_with_a_reclaimed_legacy_upload() {

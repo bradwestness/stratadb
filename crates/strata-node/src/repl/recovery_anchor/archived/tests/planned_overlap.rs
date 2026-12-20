@@ -265,7 +265,7 @@ fn slot_path(fixture: &Fixture, sequence: u64) -> ObjectPath {
     segment_path(
         fixture.head.generation,
         fixture.head.retention_class,
-        NODE,
+        &fixture.head.owner,
         fixture.head.owner_node_epoch,
         sequence,
     )
