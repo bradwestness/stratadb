@@ -14,6 +14,101 @@ use super::{
 };
 
 impl ReclaimedJournalStartup {
+    /// Verifies a shared A5 owner's earlier cut and retained quorum barrier for an ordinary restart.
+    /// The caller must provide the configured protected retention policy.
+    pub async fn prepare_shared_quorum_owner_at_head<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        node_id: &str,
+        record: (PartitionHead, VersionToken),
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<Option<Self>, DocError> {
+        let head = &record.0;
+        if head.owner != node_id || !retention.protects(head.retention_class) {
+            return Err(ReclaimedReplayError::Invalid(
+                "reclaimed shared quorum startup requires a local owner with protected retention",
+            )
+            .into());
+        }
+        let Some(mut proof) = Self::prepare_at_head(env, replica, Some(node_id), record).await?
+        else {
+            return Ok(None);
+        };
+        let base = proof.anchor.base.point;
+        let missing = || {
+            ReclaimedReplayError::Invalid(
+                "reclaimed shared quorum startup requires its retained activation barrier",
+            )
+        };
+        let epoch = proof
+            .head
+            .shared_quorum_replay_epoch(base)
+            .ok_or_else(missing)?;
+        let barrier = proof
+            .published_barrier(env, epoch)
+            .await?
+            .filter(|point| point.position > base.position)
+            .ok_or_else(missing)?;
+        let entry = entry_at(replica, barrier).await.ok_or_else(missing)?;
+        if !LogRecord::decode(&entry.payload)
+            .is_ok_and(|record| record == LogRecord::Barrier { epoch })
+        {
+            return Err(missing().into());
+        }
+        proof
+            .verify_shared_quorum_cut(env, replica, retention)
+            .await?;
+        proof.verified_shared_quorum_barrier = Some(barrier);
+        Ok(Some(proof))
+    }
+
+    /// Verifies a shared A5 quorum replica's cut and independent local commit evidence.
+    pub async fn prepare_shared_quorum_replica_at_head<E: SharedPrimaryStore>(
+        env: &E,
+        replica: &ReplicaState,
+        record: (PartitionHead, VersionToken),
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<Option<Self>, DocError> {
+        let head = &record.0;
+        if head.degraded
+            || head.sealed_recovery_required
+            || head.shared_a5_since_epoch.is_none()
+            || !retention.protects(head.retention_class)
+        {
+            return Err(ReclaimedReplayError::Invalid(
+                "reclaimed shared quorum replica startup requires a protected shared quorum",
+            )
+            .into());
+        }
+        let Some(proof) = Self::prepare_at_head(env, replica, None, record).await? else {
+            return Ok(None);
+        };
+        proof
+            .verify_shared_quorum_cut(env, replica, retention)
+            .await?;
+        Ok(Some(proof))
+    }
+
+    async fn verify_shared_quorum_cut<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+        replica: &ReplicaState,
+        retention: &CheckpointRetentionPolicy,
+    ) -> Result<(), DocError> {
+        let scope = super::startup_scope(&self.head)?;
+        let context = DocumentReplayContext::from_base(&self.anchor.base, &scope)?;
+        verify_archived_cut(
+            env,
+            replica,
+            &self.head,
+            &self.token,
+            &context,
+            Some(retention),
+            ArchivedCutEvidence::Standby,
+        )
+        .await
+    }
+
     /// Verifies the archived cut before restarting an ordinary owner for shared A5 cutover.
     /// The caller must configure continuous archive protection and hold the journal exclusively.
     pub async fn prepare_shared_cutover_at_head<E: SharedPrimaryStore>(

@@ -21,6 +21,8 @@ pub(crate) enum ReclaimedStartupTarget<'a> {
     PendingSealedOwner(&'a str, &'a CheckpointRetentionPolicy),
     ActiveStagedOwner(&'a str, &'a CheckpointRetentionPolicy),
     ActiveSharedOwner(&'a str, &'a CheckpointRetentionPolicy),
+    SharedQuorumOwner(&'a str, &'a CheckpointRetentionPolicy),
+    SharedQuorumReplica(&'a CheckpointRetentionPolicy),
     SharedStandby(&'a str, &'a CheckpointRetentionPolicy),
     SharedCutover(&'a str, &'a CheckpointRetentionPolicy),
 }
@@ -41,6 +43,9 @@ impl<'a> ReclaimedStartupTarget<'a> {
         let Some(streams) = streams else {
             return Ok(Self::LocalNode(node_id));
         };
+        if let Some(target) = Self::for_shared_quorum(network, streams, head, node_id, base)? {
+            return Ok(target);
+        }
         if let Some(watermark) =
             verify_protected_restart(network, streams, head, node_id, Some(base))?
         {
@@ -57,6 +62,31 @@ impl<'a> ReclaimedStartupTarget<'a> {
             return Ok(Self::SharedStandby(node_id, streams.retention()));
         }
         Ok(Self::LocalNode(node_id))
+    }
+
+    fn for_shared_quorum(
+        network: &NetworkConfig,
+        streams: &'a ProtectedStreams,
+        head: &PartitionHead,
+        node_id: &'a str,
+        base: LogPoint,
+    ) -> Result<Option<Self>> {
+        let retention = streams.retention();
+        let target = if head.owner == node_id {
+            head.shared_quorum_replay_epoch(base)
+                .map(|_| Self::SharedQuorumOwner(node_id, retention))
+        } else {
+            (network.shared_only_a5
+                && !head.degraded
+                && !head.sealed_recovery_required
+                && head.shared_a5_since_epoch.is_some())
+            .then_some(Self::SharedQuorumReplica(retention))
+        };
+        ensure!(
+            target.is_none() || (network.stages_a5() && streams.includes(head)),
+            "reclaimed shared quorum startup requires matching protected archive settings"
+        );
+        Ok(target)
     }
 
     fn for_protected_owner(
@@ -110,6 +140,7 @@ impl<'a> ReclaimedStartupTarget<'a> {
             | Self::PendingLegacyRegrow(node_id, _)
             | Self::PendingStagedRegrow(node_id, _, _)
             | Self::StagedOwnerWithLocalSuffix(node_id, _)
+            | Self::SharedQuorumOwner(node_id, _)
             | Self::ActiveStagedOwner(node_id, _)
             | Self::SharedCutover(node_id, _) => Some(node_id),
             _ => None,
@@ -156,6 +187,18 @@ impl<'a> ReclaimedStartupTarget<'a> {
             Self::ActiveSharedOwner(node_id, retention) => {
                 ReclaimedJournalStartup::prepare_active_shared_owner_at_head(
                     env, replica, node_id, record, retention,
+                )
+                .await
+            }
+            Self::SharedQuorumOwner(node_id, retention) => {
+                ReclaimedJournalStartup::prepare_shared_quorum_owner_at_head(
+                    env, replica, node_id, record, retention,
+                )
+                .await
+            }
+            Self::SharedQuorumReplica(retention) => {
+                ReclaimedJournalStartup::prepare_shared_quorum_replica_at_head(
+                    env, replica, record, retention,
                 )
                 .await
             }

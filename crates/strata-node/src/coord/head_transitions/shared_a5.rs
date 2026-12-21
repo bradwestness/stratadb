@@ -2,9 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use strata_substrate::LogPoint;
+use strata_substrate::{Epoch, LogPoint};
 
-use crate::coord::{A5ArchiveMode, OwnerHistoryEntry, TierProfile};
+use crate::coord::{A5ArchiveMode, OwnerHistoryEntry, PartitionState, TierProfile};
 
 use super::{CoordError, PartitionHead, next_revision};
 
@@ -13,6 +13,34 @@ impl PartitionHead {
     #[must_use]
     pub const fn uses_shared_a5(&self) -> bool {
         self.degraded && self.shared_a5_since_epoch.is_some()
+    }
+
+    /// Identifies the quorum epoch whose retained barrier can admit an earlier shared cut,
+    /// including when an unactivated shrink still carries the prior quorum.
+    #[must_use]
+    pub fn shared_quorum_replay_epoch(&self, base: LogPoint) -> Option<Epoch> {
+        if self.sealed_recovery_required
+            || self.shared_a5_since_epoch.is_none()
+            || self.state != PartitionState::Active
+            || self.tier_profile != TierProfile::Full
+        {
+            return None;
+        }
+        if self.activated {
+            if self.degraded {
+                return None;
+            }
+            return self
+                .owner_history
+                .get(&self.epoch.0)
+                .and_then(|entry| entry.first_position)
+                .filter(|position| *position > base.position)
+                .map(|_| self.epoch);
+        }
+        self.prev_quorum
+            .as_ref()
+            .filter(|prior| prior.replicas.contains(&self.owner) && prior.epoch > base.epoch)
+            .map(|prior| prior.epoch)
     }
 
     /// Whether a new boot must recover an A5 prefix through protected seals.
