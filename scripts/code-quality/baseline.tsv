@@ -11,8 +11,6 @@ lines	crates/strata-sim/tests/doc_mutations.rs		2805
 lines	crates/strata-sim/tests/repl_protocol.rs		3695
 lines	crates/strata-sim/tests/shrink_regrow_failover.rs		1534
 lines	crates/strata-sim/tests/sim_harness.rs		1865
-lines	site/index.html		998
-lines	site/styles.css		1954
 complexity	crates/strata-cli/src/target.rs	resolve_adapter_target	40
 complexity	crates/strata-cloud/src/gcs_wire_server.rs	read_request	16
 complexity	crates/strata-host/src/journal/header.rs	SegmentHeader::decode	21

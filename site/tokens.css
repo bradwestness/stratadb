@@ -1,0 +1,159 @@
+/* ==========================================================================
+   StrataDB Design Tokens — Alpine Precision (Dark & Light Themes)
+   Anchored to the StrataDB mark: alpine slate, terracotta, and glacier blue.
+   ========================================================================== */
+
+:root,
+[data-theme="dark"] {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Core surfaces & typography */
+  --bg: #0b111b;
+  --bg-alt: #0f1724;
+  --surface: #131d2d;
+  --surface-hover: #182538;
+  --surface-subtle: #0e1623;
+  --border: rgba(148, 163, 184, 0.15);
+  --border-strong: rgba(148, 163, 184, 0.28);
+  --text: #cbd5e1;
+  --text-strong: #f8fafc;
+  --muted: #8a9bb2;
+
+  /* Logo-derived strata accents */
+  --accent: #f97316;
+  --accent-hover: #fb923c;
+  --accent-soft: rgba(249, 115, 22, 0.12);
+  --accent-border: rgba(249, 115, 22, 0.34);
+
+  --glacier: #38bdf8;
+  --glacier-soft: rgba(56, 189, 248, 0.11);
+  --glacier-border: rgba(56, 189, 248, 0.3);
+
+  --ochre: #e2a85c;
+  --ochre-soft: rgba(226, 168, 92, 0.12);
+  --ochre-border: rgba(226, 168, 92, 0.3);
+
+  /* Code & syntax */
+  --code-bg: #080d16;
+  --code-header: #0d1522;
+  --code-border: rgba(148, 163, 184, 0.16);
+  --inline-code-bg: rgba(148, 163, 184, 0.11);
+  --inline-code-text: #e2e8f0;
+  --tok-kw: #fb923c;
+  --tok-ty: #7dd3fc;
+  --tok-fn: #d8b4fe;
+  --tok-str: #fde68a;
+  --tok-num: #7dd3fc;
+  --tok-cm: #7c8ea6;
+
+  /* Alpine hero horizon */
+  --hero-sky-top: #070c14;
+  --hero-sky-mid: #0d1726;
+  --hero-sky-bottom: #142235;
+  --topo-stroke: rgba(148, 163, 184, 0.11);
+  --ridge-far: #152438;
+  --ridge-snow: rgba(241, 245, 249, 0.14);
+  --ridge-mid: #271e1e;
+  --ridge-mid-edge: rgba(249, 115, 22, 0.34);
+  --ridge-near: #0b111b;
+  --ridge-near-edge: rgba(56, 189, 248, 0.22);
+
+  /* Elevation */
+  --topbar-bg: rgba(11, 17, 27, 0.82);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.32);
+  --shadow-lg: 0 20px 44px rgba(0, 0, 0, 0.42);
+}
+
+[data-theme="light"] {
+  --bg: #f8fafc;
+  --bg-alt: #f1f5f9;
+  --surface: #ffffff;
+  --surface-hover: #fcfdff;
+  --surface-subtle: #f1f5f9;
+  --border: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --text: #334155;
+  --text-strong: #0f172a;
+  --muted: #5a6b82;
+
+  --accent: #d95314;
+  --accent-hover: #b8420c;
+  --accent-soft: rgba(217, 83, 20, 0.08);
+  --accent-border: rgba(217, 83, 20, 0.28);
+
+  --glacier: #0284c7;
+  --glacier-soft: rgba(2, 132, 199, 0.08);
+  --glacier-border: rgba(2, 132, 199, 0.28);
+
+  --ochre: #b46914;
+  --ochre-soft: rgba(180, 105, 20, 0.09);
+  --ochre-border: rgba(180, 105, 20, 0.28);
+
+  --code-bg: #0e1623;
+  --code-header: #151f30;
+  --code-border: rgba(15, 23, 42, 0.14);
+  --inline-code-bg: rgba(15, 23, 42, 0.06);
+  --inline-code-text: #0f172a;
+
+  --hero-sky-top: #dfe9f4;
+  --hero-sky-mid: #ebf1f8;
+  --hero-sky-bottom: #f6f8fb;
+  --topo-stroke: rgba(15, 23, 42, 0.07);
+  --ridge-far: #bfd0e2;
+  --ridge-snow: rgba(255, 255, 255, 0.72);
+  --ridge-mid: #d9a787;
+  --ridge-mid-edge: rgba(217, 83, 20, 0.34);
+  --ridge-near: #f8fafc;
+  --ridge-near-edge: rgba(2, 132, 199, 0.28);
+
+  --topbar-bg: rgba(248, 250, 252, 0.85);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+  --shadow-lg: 0 18px 40px rgba(15, 23, 42, 0.1);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --bg: #f8fafc;
+    --bg-alt: #f1f5f9;
+    --surface: #ffffff;
+    --surface-hover: #fcfdff;
+    --surface-subtle: #f1f5f9;
+    --border: rgba(15, 23, 42, 0.1);
+    --border-strong: rgba(15, 23, 42, 0.2);
+    --text: #334155;
+    --text-strong: #0f172a;
+    --muted: #5a6b82;
+    --accent: #d95314;
+    --accent-hover: #b8420c;
+    --accent-soft: rgba(217, 83, 20, 0.08);
+    --accent-border: rgba(217, 83, 20, 0.28);
+    --glacier: #0284c7;
+    --glacier-soft: rgba(2, 132, 199, 0.08);
+    --glacier-border: rgba(2, 132, 199, 0.28);
+    --ochre: #b46914;
+    --ochre-soft: rgba(180, 105, 20, 0.09);
+    --ochre-border: rgba(180, 105, 20, 0.28);
+    --code-bg: #0e1623;
+    --code-header: #151f30;
+    --code-border: rgba(15, 23, 42, 0.14);
+    --inline-code-bg: rgba(15, 23, 42, 0.06);
+    --inline-code-text: #0f172a;
+    --hero-sky-top: #dfe9f4;
+    --hero-sky-mid: #ebf1f8;
+    --hero-sky-bottom: #f6f8fb;
+    --topo-stroke: rgba(15, 23, 42, 0.07);
+    --ridge-far: #bfd0e2;
+    --ridge-snow: rgba(255, 255, 255, 0.72);
+    --ridge-mid: #d9a787;
+    --ridge-mid-edge: rgba(217, 83, 20, 0.34);
+    --ridge-near: #f8fafc;
+    --ridge-near-edge: rgba(2, 132, 199, 0.28);
+    --topbar-bg: rgba(248, 250, 252, 0.85);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+    --shadow-lg: 0 18px 40px rgba(15, 23, 42, 0.1);
+  }
+}
