@@ -79,7 +79,10 @@ impl PartitionOwner {
             .verified_pin
             .as_ref()
             .filter(|proof| &proof.replay == replay);
-        if !self.can_pin_live_cut(captured, replay, scope, verified.is_some()) {
+        if !self
+            .can_pin_live_cut(captured, replay, scope, verified.is_some())
+            .await
+        {
             return Ok(false);
         }
         let Some((head, token)) = self.read_journal_cut_head(env, captured).await? else {
@@ -138,7 +141,7 @@ impl PartitionOwner {
         }
     }
 
-    fn can_pin_live_cut(
+    async fn can_pin_live_cut(
         &self,
         captured: &JournalCutOwner,
         replay: &DocumentReplayContext,
@@ -151,6 +154,10 @@ impl PartitionOwner {
             && replay.expiration_point().position <= self.commit_index
             && scope.partition_id() == self.head.partition_id
             && scope.generation().get() == self.head.generation
+            && match captured.verified_quorum_tip() {
+                Some(tip) => self.local_replica.last_point().await == tip,
+                None => true,
+            }
     }
 
     fn permits_pinned_cut(

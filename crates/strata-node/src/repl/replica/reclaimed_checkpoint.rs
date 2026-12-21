@@ -459,6 +459,7 @@ mod tests {
             committed: LogPosition(0),
             ready: true,
             allow_acknowledgement_advance: true,
+            verified_quorum_tip: None,
             staged_archive: None,
             attempt: Some(Arc::default()),
             verified_pin: None,

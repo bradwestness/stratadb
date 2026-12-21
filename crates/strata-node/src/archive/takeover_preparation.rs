@@ -16,7 +16,9 @@ use super::{
 };
 
 mod reclaimed_budget;
-pub(crate) use reclaimed_budget::{read_claim_suffix, verify_trim_replay_budget};
+pub(crate) use reclaimed_budget::{
+    read_claim_suffix, verify_quorum_trim_replay_budget, verify_trim_replay_budget,
+};
 
 /// Progress toward a recovery plan for the pinned head.
 #[derive(Debug)]

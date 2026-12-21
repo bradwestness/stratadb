@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use strata_substrate::{Epoch, LogDevice, LogPoint, ObjectPath, ObjectStore, VersionToken};
 
 use crate::archive::{
-    CheckpointRecovery, SealedPlanError, TakeoverSnapshot, verify_trim_replay_budget,
+    CheckpointRecovery, SealedPlanError, TakeoverSnapshot, verify_quorum_trim_replay_budget,
+    verify_trim_replay_budget,
 };
 use crate::coord::head::SealedRecoveryAnchor;
 use crate::coord::{PartitionHead, RetentionClass};
@@ -19,6 +20,7 @@ pub(crate) struct VerifiedTrimPrefix {
     pub(crate) digest: [u8; 32],
     pub(crate) observed: (PartitionHead, VersionToken),
     pub(crate) live_gap: Option<ObjectPath>,
+    pub(crate) quorum_tip: Option<LogPoint>,
 }
 
 pub(crate) struct ArchiveTrimRange {
@@ -59,13 +61,29 @@ pub(crate) async fn verify_archived_trim_prefix(
     if archived::extend_retained(log, local, through, &[], start).await? != Some(cut.digest) {
         return Err(FencedRestoreError::Anchor(through));
     }
-    if snapshot
+    if let Some(barrier) = snapshot
         .head()
         .quorum_journal_cut_barrier()
-        .is_some_and(|barrier| through.position < barrier)
+        .filter(|&barrier| through.position < barrier)
     {
-        // Legacy quorum recovery uses the local suffix and independently checks
-        // legacy A5 uploads through this cut. The live archive tail is not a replay source.
+        // A regrown shared owner restarts from the local suffix while in quorum.
+        // After a shrink, its next protected boot must also fit the replay budget.
+        let quorum_tip = if snapshot.head().shared_a5_since_epoch.is_some() {
+            let tip = local.last_point().await;
+            verify_quorum_trim_replay_budget(
+                snapshot,
+                barrier,
+                tip,
+                range.restart_floor,
+                through.position,
+                scan_reads,
+                trim_replay_reservation(snapshot.head(), &cut, scan_reads),
+            )
+            .await?;
+            Some(tip)
+        } else {
+            None
+        };
         let observed = snapshot
             .observe_current()
             .await
@@ -74,6 +92,7 @@ pub(crate) async fn verify_archived_trim_prefix(
             digest: cut.digest,
             observed,
             live_gap: None,
+            quorum_tip,
         });
     }
     verify_trim_replay_suffix(snapshot, local, &range, scan_reads, cut, historical_classes).await
@@ -88,15 +107,7 @@ async fn verify_trim_replay_suffix(
     historical_classes: BTreeMap<Epoch, BTreeSet<RetentionClass>>,
 ) -> Result<VerifiedTrimPrefix, FencedRestoreError> {
     let through = cut.point;
-    // Startup commits at least through the retained witness, so the selected
-    // checkpoint is beyond the cut. An independent head pin can add a scan.
-    let reserved = reserved_reclaimed_reads(
-        through.position,
-        true,
-        snapshot.head().sealed_recovery_anchor.as_deref(),
-        scan_reads,
-        true,
-    );
+    let reserved = trim_replay_reservation(snapshot.head(), &cut, scan_reads);
     let shared = snapshot.head().uses_shared_a5();
     if shared {
         // Select the exact shared watermark after checking historical uploads.
@@ -126,7 +137,24 @@ async fn verify_trim_replay_suffix(
         digest: cut.digest,
         observed: replay.observed,
         live_gap: replay.live_gap,
+        quorum_tip: None,
     })
+}
+
+fn trim_replay_reservation(
+    head: &PartitionHead,
+    cut: &SealedRecoveryAnchor,
+    scan_reads: u64,
+) -> u64 {
+    // Startup commits at least through the retained witness, so the selected
+    // checkpoint is beyond the cut. An independent head pin can add a scan.
+    reserved_reclaimed_reads(
+        cut.point.position,
+        true,
+        head.sealed_recovery_anchor.as_deref(),
+        scan_reads,
+        true,
+    )
 }
 
 async fn discover_trim(

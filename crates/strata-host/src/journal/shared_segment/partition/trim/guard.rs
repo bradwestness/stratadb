@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use strata_substrate::{Epoch, LogError, LogPoint, LogReplayAnchor};
+use strata_substrate::{Epoch, LogError, LogPoint, LogPosition, LogReplayAnchor};
 
 use super::super::super::node::PreparedTrim;
 use super::super::state::{missing_partition, poisoned};
@@ -17,6 +17,7 @@ pub struct JournalTrimGuard {
     epoch: Epoch,
     anchor: LogReplayAnchor,
     history_revision: u64,
+    required_tip: Option<LogPosition>,
 }
 
 impl JournalTrimGuard {
@@ -24,6 +25,11 @@ impl JournalTrimGuard {
     #[must_use]
     pub fn replay_anchor(&self) -> &LogReplayAnchor {
         &self.anchor
+    }
+
+    /// Requires the durable tip to remain at the position covered by the cut proof.
+    pub fn require_tip(&mut self, tip: LogPosition) {
+        self.required_tip = Some(tip);
     }
 }
 
@@ -53,6 +59,7 @@ impl PartitionJournal {
             epoch: owner_epoch,
             anchor: partition.replay_anchor(),
             history_revision: partition.history_revision(),
+            required_tip: None,
         }))
     }
 
@@ -63,8 +70,8 @@ impl PartitionJournal {
     /// every other partition's committed base and context. The writer checks
     /// the attachment, promise, and history in queue order before publication.
     /// Returns `None` if the guard became stale or the oldest segment cannot be
-    /// reclaimed using this partition's evidence. Suffix extensions preserve the
-    /// guard. The caller must verify external ownership and archive prerequisites.
+    /// reclaimed using this partition's evidence. A guard with a required tip
+    /// also rejects suffix extensions. The caller verifies external prerequisites.
     pub async fn reclaim_oldest_guarded(
         &self,
         frontier: LogPoint,
@@ -150,6 +157,9 @@ impl PartitionWriter {
             .is_some_and(|partition| {
                 partition.matches_replay_authority(guard.epoch, &guard.anchor)
                     && partition.history_revision() == guard.history_revision
+                    && guard
+                        .required_tip
+                        .is_none_or(|tip| partition.state.last_position == tip)
             }))
     }
 }

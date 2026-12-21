@@ -10,11 +10,13 @@ use crate::doc::{
 };
 use crate::repl::recovery_anchor::{prepare_checkpoint, verify_archived_trim_prefix};
 use crate::repl::{
-    AppendRequest, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC, MAX_FENCED_RESTORE_ENTRIES,
-    VerifiedLiveCut, degraded_segment_path, encode_rpc,
+    AppendRequest, ArchiveTrimRange, DegradedSegment, LogRecord, MAX_ENTRIES_PER_RPC,
+    MAX_FENCED_RESTORE_ENTRIES, VerifiedLiveCut, degraded_segment_path, encode_rpc,
 };
 
 use super::*;
+
+mod quorum;
 
 #[tokio::test]
 async fn trim_requires_catalog_coverage_even_when_the_protected_slot_is_present() {

@@ -123,6 +123,8 @@ pub enum FencedRestoreError {
     CommittedOverlap(LogPosition),
     #[error("protected replay cannot use the archived journal cut: {0}")]
     TrimPreparation(#[from] crate::archive::TakeoverPreparationError),
+    #[error("the live archive stream does not cover the retained quorum tip {0:?}")]
+    UnarchivedQuorumTip(LogPoint),
     #[error("archive replay changed during journal restore")]
     ReplayChanged,
     #[error(

@@ -225,7 +225,7 @@ async fn shared_a5_regrown_replica_restarts_with_an_earlier_reclaimed_cut() {
     peer.shutdown().await.unwrap();
 }
 
-async fn regrow_shared_owner(owner: &RunningNode, learner: &str) {
+pub(super) async fn regrow_shared_owner(owner: &RunningNode, learner: &str) {
     let docs = owner.context().owner_store().await.unwrap();
     let mut docs = docs.lock().await;
     let controller = docs.owner_mut();
