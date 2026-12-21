@@ -13,13 +13,15 @@ pub(in crate::runtime) fn reclaim_boundary(
     ctx: &ServerContext,
     head: &PartitionHead,
 ) -> Option<ReclaimBoundary> {
-    if ctx.shared_only_a5 && !head.uses_shared_a5() {
+    if ctx.shared_only_a5 && head.shared_a5_since_epoch.is_none() {
         return None;
     }
     let boundary = head.local_journal_cut_boundary()?;
     if !head.degraded && ctx.staged_a5.is_none() {
-        return (ReclaimMode::for_context(ctx).is_some() && ctx.bootstrap_archive.is_none())
-            .then_some(boundary);
+        return (ReclaimMode::for_context(ctx).is_some()
+            && head.shared_a5_since_epoch.is_none()
+            && ctx.bootstrap_archive.is_none())
+        .then_some(boundary);
     }
     let allowed = match boundary {
         ReclaimBoundary::Legacy => ctx.staged_a5.is_none() && ctx.bootstrap_archive.is_none(),

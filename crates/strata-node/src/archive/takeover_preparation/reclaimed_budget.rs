@@ -25,7 +25,7 @@ use super::{
 };
 
 mod trim;
-pub(crate) use trim::verify_trim_replay_budget;
+pub(crate) use trim::{verify_quorum_trim_replay_budget, verify_trim_replay_budget};
 
 #[derive(Clone, Copy)]
 pub(super) struct ReclaimedBudget {

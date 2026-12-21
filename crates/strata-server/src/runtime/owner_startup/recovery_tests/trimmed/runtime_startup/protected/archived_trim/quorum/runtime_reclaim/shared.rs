@@ -15,6 +15,8 @@ use super::*;
 mod inherited_claim;
 #[path = "shared/quorum_restart.rs"]
 mod quorum_restart;
+#[path = "shared/quorum_worker.rs"]
+mod quorum_worker;
 #[path = "shared/unpublished_claim.rs"]
 mod unpublished_claim;
 
@@ -228,6 +230,22 @@ async fn prepare_shared_owner(
     dir: &Path,
     full_replica: Option<&str>,
 ) -> (FilesystemObjectStore, PartitionHead, LogPoint, LogPoint) {
+    let seeded = seed_shared_owner(dir, full_replica).await;
+    let log = open_quorum_journal(&journal_path(dir, OWNER));
+    reclaim_first_cut(&log, &seeded.context, seeded.expiration).await;
+    (seeded.store, seeded.head, seeded.cut, seeded.written)
+}
+
+struct SharedOwnerJournal {
+    store: FilesystemObjectStore,
+    head: PartitionHead,
+    context: DocumentReplayContext,
+    cut: LogPoint,
+    expiration: LogPoint,
+    written: LogPoint,
+}
+
+async fn seed_shared_owner(dir: &Path, full_replica: Option<&str>) -> SharedOwnerJournal {
     let journal = journal_path(dir, OWNER);
     let (env, documents, context, cut, expiration) = legacy_cut(&journal).await;
     publish_fold(&documents, &env).await;
@@ -248,7 +266,6 @@ async fn prepare_shared_owner(
     assert!(written.epoch > cut.epoch);
     node.shutdown().await.unwrap();
 
-    // Exercise recovery separately from the policy that decides when an owner may trim.
     let log = open_quorum_journal(&journal);
     if let Some(node_id) = full_replica {
         let copy = open_quorum_journal(&journal_path(dir, node_id));
@@ -268,8 +285,14 @@ async fn prepare_shared_owner(
         }
         copy.save_meta(&meta).await.unwrap();
     }
-    reclaim_first_cut(&log, &context, expiration).await;
-    (store, head, cut, written)
+    SharedOwnerJournal {
+        store,
+        head,
+        context,
+        cut,
+        expiration,
+        written,
+    }
 }
 
 pub(super) async fn interrupt_claim(

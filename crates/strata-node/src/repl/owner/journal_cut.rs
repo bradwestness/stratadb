@@ -28,6 +28,7 @@ pub struct JournalCutOwner {
     pub(crate) committed: LogPosition,
     pub(crate) ready: bool,
     pub(crate) allow_acknowledgement_advance: bool,
+    pub(crate) verified_quorum_tip: Option<LogPoint>,
     pub(in crate::repl) staged_archive: Option<Weak<Mutex<JournalUploadQueue>>>,
     pub(in crate::repl) attempt: Option<Arc<AtomicBool>>,
     pub(in crate::repl) verified_pin: Option<VerifiedJournalCutPin>,
@@ -50,6 +51,7 @@ impl PartitionOwner {
             committed: self.commit_index,
             ready: self.is_ready(),
             allow_acknowledgement_advance: false,
+            verified_quorum_tip: None,
             staged_archive: self
                 .staged_archive
                 .as_ref()
@@ -107,6 +109,12 @@ impl JournalCutOwner {
     #[must_use]
     pub const fn head_token(&self) -> &VersionToken {
         &self.token
+    }
+
+    /// The retained tip whose live archive stream was verified for a quorum cut.
+    #[must_use]
+    pub const fn verified_quorum_tip(&self) -> Option<LogPoint> {
+        self.verified_quorum_tip
     }
 
     /// Checks whether the local owner still matches this capture.

@@ -65,7 +65,7 @@ impl PartitionHead {
         })
     }
 
-    /// Returns the barrier retained by a local cut in a legacy quorum epoch.
+    /// Returns the barrier retained by a local cut in an active quorum epoch.
     #[must_use]
     pub fn quorum_journal_cut_barrier(&self) -> Option<LogPosition> {
         if self.state != PartitionState::Active
@@ -73,7 +73,6 @@ impl PartitionHead {
             || !self.activated
             || self.degraded
             || self.sealed_recovery_required
-            || self.shared_a5_since_epoch.is_some()
         {
             return None;
         }

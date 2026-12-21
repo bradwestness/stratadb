@@ -8,16 +8,80 @@ use strata_substrate::{
 
 use crate::archive::recovery_plan::Range;
 use crate::archive::{
-    ArchivePartition, ArchiveReadError, FencedReplayError, SealedPlanError, TakeoverSnapshot,
-    segment_path_in,
+    ArchiveIncarnation, ArchivePartition, ArchiveReadError, FencedReplayError, SealedPlanError,
+    TakeoverSnapshot, segment_path_in,
 };
 use crate::coord::{PartitionHead, RetentionClass};
-use crate::repl::{FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS};
+use crate::repl::{FencedRestoreError, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES};
 
 use super::{
     ClaimSuffix, ReclaimedBudget, SlotWalk, SuffixBudget, TakeoverPreparationError, Terminal,
     discover_classes, slot_budget,
 };
+
+/// Budgets the stream a same-boot shared shrink will carry into protected recovery.
+pub(crate) async fn verify_quorum_trim_replay_budget(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    barrier: LogPosition,
+    tip: LogPoint,
+    restart_floor: LogPoint,
+    cut: LogPosition,
+    scan_reads: u64,
+    reserved: u64,
+) -> Result<(), FencedRestoreError> {
+    let head = snapshot.head();
+    if tip.epoch != head.epoch || tip.position < barrier {
+        return Err(FencedRestoreError::UnarchivedQuorumTip(tip));
+    }
+    require_trim_class(snapshot, head.epoch, head.retention_class)?;
+    let anchor = std::cmp::max_by_key(
+        restart_floor,
+        LogPoint {
+            position: barrier,
+            epoch: head.epoch,
+        },
+        |point| point.position,
+    );
+    // The checkpoint is at least as recent as the retained quorum barrier.
+    // Older incarnations cannot contribute to its suffix. Charge the current
+    // physical stream from slot one, since a shrink can reuse this uploader.
+    let range = Range {
+        incarnation: ArchiveIncarnation {
+            node_id: head.owner.clone(),
+            node_epoch: head.owner_node_epoch,
+        },
+        epoch: head.epoch,
+        barrier,
+        through: None,
+    };
+    // Leave room for the shrink's barrier in addition to the terminal slot.
+    let reserved = slot_budget(reserved, PLANNED_RESTORE_PASSES)?;
+    let mut scan = SlotWalk {
+        budget: ReclaimedBudget { cut, scan_reads },
+        remaining: MAX_PLANNED_RESTORE_SLOTS - reserved,
+        previous: None,
+        read_pending_trim_frames: false,
+    };
+    let mut retained = SuffixBudget::default();
+    let mut covered = LogPosition(barrier.0.saturating_sub(1));
+    let terminal = scan
+        .inspect(snapshot, anchor, &range, head.retention_class, |entry| {
+            if entry.epoch == head.epoch && covered.0.checked_add(1) == Some(entry.position.0) {
+                covered = entry.position;
+            }
+            retained
+                .charge(anchor, entry)
+                .map_err(FencedRestoreError::from)
+        })
+        .await?;
+    // The empty slot can become the shrink barrier only after every retained
+    // quorum record has landed. Queued or uncommitted entries may need more slots.
+    if covered >= tip.position && matches!(terminal, Terminal::Gap(_)) {
+        Ok(())
+    } else {
+        Err(FencedRestoreError::UnarchivedQuorumTip(tip))
+    }
+}
 
 /// Charges the current stream lengths and overlap rereads without fencing the live uploader.
 pub(crate) async fn verify_trim_replay_budget(
@@ -85,12 +149,7 @@ impl SlotWalk {
         retained: &mut SuffixBudget,
         suffix: &mut ClaimSuffix,
     ) -> Result<Terminal, FencedRestoreError> {
-        if snapshot
-            .checkpoint_retention
-            .is_some_and(|policy| !policy.allows(range.epoch, class))
-        {
-            return Err(TakeoverPreparationError::UnknownRetentionClass(range.epoch).into());
-        }
+        require_trim_class(snapshot, range.epoch, class)?;
         self.inspect(snapshot, anchor, range, class, |entry| {
             if snapshot.head().uses_shared_a5() {
                 suffix.record(anchor.position, LogPosition(u64::MAX), entry)?;
@@ -101,6 +160,20 @@ impl SlotWalk {
         })
         .await
     }
+}
+
+fn require_trim_class(
+    snapshot: &TakeoverSnapshot<'_, impl ObjectStore>,
+    epoch: Epoch,
+    class: RetentionClass,
+) -> Result<(), TakeoverPreparationError> {
+    if snapshot
+        .checkpoint_retention
+        .is_some_and(|policy| !policy.allows(epoch, class))
+    {
+        return Err(TakeoverPreparationError::UnknownRetentionClass(epoch));
+    }
+    Ok(())
 }
 
 fn active_gap(

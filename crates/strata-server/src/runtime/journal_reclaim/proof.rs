@@ -21,7 +21,7 @@ pub(super) async fn prepare_reclamation<E: SharedPrimaryStore>(
     policy: Option<&TakeoverPolicy>,
     boundary: ReclaimBoundary,
 ) -> Result<Option<VerifiedReclamation>> {
-    let Some(guard) = log.capture_trim_guard(owner.head().epoch)? else {
+    let Some(mut guard) = log.capture_trim_guard(owner.head().epoch)? else {
         return Ok(None);
     };
     let applied = fold.applied_point(env.env).await?;
@@ -53,7 +53,7 @@ pub(super) async fn prepare_reclamation<E: SharedPrimaryStore>(
     let frontier = context.expiration_point();
     let mut owner = owner.clone();
     let replay =
-        capture_live_replay(context, &mut owner, env, policy, &guard, staged_barrier).await?;
+        capture_live_replay(context, &mut owner, env, policy, &mut guard, staged_barrier).await?;
     let context = replay.encode();
     if let Err(error) = plan.set_replay_context(slot, cut, &context) {
         owner.discard_unpublished_cut();
@@ -74,7 +74,7 @@ async fn capture_live_replay(
     owner: &mut JournalCutOwner,
     env: ReclaimEnv<'_, impl SharedPrimaryStore>,
     policy: Option<&TakeoverPolicy>,
-    guard: &JournalTrimGuard,
+    guard: &mut JournalTrimGuard,
     staged_barrier: bool,
 ) -> Result<DocumentReplayContext> {
     let captured = if !owner.head().degraded {
@@ -105,6 +105,9 @@ async fn capture_live_replay(
             .capture_archived_cut(owner, env.env, classes)
             .await?
     };
+    if let Some(tip) = owner.verified_quorum_tip() {
+        guard.require_tip(tip.position);
+    }
     Ok(captured.into_live_context(owner, guard.replay_anchor())?)
 }
 

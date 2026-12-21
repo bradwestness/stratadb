@@ -104,6 +104,29 @@ async fn guarded_cut_accepts_the_same_authority_after_a_suffix_append() {
 }
 
 #[tokio::test]
+async fn guarded_cut_rechecks_the_required_tip_after_external_authorization() {
+    let dir = TempDir::new().unwrap();
+    let (_, log) = open_partition(&dir).await;
+    let mut guard = guard(&log);
+    guard.require_tip(point(2).position);
+    let plan = plan(&log).await;
+    assert_eq!(
+        log.reclaim_oldest_guarded_if(point(2), plan, &guard, async {
+            log.append(None, &[entry(3, b"unarchived")]).await?;
+            Ok(true)
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_unpublished(&dir);
+    assert_eq!(
+        log.read(point(3).position, 1).await.unwrap(),
+        [entry(3, b"unarchived")]
+    );
+}
+
+#[tokio::test]
 async fn guarded_cut_accepts_append_only_rotation_after_verification() {
     static PAYLOAD: [u8; 700] = [b'a'; 700];
     let dir = TempDir::new().unwrap();

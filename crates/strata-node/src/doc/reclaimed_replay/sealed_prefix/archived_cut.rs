@@ -56,7 +56,10 @@ impl<'a> ArchivedCutPolicy<'a> {
             }
             Self::Quorum(retention) => {
                 context.verify_quorum_cut_barrier(owner).await?;
-                if retention.is_some_and(|policy| !policy.protects(owner.head().retention_class)) {
+                let head = owner.head();
+                if !retention.map_or(head.shared_a5_since_epoch.is_none(), |policy| {
+                    policy.protects(head.retention_class)
+                }) {
                     return Err(ReclaimedReplayError::Invalid(
                         "quorum journal cut requires protection for the head retention class",
                     )
@@ -98,7 +101,6 @@ impl DocumentReplayContext {
     /// Supply the historical retention classes used by protected takeover.
     /// The caller also checks deployment-specific owner startup admission before reclamation.
     /// Publication must still recheck head authority and the live journal attachment.
-    /// Quorum owners must keep the full journal available for automatic shrink.
     /// Owners with a staged archive queue or a published receipt requirement must keep
     /// their current activation barrier in the journal.
     /// The local replica retains evidence for the exact context so it can adopt a live trim.
@@ -143,6 +145,7 @@ impl DocumentReplayContext {
 
     /// Verifies a quorum cut against the configured protected archive classes when supplied.
     /// Published legacy A5 bytes remain required for an offline-peer shrink.
+    /// When the proof binds a quorum tip, publication must check that tip in journal writer order.
     pub async fn capture_quorum_archived_cut_with_retention<E: SharedPrimaryStore>(
         self,
         owner: &mut JournalCutOwner,
@@ -305,6 +308,7 @@ impl DocumentReplayContext {
         } else {
             owner.bind_shared_cut_head(verified.observed.0, verified.observed.1)?;
         }
+        owner.verified_quorum_tip = verified.quorum_tip;
         witness.staged_barrier = coverage.staged_barrier;
         Ok((verified.digest, witness, verified.live_gap))
     }
