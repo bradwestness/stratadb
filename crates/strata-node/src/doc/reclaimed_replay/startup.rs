@@ -67,6 +67,7 @@ pub struct ReclaimedJournalStartup {
     witness: LogEntry,
     legacy_archive_verified: bool,
     verified_staged_barrier: Option<LogPoint>,
+    verified_shared_quorum_barrier: Option<LogPoint>,
     max_promise: Epoch,
 }
 
@@ -234,6 +235,7 @@ impl ReclaimedJournalStartup {
             witness,
             legacy_archive_verified,
             verified_staged_barrier: None,
+            verified_shared_quorum_barrier: None,
             max_promise,
         })
     }

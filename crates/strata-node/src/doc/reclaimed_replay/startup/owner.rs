@@ -69,8 +69,37 @@ impl ReclaimedJournalStartup {
         {
             self.witness = entry;
         }
-        verify_owner_legacy_prefix(env, &self.head, &context, self.legacy_archive_verified).await?;
-        let prior_epoch = if self.head.activated {
+        if self.verified_shared_quorum_barrier.is_none() {
+            verify_owner_legacy_prefix(env, &self.head, &context, self.legacy_archive_verified)
+                .await?;
+        }
+        let anchor = self.anchor.clone();
+        let barrier = self.owner_startup_barrier(env).await?;
+        let staged_barrier = self.verified_staged_barrier;
+        let requires_intact_barrier =
+            self.head.activated || self.verified_shared_quorum_barrier.is_some();
+        let (head, token) = self.install(env, replica).await?;
+        let intact = replica
+            .record_reclaimed_owner_startup(env, anchor, &head, barrier, staged_barrier)
+            .await?;
+        if requires_intact_barrier && !intact {
+            return Err(ReplError::InvalidRequest(format!(
+                "restarting owner requires evidence of the published activation barrier for epoch {}",
+                barrier.map_or(head.epoch, |point| point.epoch).0
+            ))
+            .into());
+        }
+        Ok((head, token))
+    }
+
+    async fn owner_startup_barrier<E: SharedPrimaryStore>(
+        &self,
+        env: &E,
+    ) -> Result<Option<LogPoint>, DocError> {
+        if let Some(barrier) = self.verified_shared_quorum_barrier {
+            return Ok(Some(barrier));
+        }
+        let epoch = if self.head.activated {
             Some(self.head.epoch)
         } else {
             self.head
@@ -79,24 +108,10 @@ impl ReclaimedJournalStartup {
                 .filter(|prior| prior.replicas.contains(&self.head.owner))
                 .map(|prior| prior.epoch)
         };
-        let anchor = self.anchor.clone();
-        let barrier = match prior_epoch {
-            Some(epoch) => self.published_barrier(env, epoch).await?,
-            None => None,
-        };
-        let staged_barrier = self.verified_staged_barrier;
-        let (head, token) = self.install(env, replica).await?;
-        let intact = replica
-            .record_reclaimed_owner_startup(env, anchor, &head, barrier, staged_barrier)
-            .await?;
-        if head.activated && !intact {
-            return Err(ReplError::InvalidRequest(format!(
-                "restarting owner requires evidence of the published activation barrier for epoch {}",
-                head.epoch.0
-            ))
-            .into());
+        match epoch {
+            Some(epoch) => self.published_barrier(env, epoch).await,
+            None => Ok(None),
         }
-        Ok((head, token))
     }
 
     /// Returns the head whose evidence was checked by `prepare`.
@@ -106,7 +121,9 @@ impl ReclaimedJournalStartup {
     }
 
     fn verify_owner_admission(&self) -> Result<(), DocError> {
-        verify_reclaimed_owner_mode(&self.head)?;
+        if self.verified_shared_quorum_barrier.is_none() {
+            verify_reclaimed_owner_mode(&self.head)?;
+        }
         if let Some(barrier) = self
             .head
             .covered_staged_activation_barrier(self.anchor.base.point)
@@ -120,7 +137,7 @@ impl ReclaimedJournalStartup {
         Ok(())
     }
 
-    async fn published_barrier<E: SharedPrimaryStore>(
+    pub(super) async fn published_barrier<E: SharedPrimaryStore>(
         &self,
         env: &E,
         epoch: Epoch,

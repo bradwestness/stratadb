@@ -280,7 +280,7 @@ fn needs_startup_archive(ctx: &ServerContext, head: &PartitionHead, reclaimed: b
     ctx.staged_a5.is_some()
         && head.owner == ctx.node_id
         && head.degraded
-        && !(reclaimed && (head.sealed_recovery_required || head.uses_shared_a5()))
+        && !(reclaimed && (head.sealed_recovery_required || head.requires_protected_a5_recovery()))
 }
 
 async fn recover_superseded_startup(

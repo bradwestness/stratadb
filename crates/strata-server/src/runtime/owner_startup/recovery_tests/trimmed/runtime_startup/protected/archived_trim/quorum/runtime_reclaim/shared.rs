@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "shared/inherited_claim.rs"]
 mod inherited_claim;
+#[path = "shared/quorum_restart.rs"]
+mod quorum_restart;
 #[path = "shared/unpublished_claim.rs"]
 mod unpublished_claim;
 
