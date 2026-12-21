@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Refined the project site (`site/`) from heavy skeuomorphic mountaineering props to an architectural alpine-strata enterprise design anchored to the StrataDB mark, reducing every site source file below the 500-line quality ceiling and removing the `site/` baseline exceptions.
+
 ### Fixed
 - A quorum owner with a verified reclaimed journal can shrink after its peer goes offline, even when the owner has published a newer activation barrier since it verified the cut. Recovery checks the exact retained barrier against the same journal and witness floor. It retries busy journal guards during startup and shrink, and reports the fencing epoch if a successor raises the durable promise.
 - A protected staged A5 owner can verify and adopt live cuts through its current activation barrier. Capture checks the attached uploader's durable coverage, and successive cuts preserve staged reads when the journal publishes the exact verified replay context.

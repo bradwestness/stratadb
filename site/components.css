@@ -1,0 +1,178 @@
+/* ==========================================================================
+   StrataDB Components — Cards, Tier Profiles, Code Windows & Data Tables
+   ========================================================================== */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+.card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); transform: translateY(-2px); }
+
+.card h3 {
+  font-size: 1.06rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0 0 10px;
+  color: var(--text-strong);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.card-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+
+/* Tier profile cards echoing the logo's three strata bands */
+.tier-card { display: flex; flex-direction: column; border-top-width: 2px; }
+.tier-object { border-top-color: var(--glacier); }
+.tier-memory { border-top-color: var(--ochre); }
+.tier-full { border-top-color: var(--accent); }
+
+.tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tier-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--glacier-soft);
+  color: var(--glacier);
+  border: 1px solid var(--glacier-border);
+}
+.tier-badge-ochre { background: var(--ochre-soft); color: var(--ochre); border-color: var(--ochre-border); }
+.tier-badge-accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.tier-meta { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); }
+
+.card-list {
+  margin: 16px 0 0;
+  padding: 14px 0 0 18px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card-list li::marker { color: var(--border-strong); }
+
+/* Code Windows */
+.code-window {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--code-border);
+  background: var(--code-bg);
+  box-shadow: var(--shadow-md);
+}
+
+.code-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px 10px 16px;
+  background: var(--code-header);
+  border-bottom: 1px solid var(--code-border);
+}
+
+.code-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: #cbd5e1;
+}
+.code-title svg { color: var(--accent); }
+.code-meta { font-family: var(--font-mono); font-size: 0.72rem; color: #7c8ea6; }
+
+.code-block {
+  margin: 0;
+  padding: 20px 22px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+  line-height: 1.66;
+  color: #e2e8f0;
+}
+.code-block code { background: transparent; border: none; padding: 0; color: inherit; font-size: inherit; }
+
+.tok-kw { color: var(--tok-kw); }
+.tok-ty { color: var(--tok-ty); }
+.tok-fn { color: var(--tok-fn); }
+.tok-str { color: var(--tok-str); }
+.tok-num { color: var(--tok-num); }
+.tok-cm { color: var(--tok-cm); }
+
+/* Schema Two-Panel Spec & Comparison Tables */
+.spec-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+  gap: 22px;
+  align-items: start;
+}
+.spec-panel { display: flex; flex-direction: column; gap: 14px; }
+
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.data-table { width: 100%; border-collapse: collapse; font-size: 0.89rem; text-align: left; }
+.data-table th, .data-table td { padding: 13px 15px; border-bottom: 1px solid var(--border); vertical-align: top; }
+
+.data-table thead th {
+  background: var(--surface-subtle);
+  color: var(--text-strong);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.data-table thead th.col-strata {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-left: 1px solid var(--accent-border);
+}
+
+.data-table tbody tr:last-child th,
+.data-table tbody tr:last-child td { border-bottom: none; }
+.data-table tbody th { color: var(--text-strong); font-weight: 600; white-space: nowrap; }
+.data-table tbody td { color: var(--muted); }
+.data-table tbody td.col-strata {
+  color: var(--text-strong);
+  font-weight: 500;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  border-left: 1px solid var(--accent-border);
+}
+
+.inline-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.92rem; }

@@ -2,7 +2,7 @@
   "use strict";
 
   /* ------------------------------------------------------------------
-     1. Theme toggle (Daylight Field Atlas <-> Cavern Night Descent)
+     1. Theme toggle (syncs cleanly with system preference)
      ------------------------------------------------------------------ */
   var THEME_KEY = "theme";
   var root = document.documentElement;
@@ -22,7 +22,7 @@
       if (value) localStorage.setItem(THEME_KEY, value);
       else localStorage.removeItem(THEME_KEY);
     } catch (_err) {
-      /* ignore storage errors in private mode */
+      /* ignore storage errors in restricted browsing modes */
     }
   }
 
@@ -50,7 +50,7 @@
   }
 
   /* ------------------------------------------------------------------
-     2. Tactile mechanical Copy buttons
+     2. Copy buttons
      ------------------------------------------------------------------ */
   function fallbackCopy(text) {
     var ta = document.createElement("textarea");
@@ -98,37 +98,27 @@
   });
 
   /* ------------------------------------------------------------------
-     3. Geological Strata Parallax + Rappelling Carabiner Altimeter
+     3. Restrained Hero Ridge Parallax & Elevation Rail Scroll-Spy
      ------------------------------------------------------------------ */
   var reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-  var strataSections = Array.prototype.slice.call(document.querySelectorAll(".stratum[data-stratum-name]"));
-  var parallaxNodes = Array.prototype.slice.call(document.querySelectorAll("[data-parallax]")).map(function (el) {
+  var sections = Array.prototype.slice.call(document.querySelectorAll("[data-track-section]"));
+  var stops = Array.prototype.slice.call(document.querySelectorAll(".elevation-stop"));
+  var progressBar = document.getElementById("elevation-progress");
+  var ridges = Array.prototype.slice.call(document.querySelectorAll("[data-parallax]")).map(function (el) {
     return {
       el: el,
-      speed: parseFloat(el.getAttribute("data-parallax") || "0"),
-      anchor: el.closest(".stratum, .stratum-seam") || el
+      speed: parseFloat(el.getAttribute("data-parallax") || "0")
     };
   });
 
-  var pitonStops = Array.prototype.slice.call(document.querySelectorAll(".piton-stop"));
-  var belayCarriage = document.getElementById("belay-carriage");
-  var rappelTrack = document.querySelector(".rappel-track");
-  var altimeterNeedle = document.getElementById("altimeter-needle");
-
-  var headerLayerName = document.getElementById("header-layer-name");
-  var headerDepthVal = document.getElementById("header-depth-val");
-  var railLayer = document.getElementById("rail-layer");
-  var railDepth = document.getElementById("rail-depth");
-  var railTemp = document.getElementById("rail-temp");
-
   var rafPending = false;
-  var lastActiveIndex = -1;
+  var lastActiveId = "";
 
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
   }
 
-  function updateExpedition() {
+  function updateScroll() {
     rafPending = false;
 
     var scrollY = window.scrollY || window.pageYOffset || 0;
@@ -136,81 +126,52 @@
     var docHeight = Math.max(1, document.documentElement.scrollHeight - vh);
     var progress = clamp(scrollY / docHeight, 0, 1);
 
-    /* Move descending carabiner & rotate brass altimeter needle */
-    if (belayCarriage && rappelTrack) {
-      var trackHeight = rappelTrack.clientHeight || 0;
-      var maxTravel = Math.max(0, trackHeight - 62);
-      var yPos = progress * maxTravel;
-      belayCarriage.style.transform = "translate3d(-50%, " + yPos.toFixed(1) + "px, 0)";
+    if (progressBar) {
+      progressBar.style.height = (progress * 100).toFixed(1) + "%";
     }
 
-    if (altimeterNeedle) {
-      var angle = -135 + progress * 270;
-      altimeterNeedle.setAttribute("transform", "rotate(" + angle.toFixed(1) + " 22 22)");
-    }
+    if (sections.length > 0 && stops.length > 0) {
+      var refLine = vh * 0.36;
+      var activeId = sections[0].getAttribute("data-track-section") || "";
 
-    /* Determine active Earth stratum based on viewport reference line */
-    var refLine = vh * 0.38;
-    var activeIndex = 0;
-
-    if (progress >= 0.96 && strataSections.length > 0) {
-      activeIndex = strataSections.length - 1;
-    } else {
-      for (var i = 0; i < strataSections.length; i++) {
-        var rect = strataSections[i].getBoundingClientRect();
-        if (rect.top <= refLine) {
-          activeIndex = i;
+      if (progress >= 0.96) {
+        activeId = sections[sections.length - 1].getAttribute("data-track-section") || activeId;
+      } else {
+        for (var i = 0; i < sections.length; i++) {
+          if (sections[i].getBoundingClientRect().top <= refLine) {
+            activeId = sections[i].getAttribute("data-track-section") || activeId;
+          }
         }
+      }
+
+      if (activeId !== lastActiveId) {
+        lastActiveId = activeId;
+        stops.forEach(function (stop) {
+          if (stop.getAttribute("data-section") === activeId) stop.classList.add("is-active");
+          else stop.classList.remove("is-active");
+        });
       }
     }
 
-    if (activeIndex !== lastActiveIndex && strataSections[activeIndex]) {
-      lastActiveIndex = activeIndex;
-      var activeSection = strataSections[activeIndex];
-      var name = activeSection.getAttribute("data-stratum-name") || "SUMMIT";
-      var depth = activeSection.getAttribute("data-depth") || "+4,810 m";
-      var temp = activeSection.getAttribute("data-temp") || "";
-
-      if (headerLayerName) headerLayerName.textContent = name;
-      if (headerDepthVal) headerDepthVal.textContent = depth;
-      if (railLayer) railLayer.textContent = name;
-      if (railDepth) railDepth.textContent = depth;
-      if (railTemp) railTemp.textContent = temp;
-
-      pitonStops.forEach(function (stop, idx) {
-        if (idx === activeIndex) stop.classList.add("is-active");
-        else stop.classList.remove("is-active");
-      });
-    }
-
-    /* Multi-layer parallax transforms (disabled when reduced-motion is on) */
     if (reducedMotionQuery.matches) {
-      parallaxNodes.forEach(function (item) {
+      ridges.forEach(function (item) {
         item.el.style.transform = "";
       });
       return;
     }
 
-    var normVh = Math.min(vh, 1100);
-    for (var p = 0; p < parallaxNodes.length; p++) {
-      var node = parallaxNodes[p];
-      var anchorRect = node.anchor.getBoundingClientRect();
-
-      /* Skip elements far outside viewport for smooth 60fps performance */
-      if (anchorRect.bottom < -220 || anchorRect.top > vh + 220) continue;
-
-      /* Normalize relative to viewport center so shifts stay smooth and bounded */
-      var centerDelta = (anchorRect.top + anchorRect.height * 0.5) - normVh * 0.5;
-      var maxShift = node.anchor.classList.contains("stratum-seam") ? 18 : 56;
-      var shiftY = clamp(centerDelta * node.speed * -0.28, -maxShift, maxShift);
-      node.el.style.transform = "translate3d(0, " + shiftY.toFixed(1) + "px, 0)";
+    if (scrollY < vh * 1.4) {
+      ridges.forEach(function (item) {
+        var shiftY = clamp(scrollY * item.speed * 0.16, 0, 22);
+        item.el.style.transform = "translate3d(0, " + shiftY.toFixed(1) + "px, 0)";
+      });
     }
   }
 
   function scheduleUpdate() {
     if (!rafPending) {
       rafPending = true;
-      window.requestAnimationFrame(updateExpedition);
+      window.requestAnimationFrame(updateScroll);
     }
   }
 
@@ -220,5 +181,5 @@
     reducedMotionQuery.addEventListener("change", scheduleUpdate);
   }
 
-  updateExpedition();
+  updateScroll();
 })();

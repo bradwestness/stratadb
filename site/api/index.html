@@ -8,7 +8,12 @@
   <meta name="description" content="Rustdoc API reference for StrataDB workspace crates." />
   <link rel="canonical" href="https://stratadb.westness.cc/api/" />
   <link rel="icon" href="../assets/icon.png" type="image/png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../tokens.css" />
   <link rel="stylesheet" href="../styles.css" />
+  <link rel="stylesheet" href="../components.css" />
   <script>
     (function () {
       try {
@@ -24,13 +29,17 @@
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="brand" href="../">
-        <img src="../assets/icon.png" alt="StrataDB" width="28" height="28" />
+        <img class="brand-mark" src="../assets/icon.png" alt="StrataDB" width="28" height="28" />
         <span>StrataDB</span>
       </a>
-      <nav class="nav">
+      <nav class="nav" aria-label="Primary">
         <a href="../">Home</a>
         <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
         <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle light / dark theme">
+          <svg class="icon-sun" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="icon-moon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
       </nav>
     </div>
   </header>
@@ -38,6 +47,7 @@
   <main>
     <section class="section">
       <div class="container">
+        <div class="section-eyebrow">API Reference</div>
         <h2>Rust API Reference</h2>
         <p class="section-lead">
           Generated from the StrataDB workspace library crates with <code>cargo doc --no-deps --workspace --lib</code>.
@@ -74,9 +84,16 @@
 
   <footer class="footer">
     <div class="container footer-inner">
-      <span>MIT Licensed &middot; StrataDB Rust API Docs</span>
-      <span><a href="../">Back to stratadb.westness.cc</a></span>
+      <div class="footer-brand">
+        <img class="brand-mark" src="../assets/icon.png" alt="StrataDB" width="22" height="22" />
+        <span>MIT Licensed &middot; StrataDB Rust API Docs</span>
+      </div>
+      <div class="footer-links">
+        <a href="../">Back to stratadb.westness.cc</a>
+      </div>
     </div>
   </footer>
+
+  <script src="../site.js" defer></script>
 </body>
 </html>
