@@ -67,10 +67,9 @@ impl CheckpointFaultStore {
     async fn intercept_archive_write(&self, path: &ObjectPath) -> Result<(), StoreError> {
         let failure = if path.as_str().contains("/fences/") {
             self.fail_fence_create.swap(false, Ordering::SeqCst)
-        } else if path.as_str().contains("/degraded/") {
-            self.fail_degraded_create.swap(false, Ordering::SeqCst)
         } else {
-            false
+            path.as_str().contains("/degraded/")
+                && self.fail_degraded_create.swap(false, Ordering::SeqCst)
         };
         if failure {
             return Err(StoreError::Unavailable(
