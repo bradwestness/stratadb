@@ -103,7 +103,7 @@ async fn dropping_the_collector_wakes_a_producer_blocked_on_the_uploader() {
     let (log, replica) = replica(&journal()).await;
     let (env, mut events) = setup(Behavior::HoldFirst);
     let (handle, uploader) = SegmentUploader::new(Arc::clone(&env), config(1)).unwrap();
-    let mut worker = Box::pin(uploader.run());
+    let mut worker = std::pin::pin!(uploader.run());
     handle.try_queue(Epoch(7), frame(1, 1)).unwrap();
     assert!(poll_once(worker.as_mut()).await.is_pending());
     env.clock.clock.advance(TICK);
