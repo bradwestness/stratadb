@@ -24,7 +24,7 @@ async fn shared_quorum_worker_reclaims_beyond_legacy_a5_and_recovers_after_shrin
     let owner = RunningNode::start(enabled).await.unwrap();
     let active = load_head(&fixture.store, PARTITION).await.unwrap().0;
     let log = shared_log(owner.env().as_ref());
-    wait_for_reclaimed_base(log, fixture.beyond_legacy_cut).await;
+    wait_for_quorum_cut(log, fixture.beyond_legacy_cut).await;
     assert!(fixture.beyond_legacy_cut.position > fixture.legacy_end);
     let barrier = active.owner_history[&active.epoch.0]
         .first_position
@@ -59,7 +59,7 @@ async fn standby_takes_over_after_worker_generated_quorum_cut_beyond_legacy_a5()
     let owner = RunningNode::start(enabled).await.unwrap();
     let active = load_head(&fixture.store, PARTITION).await.unwrap().0;
     let log = shared_log(owner.env().as_ref());
-    wait_for_reclaimed_base(log, fixture.beyond_legacy_cut).await;
+    wait_for_quorum_cut(log, fixture.beyond_legacy_cut).await;
 
     peer.shutdown().await.unwrap();
     let shrunk_write = shrink_and_write(&owner, &fixture.store, &active).await;
@@ -283,9 +283,26 @@ async fn copy_owner_journal_to_peer(dir: &Path, through: LogPosition) {
     copy.save_meta(&meta).await.unwrap();
 }
 
+async fn wait_for_quorum_cut(log: &impl LogDevice, cut: LogPoint) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let base = log
+                .with_replay_anchor(|anchor| anchor.map(|anchor| anchor.base.point))
+                .unwrap()
+                .flatten();
+            if base == Some(cut) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server's maintenance worker advances the confirmed journal base");
+}
+
 async fn seal_journal_through(dir: &Path, target_cut: LogPoint) -> LogPoint {
-    // Rewrite OWNER's journal with SEGMENT_LIMIT so segment 2 seals past legacy A5
-    // while retaining the quorum barrier and expiration entry in the active segment.
+    // Rewrite OWNER's journal with a 32 KiB segment limit so segment 1 seals right
+    // at target_cut (strictly beyond legacy A5) while keeping the quorum barrier active.
     let src_dir = journal_path(dir, OWNER);
     let src =
         PartitionJournal::open_bound(&src_dir, JournalConfig::default(), 0, PARTITION).unwrap();
@@ -293,7 +310,16 @@ async fn seal_journal_through(dir: &Path, target_cut: LogPoint) -> LogPoint {
     let meta = src.load_meta().await.unwrap().unwrap();
     drop(src);
     std::fs::remove_dir_all(&src_dir).unwrap();
-    let dst = open_quorum_journal(&src_dir);
+    let dst = PartitionJournal::open_bound(
+        &src_dir,
+        JournalConfig {
+            max_segment_bytes: 32 * 1024,
+            ..JournalConfig::default()
+        },
+        0,
+        PARTITION,
+    )
+    .unwrap();
     dst.save_meta(&ReplicaMeta {
         promised_epoch: meta.promised_epoch,
         ..ReplicaMeta::default()
@@ -304,7 +330,6 @@ async fn seal_journal_through(dir: &Path, target_cut: LogPoint) -> LogPoint {
         dst.append(None, std::slice::from_ref(entry)).await.unwrap();
     }
     dst.save_meta(&meta).await.unwrap();
-    // Verify the sealed segments reach target_cut (the second sealed segment).
     let applied = LogPoint {
         position: entries.last().unwrap().position,
         epoch: entries.last().unwrap().epoch,
@@ -317,7 +342,7 @@ async fn seal_journal_through(dir: &Path, target_cut: LogPoint) -> LogPoint {
         .unwrap()
         .unwrap();
     let first_cut = plan.bases().partitions()[&dst.partition_id()].point;
-    assert!(first_cut.position < target_cut.position);
+    assert_eq!(first_cut, target_cut);
     target_cut
 }
 
