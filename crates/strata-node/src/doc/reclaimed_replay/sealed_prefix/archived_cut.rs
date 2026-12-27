@@ -144,7 +144,9 @@ impl DocumentReplayContext {
     }
 
     /// Verifies a quorum cut against the configured protected archive classes when supplied.
-    /// Published legacy A5 bytes remain required for an offline-peer shrink.
+    /// Legacy and staged quorum owners still require published legacy A5 bytes for an offline-peer
+    /// shrink; shared-only quorum owners rely on the protected archive and check surviving legacy
+    /// uploads without requiring legacy coverage through the cut.
     /// When the proof binds a quorum tip, publication must check that tip in journal writer order.
     pub async fn capture_quorum_archived_cut_with_retention<E: SharedPrimaryStore>(
         self,
@@ -295,7 +297,7 @@ impl DocumentReplayContext {
         )
         .await
         .map_err(ReclaimedReplayError::TrimArchive)?;
-        if coverage.retained_barrier.is_none() {
+        if coverage.retained_barrier.is_none() && head.shared_a5_since_epoch.is_none() {
             verify_legacy_archive_startup(
                 env,
                 head,
@@ -305,7 +307,7 @@ impl DocumentReplayContext {
                 startup::METADATA_READ_TIMEOUT,
             )
             .await?;
-        } else {
+        } else if coverage.retained_barrier.is_some() {
             owner.bind_shared_cut_head(verified.observed.0, verified.observed.1)?;
         }
         owner.verified_quorum_tip = verified.quorum_tip;

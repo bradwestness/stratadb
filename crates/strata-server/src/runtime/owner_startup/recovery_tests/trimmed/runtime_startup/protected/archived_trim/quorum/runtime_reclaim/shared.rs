@@ -15,6 +15,8 @@ use super::*;
 mod inherited_claim;
 #[path = "shared/quorum_restart.rs"]
 mod quorum_restart;
+#[path = "shared/quorum_takeover.rs"]
+mod quorum_takeover;
 #[path = "shared/quorum_worker.rs"]
 mod quorum_worker;
 #[path = "shared/unpublished_claim.rs"]

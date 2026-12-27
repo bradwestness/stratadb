@@ -195,7 +195,7 @@ async fn try_quorum_trim(
     .await
 }
 
-async fn shrink_and_write(
+pub(super) async fn shrink_and_write(
     node: &RunningNode,
     store: &FilesystemObjectStore,
     prior: &PartitionHead,

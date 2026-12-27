@@ -69,6 +69,7 @@ pub(crate) async fn verify_archived_trim_prefix(
         // A regrown shared owner restarts from the local suffix while in quorum.
         // After a shrink, its next protected boot must also fit the replay budget.
         let quorum_tip = if snapshot.head().shared_a5_since_epoch.is_some() {
+            verify_trim_uploads(snapshot, through.position).await?;
             let tip = local.last_point().await;
             verify_quorum_trim_replay_budget(
                 snapshot,

@@ -23,6 +23,13 @@ pub(crate) async fn verify_trim_uploads(
     let epoch = snapshot.head().epoch;
     visit_uploads(snapshot, async |upload| {
         let through = match upload.epoch.cmp(&epoch) {
+            Ordering::Equal if !snapshot.head().degraded => {
+                return Err(ReplError::Codec(format!(
+                    "unexpected degraded segment for non-degraded epoch {}",
+                    epoch.0
+                ))
+                .into());
+            }
             Ordering::Equal => Some(upload.end.min(cut)),
             Ordering::Less => upload.retired_end(snapshot, &mut history, cut).await?,
             Ordering::Greater => return Err(FencedRestoreError::LaterDegradedUpload(upload.epoch)),
