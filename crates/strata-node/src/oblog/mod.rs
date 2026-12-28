@@ -9,6 +9,7 @@
 
 mod follower;
 mod owner;
+mod read_index;
 mod takeover;
 
 pub use follower::{
@@ -16,6 +17,7 @@ pub use follower::{
     select_oblog_takeover_order,
 };
 pub use owner::{OblogOwner, PendingOblogCommit};
+pub use read_index::CoalescedNodeEpochChecker;
 pub use takeover::{OblogTakeoverOutcome, takeover_oblog_partition};
 
 use std::num::NonZeroU64;

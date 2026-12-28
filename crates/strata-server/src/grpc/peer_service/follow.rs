@@ -35,10 +35,11 @@ pub(super) async fn handle_follow(
     }
     let owner_lock = tracked
         .ctx
-        .oblog_owner
+        .stateless
         .read()
         .await
-        .clone()
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.owner))
         .ok_or_else(|| Status::failed_precondition("node is not an active oblog owner"))?;
 
     let (catchup, commit_index, live_rx) = {
@@ -171,7 +172,7 @@ mod tests {
     use strata_host::{TonicPeerTransport, TonicTransportConfig};
     use strata_node::TierProfile;
     use strata_node::coord::{PartitionHead, RetentionClass, create_head};
-    use strata_node::oblog::{OblogConfig, OblogFollower, OblogOwner};
+    use strata_node::oblog::{CoalescedNodeEpochChecker, OblogConfig, OblogFollower, OblogOwner};
     use strata_proto::peer::v1::peer_replication_server::PeerReplication;
     use strata_substrate::{Env, Redundancy, memory::MemoryObjectStore};
     use tokio::sync::Mutex;
@@ -179,7 +180,7 @@ mod tests {
     use tonic::Request;
 
     use crate::env::{ConfiguredObjectStore, ServerEnv};
-    use crate::grpc::{PeerReplicationService, ServerContext};
+    use crate::grpc::{PeerReplicationService, ServerContext, StatelessRuntime};
 
     use super::*;
 
@@ -238,7 +239,10 @@ mod tests {
             .unwrap();
 
         let owner_arc = Arc::new(Mutex::new(owner));
-        *ctx.oblog_owner.write().await = Some(Arc::clone(&owner_arc));
+        *ctx.stateless.write().await = Some(StatelessRuntime {
+            owner: Arc::clone(&owner_arc),
+            epoch_checker: Arc::new(CoalescedNodeEpochChecker::new("n1", NonZeroU64::MIN)),
+        });
 
         let svc = PeerReplicationService::new(Arc::downgrade(&ctx));
         let mut stream = svc
@@ -286,7 +290,7 @@ mod tests {
 
         ctx.trigger_shutdown();
         drop(stream);
-        *ctx.oblog_owner.write().await = None;
+        *ctx.stateless.write().await = None;
         drop(owner_arc);
         uploader_task.await.unwrap().unwrap();
     }

@@ -25,6 +25,7 @@ use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
 mod mutation;
+mod oblog;
 mod reads;
 use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
@@ -135,6 +136,11 @@ impl StrataData for StrataDataService {
             &tracked.ctx.keyspace,
         )?;
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
+        if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
+            let resp =
+                oblog::oblog_get(&tracked.ctx, &stateless, encoded_key, req.consistency).await?;
+            return Ok(Response::new(resp));
+        }
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let read = if req.consistency == v1::ReadConsistency::Eventual as i32 {
             run_store_op_or_cancel(
@@ -174,6 +180,11 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
+        if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
+            let resp =
+                oblog::oblog_put(&tracked.ctx, &stateless, domain_req, return_previous).await?;
+            return Ok(Response::new(resp));
+        }
         let (result, mutation, mut archive) = mutate_with_reads(
             &tracked.ctx,
             durability,
@@ -243,6 +254,10 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
+        if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
+            let resp = oblog::oblog_delete(&tracked.ctx, &stateless, domain_req).await?;
+            return Ok(Response::new(resp));
+        }
         let (result, mutation, mut archive) =
             mutate_with_reads(
                 &tracked.ctx,
