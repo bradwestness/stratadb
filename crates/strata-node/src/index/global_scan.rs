@@ -2,6 +2,7 @@
 //! verification (`X1`).
 
 use bytes::Bytes;
+use strata_keys::is_keyspace_internal_key;
 use strata_substrate::Env;
 
 use crate::catalog::{IndexDef, IndexScope, KeyspaceSchema};
@@ -105,7 +106,6 @@ pub async fn scan_global_index<ES: Env, EI: Env>(
                 },
             )
             .await?;
-        result.index_entries_scanned += index_page.documents.len() as u64;
         let candidates = collect_live_candidates(index_page.documents, &mut result)?;
         if !candidates.is_empty() {
             resolve_and_verify_candidates(
@@ -145,6 +145,10 @@ fn collect_live_candidates(
 ) -> Result<Vec<LiveCandidate>, IndexError> {
     let mut out = Vec::with_capacity(docs.len());
     for raw in docs {
+        if is_keyspace_internal_key(&raw.key) {
+            continue;
+        }
+        result.index_entries_scanned += 1;
         let entry: IndexEntryDoc = serde_json::from_slice(&raw.json)?;
         if entry.dead {
             result.dead_entries_skipped += 1;

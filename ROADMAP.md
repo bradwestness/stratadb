@@ -2,18 +2,7 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Phase 5: Secondary Indexes, CEL Pushdown, Metrics & Schema-as-Code
-
-- **Phase 5 — Secondary indexes, CEL pushdown, metrics & schema-as-code** ([specs/proto.md](specs/proto.md#5-strataadmin-service))
-  - Implement `GetMany` streaming RPC, CEL filter pushdown (`doc`, `key`, `filter_errors`, `S2`), and query planner.
-  - Implement synchronous local indexes inside transaction groups and asynchronous global indexes (`building` → backfill → `active`, `sourceVersion` verification, dead markers, `I11`/`X1`).
-  - Implement opt-in `QueryMetrics`, client-side recommendations, and cluster-wide `GetIndexAdvice`.
-  - Implement declarative `ApplySchema` (`dry_run` plan/apply, soft `DropKeyspace`/`UndropKeyspace` with grace period).
-  - Explore live queries (`Watch` with `ENTERED`/`UPDATED`/`LEFT`), time-travel `as_of` / `History` reads, and aggregate pushdown.
-
----
-
-## Next — Phase 6: Decentralized Operations, HA/DR Seams, Security, TLA+ & Packaging
+## Now — Phase 6: Decentralized Operations, HA/DR Seams, Security, TLA+ & Packaging
 
 - **Phase 6 — Decentralized operations, HA/DR seams, security, TLA+ & packaging** ([docs/operations.md](docs/operations.md), [specs/simulation.md](specs/simulation.md#5-tiered-ci-simulation-profiles))
   - Implement zero-seed peer discovery via liveness `advertise_addr`, decentralized placement/rebalancing, relaxed same-zone regrow, auto-splits, and optional RF 3 three-zone mode.
@@ -25,8 +14,15 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ---
 
-## Later — Phase 7: Multi-Language SDKs, Conformance Harness & Developer Tooling
+## Next — Phase 7: Multi-Language SDKs, Conformance Harness & Developer Tooling
+
 - **Phase 7 — Multi-language SDKs, conformance harness & developer tooling** ([specs/client-behavior.md](specs/client-behavior.md), [specs/conformance.md](specs/conformance.md))
   - Build the Rust conformance orchestrator, fault-injecting gRPC proxy, `TestControl` (`test-hooks`), and `KY`–`TP` YAML scenarios.
   - Ship first-class **Rust** (`strata-client`), **TypeScript** (Node/Deno/Bun/edge), **Go**, **Python**, **C# (.NET)**, and **Java/Kotlin** SDKs with full processor, `PoisonChange`/dead-letter replay, and opt-in client-side field encryption, verified against the conformance suite.
   - Expose Connect / gRPC-Web (plus HTTP/JSON + SSE gateway) on `strata-server`, one-command local multi-node orchestration (`strata-cli local up --nodes 2`), embedded in-process `object`-profile Rust mode, JSON-lines `strata-cli` inspector, and an optional lightweight web/editor inspector.
+
+---
+
+## Later — Exploratory Query Extensions
+
+- Explore live queries (`Watch` with `ENTERED`/`UPDATED`/`LEFT`), time-travel `as_of` / `History` reads, and aggregate pushdown.

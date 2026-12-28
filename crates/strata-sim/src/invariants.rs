@@ -45,6 +45,8 @@ pub enum InvariantId {
     I9,
     /// Compaction & GC safety: never drops live keys, snapshots, or pinned split lineage.
     I10,
+    /// Secondary index convergence: active local and global indexes match the source keyspace.
+    I11,
     /// Backpressure & resource bounds: memory and retained journal remain bounded with `RetryAfter`.
     I12,
     /// Patch splicing fidelity: spliced JSON bytes equal reference JSON evaluation.
@@ -61,8 +63,12 @@ pub enum InvariantId {
     O2,
     /// Scan & skip-scan equivalence: routed scans match full-scan oracle across single and split partitions.
     S1,
+    /// CEL filter oracle: server-side CEL pushdown filters match reference evaluation and error counts.
+    S2,
     /// TTL & expiry oracle: immediate read hiding, `IfNotExists` over expired docs, and `EXPIRED` tombstones.
     T1,
+    /// Online index build & verification: backfill + feed loses no writes; verified scans never return stale docs.
+    X1,
 }
 
 impl fmt::Display for InvariantId {
