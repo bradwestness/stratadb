@@ -166,7 +166,9 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        ensure_active_keyspace(&tracked.ctx).await?;
+        if req.consistency != v1::ReadConsistency::Eventual as i32 {
+            ensure_active_keyspace(&tracked.ctx).await?;
+        }
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
