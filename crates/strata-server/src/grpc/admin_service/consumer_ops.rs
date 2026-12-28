@@ -1,0 +1,131 @@
+//! `StrataAdmin` consumer-group RPC handlers (`EnsureConsumer`, `ListConsumers`, `DropConsumer`).
+
+use std::num::NonZeroU64;
+
+use strata_node::catalog::{
+    DEFAULT_CONSUMER_GROUP_TTL_MS, EnsureConsumerParams, drop_consumer, ensure_consumer,
+    list_consumers,
+};
+use strata_proto::v1;
+use strata_proto::validate::{
+    validate_drop_consumer_request, validate_ensure_consumer_request, validate_keyspace_ref,
+    validate_list_consumers_request,
+};
+use strata_substrate::{Clock, Env};
+use tokio::sync::watch;
+use tonic::Status;
+
+use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
+
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+pub(super) async fn ensure_consumer_op(
+    ctx: &ServerContext,
+    req: v1::EnsureConsumerRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::EnsureConsumerResponse, Status> {
+    validate_ensure_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let principal = if req.principal.is_empty() {
+        "anonymous".to_owned()
+    } else {
+        req.principal
+    };
+    let params = EnsureConsumerParams {
+        generation: DEFAULT_GENERATION,
+        namespace: namespace.to_owned(),
+        keyspace: keyspace.to_owned(),
+        consumer: req.consumer_group,
+        principal,
+        owner_node_id: ctx.node_id.clone(),
+        replica_node_ids: vec![ctx.node_id.clone()],
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = ensure_consumer(ctx.env.as_ref(), params) => {
+            res.map_err(|e| map_catalog_error(&e))?
+        }
+    };
+    Ok(v1::EnsureConsumerResponse {
+        consumer_group: outcome.record.consumer,
+        lease_keyspace: outcome.lease_keyspace,
+        deadletter_keyspace: outcome.deadletter_keyspace,
+        created: outcome.created,
+        recreated: outcome.recreated,
+    })
+}
+
+pub(super) async fn list_consumers_op(
+    ctx: &ServerContext,
+    req: v1::ListConsumersRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::ListConsumersResponse, Status> {
+    validate_list_consumers_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
+    let summaries = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = list_consumers(
+            ctx.env.primary_store(),
+            DEFAULT_GENERATION,
+            namespace,
+            keyspace,
+            now_ms,
+            DEFAULT_CONSUMER_GROUP_TTL_MS,
+        ) => {
+            res.map_err(|e| map_catalog_error(&e))?
+        }
+    };
+    let consumers = summaries
+        .into_iter()
+        .map(|s| v1::ConsumerInfo {
+            consumer_group: s.record.consumer,
+            created_by: s.record.created_by,
+            recent_principals: s.record.recent_principals,
+            last_active_at_ms: s.record.last_active_at_ms,
+            lag: s.record.lag,
+            dead_letter_count: s.record.dead_letter_count,
+            drop_after_ms: s.drop_after_ms,
+            drop_pending: s.drop_pending,
+            dropping: s.record.dropping,
+        })
+        .collect();
+    Ok(v1::ListConsumersResponse { consumers })
+}
+
+pub(super) async fn drop_consumer_op(
+    ctx: &ServerContext,
+    req: v1::DropConsumerRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::DropConsumerResponse, Status> {
+    validate_drop_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let report = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = drop_consumer(
+            ctx.env.as_ref(),
+            DEFAULT_GENERATION,
+            namespace,
+            keyspace,
+            &req.consumer_group,
+            req.force,
+        ) => {
+            res.map_err(|e| map_catalog_error(&e))?
+        }
+    };
+    Ok(v1::DropConsumerResponse {
+        dropped: report.dropped,
+    })
+}

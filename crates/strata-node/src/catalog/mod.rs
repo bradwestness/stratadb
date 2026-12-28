@@ -2,6 +2,7 @@
 //! and versioned routing tables with crash-safe forward probing (`specs/formats.md` §5).
 
 mod claim;
+mod consumers;
 mod error;
 mod routing;
 mod schema;
@@ -14,6 +15,14 @@ use crate::TierProfile;
 use crate::coord::RetentionClass;
 
 pub use claim::{KeyspaceIdClaim, claim_next_keyspace_id, claim_path, claims_prefix};
+pub use consumers::{
+    CONSUMER_ACTIVE_GUARD_MS, CONSUMER_ACTIVITY_THROTTLE_MS, CONSUMER_DROP_MARKER_TTL_MS,
+    ConsumerDropMarker, ConsumerRecord, ConsumerSummary, DEFAULT_CONSUMER_GROUP_TTL_MS,
+    DropConsumerReport, EnsureConsumerOutcome, EnsureConsumerParams, MAX_RECENT_PRINCIPALS,
+    consumer_drop_marker_path, consumer_record_path, consumers_prefix, deadletter_keyspace_name,
+    drop_consumer, ensure_consumer, lease_keyspace_name, list_consumers, record_consumer_activity,
+    sweep_idle_consumers,
+};
 pub use error::CatalogError;
 pub use routing::{
     PartitionRoutingEntry, RoutingPointer, RoutingTable, decode_hex, encode_hex,
@@ -199,9 +208,21 @@ pub(crate) fn validate_namespace(ns: &str) -> Result<(), CatalogError> {
     validate_segment("namespace", ns)
 }
 
+/// Returns `true` if `ks` is an internal keyspace (`.index`, `.leases.<cg>`, `.deadletter.<cg>`).
+#[must_use]
+pub fn is_internal_keyspace(ks: &str) -> bool {
+    ks.contains('.')
+}
+
 pub(crate) fn validate_keyspace_name(ns: &str, ks: &str) -> Result<(), CatalogError> {
     validate_segment("namespace", ns)?;
-    validate_segment("keyspace", ks)?;
+    if ks.contains('.') {
+        for part in ks.split('.') {
+            validate_segment("keyspace segment", part)?;
+        }
+    } else {
+        validate_segment("keyspace", ks)?;
+    }
     if ns.len() + 1 + ks.len() > 202 {
         return Err(CatalogError::InvalidName(format!(
             "qualified keyspace name {ns}/{ks} exceeds 202 bytes"
@@ -210,7 +231,7 @@ pub(crate) fn validate_keyspace_name(ns: &str, ks: &str) -> Result<(), CatalogEr
     Ok(())
 }
 
-fn validate_segment(label: &str, value: &str) -> Result<(), CatalogError> {
+pub(crate) fn validate_segment(label: &str, value: &str) -> Result<(), CatalogError> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
         return Err(CatalogError::InvalidName(format!(

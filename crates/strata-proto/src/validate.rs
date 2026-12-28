@@ -8,7 +8,8 @@ use crate::v1;
 use crate::validate_types::{validate_idempotency_key, validate_read_consistency};
 
 pub use crate::validate_admin::{
-    validate_apply_schema_request, validate_checkpoint_request, validate_keyspace_spec,
+    validate_apply_schema_request, validate_checkpoint_request, validate_drop_consumer_request,
+    validate_ensure_consumer_request, validate_keyspace_spec, validate_list_consumers_request,
     validate_split_partition_request, validate_subscribe_request,
 };
 pub use crate::validate_types::{
