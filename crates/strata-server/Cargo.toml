@@ -25,6 +25,7 @@ clap.workspace = true
 futures.workspace = true
 rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 strata-cloud.workspace = true
 strata-host.workspace = true
 strata-keys.workspace = true
@@ -41,7 +42,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

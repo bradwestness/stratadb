@@ -1,5 +1,7 @@
-//! StrataDB operator CLI (`check-substrate` and `init`).
+//! StrataDB operator CLI (`check-substrate`, `init`, `local`, and `inspect`).
 
+mod inspect;
+mod local;
 mod target;
 
 use std::path::PathBuf;
@@ -33,6 +35,10 @@ enum Command {
     CheckSubstrate(CheckSubstrateArgs),
     /// Certifies a store, writes the initial cluster generation marker, and generates `strata.toml`.
     Init(InitArgs),
+    /// One-command local multi-node cluster orchestration (`local up/status/down`).
+    Local(local::LocalArgs),
+    /// JSON-lines (`NDJSON`) health, document, scan, and key-encoding inspector.
+    Inspect(inspect::InspectArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -154,6 +160,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::CheckSubstrate(args) => run_check_substrate(args).await,
         Command::Init(args) => run_init(args).await,
+        Command::Local(args) => local::run_local(args),
+        Command::Inspect(args) => inspect::run_inspect(args).await,
     }
 }
 
