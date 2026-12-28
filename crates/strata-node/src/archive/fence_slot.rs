@@ -84,7 +84,7 @@ impl StreamFenceIntent {
     }
 }
 
-pub(super) async fn create_or_resolve(
+pub(crate) async fn create_or_resolve(
     store: &impl ObjectStore,
     path: &ObjectPath,
     fence: SegmentFence,

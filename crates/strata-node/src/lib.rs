@@ -10,6 +10,7 @@ pub mod coord;
 pub mod doc;
 pub mod hlc;
 mod object_io;
+pub mod oblog;
 pub mod repl;
 pub mod sst;
 
