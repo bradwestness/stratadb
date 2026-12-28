@@ -13,6 +13,7 @@ use crate::coord::{
 };
 
 use super::error::ReplError;
+use super::hysteresis::RegrowHysteresisConfig;
 use super::owner::PartitionOwner;
 use super::quorum_recovery::is_active_full_same_epoch_owner;
 use super::replica::ReplicaState;
@@ -59,18 +60,13 @@ pub(super) struct PendingReconfig {
 /// Policy governing automatic shrink to degraded RF 1, learner catch-up, and regrow to RF 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconfigPolicy {
-    /// Duration an active peer may fail to acknowledge before automatic shrink to degraded RF 1.
     pub peer_ack_timeout: Duration,
-    /// Backoff between peer retry attempts prior to `peer_ack_timeout`.
     pub retry_backoff: Duration,
-    /// Target active replica count when healing from degraded RF 1 (typically `2`).
     pub target_rf: usize,
-    /// Maximum entry lag (`commit_index - learner_durable`) allowed before promotion.
     pub learner_catchup_lag: u64,
-    /// Upper bound on bounded RPC chunks streamed in a single [`PartitionOwner::catch_up_learner`] call.
     pub max_catchup_chunks_per_tick: usize,
-    /// When `true`, automatic learner selection and promotion require a zone distinct from active replicas.
     pub require_distinct_zone: bool,
+    pub hysteresis: RegrowHysteresisConfig,
 }
 
 impl Default for ReconfigPolicy {
@@ -82,6 +78,7 @@ impl Default for ReconfigPolicy {
             learner_catchup_lag: DEFAULT_LEARNER_CATCHUP_LAG,
             max_catchup_chunks_per_tick: DEFAULT_MAX_CATCHUP_CHUNKS_PER_TICK,
             require_distinct_zone: true,
+            hysteresis: RegrowHysteresisConfig::default(),
         }
     }
 }
@@ -109,7 +106,7 @@ impl ReconfigPolicy {
                 "max_catchup_chunks_per_tick must be >= 1".to_owned(),
             ));
         }
-        Ok(())
+        self.hysteresis.validate()
     }
 }
 
@@ -134,6 +131,7 @@ pub struct LearnerProgress {
     pub durable_position: LogPosition,
     pub lag: u64,
     pub ready_to_promote: bool,
+    pub stability_remaining: Duration,
 }
 
 /// Action performed by a single [`PartitionOwner::reconcile_membership`] tick.

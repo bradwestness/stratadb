@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use strata_substrate::{Env, LogPosition};
+use strata_substrate::{Clock, Env, LogPosition};
 
 use crate::coord::{LivenessRecord, PartitionHead};
 
@@ -111,6 +111,7 @@ impl PartitionOwner {
         if !self.head.learners.contains(learner_node) {
             self.learner_next_pos.remove(learner_node);
             self.learner_durable.remove(learner_node);
+            self.regrow_hysteresis.clear_learner(learner_node);
             return Ok(false);
         }
         let changed = self
@@ -124,6 +125,7 @@ impl PartitionOwner {
         if !self.head.learners.contains(learner_node) {
             self.learner_next_pos.remove(learner_node);
             self.learner_durable.remove(learner_node);
+            self.regrow_hysteresis.clear_learner(learner_node);
         }
         Ok(changed)
     }
@@ -185,11 +187,18 @@ impl PartitionOwner {
         let ready_to_promote = confirmed_this_epoch
             && lag <= policy.learner_catchup_lag
             && (target.0 == 0 || durable_position.0 > 0);
+        let stability_remaining = self.regrow_hysteresis.observe_learner(
+            learner_node,
+            ready_to_promote,
+            env.clock().now(),
+            &policy.hysteresis,
+        );
         Ok(LearnerProgress {
             node_id: learner_node.to_owned(),
             durable_position,
             lag,
             ready_to_promote,
+            stability_remaining,
         })
     }
 
@@ -219,6 +228,7 @@ impl PartitionOwner {
             |_| async {},
         )
         .await?;
+        self.regrow_hysteresis.clear_learner(learner_node);
         self.recover_and_activate(env).await
     }
 
@@ -266,7 +276,7 @@ impl PartitionOwner {
 
         if let Some(learner) = eligible_learner {
             let progress = self.catch_up_learner(env, &learner, policy).await?;
-            if progress.ready_to_promote {
+            if progress.ready_to_promote && progress.stability_remaining.is_zero() {
                 let barrier_pos = self.promote_learner(env, &learner).await?;
                 return Ok(ReconfigAction::PromotedToRf2 {
                     learner,

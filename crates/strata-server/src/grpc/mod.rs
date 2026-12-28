@@ -2,6 +2,7 @@
 //! `strata.v1.StrataData`, and `strata.v1.StrataAdmin`) and error-to-status mapping.
 
 pub mod admin_service;
+mod backpressure;
 pub mod convert;
 pub mod data_service;
 mod mutation_durability;
@@ -14,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use strata_node::backpressure::{
+    BackpressureConfig, BackpressureConfigError, BackpressureDecision,
+};
 use strata_node::repl::ReplicaState;
 use strata_node::{
     TierProfile,
@@ -23,7 +27,7 @@ use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
 use strata_proto::v1::strata_admin_server::StrataAdminServer;
 use strata_proto::v1::strata_data_server::StrataDataServer;
-use strata_substrate::MonoTime;
+use strata_substrate::{Clock, Env, MonoTime};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
 use tonic::Status;
 use tonic::transport::server::Router;
@@ -112,6 +116,7 @@ pub struct ServerContext {
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
+    backpressure: backpressure::BackpressureState,
     pub(crate) require_degraded_archive: bool,
     pub(crate) staged_a5: Option<ProtectedStreams>,
     pub(crate) shared_only_a5: bool,
@@ -161,6 +166,7 @@ impl ServerContext {
             replica_documents: None,
             archive_source: RwLock::new(None),
             archive_durability: ArchiveDurability::default(),
+            backpressure: backpressure::BackpressureState::default(),
             require_degraded_archive: false,
             staged_a5: None,
             shared_only_a5: false,
@@ -190,6 +196,33 @@ impl ServerContext {
     /// Updates node readiness status (published via `StrataAdmin::Health`).
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
+    }
+
+    /// Updates this node's graduated backpressure thresholds (`I12`).
+    pub fn set_backpressure_config(
+        &self,
+        config: BackpressureConfig,
+    ) -> Result<(), BackpressureConfigError> {
+        self.backpressure.set_config(config)
+    }
+
+    /// Records the latest observed archive upload lag for write backpressure evaluation.
+    pub fn record_upload_lag(&self, lag: Duration) {
+        self.backpressure.record_upload_lag(lag);
+    }
+
+    /// Records the latest observed retained local journal disk usage for write backpressure.
+    pub fn record_retained_journal_bytes(&self, bytes: u64) {
+        self.backpressure.record_retained_journal_bytes(bytes);
+    }
+
+    /// Evaluates graduated write backpressure against live owner and node signals (`I12`).
+    pub(crate) fn check_write_backpressure(
+        &self,
+        store: &PartitionDocumentStore,
+    ) -> BackpressureDecision {
+        self.backpressure
+            .evaluate_store(store, self.env.clock().now())
     }
 
     /// Subscribes to the node's graceful shutdown signal.

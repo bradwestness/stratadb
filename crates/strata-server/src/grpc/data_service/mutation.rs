@@ -21,6 +21,9 @@ pub(super) async fn admit_mutation_store<'ctx>(
     may_replay: bool,
 ) -> Result<OwnerStore<'ctx>, Status> {
     let mut owner = OwnerStore::new(ctx, lock_owner_store_or_shutdown(ctx).await?);
+    if let Some((delay_ms, signal)) = ctx.check_write_backpressure(&owner.store).retry_after() {
+        return Err(crate::grpc::status::backpressure_status(delay_ms, signal));
+    }
     archive.admit_owner(owner.store.owner())?;
     archive
         .reject_fresh_if_closed(&mut owner.store, may_replay)

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use strata_substrate::{Env, LogPosition, ObjectStore, SharedPrimaryStore};
+use strata_substrate::{Clock, Env, LogPosition, ObjectStore, SharedPrimaryStore};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -115,10 +115,15 @@ impl<S: ObjectStore + 'static> PublishedFold<S> {
             return Ok(FoldAdoption::Rejected);
         }
         let log = env.log_device().ok_or(FoldError::MissingJournal)?;
+        let now = env.clock().now();
         let installed =
             self.replica
                 .try_with_committed_epoch(log, self.head.epoch, self.applied(), || {
-                    store.state.advance_base(Arc::clone(&self.base))
+                    let advanced = store.state.advance_base(Arc::clone(&self.base));
+                    if advanced {
+                        store.state.note_base_advanced(now);
+                    }
+                    advanced
                 })?;
         Ok(match installed {
             CommitInstall::Checked(true) => FoldAdoption::Installed,

@@ -212,3 +212,73 @@ async fn run_store_op_cancels_stalled_mutation_on_force_cancel_and_unblocks_drai
     assert_eq!(status.code(), Code::Unavailable);
     assert_eq!(ctx.in_flight_rpcs(), 0);
 }
+
+#[tokio::test]
+async fn put_returns_resource_exhausted_with_graduated_retry_after_under_backpressure() {
+    use strata_node::backpressure::BackpressureConfig;
+    use strata_proto::decode_error_detail;
+    use strata_proto::v1::strata_data_server::StrataData;
+    use tonic::Request;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::dev_config("node-a".into(), "zone-a".into(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut config.network.listen_addr);
+    let node = crate::runtime::RunningNode::start(config).await.unwrap();
+    let ctx = node.context();
+    ctx.set_backpressure_config(BackpressureConfig {
+        local_disk_budget_bytes: 1000,
+        ..BackpressureConfig::default()
+    })
+    .unwrap();
+
+    let svc = StrataDataService::new(Arc::downgrade(ctx));
+    let make_req = |key_name: &str| {
+        Request::new(v1::PutRequest {
+            keyspace: Some(v1::KeyspaceRef {
+                namespace: ctx.namespace.clone(),
+                keyspace: ctx.keyspace.clone(),
+            }),
+            key: Some(v1::TupleKey {
+                components: vec![v1::KeyValue {
+                    value: Some(v1::key_value::Value::StringValue(key_name.to_owned())),
+                }],
+            }),
+            json: bytes::Bytes::from_static(br#"{"ok":true}"#),
+            ..Default::default()
+        })
+    };
+
+    // Below soft threshold: write succeeds.
+    svc.put(make_req("k0")).await.unwrap();
+
+    // Soft local disk pressure (65% of 1000 bytes): returns RESOURCE_EXHAUSTED + RetryAfter.
+    ctx.record_retained_journal_bytes(650);
+    let soft_err = svc.put(make_req("k1")).await.unwrap_err();
+    assert_eq!(soft_err.code(), Code::ResourceExhausted);
+    let soft_detail = decode_error_detail(soft_err.details()).unwrap();
+    assert_eq!(soft_detail.info.unwrap().reason, "BACKPRESSURE");
+    assert!(matches!(
+        soft_detail.detail,
+        Some(v1::error_detail::Detail::RetryAfter(hint))
+            if hint.signal == v1::BackpressureSignal::LocalDisk as i32
+                && hint.delay_ms > 10
+                && hint.delay_ms < 1000
+    ));
+
+    // Hard upload lag (>= 10 s): preempts soft local disk with hard 1000 ms RetryAfter.
+    ctx.record_upload_lag(Duration::from_secs(12));
+    let hard_err = svc.put(make_req("k2")).await.unwrap_err();
+    assert_eq!(hard_err.code(), Code::ResourceExhausted);
+    let hard_detail = decode_error_detail(hard_err.details()).unwrap();
+    assert!(matches!(
+        hard_detail.detail,
+        Some(v1::error_detail::Detail::RetryAfter(hint))
+            if hint.signal == v1::BackpressureSignal::UploadLag as i32 && hint.delay_ms == 1000
+    ));
+
+    // Once pressure clears, mutations succeed again.
+    ctx.record_upload_lag(Duration::ZERO);
+    ctx.record_retained_journal_bytes(0);
+    svc.put(make_req("k3")).await.unwrap();
+    node.shutdown().await.unwrap();
+}

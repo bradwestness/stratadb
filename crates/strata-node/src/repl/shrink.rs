@@ -7,6 +7,7 @@ use strata_substrate::{Clock, Env, LogPosition, MonoTime};
 
 use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
+use super::hysteresis::DEFAULT_FLAP_BACKOFF_WINDOW;
 use super::owner::PartitionOwner;
 use super::reconfig::{CommitOutcome, ReconfigPolicy};
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
@@ -70,6 +71,8 @@ impl PartitionOwner {
             set_protected,
         )
         .await?;
+        self.regrow_hysteresis
+            .record_shrink(env.clock().now(), DEFAULT_FLAP_BACKOFF_WINDOW);
         self.verify_owner_boot(env, self.head.owner_node_epoch)
             .await?;
         self.recover_and_activate(env).await
