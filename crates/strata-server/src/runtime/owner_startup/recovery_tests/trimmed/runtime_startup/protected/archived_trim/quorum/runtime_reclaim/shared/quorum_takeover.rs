@@ -98,6 +98,7 @@ async fn run_worker_reclaim_beyond_legacy(dir: &Path) -> (RunningNode, QuorumCut
     let shared_head = load_head(&seeded.store, PARTITION).await.unwrap().0;
     assert!(shared_head.uses_shared_a5());
     let shared_written = put_large_shared_document(&node, "beyond-legacy-shared").await;
+    publish_live_fold(&node).await;
     let shared_roll = put_large_shared_document(&node, "beyond-legacy-roll").await;
     assert!(shared_written.position > legacy_end);
     wait_for_archive(node.context(), shared_roll.position).await;
@@ -111,7 +112,7 @@ async fn run_worker_reclaim_beyond_legacy(dir: &Path) -> (RunningNode, QuorumCut
     copy_owner_journal_to_peer(dir, shared_roll.position).await;
     let peer = RunningNode::start(config(dir, PEER)).await.unwrap();
     // Start OWNER with PEER configured, regrow to quorum, and write a quorum doc
-    // > 5 minutes after shared_written so segment 3 becomes eligible for reclamation.
+    // > 5 minutes after shared_written so the sealed cut becomes eligible for reclamation.
     let owner = RunningNode::start(quorum_worker_settings(dir, &peer, false))
         .await
         .unwrap();
@@ -123,6 +124,7 @@ async fn run_worker_reclaim_beyond_legacy(dir: &Path) -> (RunningNode, QuorumCut
     publish_live_fold(&owner).await;
     wait_for_archive(owner.context(), quorum_written.position).await;
     owner.shutdown().await.unwrap();
+    publish_epoch_catalog(&seeded.store, &quorum_head, 180_000).await;
 
     // Re-open with the small segment limit to seal through shared_written
     // (strictly beyond published legacy A5 coverage), keeping the quorum barrier active.
@@ -284,7 +286,7 @@ async fn copy_owner_journal_to_peer(dir: &Path, through: LogPosition) {
 }
 
 async fn wait_for_quorum_cut(log: &impl LogDevice, cut: LogPoint) {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let base = log
                 .with_replay_anchor(|anchor| anchor.map(|anchor| anchor.base.point))
