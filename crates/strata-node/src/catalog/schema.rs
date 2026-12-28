@@ -13,6 +13,7 @@ use crate::TierProfile;
 use crate::coord::RetentionClass;
 
 use super::error::CatalogError;
+use super::index_schema::{IndexDef, validate_indexes};
 use super::{
     MAX_CATALOG_JSON_BYTES, MAX_KEY_LEVELS, parse_catalog_path, validate_keyspace_name,
     validate_namespace,
@@ -83,6 +84,8 @@ pub struct KeyspaceSchema {
     pub feed_images: FeedImagePolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_ttl_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<IndexDef>,
     pub updated_at_ms: u64,
 }
 
@@ -128,6 +131,7 @@ impl KeyspaceSchema {
                 "default_ttl_s must be >= 1 when set".to_owned(),
             ));
         }
+        validate_indexes(self)?;
         Ok(())
     }
 }

@@ -137,6 +137,7 @@ async fn setup_parent(
             max_group_bytes: None,
             feed_images: FeedImagePolicy::NewAndOld,
             default_ttl_s: None,
+            indexes: Vec::new(),
             initial_partition_id: PARENT_PID.to_owned(),
             owner_node_id: OWNER.to_owned(),
             replica_node_ids: vec![OWNER.to_owned()],

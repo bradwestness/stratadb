@@ -4,6 +4,7 @@
 mod claim;
 mod consumers;
 mod error;
+mod index_schema;
 mod routing;
 mod schema;
 
@@ -24,6 +25,10 @@ pub use consumers::{
     sweep_idle_consumers,
 };
 pub use error::CatalogError;
+pub use index_schema::{
+    IndexDef, IndexKeyLevelDef, IndexScope, IndexState, MAX_INDEXES_PER_KEYSPACE,
+    index_keyspace_name, transition_index_state,
+};
 pub use routing::{
     PartitionRoutingEntry, RoutingPointer, RoutingTable, decode_hex, encode_hex,
     load_latest_routing, load_routing_version, publish_routing_version, routing_current_path,
@@ -54,6 +59,7 @@ pub struct CreateKeyspaceParams {
     pub max_group_bytes: Option<u64>,
     pub feed_images: FeedImagePolicy,
     pub default_ttl_s: Option<u32>,
+    pub indexes: Vec<IndexDef>,
     pub initial_partition_id: String,
     pub owner_node_id: String,
     pub replica_node_ids: Vec<String>,
@@ -139,6 +145,7 @@ pub async fn create_keyspace_catalog<E: Env>(
         max_group_bytes: params.max_group_bytes,
         feed_images: params.feed_images,
         default_ttl_s: params.default_ttl_s,
+        indexes: params.indexes.clone(),
         updated_at_ms: now_ms.max(1),
     };
     let created = match create_keyspace_schema(store, &schema).await {
