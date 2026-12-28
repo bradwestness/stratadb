@@ -174,41 +174,61 @@ pub(super) async fn assert_missing_archive_cut_blocks_boot(
 }
 
 #[tokio::test]
-async fn reclaimed_shared_a5_standby_defers_a_gap_until_the_uploader_is_superseded() {
+async fn reclaimed_shared_a5_standby_retires_expired_uploader_and_takes_over() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, before, cut, _) = prepare_reclaimed_shared_owner(dir.path()).await;
+    let (store, before, cut, written) = prepare_reclaimed_shared_owner(dir.path()).await;
     let (mut env, startup) = open_reclaimed_startup(&shared_config(dir.path())).await;
     let boot = reserve_boot_incarnation(&store, PEER, env.clock().wall())
         .await
         .unwrap();
     env.set_local_identity(PEER.into(), boot);
     let liveness = liveness_path(OWNER).unwrap();
-    store.delete(&liveness).await.unwrap();
-    let path = head_path(PARTITION).unwrap();
-    let token = store.get(&path, None).await.unwrap().token;
-    let env = Arc::new(activation_env(Arc::new(env), ActivationFault::AfterClaim));
-    let result = attempt_staged_claim(&startup.replica, Arc::clone(&env), PEER, &before, cut).await;
-    let error = result
+    let env = Arc::new(activation_env(Arc::new(env), ActivationFault::None));
+
+    // A live heartbeat on the current uploader still blocks retirement and sealing.
+    LivenessRenewer::new(
+        OWNER,
+        "local",
+        "http://127.0.0.1:9000",
+        before.owner_node_epoch,
+    )
+    .unwrap()
+    .renew(env.as_ref())
+    .await
+    .unwrap();
+    let live_err = attempt_staged_claim(&startup.replica, Arc::clone(&env), PEER, &before, cut)
+        .await
         .err()
-        .expect("the missing uploader still needs retirement");
+        .expect("live uploader must not be retired");
     assert!(
         matches!(
-            error,
-            ProtectedTakeoverError::RetryFence { upload_epoch, .. } if upload_epoch == before.epoch
+            live_err,
+            ProtectedTakeoverError::Restore(strata_node::repl::FencedRestoreError::Replica(
+                ReplError::Coord(strata_node::coord::CoordError::OwnerStillLive { ref owner })
+            )) if owner == OWNER
         ),
-        "{error}"
+        "{live_err}"
     );
-    assert_eq!(store.get(&path, None).await.unwrap().token, token);
-    assert!(matches!(
-        store.get(&liveness, None).await,
-        Err(StoreError::NotFound(_))
-    ));
 
-    supersede_uploader(&store, env.as_ref(), OWNER).await;
-    interrupt_staged_claim(&startup.replica, Arc::clone(&env), PEER, &before, cut).await;
-    let (pending, _) = load_head(&store, PARTITION).await.unwrap();
-    assert_eq!(pending.owner, PEER);
-    assert!(pending.sealed_recovery_required);
+    // Once the uploader expires, the reclaimed standby retires it, seals the gap,
+    // and activates cleanly without waiting for external supersession.
+    store.delete(&liveness).await.unwrap();
+    let FailoverOutcome::BecameOwner {
+        owner, barrier_pos, ..
+    } = attempt_staged_claim(&startup.replica, Arc::clone(&env), PEER, &before, cut)
+        .await
+        .unwrap()
+    else {
+        panic!("expected reclaimed standby to retire expired uploader and become owner");
+    };
+    let (published, _) = load_head(&store, PARTITION).await.unwrap();
+    assert_eq!(published.owner, PEER);
+    assert!(published.activated && published.uses_shared_a5());
+    assert_eq!(owner.head(), &published);
+    assert!(barrier_pos > written.position);
+    let retired = store.get(&liveness, None).await.unwrap();
+    let retired_json: serde_json::Value = serde_json::from_slice(&retired.bytes).unwrap();
+    assert!(retired_json["retired_through"].as_u64().unwrap_or(0) >= before.owner_node_epoch);
 }
 
 async fn supersede_uploader(store: &FilesystemObjectStore, env: &impl Env, node_id: &str) {
