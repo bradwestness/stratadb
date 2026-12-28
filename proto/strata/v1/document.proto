@@ -35,6 +35,8 @@ message PutRequest {
   bool return_previous = 8;
   // Defaults to REPLICATED. Set durability on BatchRequest for an atomic batch.
   Durability durability = 9;
+  // Disables expiration for this document regardless of keyspace default_ttl_s.
+  bool never_expire = 10;
 }
 
 // Result of a committed Put mutation.
@@ -111,6 +113,8 @@ message PatchRequest {
   bool return_document = 8;
   // Defaults to REPLICATED. Set durability on BatchRequest for an atomic batch.
   Durability durability = 9;
+  // Disables expiration for this document regardless of keyspace default_ttl_s.
+  bool never_expire = 10;
 }
 
 // Result of a committed Patch mutation.

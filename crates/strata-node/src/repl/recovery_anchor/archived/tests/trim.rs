@@ -132,6 +132,7 @@ pub(super) fn large_batch_payload() -> Bytes {
                 key: Bytes::from_static(key),
                 new_json: json.clone(),
                 previous: None,
+                expiry: crate::doc::DocumentExpiry::default(),
             })
             .collect(),
     };

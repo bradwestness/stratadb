@@ -89,9 +89,7 @@ async fn live_fold_worker_publishes_committed_data_and_does_no_extra_work_when_i
                 PutRequest {
                     key: key.clone(),
                     json: doc.clone(),
-                    if_version: None,
-                    if_not_exists: false,
-                    idempotency_key: None,
+                    ..PutRequest::default()
                 },
             )
             .await
@@ -154,9 +152,7 @@ async fn put_document(ctx: &ServerContext, key: Bytes, json: Bytes) {
             PutRequest {
                 key,
                 json,
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await
@@ -253,9 +249,7 @@ async fn worker_recovers_a_published_receipt_after_a_failed_host_append() {
                 PutRequest {
                     key,
                     json: format!(r#"{{"value":"{}"}}"#, "a".repeat(1024)).into(),
-                    if_version: None,
-                    if_not_exists: false,
-                    idempotency_key: None,
+                    ..PutRequest::default()
                 }
             )
             .await,
@@ -384,6 +378,7 @@ async fn fill_manifest(
             },
             updated_at_micros: 0,
             value: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         })
         .unwrap();
     let bytes = builder.finish().unwrap();

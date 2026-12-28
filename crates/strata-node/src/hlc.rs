@@ -132,6 +132,23 @@ impl BoundedHlc {
         self.compute_next(local_wall_us, now).0
     }
 
+    /// Returns `local_wall_us` clamped to at most `drift_bound_us` ahead of the active
+    /// external reference without incrementing `last_hlc_us` (used for TTL read hiding).
+    #[must_use]
+    pub const fn bounded_wall_us(&self, local_wall_us: u64, now: MonoTime) -> u64 {
+        match self.effective_peer_wall_us(now) {
+            Some(peer_wall) => {
+                let ceiling = peer_wall.saturating_add(self.drift_bound_us);
+                if local_wall_us > ceiling {
+                    ceiling
+                } else {
+                    local_wall_us
+                }
+            }
+            None => local_wall_us,
+        }
+    }
+
     /// Assigns the next strictly monotonic, drift-bounded HLC timestamp in microseconds.
     pub fn tick(&mut self, local_wall_us: u64, now: MonoTime) -> u64 {
         let (next, clamped) = self.compute_next(local_wall_us, now);

@@ -92,6 +92,7 @@ mod tests {
             },
             updated_at_micros: 1,
             value,
+            expiry: crate::doc::DocumentExpiry::default(),
         }
     }
 

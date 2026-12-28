@@ -3,8 +3,8 @@
 
 use bytes::Bytes;
 use strata_node::doc::{
-    CommittedMutation, DeleteRequest, DocError, DocLogRecord, DocRecordKind, DocumentVersion,
-    PreviousDocSnapshot, PutRequest, StoredDocument,
+    CommittedMutation, DeleteReason, DeleteRequest, DocError, DocLogRecord, DocRecordKind,
+    DocumentExpiry, DocumentVersion, PreviousDocSnapshot, PutRequest, StoredDocument,
 };
 use strata_node::oblog::{OblogError, WarmDocument};
 use strata_proto::v1;
@@ -35,6 +35,7 @@ fn warm_to_stored(key: Bytes, doc: &WarmDocument) -> StoredDocument {
             position: doc.position,
         },
         updated_at_micros: doc.updated_at_micros,
+        expiry: doc.expiry,
     }
 }
 
@@ -56,8 +57,10 @@ pub(super) async fn oblog_get(
         return Err(Status::unavailable("oblog owner stepped down"));
     }
     let read_position = guard.commit_index().0;
+    let now_us = ctx.env.clock().wall().0;
     let doc = guard
         .get_document(&key)
+        .filter(|warm| !warm.expiry.is_expired(now_us))
         .map(|warm| warm_to_stored(key, warm))
         .map(stored_doc_to_proto)
         .transpose()?;
@@ -77,7 +80,11 @@ pub(super) async fn oblog_put(
     if guard.is_stepped_down() {
         return Err(Status::unavailable("oblog owner stepped down"));
     }
-    let existing = guard.get_document(&req.key).cloned();
+    let now_wall_us = ctx.env.clock().wall().0;
+    let existing = guard
+        .get_document(&req.key)
+        .filter(|doc| !doc.expiry.is_expired(now_wall_us))
+        .cloned();
     if req.if_not_exists
         && let Some(prev) = &existing
     {
@@ -108,8 +115,10 @@ pub(super) async fn oblog_put(
             position: d.position,
         },
         updated_at_micros: d.updated_at_micros,
+        expiry: d.expiry,
     });
-    let now_us = i64::try_from(ctx.env.clock().wall().0).unwrap_or(i64::MAX);
+    let now_us = i64::try_from(now_wall_us).unwrap_or(i64::MAX);
+    let expiry = DocumentExpiry::resolve_put(req.expiry, None, now_wall_us);
     let record = DocLogRecord {
         kind: DocRecordKind::Put,
         idempotency_key: req.idempotency_key,
@@ -119,6 +128,7 @@ pub(super) async fn oblog_put(
             key: req.key.clone(),
             new_json: req.json,
             previous: previous_snap,
+            expiry,
         }],
     };
     let encoded = record.encode().map_err(|e| map_doc_error(&e))?;
@@ -159,7 +169,11 @@ pub(super) async fn oblog_delete(
     if guard.is_stepped_down() {
         return Err(Status::unavailable("oblog owner stepped down"));
     }
-    let existing = guard.get_document(&req.key).cloned();
+    let now_wall_us = ctx.env.clock().wall().0;
+    let existing = guard
+        .get_document(&req.key)
+        .filter(|doc| !doc.expiry.is_expired(now_wall_us))
+        .cloned();
     if let Some(expected) = req.if_version {
         let actual = existing.as_ref().map(|d| DocumentVersion {
             epoch: d.epoch,
@@ -181,7 +195,7 @@ pub(super) async fn oblog_delete(
             achieved_durability: v1::Durability::Archived as i32,
         });
     };
-    let now_us = i64::try_from(ctx.env.clock().wall().0).unwrap_or(i64::MAX);
+    let now_us = i64::try_from(now_wall_us).unwrap_or(i64::MAX);
     let record = DocLogRecord {
         kind: DocRecordKind::Delete,
         idempotency_key: req.idempotency_key,
@@ -196,7 +210,9 @@ pub(super) async fn oblog_delete(
                     position: prev.position,
                 },
                 updated_at_micros: prev.updated_at_micros,
+                expiry: prev.expiry,
             },
+            reason: DeleteReason::Write,
         }],
     };
     let encoded = record.encode().map_err(|e| map_doc_error(&e))?;

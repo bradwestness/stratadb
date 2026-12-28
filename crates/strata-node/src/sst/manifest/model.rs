@@ -64,6 +64,11 @@ impl SstRef {
         {
             return Err(ManifestError::Invalid("invalid SST key bounds"));
         }
+        if self.min_expires_at_us == Some(0) {
+            return Err(ManifestError::Invalid(
+                "SST reference min_expires_at_us must be nonzero when set",
+            ));
+        }
         Ok(())
     }
 }

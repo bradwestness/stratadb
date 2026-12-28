@@ -2,17 +2,19 @@
 
 use bytes::Bytes;
 
+use crate::doc::ttl::combine_min_expires_at;
+
 use super::{
     MAX_SST_BYTES, SST_BLOCK_TARGET, SstError, SstRecord,
     block::{self, EncodedBlock},
     bloom::{Bloom, KeyHash},
-    footer::{FOOTER_BYTES, Footer, MetadataHandle},
+    footer::{FOOTER_BYTES, Footer, MetadataHandle, VERSION_V2},
     index::{self, BlockMeta},
 };
 
 /// Builds one immutable table. Supply each full stored key once, in ascending order.
-#[derive(Default)]
 pub struct SstBuilder {
+    version: u16,
     data: Vec<u8>,
     blocks: Vec<BlockMeta>,
     index_entry_bytes: usize,
@@ -21,10 +23,34 @@ pub struct SstBuilder {
     raw_bytes: usize,
 }
 
+impl Default for SstBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SstBuilder {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_version(VERSION_V2)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_v1() -> Self {
+        Self::with_version(super::footer::VERSION_V1)
+    }
+
+    fn with_version(version: u16) -> Self {
+        Self {
+            version,
+            data: Vec::new(),
+            blocks: Vec::new(),
+            index_entry_bytes: 0,
+            pending: PendingBlock::default(),
+            hashes: Vec::new(),
+            raw_bytes: 0,
+        }
     }
 
     pub(super) const fn is_empty(&self) -> bool {
@@ -34,7 +60,7 @@ impl SstBuilder {
     /// Adds a sorted record. Size limits apply after verifying the record and key order.
     /// A size rejection leaves the accepted prefix ready to finalize.
     pub fn add(&mut self, record: &SstRecord) -> Result<(), SstError> {
-        let len = record.encoded_len()?;
+        let len = record.encoded_len_for(self.version)?;
         let last = self
             .pending
             .last
@@ -52,13 +78,13 @@ impl SstBuilder {
             + FOOTER_BYTES;
         if self.pending.needs_flush(len) {
             // A rejected record must leave the current block open for a smaller retry.
-            let fixed_bytes = fixed_bytes + self.pending.prepare_flush()?;
+            let fixed_bytes = fixed_bytes + self.pending.prepare_flush(self.version)?;
             let mut next = PendingBlock::default();
-            next.push(record, fixed_bytes)?;
+            next.push(self.version, record, fixed_bytes)?;
             self.flush_block()?;
             self.pending = next;
         } else {
-            self.pending.push(record, fixed_bytes)?;
+            self.pending.push(self.version, record, fixed_bytes)?;
         }
         self.hashes.push(KeyHash::new(&record.key));
         self.raw_bytes = raw_bytes;
@@ -72,10 +98,11 @@ impl SstBuilder {
         }
         self.flush_block()?;
         let index_start = self.data.len();
-        let index_checksum = index::append(&self.blocks, &mut self.data)?;
+        let index_checksum = index::append(self.version, &self.blocks, &mut self.data)?;
         let filter_start = self.data.len();
         let filter_checksum = Bloom::append(&self.hashes, &mut self.data)?;
         let footer = Footer {
+            version: self.version,
             index: MetadataHandle {
                 range: index_start..filter_start,
                 checksum: index_checksum,
@@ -94,7 +121,7 @@ impl SstBuilder {
             return Ok(());
         };
         self.index_entry_bytes +=
-            index::encoded_entry_len(metadata.first.len(), metadata.last.len());
+            index::encoded_entry_len(self.version, metadata.first.len(), metadata.last.len());
         self.data.extend_from_slice(&encoded);
         self.blocks.push(metadata);
         Ok(())
@@ -118,6 +145,7 @@ struct PendingBlock {
     first: Option<Bytes>,
     last: Option<Bytes>,
     records: usize,
+    min_expires_at_us: u64,
 }
 
 impl PendingBlock {
@@ -125,25 +153,35 @@ impl PendingBlock {
         !self.raw.is_empty() && self.raw.len() + incoming > SST_BLOCK_TARGET
     }
 
-    fn prepare_flush(&mut self) -> Result<usize, SstError> {
+    fn prepare_flush(&mut self, version: u16) -> Result<usize, SstError> {
         let encoded = match &self.encoded {
             Some(encoded) => encoded,
             None => self.encoded.insert(block::compress(&self.raw)?),
         };
         Ok(encoded.bytes.len()
             + index::encoded_entry_len(
+                version,
                 self.first.as_ref().map_or(0, Bytes::len),
                 self.last.as_ref().map_or(0, Bytes::len),
             ))
     }
 
-    fn push(&mut self, record: &SstRecord, fixed_bytes: usize) -> Result<(), SstError> {
+    fn push(
+        &mut self,
+        version: u16,
+        record: &SstRecord,
+        fixed_bytes: usize,
+    ) -> Result<(), SstError> {
         let key_len = record.key.len();
         let fixed_bytes = fixed_bytes
-            + index::encoded_entry_len(self.first.as_ref().map_or(key_len, Bytes::len), key_len);
+            + index::encoded_entry_len(
+                version,
+                self.first.as_ref().map_or(key_len, Bytes::len),
+                key_len,
+            );
         require_size("encoded table", fixed_bytes)?;
         let previous_len = self.raw.len();
-        record.append(&mut self.raw)?;
+        record.append_for(version, &mut self.raw)?;
         match encode_if_needed(&self.raw, fixed_bytes) {
             Ok(encoded) => self.encoded = encoded,
             Err(error) => {
@@ -156,6 +194,10 @@ impl PendingBlock {
         self.first.get_or_insert_with(|| key.clone());
         self.last = Some(key);
         self.records += 1;
+        if version == VERSION_V2 && record.value.is_some() {
+            self.min_expires_at_us =
+                combine_min_expires_at(self.min_expires_at_us, record.expiry.expires_at_us);
+        }
         Ok(())
     }
 
@@ -174,11 +216,13 @@ impl PendingBlock {
             raw_len: self.raw.len(),
             records: self.records,
             checksum,
+            min_expires_at_us: self.min_expires_at_us,
         };
         self.raw.clear();
         self.first = None;
         self.last = None;
         self.records = 0;
+        self.min_expires_at_us = 0;
         Ok(Some((meta, bytes)))
     }
 }

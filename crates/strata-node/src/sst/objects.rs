@@ -105,7 +105,7 @@ impl<'a, E: Env> SstStore<'a, E> {
             min_key: Bytes::copy_from_slice(bounds.start()),
             max_key: Bytes::copy_from_slice(bounds.end()),
             key_count,
-            min_expires_at_us: None,
+            min_expires_at_us: reader.min_expires_at_us(),
             source_partition_id,
         };
         Ok(PreparedTable { reference, bytes })
@@ -251,6 +251,7 @@ fn checked_reader(reference: &SstRef, bytes: Bytes) -> Result<SstReader, SstStor
     let bounds = reader.key_bounds();
     if reader.record_count() as u64 != reference.key_count.get()
         || bounds != Some(reference.min_key.as_ref()..=reference.max_key.as_ref())
+        || reader.min_expires_at_us() != reference.min_expires_at_us
     {
         return Err(SstStoreError::ReferenceMismatch(reference.path.clone()));
     }

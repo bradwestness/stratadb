@@ -12,7 +12,7 @@ use crate::sst::{
 };
 
 use super::FoldError;
-use crate::doc::{CommittedMutation, DocLogRecord, DocumentVersion};
+use crate::doc::{CommittedMutation, DocLogRecord, DocumentExpiry, DocumentVersion};
 
 const MAX_FOLD_ENTRIES: usize = 65_536;
 
@@ -89,18 +89,23 @@ impl FoldBatch {
             });
         }
         self.prefix.applied_hlc_us = self.prefix.applied_hlc_us.max(hlc);
-        for (key, value) in record
+        for (key, effect) in record
             .mutations
             .iter()
-            .filter_map(CommittedMutation::effect)
+            .filter_map(CommittedMutation::effect_with_expiry)
         {
+            let (value, expiry) = match effect {
+                Some((json, expiry)) => (Some(json.clone()), expiry),
+                None => (None, DocumentExpiry::default()),
+            };
             self.records.insert(
                 key.clone(),
                 SstRecord {
                     key: key.clone(),
                     version,
                     updated_at_micros: timestamp,
-                    value: value.cloned(),
+                    value,
+                    expiry,
                 },
             );
         }
@@ -197,6 +202,7 @@ mod tests {
                     key: Bytes::from_static(key),
                     new_json: Bytes::from_static(b"{}"),
                     previous: None,
+                    expiry: DocumentExpiry::default(),
                 })
                 .collect(),
         };

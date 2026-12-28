@@ -139,6 +139,7 @@ async fn commit_unapplied_put(node: &RunningNode) -> LogPoint {
             key: request.key,
             new_json: request.json,
             previous: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         }],
     };
     let documents = node.context().owner_store().await.unwrap();

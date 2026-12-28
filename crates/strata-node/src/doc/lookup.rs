@@ -25,13 +25,16 @@ const MUTATION_STAGING_LIMIT_NS: u64 = 2_000_000_000;
 pub struct OwnerReadView<'a> {
     state: &'a DocumentState,
     position: LogPosition,
+    effective_now_us: u64,
 }
 
 impl OwnerReadView<'_> {
     /// Captures a point lookup at the confirmed position.
     pub fn capture(&self, key: &[u8]) -> Result<OwnerRead, DocError> {
         validate_encoded_key(key)?;
-        Ok(self.state.capture(key, self.position))
+        Ok(self
+            .state
+            .capture(key, self.position, self.effective_now_us))
     }
 }
 
@@ -64,10 +67,33 @@ pub(super) fn bound_staging<T>(
 }
 
 impl PartitionDocumentStore {
+    /// Returns the effective microsecond timestamp for immediate TTL expiration hiding:
+    /// `max(applied_hlc_us, bounded_wall_clock_us)` (`T1`).
+    #[must_use]
+    pub fn effective_expiry_now_us<E: Env>(&self, env: &E) -> u64 {
+        let applied_hlc = u64::try_from(self.committed_hlc_us).unwrap_or(0);
+        let clock = env.clock();
+        let bounded_wall = self.hlc.bounded_wall_us(clock.wall().0, clock.now());
+        applied_hlc.max(bounded_wall)
+    }
+
     /// Captures the locally applied value without confirming owner authority.
     pub fn capture_eventual(&self, key: &[u8]) -> Result<PointRead, DocError> {
+        let now_us = u64::try_from(self.committed_hlc_us).unwrap_or(0);
+        self.capture_eventual_at(key, now_us)
+    }
+
+    /// Captures the locally applied value using `effective_now_us` for TTL expiry hiding.
+    pub fn capture_eventual_at(
+        &self,
+        key: &[u8],
+        effective_now_us: u64,
+    ) -> Result<PointRead, DocError> {
         validate_encoded_key(key)?;
-        Ok(self.state.capture(key, self.applied_position))
+        let now_us = u64::try_from(self.committed_hlc_us)
+            .unwrap_or(0)
+            .max(effective_now_us);
+        Ok(self.state.capture(key, self.applied_position, now_us))
     }
 
     /// Confirms owner read-index authority, applies the confirmed prefix, and
@@ -79,13 +105,14 @@ impl PartitionDocumentStore {
     ) -> Result<OwnerRead, DocError> {
         validate_encoded_key(key)?;
         self.confirm_read_authority(env).await?;
-        Ok(self.state.capture(key, self.applied_position))
+        let now_us = self.effective_expiry_now_us(env);
+        Ok(self.state.capture(key, self.applied_position, now_us))
     }
 
     /// Confirms owner authority once for the requested point lookups in a round.
     pub async fn confirm_gets<E: Env>(&mut self, env: &E) -> Result<OwnerReadView<'_>, DocError> {
         self.confirm_read_authority(env).await?;
-        Ok(self.read_view())
+        Ok(self.read_view(env))
     }
 
     /// Stops an abandoned confirmation during read-only work.
@@ -116,13 +143,14 @@ impl PartitionDocumentStore {
             }) => result,
         };
         result?;
-        Ok(Some(self.read_view()))
+        Ok(Some(self.read_view(env)))
     }
 
-    const fn read_view(&self) -> OwnerReadView<'_> {
+    fn read_view<E: Env>(&self, env: &E) -> OwnerReadView<'_> {
         OwnerReadView {
             state: &self.state,
             position: self.applied_position,
+            effective_now_us: self.effective_expiry_now_us(env),
         }
     }
 
@@ -191,12 +219,17 @@ impl PartitionDocumentStore {
         reads: Option<&MutationReads>,
         evaluate: fn(&R, Option<&StoredDocument>) -> Result<CommittedMutation, DocError>,
     ) -> Result<CommittedMutation, DocError> {
-        self.evaluate_with_authority(env, &(request, key, reads), |store, &(req, key, reads)| {
-            Box::pin(async move {
-                let previous = store.state.mutation_before_image(key, reads).await?;
-                evaluate(req, previous.as_ref())
-            })
-        })
+        self.evaluate_with_authority(
+            env,
+            &(request, key, reads, env),
+            |store, &(req, key, reads, env)| {
+                Box::pin(async move {
+                    let now_us = store.effective_expiry_now_us(env);
+                    let previous = store.state.live_before_image(key, reads, now_us).await?;
+                    evaluate(req, previous.as_ref())
+                })
+            },
+        )
         .await
     }
 

@@ -4,13 +4,23 @@ use std::ops::Range;
 
 use bytes::{Buf, BufMut, Bytes};
 
+use super::footer::VERSION_V2;
 use super::{MAX_SST_BYTES, SST_BLOCK_TARGET, SstError, block, record, wire};
 
 // The writer starts a new block only when the next key would cross the target.
 // Every pair of consecutive blocks therefore consumes at least one target.
 const MAX_BLOCKS: usize = 2 * (MAX_SST_BYTES / SST_BLOCK_TARGET) + 1;
-const FIXED_BLOCK_BYTES: usize = 2 + 2 + 8 + 4 + 4 + 4 + wire::CRC_BYTES;
+const V1_FIXED_BLOCK_BYTES: usize = 2 + 2 + 8 + 4 + 4 + 4 + wire::CRC_BYTES;
+const V2_FIXED_BLOCK_BYTES: usize = V1_FIXED_BLOCK_BYTES + 8;
 pub(super) const INDEX_OVERHEAD: usize = size_of::<u32>() + wire::CRC_BYTES;
+
+const fn fixed_block_bytes(version: u16) -> usize {
+    if version == VERSION_V2 {
+        V2_FIXED_BLOCK_BYTES
+    } else {
+        V1_FIXED_BLOCK_BYTES
+    }
+}
 
 pub(super) struct BlockMeta {
     pub(super) first: Bytes,
@@ -19,10 +29,11 @@ pub(super) struct BlockMeta {
     pub(super) raw_len: usize,
     pub(super) records: usize,
     pub(super) checksum: u32,
+    pub(super) min_expires_at_us: u64,
 }
 
 impl BlockMeta {
-    fn append(&self, output: &mut Vec<u8>) -> Result<(), SstError> {
+    fn append(&self, version: u16, output: &mut Vec<u8>) -> Result<(), SstError> {
         record::append_key(output, &self.first)?;
         record::append_key(output, &self.last)?;
         output.put_u64_le(self.range.start as u64);
@@ -30,10 +41,13 @@ impl BlockMeta {
         output.put_u32_le(wire::u32_len(self.raw_len)?);
         output.put_u32_le(wire::u32_len(self.records)?);
         output.put_u32_le(self.checksum);
+        if version == VERSION_V2 {
+            output.put_u64_le(self.min_expires_at_us);
+        }
         Ok(())
     }
 
-    fn read(input: &mut Bytes) -> Result<Self, SstError> {
+    fn read(version: u16, input: &mut Bytes) -> Result<Self, SstError> {
         let first = record::read_key(input)?;
         let last = record::read_key(input)?;
         let offset = usize::try_from(input.try_get_u64_le()?)
@@ -45,7 +59,12 @@ impl BlockMeta {
         let raw_len = input.try_get_u32_le()? as usize;
         let records = input.try_get_u32_le()? as usize;
         let checksum = input.try_get_u32_le()?;
-        block::validate_sizes(stored_len, raw_len, records)?;
+        let min_expires_at_us = if version == VERSION_V2 {
+            input.try_get_u64_le()?
+        } else {
+            0
+        };
+        block::validate_sizes(version, stored_len, raw_len, records)?;
         if first > last || (first == last) != (records == 1) {
             return Err(SstError::Format("invalid block key bounds"));
         }
@@ -56,6 +75,7 @@ impl BlockMeta {
             raw_len,
             records,
             checksum,
+            min_expires_at_us,
         })
     }
 }
@@ -66,10 +86,16 @@ pub(super) struct BlockIndex {
 }
 
 impl BlockIndex {
-    pub(super) fn read(section: Bytes, data_end: usize, checksum: u32) -> Result<Self, SstError> {
+    pub(super) fn read(
+        version: u16,
+        section: Bytes,
+        data_end: usize,
+        checksum: u32,
+    ) -> Result<Self, SstError> {
         let mut data = wire::checked_section(section, "index", Some(checksum))?;
         let count = data.try_get_u32_le()? as usize;
-        if !(1..=MAX_BLOCKS).contains(&count) || count > data.len() / FIXED_BLOCK_BYTES {
+        let min_entry_bytes = fixed_block_bytes(version);
+        if !(1..=MAX_BLOCKS).contains(&count) || count > data.len() / min_entry_bytes {
             return Err(SstError::Format("invalid number of blocks"));
         }
         let mut blocks = Vec::<BlockMeta>::with_capacity(count);
@@ -77,7 +103,7 @@ impl BlockIndex {
         let mut records = 0;
         let mut raw_len = 0;
         for _ in 0..count {
-            let next = BlockMeta::read(&mut data)?;
+            let next = BlockMeta::read(version, &mut data)?;
             if next.range.start != end
                 || next.range.end > data_end
                 || blocks.last().is_some_and(|prev| prev.last >= next.first)
@@ -114,15 +140,19 @@ impl BlockIndex {
     }
 }
 
-pub(super) fn encoded_entry_len(first: usize, last: usize) -> usize {
-    FIXED_BLOCK_BYTES + first + last
+pub(super) const fn encoded_entry_len(version: u16, first: usize, last: usize) -> usize {
+    fixed_block_bytes(version) + first + last
 }
 
-pub(super) fn append(blocks: &[BlockMeta], output: &mut Vec<u8>) -> Result<u32, SstError> {
+pub(super) fn append(
+    version: u16,
+    blocks: &[BlockMeta],
+    output: &mut Vec<u8>,
+) -> Result<u32, SstError> {
     let start = output.len();
     output.put_u32_le(wire::u32_len(blocks.len())?);
     for block in blocks {
-        block.append(output)?;
+        block.append(version, output)?;
     }
     Ok(wire::append_checksum(output, start))
 }

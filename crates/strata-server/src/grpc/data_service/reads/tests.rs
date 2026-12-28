@@ -31,6 +31,7 @@ async fn owner_eventual_read_applies_a_commit_left_before_document_replay() {
             key: key.clone(),
             new_json: json.clone(),
             previous: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         }],
     }
     .encode()
@@ -77,9 +78,7 @@ async fn put(
             PutRequest {
                 key,
                 json: Bytes::from_static(json),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await

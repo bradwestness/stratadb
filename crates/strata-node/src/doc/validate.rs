@@ -15,6 +15,7 @@ use super::record::{
     CommittedMutation, DOC_RECORD_HEADER_BYTES, PreviousDocSnapshot, mutation_encoded_len,
 };
 use super::state::{DocumentState, MutationReads};
+use super::ttl::{DeleteReason, DocumentExpiry, WriteExpiry};
 use super::types::{
     BatchMutation, BatchRequest, DeleteRequest, DocumentVersion, MAX_BATCH_OPS,
     MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_PATCH_OPS,
@@ -38,6 +39,7 @@ pub(crate) fn evaluate_put(
         key: req.key.clone(),
         new_json: req.json.clone(),
         previous: current.map(doc_to_snapshot),
+        expiry: DocumentExpiry::default(),
     })
 }
 
@@ -56,8 +58,8 @@ fn evaluate_patch_with_limit(
     let existing = current.ok_or(DocError::NotFound)?;
     check_if_version(req.if_version, Some(existing))?;
     if let Some(running) = running_encoded_len {
-        // 1 tag + (2 + key) + (4 + >=1 new_json) + (4 + prev_json + 24)
-        let min_patch_len = 36_usize
+        // 1 tag + (2 + key) + (4 + >=1 new_json) + 13 expiry + (4 + prev_json + 37)
+        let min_patch_len = 62_usize
             .saturating_add(req.key.len())
             .saturating_add(existing.json.len());
         let _ = check_batch_encoded_len(running, min_patch_len)?;
@@ -73,31 +75,82 @@ fn evaluate_patch_with_limit(
         key: req.key.clone(),
         new_json: patched_json,
         previous: doc_to_snapshot(existing),
+        expiry: existing.expiry,
     })
 }
 
 pub(super) struct StagedBatch {
     mutations: Vec<CommittedMutation>,
+    op_expiries: Vec<Option<WriteExpiry>>,
     provisional_version: DocumentVersion,
 }
 
 impl StagedBatch {
-    pub(super) fn into_mutations(self, updated_at_micros: i64) -> Vec<CommittedMutation> {
+    pub(super) fn into_mutations(
+        self,
+        updated_at_micros: i64,
+        default_ttl_s: Option<u32>,
+    ) -> Vec<CommittedMutation> {
         let Self {
             mut mutations,
+            op_expiries,
             provisional_version,
         } = self;
-        for mutation in &mut mutations {
-            let previous = match mutation {
-                CommittedMutation::Put { previous, .. } => previous.as_mut(),
-                CommittedMutation::Patch { previous, .. }
-                | CommittedMutation::Delete { previous, .. } => Some(previous),
-                CommittedMutation::NoopDelete { .. } => None,
-            };
-            // The provisional version is beyond the applied prefix and identifies
-            // before-images created by earlier operations in this batch.
-            if let Some(previous) = previous.filter(|doc| doc.version == provisional_version) {
-                previous.updated_at_micros = updated_at_micros;
+        let commit_hlc_us = u64::try_from(updated_at_micros).unwrap_or(0);
+        let mut batch_expiries: BTreeMap<Bytes, DocumentExpiry> = BTreeMap::new();
+        for (mutation, op_expiry) in mutations.iter_mut().zip(op_expiries) {
+            match mutation {
+                CommittedMutation::Put {
+                    key,
+                    previous,
+                    expiry,
+                    ..
+                } => {
+                    if let Some(prev) = previous
+                        .as_mut()
+                        .filter(|doc| doc.version == provisional_version)
+                    {
+                        prev.updated_at_micros = updated_at_micros;
+                        if let Some(&prior_expiry) = batch_expiries.get(key) {
+                            prev.expiry = prior_expiry;
+                        }
+                    }
+                    let resolved =
+                        DocumentExpiry::resolve_put(op_expiry, default_ttl_s, commit_hlc_us);
+                    *expiry = resolved;
+                    batch_expiries.insert(key.clone(), resolved);
+                }
+                CommittedMutation::Patch {
+                    key,
+                    previous,
+                    expiry,
+                    ..
+                } => {
+                    if previous.version == provisional_version {
+                        previous.updated_at_micros = updated_at_micros;
+                        if let Some(&prior_expiry) = batch_expiries.get(key) {
+                            previous.expiry = prior_expiry;
+                        }
+                    }
+                    let resolved = DocumentExpiry::resolve_patch(
+                        op_expiry,
+                        previous.expiry,
+                        default_ttl_s,
+                        commit_hlc_us,
+                    );
+                    *expiry = resolved;
+                    batch_expiries.insert(key.clone(), resolved);
+                }
+                CommittedMutation::Delete { key, previous, .. } => {
+                    if previous.version == provisional_version {
+                        previous.updated_at_micros = updated_at_micros;
+                        if let Some(&prior_expiry) = batch_expiries.get(key) {
+                            previous.expiry = prior_expiry;
+                        }
+                    }
+                    batch_expiries.remove(key);
+                }
+                CommittedMutation::NoopDelete { .. } => {}
             }
         }
         mutations
@@ -109,9 +162,11 @@ pub(super) async fn stage_batch_mutations(
     req: &BatchRequest,
     provisional_version: DocumentVersion,
     reads: Option<&MutationReads>,
+    effective_now_us: u64,
 ) -> Result<StagedBatch, DocError> {
     let mut overlay: BTreeMap<Bytes, Option<StoredDocument>> = BTreeMap::new();
     let mut mutations = Vec::with_capacity(req.ops.len());
+    let mut op_expiries = Vec::with_capacity(req.ops.len());
     let mut running_encoded_len = check_batch_encoded_len(
         DOC_RECORD_HEADER_BYTES,
         req.idempotency_key.as_deref().map_or(0, str::len),
@@ -121,21 +176,36 @@ pub(super) async fn stage_batch_mutations(
         let key = op.key();
         let current = match overlay.get(key) {
             Some(staged) => staged.clone(),
-            None => documents.mutation_before_image(key, reads).await?,
+            None => {
+                documents
+                    .live_before_image(key, reads, effective_now_us)
+                    .await?
+            }
         };
         let current = current.as_ref();
-        let mutation = match op {
-            BatchMutation::Put(r) => evaluate_put(r, current)?,
-            BatchMutation::Patch(r) => {
-                evaluate_patch_with_limit(r, current, Some(running_encoded_len))?
-            }
-            BatchMutation::Delete(r) => evaluate_delete(r, current)?,
+        let (mutation, op_expiry) = match op {
+            BatchMutation::Put(r) => (evaluate_put(r, current)?, r.expiry),
+            BatchMutation::Patch(r) => (
+                evaluate_patch_with_limit(r, current, Some(running_encoded_len))?,
+                r.expiry,
+            ),
+            BatchMutation::Delete(r) => (evaluate_delete(r, current)?, None),
         };
         let mutation_len = mutation_encoded_len(&mutation)?;
         running_encoded_len = check_batch_encoded_len(running_encoded_len, mutation_len)?;
         match &mutation {
-            CommittedMutation::Put { key, new_json, .. }
-            | CommittedMutation::Patch { key, new_json, .. } => {
+            CommittedMutation::Put {
+                key,
+                new_json,
+                expiry,
+                ..
+            }
+            | CommittedMutation::Patch {
+                key,
+                new_json,
+                expiry,
+                ..
+            } => {
                 overlay.insert(
                     key.clone(),
                     Some(StoredDocument {
@@ -144,6 +214,7 @@ pub(super) async fn stage_batch_mutations(
                         version: provisional_version,
                         // Filled in after staging finishes and the batch receives its HLC.
                         updated_at_micros: 0,
+                        expiry: *expiry,
                     }),
                 );
             }
@@ -153,9 +224,11 @@ pub(super) async fn stage_batch_mutations(
             CommittedMutation::NoopDelete { .. } => {}
         }
         mutations.push(mutation);
+        op_expiries.push(op_expiry);
     }
     Ok(StagedBatch {
         mutations,
+        op_expiries,
         provisional_version,
     })
 }
@@ -181,6 +254,7 @@ pub(crate) fn evaluate_delete(
         Some(existing) => Ok(CommittedMutation::Delete {
             key: req.key.clone(),
             previous: doc_to_snapshot(existing),
+            reason: DeleteReason::Write,
         }),
         None => Ok(CommittedMutation::NoopDelete {
             key: req.key.clone(),
@@ -209,6 +283,7 @@ fn doc_to_snapshot(doc: &StoredDocument) -> PreviousDocSnapshot {
         json: doc.json.clone(),
         version: doc.version,
         updated_at_micros: doc.updated_at_micros,
+        expiry: doc.expiry,
     }
 }
 
@@ -255,6 +330,11 @@ pub(crate) fn validate_put_request(req: &PutRequest) -> Result<(), DocError> {
             "if_not_exists and if_version are mutually exclusive".to_owned(),
         ));
     }
+    if matches!(req.expiry, Some(WriteExpiry::TtlSeconds(0))) {
+        return Err(DocError::InvalidRequest(
+            "ttl_seconds override must be >= 1 second".to_owned(),
+        ));
+    }
     validate_idempotency_key(req.idempotency_key.as_deref())
 }
 
@@ -265,6 +345,11 @@ pub(crate) fn validate_patch_request(req: &PatchRequest) -> Result<(), DocError>
             "patch op count {} out of bounds 1..={MAX_PATCH_OPS}",
             req.ops.len()
         )));
+    }
+    if matches!(req.expiry, Some(WriteExpiry::TtlSeconds(0))) {
+        return Err(DocError::InvalidRequest(
+            "ttl_seconds override must be >= 1 second".to_owned(),
+        ));
     }
     validate_idempotency_key(req.idempotency_key.as_deref())?;
     for op in &req.ops {

@@ -119,9 +119,7 @@ async fn archived_write(node: &RunningNode) -> (DocumentVersion, VerifiedSlot) {
             PutRequest {
                 key: encode_tuple(&[KeyElement::String("archived".into())]).unwrap(),
                 json: Bytes::from_static(b"{}"),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await

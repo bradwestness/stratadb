@@ -286,6 +286,7 @@ fn put_req(
         if_version,
         if_not_exists,
         idempotency_key: idempotency_key.map(str::to_owned),
+        expiry: None,
     }
 }
 
@@ -441,9 +442,8 @@ async fn batch_rejects_cross_group_and_rolls_back_failed_ops() {
                             path: "/qty".to_owned(),
                             delta: IncrementDelta::Int(1),
                         }],
-                        if_version: None,
-                        idempotency_key: None,
                         return_document: true,
+                        ..PatchRequest::default()
                     }),
                 ],
                 idempotency_key: None,
@@ -496,9 +496,8 @@ async fn batch_commits_same_group_read_your_own_writes_atomically() {
                                 delta: IncrementDelta::Int(1),
                             },
                         ],
-                        if_version: None,
-                        idempotency_key: None,
                         return_document: true,
+                        ..PatchRequest::default()
                     }),
                 ],
                 idempotency_key: Some("order-create-1".to_owned()),
@@ -536,6 +535,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
                 if_version: None,
                 if_not_exists: true,
                 idempotency_key: Some("init-inv-1".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -560,6 +560,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
         if_version: None,
         idempotency_key: Some("reserve-1".to_owned()),
         return_document: true,
+        expiry: None,
     };
     let r1 = store
         .patch(n1.env(), dec_req.clone())
@@ -584,6 +585,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
                 if_version: None,
                 idempotency_key: Some("reserve-1".to_owned()),
                 return_document: true,
+                expiry: None,
             },
         )
         .await
@@ -602,6 +604,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
         if_version: None,
         idempotency_key: Some("reserve-inflight".to_owned()),
         return_document: true,
+        expiry: None,
     };
     let err = store
         .patch(n1.env(), inflight_req.clone())
@@ -715,6 +718,7 @@ async fn durable_idempotency_and_documents_survive_auto_shrink_and_a6_archive_ta
         if_version: Some(p1.version),
         idempotency_key: Some("k-patch-shrink".to_owned()),
         return_document: true,
+        expiry: None,
     };
     let p2 = drive_clock_until(
         Arc::clone(cluster.world_clock()),
@@ -770,6 +774,7 @@ fn doc_log_record_binary_codec_roundtrips_and_rejects_corrupt_inputs() {
             position: LogPosition(2),
         },
         updated_at_micros: 123_456,
+        expiry: strata_node::doc::DocumentExpiry::default(),
     };
     let rec = DocLogRecord {
         kind: DocRecordKind::Batch,
@@ -781,15 +786,18 @@ fn doc_log_record_binary_codec_roundtrips_and_rejects_corrupt_inputs() {
                 key: Bytes::from_static(b"k1"),
                 new_json: Bytes::from_static(br#"{"v":2}"#),
                 previous: Some(prev.clone()),
+                expiry: strata_node::doc::DocumentExpiry::default(),
             },
             CommittedMutation::Patch {
                 key: Bytes::from_static(b"k2"),
                 new_json: Bytes::from_static(br#"{"v":3}"#),
                 previous: prev.clone(),
+                expiry: strata_node::doc::DocumentExpiry::default(),
             },
             CommittedMutation::Delete {
                 key: Bytes::from_static(b"k3"),
                 previous: prev,
+                reason: strata_node::doc::DeleteReason::default(),
             },
             CommittedMutation::NoopDelete {
                 key: Bytes::from_static(b"k4"),
@@ -1069,6 +1077,7 @@ async fn max_size_2mib_documents_update_and_patch_cleanly_and_oversized_batch_is
                 if_version: None,
                 if_not_exists: true,
                 idempotency_key: Some("big-1".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -1082,6 +1091,7 @@ async fn max_size_2mib_documents_update_and_patch_cleanly_and_oversized_batch_is
                 if_version: Some(p1.version),
                 if_not_exists: false,
                 idempotency_key: Some("big-2".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -1103,6 +1113,7 @@ async fn max_size_2mib_documents_update_and_patch_cleanly_and_oversized_batch_is
                 if_version: Some(p2.version),
                 idempotency_key: Some("big-3".to_owned()),
                 return_document: true,
+                expiry: None,
             },
         )
         .await
@@ -1123,7 +1134,7 @@ async fn max_size_2mib_documents_update_and_patch_cleanly_and_oversized_batch_is
                             json: Bytes::from(doc2.clone()),
                             if_version: None,
                             if_not_exists: true,
-                            idempotency_key: None,
+                            ..Default::default()
                         })
                     })
                     .collect(),
@@ -1146,9 +1157,7 @@ async fn patch_request_validator_rejects_oversized_values_pointers_and_nan_fast(
                 PatchRequest {
                     key: Bytes::from_static(b"missing"),
                     ops: vec![PatchOp::Remove { path: bad_ptr }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 },
             )
             .await,
@@ -1164,9 +1173,7 @@ async fn patch_request_validator_rejects_oversized_values_pointers_and_nan_fast(
                         path: "/c".to_owned(),
                         delta: IncrementDelta::Float(f64::NAN),
                     }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 },
             )
             .await,
@@ -1182,9 +1189,7 @@ async fn patch_request_validator_rejects_oversized_values_pointers_and_nan_fast(
                         path: "/x".to_owned(),
                         value: Bytes::from(vec![b'1'; MAX_DOCUMENT_BYTES + 1]),
                     }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 },
             )
             .await,
@@ -1240,9 +1245,7 @@ async fn stale_partitioned_and_fenced_owners_reject_with_repl_error_not_stale_st
                         path: "/v".to_owned(),
                         delta: IncrementDelta::Int(1),
                     }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 }
             )
             .await,
@@ -1366,9 +1369,7 @@ async fn fenced_zombie_owner_rejects_with_fenced_not_not_found_i5() {
                     path: "/v".to_owned(),
                     delta: IncrementDelta::Int(1),
                 }],
-                if_version: None,
-                idempotency_key: None,
-                return_document: false,
+                ..Default::default()
             },
         )
         .await
@@ -1453,6 +1454,7 @@ async fn auto_shrink_recovers_after_transient_indeterminate_and_outage_object_st
         if_version: None,
         idempotency_key: Some("shrink-idem".to_owned()),
         return_document: true,
+        expiry: None,
     };
     let first_err = run_with_post_apply_ambiguous_shrink(
         &cluster,
@@ -1661,6 +1663,7 @@ async fn seed_cached_idem_ops(
         if_version: None,
         idempotency_key: Some("op-patch-1".to_owned()),
         return_document: true,
+        expiry: None,
     };
     let _ = store
         .patch(env, patch_orig.clone())
@@ -1933,7 +1936,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
                 json: Bytes::from(big_doc),
                 if_version: None,
                 if_not_exists: true,
-                idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -1951,9 +1954,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
                         delta: IncrementDelta::Int(1),
                     })
                     .collect(),
-                if_version: None,
-                idempotency_key: None,
-                return_document: false,
+                ..PatchRequest::default()
             })
         })
         .collect();
@@ -2000,6 +2001,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
                         if_version: Some(p1.version),
                         idempotency_key: None,
                         return_document: false,
+                        expiry: None,
                     }),
                     BatchMutation::Patch(PatchRequest {
                         key,
@@ -2010,6 +2012,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
                         if_version: Some(wrong_ver),
                         idempotency_key: None,
                         return_document: false,
+                        expiry: None,
                     }),
                 ],
                 idempotency_key: None,
@@ -2041,9 +2044,7 @@ fn two_op_patch_batch(key: &Bytes) -> BatchRequest {
                     path: "/i".to_owned(),
                     delta: IncrementDelta::Int(1),
                 }],
-                if_version: None,
-                idempotency_key: None,
-                return_document: false,
+                ..Default::default()
             }),
             BatchMutation::Patch(PatchRequest {
                 key: key.clone(),
@@ -2051,9 +2052,7 @@ fn two_op_patch_batch(key: &Bytes) -> BatchRequest {
                     path: "/i".to_owned(),
                     delta: IncrementDelta::Int(1),
                 }],
-                if_version: None,
-                idempotency_key: None,
-                return_document: false,
+                ..Default::default()
             }),
         ],
         idempotency_key: None,
@@ -2108,7 +2107,7 @@ async fn setup_a6_fenced_zombie_with_docs(
                     json: json.clone(),
                     if_version: None,
                     if_not_exists: true,
-                    idempotency_key: None,
+                    ..Default::default()
                 },
             ),
         )
@@ -2171,7 +2170,7 @@ async fn partitioned_rf2_owner_confirms_authority_before_batch_size_rejection_i5
                     json: big_doc.clone(),
                     if_version: None,
                     if_not_exists: true,
-                    idempotency_key: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -2530,6 +2529,7 @@ async fn bounded_hlc_clamps_60s_wall_skew_h1() {
                 if_version: None,
                 if_not_exists: true,
                 idempotency_key: Some("h1-1".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -2553,6 +2553,7 @@ async fn bounded_hlc_clamps_60s_wall_skew_h1() {
                 if_version: Some(put1.version),
                 if_not_exists: false,
                 idempotency_key: Some("h1-2".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -2583,6 +2584,7 @@ async fn bounded_hlc_advances_across_sample_gaps_and_failed_batch_does_not_tick(
                 if_version: None,
                 if_not_exists: true,
                 idempotency_key: Some("h1-gap-1".to_owned()),
+                expiry: None,
             },
         )
         .await
@@ -2610,8 +2612,7 @@ async fn bounded_hlc_advances_across_sample_gaps_and_failed_batch_does_not_tick(
                     key: k1,
                     json: Bytes::from_static(br#"{"price":999}"#),
                     if_version: Some(stale_ver),
-                    if_not_exists: false,
-                    idempotency_key: None,
+                    ..Default::default()
                 })],
                 idempotency_key: None,
             },
@@ -2654,7 +2655,7 @@ async fn strict_json_ingress_rejects_non_object_and_duplicate_keys() {
                 json: Bytes::from_static(br#"{"price":100}"#),
                 if_version: None,
                 if_not_exists: true,
-                idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -2673,9 +2674,7 @@ async fn strict_json_ingress_rejects_non_object_and_duplicate_keys() {
                 PutRequest {
                     key: k1.clone(),
                     json: Bytes::copy_from_slice(bad_doc),
-                    if_version: None,
-                    if_not_exists: false,
-                    idempotency_key: None,
+                    ..PutRequest::default()
                 },
             )
             .await
@@ -2703,9 +2702,7 @@ async fn strict_json_ingress_rejects_non_object_and_duplicate_keys() {
                 PatchRequest {
                     key: k1.clone(),
                     ops: vec![op],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -2726,7 +2723,7 @@ async fn patch_move_to_root_preserves_root_object_invariant() {
                 json: Bytes::from_static(br#"{"price":100,"arr":[1,2]}"#),
                 if_version: None,
                 if_not_exists: true,
-                idempotency_key: None,
+                ..Default::default()
             },
         )
         .await
@@ -2743,9 +2740,7 @@ async fn patch_move_to_root_preserves_root_object_invariant() {
                         from_path: from_path.to_owned(),
                         to_path: String::new(),
                     }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -2763,9 +2758,7 @@ async fn patch_move_to_root_preserves_root_object_invariant() {
                         from_path: "/price".to_owned(),
                         to_path: String::new(),
                     }],
-                    if_version: None,
-                    idempotency_key: None,
-                    return_document: false,
+                    ..Default::default()
                 })],
                 idempotency_key: None,
             },
@@ -2793,9 +2786,8 @@ async fn patch_move_to_root_preserves_root_object_invariant() {
                         to_path: String::new(),
                     },
                 ],
-                if_version: None,
-                idempotency_key: None,
                 return_document: true,
+                ..PatchRequest::default()
             },
         )
         .await

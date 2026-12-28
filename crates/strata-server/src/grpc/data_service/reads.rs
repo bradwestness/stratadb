@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bytes::Bytes;
 use futures::future::join_all;
 use strata_node::doc::{OwnerRead, PointRead};
-use strata_substrate::{Env, Epoch};
+use strata_substrate::{Clock, Env, Epoch};
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -51,7 +51,7 @@ pub(super) async fn capture_eventual(ctx: &ServerContext, key: &[u8]) -> Result<
         .env
         .log_device()
         .ok_or_else(|| Status::unavailable("replica journal is unavailable"))?;
-    view.capture(log, key)
+    view.capture_at(log, key, ctx.env.clock().wall().0)
         .await
         .map_err(|err| map_doc_error(&err))?
         .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))
@@ -78,9 +78,10 @@ async fn capture_published_owner(
         return Ok(None);
     }
     replay.map_err(|err| map_doc_error(&err))?;
+    let now_us = owner.store.effective_expiry_now_us(ctx.env.as_ref());
     owner
         .store
-        .capture_eventual(key)
+        .capture_eventual_at(key, now_us)
         .map(Some)
         .map_err(|err| map_doc_error(&err))
 }

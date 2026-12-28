@@ -141,9 +141,7 @@ async fn put_value(
             PutRequest {
                 key: key.clone(),
                 json: Bytes::from_static(value),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await

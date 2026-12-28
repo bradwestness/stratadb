@@ -10,7 +10,9 @@ use crate::sst::{
     manifest::{ManifestPrefix, SstManifest},
 };
 
-use super::{DocError, DocLogRecord, DocumentVersion, PartitionDocumentStore, StoredDocument};
+use super::{
+    DocError, DocLogRecord, DocumentExpiry, DocumentVersion, PartitionDocumentStore, StoredDocument,
+};
 
 type BaseLookup<'a> =
     Pin<Box<dyn Future<Output = Result<Option<StoredDocument>, DocError>> + Send + 'a>>;
@@ -29,6 +31,7 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
                     json: Bytes::copy_from_slice(&json),
                     version: record.version,
                     updated_at_micros: record.updated_at_micros,
+                    expiry: record.expiry,
                 })
             }))
         })
@@ -158,10 +161,10 @@ impl DocumentState {
         let effects: BTreeMap<_, _> = record
             .mutations
             .iter()
-            .filter_map(super::CommittedMutation::effect)
+            .filter_map(super::CommittedMutation::effect_with_expiry)
             .collect();
         let next = effects.iter().fold(used, |bytes, (&key, &value)| {
-            bytes - self.current_row_cost(key) + Self::row_cost(key, value)
+            bytes - self.current_row_cost(key) + Self::row_cost(key, value.map(|(json, _)| json))
         });
         if next > limit {
             return Err(DocError::ReplicaOverlayFull { limit });
@@ -200,7 +203,7 @@ impl DocumentState {
         for (key, value) in record
             .mutations
             .iter()
-            .filter_map(super::CommittedMutation::effect)
+            .filter_map(super::CommittedMutation::effect_with_expiry)
         {
             self.apply(key, value, version, record.updated_at_micros);
         }
@@ -209,12 +212,12 @@ impl DocumentState {
     fn apply(
         &mut self,
         key: &Bytes,
-        value: Option<&Bytes>,
+        value: Option<(&Bytes, DocumentExpiry)>,
         version: DocumentVersion,
         updated_at_micros: i64,
     ) {
         let prev = self.current_row_cost(key);
-        if let Some(json) = value {
+        if let Some((json, expiry)) = value {
             self.deleted.remove(key);
             self.live.insert(
                 key.clone(),
@@ -223,6 +226,7 @@ impl DocumentState {
                     json: json.clone(),
                     version,
                     updated_at_micros,
+                    expiry,
                 },
             );
             self.overlay_bytes = self
@@ -267,7 +271,24 @@ impl DocumentState {
         Ok(None)
     }
 
-    pub(super) fn capture(&self, key: &[u8], position: LogPosition) -> PointRead {
+    pub(super) async fn live_before_image(
+        &self,
+        key: &[u8],
+        reads: Option<&MutationReads>,
+        effective_now_us: u64,
+    ) -> Result<Option<StoredDocument>, DocError> {
+        Ok(self
+            .mutation_before_image(key, reads)
+            .await?
+            .filter(|doc| !doc.is_expired(effective_now_us)))
+    }
+
+    pub(super) fn capture(
+        &self,
+        key: &[u8],
+        position: LogPosition,
+        effective_now_us: u64,
+    ) -> PointRead {
         let state = if let Some(document) = self.live.get(key) {
             ReadSource::Applied(Some(document.clone()))
         } else if let Some(base) = self.base_for_key(key) {
@@ -278,7 +299,11 @@ impl DocumentState {
         } else {
             ReadSource::Applied(None)
         };
-        PointRead { state, position }
+        PointRead {
+            state,
+            position,
+            effective_now_us,
+        }
     }
 }
 
@@ -375,16 +400,22 @@ enum ReadSource {
 pub struct PointRead {
     state: ReadSource,
     pub(super) position: LogPosition,
+    pub(super) effective_now_us: u64,
 }
 
 /// A point lookup captured after owner read-index confirmation.
 pub type OwnerRead = PointRead;
 
 impl PointRead {
-    pub(super) const fn applied(document: Option<StoredDocument>, position: LogPosition) -> Self {
+    pub(super) const fn applied(
+        document: Option<StoredDocument>,
+        position: LogPosition,
+        effective_now_us: u64,
+    ) -> Self {
         Self {
             state: ReadSource::Applied(document),
             position,
+            effective_now_us,
         }
     }
 
@@ -394,12 +425,13 @@ impl PointRead {
         self.position
     }
 
-    /// Resolves the captured value at its applied committed prefix.
+    /// Resolves the captured value at its applied committed prefix, hiding expired documents (`T1`).
     pub async fn resolve(self) -> Result<Option<StoredDocument>, DocError> {
-        match self.state {
-            ReadSource::Applied(document) => Ok(document),
-            ReadSource::Base { key, base } => base.lookup(&key, FillAdmission::Wait).await,
-        }
+        let doc = match self.state {
+            ReadSource::Applied(document) => document,
+            ReadSource::Base { key, base } => base.lookup(&key, FillAdmission::Wait).await?,
+        };
+        Ok(doc.filter(|d| !d.is_expired(self.effective_now_us)))
     }
 }
 
@@ -419,6 +451,7 @@ mod tests {
             key: key.clone(),
             new_json: json.clone(),
             previous: None,
+            expiry: DocumentExpiry::default(),
         };
         let mut record = DocLogRecord {
             kind: DocRecordKind::Batch,

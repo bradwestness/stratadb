@@ -5,27 +5,33 @@ use std::ops::RangeInclusive;
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogPosition};
 
+use crate::doc::ttl::combine_min_expires_at;
+
 use super::{
     SstError, SstRecord, block,
     bloom::Bloom,
-    footer::Footer,
+    footer::{Footer, VERSION_V2},
     index::{BlockIndex, BlockMeta},
 };
 
 /// Reads an immutable table. Opening validates one block at a time and retains encoded bytes.
 pub struct SstReader {
+    version: u16,
     bytes: Bytes,
     index: BlockIndex,
     bloom: Bloom,
     max_position: LogPosition,
     max_epoch: Epoch,
+    min_expires_at_us: Option<u64>,
 }
 
 impl SstReader {
     pub fn open(bytes: Bytes) -> Result<Self, SstError> {
         let footer = Footer::read(&bytes)?;
+        let version = footer.version;
         let data_end = footer.index.range.start;
         let index = BlockIndex::read(
+            version,
             bytes.slice(footer.index.range),
             data_end,
             footer.index.checksum,
@@ -36,18 +42,44 @@ impl SstReader {
             footer.filter.checksum,
         )?;
         let mut reader = Self {
+            version,
             bytes,
             index,
             bloom,
             max_position: LogPosition(0),
             max_epoch: Epoch(0),
+            min_expires_at_us: None,
         };
+        let mut min_expires_at = 0_u64;
         for meta in &reader.index.blocks {
             let (position, epoch) = reader.validate_block(meta)?;
             reader.max_position = reader.max_position.max(position);
             reader.max_epoch = reader.max_epoch.max(epoch);
+            min_expires_at = combine_min_expires_at(min_expires_at, meta.min_expires_at_us);
         }
+        reader.min_expires_at_us = (min_expires_at != 0).then_some(min_expires_at);
         Ok(reader)
+    }
+
+    /// Returns the SST format version (`1` or `2`).
+    #[must_use]
+    pub const fn format_version(&self) -> u16 {
+        self.version
+    }
+
+    /// Returns the minimum nonzero `expires_at_us` across all live records in the table, if any.
+    #[must_use]
+    pub const fn min_expires_at_us(&self) -> Option<u64> {
+        self.min_expires_at_us
+    }
+
+    /// Returns the minimum nonzero `expires_at_us` recorded for data block `index`, if any.
+    #[must_use]
+    pub fn block_min_expires_at_us(&self, index: usize) -> Option<u64> {
+        self.index
+            .blocks
+            .get(index)
+            .and_then(|meta| (meta.min_expires_at_us != 0).then_some(meta.min_expires_at_us))
     }
 
     /// Checks both version bounds for all records in the table.
@@ -113,6 +145,7 @@ impl SstReader {
 
     pub(super) fn decode(&self, meta: &BlockMeta) -> Result<Vec<SstRecord>, SstError> {
         block::decode(
+            self.version,
             self.bytes.slice(meta.range.clone()),
             meta.raw_len,
             meta.records,
@@ -131,12 +164,22 @@ impl SstReader {
         }
         let mut max_position = LogPosition(0);
         let mut max_epoch = Epoch(0);
+        let mut computed_min_expires = 0_u64;
         for record in &records {
             if !self.bloom.may_contain(&record.key) {
                 return Err(SstError::Format("filter excludes a stored key"));
             }
             max_position = max_position.max(record.version.position);
             max_epoch = max_epoch.max(record.version.epoch);
+            if self.version == VERSION_V2 && record.value.is_some() {
+                computed_min_expires =
+                    combine_min_expires_at(computed_min_expires, record.expiry.expires_at_us);
+            }
+        }
+        if self.version == VERSION_V2 && computed_min_expires != meta.min_expires_at_us {
+            return Err(SstError::Format(
+                "data block min_expires_at_us does not match indexed metadata",
+            ));
         }
         Ok((max_position, max_epoch))
     }

@@ -6,9 +6,9 @@ use rand::{RngCore, SeedableRng, rngs::SmallRng};
 use strata_keys::MAX_ENCODED_KEY_BYTES;
 use strata_substrate::{Epoch, LogPosition};
 
-use crate::doc::{DocumentVersion, MAX_DOCUMENT_BYTES};
+use crate::doc::{DocumentExpiry, DocumentVersion, MAX_DOCUMENT_BYTES};
 
-use super::footer::{FOOTER_BYTES, Footer};
+use super::footer::{FOOTER_BYTES, Footer, VERSION_V2};
 use super::{
     MAX_SST_BYTES, SST_BLOCK_TARGET, SstBuilder, SstError, SstReader, SstRecord, block, wire,
 };
@@ -25,11 +25,20 @@ fn record(key: &'static [u8], value: Option<Bytes>) -> SstRecord {
         },
         updated_at_micros: -123,
         value,
+        expiry: DocumentExpiry::default(),
     }
 }
 
 fn table(records: &[SstRecord]) -> Bytes {
     let mut builder = SstBuilder::new();
+    for record in records {
+        builder.add(record).unwrap();
+    }
+    builder.finish().unwrap()
+}
+
+fn table_v1(records: &[SstRecord]) -> Bytes {
+    let mut builder = SstBuilder::new_v1();
     for record in records {
         builder.add(record).unwrap();
     }
@@ -85,8 +94,12 @@ fn v1_wire_record_contains_both_parts_of_the_version() {
         },
         updated_at_micros: -2,
         value: Some(Bytes::from_static(b"{}")),
+        expiry: DocumentExpiry::default(),
     };
-    let table = table(&[original]);
+    let table = table_v1(std::slice::from_ref(&original));
+    let reader = SstReader::open(table.clone()).unwrap();
+    assert_eq!(reader.format_version(), 1);
+    assert_eq!(reader.get(b"k").unwrap(), Some(original));
     let footer = Footer::read(&table).unwrap();
     let compressed =
         wire::checked_section(table.slice(..footer.index.range.start), "data block", None).unwrap();
@@ -112,7 +125,7 @@ fn v1_wire_record_contains_both_parts_of_the_version() {
 
 #[test]
 fn v1_wire_metadata_records_expected_section_checksums() {
-    let table = table(&[record(b"k", None)]);
+    let table = table_v1(&[record(b"k", None)]);
     let footer_bytes = &table[table.len() - 48..];
     let footer = Footer::read(&table).unwrap();
     let index = &table[footer.index.range];
@@ -248,11 +261,11 @@ fn checksummed_invalid_index_and_footer_are_still_rejected() {
     let footer = Footer::read(&table).unwrap();
     let footer_offset = table.len() - FOOTER_BYTES;
     let mut bad = table.to_vec();
-    bad[footer_offset + 4..footer_offset + 6].copy_from_slice(&2u16.to_le_bytes());
+    bad[footer_offset + 4..footer_offset + 6].copy_from_slice(&3u16.to_le_bytes());
     replace_checksum(&mut bad, footer_offset, table.len());
     assert!(matches!(
         SstReader::open(Bytes::from(bad)),
-        Err(SstError::Version(2))
+        Err(SstError::Version(3))
     ));
 
     let mut bad = table.to_vec();
@@ -425,6 +438,7 @@ fn a_block_cannot_expand_beyond_its_checked_length_or_hide_an_extra_frame() {
     let encoded = block::compress(&raw).unwrap();
     assert!(
         block::decode(
+            VERSION_V2,
             Bytes::copy_from_slice(&encoded.bytes),
             raw.len() - 1,
             1,
@@ -434,8 +448,9 @@ fn a_block_cannot_expand_beyond_its_checked_length_or_hide_an_extra_frame() {
     );
     assert!(matches!(
         block::decode(
+            VERSION_V2,
             Bytes::copy_from_slice(&encoded.bytes),
-            super::record::MAX_RECORD_BYTES + 1,
+            super::record::max_record_bytes(VERSION_V2) + 1,
             1,
             encoded.checksum
         ),
@@ -446,7 +461,7 @@ fn a_block_cannot_expand_beyond_its_checked_length_or_hide_an_extra_frame() {
     extra.push(0);
     let checksum = wire::append_checksum(&mut extra, 0);
     assert!(matches!(
-        block::decode(Bytes::from(extra), raw.len(), 1, checksum),
+        block::decode(VERSION_V2, Bytes::from(extra), raw.len(), 1, checksum),
         Err(SstError::Format(
             "trailing bytes after the zstd block frame"
         ))

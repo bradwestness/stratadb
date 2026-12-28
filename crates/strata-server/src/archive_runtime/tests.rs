@@ -121,9 +121,7 @@ async fn seed_journal(node: &RunningNode, writes: usize) -> UploaderConfig {
                 PutRequest {
                     key: encode_tuple(&[KeyElement::String(format!("doc-{i}"))]).unwrap(),
                     json: Bytes::from_static(b"{}"),
-                    if_version: None,
-                    if_not_exists: false,
-                    idempotency_key: None,
+                    ..PutRequest::default()
                 },
             )
             .await

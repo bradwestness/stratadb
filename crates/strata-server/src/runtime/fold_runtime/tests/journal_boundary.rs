@@ -313,6 +313,7 @@ async fn publish_legacy_base(ctx: &ServerContext, key: &Bytes) -> ManifestScope 
             version: stored.version,
             updated_at_micros: stored.updated_at_micros,
             value: Some(stored.json),
+            expiry: strata_node::doc::DocumentExpiry::default(),
         })
         .unwrap();
     let tables = SstStore::new(ctx.env.as_ref(), scope.clone());
