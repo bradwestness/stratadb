@@ -19,6 +19,9 @@ use super::{
     objects::TableReader,
 };
 
+mod seek;
+pub use seek::SstScanStats;
+
 const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Telemetry from scanning a pinned SST base for expired documents (`T1`).
@@ -325,52 +328,6 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
             }
         }
         Ok((expired, stats))
-    }
-
-    /// Scans all latest records (including tombstones) within half-open `[start, end)`.
-    /// An empty `end` represents an unbounded upper bound.
-    pub(crate) async fn scan_range(
-        &self,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<BTreeMap<bytes::Bytes, SstRecord>, SstStoreError> {
-        let Some(manifest) = &self.manifest else {
-            return Ok(BTreeMap::new());
-        };
-        let tables = self.table_reader();
-        let mut merged: BTreeMap<bytes::Bytes, SstRecord> = BTreeMap::new();
-        for table in manifest.levels.iter().flatten() {
-            if !table_overlaps_range(table, start, end) {
-                continue;
-            }
-            let reader = Self::open_at_prefix(&tables, manifest, table).await?;
-            for block in 0..reader.block_count() {
-                if !block_overlaps_range(&reader, block, start, end) {
-                    continue;
-                }
-                for record in reader.read_block(block)?.into_iter().flatten() {
-                    if !key_in_range(&record.key, start, end) {
-                        continue;
-                    }
-                    let replace = merged
-                        .get(&record.key)
-                        .is_none_or(|prev| record.version > prev.version);
-                    if replace {
-                        let key = bytes::Bytes::copy_from_slice(&record.key);
-                        let value = record.value.map(|v| bytes::Bytes::copy_from_slice(&v));
-                        merged.insert(
-                            key.clone(),
-                            SstRecord {
-                                key,
-                                value,
-                                ..record
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        Ok(merged)
     }
 }
 

@@ -174,6 +174,7 @@ fn file_descriptor_set_contains_peer_and_client_services() {
             "Delete".to_owned(),
             "Batch".to_owned(),
             "Scan".to_owned(),
+            "Explain".to_owned(),
         ])
     );
     assert_eq!(
@@ -703,7 +704,6 @@ mod grpc_loopback {
                     epoch: 1,
                     position: 10,
                 }),
-                results: vec![],
                 ..Default::default()
             }))
         }
@@ -712,11 +712,14 @@ mod grpc_loopback {
             &self,
             _request: Request<v1::ScanRequest>,
         ) -> Result<Response<v1::ScanResponse>, Status> {
-            Ok(Response::new(v1::ScanResponse {
-                documents: vec![],
-                next_page_token: Bytes::new(),
-                metrics: None,
-            }))
+            Ok(Response::new(v1::ScanResponse::default()))
+        }
+
+        async fn explain(
+            &self,
+            _request: Request<v1::ExplainRequest>,
+        ) -> Result<Response<v1::ExplainResponse>, Status> {
+            Ok(Response::new(v1::ExplainResponse::default()))
         }
     }
 
@@ -746,9 +749,8 @@ mod grpc_loopback {
             &self,
             request: Request<v1::CheckpointRequest>,
         ) -> Result<Response<v1::CheckpointResponse>, Status> {
-            let count = request.into_inner().cursors.len() as u64;
             Ok(Response::new(v1::CheckpointResponse {
-                updated_count: count,
+                updated_count: request.into_inner().cursors.len() as u64,
             }))
         }
 
@@ -756,9 +758,7 @@ mod grpc_loopback {
             &self,
             _request: Request<v1::GetCheckpointsRequest>,
         ) -> Result<Response<v1::GetCheckpointsResponse>, Status> {
-            Ok(Response::new(v1::GetCheckpointsResponse {
-                cursors: vec![],
-            }))
+            Ok(Response::new(v1::GetCheckpointsResponse::default()))
         }
     }
 
@@ -770,8 +770,7 @@ mod grpc_loopback {
         ) -> Result<Response<v1::GetRoutingResponse>, Status> {
             Ok(Response::new(v1::GetRoutingResponse {
                 routing_version: 3,
-                unchanged: false,
-                partitions: vec![],
+                ..Default::default()
             }))
         }
 

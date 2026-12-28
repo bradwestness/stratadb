@@ -205,6 +205,36 @@ message ScanResponse {
   optional QueryMetrics metrics = 3;
 }
 
+// Execution strategy chosen for a hierarchical key pattern.
+enum ScanPlanMode {
+  SCAN_PLAN_MODE_UNSPECIFIED = 0;
+  SCAN_PLAN_MODE_EXACT = 1;
+  SCAN_PLAN_MODE_PREFIX = 2;
+  SCAN_PLAN_MODE_SKIP_SCAN = 3;
+  SCAN_PLAN_MODE_FULL = 4;
+}
+
+// Request to inspect the query execution plan and partition pruning for a Scan.
+message ExplainRequest {
+  KeyspaceRef keyspace = 1;
+  KeyPattern pattern = 2;
+  optional string filter_cel = 3;
+  optional string index_hint = 4;
+  bool reverse = 5;
+}
+
+// Planned query execution strategy and pruned partition set.
+message ExplainResponse {
+  ScanPlanMode mode = 1;
+  bytes start_key = 2;
+  bytes end_key = 3;
+  repeated uint32 skip_levels = 4;
+  uint64 routing_version = 5;
+  repeated string pruned_partition_ids = 6;
+  uint32 skip_scan_fallback_threshold = 7;
+  bool reverse = 8;
+}
+
 // Client data-plane service for documents, guarded patches, atomic batches, and scans.
 service StrataData {
   // Reads one document by full tuple key.
@@ -224,4 +254,7 @@ service StrataData {
 
   // Executes a prefix or wildcard skip-scan with optional CEL pushdown and QueryMetrics.
   rpc Scan(ScanRequest) returns (ScanResponse);
+
+  // Returns the query execution plan and partition pruning for a Scan without executing it.
+  rpc Explain(ExplainRequest) returns (ExplainResponse);
 }

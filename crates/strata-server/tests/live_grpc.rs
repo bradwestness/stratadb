@@ -413,8 +413,6 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         })
         .await;
     assert_eq!(err.unwrap_err().code(), Code::InvalidArgument);
-
-    // precondition_cel fails closed with Unimplemented.
     let err = data
         .patch(v1::PatchRequest {
             keyspace: Some(ks_ref("default", "default")),
@@ -432,20 +430,21 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         .expect_err("precondition_cel");
     assert_eq!(err.code(), Code::Unimplemented);
 
-    // Scan and unimplemented admin RPCs return Unimplemented.
-    let err = data
-        .scan(v1::ScanRequest::default())
-        .await
-        .expect_err("scan");
-    assert_eq!(err.code(), Code::Unimplemented);
-    let err = admin
-        .get_index_advice(v1::GetIndexAdviceRequest {
-            keyspace: Some(ks_ref("default", "default")),
-        })
-        .await
-        .expect_err("get_index_advice");
-    assert_eq!(err.code(), Code::Unimplemented);
-
+    let scan_req = v1::ScanRequest {
+        filter_cel: Some("doc.a == 1".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        data.scan(scan_req).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    let advice = v1::GetIndexAdviceRequest {
+        keyspace: Some(ks_ref("default", "default")),
+    };
+    assert_eq!(
+        admin.get_index_advice(advice).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
     node.shutdown().await.expect("shutdown");
 }
 

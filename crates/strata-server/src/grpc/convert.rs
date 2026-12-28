@@ -328,7 +328,7 @@ fn patch_op_from_proto(op: v1::PatchOp) -> Result<PatchOp, Status> {
     }
 }
 
-fn key_value_to_element(kv: &v1::KeyValue) -> Result<KeyElement, Status> {
+pub(super) fn key_value_to_element(kv: &v1::KeyValue) -> Result<KeyElement, Status> {
     match kv.value.as_ref() {
         None => Err(Status::invalid_argument("missing KeyValue oneof")),
         Some(v1::key_value::Value::StringValue(s)) => Ok(KeyElement::String(s.clone())),
