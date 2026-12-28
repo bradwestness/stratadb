@@ -9,6 +9,8 @@
 mod codec;
 mod inspector;
 mod rpc;
+mod rpc_admin;
+mod rpc_feed;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -100,15 +102,26 @@ pub(super) struct HttpResponse {
     pub(super) status: u16,
     pub(super) reason: &'static str,
     pub(super) content_type: &'static str,
+    pub(super) extra_headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
 }
 
 impl HttpResponse {
     pub(super) fn json(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
+        Self::json_with_headers(status, reason, value, Vec::new())
+    }
+
+    pub(super) fn json_with_headers(
+        status: u16,
+        reason: &'static str,
+        value: &serde_json::Value,
+        extra_headers: Vec<(String, String)>,
+    ) -> Self {
         Self {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
+            extra_headers,
             body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
         }
     }
@@ -118,6 +131,7 @@ impl HttpResponse {
             status: 200,
             reason: "OK",
             content_type: "text/html; charset=utf-8",
+            extra_headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
     }
@@ -129,9 +143,25 @@ async fn handle_connection(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let Some(req) = read_http_request(&mut reader).await? else {
-        return Ok(());
-    };
+    let req =
+        match tokio::time::timeout(Duration::from_secs(10), read_http_request(&mut reader)).await {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) | Err(_) => return Ok(()),
+            Ok(Err(msg)) => {
+                let mut stream = reader.into_inner();
+                let resp = HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({
+                        "code": "INVALID_ARGUMENT",
+                        "reason": "BAD_HTTP_REQUEST",
+                        "message": msg,
+                    }),
+                );
+                write_http_response(&mut stream, &resp).await?;
+                return Ok(());
+            }
+        };
     let mut stream = reader.into_inner();
 
     if req.method == "OPTIONS" {
@@ -139,6 +169,19 @@ async fn handle_connection(
         return Ok(());
     }
     if req.method == "GET" && req.path.starts_with("/v1/events") {
+        if let Err(status) = ctx
+            .authorize_http_header(
+                req.auth_header.as_deref(),
+                &ctx.namespace,
+                Some(&ctx.keyspace),
+                strata_node::security::AccessLevel::Read,
+            )
+            .await
+        {
+            let resp = codec::status_to_http(&status);
+            write_http_response(&mut stream, &resp).await?;
+            return Ok(());
+        }
         serve_sse_events(&mut stream, &ctx, &mut shutdown_rx).await?;
         return Ok(());
     }
@@ -167,45 +210,90 @@ async fn route_request(ctx: &Arc<ServerContext>, req: &HttpRequest) -> HttpRespo
     }
 }
 
-async fn read_http_request(reader: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>> {
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+async fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> std::result::Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes.saturating_add(1)) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|e| format!("failed to read HTTP header: {e}"))?;
     if n == 0 {
         return Ok(None);
     }
+    if buf.len() > max_bytes {
+        return Err("HTTP headers exceed limit".to_owned());
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| "HTTP header is not valid UTF-8".to_owned())
+}
+
+fn apply_header_line(
+    line: &str,
+    content_length: &mut Option<usize>,
+    auth_header: &mut Option<String>,
+) -> std::result::Result<(), String> {
+    let Some((k, v)) = line.split_once(':') else {
+        return Ok(());
+    };
+    let key = k.trim();
+    let val = v.trim();
+    if key.eq_ignore_ascii_case("content-length") {
+        if content_length.is_some() {
+            return Err("duplicate Content-Length header".to_owned());
+        }
+        let parsed = val
+            .parse::<usize>()
+            .map_err(|_| "invalid Content-Length header".to_owned())?;
+        *content_length = Some(parsed);
+    } else if key.eq_ignore_ascii_case("authorization") {
+        if auth_header.is_some() {
+            return Err("multiple Authorization headers are not permitted".to_owned());
+        }
+        *auth_header = Some(val.to_owned());
+    }
+    Ok(())
+}
+
+async fn read_http_request(
+    reader: &mut BufReader<TcpStream>,
+) -> std::result::Result<Option<HttpRequest>, String> {
+    let Some(request_line) = read_line_bounded(reader, MAX_HTTP_HEADER_BYTES).await? else {
+        return Ok(None);
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let path = parts.next().unwrap_or("/").to_owned();
 
-    let mut content_length = 0usize;
-    let mut auth_header = None;
-    let mut header_bytes = request_line.len();
+    let mut content_length: Option<usize> = None;
+    let mut auth_header: Option<String> = None;
+    let mut remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(request_line.len());
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_line_bounded(reader, remaining.max(1)).await? else {
+            break;
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        header_bytes = header_bytes.saturating_add(read);
-        if header_bytes > MAX_HTTP_HEADER_BYTES {
-            anyhow::bail!("HTTP headers exceed limit");
+        if line.len() > remaining {
+            return Err("HTTP headers exceed limit".to_owned());
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0);
-            } else if key.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(val.to_owned());
-            }
-        }
+        remaining = remaining.saturating_sub(line.len());
+        apply_header_line(&line, &mut content_length, &mut auth_header)?;
     }
-    if content_length > MAX_HTTP_BODY_BYTES {
-        anyhow::bail!("HTTP body exceeds {MAX_HTTP_BODY_BYTES} bytes");
+    let body_len = content_length.unwrap_or(0);
+    if body_len > MAX_HTTP_BODY_BYTES {
+        return Err(format!("HTTP body exceeds {MAX_HTTP_BODY_BYTES} bytes"));
     }
-    let mut body = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).await?;
+    let mut body = vec![0_u8; body_len];
+    if body_len > 0 {
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("incomplete HTTP body: {e}"))?;
     }
     Ok(Some(HttpRequest {
         method,
@@ -230,18 +318,24 @@ async fn write_cors_preflight(stream: &mut TcpStream) -> Result<()> {
 }
 
 async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()> {
-    let header = format!(
+    let mut header = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Expose-Headers: Strata-Filter-Errors\r\n\
-         Connection: close\r\n\r\n",
+         Access-Control-Expose-Headers: Strata-Filter-Errors\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len()
     );
+    for (k, v) in &resp.extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&resp.body).await?;
     stream.flush().await?;

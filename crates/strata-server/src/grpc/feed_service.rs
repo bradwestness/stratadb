@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Weak;
 use std::time::Duration;
 
-use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema};
+use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema, load_latest_routing};
 use strata_node::coord::{PartitionHead, load_head};
 use strata_node::doc::DeleteReason;
 use strata_node::feed::{
@@ -13,6 +13,7 @@ use strata_node::feed::{
     FeedStart, load_consumer_checkpoints, read_feed_batch, resolve_start_position,
     save_consumer_checkpoints,
 };
+use strata_node::security::AccessLevel;
 use strata_proto::peer_codec::validate_identifier;
 use strata_proto::v1;
 use strata_proto::v1::strata_feed_server::StrataFeed;
@@ -26,7 +27,7 @@ use tonic::{Request, Response, Status};
 use super::convert::{encoded_bytes_to_tuple_key, ensure_hosted_keyspace, version_to_proto};
 use super::{
     ServerContext, TrackedRpcContext, map_feed_error, map_proto_error, not_owner_status,
-    upgrade_active_ctx, wait_for_shutdown,
+    unauthenticated_status, upgrade_active_ctx, wait_for_shutdown,
 };
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -49,6 +50,12 @@ impl StrataFeedService {
 type SubscribeStream =
     Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send + 'static>>;
 
+fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
+    ks.map(|k| k.namespace.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE)
+}
+
 #[tonic::async_trait]
 impl StrataFeed for StrataFeedService {
     type SubscribeStream = SubscribeStream;
@@ -58,13 +65,24 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_subscribe_request(&req).map_err(|e| map_proto_error(&e))?;
+        let ns = request_namespace(req.keyspace.as_ref());
+        let ks = req
+            .keyspace
+            .as_ref()
+            .map(|k| k.keyspace.as_str())
+            .filter(|s| !s.is_empty());
+        let verified = tracked
+            .ctx
+            .authorize_grpc(&meta, ns, ks, AccessLevel::Read)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        ensure_partition_belongs_to_keyspace(&tracked.ctx, &req.partition_id).await?;
         super::data_service::routing_guard::ensure_active_keyspace(&tracked.ctx).await?;
         let start = resolve_request_start(&tracked.ctx, &req).await?;
         let feed_images = resolve_feed_images(&tracked.ctx).await;
@@ -75,6 +93,7 @@ impl StrataFeed for StrataFeedService {
             start,
             max_batch_size: req.max_batch_size as usize,
             feed_images,
+            token_expires_at_s: verified.and_then(|v| v.effective_expires_at_s),
         };
         tokio::spawn(async move {
             run_subscribe_loop(tracked, cfg, tx).await;
@@ -88,8 +107,13 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::CheckpointRequest>,
     ) -> Result<Response<v1::CheckpointResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_checkpoint_request(&req).map_err(|e| map_proto_error(&e))?;
+        let ns = request_namespace(req.keyspace.as_ref());
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, None, AccessLevel::Read)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -122,7 +146,12 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::GetCheckpointsRequest>,
     ) -> Result<Response<v1::GetCheckpointsResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
+        let ns = request_namespace(req.keyspace.as_ref());
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, None, AccessLevel::Read)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -151,6 +180,7 @@ struct StreamConfig {
     start: FeedStart,
     max_batch_size: usize,
     feed_images: FeedImagePolicy,
+    token_expires_at_s: Option<u64>,
 }
 
 async fn resolve_request_start(
@@ -234,6 +264,12 @@ async fn run_subscribe_loop(
         if *shutdown_rx.borrow() || tx.is_closed() {
             return;
         }
+        if is_token_expired(&tracked.ctx, cfg.token_expires_at_s) {
+            let _ = tx
+                .send(Err(unauthenticated_status("bearer token expired")))
+                .await;
+            return;
+        }
         let batch = match read_feed_batch(
             tracked.ctx.env.as_ref(),
             head.as_ref(),
@@ -261,25 +297,22 @@ async fn run_subscribe_loop(
         }
 
         if !batch.items.is_empty() {
-            if !emit_items(&tx, batch.items).await {
+            if !emit_items(&tracked.ctx, cfg.token_expires_at_s, &tx, batch.items).await
+                || batch.sealed
+            {
                 return;
             }
             last_emit_ns = tracked.ctx.env.clock().now().0;
-            if batch.sealed {
-                return;
-            }
             continue;
         }
         if last_pos > prev_pos {
             continue;
         }
-
         if local_replica.is_none() {
             // Historical-only archive serving finished; redirect client to live owner/replicas.
             send_not_owner_hint(&tx, head.as_ref()).await;
             return;
         }
-
         let now_ns = tracked.ctx.env.clock().now().0;
         if !maybe_emit_heartbeat(
             &tx,
@@ -291,16 +324,26 @@ async fn run_subscribe_loop(
             heartbeat_ns,
         )
         .await
+            || !wait_idle_poll(&mut shutdown_rx, &tx).await
         {
             return;
         }
+    }
+}
 
-        tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown_rx) => return,
-            () = tx.closed() => return,
-            () = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
-        }
+fn is_token_expired(ctx: &ServerContext, expires_at_s: Option<u64>) -> bool {
+    expires_at_s.is_some_and(|exp_s| ctx.now_unix_secs() > exp_s)
+}
+
+async fn wait_idle_poll(
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => false,
+        () = tx.closed() => false,
+        () = tokio::time::sleep(IDLE_POLL_INTERVAL) => true,
     }
 }
 
@@ -331,15 +374,50 @@ async fn maybe_emit_heartbeat(
 }
 
 async fn emit_items(
+    ctx: &ServerContext,
+    token_expires_at_s: Option<u64>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
     items: Vec<FeedItem>,
 ) -> bool {
     for item in items {
+        if is_token_expired(ctx, token_expires_at_s) {
+            let _ = tx
+                .send(Err(unauthenticated_status("bearer token expired")))
+                .await;
+            return false;
+        }
         if tx.send(Ok(feed_item_to_proto(item))).await.is_err() {
             return false;
         }
     }
     true
+}
+
+async fn ensure_partition_belongs_to_keyspace(
+    ctx: &ServerContext,
+    partition_id: &str,
+) -> Result<(), Status> {
+    if partition_id == ctx.partition_id {
+        return Ok(());
+    }
+    let store = ctx.env.primary_store();
+    if let Ok((table, _)) =
+        load_latest_routing(store, DEFAULT_GENERATION, &ctx.namespace, &ctx.keyspace).await
+        && table
+            .partitions
+            .iter()
+            .any(|p| p.partition_id == partition_id)
+    {
+        return Ok(());
+    }
+    Err(not_owner_status(
+        String::new(),
+        Vec::new(),
+        format!(
+            "partition {partition_id:?} not in {}/{}",
+            ctx.namespace, ctx.keyspace
+        ),
+    ))
 }
 
 async fn send_not_owner_hint(

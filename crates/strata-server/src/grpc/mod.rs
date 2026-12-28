@@ -2,6 +2,7 @@
 //! `strata.v1.StrataData`, and `strata.v1.StrataAdmin`) and error-to-status mapping.
 
 pub mod admin_service;
+pub mod auth;
 mod backpressure;
 pub mod convert;
 pub mod data_service;
@@ -127,6 +128,7 @@ pub struct ServerContext {
     pub replica: Option<Arc<ReplicaState>>,
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
+    pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     read_rounds: data_service::ReadRounds,
     owner_route: watch::Sender<Option<Arc<OwnerRoute>>>,
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
@@ -179,6 +181,7 @@ impl ServerContext {
             replica,
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
+            auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             read_rounds: data_service::ReadRounds::default(),
             owner_route: watch::Sender::new(None),
             replica_documents: None,
@@ -211,12 +214,10 @@ impl ServerContext {
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire) && !self.is_shutting_down()
     }
-
     /// Updates node readiness status (published via `StrataAdmin::Health`).
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
     }
-
     /// Returns whether this node has been marked draining by an operator (`DrainNode`).
     #[must_use]
     pub fn is_draining(&self) -> bool {

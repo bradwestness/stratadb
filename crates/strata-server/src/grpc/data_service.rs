@@ -3,6 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use strata_node::doc::PartitionDocumentStore;
+use strata_node::security::AccessLevel;
 use strata_proto::v1;
 use strata_proto::v1::strata_data_server::StrataData;
 use strata_proto::validate::{
@@ -159,8 +160,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::GetRequest>,
     ) -> Result<Response<v1::GetResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_get_request(&req).map_err(|e| map_proto_error(&e))?;
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -184,8 +190,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::PutRequest>,
     ) -> Result<Response<v1::PutResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_put_request(&req).map_err(|e| map_proto_error(&e))?;
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -225,8 +236,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::PatchRequest>,
     ) -> Result<Response<v1::PatchResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_patch_request(&req).map_err(|e| map_proto_error(&e))?;
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -262,8 +278,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::DeleteRequest>,
     ) -> Result<Response<v1::DeleteResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_delete_request(&req).map_err(|e| map_proto_error(&e))?;
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -303,8 +324,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::BatchRequest>,
     ) -> Result<Response<v1::BatchResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         validate_batch_request(&req).map_err(|e| map_proto_error(&e))?;
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -345,7 +371,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::ScanRequest>,
     ) -> Result<Response<v1::ScanResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        scan::handle_scan(&tracked.ctx, request.into_inner()).await
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        scan::handle_scan(&tracked.ctx, req).await
     }
 
     async fn get_many(
@@ -353,7 +385,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::GetManyRequest>,
     ) -> Result<Response<Self::GetManyStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        get_many::handle_get_many(&tracked.ctx, request.into_inner()).await
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        get_many::handle_get_many(&tracked.ctx, req).await
     }
 
     async fn explain(
@@ -361,7 +399,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::ExplainRequest>,
     ) -> Result<Response<v1::ExplainResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let resp = scan::handle_explain(&tracked.ctx, request.into_inner()).await?;
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        let resp = scan::handle_explain(&tracked.ctx, req).await?;
         Ok(Response::new(resp))
     }
 
@@ -370,9 +414,34 @@ impl StrataData for StrataDataService {
         request: Request<v1::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        let verified = tracked
+            .ctx
+            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .await?;
         ensure_active_keyspace(&tracked.ctx).await?;
-        snapshot::snapshot_op(tracked, request.into_inner())
+        snapshot::snapshot_op(
+            tracked,
+            req,
+            verified.and_then(|v| v.effective_expires_at_s),
+        )
     }
+}
+
+fn ks_ref_parts<'a>(
+    ks_ref: Option<&'a v1::KeyspaceRef>,
+    ctx: &'a ServerContext,
+) -> (&'a str, &'a str) {
+    let ns = ks_ref
+        .map(|k| k.namespace.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
+    let ks = ks_ref
+        .map(|k| k.keyspace.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.keyspace.as_str());
+    (ns, ks)
 }
 
 #[cfg(test)]
