@@ -1086,7 +1086,7 @@ async fn repeated_shrink_regrow_and_archive_takeover_replays_deterministically()
         .values()
         .filter_map(|(_, payload)| match LogRecord::decode(payload).ok()? {
             LogRecord::Data { payload } => Some(payload),
-            LogRecord::Barrier { .. } => None,
+            _ => None,
         })
         .collect();
     assert_eq!(

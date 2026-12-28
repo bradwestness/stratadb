@@ -122,7 +122,7 @@ impl<'a, E: Env> SstStore<'a, E> {
         mode: MetadataIo,
     ) -> Result<SstRef, SstStoreError> {
         let reference = &table.reference;
-        reference.validate(&self.scope)?;
+        reference.validate_local(&self.scope)?;
         let store = self.env.primary_store();
         match mode
             .put(store, &reference.path, table.bytes.clone(), PutMode::Create)
@@ -178,7 +178,13 @@ impl<S: ObjectStore> TableReader<'_, S> {
         let digest = content_digest(&bytes);
         check_digest(reference, reference.content_sha256.as_deref(), &digest)?;
         check_digest(reference, prior_digest, &digest)?;
-        if !checked_reader(reference, bytes)?.fits_prefix(position, epoch) {
+        let reader = checked_reader(reference, bytes)?;
+        let is_local = reference.source_partition_id == self.scope.partition_id();
+        if is_local && !reader.fits_prefix(position, epoch) {
+            return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
+        }
+        if !is_local && !reader.fits_prefix(LogPosition(u64::MAX), Epoch(epoch.0.saturating_sub(1)))
+        {
             return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
         }
         Ok(digest)
@@ -232,7 +238,7 @@ impl<'a, S: ObjectStore> TableReader<'a, S> {
     }
 
     async fn read_table(&self, reference: &SstRef) -> Result<Bytes, SstStoreError> {
-        reference.validate(self.scope)?;
+        reference.validate_structure(self.scope)?;
         let range = Some(0..reference.size_bytes + 1);
         let object = if self.readback {
             self.store.get_for_readback(&reference.path, range).await?

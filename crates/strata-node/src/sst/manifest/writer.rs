@@ -2,10 +2,10 @@
 
 mod compaction;
 mod cut_checkpoint;
+mod reserved;
 mod verification;
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 use rand::RngCore;
 use strata_substrate::{Clock, Env, Epoch, LogPosition, ObjectPath};
@@ -15,12 +15,12 @@ use crate::object_io::MetadataIo;
 
 pub use self::compaction::{CompactionError, CompactionPlan, ReservedCompaction};
 pub use self::cut_checkpoint::PublishedCutCheckpoint;
+pub(crate) use self::reserved::ReservedManifest;
 use self::verification::PublicationMode;
 
 use super::{
     CurrentManifest, ManifestError, ManifestPrefix, ManifestScope, SstManifest, SstRef,
     admission::JournalAdmission,
-    attempts::PublicationAttempts,
     authority::OwnerStamp,
     io::{self, ObservedCurrent, Publication},
 };
@@ -223,11 +223,7 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
         .await?;
         Ok(ManifestReservation {
             writer: self,
-            reserved: ReservedManifest {
-                base: Arc::new(base),
-                version,
-                attempts: Arc::default(),
-            },
+            reserved: ReservedManifest::new(base, version),
         })
     }
 
@@ -257,13 +253,6 @@ impl<'s, 'a, E: Env> ManifestWriter<'s, 'a, E> {
 pub struct ManifestReservation<'w, 's, 'a, E: Env> {
     writer: &'w ManifestWriter<'s, 'a, E>,
     reserved: ReservedManifest,
-}
-
-#[derive(Clone)]
-pub(crate) struct ReservedManifest {
-    base: Arc<ObservedCurrent>,
-    version: NonZeroU64,
-    attempts: Arc<PublicationAttempts>,
 }
 
 impl<E: Env> ManifestReservation<'_, '_, '_, E> {
@@ -355,6 +344,9 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
         let store = writer.store;
         let attempts = &self.reserved.attempts;
         let mut manifest = self.candidate(prefix, levels);
+        if let Some(prev) = self.base_manifest().await? {
+            manifest.inherit_lineage_from(&prev);
+        }
         manifest.validate(&store.scope)?;
         let observed = store.read_current().await;
         attempts.restore_created_digests(&mut manifest);
@@ -380,13 +372,18 @@ impl<E: Env> ManifestReservation<'_, '_, '_, E> {
     }
 
     fn candidate(&self, prefix: ManifestPrefix, levels: Vec<Vec<SstRef>>) -> SstManifest {
-        SstManifest::candidate(
+        let mut manifest = SstManifest::candidate(
             &self.writer.store.scope,
             self.version(),
             self.writer.authority.epoch,
             prefix,
             levels,
-        )
+        );
+        manifest.apply_lineage(
+            &self.reserved.inherited_partitions,
+            self.reserved.key_range.as_ref(),
+        );
+        manifest
     }
 
     async fn publish_from(

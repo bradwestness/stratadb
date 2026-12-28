@@ -260,6 +260,7 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
         let tables = self.table_reader();
         let mut visiting = true;
         'tables: for table in manifest.levels.iter().flatten() {
@@ -269,6 +270,9 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
             }
             for block in 0..reader.block_count() {
                 for entry in reader.read_block(block)?.into_iter().flatten() {
+                    if !key_in_range(&entry.key, &min_bound, &max_bound) {
+                        continue;
+                    }
                     if record(entry).is_break() {
                         visiting = false;
                         continue 'tables;
@@ -286,7 +290,13 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
     ) -> Result<SstReader, SstStoreError> {
         let reader = tables.open(table).await?;
         let (position, epoch) = manifest.table_version_limits();
-        if !reader.fits_prefix(position, epoch) {
+        let is_local = table.source_partition_id == manifest.partition_id;
+        let fits = if is_local {
+            reader.fits_prefix(position, epoch)
+        } else {
+            reader.fits_prefix(LogPosition(u64::MAX), Epoch(epoch.0.saturating_sub(1)))
+        };
+        if !fits {
             return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
         }
         Ok(reader)
@@ -302,6 +312,7 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         let Some(manifest) = &self.manifest else {
             return Ok((Vec::new(), stats));
         };
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
         let tables = self.table_reader();
         let mut expired = Vec::new();
         for table in manifest.levels.iter().flatten() {
@@ -321,7 +332,10 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
                 }
                 stats.blocks_scanned += 1;
                 for record in reader.read_block(block)?.into_iter().flatten() {
-                    if record.value.is_some() && record.expiry.is_expired(now_us) {
+                    if record.value.is_some()
+                        && key_in_range(&record.key, &min_bound, &max_bound)
+                        && record.expiry.is_expired(now_us)
+                    {
                         expired.push(record);
                     }
                 }
@@ -374,13 +388,23 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
         let Some(manifest) = &self.manifest else {
             return Ok(None);
         };
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
+        if !key_in_range(key, &min_bound, &max_bound) {
+            return Ok(None);
+        }
         let (position, epoch) = manifest.table_version_limits();
         let mut newest: Option<SstRecord> = None;
         for table in candidates(manifest, key) {
             let Some(record) = self.read_record(table, key, admission).await? else {
                 continue;
             };
-            if record.version.position > position || record.version.epoch > epoch {
+            let is_local = table.source_partition_id == manifest.partition_id;
+            let out_of_prefix = if is_local {
+                record.version.position > position || record.version.epoch > epoch
+            } else {
+                record.version.epoch >= epoch
+            };
+            if out_of_prefix {
                 return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
             }
             if newest

@@ -26,6 +26,11 @@ impl<S: ObjectStore> BaseSnapshot<'_, S> {
         let Some(manifest) = &self.manifest else {
             return Ok((BTreeMap::new(), SstScanStats::default()));
         };
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
+        let (eff_start, eff_end) = intersect_range(start, end, &min_bound, &max_bound);
+        if !eff_end.is_empty() && eff_start >= eff_end {
+            return Ok((BTreeMap::new(), SstScanStats::default()));
+        }
         let tables = self.table_reader();
         let mut merged: BTreeMap<Bytes, SstRecord> = BTreeMap::new();
         let mut stats = SstScanStats {
@@ -33,17 +38,17 @@ impl<S: ObjectStore> BaseSnapshot<'_, S> {
             seeks: 1,
         };
         for table in manifest.levels.iter().flatten() {
-            if !table_overlaps_range(table, start, end) {
+            if !table_overlaps_range(table, eff_start, eff_end) {
                 continue;
             }
             let reader = Self::open_at_prefix(&tables, manifest, table).await?;
             for block in 0..reader.block_count() {
-                if !block_overlaps_range(&reader, block, start, end) {
+                if !block_overlaps_range(&reader, block, eff_start, eff_end) {
                     continue;
                 }
                 stats.blocks_read += 1;
                 for record in reader.read_block(block)?.into_iter().flatten() {
-                    if !key_in_range(&record.key, start, end) {
+                    if !key_in_range(&record.key, eff_start, eff_end) {
                         continue;
                     }
                     let replace = merged
@@ -69,6 +74,11 @@ impl<S: ObjectStore> BaseSnapshot<'_, S> {
         let Some(manifest) = &self.manifest else {
             return Ok((None, SstScanStats::default()));
         };
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
+        let (eff_start, eff_end) = intersect_range(seek_key, end, &min_bound, &max_bound);
+        if !eff_end.is_empty() && eff_start >= eff_end {
+            return Ok((None, SstScanStats::default()));
+        }
         let tables = self.table_reader();
         let mut stats = SstScanStats {
             blocks_read: 0,
@@ -76,7 +86,7 @@ impl<S: ObjectStore> BaseSnapshot<'_, S> {
         };
         let mut best: Option<SstRecord> = None;
         for table in manifest.levels.iter().flatten() {
-            if !table_overlaps_range(table, seek_key, end) {
+            if !table_overlaps_range(table, eff_start, eff_end) {
                 continue;
             }
             if let Some(ref cur_best) = best
@@ -85,12 +95,34 @@ impl<S: ObjectStore> BaseSnapshot<'_, S> {
                 continue;
             }
             let reader = Self::open_at_prefix(&tables, manifest, table).await?;
-            if let Some(candidate) = seek_table_ge(&reader, seek_key, end, &mut stats)? {
+            if let Some(candidate) = seek_table_ge(&reader, eff_start, eff_end, &mut stats)? {
                 update_best(&mut best, candidate);
             }
         }
         Ok((best, stats))
     }
+}
+
+fn intersect_range<'a>(
+    start: &'a [u8],
+    end: &'a [u8],
+    min_bound: &'a [u8],
+    max_bound: &'a [u8],
+) -> (&'a [u8], &'a [u8]) {
+    let eff_start = if min_bound > start { min_bound } else { start };
+    let eff_end = match (end.is_empty(), max_bound.is_empty()) {
+        (true, true) => &[],
+        (true, false) => max_bound,
+        (false, true) => end,
+        (false, false) => {
+            if max_bound < end {
+                max_bound
+            } else {
+                end
+            }
+        }
+    };
+    (eff_start, eff_end)
 }
 
 fn seek_table_ge(

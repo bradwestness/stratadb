@@ -35,8 +35,12 @@ pub const MAX_ENTRIES_PER_RPC: usize = 4096;
 /// Per-entry JSON framing overhead (`{"position":...,"epoch":...,"payload":"..."},`).
 const WIRE_ENTRY_OVERHEAD_BYTES: usize = 128;
 
-const RECORD_TAG_BARRIER: u8 = 0x01;
-const RECORD_TAG_DATA: u8 = 0x02;
+mod record_codec;
+use record_codec::{
+    RECORD_TAG_BARRIER, RECORD_TAG_DATA, RECORD_TAG_SEAL, RECORD_TAG_SPLIT_CHILD_BARRIER,
+    decode_barrier, decode_seal, decode_split_child_barrier, encode_barrier, encode_data,
+    encode_seal, encode_split_child_barrier,
+};
 
 /// Object-store path for a degraded RF-1 upload-before-acknowledge segment (`A5`).
 pub fn degraded_segment_path(
@@ -70,35 +74,37 @@ pub enum LogRecord {
         #[serde(with = "base64_bytes")]
         payload: Bytes,
     },
+    /// Terminal split-seal record marking the point of no return (`I7`).
+    Seal {
+        #[serde(with = "base64_bytes")]
+        split_key: Bytes,
+        left_child_id: String,
+        right_child_id: String,
+    },
+    /// Epoch-start activation barrier for a newly split child partition recording its lineage.
+    SplitChildBarrier {
+        epoch: Epoch,
+        parent_partition_id: String,
+        parent_seal_position: LogPosition,
+    },
 }
 
 impl LogRecord {
     /// Encodes a [`LogRecord`] to compact tagged bytes (`1 + N` bytes) for [`LogEntry::payload`].
     pub fn encode(&self) -> Result<Bytes, ReplError> {
         match self {
-            Self::Barrier { epoch } => {
-                if epoch.0 == 0 {
-                    return Err(ReplError::Codec(
-                        "barrier log record epoch must be >= 1".to_owned(),
-                    ));
-                }
-                let mut buf = Vec::with_capacity(9);
-                buf.push(RECORD_TAG_BARRIER);
-                buf.extend_from_slice(&epoch.0.to_be_bytes());
-                Ok(Bytes::from(buf))
-            }
-            Self::Data { payload } => {
-                let encoded_len = payload.len().saturating_add(1);
-                if encoded_len > MAX_LOG_RECORD_BYTES {
-                    return Err(ReplError::Codec(format!(
-                        "encoded log record ({encoded_len} bytes) exceeds {MAX_LOG_RECORD_BYTES} bytes"
-                    )));
-                }
-                let mut buf = Vec::with_capacity(encoded_len);
-                buf.push(RECORD_TAG_DATA);
-                buf.extend_from_slice(payload);
-                Ok(Bytes::from(buf))
-            }
+            Self::Barrier { epoch } => encode_barrier(*epoch),
+            Self::Data { payload } => encode_data(payload),
+            Self::Seal {
+                split_key,
+                left_child_id,
+                right_child_id,
+            } => encode_seal(split_key, left_child_id, right_child_id),
+            Self::SplitChildBarrier {
+                epoch,
+                parent_partition_id,
+                parent_seal_position,
+            } => encode_split_child_barrier(*epoch, parent_partition_id, *parent_seal_position),
         }
     }
 
@@ -106,28 +112,12 @@ impl LogRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, ReplError> {
         Self::check_size(bytes)?;
         match bytes[0] {
-            RECORD_TAG_BARRIER => {
-                if bytes.len() != 9 {
-                    return Err(ReplError::Codec(format!(
-                        "invalid barrier record length {}",
-                        bytes.len()
-                    )));
-                }
-                let raw_epoch = u64::from_be_bytes([
-                    bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
-                ]);
-                if raw_epoch == 0 {
-                    return Err(ReplError::Codec(
-                        "barrier log record epoch must be >= 1".to_owned(),
-                    ));
-                }
-                Ok(Self::Barrier {
-                    epoch: Epoch(raw_epoch),
-                })
-            }
+            RECORD_TAG_BARRIER => decode_barrier(bytes),
             RECORD_TAG_DATA => Ok(Self::Data {
                 payload: Bytes::copy_from_slice(&bytes[1..]),
             }),
+            RECORD_TAG_SEAL => decode_seal(&bytes[1..]),
+            RECORD_TAG_SPLIT_CHILD_BARRIER => decode_split_child_barrier(&bytes[1..]),
             other => Err(ReplError::Codec(format!(
                 "unknown log record tag 0x{other:02x}"
             ))),

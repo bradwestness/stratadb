@@ -291,7 +291,10 @@ fn validate_journal_frame(frame: &StleFrame) -> Result<(), ReplError> {
 
 pub(super) fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), ReplError> {
     match validate_log_entry_record(entry)? {
-        LogRecord::Barrier { .. } => Ok((StleKind::Barrier, 0)),
+        LogRecord::Barrier { .. } | LogRecord::SplitChildBarrier { .. } => {
+            Ok((StleKind::Barrier, 0))
+        }
+        LogRecord::Seal { .. } => Ok((StleKind::Seal, 0)),
         LogRecord::Data { payload } => {
             let record = DocLogRecord::decode(&payload)
                 .map_err(|err| ReplError::Codec(format!("invalid STLE journal document: {err}")))?;

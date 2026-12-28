@@ -14,6 +14,7 @@ mod liveness_state;
 mod liveness_tracker;
 pub mod metadata;
 mod owner_history;
+pub mod split_meta;
 pub mod storm_guard;
 pub mod takeover;
 
@@ -45,6 +46,7 @@ pub use metadata::{
 };
 pub(crate) use owner_history::{OwnerHistoryCursor, load_owner_history_entry_with_mode};
 pub use owner_history::{load_a5_commit, load_owner_history_entry};
+pub use split_meta::{SplitIntent, SplitLineage, SplitResultMeta};
 pub use storm_guard::{StormGuard, StormGuardConfig};
 pub use takeover::{
     DEFAULT_BASE_STAGGER, TakeoverOutcome, attempt_takeover, fence_local_promised_epoch,
