@@ -10,8 +10,10 @@ use strata_node::coord::{PartitionHead, load_head};
 use strata_node::doc::DeleteReason;
 use strata_node::feed::{
     DEFAULT_FEED_HEARTBEAT, FeedChange, FeedChangeKind, FeedCursor, FeedItem, FeedReadRequest,
-    FeedStart, read_feed_batch, resolve_start_position,
+    FeedStart, load_consumer_checkpoints, read_feed_batch, resolve_start_position,
+    save_consumer_checkpoints,
 };
+use strata_proto::peer_codec::validate_identifier;
 use strata_proto::v1;
 use strata_proto::v1::strata_feed_server::StrataFeed;
 use strata_proto::validate::{validate_checkpoint_request, validate_subscribe_request};
@@ -63,7 +65,7 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        let start = extract_feed_start(&req)?;
+        let start = resolve_request_start(&tracked.ctx, &req).await?;
         let feed_images = resolve_feed_images(&tracked.ctx).await;
 
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -92,9 +94,26 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        Err(Status::unimplemented(
-            "consumer-group lease checkpoints are not yet enabled on this server",
-        ))
+        let cursors: Vec<FeedCursor> = req
+            .cursors
+            .into_iter()
+            .map(|c| FeedCursor {
+                partition_id: c.partition_id,
+                epoch: Epoch(c.epoch),
+                position: LogPosition(c.position),
+            })
+            .collect();
+        let updated_count = save_consumer_checkpoints(
+            tracked.ctx.env.primary_store(),
+            DEFAULT_GENERATION,
+            &tracked.ctx.namespace,
+            &tracked.ctx.keyspace,
+            &req.consumer_group,
+            &cursors,
+        )
+        .await
+        .map_err(|e| map_feed_error(&e))?;
+        Ok(Response::new(v1::CheckpointResponse { updated_count }))
     }
 
     async fn get_checkpoints(
@@ -108,9 +127,21 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        Err(Status::unimplemented(
-            "consumer-group lease checkpoints are not yet enabled on this server",
-        ))
+        validate_identifier("consumer_group", &req.consumer_group)
+            .map_err(|e| map_proto_error(&e))?;
+        let cursors = load_consumer_checkpoints(
+            tracked.ctx.env.primary_store(),
+            DEFAULT_GENERATION,
+            &tracked.ctx.namespace,
+            &tracked.ctx.keyspace,
+            &req.consumer_group,
+        )
+        .await
+        .map_err(|e| map_feed_error(&e))?
+        .into_iter()
+        .map(cursor_to_proto)
+        .collect();
+        Ok(Response::new(v1::GetCheckpointsResponse { cursors }))
     }
 }
 
@@ -121,16 +152,32 @@ struct StreamConfig {
     feed_images: FeedImagePolicy,
 }
 
-fn extract_feed_start(req: &v1::SubscribeRequest) -> Result<FeedStart, Status> {
+async fn resolve_request_start(
+    ctx: &ServerContext,
+    req: &v1::SubscribeRequest,
+) -> Result<FeedStart, Status> {
     match req.start_from.as_ref() {
         Some(v1::subscribe_request::StartFrom::FromBeginning(true)) => Ok(FeedStart::Beginning),
         Some(v1::subscribe_request::StartFrom::FromLatest(true)) => Ok(FeedStart::Latest),
         Some(v1::subscribe_request::StartFrom::Cursor(cur)) => {
             Ok(FeedStart::AfterPosition(LogPosition(cur.position)))
         }
-        Some(v1::subscribe_request::StartFrom::FromCheckpoint(true)) => Err(Status::unimplemented(
-            "from_checkpoint requires consumer-group lease checkpoints",
-        )),
+        Some(v1::subscribe_request::StartFrom::FromCheckpoint(true)) => {
+            let cursors = load_consumer_checkpoints(
+                ctx.env.primary_store(),
+                DEFAULT_GENERATION,
+                &ctx.namespace,
+                &ctx.keyspace,
+                &req.consumer_group,
+            )
+            .await
+            .map_err(|e| map_feed_error(&e))?;
+            let pos = cursors
+                .into_iter()
+                .find(|c| c.partition_id == req.partition_id)
+                .map_or(LogPosition(0), |c| c.position);
+            Ok(FeedStart::AfterPosition(pos))
+        }
         _ => Err(Status::invalid_argument("invalid start_from selector")),
     }
 }

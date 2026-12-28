@@ -6,9 +6,15 @@
 //! `PositionExpired` detection when history ages out, and `LineageEvent` markers strictly after
 //! all parent records `<= seal_position`.
 
+mod balancer;
+mod checkpoints;
 mod cursor;
 mod decode;
 mod handoff;
+mod leases;
+mod poison;
+#[cfg(test)]
+mod processor_tests;
 mod reader;
 #[cfg(test)]
 mod tests;
@@ -22,9 +28,28 @@ use thiserror::Error;
 use crate::coord::CoordError;
 use crate::doc::{DeleteReason, DocumentVersion};
 
+pub use balancer::{
+    MonotonicLivenessTracker, OnPositionExpired, RebalanceAction, apply_position_expired_policy,
+    plan_rebalance_action,
+};
+pub use checkpoints::{
+    consumer_checkpoints_path, load_consumer_checkpoints, save_consumer_checkpoints,
+};
 pub use cursor::{CursorSet, HandoffSegment};
 pub use decode::{DecodedFeedEntry, decode_log_entry};
 pub use handoff::SnapshotHandoffBuilder;
+pub use leases::{
+    DeliveryAttempt, GapRecord, InstanceHeartbeatDoc, LEASE_EXPIRY_WINDOW, LEASE_RENEW_INTERVAL,
+    LeaseDoc, MAX_LEASE_GAP_HISTORY, ObservedInstance, ObservedLease, apply_split_lineage_batch,
+    heartbeat_instance, lease_control_key, lease_init_key, lease_instance_key, lease_partition_key,
+    list_instances, list_leases, release_instance_gracefully, seed_initial_leases,
+    update_lease_cas,
+};
+pub use poison::{
+    DEFAULT_HANDLER_MAX_ATTEMPTS, DeadLetterReplayReport, PoisonChangeDoc, PoisonDisposition,
+    PoisonPolicy, PoisonReason, build_poison_doc, deadletter_idempotency_key, deadletter_key,
+    record_delivery_failure, replay_dead_letters, write_dead_letter,
+};
 pub use reader::{
     FeedReadRequest, load_archived_entries_after, read_feed_batch, resolve_start_position,
 };
