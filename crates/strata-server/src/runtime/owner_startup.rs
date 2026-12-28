@@ -385,18 +385,28 @@ async fn run_owner_tasks(
         return archive.await;
     }
     // Drain maintenance after archive failure so a dispatched cut can finish.
+    Box::pin(run_maintenance_workers(ctx, takeover.as_ref(), archive)).await
+}
+
+async fn run_maintenance_workers(
+    ctx: &Arc<ServerContext>,
+    takeover: Option<&TakeoverPolicy>,
+    archive: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let publication = tokio::sync::Mutex::new(());
-    let (archive, fold, compaction, reclaim) = tokio::join!(
+    let (archive, fold, compaction, reclaim, gc) = tokio::join!(
         biased;
         archive,
         super::fold_runtime::run(ctx, &publication),
         super::compaction_runtime::run(ctx, &publication),
-        super::journal_reclaim::run(ctx, takeover.as_ref()),
+        super::journal_reclaim::run(ctx, takeover),
+        super::gc_runtime::run(ctx),
     );
     archive?;
     fold?;
     compaction?;
-    reclaim
+    reclaim?;
+    gc
 }
 
 pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, CoordError>>>(

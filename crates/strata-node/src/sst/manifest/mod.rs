@@ -4,7 +4,7 @@ mod admission;
 mod attempts;
 mod authority;
 pub(crate) mod boot_fence;
-pub(super) mod io;
+pub(in crate::sst) mod io;
 mod model;
 mod scope;
 mod writer;

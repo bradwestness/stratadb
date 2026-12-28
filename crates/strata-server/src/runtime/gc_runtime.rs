@@ -1,0 +1,104 @@
+//! Periodic cluster-wide lineage-aware garbage collection for SSTs and superseded manifests (`I10`).
+
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use anyhow::Result;
+use strata_node::doc::DocumentReplayContext;
+use strata_node::sst::manifest::ManifestScope;
+use strata_node::sst::{GarbageCollector, GcConfig, GcPinnedRoots};
+use strata_substrate::{Clock, Env, LogDevice};
+
+use crate::grpc::{ServerContext, wait_for_shutdown};
+
+/// Interval between cluster-wide GC mark-and-sweep passes.
+const GC_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+pub(super) async fn run(ctx: &ServerContext) -> Result<()> {
+    if ctx
+        .env
+        .log_device_for_partition(&ctx.partition_id)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let mut shutdown = ctx.subscribe_shutdown();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => {}
+        () = run_live(ctx) => {}
+    }
+    Ok(())
+}
+
+async fn run_live(ctx: &ServerContext) {
+    let mut collector: Option<(NonZeroU64, GarbageCollector)> = None;
+    loop {
+        ctx.env.clock().sleep(GC_SWEEP_INTERVAL).await;
+        if let Err(error) = sweep_once(ctx, &mut collector).await {
+            tracing::warn!(%error, partition = %ctx.partition_id, "base-store GC sweep deferred");
+        }
+    }
+}
+
+async fn sweep_once(
+    ctx: &ServerContext,
+    collector: &mut Option<(NonZeroU64, GarbageCollector)>,
+) -> Result<()> {
+    let Some(owner) = ctx.owner_store().await else {
+        return Ok(());
+    };
+    let (generation, base_version) = {
+        let documents = owner.lock().await;
+        let head = documents.owner().head();
+        let Some(generation) = NonZeroU64::new(head.generation) else {
+            return Ok(());
+        };
+        (generation, documents.base_manifest_version())
+    };
+    let gc = match collector {
+        Some((gen_id, gc)) if *gen_id == generation => gc,
+        slot => {
+            &mut slot
+                .insert((
+                    generation,
+                    GarbageCollector::new(GcConfig::new(generation))?,
+                ))
+                .1
+        }
+    };
+    let pins = collect_local_pins(ctx, generation, base_version)?;
+    let report = gc.sweep(ctx.env.as_ref(), &pins).await?;
+    if report.deleted_tables > 0 || report.deleted_manifests > 0 {
+        tracing::info!(
+            deleted_tables = report.deleted_tables,
+            deleted_manifests = report.deleted_manifests,
+            tracked = report.tracked_candidates,
+            partitions = report.partitions_scanned,
+            "base-store GC reclaimed superseded objects"
+        );
+    }
+    Ok(())
+}
+
+fn collect_local_pins(
+    ctx: &ServerContext,
+    generation: NonZeroU64,
+    base_version: u64,
+) -> Result<GcPinnedRoots> {
+    let mut pins = GcPinnedRoots::default();
+    let scope = ManifestScope::new(generation, &ctx.partition_id)?;
+    if let Some(version) = NonZeroU64::new(base_version) {
+        pins.manifests.insert(scope.manifest_path(version)?);
+    }
+    if let Some(log) = ctx.env.log_device_for_partition(&ctx.partition_id)
+        && let Some(Some(anchor)) = log.with_replay_anchor(|anchor| anchor)?
+        && anchor.base.point.position.0 != 0
+    {
+        let replay = DocumentReplayContext::from_base(&anchor.base, &scope)?;
+        for (version, _) in replay.pinned_manifests() {
+            pins.manifests.insert(scope.manifest_path(version)?);
+        }
+    }
+    Ok(pins)
+}

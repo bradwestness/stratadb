@@ -114,10 +114,8 @@ impl<'a> Worker<'a> {
         if self.pending.is_some() || base <= self.checked_base {
             return Ok(None);
         }
-        // Overlapping rewrites leave replacement bytes in storage until lineage GC.
-        let plan = capture
-            .prepare_compaction_promotion(ctx.env.as_ref())
-            .await?;
+        // Lineage-aware two-scan GC reclaims superseded SSTs and manifests after the grace window.
+        let plan = capture.prepare_compaction(ctx.env.as_ref()).await?;
         if plan.is_none() {
             // Eligibility can only change with a new base.
             self.checked_base = base;

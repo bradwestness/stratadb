@@ -91,6 +91,16 @@ impl DocumentReplayContext {
         self.base
     }
 
+    /// Returns every immutable manifest `(version, crc32c)` pinned by this replay context.
+    #[must_use]
+    pub fn pinned_manifests(&self) -> Vec<(NonZeroU64, u32)> {
+        let mut pinned = vec![(self.checkpoint.version, self.checkpoint.checksum)];
+        if let Some(fold) = self.expiration_fold {
+            pinned.push((fold.checkpoint.version, fold.checkpoint.checksum));
+        }
+        pinned
+    }
+
     pub(crate) const fn manifest_scope(&self) -> &ManifestScope {
         &self.scope
     }
@@ -248,7 +258,7 @@ impl DocumentReplayContext {
         Ok(context)
     }
 
-    pub(super) fn from_base(
+    pub fn from_base(
         base: &LogReplayBase,
         scope: &ManifestScope,
     ) -> Result<Self, ReclaimedReplayError> {
