@@ -22,6 +22,7 @@ pub struct SstReader {
     bloom: Bloom,
     max_position: LogPosition,
     max_epoch: Epoch,
+    max_version: (Epoch, LogPosition),
     min_expires_at_us: Option<u64>,
 }
 
@@ -48,13 +49,15 @@ impl SstReader {
             bloom,
             max_position: LogPosition(0),
             max_epoch: Epoch(0),
+            max_version: (Epoch(0), LogPosition(0)),
             min_expires_at_us: None,
         };
         let mut min_expires_at = 0_u64;
         for meta in &reader.index.blocks {
-            let (position, epoch) = reader.validate_block(meta)?;
+            let (position, epoch, version) = reader.validate_block(meta)?;
             reader.max_position = reader.max_position.max(position);
             reader.max_epoch = reader.max_epoch.max(epoch);
+            reader.max_version = reader.max_version.max(version);
             min_expires_at = combine_min_expires_at(min_expires_at, meta.min_expires_at_us);
         }
         reader.min_expires_at_us = (min_expires_at != 0).then_some(min_expires_at);
@@ -82,8 +85,26 @@ impl SstReader {
             .and_then(|meta| (meta.min_expires_at_us != 0).then_some(meta.min_expires_at_us))
     }
 
-    /// Checks both version bounds for all records in the table.
-    pub(super) fn fits_prefix(&self, position: LogPosition, epoch: Epoch) -> bool {
+    /// Checks whether all records in this table fit within the manifest's applied prefix.
+    ///
+    /// Non-split partitions enforce both `max_position <= position` and `max_epoch <= epoch`
+    /// independently. Split-child partitions (`has_split_lineage == true`) inherit ancestor records
+    /// whose `(epoch < writer_epoch, parent_position)` versions are preserved even after local
+    /// compaction rewrites, so local child tables are checked lexicographically while unrewritten
+    /// inherited tables require `max_epoch < epoch`.
+    pub(super) fn fits_manifest_prefix(
+        &self,
+        position: LogPosition,
+        epoch: Epoch,
+        is_local: bool,
+        has_split_lineage: bool,
+    ) -> bool {
+        if !is_local {
+            return self.max_epoch < epoch;
+        }
+        if has_split_lineage {
+            return self.max_version <= (epoch, position);
+        }
         self.max_position <= position && self.max_epoch <= epoch
     }
 
@@ -153,7 +174,10 @@ impl SstReader {
         )
     }
 
-    fn validate_block(&self, meta: &BlockMeta) -> Result<(LogPosition, Epoch), SstError> {
+    fn validate_block(
+        &self,
+        meta: &BlockMeta,
+    ) -> Result<(LogPosition, Epoch, (Epoch, LogPosition)), SstError> {
         let records = self.decode(meta)?;
         if records.first().map(|entry| &entry.key) != Some(&meta.first)
             || records.last().map(|entry| &entry.key) != Some(&meta.last)
@@ -164,6 +188,7 @@ impl SstReader {
         }
         let mut max_position = LogPosition(0);
         let mut max_epoch = Epoch(0);
+        let mut max_version = (Epoch(0), LogPosition(0));
         let mut computed_min_expires = 0_u64;
         for record in &records {
             if !self.bloom.may_contain(&record.key) {
@@ -171,6 +196,7 @@ impl SstReader {
             }
             max_position = max_position.max(record.version.position);
             max_epoch = max_epoch.max(record.version.epoch);
+            max_version = max_version.max((record.version.epoch, record.version.position));
             if self.version == VERSION_V2 && record.value.is_some() {
                 computed_min_expires =
                     combine_min_expires_at(computed_min_expires, record.expiry.expires_at_us);
@@ -181,7 +207,7 @@ impl SstReader {
                 "data block min_expires_at_us does not match indexed metadata",
             ));
         }
-        Ok((max_position, max_epoch))
+        Ok((max_position, max_epoch, max_version))
     }
 }
 

@@ -11,6 +11,7 @@ pub mod error;
 pub mod failover;
 mod fenced_activation;
 mod fenced_restore;
+pub mod handoff;
 pub mod hysteresis;
 pub mod owner;
 mod probe;
@@ -46,6 +47,7 @@ pub use fenced_restore::{
 pub(crate) use fenced_restore::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
 };
+pub use handoff::{DEFAULT_HANDOFF_CATCHUP_BUDGET, HandoffOutcome, execute_graceful_handoff};
 pub use hysteresis::{
     DEFAULT_FLAP_BACKOFF_CAP, DEFAULT_FLAP_BACKOFF_STEP, DEFAULT_FLAP_BACKOFF_WINDOW,
     DEFAULT_PROMOTION_STABILITY, RegrowHysteresisConfig,

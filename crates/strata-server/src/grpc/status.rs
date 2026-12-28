@@ -16,7 +16,10 @@ use tonic::{Code, Status};
 use super::convert::version_to_proto;
 
 mod catalog;
-pub use catalog::{map_catalog_error, moved_status, not_owner_status};
+pub use catalog::{
+    handoff_status, map_catalog_error, map_split_error, moved_status, not_owner_status,
+    split_in_progress_status,
+};
 
 /// Canonical error domain stamped in every `strata.v1.ErrorInfo`.
 pub const ERROR_DOMAIN: &str = "stratadb.io";
@@ -39,7 +42,7 @@ pub(super) fn status_with_detail(
     Status::with_details(code, message.into(), encoded)
 }
 
-fn unavailable_detail(
+pub(super) fn unavailable_detail(
     reason: v1::UnavailableReason,
     retry_after_ms: u64,
 ) -> v1::error_detail::Detail {

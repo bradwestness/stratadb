@@ -291,12 +291,9 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         let reader = tables.open(table).await?;
         let (position, epoch) = manifest.table_version_limits();
         let is_local = table.source_partition_id == manifest.partition_id;
-        let fits = if is_local {
-            reader.fits_prefix(position, epoch)
-        } else {
-            reader.fits_prefix(LogPosition(u64::MAX), Epoch(epoch.0.saturating_sub(1)))
-        };
-        if !fits {
+        let has_split_lineage =
+            manifest.key_range.is_some() || !manifest.inherited_partitions.is_empty();
+        if !reader.fits_manifest_prefix(position, epoch, is_local, has_split_lineage) {
             return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
         }
         Ok(reader)
@@ -393,16 +390,20 @@ impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
             return Ok(None);
         }
         let (position, epoch) = manifest.table_version_limits();
+        let has_split_lineage =
+            manifest.key_range.is_some() || !manifest.inherited_partitions.is_empty();
         let mut newest: Option<SstRecord> = None;
         for table in candidates(manifest, key) {
             let Some(record) = self.read_record(table, key, admission).await? else {
                 continue;
             };
             let is_local = table.source_partition_id == manifest.partition_id;
-            let out_of_prefix = if is_local {
-                record.version.position > position || record.version.epoch > epoch
-            } else {
+            let out_of_prefix = if !is_local {
                 record.version.epoch >= epoch
+            } else if has_split_lineage {
+                (record.version.epoch, record.version.position) > (epoch, position)
+            } else {
+                record.version.position > position || record.version.epoch > epoch
             };
             if out_of_prefix {
                 return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));

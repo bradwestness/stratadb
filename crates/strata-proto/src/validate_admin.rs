@@ -112,6 +112,40 @@ pub fn validate_keyspace_spec(spec: &v1::KeyspaceSpec) -> Result<(), ProtoError>
     validate_indexes(&spec.indexes)
 }
 
+/// Validates a [`v1::SplitPartitionRequest`] at the gRPC boundary.
+pub fn validate_split_partition_request(req: &v1::SplitPartitionRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    validate_identifier("partition_id", &req.partition_id)?;
+    validate_identifier("left_child_id", &req.left_child_id)?;
+    validate_identifier("right_child_id", &req.right_child_id)?;
+    if req.left_child_id == req.right_child_id
+        || req.left_child_id == req.partition_id
+        || req.right_child_id == req.partition_id
+    {
+        return Err(ProtoError::InvalidField {
+            field: "left_child_id",
+            reason: "child partition IDs must be distinct from each other and partition_id"
+                .to_owned(),
+        });
+    }
+    if let Some(split_key) = &req.split_key {
+        if split_key.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "split_key",
+                reason: "split_key must be non-empty when provided".to_owned(),
+            });
+        }
+        if split_key.len() > 1024 {
+            return Err(ProtoError::PayloadTooLarge {
+                field: "split_key",
+                size: split_key.len(),
+                limit: 1024,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates a declarative [`v1::ApplySchemaRequest`] at the gRPC boundary.
 pub fn validate_apply_schema_request(req: &v1::ApplySchemaRequest) -> Result<(), ProtoError> {
     let ns = normalize_namespace(&req.namespace)?;

@@ -9,7 +9,7 @@ use crate::validate_types::{validate_idempotency_key, validate_read_consistency}
 
 pub use crate::validate_admin::{
     validate_apply_schema_request, validate_checkpoint_request, validate_keyspace_spec,
-    validate_subscribe_request,
+    validate_split_partition_request, validate_subscribe_request,
 };
 pub use crate::validate_types::{
     normalize_namespace, validate_document_version, validate_json_pointer, validate_key_pattern,

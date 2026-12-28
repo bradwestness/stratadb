@@ -132,6 +132,26 @@ message GetIndexAdviceResponse {
   repeated IndexRecommendation recommendations = 1;
 }
 
+// Request to trigger a metadata-only partition split on the active partition owner.
+message SplitPartitionRequest {
+  KeyspaceRef keyspace = 1;
+  string partition_id = 2;
+  string left_child_id = 3;
+  string right_child_id = 4;
+  // Optional explicit order-preserving split key (must align with group_depth when set).
+  optional bytes split_key = 5;
+}
+
+// Result of a committed metadata-only partition split.
+message SplitPartitionResponse {
+  string parent_partition_id = 1;
+  string left_child_id = 2;
+  string right_child_id = 3;
+  bytes split_key = 4;
+  uint64 seal_position = 5;
+  uint64 routing_version = 6;
+}
+
 // Lightweight node health check request.
 message HealthRequest {}
 
@@ -162,6 +182,9 @@ service StrataAdmin {
 
   // Returns secondary index advice derived from recent query selectivity metrics.
   rpc GetIndexAdvice(GetIndexAdviceRequest) returns (GetIndexAdviceResponse);
+
+  // Triggers a metadata-only partition split on the active partition owner.
+  rpc SplitPartition(SplitPartitionRequest) returns (SplitPartitionResponse);
 
   // Reports node liveness and readiness status.
   rpc Health(HealthRequest) returns (HealthResponse);

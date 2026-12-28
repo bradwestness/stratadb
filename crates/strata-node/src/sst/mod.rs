@@ -21,7 +21,9 @@ mod tests;
 
 pub use builder::SstBuilder;
 pub(crate) use cache::FillAdmission;
-pub use compaction::PreparedCompaction;
+pub use compaction::{
+    INHERITED_FANOUT_PRIORITY_THRESHOLD, PreparedCompaction, should_prioritize_inherited_compaction,
+};
 pub use gc::{
     DEFAULT_GC_GRACE, DEFAULT_GC_MAX_DELETES_PER_SWEEP, GarbageCollector, GcConfig, GcError,
     GcPinnedRoots, GcSweepReport,

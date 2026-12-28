@@ -173,6 +173,7 @@ impl<S: ObjectStore> TableReader<'_, S> {
         reference: &SstRef,
         position: LogPosition,
         epoch: Epoch,
+        has_split_lineage: bool,
         prior_digest: Option<&str>,
     ) -> Result<String, SstStoreError> {
         let bytes = self.read_table(reference).await?;
@@ -181,11 +182,7 @@ impl<S: ObjectStore> TableReader<'_, S> {
         check_digest(reference, prior_digest, &digest)?;
         let reader = checked_reader(reference, bytes)?;
         let is_local = reference.source_partition_id == self.scope.partition_id();
-        if is_local && !reader.fits_prefix(position, epoch) {
-            return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
-        }
-        if !is_local && !reader.fits_prefix(LogPosition(u64::MAX), Epoch(epoch.0.saturating_sub(1)))
-        {
+        if !reader.fits_manifest_prefix(position, epoch, is_local, has_split_lineage) {
             return Err(SstStoreError::BeyondAppliedPrefix(reference.path.clone()));
         }
         Ok(digest)

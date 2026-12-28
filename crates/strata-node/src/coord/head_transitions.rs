@@ -10,6 +10,7 @@ use super::head::{ArchiveFenceRef, MAX_OWNER_HISTORY, MAX_STANDBY, PartitionHead
 use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 
 mod activation;
+mod handoff;
 mod restart;
 mod shared_a5;
 mod split;
