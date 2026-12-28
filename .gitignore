@@ -6,6 +6,8 @@
 .strata-local/
 __pycache__/
 *.py[cod]
+sdks/python/dist/
+*.egg-info/
 sdks/dotnet/**/bin/
 sdks/dotnet/**/obj/
 sdks/jvm/out/

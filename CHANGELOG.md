@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- PyPI Trusted Publishing for the Python SDK (`stratadb-client` in `sdks/python/pyproject.toml` and `publish-pypi` job in `.github/workflows/release.yml` using `pypa/gh-action-pypi-publish@release/v1` with GitHub OIDC `id-token: write`).
 - JSR Trusted Publishing for the TypeScript SDK (`@stratadb/client` in `sdks/typescript/deno.json` and `publish-jsr` job in `.github/workflows/release.yml` using GitHub OIDC `id-token: write` via `deno publish`).
 - crates.io Trusted Publishing workflow (`.github/workflows/release.yml` bound to the `release` GitHub Environment using `rust-lang/crates-io-auth-action@v1`) and crates.io package metadata for all 9 published `stratadb-*` Rust crates (`stratadb-keys`, `stratadb-substrate`, `stratadb-proto`, `stratadb-node`, `stratadb-host`, `stratadb-cloud`, `stratadb-server`, `stratadb-client`, `stratadb-cli`), with `strata-sim`, `strata-conformance`, and `strata-code-quality` marked `publish = false`.
 - Live 6-language cross-SDK conformance matrix (`crates/strata-conformance/tests/cross_language_matrix.rs`) verifying bit-exact `KY-05`/`KY-06` tuple encoding, `FN-01`..`FN-04` field naming, YAML fault-proxy scenarios, and live `(writer, reader)` CRUD interoperability across Rust, TypeScript (Deno), Python, Go, C# (.NET), and Java/Kotlin (JVM), plus dedicated SDK CI workflow (`.github/workflows/sdks.yml`).

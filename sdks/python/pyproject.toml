@@ -1,10 +1,34 @@
 [project]
 name = "stratadb-client"
 version = "0.1.0"
-description = "Zero-dependency Python SDK for StrataDB (Connect/HTTP-JSON + canonical key tuple codec)"
+description = "Zero-dependency Python SDK for StrataDB (Connect/HTTP-JSON client, canonical key tuple codec, field encryptor, and change-feed processor)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Brad Westness", email = "brad@westness.cc" }]
 requires-python = ">=3.11"
 dependencies = []
+keywords = ["stratadb", "database", "document-store", "client", "sdk", "change-feed"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+]
+
+[project.urls]
+Homepage = "https://stratadb.westness.cc"
+Repository = "https://github.com/bradwestness/stratadb"
+Documentation = "https://stratadb.westness.cc"
+Issues = "https://github.com/bradwestness/stratadb/issues"
 
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stratadb*"]
