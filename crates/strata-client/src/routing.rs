@@ -72,7 +72,7 @@ impl ClientConfig {
             write_retry_window: Duration::from_secs(240),
             bearer_token: None,
             token_provider: None,
-            token_refresh_ahead: Duration::from_secs(60),
+            token_refresh_ahead: Duration::from_secs(300),
             field_naming: FieldNamingPolicy::CamelCase,
         }
     }
@@ -87,6 +87,37 @@ pub struct PartitionRouteEntry {
     pub owner_addr: String,
     pub owner_zone: String,
     pub replica_addrs: Vec<(String, String)>,
+}
+
+impl PartitionRouteEntry {
+    /// Selects the preferred node address for this partition given `read_mode` and `client_zone`.
+    #[must_use]
+    pub fn preferred_endpoint(
+        &self,
+        read_mode: Option<ReadMode>,
+        client_zone: Option<&str>,
+    ) -> Option<&str> {
+        if read_mode == Some(ReadMode::Eventual) {
+            if let Some(zone) = client_zone
+                && let Some((addr, _)) = self
+                    .replica_addrs
+                    .iter()
+                    .find(|(addr, z)| z == zone && !addr.is_empty())
+            {
+                return Some(addr.as_str());
+            }
+            if let Some((addr, _)) = self.replica_addrs.iter().find(|(addr, _)| !addr.is_empty()) {
+                return Some(addr.as_str());
+            }
+        }
+        if !self.owner_addr.is_empty() {
+            return Some(self.owner_addr.as_str());
+        }
+        self.replica_addrs
+            .iter()
+            .find(|(addr, _)| !addr.is_empty())
+            .map(|(addr, _)| addr.as_str())
+    }
 }
 
 /// Cached keyspace routing table snapshot.
@@ -114,6 +145,51 @@ impl CachedRoutingTable {
         Some(candidate)
     }
 
+    /// Returns all partitions whose `[min_key, max_key)` range overlaps `prefix` in key order.
+    #[must_use]
+    pub fn overlapping_partitions(&self, prefix: &[u8]) -> Vec<&PartitionRouteEntry> {
+        if self.partitions.is_empty() || prefix.is_empty() {
+            return self.partitions.iter().collect();
+        }
+        let end_prefix = exclusive_bytes_end(prefix);
+        self.overlapping_partitions_range(prefix, end_prefix.as_deref())
+    }
+
+    /// Returns all partitions whose `[min_key, max_key)` range overlaps `[start, end)` in key order.
+    #[must_use]
+    pub fn overlapping_partitions_range(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Vec<&PartitionRouteEntry> {
+        if self.partitions.is_empty() {
+            return Vec::new();
+        }
+        self.partitions
+            .iter()
+            .filter(|p| {
+                let starts_before_end = end.is_none_or(|e| p.min_key.as_ref() < e);
+                let ends_after_start =
+                    start.is_empty() || p.max_key.is_empty() || p.max_key.as_ref() > start;
+                starts_before_end && ends_after_start
+            })
+            .collect()
+    }
+
+    /// Returns the preferred endpoint for a specific `partition_id`.
+    #[must_use]
+    pub fn endpoint_for_partition(
+        &self,
+        partition_id: &str,
+        client_zone: Option<&str>,
+    ) -> Option<&str> {
+        let part = self
+            .partitions
+            .iter()
+            .find(|p| p.partition_id == partition_id)?;
+        part.preferred_endpoint(None, client_zone)
+    }
+
     /// Selects the preferred node address for `read_mode` and optional client `zone`.
     #[must_use]
     pub fn select_endpoint(
@@ -122,21 +198,8 @@ impl CachedRoutingTable {
         read_mode: Option<ReadMode>,
         client_zone: Option<&str>,
     ) -> Option<&str> {
-        let part = self.partition_for_key(key)?;
-        if read_mode == Some(ReadMode::Eventual) {
-            if let Some(zone) = client_zone
-                && let Some((addr, _)) = part
-                    .replica_addrs
-                    .iter()
-                    .find(|(addr, z)| z == zone && !addr.is_empty())
-            {
-                return Some(addr.as_str());
-            }
-            if let Some((addr, _)) = part.replica_addrs.iter().find(|(addr, _)| !addr.is_empty()) {
-                return Some(addr.as_str());
-            }
-        }
-        (!part.owner_addr.is_empty()).then_some(part.owner_addr.as_str())
+        self.partition_for_key(key)?
+            .preferred_endpoint(read_mode, client_zone)
     }
 }
 
@@ -176,6 +239,17 @@ impl RoutingCache {
     pub fn record_node_success(&mut self, addr: &str) {
         self.node_failures.remove(addr);
     }
+}
+
+fn exclusive_bytes_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xFF {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 /// Computes full-jitter retry delay (`50 ms` -> `2 s`), scaling server `retry_after_ms`

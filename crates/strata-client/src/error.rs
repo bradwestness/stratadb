@@ -99,8 +99,12 @@ pub enum ClientError {
 pub(crate) enum WireFailure {
     Moved {
         routing_version: u64,
+        partitions: Vec<v1::PartitionRoute>,
     },
-    NotOwner,
+    NotOwner {
+        owner_node: String,
+        replica_hints: Vec<String>,
+    },
     Retryable {
         retry_after_ms: Option<u64>,
         message: String,
@@ -135,10 +139,12 @@ pub(crate) fn classify_status(status: &Status) -> WireFailure {
     }
 
     match (status.code(), reason) {
-        (Code::Unavailable | Code::ResourceExhausted, _) => WireFailure::Retryable {
-            retry_after_ms: None,
-            message: status.message().to_owned(),
-        },
+        (Code::Unavailable | Code::ResourceExhausted | Code::DeadlineExceeded, _) => {
+            WireFailure::Retryable {
+                retry_after_ms: None,
+                message: status.message().to_owned(),
+            }
+        }
         (Code::Aborted, "CONDITION_FAILED") => WireFailure::Final(ClientError::ConditionFailed {
             message: status.message().to_owned(),
         }),
@@ -193,8 +199,12 @@ fn classify_typed_detail(status: &Status, detail: &v1::error_detail::Detail) -> 
     match detail {
         v1::error_detail::Detail::Moved(m) => WireFailure::Moved {
             routing_version: m.routing_version,
+            partitions: m.partitions.clone(),
         },
-        v1::error_detail::Detail::NotOwner(_) => WireFailure::NotOwner,
+        v1::error_detail::Detail::NotOwner(n) => WireFailure::NotOwner {
+            owner_node: n.owner_node.clone(),
+            replica_hints: n.replica_hints.clone(),
+        },
         v1::error_detail::Detail::RetryAfter(r) => WireFailure::Retryable {
             retry_after_ms: Some(r.delay_ms),
             message: status.message().to_owned(),

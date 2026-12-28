@@ -1,46 +1,28 @@
-//! Retry, redirect, authorization metadata, and single-flight auth-refresh execution helpers
-//! for [`super::StrataClient`].
+//! Routed retry, multi-node redirect (`Moved`/`NotOwner`), per-attempt timeout enforcement,
+//! and single-flight auth-refresh execution helpers for [`super::StrataClient`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tonic::Request;
-use tonic::metadata::MetadataValue;
+use strata_proto::v1;
 use tonic::transport::Channel;
 
-use crate::auth::validate_bearer_token;
 use crate::error::{ClientError, WireFailure, classify_status};
 use crate::routing::{MAX_IMMEDIATE_REDIRECTS, compute_backoff};
-use crate::types::KeyspaceRef;
+use crate::types::{KeyspaceRef, ReadMode};
+use crate::wire::routing_from_proto;
 
 use super::StrataClient;
-
-/// Internal error produced by RPC closures, separating local validation errors from gRPC statuses.
-pub(super) enum RpcError {
-    Status(tonic::Status),
-    Client(ClientError),
-}
-
-impl From<tonic::Status> for RpcError {
-    fn from(status: tonic::Status) -> Self {
-        Self::Status(status)
-    }
-}
-
-impl From<ClientError> for RpcError {
-    fn from(err: ClientError) -> Self {
-        Self::Client(err)
-    }
-}
+pub(crate) use super::unary::{RpcError, authorized_req, map_final_or_internal};
 
 #[derive(Default)]
-enum PendingToken {
+pub(crate) enum PendingToken {
     #[default]
     Fetch,
     Refreshed(Option<String>),
 }
 
 impl PendingToken {
-    const fn is_refreshed(&self) -> bool {
+    pub(crate) const fn is_refreshed(&self) -> bool {
         matches!(self, Self::Refreshed(_))
     }
 }
@@ -52,42 +34,60 @@ struct RetryState {
     auth_refreshed: bool,
     ambiguous_write: bool,
     pending_token: PendingToken,
+    target_endpoint: String,
     last_error: String,
 }
 
-impl StrataClient {
-    /// Executes an RPC once, retrying a single time after a coalesced forced token refresh
-    /// if the server rejects the request with `UNAUTHENTICATED`.
-    pub(super) async fn execute_with_auth_retry<T, F, Fut>(
-        &self,
-        mut op: F,
-    ) -> Result<T, ClientError>
-    where
-        F: FnMut(Channel, Option<String>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, RpcError>>,
-    {
-        let token = self.tokens.get_token(false).await?;
-        match op(self.channel.clone(), token.clone()).await {
-            Ok(val) => Ok(val),
-            Err(RpcError::Client(err)) => Err(err),
-            Err(RpcError::Status(status))
-                if status.code() == tonic::Code::Unauthenticated && self.tokens.can_refresh() =>
-            {
-                let fresh = self.tokens.refresh_if_matches(token.as_deref()).await?;
-                match op(self.channel.clone(), fresh).await {
-                    Ok(val) => Ok(val),
-                    Err(RpcError::Client(err)) => Err(err),
-                    Err(RpcError::Status(s)) => Err(map_final_or_internal(&s)),
-                }
-            }
-            Err(RpcError::Status(status)) => Err(map_final_or_internal(&status)),
-        }
-    }
+struct RetryTarget<'a> {
+    ks: &'a KeyspaceRef,
+    key_hint: Option<&'a [u8]>,
+    read_mode: Option<ReadMode>,
+    is_write: bool,
+}
 
+impl StrataClient {
     pub(super) async fn execute_with_retry<T, F, Fut>(
         &self,
         ks: &KeyspaceRef,
         is_write: bool,
+        op: F,
+    ) -> Result<(T, u32), ClientError>
+    where
+        F: FnMut(Channel, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        self.execute_with_retry_routed(ks, None, None, is_write, op)
+            .await
+    }
+
+    /// Executes an RPC with partition-aware endpoint selection, multi-node `Moved`/`NotOwner`
+    /// redirect dialing, 2-failure seed failover, per-attempt timeout enforcement, and one-time
+    /// `UNAUTHENTICATED` refresh retry.
+    pub(super) async fn execute_with_retry_routed<T, F, Fut>(
+        &self,
+        ks: &KeyspaceRef,
+        key_hint: Option<&[u8]>,
+        read_mode: Option<ReadMode>,
+        is_write: bool,
+        op: F,
+    ) -> Result<(T, u32), ClientError>
+    where
+        F: FnMut(Channel, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        let initial = self.select_initial_endpoint(ks, key_hint, read_mode).await;
+        self.execute_with_retry_targeted(ks, key_hint, read_mode, is_write, initial, op)
+            .await
+    }
+
+    /// Executes an RPC starting at `initial_endpoint` with full redirect/retry/auth handling.
+    pub(super) async fn execute_with_retry_targeted<T, F, Fut>(
+        &self,
+        ks: &KeyspaceRef,
+        key_hint: Option<&[u8]>,
+        read_mode: Option<ReadMode>,
+        is_write: bool,
+        initial_endpoint: String,
         mut op: F,
     ) -> Result<(T, u32), ClientError>
     where
@@ -95,35 +95,63 @@ impl StrataClient {
         Fut: std::future::Future<Output = Result<T, RpcError>>,
     {
         let start = Instant::now();
-        let deadline = if is_write {
-            self.config
-                .operation_timeout
-                .min(self.config.write_retry_window)
-        } else {
-            self.config.operation_timeout
+        let deadline = self.operation_deadline(is_write);
+        let target = RetryTarget {
+            ks,
+            key_hint,
+            read_mode,
+            is_write,
         };
-        let mut state = RetryState::default();
+        let mut state = RetryState {
+            target_endpoint: initial_endpoint,
+            ..RetryState::default()
+        };
 
-        while (state.attempts < self.config.max_attempts || state.pending_token.is_refreshed())
-            && start.elapsed() < deadline
-        {
+        while self.can_attempt(&state, start, deadline) {
             state.attempts += 1;
-            let token = match std::mem::take(&mut state.pending_token) {
-                PendingToken::Refreshed(tok) => tok,
-                PendingToken::Fetch => self.tokens.get_token(false).await?,
+            let token = self.next_attempt_token(&mut state).await?;
+            let remaining = deadline.saturating_sub(start.elapsed());
+            let chan = match self.pool.channel_for(&state.target_endpoint).await {
+                Ok(c) => c,
+                Err(err) => {
+                    self.handle_transport_failure(
+                        &target,
+                        err.to_string(),
+                        None,
+                        false,
+                        &mut state,
+                        remaining,
+                    )
+                    .await;
+                    continue;
+                }
             };
-            match op(self.channel.clone(), token.clone()).await {
-                Ok(val) => {
-                    self.routing
-                        .write()
-                        .await
-                        .record_node_success(&self.config.endpoint);
+            let budget = self
+                .config
+                .attempt_timeout
+                .min(remaining.max(Duration::from_millis(1)));
+            match tokio::time::timeout(budget, op(chan, token.clone())).await {
+                Ok(Ok(val)) => {
+                    self.record_endpoint_success(&state.target_endpoint).await;
                     return Ok((val, state.attempts));
                 }
-                Err(RpcError::Client(err)) => return Err(err),
-                Err(RpcError::Status(status)) => {
-                    self.handle_attempt_status(ks, is_write, &status, token.as_deref(), &mut state)
+                Ok(Err(RpcError::Client(err))) => return Err(err),
+                Ok(Err(RpcError::Status(status))) => {
+                    let rem = deadline.saturating_sub(start.elapsed());
+                    self.handle_attempt_status(&target, &status, token.as_deref(), &mut state, rem)
                         .await?;
+                }
+                Err(_) => {
+                    let rem = deadline.saturating_sub(start.elapsed());
+                    self.handle_transport_failure(
+                        &target,
+                        "attempt timed out".to_owned(),
+                        None,
+                        is_write,
+                        &mut state,
+                        rem,
+                    )
+                    .await;
                 }
             }
         }
@@ -133,13 +161,105 @@ impl StrataClient {
         })
     }
 
-    async fn handle_attempt_status(
+    fn operation_deadline(&self, is_write: bool) -> Duration {
+        if is_write {
+            self.config
+                .operation_timeout
+                .min(self.config.write_retry_window)
+        } else {
+            self.config.operation_timeout
+        }
+    }
+
+    fn can_attempt(&self, state: &RetryState, start: Instant, deadline: Duration) -> bool {
+        (state.attempts < self.config.max_attempts || state.pending_token.is_refreshed())
+            && start.elapsed() < deadline
+    }
+
+    async fn next_attempt_token(
+        &self,
+        state: &mut RetryState,
+    ) -> Result<Option<String>, ClientError> {
+        match std::mem::take(&mut state.pending_token) {
+            PendingToken::Refreshed(tok) => Ok(tok),
+            PendingToken::Fetch => self.tokens.get_token(false).await,
+        }
+    }
+
+    pub(crate) async fn record_endpoint_success(&self, endpoint: &str) {
+        self.routing.write().await.record_node_success(endpoint);
+        self.pool.mark_seed_healthy(endpoint);
+    }
+
+    pub(crate) async fn apply_moved_routing(
         &self,
         ks: &KeyspaceRef,
-        is_write: bool,
+        routing_version: u64,
+        partitions: Vec<v1::PartitionRoute>,
+    ) {
+        if partitions.is_empty() {
+            let _ = self.refresh_routing(ks, Some(routing_version)).await;
+        } else {
+            let table = routing_from_proto(v1::GetRoutingResponse {
+                routing_version,
+                unchanged: false,
+                partitions,
+            });
+            self.routing.write().await.update(ks.clone(), table);
+        }
+    }
+
+    pub(crate) async fn lookup_partition_endpoint(
+        &self,
+        ks: &KeyspaceRef,
+        partition_id: &str,
+    ) -> Option<String> {
+        self.routing
+            .read()
+            .await
+            .get(ks)
+            .and_then(|t| t.endpoint_for_partition(partition_id, self.config.zone.as_deref()))
+            .map(str::to_owned)
+    }
+
+    pub(crate) async fn resolve_partition_endpoint(
+        &self,
+        ks: &KeyspaceRef,
+        partition_id: &str,
+    ) -> String {
+        if let Some(ep) = self.lookup_partition_endpoint(ks, partition_id).await {
+            return ep;
+        }
+        self.pool.primary_endpoint().to_owned()
+    }
+
+    async fn select_initial_endpoint(
+        &self,
+        ks: &KeyspaceRef,
+        key_hint: Option<&[u8]>,
+        read_mode: Option<ReadMode>,
+    ) -> String {
+        if let Some(key) = key_hint
+            && let Some(ep) = self
+                .routing
+                .read()
+                .await
+                .get(ks)
+                .and_then(|t| t.select_endpoint(key, read_mode, self.config.zone.as_deref()))
+                .map(str::to_owned)
+        {
+            return ep;
+        }
+        self.pool.primary_endpoint().to_owned()
+    }
+
+    async fn handle_attempt_status(
+        &self,
+        target: &RetryTarget<'_>,
         status: &tonic::Status,
         used_token: Option<&str>,
         state: &mut RetryState,
+        remaining: Duration,
     ) -> Result<(), ClientError> {
         if status.code() == tonic::Code::Unauthenticated
             && self.tokens.can_refresh()
@@ -151,7 +271,10 @@ impl StrataClient {
             state.pending_token = PendingToken::Refreshed(fresh);
             return Ok(());
         }
-        if let Some(err) = self.handle_retry_failure(ks, is_write, status, state).await {
+        if let Some(err) = self
+            .handle_retry_failure(target, status, state, remaining)
+            .await
+        {
             return Err(err);
         }
         Ok(())
@@ -159,24 +282,37 @@ impl StrataClient {
 
     async fn handle_retry_failure(
         &self,
-        ks: &KeyspaceRef,
-        is_write: bool,
+        target: &RetryTarget<'_>,
         status: &tonic::Status,
         state: &mut RetryState,
+        remaining: Duration,
     ) -> Option<ClientError> {
         match classify_status(status) {
             WireFailure::Final(err) => Some(err),
-            WireFailure::Moved { routing_version } => {
+            WireFailure::Moved {
+                routing_version,
+                partitions,
+            } => {
                 status.message().clone_into(&mut state.last_error);
-                let _ = self.refresh_routing(ks, Some(routing_version)).await;
-                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects)
+                self.apply_moved_routing(target.ks, routing_version, partitions)
+                    .await;
+                state.target_endpoint = self
+                    .select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
+                    .await;
+                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
                     .await;
                 None
             }
-            WireFailure::NotOwner => {
+            WireFailure::NotOwner {
+                owner_node,
+                replica_hints,
+            } => {
                 status.message().clone_into(&mut state.last_error);
-                let _ = self.refresh_routing(ks, None).await;
-                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects)
+                let _ = self.refresh_routing(target.ks, None).await;
+                state.target_endpoint = self
+                    .pick_not_owner_endpoint(target, owner_node, replica_hints)
+                    .await;
+                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
                     .await;
                 None
             }
@@ -184,51 +320,82 @@ impl StrataClient {
                 retry_after_ms,
                 message,
             } => {
-                state.ambiguous_write |= is_write;
-                state.last_error = message;
-                let should_refresh = self
-                    .routing
-                    .write()
-                    .await
-                    .record_node_failure(&self.config.endpoint);
-                if should_refresh {
-                    let _ = self.refresh_routing(ks, None).await;
-                }
-                tokio::time::sleep(compute_backoff(state.attempts, retry_after_ms)).await;
+                self.handle_transport_failure(
+                    target,
+                    message,
+                    retry_after_ms,
+                    target.is_write,
+                    state,
+                    remaining,
+                )
+                .await;
                 None
             }
         }
     }
 
-    async fn delay_or_redirect(&self, attempts: u32, immediate_redirects: &mut u32) {
+    async fn pick_not_owner_endpoint(
+        &self,
+        target: &RetryTarget<'_>,
+        owner_node: String,
+        replica_hints: Vec<String>,
+    ) -> String {
+        if !owner_node.is_empty() {
+            return owner_node;
+        }
+        if let Some(hint) = replica_hints.into_iter().find(|s| !s.is_empty()) {
+            return hint;
+        }
+        self.select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
+            .await
+    }
+
+    async fn handle_transport_failure(
+        &self,
+        target: &RetryTarget<'_>,
+        message: String,
+        retry_after_ms: Option<u64>,
+        mark_ambiguous: bool,
+        state: &mut RetryState,
+        remaining: Duration,
+    ) {
+        state.ambiguous_write |= mark_ambiguous;
+        state.last_error = message;
+        let should_refresh = self
+            .routing
+            .write()
+            .await
+            .record_node_failure(&state.target_endpoint);
+        if should_refresh {
+            let _ = self.refresh_routing(target.ks, None).await;
+            let refreshed = self
+                .select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
+                .await;
+            if refreshed != state.target_endpoint && target.key_hint.is_some() {
+                state.target_endpoint = refreshed;
+            } else if let Some(alt) = self.pool.alternate_seed(&state.target_endpoint) {
+                state.target_endpoint = alt;
+            }
+        }
+        let delay = compute_backoff(state.attempts, retry_after_ms).min(remaining);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn delay_or_redirect(
+        &self,
+        attempts: u32,
+        immediate_redirects: &mut u32,
+        remaining: Duration,
+    ) {
         if *immediate_redirects < MAX_IMMEDIATE_REDIRECTS {
             *immediate_redirects += 1;
         } else {
-            tokio::time::sleep(compute_backoff(attempts, None)).await;
-        }
-    }
-}
-
-pub(super) fn authorized_req<T>(msg: T, token: Option<&str>) -> Result<Request<T>, ClientError> {
-    let mut req = Request::new(msg);
-    if let Some(tok) = token {
-        validate_bearer_token(tok)?;
-        let val = MetadataValue::try_from(format!("Bearer {tok}")).map_err(|_| {
-            ClientError::Unauthenticated {
-                message: "bearer token cannot be encoded as authorization metadata".to_owned(),
+            let delay = compute_backoff(attempts, None).min(remaining);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-        })?;
-        req.metadata_mut().insert("authorization", val);
-    }
-    Ok(req)
-}
-
-pub(super) fn map_final_or_internal(status: &tonic::Status) -> ClientError {
-    match classify_status(status) {
-        WireFailure::Final(err) => err,
-        WireFailure::Retryable { message, .. } => ClientError::Internal { message },
-        WireFailure::Moved { .. } | WireFailure::NotOwner => ClientError::Internal {
-            message: status.message().to_owned(),
-        },
+        }
     }
 }
