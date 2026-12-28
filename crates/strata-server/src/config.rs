@@ -21,9 +21,13 @@ use url::Url;
 use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 
 mod journal_reclaim;
+mod security;
+#[cfg(test)]
+mod tests;
 pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
 pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
+pub use security::{AuthConfig, SecurityConfig, TlsConfig};
 
 /// Default local gRPC listen address (`127.0.0.1:7000`).
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7000";
@@ -137,6 +141,9 @@ pub struct NetworkConfig {
     /// have been continuously protected against deletion and replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_archive: Option<ProtectedArchiveConfig>,
+    /// Optional TLS/mTLS and OIDC/RBAC security settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Box<SecurityConfig>>,
 }
 
 /// Operator-verified protection for full-profile archives in one generation.
@@ -177,6 +184,7 @@ impl Default for NetworkConfig {
             cloud_journal_reclaim_authority_timeout_secs:
                 default_cloud_journal_reclaim_authority_timeout_secs(),
             protected_archive: None,
+            security: None,
         }
     }
 }
@@ -416,83 +424,5 @@ pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: boo
         },
         substrate: SubstrateSection { primary, log },
         network: NetworkConfig::default(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn parses_file_and_memory_store_urls() {
-        let dir = TempDir::new().expect("tempdir");
-        let file_url = format!("file://{}", dir.path().display());
-        match parse_store_url(&file_url).expect("parse file URL") {
-            PrimaryStoreConfig::Filesystem(cfg) => assert_eq!(cfg.path, dir.path()),
-            other => panic!("expected Filesystem, got {other:?}"),
-        }
-
-        match parse_store_url("memory://local?redundancy=multi-zone").expect("parse memory URL") {
-            PrimaryStoreConfig::Memory(cfg) => assert_eq!(cfg.redundancy, Redundancy::MultiZone),
-            other => panic!("expected Memory, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn delegates_cloud_store_urls_to_strata_cloud() {
-        match parse_store_url("s3://my-bucket?region=us-west-2").expect("parse s3 URL") {
-            PrimaryStoreConfig::Cloud(CloudStoreConfig::S3 { bucket, region, .. }) => {
-                assert_eq!(bucket, "my-bucket");
-                assert_eq!(region, "us-west-2");
-            }
-            other => panic!("expected Cloud S3, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_toml_with_substrate_log_and_network_sections() {
-        let raw = r#"
-[node]
-node_id = "node-1"
-zone = "zone-a"
-default_profile = "full"
-
-[substrate.primary]
-adapter = "filesystem"
-path = "/tmp/strata-store"
-
-[substrate.log]
-adapter = "local-file"
-path = "/tmp/strata-journal"
-
-[network]
-listen_addr = "127.0.0.1:7101"
-partition_id = "p0"
-namespace = "prod"
-keyspace = "orders"
-replicas = ["node-1", "node-2"]
-staged_a5_journal_reclaim = "enabled"
-
-[network.peers]
-node-2 = "127.0.0.1:7102"
-"#;
-        let cfg: ServerConfig = toml::from_str(raw).expect("parse toml");
-        assert_eq!(cfg.node.default_profile, TierProfile::Full);
-        let log = cfg.substrate.log.expect("log section present");
-        assert_eq!(log.adapter, LogAdapterKind::LocalFile);
-        assert_eq!(log.path, PathBuf::from("/tmp/strata-journal"));
-        assert_eq!(cfg.network.listen_addr, "127.0.0.1:7101");
-        assert_eq!(cfg.network.namespace, "prod");
-        assert_eq!(cfg.network.keyspace, "orders");
-        assert_eq!(
-            cfg.network.staged_a5_journal_reclaim,
-            JournalReclaim::Enabled
-        );
-        assert_eq!(
-            cfg.network.peers.get("node-2").map(String::as_str),
-            Some("127.0.0.1:7102")
-        );
     }
 }
