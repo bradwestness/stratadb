@@ -261,6 +261,14 @@ impl RunningNode {
         &self.ctx
     }
 
+    /// Starts the Connect / HTTP-JSON + SSE gateway and built-in web inspector bound to `listen_addr`.
+    pub async fn start_http_gateway(
+        &self,
+        listen_addr: &str,
+    ) -> Result<crate::http_gateway::HttpGatewayHandle> {
+        crate::http_gateway::HttpGatewayHandle::start(listen_addr, Arc::clone(&self.ctx)).await
+    }
+
     /// Returns the node's [`ServerEnv`] (e.g., to dynamically update peer addresses).
     #[must_use]
     pub fn env(&self) -> &Arc<ServerEnv> {

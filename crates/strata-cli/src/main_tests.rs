@@ -7,7 +7,9 @@ fn parse_check_args(tokens: &[&str]) -> Result<CheckSubstrateArgs, clap::Error> 
     let cli = Cli::try_parse_from(tokens)?;
     match cli.command {
         Command::CheckSubstrate(parsed) => Ok(parsed),
-        Command::Init(_) => panic!("expected CheckSubstrate"),
+        Command::Init(_) | Command::Local(_) | Command::Inspect(_) => {
+            panic!("expected CheckSubstrate")
+        }
     }
 }
 
