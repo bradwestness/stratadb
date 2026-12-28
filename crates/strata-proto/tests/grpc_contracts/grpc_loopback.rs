@@ -271,6 +271,41 @@ impl StrataAdmin for MockClientServices {
         Ok(Response::new(v1::DropConsumerResponse::default()))
     }
 
+    async fn drain_node(
+        &self,
+        _request: Request<v1::DrainNodeRequest>,
+    ) -> Result<Response<v1::DrainNodeResponse>, Status> {
+        Ok(Response::new(v1::DrainNodeResponse::default()))
+    }
+
+    async fn scrub(
+        &self,
+        _request: Request<v1::ScrubRequest>,
+    ) -> Result<Response<v1::ScrubResponse>, Status> {
+        Ok(Response::new(v1::ScrubResponse::default()))
+    }
+
+    async fn restore_to_point(
+        &self,
+        _request: Request<v1::RestoreToPointRequest>,
+    ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
+        Ok(Response::new(v1::RestoreToPointResponse::default()))
+    }
+
+    async fn restore_cluster(
+        &self,
+        _request: Request<v1::RestoreClusterRequest>,
+    ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
+        Ok(Response::new(v1::RestoreClusterResponse::default()))
+    }
+
+    async fn unsafe_recover(
+        &self,
+        _request: Request<v1::UnsafeRecoverRequest>,
+    ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
+        Ok(Response::new(v1::UnsafeRecoverResponse::default()))
+    }
+
     async fn health(
         &self,
         _request: Request<v1::HealthRequest>,

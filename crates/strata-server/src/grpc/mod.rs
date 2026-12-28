@@ -142,6 +142,7 @@ pub struct ServerContext {
     pub(crate) protected_install_unavailable: tokio::sync::Notify,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     ready: AtomicBool,
+    draining: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     force_cancel_tx: watch::Sender<bool>,
     rpc_guard_tx: StdMutex<Option<mpsc::Sender<()>>>,
@@ -195,6 +196,7 @@ impl ServerContext {
             protected_install_unavailable: tokio::sync::Notify::new(),
             pending_external_wall: StdMutex::new(None),
             ready: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             shutdown_tx,
             force_cancel_tx,
             rpc_guard_tx: StdMutex::new(Some(rpc_guard_tx)),
@@ -211,6 +213,17 @@ impl ServerContext {
     /// Updates node readiness status (published via `StrataAdmin::Health`).
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
+    }
+
+    /// Returns whether this node has been marked draining by an operator (`DrainNode`).
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Updates this node's draining status.
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
     }
 
     /// Updates this node's graduated backpressure thresholds (`I12`).

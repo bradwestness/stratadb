@@ -231,6 +231,81 @@ message DropConsumerResponse {
   bool dropped = 1;
 }
 
+// Request to mark a node as draining (or resume normal placement) with an audit record.
+message DrainNodeRequest {
+  string node_id = 1;
+  bool drain = 2;
+  string reason = 3;
+}
+
+// Result of DrainNode.
+message DrainNodeResponse {
+  string node_id = 1;
+  bool draining = 2;
+  string audit_record_path = 3;
+}
+
+// Request to verify head, manifest, and SST integrity for a partition.
+message ScrubRequest {
+  string partition_id = 1;
+  optional uint64 generation = 2;
+}
+
+// Integrity verification report from Scrub.
+message ScrubResponse {
+  string partition_id = 1;
+  uint64 ssts_checked = 2;
+  uint64 bytes_checked = 3;
+  repeated string issues = 4;
+  string audit_record_path = 5;
+}
+
+// Request to restore documents <= target_timestamp_us into a target partition.
+message RestoreToPointRequest {
+  string source_partition_id = 1;
+  string target_partition_id = 2;
+  uint64 target_timestamp_us = 3;
+  string reason = 4;
+}
+
+// Summary returned by RestoreToPoint.
+message RestoreToPointResponse {
+  uint64 restored_documents = 1;
+  uint64 skipped_after_target = 2;
+  string audit_record_path = 3;
+}
+
+// Request to cold-restore cluster artifacts from a secondary DR object store.
+message RestoreClusterRequest {
+  optional uint64 generation = 1;
+  bool dry_run = 2;
+  string reason = 3;
+}
+
+// Summary returned by RestoreCluster.
+message RestoreClusterResponse {
+  uint64 restored_heads = 1;
+  uint64 restored_schemas = 2;
+  uint64 copied_objects = 3;
+  string audit_record_path = 4;
+}
+
+// Break-glass operator request to forcibly bump a partition head epoch and transfer ownership.
+message UnsafeRecoverRequest {
+  string partition_id = 1;
+  string new_owner = 2;
+  string reason = 3;
+}
+
+// Summary returned by UnsafeRecover.
+message UnsafeRecoverResponse {
+  string partition_id = 1;
+  uint64 previous_epoch = 2;
+  uint64 new_epoch = 3;
+  string new_owner = 4;
+  string audit_record_path = 5;
+}
+
 // Lightweight node health check request.
 message HealthRequest {}
 
@@ -279,6 +354,21 @@ service StrataAdmin {
 
   // Immediately deletes a consumer group and its internal lease/dead-letter keyspaces.
   rpc DropConsumer(DropConsumerRequest) returns (DropConsumerResponse);
+
+  // Marks a node as draining (or clears draining) and writes an immutable audit record.
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+
+  // Verifies partition head, manifest, and SST integrity and writes an immutable audit record.
+  rpc Scrub(ScrubRequest) returns (ScrubResponse);
+
+  // Point-in-time restores live documents <= target_timestamp_us into a target partition.
+  rpc RestoreToPoint(RestoreToPointRequest) returns (RestoreToPointResponse);
+
+  // Cold-restores cluster heads, schemas, and artifacts from a secondary DR object store.
+  rpc RestoreCluster(RestoreClusterRequest) returns (RestoreClusterResponse);
+
+  // Break-glass operator recovery bumping a partition epoch with a mandatory audit reason.
+  rpc UnsafeRecover(UnsafeRecoverRequest) returns (UnsafeRecoverResponse);
 
   // Reports node liveness and readiness status.
   rpc Health(HealthRequest) returns (HealthResponse);
