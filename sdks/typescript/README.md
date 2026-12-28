@@ -1,4 +1,4 @@
-# `@bradwestness/stratadb-client`
+# `@stratadb/client`
 
 Zero-dependency TypeScript / JavaScript SDK for [StrataDB](https://stratadb.westness.cc) targeting Deno, Node.js, Bun, and edge runtimes via JSR.
 
@@ -13,7 +13,7 @@ Zero-dependency TypeScript / JavaScript SDK for [StrataDB](https://stratadb.west
 ## Quick Start
 
 ```ts
-import { StrataClient } from "@bradwestness/stratadb-client";
+import { StrataClient } from "@stratadb/client";
 
 const client = new StrataClient({
   baseUrl: "http://127.0.0.1:8080",

@@ -174,7 +174,7 @@ jobs:
         working-directory: sdks/typescript
         run: deno publish --dry-run
 
-      - name: Publish @bradwestness/stratadb-client to JSR
+      - name: Publish @stratadb/client to JSR
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         working-directory: sdks/typescript
         env:
@@ -182,9 +182,9 @@ jobs:
         run: |
           set -euo pipefail
           status="$(curl -s -o /dev/null -w "%{http_code}" \
-            "https://jsr.io/@bradwestness/stratadb-client/${VERSION}_meta.json")"
+            "https://jsr.io/@stratadb/client/${VERSION}_meta.json")"
           if [[ "$status" == "200" ]]; then
-            echo "==> Skipping @bradwestness/stratadb-client@${VERSION} (already published)"
+            echo "==> Skipping @stratadb/client@${VERSION} (already published)"
             exit 0
           fi
           deno publish

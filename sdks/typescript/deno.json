@@ -1,5 +1,5 @@
 {
-  "name": "@bradwestness/stratadb-client",
+  "name": "@stratadb/client",
   "version": "0.1.0",
   "license": "MIT",
   "nodeModulesDir": "none",
