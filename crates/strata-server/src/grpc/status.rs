@@ -17,8 +17,8 @@ use super::convert::version_to_proto;
 
 mod catalog;
 pub use catalog::{
-    handoff_status, map_catalog_error, map_split_error, moved_status, not_owner_status,
-    split_in_progress_status,
+    handoff_status, map_catalog_error, map_feed_error, map_split_error, moved_status,
+    not_owner_status, position_expired_status, split_in_progress_status,
 };
 
 /// Canonical error domain stamped in every `strata.v1.ErrorInfo`.
