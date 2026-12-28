@@ -177,6 +177,7 @@ async fn assert_matches_oracle(
                     page_token: page_token.clone(),
                     reverse,
                     include_metrics: true,
+                    filter_cel: None,
                 },
             )
             .await

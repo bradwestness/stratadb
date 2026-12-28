@@ -31,6 +31,7 @@ struct MockClientServices;
 
 #[tonic::async_trait]
 impl StrataData for MockClientServices {
+    type GetManyStream = Pin<Box<dyn Stream<Item = Result<v1::GetManyItem, Status>> + Send>>;
     type SnapshotStream = Pin<Box<dyn Stream<Item = Result<v1::SnapshotBatch, Status>> + Send>>;
 
     async fn get(
@@ -38,6 +39,13 @@ impl StrataData for MockClientServices {
         _request: Request<v1::GetRequest>,
     ) -> Result<Response<v1::GetResponse>, Status> {
         Ok(Response::new(v1::GetResponse::default()))
+    }
+
+    async fn get_many(
+        &self,
+        _request: Request<v1::GetManyRequest>,
+    ) -> Result<Response<Self::GetManyStream>, Status> {
+        Ok(Response::new(Box::pin(tokio_stream::iter(vec![]))))
     }
 
     async fn put(

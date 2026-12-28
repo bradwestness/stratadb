@@ -7,6 +7,7 @@
 pub mod archive;
 pub mod backpressure;
 pub mod catalog;
+pub mod cel;
 pub mod coord;
 pub mod doc;
 pub mod feed;

@@ -169,7 +169,7 @@ fn file_descriptor_set_contains_peer_and_client_services() {
     assert_eq!(
         services.get("strata.v1.StrataData"),
         Some(&owned(&[
-            "Get", "Put", "Patch", "Delete", "Batch", "Scan", "Explain", "Snapshot"
+            "Get", "GetMany", "Put", "Patch", "Delete", "Batch", "Scan", "Explain", "Snapshot"
         ]))
     );
     assert_eq!(

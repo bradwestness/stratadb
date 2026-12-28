@@ -431,7 +431,7 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
     assert_eq!(err.code(), Code::Unimplemented);
 
     let scan_req = v1::ScanRequest {
-        filter_cel: Some("doc.a == 1".to_owned()),
+        index_hint: Some("by_status".to_owned()),
         ..Default::default()
     };
     assert_eq!(
