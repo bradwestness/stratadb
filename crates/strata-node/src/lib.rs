@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cel;
 pub mod coord;
 pub mod doc;
+pub mod dr;
 pub mod feed;
 pub mod hlc;
 pub mod index;

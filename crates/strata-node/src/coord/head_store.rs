@@ -278,17 +278,19 @@ fn validate_pending_archive_watermark(
             })?;
         return current.require_archive_barrier(barrier);
     }
-    let required = if next.epoch > current.epoch {
-        current
-            .carry_archive_fence()?
-            .map_or(1, |fence| fence.next_seq)
-    } else {
-        current.pending_archive_next_seq()
-    };
-    if !next.activated && next.pending_archive_next_seq().max(1) < required {
-        return Err(CoordError::InvalidTransition(
-            "an unactivated successor must preserve the pending A5 archive watermark".into(),
-        ));
+    if next.tier_profile == TierProfile::Full {
+        let required = if next.epoch > current.epoch {
+            current
+                .carry_archive_fence()?
+                .map_or(1, |fence| fence.next_seq)
+        } else {
+            current.pending_archive_next_seq()
+        };
+        if !next.activated && next.pending_archive_next_seq().max(1) < required {
+            return Err(CoordError::InvalidTransition(
+                "an unactivated successor must preserve the pending A5 archive watermark".into(),
+            ));
+        }
     }
     Ok(())
 }

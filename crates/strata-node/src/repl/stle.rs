@@ -295,6 +295,7 @@ pub(super) fn journal_metadata(entry: &LogEntry) -> Result<(StleKind, u64), Repl
             Ok((StleKind::Barrier, 0))
         }
         LogRecord::Seal { .. } => Ok((StleKind::Seal, 0)),
+        LogRecord::ProfileSeal { .. } => Ok((StleKind::ProfileSeal, 0)),
         LogRecord::Data { payload } => {
             let record = DocLogRecord::decode(&payload)
                 .map_err(|err| ReplError::Codec(format!("invalid STLE journal document: {err}")))?;

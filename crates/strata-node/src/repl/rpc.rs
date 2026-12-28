@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition, ObjectPath, ReplicaMeta};
 
+use crate::TierProfile;
 use crate::coord::error::validate_segment_id;
 
 use super::codec::{base64_bytes, base64_encoded_len, serialize_json_bounded, wire_entries};
@@ -37,9 +38,10 @@ const WIRE_ENTRY_OVERHEAD_BYTES: usize = 128;
 
 mod record_codec;
 use record_codec::{
-    RECORD_TAG_BARRIER, RECORD_TAG_DATA, RECORD_TAG_SEAL, RECORD_TAG_SPLIT_CHILD_BARRIER,
-    decode_barrier, decode_seal, decode_split_child_barrier, encode_barrier, encode_data,
-    encode_seal, encode_split_child_barrier,
+    RECORD_TAG_BARRIER, RECORD_TAG_DATA, RECORD_TAG_PROFILE_SEAL, RECORD_TAG_SEAL,
+    RECORD_TAG_SPLIT_CHILD_BARRIER, decode_barrier, decode_profile_seal, decode_seal,
+    decode_split_child_barrier, encode_barrier, encode_data, encode_profile_seal, encode_seal,
+    encode_split_child_barrier,
 };
 
 /// Object-store path for a degraded RF-1 upload-before-acknowledge segment (`A5`).
@@ -87,6 +89,8 @@ pub enum LogRecord {
         parent_partition_id: String,
         parent_seal_position: LogPosition,
     },
+    /// Terminal seal record for an in-place tier-profile migration (`R1`, `specs/protocol.md` §6.4).
+    ProfileSeal { from: TierProfile, to: TierProfile },
 }
 
 impl LogRecord {
@@ -105,6 +109,7 @@ impl LogRecord {
                 parent_partition_id,
                 parent_seal_position,
             } => encode_split_child_barrier(*epoch, parent_partition_id, *parent_seal_position),
+            Self::ProfileSeal { from, to } => encode_profile_seal(*from, *to),
         }
     }
 
@@ -118,6 +123,7 @@ impl LogRecord {
             }),
             RECORD_TAG_SEAL => decode_seal(&bytes[1..]),
             RECORD_TAG_SPLIT_CHILD_BARRIER => decode_split_child_barrier(&bytes[1..]),
+            RECORD_TAG_PROFILE_SEAL => decode_profile_seal(&bytes[1..]),
             other => Err(ReplError::Codec(format!(
                 "unknown log record tag 0x{other:02x}"
             ))),

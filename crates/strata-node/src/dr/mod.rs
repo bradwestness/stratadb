@@ -1,0 +1,67 @@
+//! Disaster recovery (DR) cross-region/cross-cloud dual-upload mirroring (`specs/formats.md` §5.4)
+//! and in-place live tier-profile migrations (`R1`, `specs/protocol.md` §6.4).
+
+pub mod mirror;
+pub mod profile_switch;
+#[cfg(test)]
+mod tests;
+
+use strata_substrate::StoreError;
+use thiserror::Error;
+
+use crate::TierProfile;
+use crate::coord::CoordError;
+use crate::doc::{DocError, FoldError};
+use crate::ops::OpsError;
+use crate::repl::ReplError;
+use crate::sst::manifest::ManifestError;
+
+pub use mirror::{
+    DualUploadMirror, MAX_MIRROR_QUEUE, MirrorFlushReport, MirrorItem, MirrorStats,
+    should_mirror_path, versioned_head_mirror_path, versioned_schema_mirror_path,
+};
+pub use profile_switch::{
+    ProfileSwitchCrashPoint, ProfileSwitchPlan, ProfileSwitchResult, execute_profile_switch,
+    find_profile_seal, plan_profile_switch, roll_forward_profile_switch,
+    validate_profile_prerequisites,
+};
+
+/// Errors raised by DR mirroring and live tier-profile migrations.
+#[derive(Debug, Error)]
+pub enum DrError {
+    #[error(
+        "PROFILE_PREREQUISITES: cannot migrate to {target_profile:?} (RF={target_rf}): {reason}"
+    )]
+    ProfilePrerequisites {
+        target_profile: TierProfile,
+        target_rf: u8,
+        reason: String,
+    },
+    #[error("partition {partition_id:?} is already on profile {profile:?}")]
+    AlreadyOnProfile {
+        partition_id: String,
+        profile: TierProfile,
+    },
+    #[error("profile switch paused/aborted at crash point {0:?}")]
+    SimulatedCrash(ProfileSwitchCrashPoint),
+    #[error("mirror queue capacity ({MAX_MIRROR_QUEUE}) exceeded")]
+    MirrorQueueFull,
+    #[error("invalid DR object path: {0}")]
+    InvalidPath(String),
+    #[error("CAS conflict while updating head for partition {0:?}")]
+    HeadCasConflict(String),
+    #[error(transparent)]
+    Ops(#[from] OpsError),
+    #[error(transparent)]
+    Coord(#[from] CoordError),
+    #[error(transparent)]
+    Repl(#[from] ReplError),
+    #[error(transparent)]
+    Doc(#[from] DocError),
+    #[error(transparent)]
+    Fold(#[from] FoldError),
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}

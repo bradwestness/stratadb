@@ -51,9 +51,9 @@ pub fn decode_log_entry(
             split_key,
             child_partition_ids: vec![left_child_id, right_child_id],
         })),
-        LogRecord::Barrier { .. } | LogRecord::SplitChildBarrier { .. } => {
-            Ok(DecodedFeedEntry::Control)
-        }
+        LogRecord::Barrier { .. }
+        | LogRecord::SplitChildBarrier { .. }
+        | LogRecord::ProfileSeal { .. } => Ok(DecodedFeedEntry::Control),
     }
 }
 

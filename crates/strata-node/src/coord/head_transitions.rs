@@ -11,6 +11,7 @@ use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 
 mod activation;
 mod handoff;
+mod profile;
 mod restart;
 mod shared_a5;
 mod split;

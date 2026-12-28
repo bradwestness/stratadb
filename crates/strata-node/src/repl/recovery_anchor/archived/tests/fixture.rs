@@ -188,6 +188,7 @@ impl Fixture {
                     (StleKind::Barrier, Epoch(entry.epoch.0 - 1), 0)
                 }
                 LogRecord::Seal { .. } => (StleKind::Seal, entry.epoch, 0),
+                LogRecord::ProfileSeal { .. } => (StleKind::ProfileSeal, entry.epoch, 0),
                 LogRecord::Data { .. } => (StleKind::Write, entry.epoch, 42),
             };
             let frame = encode_stle(

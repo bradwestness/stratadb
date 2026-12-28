@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogPosition};
 
+use crate::TierProfile;
 use crate::coord::error::validate_segment_id;
 use crate::repl::error::ReplError;
 
@@ -12,6 +13,7 @@ pub(super) const RECORD_TAG_BARRIER: u8 = 0x01;
 pub(super) const RECORD_TAG_DATA: u8 = 0x02;
 pub(super) const RECORD_TAG_SEAL: u8 = 0x03;
 pub(super) const RECORD_TAG_SPLIT_CHILD_BARRIER: u8 = 0x04;
+pub(super) const RECORD_TAG_PROFILE_SEAL: u8 = 0x05;
 
 pub(super) fn encode_barrier(epoch: Epoch) -> Result<Bytes, ReplError> {
     if epoch.0 == 0 {
@@ -176,4 +178,53 @@ fn read_u16_str<'a>(buf: &'a [u8], field: &str) -> Result<(String, &'a [u8]), Re
         .map_err(|_| ReplError::Codec(format!("non-utf8 {field}")))?
         .to_owned();
     Ok((s, &buf[2 + len..]))
+}
+
+pub(super) fn encode_profile_seal(from: TierProfile, to: TierProfile) -> Result<Bytes, ReplError> {
+    if from == to {
+        return Err(ReplError::Codec(format!(
+            "profile seal requires distinct profiles, got {from:?}"
+        )));
+    }
+    Ok(Bytes::from(vec![
+        RECORD_TAG_PROFILE_SEAL,
+        encode_tier_profile(from),
+        encode_tier_profile(to),
+    ]))
+}
+
+pub(super) fn decode_profile_seal(body: &[u8]) -> Result<LogRecord, ReplError> {
+    if body.len() != 2 {
+        return Err(ReplError::Codec(format!(
+            "invalid profile seal record length {}",
+            body.len().saturating_add(1)
+        )));
+    }
+    let from = decode_tier_profile(body[0])?;
+    let to = decode_tier_profile(body[1])?;
+    if from == to {
+        return Err(ReplError::Codec(format!(
+            "profile seal requires distinct profiles, got {from:?}"
+        )));
+    }
+    Ok(LogRecord::ProfileSeal { from, to })
+}
+
+const fn encode_tier_profile(profile: TierProfile) -> u8 {
+    match profile {
+        TierProfile::Object => 1,
+        TierProfile::MemoryObject => 2,
+        TierProfile::Full => 3,
+    }
+}
+
+fn decode_tier_profile(byte: u8) -> Result<TierProfile, ReplError> {
+    match byte {
+        1 => Ok(TierProfile::Object),
+        2 => Ok(TierProfile::MemoryObject),
+        3 => Ok(TierProfile::Full),
+        other => Err(ReplError::Codec(format!(
+            "unknown profile seal tier byte 0x{other:02x}"
+        ))),
+    }
 }
