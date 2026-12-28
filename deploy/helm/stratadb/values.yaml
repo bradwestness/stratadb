@@ -1,0 +1,36 @@
+replicaCount: 3
+
+image:
+  repository: ghcr.io/bradwestness/stratadb
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  grpcPort: 7000
+  metricsPort: 9090
+
+store:
+  url: "s3://stratadb-prod?region=us-east-1"
+
+tierProfile: "full"
+
+security:
+  authMode: "disabled"
+  tlsEnabled: false
+
+persistence:
+  enabled: true
+  size: 50Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 4
+    memory: 8Gi
+
+topologySpread:
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone

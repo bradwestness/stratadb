@@ -1,0 +1,47 @@
+groups:
+  - name: stratadb-availability-and-durability
+    rules:
+      - alert: StrataPartitionDegraded
+        expr: strata_partition_degraded == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "StrataDB partition {{ $labels.partition_id }} running degraded (RF=1)"
+          description: "Partition has remained in degraded single-replica A5 mode for > 5 minutes."
+
+      - alert: StrataArchiveUploadLagHigh
+        expr: strata_archive_upload_lag_seconds > 30
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "StrataDB archive upload lag high on {{ $labels.node_id }}"
+          description: "Archive upload lag exceeded 30s; write backpressure (I12) may engage."
+
+      - alert: StrataFoldLagHigh
+        expr: strata_fold_lag_entries > 50000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "StrataDB SST fold backlog growing on {{ $labels.partition_id }}"
+          description: "Unfolded journal entries exceeded 50,000 for 5 minutes."
+
+      - alert: StrataDrMirrorBacklogHigh
+        expr: strata_dr_mirror_pending_items > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "StrataDB DR dual-upload mirror queue backlog on {{ $labels.node_id }}"
+          description: "Secondary DR object-store mirror queue has > 1,000 pending items."
+
+      - alert: StrataRbacDeniedSpike
+        expr: sum(rate(strata_auth_denied_total[5m])) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated StrataDB authentication or RBAC denial rate"
+          description: "More than 10 UNAUTHENTICATED/PERMISSION_DENIED responses per second over 5m."

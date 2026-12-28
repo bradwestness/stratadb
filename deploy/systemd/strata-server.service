@@ -1,0 +1,24 @@
+[Unit]
+Description=StrataDB Distributed Hierarchical Document Database Node
+Documentation=https://github.com/bradwestness/stratadb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strata
+Group=strata
+EnvironmentFile=-/etc/stratadb/strata-node.env
+ExecStart=/usr/local/bin/strata-node --config /etc/stratadb/strata-node.toml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/stratadb
+
+[Install]
+WantedBy=multi-user.target

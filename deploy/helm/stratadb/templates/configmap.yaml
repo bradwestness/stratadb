@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  strata-node.toml: |
+    [node]
+    default_profile = "{{ .Values.tierProfile }}"
+    multi_zone = true
+
+    [network]
+    listen_addr = "0.0.0.0:{{ .Values.service.grpcPort }}"
+
+    [network.security.auth]
+    mode = "{{ .Values.security.authMode }}"
