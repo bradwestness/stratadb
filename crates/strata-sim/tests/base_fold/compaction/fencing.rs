@@ -153,12 +153,18 @@ async fn checked_retirement_refuses_to_seal_with_a_missing_registry_root() {
 
 #[tokio::test]
 async fn a_retirement_scan_leaves_a_reservation_admitted_after_renewal_intact() {
-    renewed_reservation_survives_retirement(Pause::BeforeFencePointerRead).await;
+    Box::pin(renewed_reservation_survives_retirement(
+        Pause::BeforeFencePointerRead,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn a_retirement_scan_rechecks_renewal_after_a_pointer_conflict() {
-    renewed_reservation_survives_retirement(Pause::BeforeReservationDispatch).await;
+    Box::pin(renewed_reservation_survives_retirement(
+        Pause::BeforeReservationDispatch,
+    ))
+    .await;
 }
 
 async fn renewed_reservation_survives_retirement(pause: Pause) {

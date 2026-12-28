@@ -97,6 +97,18 @@ pub fn validate_keyspace_spec(spec: &v1::KeyspaceSpec) -> Result<(), ProtoError>
             ),
         });
     }
+    if spec.max_group_bytes == Some(0) {
+        return Err(ProtoError::InvalidField {
+            field: "max_group_bytes",
+            reason: "max_group_bytes must be >= 1 when set".to_owned(),
+        });
+    }
+    if spec.default_ttl_seconds == Some(0) {
+        return Err(ProtoError::InvalidField {
+            field: "default_ttl_seconds",
+            reason: "default_ttl_seconds must be >= 1 when set".to_owned(),
+        });
+    }
     validate_indexes(&spec.indexes)
 }
 

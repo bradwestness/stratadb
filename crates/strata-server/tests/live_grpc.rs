@@ -122,7 +122,7 @@ async fn single_node_dev_crud_patch_batch_idempotency_and_restart() {
     let routing = admin
         .get_routing(v1::GetRoutingRequest {
             keyspace: Some(ks_ref("default", "default")),
-            known_version: None,
+            ..v1::GetRoutingRequest::default()
         })
         .await
         .expect("get_routing")
@@ -135,6 +135,7 @@ async fn single_node_dev_crud_patch_batch_idempotency_and_restart() {
         .get_routing(v1::GetRoutingRequest {
             keyspace: Some(ks_ref("default", "default")),
             known_version: Some(routing.routing_version),
+            ..v1::GetRoutingRequest::default()
         })
         .await
         .expect("get_routing unchanged")
@@ -437,13 +438,12 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         .await
         .expect_err("scan");
     assert_eq!(err.code(), Code::Unimplemented);
-
     let err = admin
-        .list_keyspaces(v1::ListKeyspacesRequest {
-            namespace: "default".to_owned(),
+        .get_index_advice(v1::GetIndexAdviceRequest {
+            keyspace: Some(ks_ref("default", "default")),
         })
         .await
-        .expect_err("list_keyspaces");
+        .expect_err("get_index_advice");
     assert_eq!(err.code(), Code::Unimplemented);
 
     node.shutdown().await.expect("shutdown");

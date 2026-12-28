@@ -1,6 +1,4 @@
-//! Owner document store driving linearizable `Get`, `Put`, `Patch`, `Delete`, atomic
-//! transaction-group `Batch`, optimistic concurrency (`if_version`), and durable
-//! idempotency (`I1`–`I6`, `I13`, `I14`).
+//! Owner document store driving linearizable mutations and durable idempotency (`I1`–`I6`, `I13`, `I14`).
 
 use strata_substrate::{Clock, Env, LogPosition, LogReplayBase, MonoTime};
 
@@ -441,6 +439,7 @@ impl PartitionDocumentStore {
         record: DocLogRecord,
         admit: impl FnOnce(&PartitionOwner) -> bool,
     ) -> Result<CachedIdempotency, DocError> {
+        Box::pin(self.enforce_group_cap(env, &record)).await?;
         let encoded_len = record.encoded_len()?;
         if encoded_len > MAX_DOC_LOG_RECORD_BYTES {
             return Err(DocError::InvalidRequest(format!(

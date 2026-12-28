@@ -15,10 +15,13 @@ use tonic::{Code, Status};
 
 use super::convert::version_to_proto;
 
+mod catalog;
+pub use catalog::{map_catalog_error, moved_status, not_owner_status};
+
 /// Canonical error domain stamped in every `strata.v1.ErrorInfo`.
 pub const ERROR_DOMAIN: &str = "stratadb.io";
 
-fn status_with_detail(
+pub(super) fn status_with_detail(
     code: Code,
     message: impl Into<String>,
     reason: &str,
@@ -235,6 +238,16 @@ pub fn map_doc_error(err: &DocError) -> Status {
         | DocError::CrossGroupBatch { .. } => {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
         }
+        DocError::GroupSizeLimitExceeded { limit, actual, .. } => status_with_detail(
+            Code::InvalidArgument,
+            err.to_string(),
+            "LIMIT_EXCEEDED",
+            Some(v1::error_detail::Detail::LimitExceeded(v1::LimitExceeded {
+                limit: "max_group_bytes".to_owned(),
+                max: *limit,
+                actual: *actual,
+            })),
+        ),
         DocError::IdempotencyLookupUnavailable
         | DocError::ReplicaOverlayFull { .. }
         | DocError::ReplicaSuffixUnavailable => Status::unavailable(err.to_string()),
@@ -323,7 +336,7 @@ fn map_patch_error(err: &PatchError) -> Status {
     }
 }
 
-fn map_store_error(err: &StoreError) -> Status {
+pub(super) fn map_store_error(err: &StoreError) -> Status {
     match err {
         StoreError::NotFound(_) => {
             status_with_detail(Code::NotFound, err.to_string(), "KEYSPACE_NOT_FOUND", None)
@@ -349,143 +362,5 @@ fn map_store_error(err: &StoreError) -> Status {
 
 #[cfg(test)]
 mod retry_tests;
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use strata_node::doc::DocumentVersion;
-    use strata_substrate::{Epoch, LogPosition, ObjectPath};
-
-    pub(super) fn assert_status(status: &Status, code: Code, reason: &str) -> v1::ErrorDetail {
-        assert_eq!(status.code(), code);
-        let detail = strata_proto::decode_error_detail(status.details()).expect("decode detail");
-        let info = detail.info.as_ref().expect("ErrorInfo");
-        assert_eq!(info.domain, ERROR_DOMAIN);
-        assert_eq!(info.reason, reason);
-        detail
-    }
-
-    #[test]
-    fn maps_limit_exceeded_to_invalid_argument() {
-        let proto_status = map_proto_error(&ProtoError::PayloadTooLarge {
-            field: "json",
-            size: 2048,
-            limit: 1024,
-        });
-        let detail = assert_status(&proto_status, Code::InvalidArgument, "LIMIT_EXCEEDED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::LimitExceeded(lim))
-                if lim.limit == "json" && lim.max == 1024 && lim.actual == 2048
-        ));
-
-        let patch_status = map_doc_error(&DocError::Patch(PatchError::DocumentTooLarge {
-            size: 5000,
-            limit: 4096,
-        }));
-        let detail = assert_status(&patch_status, Code::InvalidArgument, "LIMIT_EXCEEDED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::LimitExceeded(lim))
-                if lim.limit == "DOCUMENT_SIZE" && lim.max == 4096 && lim.actual == 5000
-        ));
-    }
-
-    #[test]
-    fn maps_coord_codec_to_internal_and_storm_guard_retry_hint() {
-        let codec_status = map_coord_error(&CoordError::Codec("corrupt head json".to_owned()));
-        let _ = assert_status(&codec_status, Code::Internal, "INTERNAL");
-
-        let storm_status = map_coord_error(&CoordError::StormGuardOpen {
-            consecutive_failures: 4,
-            cooldown_remaining_ms: 12_500,
-        });
-        let detail = assert_status(&storm_status, Code::Unavailable, "NO_QUORUM");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::NoQuorum as i32 && u.retry_after_ms == 12_500
-        ));
-
-        let fenced_coord = map_coord_error(&CoordError::OwnerStillLive {
-            owner: "n1".to_owned(),
-        });
-        let detail = assert_status(&fenced_coord, Code::Unavailable, "FENCED");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::Unavailable(u))
-                if u.reason == v1::UnavailableReason::Fenced as i32
-        ));
-    }
-
-    #[test]
-    fn maps_version_mismatch_to_aborted_version_conflict() {
-        let actual = DocumentVersion {
-            epoch: Epoch(1),
-            position: LogPosition(7),
-        };
-        let exists_status = map_doc_error(&DocError::VersionMismatch {
-            expected: None,
-            actual: Some(actual),
-        });
-        let detail = assert_status(&exists_status, Code::Aborted, "VERSION_CONFLICT");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::VersionConflict(vc))
-                if vc.exists && vc.expected.is_none() && vc.actual.is_some()
-        ));
-
-        let expected = DocumentVersion {
-            epoch: Epoch(1),
-            position: LogPosition(5),
-        };
-        let stale_status = map_doc_error(&DocError::VersionMismatch {
-            expected: Some(expected),
-            actual: Some(actual),
-        });
-        let detail = assert_status(&stale_status, Code::Aborted, "VERSION_CONFLICT");
-        assert!(matches!(
-            detail.detail,
-            Some(v1::error_detail::Detail::VersionConflict(vc))
-                if vc.exists && vc.expected.is_some() && vc.actual.is_some()
-        ));
-    }
-
-    #[test]
-    fn maps_store_invalid_and_corruption_to_internal() {
-        let coord_store_invalid = map_coord_error(&CoordError::Store(StoreError::Invalid(
-            "malformed backend version token".to_owned(),
-        )));
-        let _ = assert_status(&coord_store_invalid, Code::Internal, "INTERNAL");
-
-        let repl_store_invalid = map_repl_error(&ReplError::Store(StoreError::Invalid(
-            "operation not supported".to_owned(),
-        )));
-        let _ = assert_status(&repl_store_invalid, Code::Internal, "INTERNAL");
-
-        let corrupt_object = map_coord_error(&CoordError::Store(StoreError::Corrupt {
-            path: ObjectPath::parse("partitions/p0/head").unwrap(),
-            reason: "truncated header".into(),
-        }));
-        let _ = assert_status(&corrupt_object, Code::Internal, "INTERNAL");
-
-        let corrupt_head_json = br#"{
-            "partition_id": "p0",
-            "epoch": 1,
-            "revision": 1,
-            "write_nonce": 1,
-            "owner": "n/1",
-            "replicas": ["n/1"],
-            "learners": [],
-            "degraded": true,
-            "activated": false,
-            "owner_history": {
-                "1": { "partition_epoch": 1, "node_id": "n/1", "node_epoch": 0 }
-            }
-        }"#;
-        let decode_err = strata_node::coord::PartitionHead::from_json_bytes(corrupt_head_json)
-            .expect_err("corrupt identifier in head JSON must fail decode");
-        let corrupt_status = map_coord_error(&decode_err);
-        let _ = assert_status(&corrupt_status, Code::Internal, "INTERNAL");
-    }
-}
+mod tests;

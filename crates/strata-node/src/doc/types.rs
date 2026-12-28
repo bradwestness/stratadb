@@ -78,6 +78,8 @@ pub struct DocStoreConfig {
     pub reconfig_policy: Option<ReconfigPolicy>,
     /// Optional keyspace default TTL in whole seconds (`None` = never expire by default).
     pub default_ttl_s: Option<u32>,
+    /// Optional per-transaction-group byte cap enforced when `group_depth` is `Some(d >= 1)`.
+    pub max_group_bytes: Option<u64>,
 }
 
 impl Default for DocStoreConfig {
@@ -88,6 +90,7 @@ impl Default for DocStoreConfig {
             max_idempotency_bytes: DEFAULT_MAX_IDEMPOTENCY_BYTES,
             reconfig_policy: None,
             default_ttl_s: None,
+            max_group_bytes: None,
         }
     }
 }
