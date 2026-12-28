@@ -18,6 +18,7 @@ use super::{
 mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
+mod ops_admin;
 mod schema_ops;
 mod split_ops;
 use advice_ops::get_index_advice_op;
@@ -26,6 +27,9 @@ use catalog_ops::{
     single_head_route,
 };
 use consumer_ops::{drop_consumer_op, ensure_consumer_op, list_consumers_op};
+use ops_admin::{
+    drain_node_op, restore_cluster_op, restore_to_point_op, scrub_op, unsafe_recover_op,
+};
 use schema_ops::{apply_schema_op, drop_keyspace_op, undrop_keyspace_op};
 use split_ops::split_partition_op;
 
@@ -222,6 +226,57 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = drop_consumer_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn drain_node(
+        &self,
+        request: Request<v1::DrainNodeRequest>,
+    ) -> Result<Response<v1::DrainNodeResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = drain_node_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn scrub(
+        &self,
+        request: Request<v1::ScrubRequest>,
+    ) -> Result<Response<v1::ScrubResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = scrub_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn restore_to_point(
+        &self,
+        request: Request<v1::RestoreToPointRequest>,
+    ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp =
+            restore_to_point_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn restore_cluster(
+        &self,
+        request: Request<v1::RestoreClusterRequest>,
+    ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = restore_cluster_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn unsafe_recover(
+        &self,
+        request: Request<v1::UnsafeRecoverRequest>,
+    ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = unsafe_recover_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
