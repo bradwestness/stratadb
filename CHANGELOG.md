@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Cloud-neutral OIDC/JWT authentication (`strata-node::security::jwt`), namespace-scoped RBAC with `Strata.Cluster.Admin` and anti-self-lockout (`strata-node::security::rbac`), KMS-agnostic envelope encryption (`KeyManagementService`, `LocalStaticKms`, `EnvelopeCipher`), mTLS/OIDC `ServerConfig` security sections (`strata-server::config::security`), and structured `UNAUTHENTICATED` / `PERMISSION_DENIED` (`namespace` + `required_level`) gRPC statuses.
 - Operator admin RPCs (`DrainNode`, `Scrub`, `RestoreToPoint`, `RestoreCluster`, `UnsafeRecover`), rolling-upgrade pause gate (`gen-{g}/cluster/upgrade_gate.json`), and immutable `gen-{g}/audit/{YYYYMMDD}/{record_id}.json` audit log (`strata-node::ops::{audit, admin}`, `proto/strata/v1/admin.proto`, `strata-server::grpc::admin_service::ops_admin`).
 - Cross-region/cross-cloud DR dual-upload mirroring (`strata-node::dr::mirror`, `specs/formats.md` §5.4) for immutable artifacts and versioned `head/v-*` / `schema/v-*` snapshots, plus in-place live tier-profile migrations (`LogRecord::ProfileSeal`, `PartitionHead::next_switch_profile`, `strata-node::dr::profile_switch`, `R1`) with `PROFILE_PREREQUISITES` enforcement and crash-safe roll-forward.
 - Decentralized zero-seed peer discovery, RF-1/RF-2/RF-3 placement, relaxed same-zone regrow, draining-aware load rebalancing, and auto-split triggers (`strata-node::ops::{discovery, placement}` and `NodeCapabilities::draining` / `LivenessRenewer::set_draining`).

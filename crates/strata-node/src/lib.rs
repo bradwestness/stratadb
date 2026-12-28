@@ -19,6 +19,7 @@ mod object_io;
 pub mod oblog;
 pub mod ops;
 pub mod repl;
+pub mod security;
 pub mod split;
 pub mod sst;
 

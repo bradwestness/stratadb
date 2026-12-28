@@ -16,10 +16,12 @@ use tonic::{Code, Status};
 use super::convert::version_to_proto;
 
 mod catalog;
+mod security;
 pub use catalog::{
     handoff_status, map_catalog_error, map_feed_error, map_split_error, moved_status,
     not_owner_status, position_expired_status, split_in_progress_status,
 };
+pub use security::{map_security_error, permission_denied_status, unauthenticated_status};
 
 /// Canonical error domain stamped in every `strata.v1.ErrorInfo`.
 pub const ERROR_DOMAIN: &str = "stratadb.io";
