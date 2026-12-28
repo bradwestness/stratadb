@@ -4,5 +4,20 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>StrataDb.Client</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Brad Westness</Authors>
+    <Description>Zero-dependency .NET client SDK for StrataDB (Connect/HTTP-JSON client, canonical order-preserving key codec with RFC 9562 big-endian Guid, AES-256-GCM field encryptor, and change-feed processor).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://stratadb.westness.cc</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/bradwestness/stratadb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>stratadb;database;document-store;client;sdk;change-feed</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>
