@@ -4,13 +4,13 @@ use strata_substrate::{ObjectPath, ObjectStore, StoreError};
 
 use super::{ArchiveError, ArchiveReadError, MAX_SEGMENT_BYTES, Segment, SegmentFence};
 
-pub(super) enum PhysicalSlot {
+pub(crate) enum PhysicalSlot {
     Missing,
     Segment(Segment),
     Fence(SegmentFence),
 }
 
-pub(super) async fn read_slot(
+pub(crate) async fn read_slot(
     store: &impl ObjectStore,
     path: &ObjectPath,
     node_epoch: u64,

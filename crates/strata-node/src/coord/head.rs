@@ -215,6 +215,66 @@ impl PartitionHead {
         Ok(head)
     }
 
+    /// Constructs an initial Epoch-1 head record for a stateless `object` or `memory-object`
+    /// partition before barrier activation (`specs/protocol.md` §6).
+    pub fn initial_stateless(
+        partition_id: impl Into<String>,
+        owner: impl Into<String>,
+        owner_node_epoch: NonZeroU64,
+        tier_profile: TierProfile,
+        retention_class: RetentionClass,
+        followers: Vec<String>,
+        write_nonce: u64,
+    ) -> Result<Self, CoordError> {
+        if !matches!(
+            tier_profile,
+            TierProfile::Object | TierProfile::MemoryObject
+        ) {
+            return Err(CoordError::InvalidTransition(format!(
+                "initial_stateless requires object or memory-object profile, got {tier_profile:?}"
+            )));
+        }
+        let partition_id = partition_id.into();
+        let owner = owner.into();
+        let mut entry = OwnerHistoryEntry::new(Epoch(1), owner.clone());
+        entry.node_epoch = owner_node_epoch.get();
+        let mut owner_history = BTreeMap::new();
+        owner_history.insert(1, entry);
+        let head = Self {
+            partition_id,
+            generation: initial_generation(),
+            epoch: Epoch(1),
+            revision: 1,
+            write_nonce,
+            owner: owner.clone(),
+            owner_node_epoch: owner_node_epoch.get(),
+            replicas: BTreeSet::from([owner]),
+            learners: BTreeSet::new(),
+            target_rf: 1,
+            degraded: false,
+            activated: false,
+            sealed_recovery_required: false,
+            sealed_recovery_anchor: None,
+            archived_journal_cut: None,
+            tier_profile,
+            retention_class,
+            state: PartitionState::Active,
+            standby: BTreeSet::new(),
+            fresh_members: Vec::new(),
+            followers,
+            range: None,
+            owner_history,
+            history_checkpoint: None,
+            staged_a5_checkpoint_epoch: None,
+            shared_a5_since_epoch: None,
+            archive_fence: None,
+            prev_quorum: None,
+            updated_at_ms: 0,
+        };
+        head.validate()?;
+        Ok(head)
+    }
+
     /// Validates all structural and protocol invariants of this head record.
     pub fn validate(&self) -> Result<(), CoordError> {
         validate_segment_id(&self.partition_id)?;

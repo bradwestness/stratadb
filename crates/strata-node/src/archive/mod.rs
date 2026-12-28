@@ -19,6 +19,7 @@ mod replay_discovery;
 mod run;
 mod segment;
 mod slot;
+pub(crate) use slot::{PhysicalSlot, read_slot};
 mod stream_fence;
 mod takeover_preparation;
 mod upload;
@@ -34,7 +35,7 @@ pub(crate) use checkpoint_recovery::{
 };
 pub use checkpoint_retention::CheckpointRetentionPolicy;
 pub use fence::SegmentFence;
-pub(crate) use fence_slot::StreamFenceIntent;
+pub(crate) use fence_slot::{StreamFenceIntent, create_or_resolve};
 pub use fenced_replay::{FencedReplay, FencedReplayError, FencedReplayStep, TakeoverSnapshot};
 pub(crate) use incarnations::previous_activation;
 pub use incarnations::{ArchiveIncarnation, prior_archive_incarnations};
@@ -102,7 +103,7 @@ pub fn segment_path(
     segment_path_in(None, generation, class, node_id, node_epoch, sequence)
 }
 
-fn segment_path_in(
+pub(crate) fn segment_path_in(
     partition: Option<&ArchivePartition>,
     generation: u64,
     class: RetentionClass,
