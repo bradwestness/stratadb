@@ -37,6 +37,8 @@ pub enum InvariantId {
     I5,
     /// Idempotency: retried mutations with the same idempotency key commit at most once.
     I6,
+    /// Metadata-only split atomicity: zero lost, duplicated, or misrouted keys across all crash points.
+    I7,
     /// Base-store fidelity: memtable + SST manifest reads match replaying the log from position 1.
     I9,
     /// Compaction & GC safety: never drops live keys, snapshots, or pinned split lineage.
@@ -55,6 +57,8 @@ pub enum InvariantId {
     O1,
     /// Warm follower consistency: `memory-object` followers apply strictly committed frames in order.
     O2,
+    /// Scan & skip-scan equivalence: routed scans match full-scan oracle across single and split partitions.
+    S1,
     /// TTL & expiry oracle: immediate read hiding, `IfNotExists` over expired docs, and `EXPIRED` tombstones.
     T1,
 }

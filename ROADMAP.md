@@ -2,16 +2,7 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Phase 3: Keyspaces, Routing, Scans & Metadata-Only Splits
-
-- **Phase 3 — Keyspaces, routing, scans & metadata-only splits** ([specs/protocol.md](specs/protocol.md#7-partition-splits-metadata-only-zero-data-copy), [specs/proto.md](specs/proto.md#3-stratadata-service))
-  - Implement keyspace ID claims, schema records, versioned routing tables (`GetRouting` with `min_version` / `version`), `Moved`/`NotOwner` redirects, and per-group size caps.
-  - Implement single-partition `Scan`, `Explain`, and wildcard skip-scan seek loops with automatic high-cardinality fallback over memtables + SSTs (`S1`).
-  - Implement metadata-only `Split` (`pre-flush → pause → Seal → zero-copy child manifests & heads → routing v+1`) with crash-safe roll-forward (`I7`), inherited-SST compaction prioritization, and graceful partition handoff.
-
----
-
-## Next — Phase 4: Pull Change Feed & Consumer Groups
+## Now — Phase 4: Pull Change Feed & Consumer Groups
 
 - **Phase 4 — Pull-model change feed, `Snapshot` handoff & consumer groups** ([specs/proto.md](specs/proto.md#4-stratafeed-service), [specs/client-behavior.md](specs/client-behavior.md#5-change-feed-cursors-lineage--snapshot-handoff))
   - Implement `StrataFeed.Subscribe` from live logs and archived segments (`1 s` heartbeats, `PositionExpired`, delete before-images, `LineageEvent` transitions `I8`).
@@ -20,13 +11,18 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ---
 
-## Later — Phases 5–7: Secondary Indexes, Multi-Cloud Operations & SDKs
+## Next — Phase 5: Secondary Indexes, CEL Pushdown, Metrics & Schema-as-Code
+
 - **Phase 5 — Secondary indexes, CEL pushdown, metrics & schema-as-code** ([specs/proto.md](specs/proto.md#5-strataadmin-service))
   - Implement `GetMany` streaming RPC, CEL filter pushdown (`doc`, `key`, `filter_errors`, `S2`), and query planner.
   - Implement synchronous local indexes inside transaction groups and asynchronous global indexes (`building` → backfill → `active`, `sourceVersion` verification, dead markers, `I11`/`X1`).
   - Implement opt-in `QueryMetrics`, client-side recommendations, and cluster-wide `GetIndexAdvice`.
   - Implement declarative `ApplySchema` (`dry_run` plan/apply, soft `DropKeyspace`/`UndropKeyspace` with grace period).
   - Explore live queries (`Watch` with `ENTERED`/`UPDATED`/`LEFT`), time-travel `as_of` / `History` reads, and aggregate pushdown.
+
+---
+
+## Later — Phases 6–7: Multi-Cloud Operations, Security & SDKs
 - **Phase 6 — Decentralized operations, HA/DR seams, security, TLA+ & packaging** ([docs/operations.md](docs/operations.md), [specs/simulation.md](specs/simulation.md#5-tiered-ci-simulation-profiles))
   - Implement zero-seed peer discovery via liveness `advertise_addr`, decentralized placement/rebalancing, relaxed same-zone regrow, auto-splits, and optional RF 3 three-zone mode.
   - Implement opt-in cross-region / cross-cloud dual-upload DR mirroring over the `primary` + `secondary` `ObjectStore` seam ([specs/formats.md](specs/formats.md#54-secondary-store-dual-upload-mirroring-opt-in-seam)) and in-place live tier-profile migrations (`ProfileSeal`, `object` ↔ `memory-object` ↔ `full`, `R1`).
