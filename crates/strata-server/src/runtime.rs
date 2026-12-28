@@ -27,6 +27,7 @@ use crate::protected_takeover::TakeoverPolicy;
 
 mod base_adoption;
 mod compaction_runtime;
+mod expiry_runtime;
 mod fold_runtime;
 mod gc_runtime;
 mod journal_reclaim;

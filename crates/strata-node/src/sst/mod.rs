@@ -29,7 +29,7 @@ pub use gc::{
 pub use objects::{PreparedTable, SstStore, SstStoreError};
 pub use reader::SstReader;
 pub use record::SstRecord;
-pub use snapshot::BaseSnapshot;
+pub use snapshot::{BaseSnapshot, SstExpiryScanStats};
 
 use thiserror::Error;
 

@@ -435,7 +435,7 @@ impl PartitionDocumentStore {
         Ok(())
     }
 
-    async fn commit_and_apply_record<E: Env>(
+    pub(super) async fn commit_and_apply_record<E: Env>(
         &mut self,
         env: &E,
         record: DocLogRecord,
@@ -493,7 +493,7 @@ impl PartitionDocumentStore {
         Ok(CachedIdempotency::from_record(version, &record))
     }
 
-    fn next_hlc_micros<E: Env>(&mut self, env: &E) -> i64 {
+    pub(super) fn next_hlc_micros<E: Env>(&mut self, env: &E) -> i64 {
         let clock = env.clock();
         i64::try_from(self.hlc.tick(clock.wall().0, clock.now())).unwrap_or(i64::MAX)
     }

@@ -394,19 +394,21 @@ async fn run_maintenance_workers(
     archive: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     let publication = tokio::sync::Mutex::new(());
-    let (archive, fold, compaction, reclaim, gc) = tokio::join!(
+    let (archive, fold, compaction, reclaim, gc, expiry) = tokio::join!(
         biased;
         archive,
         super::fold_runtime::run(ctx, &publication),
         super::compaction_runtime::run(ctx, &publication),
         super::journal_reclaim::run(ctx, takeover),
         super::gc_runtime::run(ctx),
+        super::expiry_runtime::run(ctx),
     );
     archive?;
     fold?;
     compaction?;
     reclaim?;
-    gc
+    gc?;
+    expiry
 }
 
 pub(super) async fn retry_staged_startup<F: Future<Output = Result<HeadRecord, CoordError>>>(

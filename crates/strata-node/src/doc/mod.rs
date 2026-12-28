@@ -7,7 +7,9 @@ mod archive_journal;
 mod archive_prefix;
 mod archive_queue;
 mod base_recovery;
+mod delete_range;
 pub mod error;
+mod expiry_sweeper;
 mod fold;
 mod idempotency;
 mod json_lexer;
@@ -33,7 +35,11 @@ pub use archive_queue::{
     StagedJournalUpload,
 };
 pub(crate) use archive_queue::{ResumeRequest, ResumedCoverage};
+pub use delete_range::{DEFAULT_DELETE_RANGE_MAX_DELETES, DeleteRangeRequest, DeleteRangeResult};
 pub use error::{DocError, PatchError};
+pub use expiry_sweeper::{
+    DEFAULT_MAX_EXPIRED_DELETES_PER_SWEEP, ExpirySweepConfig, ExpirySweepReport,
+};
 pub use fold::{
     CommittedFold, DocumentCompaction, FoldAdoption, FoldError, FoldMeasurement,
     PreparedDocumentCompaction, PublishedFold,
