@@ -171,11 +171,11 @@ async fn shared_a5_regrown_replica_restarts_with_an_earlier_reclaimed_cut() {
         .network
         .peers
         .insert(OWNER.into(), format!("http://{passive_addr}"));
+    let peer = RunningNode::start(peer_config).await.unwrap();
+    wait_for_owner(&peer).await;
     let passive = RunningNode::start_with_listener(shared_config(path), passive_listener)
         .await
         .unwrap();
-    let peer = RunningNode::start(peer_config).await.unwrap();
-    wait_for_owner(&peer).await;
     regrow_shared_owner(&peer, OWNER).await;
     let quorum = load_head(&store, PARTITION).await.unwrap();
     assert!(quorum.0.activated && !quorum.0.degraded);
