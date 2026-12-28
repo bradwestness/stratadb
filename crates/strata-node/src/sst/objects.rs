@@ -141,6 +141,7 @@ impl<'a, E: Env> SstStore<'a, E> {
 
     /// Opens a bounded object read and verifies it against the manifest's reference.
     pub async fn open(&self, reference: &SstRef) -> Result<SstReader, SstStoreError> {
+        reference.validate_local(&self.scope)?;
         self.reader().open(reference).await
     }
 

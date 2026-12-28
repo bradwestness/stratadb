@@ -60,7 +60,7 @@ impl SstRef {
             || inherited_partitions.contains(&self.source_partition_id);
         if !allowed {
             return Err(ManifestError::Invalid(
-                "SST reference source is outside the manifest partition and lineage",
+                "SST reference source is outside the manifest partition",
             ));
         }
         self.validate_structure(scope)
