@@ -39,8 +39,8 @@ const CURRENT_FIELDS: &[&str] = &[
     "write_nonce",
 ];
 
-pub(super) struct ObservedCurrent {
-    pub(super) value: CurrentManifest,
+pub(in crate::sst) struct ObservedCurrent {
+    pub(in crate::sst) value: CurrentManifest,
     pub(super) token: VersionToken,
     bytes: Bytes,
 }
@@ -84,7 +84,7 @@ pub(in crate::sst) async fn load_snapshot(
     }))
 }
 
-pub(super) async fn read_scoped_current(
+pub(in crate::sst) async fn read_scoped_current(
     store: &impl ObjectStore,
     scope: &ManifestScope,
     path: &ObjectPath,

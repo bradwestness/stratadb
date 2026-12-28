@@ -48,36 +48,38 @@ async fn active_owner_compacts_and_adopts_without_losing_overlay_or_pinned_reads
         updated.resolve().await.unwrap().unwrap().json,
         r#"{"value":2}"#
     );
-    assert_overlapping_fold_is_left_visible(ctx, &owner, &metadata).await;
+    assert_overlapping_fold_is_compacted_and_adopted(ctx, &owner, &metadata, &key).await;
     node.shutdown().await.unwrap();
 }
 
-async fn assert_overlapping_fold_is_left_visible(
+async fn assert_overlapping_fold_is_compacted_and_adopted(
     ctx: &ServerContext,
     owner: &OwnerStore,
     metadata: &ManifestStore<'_, ServerEnv>,
+    key: &Bytes,
 ) {
+    let pinned = owner.lock().await.capture_eventual(key).unwrap();
     let capture = owner.lock().await.capture_fold().unwrap();
     let folded = capture
         .publish_for_adoption(ctx.env.as_ref())
         .await
         .unwrap()
         .unwrap();
-    let current = metadata.load_current().await.unwrap().unwrap();
-    assert_eq!(current.manifest_version, folded.version());
+    let compacted = wait_for_replacement(metadata, owner, folded.version()).await;
     assert_eq!(
-        visible_manifest(metadata)
-            .await
-            .levels
-            .iter()
-            .map(Vec::len)
-            .collect::<Vec<_>>(),
-        [1, 1]
+        compacted.levels.iter().map(Vec::len).collect::<Vec<_>>(),
+        [0, 1]
     );
-    let mut worker = Worker::default();
-    let publication = Mutex::new(());
-    worker.tick(ctx, &publication).await.unwrap();
-    assert_eq!(metadata.load_current().await.unwrap().unwrap(), current);
+    let current = owner.lock().await.capture_eventual(key).unwrap();
+    assert_eq!(
+        current.resolve().await.unwrap().unwrap().json,
+        r#"{"value":2}"#
+    );
+    // Pinned reads on superseded tables stay valid while GC grace protects them.
+    assert_eq!(
+        pinned.resolve().await.unwrap().unwrap().json,
+        r#"{"value":2}"#
+    );
 }
 
 #[tokio::test(start_paused = true)]

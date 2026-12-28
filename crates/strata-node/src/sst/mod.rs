@@ -7,6 +7,7 @@ mod cache;
 mod compaction;
 mod file_id;
 mod footer;
+pub mod gc;
 mod index;
 pub mod manifest;
 mod objects;
@@ -21,6 +22,10 @@ mod tests;
 pub use builder::SstBuilder;
 pub(crate) use cache::FillAdmission;
 pub use compaction::PreparedCompaction;
+pub use gc::{
+    DEFAULT_GC_GRACE, DEFAULT_GC_MAX_DELETES_PER_SWEEP, GarbageCollector, GcConfig, GcError,
+    GcPinnedRoots, GcSweepReport,
+};
 pub use objects::{PreparedTable, SstStore, SstStoreError};
 pub use reader::SstReader;
 pub use record::SstRecord;
