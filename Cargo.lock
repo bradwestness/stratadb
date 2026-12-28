@@ -2057,6 +2057,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "strata-host",
+ "strata-keys",
+ "strata-node",
+ "strata-proto",
+ "strata-server",
+ "strata-substrate",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "strata-cloud"
 version = "0.1.0"
 dependencies = [
