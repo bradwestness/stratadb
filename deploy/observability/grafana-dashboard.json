@@ -1,0 +1,56 @@
+{
+  "title": "StrataDB Cluster Overview",
+  "uid": "stratadb-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Write Latency (p50 / p99)",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(strata_write_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.99, sum(rate(strata_write_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Archive Upload Lag & Fold Backlog",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "max(strata_archive_upload_lag_seconds)", "legendFormat": "max upload lag (s)" },
+        { "expr": "max(strata_fold_lag_entries)", "legendFormat": "max fold lag (entries)" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Degraded Partitions (RF=1 A5)",
+      "gridPos": { "x": 0, "y": 8, "w": 8, "h": 6 },
+      "targets": [
+        { "expr": "sum(strata_partition_degraded)" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "DR Mirror Pending Queue",
+      "gridPos": { "x": 8, "y": 8, "w": 8, "h": 6 },
+      "targets": [
+        { "expr": "sum(strata_dr_mirror_pending_items)" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Auth & RBAC Denials / sec",
+      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 6 },
+      "targets": [
+        { "expr": "sum(rate(strata_auth_denied_total[5m])) by (reason)", "legendFormat": "{{reason}}" }
+      ]
+    }
+  ]
+}

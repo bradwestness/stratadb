@@ -1,0 +1,31 @@
+name: Nightly Simulation
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seed_count:
+        description: "Number of deterministic seeds per simulation suite"
+        required: false
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-sim:
+    name: Deterministic Simulation Nightly Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      STRATA_SIM_SEEDS: ${{ inputs.seed_count || '20' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run deterministic strata-sim suite (release)
+        run: cargo test --release -p strata-sim -- --nocapture
+      - name: Run benchmark regression budgets
+        run: cargo test --release -p strata-node --test bench_budgets

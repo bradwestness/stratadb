@@ -1,0 +1,73 @@
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: stratadb
+      MINIO_ROOT_PASSWORD: stratadb-dev-password
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+
+  strata-node-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - minio
+    environment:
+      STRATA_STORE_URL: "s3://stratadb?endpoint=http://minio:9000&region=us-east-1&allow_http=true"
+      AWS_ACCESS_KEY_ID: stratadb
+      AWS_SECRET_ACCESS_KEY: stratadb-dev-password
+      RUST_LOG: info
+    command:
+      - "--node-id=node-1"
+      - "--zone=az-a"
+      - "--listen=0.0.0.0:7000"
+      - "--advertise=strata-node-1:7000"
+    ports:
+      - "7000:7000"
+    volumes:
+      - node1-journal:/var/lib/strata/journal
+
+  strata-node-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      - minio
+    environment:
+      STRATA_STORE_URL: "s3://stratadb?endpoint=http://minio:9000&region=us-east-1&allow_http=true"
+      AWS_ACCESS_KEY_ID: stratadb
+      AWS_SECRET_ACCESS_KEY: stratadb-dev-password
+      RUST_LOG: info
+    command:
+      - "--node-id=node-2"
+      - "--zone=az-b"
+      - "--listen=0.0.0.0:7000"
+      - "--advertise=strata-node-2:7000"
+    ports:
+      - "7001:7000"
+    volumes:
+      - node2-journal:/var/lib/strata/journal
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus-alerts.yml:/etc/prometheus/rules/stratadb-alerts.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./observability/grafana-dashboard.json:/var/lib/grafana/dashboards/stratadb.json:ro
+
+volumes:
+  minio-data:
+  node1-journal:
+  node2-journal:

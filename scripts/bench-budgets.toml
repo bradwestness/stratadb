@@ -1,0 +1,18 @@
+# Deterministic micro-benchmark regression budgets verified by
+# `crates/strata-node/tests/bench_budgets.rs`.
+
+[key_codec]
+sample_count = 1000
+max_encoded_bytes_per_key = 96
+
+[cel_eval]
+sample_count = 500
+max_ast_nodes = 512
+
+[json_splice]
+sample_count = 250
+max_output_bytes_per_doc = 4096
+
+[envelope_cipher]
+sample_count = 200
+max_overhead_bytes = 128
