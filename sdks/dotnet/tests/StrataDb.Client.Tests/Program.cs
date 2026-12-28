@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using StrataDb.Client;
 
 static void AssertEq<T>(T actual, T expected, string label)
@@ -85,4 +89,118 @@ failSecond = false;
 AssertEq(proc.ReplayDeadLetters(Handler), 1, "replayed dead letter");
 AssertEq(proc.PendingDeadLetters().Count, 0, "empty DLQ after replay");
 
+// 4. Typed generic StrataKeyspace<T> + custom JsonSerializerOptions (snake_case) round-trip.
+await VerifyTypedKeyspaceRoundTripAsync();
+
 Console.WriteLine("StrataDb.Client.Tests: ALL PASSED");
+
+static async Task VerifyTypedKeyspaceRoundTripAsync()
+{
+    using var tcpProbe = new TcpListener(IPAddress.Loopback, 0);
+    tcpProbe.Start();
+    var port = ((IPEndPoint)tcpProbe.LocalEndpoint).Port;
+    tcpProbe.Stop();
+
+    var prefix = $"http://127.0.0.1:{port}/";
+    using var listener = new HttpListener();
+    listener.Prefixes.Add(prefix);
+    listener.Start();
+
+    var store = new Dictionary<string, string>();
+    var capturedPutBody = "";
+    using var cts = new CancellationTokenSource();
+    var serverTask = Task.Run(async () =>
+    {
+        while (!cts.IsCancellationRequested)
+        {
+            HttpListenerContext ctx;
+            try
+            {
+                ctx = await listener.GetContextAsync();
+            }
+            catch
+            {
+                break;
+            }
+            using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+            var reqText = await reader.ReadToEndAsync();
+            using var doc = JsonDocument.Parse(reqText);
+            var root = doc.RootElement;
+            string respJson = "{}";
+
+            switch (ctx.Request.Url?.AbsolutePath)
+            {
+                case "/strata.v1.StrataData/Put":
+                    capturedPutBody = root.GetProperty("json").GetRawText();
+                    store["k1"] = capturedPutBody;
+                    respJson = """{"version":{"epoch":1,"position":7},"deduplicated":false}""";
+                    break;
+                case "/strata.v1.StrataData/Get":
+                    respJson = $$$"""{"document":{"key":["audio","sku-1"],"json":{{{store["k1"]}}},"version":{"epoch":1,"position":7},"updated_at_micros":12345}}""";
+                    break;
+                case "/strata.v1.StrataData/Patch":
+                    store["k1"] = """{"display_title":"Synth Mk2","unit_price":349}""";
+                    respJson = $$$"""{"version":{"epoch":1,"position":8},"document":{"key":["audio","sku-1"],"json":{{{store["k1"]}}},"version":{"epoch":1,"position":8}},"deduplicated":false}""";
+                    break;
+                case "/strata.v1.StrataData/Scan":
+                    respJson = $$$"""{"documents":[{"key":["audio","sku-1"],"json":{{{store["k1"]}}},"version":{"epoch":1,"position":8}}],"filter_errors":0,"metrics":{"keys_examined":1,"docs_returned":1,"seeks":1}}""";
+                    break;
+                case "/strata.v1.StrataData/Delete":
+                    respJson = $$$"""{"deleted":true,"version":{"epoch":1,"position":9},"previous":{"key":["audio","sku-1"],"json":{{{store["k1"]}}},"version":{"epoch":1,"position":8}},"deduplicated":false}""";
+                    break;
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(respJson);
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+            ctx.Response.Close();
+        }
+    });
+
+    var customOpts = new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    };
+    using var client = new StrataClient(new StrataClientOptions
+    {
+        BaseUrl = $"http://127.0.0.1:{port}",
+        DefaultNamespace = "default",
+        DefaultKeyspace = "products",
+        SerializerOptions = customOpts,
+    });
+    var products = client.GetKeyspace<TestProduct>("products");
+    var key = StrataKey.Of("audio", "sku-1");
+
+    var putRes = await products.PutAsync(key, new TestProduct("Synth", 299), new PutOptions { IfNotExists = true });
+    AssertEq(putRes.Version.Position, 7UL, "put version");
+    AssertEq(capturedPutBody.Contains("\"display_title\":\"Synth\"", StringComparison.Ordinal), true, "custom snake_case serializer");
+
+    var fetched = await products.GetAsync(key);
+    AssertEq(fetched is not null, true, "get found");
+    AssertEq(fetched!.Value.DisplayTitle, "Synth", "deserialized title");
+    AssertEq(fetched.Value.UnitPrice, 299, "deserialized price");
+
+    var patched = await products.PatchAsync(key, [PatchOp.Set("/display_title", "Synth Mk2"), PatchOp.Increment("/unit_price", 50)]);
+    AssertEq(patched.Document!.Value.DisplayTitle, "Synth Mk2", "patched title");
+    AssertEq(patched.Document.Value.UnitPrice, 349, "patched price");
+
+    var scanned = new List<TestProduct>();
+    await foreach (var item in products.ScanAllAsync("audio:*", new ScanOptions { IncludeMetrics = true }))
+    {
+        scanned.Add(item.Value);
+    }
+    AssertEq(scanned.Count, 1, "ScanAllAsync count");
+    AssertEq(scanned[0].UnitPrice, 349, "ScanAllAsync item");
+
+    var deleted = await products.DeleteAsync(key);
+    AssertEq(deleted.Deleted, true, "deleted");
+    AssertEq(deleted.Previous!.Value.DisplayTitle, "Synth Mk2", "delete previous doc");
+
+    cts.Cancel();
+    listener.Stop();
+    await serverTask;
+}
+
+sealed record TestProduct(string DisplayTitle, int UnitPrice);
