@@ -270,7 +270,7 @@ pub async fn update_lease_cas<E: Env>(
 
 /// Executes ONE atomic `Batch` in the `"lease"` transaction group deleting the sealed parent
 /// lease (`if_version = parent_version`) and creating each child lease (`if_not_exists = true`,
-/// `position = lineage.seal_position`, `owner = self_id`) (`specs/client-behavior.md` §6.1).
+/// `position = 0` for the child's fresh log, `owner = self_id`) (`specs/client-behavior.md` §6.1).
 pub async fn apply_split_lineage_batch<E: Env>(
     env: &E,
     lease_store: &mut PartitionDocumentStore,
@@ -288,7 +288,7 @@ pub async fn apply_split_lineage_batch<E: Env>(
         let child_doc = LeaseDoc {
             partition_id: child_id.clone(),
             owner: Some(owner_id.to_owned()),
-            position: lineage.seal_position.0,
+            position: 0,
             epoch: 0,
             parent: Some(lineage.partition_id.clone()),
             delivery: None,

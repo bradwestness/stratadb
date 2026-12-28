@@ -166,7 +166,7 @@ async fn lease_seed_rebalance_steal_expiry_split_batch_and_graceful_release() {
             .unwrap()
             .doc
             .position,
-        42
+        0
     );
     assert_eq!(
         after_split
@@ -175,7 +175,7 @@ async fn lease_seed_rebalance_steal_expiry_split_batch_and_graceful_release() {
             .unwrap()
             .doc
             .position,
-        42
+        0
     );
 
     // Graceful release clears inst-a ownership and removes its heartbeat.
