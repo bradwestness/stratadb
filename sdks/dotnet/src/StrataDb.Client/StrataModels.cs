@@ -12,6 +12,8 @@ public sealed record StrataClientOptions
     public int MaxRetries { get; init; } = 3;
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
     public string? BearerToken { get; init; }
+    public TokenProvider? TokenProvider { get; init; }
+    public TimeSpan TokenRefreshAhead { get; init; } = TimeSpan.FromSeconds(60);
     public JsonSerializerOptions? SerializerOptions { get; init; }
 }
 

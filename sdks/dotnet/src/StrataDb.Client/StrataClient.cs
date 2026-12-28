@@ -17,7 +17,7 @@ public sealed class StrataClient : IDisposable
     private readonly string _namespace;
     private readonly string _keyspace;
     private readonly int _maxRetries;
-    private readonly string? _bearerToken;
+    private readonly TokenCache _tokens;
     private readonly HttpClient _http;
 
     /// <summary><see cref="JsonSerializerOptions"/> used by typed generic APIs.</summary>
@@ -29,7 +29,7 @@ public sealed class StrataClient : IDisposable
         _namespace = options.DefaultNamespace;
         _keyspace = options.DefaultKeyspace;
         _maxRetries = Math.Max(0, options.MaxRetries);
-        _bearerToken = options.BearerToken;
+        _tokens = new TokenCache(options.BearerToken, options.TokenProvider, options.TokenRefreshAhead);
         SerializerOptions = options.SerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web);
         _http = new HttpClient { Timeout = options.Timeout };
     }
@@ -40,7 +40,8 @@ public sealed class StrataClient : IDisposable
         string keyspace = "default",
         int maxRetries = 3,
         string? bearerToken = null,
-        JsonSerializerOptions? serializerOptions = null)
+        JsonSerializerOptions? serializerOptions = null,
+        TokenProvider? tokenProvider = null)
         : this(new StrataClientOptions
         {
             BaseUrl = baseUrl,
@@ -48,6 +49,7 @@ public sealed class StrataClient : IDisposable
             DefaultKeyspace = keyspace,
             MaxRetries = maxRetries,
             BearerToken = bearerToken,
+            TokenProvider = tokenProvider,
             SerializerOptions = serializerOptions,
         })
     {
@@ -157,16 +159,18 @@ public sealed class StrataClient : IDisposable
     {
         var bodyText = payload.ToJsonString();
         var attempts = 0;
+        var authRefreshed = false;
         while (true)
         {
             attempts++;
             try
             {
+                var token = await _tokens.GetTokenAsync(forceRefresh: false, ct);
                 using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + path);
                 req.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
-                if (!string.IsNullOrEmpty(_bearerToken))
+                if (!string.IsNullOrEmpty(token))
                 {
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _bearerToken);
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 }
                 using var resp = await _http.SendAsync(req, ct);
                 var raw = await resp.Content.ReadAsStringAsync(ct);
@@ -190,6 +194,13 @@ public sealed class StrataClient : IDisposable
                             attempts);
                     }
                     return new CallResult(parsed, attempts);
+                }
+
+                if (status == 401 && _tokens.CanRefresh && !authRefreshed)
+                {
+                    authRefreshed = true;
+                    await _tokens.GetTokenAsync(forceRefresh: true, ct);
+                    continue;
                 }
 
                 var err = StrataException.FromHttpStatus(status, parsed, attempts);
@@ -222,5 +233,9 @@ public sealed class StrataClient : IDisposable
         }
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _tokens.Dispose();
+    }
 }

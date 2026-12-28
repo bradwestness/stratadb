@@ -89,10 +89,83 @@ failSecond = false;
 AssertEq(proc.ReplayDeadLetters(Handler), 1, "replayed dead letter");
 AssertEq(proc.PendingDeadLetters().Count, 0, "empty DLQ after replay");
 
-// 4. Typed generic StrataKeyspace<T> + custom JsonSerializerOptions (snake_case) round-trip.
+// 4. Typed generic StrataKeyspace<T> + custom JsonSerializerOptions (snake_case) + TokenProvider 401 refresh.
 await VerifyTypedKeyspaceRoundTripAsync();
+await VerifyTokenProviderRefreshAsync();
 
 Console.WriteLine("StrataDb.Client.Tests: ALL PASSED");
+
+static async Task VerifyTokenProviderRefreshAsync()
+{
+    using var tcpProbe = new TcpListener(IPAddress.Loopback, 0);
+    tcpProbe.Start();
+    var port = ((IPEndPoint)tcpProbe.LocalEndpoint).Port;
+    tcpProbe.Stop();
+
+    using var listener = new HttpListener();
+    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+    listener.Start();
+
+    using var cts = new CancellationTokenSource();
+    var serverTask = Task.Run(async () =>
+    {
+        while (!cts.IsCancellationRequested)
+        {
+            HttpListenerContext ctx;
+            try
+            {
+                ctx = await listener.GetContextAsync();
+            }
+            catch
+            {
+                break;
+            }
+            var auth = ctx.Request.Headers["Authorization"];
+            var isFresh = auth == "Bearer token-v2";
+            ctx.Response.StatusCode = isFresh ? 200 : 401;
+            var body = isFresh
+                ? """{"node_id":"n1","ready":true}"""
+                : """{"code":"Unauthenticated","reason":"TOKEN_EXPIRED","message":"expired"}""";
+            var bytes = Encoding.UTF8.GetBytes(body);
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+            ctx.Response.Close();
+        }
+    });
+
+    var providerCalls = 0;
+    var forcedCalls = 0;
+    using var client = new StrataClient(new StrataClientOptions
+    {
+        BaseUrl = $"http://127.0.0.1:{port}",
+        TokenProvider = (forceRefresh, _) =>
+        {
+            providerCalls++;
+            if (forceRefresh)
+            {
+                forcedCalls++;
+                return Task.FromResult(new AccessToken("token-v2", DateTimeOffset.UtcNow.AddHours(1)));
+            }
+            return Task.FromResult(new AccessToken("token-v1-stale", DateTimeOffset.UtcNow.AddHours(1)));
+        },
+    });
+
+    // First call sends stale token-v1 -> server returns 401 -> single forced refresh -> succeeds with token-v2!
+    var h1 = await client.HealthAsync();
+    AssertEq(h1.Attempts, 2, "401 triggered 1 forced refresh retry");
+    AssertEq(forcedCalls, 1, "forced refresh called once");
+    AssertEq(providerCalls, 2, "initial + forced refresh");
+
+    // Second call reuses cached token-v2 without re-invoking provider!
+    var h2 = await client.HealthAsync();
+    AssertEq(h2.Attempts, 1, "cached token reused");
+    AssertEq(providerCalls, 2, "provider not called again while token valid");
+
+    cts.Cancel();
+    listener.Stop();
+    await serverTask;
+}
 
 static async Task VerifyTypedKeyspaceRoundTripAsync()
 {

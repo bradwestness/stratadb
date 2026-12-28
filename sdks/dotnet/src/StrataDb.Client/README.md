@@ -23,6 +23,9 @@ using var client = new StrataClient(new StrataClientOptions
     DefaultNamespace = "default",
     DefaultKeyspace = "products",
     SerializerOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web),
+    // Optional: automatic OIDC/JWT token caching, proactive expiry refresh, and 401 retry:
+    TokenProvider = async (forceRefresh, ct) =>
+        new AccessToken(await AcquireJwtAsync(forceRefresh, ct), DateTimeOffset.UtcNow.AddMinutes(30)),
 });
 
 var products = client.GetKeyspace<Product>("products");
