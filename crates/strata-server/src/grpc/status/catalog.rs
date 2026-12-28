@@ -153,6 +153,15 @@ pub fn map_catalog_error(err: &CatalogError) -> Status {
         CatalogError::KeyspaceNotFound { .. } => {
             status_with_detail(Code::NotFound, err.to_string(), "KEYSPACE_NOT_FOUND", None)
         }
+        CatalogError::ConsumerNotFound { .. } => {
+            status_with_detail(Code::NotFound, err.to_string(), "CONSUMER_NOT_FOUND", None)
+        }
+        CatalogError::ConsumerInUse { .. } => status_with_detail(
+            Code::FailedPrecondition,
+            err.to_string(),
+            "CONSUMER_IN_USE",
+            None,
+        ),
         CatalogError::RoutingNotFound { .. } => {
             status_with_detail(Code::NotFound, err.to_string(), "ROUTING_NOT_FOUND", None)
         }

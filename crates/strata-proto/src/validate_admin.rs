@@ -343,3 +343,30 @@ fn validate_indexes(indexes: &[v1::IndexSpec]) -> Result<(), ProtoError> {
     }
     Ok(())
 }
+
+/// Validates a [`v1::EnsureConsumerRequest`] at the gRPC boundary.
+pub fn validate_ensure_consumer_request(req: &v1::EnsureConsumerRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    validate_identifier("consumer_group", &req.consumer_group)?;
+    if req.principal.len() > 256 {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "principal",
+            size: req.principal.len(),
+            limit: 256,
+        });
+    }
+    Ok(())
+}
+
+/// Validates a [`v1::ListConsumersRequest`] at the gRPC boundary.
+pub fn validate_list_consumers_request(req: &v1::ListConsumersRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    Ok(())
+}
+
+/// Validates a [`v1::DropConsumerRequest`] at the gRPC boundary.
+pub fn validate_drop_consumer_request(req: &v1::DropConsumerRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    validate_identifier("consumer_group", &req.consumer_group)?;
+    Ok(())
+}

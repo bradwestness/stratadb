@@ -16,11 +16,13 @@ use super::{
 };
 
 pub(crate) mod catalog_ops;
+mod consumer_ops;
 mod split_ops;
 use catalog_ops::{
     create_keyspace_op, describe_keyspace_op, get_routing_from_catalog, list_keyspaces_op,
     single_head_route,
 };
+use consumer_ops::{drop_consumer_op, ensure_consumer_op, list_consumers_op};
 use split_ops::split_partition_op;
 
 /// `strata.v1.StrataAdmin` tonic service adapter.
@@ -161,6 +163,36 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = split_partition_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn ensure_consumer(
+        &self,
+        request: Request<v1::EnsureConsumerRequest>,
+    ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = ensure_consumer_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn list_consumers(
+        &self,
+        request: Request<v1::ListConsumersRequest>,
+    ) -> Result<Response<v1::ListConsumersResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = list_consumers_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn drop_consumer(
+        &self,
+        request: Request<v1::DropConsumerRequest>,
+    ) -> Result<Response<v1::DropConsumerResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = drop_consumer_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 

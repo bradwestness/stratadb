@@ -225,6 +225,27 @@ impl StrataAdmin for MockClientServices {
         Ok(Response::new(v1::SplitPartitionResponse::default()))
     }
 
+    async fn ensure_consumer(
+        &self,
+        _request: Request<v1::EnsureConsumerRequest>,
+    ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
+        Ok(Response::new(v1::EnsureConsumerResponse::default()))
+    }
+
+    async fn list_consumers(
+        &self,
+        _request: Request<v1::ListConsumersRequest>,
+    ) -> Result<Response<v1::ListConsumersResponse>, Status> {
+        Ok(Response::new(v1::ListConsumersResponse::default()))
+    }
+
+    async fn drop_consumer(
+        &self,
+        _request: Request<v1::DropConsumerRequest>,
+    ) -> Result<Response<v1::DropConsumerResponse>, Status> {
+        Ok(Response::new(v1::DropConsumerResponse::default()))
+    }
+
     async fn health(
         &self,
         _request: Request<v1::HealthRequest>,

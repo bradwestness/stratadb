@@ -25,6 +25,19 @@ pub enum CatalogError {
         keyspace: String,
         purge_after_ms: u64,
     },
+    #[error("consumer group {consumer:?} not found for keyspace {namespace}/{keyspace}")]
+    ConsumerNotFound {
+        namespace: String,
+        keyspace: String,
+        consumer: String,
+    },
+    #[error("consumer group {consumer:?} on {namespace}/{keyspace} is in use: {reason}")]
+    ConsumerInUse {
+        namespace: String,
+        keyspace: String,
+        consumer: String,
+        reason: String,
+    },
     #[error("routing version {version} not found for keyspace {namespace}/{keyspace}")]
     RoutingNotFound {
         namespace: String,

@@ -152,6 +152,57 @@ message SplitPartitionResponse {
   uint64 routing_version = 6;
 }
 
+// Consumer-group summary returned by ListConsumers.
+message ConsumerInfo {
+  string consumer_group = 1;
+  string created_by = 2;
+  repeated string recent_principals = 3;
+  uint64 last_active_at_ms = 4;
+  uint64 lag = 5;
+  uint64 dead_letter_count = 6;
+  optional uint64 drop_after_ms = 7;
+  bool drop_pending = 8;
+  bool dropping = 9;
+}
+
+// Request to idempotently register a consumer group and provision its lease/dead-letter keyspaces.
+message EnsureConsumerRequest {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+  string principal = 3;
+}
+
+// Confirmation of EnsureConsumer including provisioned internal keyspace names.
+message EnsureConsumerResponse {
+  string consumer_group = 1;
+  string lease_keyspace = 2;
+  string deadletter_keyspace = 3;
+  bool created = 4;
+  bool recreated = 5;
+}
+
+// Request to list registered consumer groups for a keyspace.
+message ListConsumersRequest {
+  KeyspaceRef keyspace = 1;
+}
+
+// Registered consumer groups and idle-expiry summaries.
+message ListConsumersResponse {
+  repeated ConsumerInfo consumers = 1;
+}
+
+// Request to immediately drop a consumer group and its internal lease/dead-letter keyspaces.
+message DropConsumerRequest {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+  bool force = 3;
+}
+
+// Confirmation of DropConsumer.
+message DropConsumerResponse {
+  bool dropped = 1;
+}
+
 // Lightweight node health check request.
 message HealthRequest {}
 
@@ -185,6 +236,15 @@ service StrataAdmin {
 
   // Triggers a metadata-only partition split on the active partition owner.
   rpc SplitPartition(SplitPartitionRequest) returns (SplitPartitionResponse);
+
+  // Idempotently registers a consumer group and creates its internal lease/dead-letter keyspaces.
+  rpc EnsureConsumer(EnsureConsumerRequest) returns (EnsureConsumerResponse);
+
+  // Lists registered consumer groups for a keyspace.
+  rpc ListConsumers(ListConsumersRequest) returns (ListConsumersResponse);
+
+  // Immediately deletes a consumer group and its internal lease/dead-letter keyspaces.
+  rpc DropConsumer(DropConsumerRequest) returns (DropConsumerResponse);
 
   // Reports node liveness and readiness status.
   rpc Health(HealthRequest) returns (HealthResponse);

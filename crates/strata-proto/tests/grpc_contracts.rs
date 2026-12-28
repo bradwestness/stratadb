@@ -165,39 +165,32 @@ fn file_descriptor_set_contains_peer_and_client_services() {
         checked_enums >= 8,
         "expected >= 8 strata.v1 enums verified, got {checked_enums}"
     );
+    let owned = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     assert_eq!(
         services.get("strata.v1.StrataData"),
-        Some(&vec![
-            "Get".to_owned(),
-            "Put".to_owned(),
-            "Patch".to_owned(),
-            "Delete".to_owned(),
-            "Batch".to_owned(),
-            "Scan".to_owned(),
-            "Explain".to_owned(),
-            "Snapshot".to_owned(),
-        ])
+        Some(&owned(&[
+            "Get", "Put", "Patch", "Delete", "Batch", "Scan", "Explain", "Snapshot"
+        ]))
     );
     assert_eq!(
         services.get("strata.v1.StrataFeed"),
-        Some(&vec![
-            "Subscribe".to_owned(),
-            "Checkpoint".to_owned(),
-            "GetCheckpoints".to_owned(),
-        ])
+        Some(&owned(&["Subscribe", "Checkpoint", "GetCheckpoints"]))
     );
     assert_eq!(
         services.get("strata.v1.StrataAdmin"),
-        Some(&vec![
-            "GetRouting".to_owned(),
-            "CreateKeyspace".to_owned(),
-            "DescribeKeyspace".to_owned(),
-            "ListKeyspaces".to_owned(),
-            "ApplySchema".to_owned(),
-            "GetIndexAdvice".to_owned(),
-            "SplitPartition".to_owned(),
-            "Health".to_owned(),
-        ])
+        Some(&owned(&[
+            "GetRouting",
+            "CreateKeyspace",
+            "DescribeKeyspace",
+            "ListKeyspaces",
+            "ApplySchema",
+            "GetIndexAdvice",
+            "SplitPartition",
+            "EnsureConsumer",
+            "ListConsumers",
+            "DropConsumer",
+            "Health",
+        ]))
     );
 }
 
