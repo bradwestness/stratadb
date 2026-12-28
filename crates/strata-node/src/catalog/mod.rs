@@ -1,6 +1,10 @@
 //! Cluster keyspace catalog: create-only keyspace ID claims, authoritative schema records,
 //! and versioned routing tables with crash-safe forward probing (`specs/formats.md` §5).
 
+mod apply;
+mod apply_plan;
+#[cfg(test)]
+mod apply_tests;
 mod claim;
 mod consumers;
 mod error;
@@ -15,6 +19,11 @@ use strata_substrate::{Clock, Env, Epoch, ObjectPath};
 use crate::TierProfile;
 use crate::coord::RetentionClass;
 
+pub use apply::{
+    ApplySchemaParams, ApplySchemaReport, DEFAULT_DROP_GRACE_MS, DesiredKeyspaceSpec,
+    PlannedSchemaChange, SchemaAction, apply_schema, ensure_keyspace_active, soft_drop_keyspace,
+    undrop_keyspace,
+};
 pub use claim::{KeyspaceIdClaim, claim_next_keyspace_id, claim_path, claims_prefix};
 pub use consumers::{
     CONSUMER_ACTIVE_GUARD_MS, CONSUMER_ACTIVITY_THROTTLE_MS, CONSUMER_DROP_MARKER_TTL_MS,

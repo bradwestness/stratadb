@@ -1,0 +1,170 @@
+//! Declarative `ApplySchema`, soft `DropKeyspace`, and `UndropKeyspace` handlers for
+//! `StrataAdminService`.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+use strata_node::catalog::{
+    ApplySchemaParams, DEFAULT_DROP_GRACE_MS, DesiredKeyspaceSpec, KeyLevelDef, apply_schema,
+    soft_drop_keyspace, undrop_keyspace,
+};
+use strata_proto::v1;
+use strata_proto::validate::{
+    normalize_namespace, validate_apply_schema_request, validate_keyspace_ref,
+};
+use tokio::sync::watch;
+use tonic::Status;
+
+use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
+
+use super::catalog_ops::{
+    feed_images_from_proto, index_def_from_proto, key_level_kind_from_proto,
+    tier_profile_from_proto,
+};
+
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+async fn run_or_shutdown<T>(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, Status> {
+    if *shutdown_rx.borrow() {
+        return Err(Status::unavailable("server shutting down"));
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => Err(Status::unavailable("server shutting down")),
+        res = fut => Ok(res),
+    }
+}
+
+pub(super) async fn apply_schema_op(
+    ctx: &ServerContext,
+    req: v1::ApplySchemaRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::ApplySchemaResponse, Status> {
+    validate_apply_schema_request(&req).map_err(|e| map_proto_error(&e))?;
+    let namespace = normalize_namespace(&req.namespace)
+        .map_err(|e| map_proto_error(&e))?
+        .to_owned();
+
+    let mut desired = Vec::with_capacity(req.keyspaces.len());
+    for spec in req.keyspaces {
+        desired.push(proto_spec_to_desired(spec)?);
+    }
+
+    let expected_schema_versions: BTreeMap<String, u64> =
+        req.expected_schema_versions.into_iter().collect();
+    let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
+    let params = ApplySchemaParams {
+        generation: DEFAULT_GENERATION,
+        namespace,
+        keyspaces: desired,
+        drop_keyspaces: req.drop_keyspaces,
+        expected_schema_versions,
+        drop_grace_ms,
+        dry_run: req.dry_run,
+        owner_node_id: ctx.node_id.clone(),
+        replica_node_ids: vec![ctx.node_id.clone()],
+    };
+    let report = run_or_shutdown(shutdown_rx, apply_schema(ctx.env.as_ref(), params))
+        .await?
+        .map_err(|e| map_catalog_error(&e))?;
+
+    let changes = report
+        .changes
+        .into_iter()
+        .map(|c| v1::SchemaChange {
+            target: c.target,
+            action: c.action.as_str().to_owned(),
+            detail: c.detail,
+        })
+        .collect();
+    Ok(v1::ApplySchemaResponse {
+        applied: report.applied,
+        changes,
+    })
+}
+
+pub(super) async fn drop_keyspace_op(
+    ctx: &ServerContext,
+    req: v1::DropKeyspaceRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::DropKeyspaceResponse, Status> {
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let grace_ms = req
+        .grace_period_seconds
+        .map_or(DEFAULT_DROP_GRACE_MS, |s| s.saturating_mul(1_000));
+    let (schema, dropped) = run_or_shutdown(
+        shutdown_rx,
+        soft_drop_keyspace(
+            ctx.env.as_ref(),
+            DEFAULT_GENERATION,
+            namespace,
+            keyspace,
+            grace_ms,
+        ),
+    )
+    .await?
+    .map_err(|e| map_catalog_error(&e))?;
+    Ok(v1::DropKeyspaceResponse {
+        dropped,
+        purge_after_ms: schema.purge_after_ms.unwrap_or(0),
+    })
+}
+
+pub(super) async fn undrop_keyspace_op(
+    ctx: &ServerContext,
+    req: v1::UndropKeyspaceRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::UndropKeyspaceResponse, Status> {
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let (_, restored) = run_or_shutdown(
+        shutdown_rx,
+        undrop_keyspace(ctx.env.as_ref(), DEFAULT_GENERATION, namespace, keyspace),
+    )
+    .await?
+    .map_err(|e| map_catalog_error(&e))?;
+    Ok(v1::UndropKeyspaceResponse { restored })
+}
+
+fn proto_spec_to_desired(spec: v1::KeyspaceSpec) -> Result<DesiredKeyspaceSpec, Status> {
+    let (_, keyspace) =
+        validate_keyspace_ref(spec.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let keyspace = keyspace.to_owned();
+    let tier_profile = tier_profile_from_proto(spec.tier_profile)?;
+    let default_ttl_s = spec
+        .default_ttl_seconds
+        .map(|s| {
+            u32::try_from(s)
+                .map_err(|_| Status::invalid_argument("default_ttl_seconds exceeds u32::MAX"))
+        })
+        .transpose()?;
+    let key_levels = spec
+        .key_levels
+        .into_iter()
+        .map(|lvl| {
+            Ok(KeyLevelDef {
+                name: lvl.name,
+                level_type: key_level_kind_from_proto(lvl.level_type)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let indexes = spec
+        .indexes
+        .into_iter()
+        .map(index_def_from_proto)
+        .collect::<Result<Vec<_>, Status>>()?;
+    Ok(DesiredKeyspaceSpec {
+        keyspace,
+        tier_profile,
+        key_levels,
+        group_depth: spec.group_depth,
+        max_group_bytes: spec.max_group_bytes,
+        feed_images: feed_images_from_proto(spec.feed_images),
+        default_ttl_s,
+        indexes,
+    })
+}

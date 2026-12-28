@@ -18,7 +18,7 @@ use crate::grpc::convert::{
 };
 use crate::grpc::{ServerContext, map_doc_error, map_proto_error};
 
-use super::routing_guard::{build_moved_status, check_owner_keys_in_range};
+use super::routing_guard::{build_moved_status, check_owner_keys_in_range, ensure_active_keyspace};
 use super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
 
 pub(super) type GetManyStream =
@@ -30,6 +30,7 @@ pub(super) async fn handle_get_many(
 ) -> Result<Response<GetManyStream>, Status> {
     validate_get_many_request(&req).map_err(|e| map_proto_error(&e))?;
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
+    ensure_active_keyspace(ctx).await?;
 
     let encoded_keys = encode_request_keys(&req.keys)?;
     if req.consistency != v1::ReadConsistency::Eventual as i32 {

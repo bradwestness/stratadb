@@ -16,7 +16,7 @@ use tonic::{Response, Status};
 use crate::grpc::convert::{ensure_hosted_keyspace, key_value_to_element, stored_doc_to_proto};
 use crate::grpc::{ServerContext, map_doc_error, map_proto_error, wait_for_shutdown};
 
-use super::routing_guard::build_moved_status;
+use super::routing_guard::{build_moved_status, ensure_active_keyspace};
 use super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -33,6 +33,7 @@ pub(super) async fn handle_scan(
     validate_scan_request(&req).map_err(|e| map_proto_error(&e))?;
     let (ns, ks) = validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
+    ensure_active_keyspace(ctx).await?;
 
     let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
     let total_levels = lookup_key_level_count(ctx, ns, ks).await;

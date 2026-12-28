@@ -1,14 +1,16 @@
 //! Structured gRPC status helpers for catalog errors and `MOVED` / `NOT_OWNER` redirects.
 
+use std::collections::HashMap;
+
 use strata_node::catalog::CatalogError;
 use strata_node::feed::FeedError;
 use strata_node::split::SplitError;
-use strata_proto::v1;
+use strata_proto::{encode_error_detail, v1};
 use tonic::{Code, Status};
 
 use super::{
-    map_coord_error, map_doc_error, map_repl_error, map_store_error, status_with_detail,
-    unavailable_detail,
+    ERROR_DOMAIN, map_coord_error, map_doc_error, map_repl_error, map_store_error,
+    status_with_detail, unavailable_detail,
 };
 
 /// Builds a canonical `OUT_OF_RANGE` (`POSITION_EXPIRED`) status when a feed cursor predates retention.
@@ -165,10 +167,33 @@ pub fn map_catalog_error(err: &CatalogError) -> Status {
         CatalogError::RoutingNotFound { .. } => {
             status_with_detail(Code::NotFound, err.to_string(), "ROUTING_NOT_FOUND", None)
         }
-        CatalogError::KeyspaceDropped { .. } => status_with_detail(
+        CatalogError::KeyspaceDropped { purge_after_ms, .. } => {
+            let mut metadata = HashMap::new();
+            metadata.insert("purge_after".to_owned(), purge_after_ms.to_string());
+            let envelope = v1::ErrorDetail {
+                info: Some(v1::ErrorInfo {
+                    reason: "KEYSPACE_DROPPED".to_owned(),
+                    domain: ERROR_DOMAIN.to_owned(),
+                    metadata,
+                }),
+                detail: None,
+            };
+            Status::with_details(
+                Code::NotFound,
+                err.to_string(),
+                encode_error_detail(&envelope),
+            )
+        }
+        CatalogError::KeyspacePurging { .. } => status_with_detail(
             Code::FailedPrecondition,
             err.to_string(),
-            "KEYSPACE_DROPPED",
+            "KEYSPACE_PURGING",
+            None,
+        ),
+        CatalogError::SchemaVersionConflict { .. } => status_with_detail(
+            Code::Aborted,
+            err.to_string(),
+            "SCHEMA_VERSION_CONFLICT",
             None,
         ),
         CatalogError::VersionConflict { .. } => {

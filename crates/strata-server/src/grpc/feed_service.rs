@@ -65,6 +65,7 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        super::data_service::routing_guard::ensure_active_keyspace(&tracked.ctx).await?;
         let start = resolve_request_start(&tracked.ctx, &req).await?;
         let feed_images = resolve_feed_images(&tracked.ctx).await;
 

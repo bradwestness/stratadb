@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use strata_node::catalog::{decode_hex, load_latest_routing};
+use strata_node::catalog::{decode_hex, ensure_keyspace_active, load_latest_routing};
 use strata_node::coord::{PartitionHead, PartitionState, load_head};
 use strata_substrate::Env;
 use tonic::Status;
@@ -10,7 +10,31 @@ use tonic::Status;
 use crate::grpc::admin_service::catalog_ops::{
     resolve_node_addr, routing_table_to_proto_partitions,
 };
-use crate::grpc::{ServerContext, moved_status, not_owner_status, wait_for_shutdown};
+use crate::grpc::{
+    ServerContext, map_catalog_error, moved_status, not_owner_status, wait_for_shutdown,
+};
+
+/// Rejects data/feed operations against a soft-dropped keyspace with `NOT_FOUND`
+/// (`KEYSPACE_DROPPED` + `purge_after` metadata, `specs/proto.md` §5).
+pub(crate) async fn ensure_active_keyspace(ctx: &ServerContext) -> Result<(), Status> {
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return Err(Status::unavailable("server shutting down"));
+    }
+    let res = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = ensure_keyspace_active(
+            ctx.env.primary_store(),
+            NonZeroU64::MIN,
+            &ctx.namespace,
+            &ctx.keyspace,
+        ) => res,
+    };
+    res.map(|_| ()).map_err(|e| map_catalog_error(&e))
+}
 
 /// Returns `true` when `head` is split or any target key lies outside `head.range`.
 pub(super) fn head_rejects_keys(head: &PartitionHead, keys: &[&[u8]]) -> bool {

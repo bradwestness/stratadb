@@ -185,7 +185,7 @@ fn key_level_kind_to_proto(kind: KeyLevelKind) -> v1::KeyLevelType {
     }
 }
 
-fn key_level_kind_from_proto(raw: i32) -> Result<KeyLevelKind, Status> {
+pub(super) fn key_level_kind_from_proto(raw: i32) -> Result<KeyLevelKind, Status> {
     match v1::KeyLevelType::try_from(raw) {
         Ok(v1::KeyLevelType::String) => Ok(KeyLevelKind::String),
         Ok(v1::KeyLevelType::Int64) => Ok(KeyLevelKind::Int64),
@@ -201,7 +201,7 @@ fn key_level_kind_from_proto(raw: i32) -> Result<KeyLevelKind, Status> {
     }
 }
 
-fn tier_profile_from_proto(raw: i32) -> Result<TierProfile, Status> {
+pub(super) fn tier_profile_from_proto(raw: i32) -> Result<TierProfile, Status> {
     match v1::TierProfile::try_from(raw) {
         Ok(v1::TierProfile::Full) => Ok(TierProfile::Full),
         Ok(v1::TierProfile::MemoryObject) => Ok(TierProfile::MemoryObject),
@@ -212,7 +212,7 @@ fn tier_profile_from_proto(raw: i32) -> Result<TierProfile, Status> {
     }
 }
 
-fn feed_images_from_proto(raw: i32) -> FeedImagePolicy {
+pub(super) fn feed_images_from_proto(raw: i32) -> FeedImagePolicy {
     match v1::FeedImageMode::try_from(raw) {
         Ok(v1::FeedImageMode::NewOnly) => FeedImagePolicy::New,
         _ => FeedImagePolicy::NewAndOld,
