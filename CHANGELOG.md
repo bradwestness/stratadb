@@ -6,8 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
-- Strongly-typed generic .NET SDK APIs (`StrataClientOptions` with customizable `System.Text.Json.JsonSerializerOptions`, NativeAOT-ready `JsonTypeInfo<T>` overloads, `StrataKeyspace<T>`, `StrataKey`, `StrataDocument<T>`, `PatchOp` builders, and `IAsyncEnumerable` `ScanAllAsync`) in `sdks/dotnet/src/StrataDb.Client/`.
+- Strongly-typed generic SDK APIs and automatic OIDC/JWT `TokenProvider` token caching (with proactive expiry refresh and one-time forced refresh retry on HTTP `401` / gRPC `UNAUTHENTICATED`) across all 6 StrataDB SDKs:
+  - **Rust (`stratadb-client`)**: `TypedKeyspace<T>`, `TypedDocument<T>` (`serde::Serialize` / `DeserializeOwned`), `TokenProvider` trait, `FnTokenProvider`, `AccessToken`, single-flight `TokenCache` with visible-ASCII bearer validation, and full data/admin/query RPC auth-refresh retry (`crates/strata-client/src/{auth,typed,client/retry}.rs`).
+  - **C# / .NET (`StrataDb.Client`)**: `StrataClientOptions` with customizable `System.Text.Json.JsonSerializerOptions`, NativeAOT-ready `JsonTypeInfo<T>` overloads, `StrataKeyspace<T>`, `StrataKey`, `StrataDocument<T>`, typed `PatchOp` builders, `IAsyncEnumerable` `ScanAllAsync`, and single-flight `TokenProvider` / `AccessToken` / `TokenCache` (`sdks/dotnet/src/StrataDb.Client/`).
+  - **TypeScript (`@stratadb/client`)**: Generic `Keyspace<T>`, `TypedDocument<T>`, `DocumentCodec<T>`, typed `PatchOp` builders, `AsyncGenerator` `scanAll`, and single-flight `TokenProvider` / `TokenCache` with zero JSR slow types (`sdks/typescript/src/`).
+  - **Python (`stratadb-client`)**: Generic `Keyspace[T]`, `TypedDocument[T]`, `DocumentCodec[T]` with automatic `@dataclass` / `dict` codecs, typed `PatchOp` builders, `scan_all` generator, and thread-safe `TokenProvider` / `TokenCache` (`sdks/python/stratadb/`).
+  - **Go (`github.com/bradwestness/stratadb/sdks/go`)**: Generic `Keyspace[T]`, `TypedDocument[T]`, `DocumentCodec[T]`, `JSONCodec[T]` (`encoding/json`), typed `PatchOp` builders, Go 1.23 `iter.Seq2` `ScanAll`, and single-flight `TokenProvider` / `TokenCache` (`sdks/go/`).
+  - **Java 21+ / Kotlin (`cc.westness:stratadb-client`)**: Generic `StrataKeyspace<T>`, `DocumentCodec<T>` with zero-dependency strict recursive `DocumentCodec.forRecord(Class<T>)` codec, `AutoCloseable` lifecycle guard, status-first HTTP response parsing, and single-flight `TokenProvider` / `TokenCache` (`sdks/jvm/`).
+
+## [0.1.0] - 2026-12-28
+
+### Added
 - Zero-secret GitHub Packages Maven publishing for the Java/Kotlin SDK (`cc.westness:stratadb-client` via `sdks/jvm/pom.xml` and `publish-jvm` in `.github/workflows/release.yml`) and Go module proxy release tagging (`sdks/go/vX.Y.Z` via `publish-go` in `.github/workflows/release.yml`).
 - NuGet.org Trusted Publishing for the C#/.NET SDK (`StrataDb.Client` in `sdks/dotnet/src/StrataDb.Client/StrataDb.Client.csproj` and `publish-nuget` job in `.github/workflows/release.yml` using `NuGet/login@v1` with GitHub OIDC `id-token: write`).
 - PyPI Trusted Publishing for the Python SDK (`stratadb-client` in `sdks/python/pyproject.toml` and `publish-pypi` job in `.github/workflows/release.yml` using `pypa/gh-action-pypi-publish@release/v1` with GitHub OIDC `id-token: write`).
