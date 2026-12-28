@@ -4,6 +4,7 @@
 use std::sync::Weak;
 
 use strata_node::coord::{PartitionHead, load_head};
+use strata_node::security::AccessLevel;
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_server::StrataAdmin;
 use strata_proto::validate::validate_keyspace_ref;
@@ -46,6 +47,35 @@ impl StrataAdminService {
     }
 }
 
+async fn auth_ks(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    ks: Option<&v1::KeyspaceRef>,
+    level: AccessLevel,
+) -> Result<(), Status> {
+    let ns = ks
+        .map(|k| k.namespace.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
+    ctx.authorize_grpc(meta, ns, None, level).await?;
+    Ok(())
+}
+
+async fn auth_ns(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    namespace: &str,
+    level: AccessLevel,
+) -> Result<(), Status> {
+    let ns = if namespace.is_empty() {
+        strata_proto::validate::DEFAULT_NAMESPACE
+    } else {
+        namespace
+    };
+    ctx.authorize_grpc(meta, ns, None, level).await?;
+    Ok(())
+}
+
 async fn load_head_or_shutdown<S: ObjectStore>(
     store: &S,
     partition_id: &str,
@@ -79,9 +109,13 @@ impl StrataAdmin for StrataAdminService {
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
         }
-        let req = request.into_inner();
+        let (meta, _, req) = request.into_parts();
         let (namespace, keyspace) =
             validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+        tracked
+            .ctx
+            .authorize_grpc(&meta, namespace, Some(keyspace), AccessLevel::Read)
+            .await?;
         if let Some(resp) =
             get_routing_from_catalog(&tracked.ctx, namespace, keyspace, &req, &mut shutdown_rx)
                 .await?
@@ -122,8 +156,11 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::CreateKeyspaceRequest>,
     ) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        let ks = req.spec.as_ref().and_then(|s| s.keyspace.as_ref());
+        auth_ks(&tracked.ctx, &meta, ks, AccessLevel::Admin).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = create_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = create_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -132,9 +169,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DescribeKeyspaceRequest>,
     ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Read,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp =
-            describe_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = describe_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -143,8 +187,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ListKeyspacesRequest>,
     ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ns(&tracked.ctx, &meta, &req.namespace, AccessLevel::Read).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = list_keyspaces_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = list_keyspaces_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -153,8 +199,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ApplySchemaRequest>,
     ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ns(&tracked.ctx, &meta, &req.namespace, AccessLevel::Admin).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = apply_schema_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = apply_schema_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -163,8 +211,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DropKeyspaceRequest>,
     ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Admin,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drop_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = drop_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -173,8 +229,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::UndropKeyspaceRequest>,
     ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Admin,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = undrop_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = undrop_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -183,9 +247,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::GetIndexAdviceRequest>,
     ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Read,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp =
-            get_index_advice_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = get_index_advice_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -194,8 +265,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::SplitPartitionRequest>,
     ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Admin,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = split_partition_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = split_partition_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -204,8 +283,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::EnsureConsumerRequest>,
     ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Read,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = ensure_consumer_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = ensure_consumer_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -214,8 +301,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ListConsumersRequest>,
     ) -> Result<Response<v1::ListConsumersResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Read,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = list_consumers_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = list_consumers_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -224,8 +319,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DropConsumerRequest>,
     ) -> Result<Response<v1::DropConsumerResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        auth_ks(
+            &tracked.ctx,
+            &meta,
+            req.keyspace.as_ref(),
+            AccessLevel::Admin,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drop_consumer_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = drop_consumer_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -234,8 +337,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DrainNodeRequest>,
     ) -> Result<Response<v1::DrainNodeResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drain_node_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = drain_node_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -244,8 +349,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ScrubRequest>,
     ) -> Result<Response<v1::ScrubResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = scrub_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = scrub_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -254,9 +361,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::RestoreToPointRequest>,
     ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp =
-            restore_to_point_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = restore_to_point_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -265,8 +373,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::RestoreClusterRequest>,
     ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = restore_cluster_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = restore_cluster_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -275,8 +385,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::UnsafeRecoverRequest>,
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let (meta, _, req) = request.into_parts();
+        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = unsafe_recover_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        let resp = unsafe_recover_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -295,148 +407,4 @@ impl StrataAdmin for StrataAdminService {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    use bytes::Bytes;
-
-    use strata_host::{TonicPeerTransport, TonicTransportConfig};
-    use strata_substrate::memory::MemoryObjectStore;
-    use strata_substrate::{
-        ByteRange, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, StoreError, Stored,
-    };
-    use tokio::sync::Notify;
-    use tonic::Code;
-
-    use crate::env::{ConfiguredObjectStore, ServerEnv};
-
-    use super::*;
-
-    struct StallingGetStore {
-        get_entered: Arc<Notify>,
-        release_get: Arc<Notify>,
-        get_calls: Arc<AtomicUsize>,
-    }
-
-    impl ObjectStore for StallingGetStore {
-        fn redundancy(&self) -> Redundancy {
-            Redundancy::MultiZone
-        }
-
-        async fn get(
-            &self,
-            _path: &ObjectPath,
-            _range: Option<ByteRange>,
-        ) -> Result<Object, StoreError> {
-            self.get_calls.fetch_add(1, Ordering::SeqCst);
-            self.get_entered.notify_waiters();
-            self.release_get.notified().await;
-            Err(StoreError::Unavailable("stalled test store".to_owned()))
-        }
-
-        fn head(&self, path: &ObjectPath) -> impl Future<Output = Result<ObjectMeta, StoreError>> {
-            std::future::ready(Err(StoreError::NotFound(path.clone())))
-        }
-
-        fn put(
-            &self,
-            _path: &ObjectPath,
-            _body: Bytes,
-            _mode: PutMode,
-        ) -> impl Future<Output = Result<Stored, StoreError>> {
-            std::future::ready(Err(StoreError::Unavailable("unused".to_owned())))
-        }
-
-        fn list(
-            &self,
-            _prefix: Option<&ObjectPath>,
-            _start_after: Option<&ObjectPath>,
-        ) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> {
-            std::future::ready(Ok(Vec::new()))
-        }
-
-        fn delete(&self, _path: &ObjectPath) -> impl Future<Output = Result<(), StoreError>> {
-            std::future::ready(Ok(()))
-        }
-    }
-
-    fn make_test_ctx() -> Arc<ServerContext> {
-        let env = Arc::new(ServerEnv::new(
-            ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
-            None,
-            TonicPeerTransport::new(TonicTransportConfig::default()),
-        ));
-        Arc::new(ServerContext::new(
-            "node-1".to_owned(),
-            "zone-a".to_owned(),
-            "http://127.0.0.1:9000".to_owned(),
-            "p0".to_owned(),
-            "default".to_owned(),
-            "default".to_owned(),
-            env,
-            None,
-        ))
-    }
-
-    #[tokio::test]
-    async fn load_head_or_shutdown_cancels_stalled_get_and_unblocks_drain() {
-        let ctx = make_test_ctx();
-        let tracked = upgrade_active_ctx(&Arc::downgrade(&ctx)).expect("track rpc");
-        let get_entered = Arc::new(Notify::new());
-        let release_get = Arc::new(Notify::new());
-        let get_calls = Arc::new(AtomicUsize::new(0));
-        let store = StallingGetStore {
-            get_entered: Arc::clone(&get_entered),
-            release_get: Arc::clone(&release_get),
-            get_calls: Arc::clone(&get_calls),
-        };
-
-        let entered = get_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-        let rpc_task = tokio::spawn(async move {
-            // Move the entire `TrackedRpcContext` (including `_guard`) into the task so
-            // Rust disjoint field capture does not leave `_guard` on the caller stack.
-            let tracked = tracked;
-            let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-            load_head_or_shutdown(&store, &tracked.ctx.partition_id, &mut shutdown_rx).await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("get_routing helper must enter object-store get");
-        assert_eq!(ctx.in_flight_rpcs(), 1);
-
-        ctx.trigger_shutdown();
-        tokio::time::timeout(Duration::from_secs(2), ctx.drain_rpcs())
-            .await
-            .expect("drain_rpcs must not hang on stalled GetRouting load_head");
-
-        let status = tokio::time::timeout(Duration::from_secs(2), rpc_task)
-            .await
-            .expect("rpc task completes")
-            .expect("rpc task joined")
-            .expect_err("stalled load_head must fail closed on shutdown");
-        assert_eq!(status.code(), Code::Unavailable);
-        assert_eq!(ctx.in_flight_rpcs(), 0);
-        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn load_head_or_shutdown_fails_fast_when_already_shutting_down() {
-        let get_calls = Arc::new(AtomicUsize::new(0));
-        let store = StallingGetStore {
-            get_entered: Arc::new(Notify::new()),
-            release_get: Arc::new(Notify::new()),
-            get_calls: Arc::clone(&get_calls),
-        };
-        let (_tx, mut rx) = watch::channel(true);
-        let status = load_head_or_shutdown(&store, "p0", &mut rx)
-            .await
-            .expect_err("already-shut-down must fail fast");
-        assert_eq!(status.code(), Code::Unavailable);
-        assert_eq!(get_calls.load(Ordering::SeqCst), 0);
-    }
-}
+mod tests;

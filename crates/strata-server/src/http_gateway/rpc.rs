@@ -1,5 +1,5 @@
-//! Connect / HTTP-JSON RPC dispatcher invoking live `StrataDataService` and
-//! `StrataAdminService` handlers in-process.
+//! Connect / HTTP-JSON RPC dispatcher invoking live `StrataDataService`, `StrataAdminService`,
+//! and `StrataFeedService` handlers in-process with full `Authorization` header forwarding.
 
 use std::sync::Arc;
 
@@ -7,19 +7,19 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use strata_proto::v1;
-use strata_proto::v1::strata_admin_server::StrataAdmin;
 use strata_proto::v1::strata_data_server::StrataData;
-use tonic::{Request, Status};
+use tonic::Status;
 
 use crate::grpc::ServerContext;
-use crate::grpc::admin_service::StrataAdminService;
 use crate::grpc::data_service::StrataDataService;
 
 use super::HttpResponse;
 use super::codec::{
-    doc_to_json, parse_consistency, parse_ks_ref, parse_patch_op, parse_pattern, parse_tuple_key,
-    parse_version, status_to_http,
+    decode_hex, doc_to_json, encode_hex, parse_batch_op, parse_consistency, parse_durability,
+    parse_json_bytes, parse_ks_ref, parse_patch_op, parse_pattern, parse_tuple_key, parse_version,
+    request_with_auth, status_to_http, version_to_json,
 };
+use super::rpc_admin::dispatch_admin_or_feed;
 
 pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
     HttpResponse::json(
@@ -37,7 +37,7 @@ pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
 pub(super) async fn dispatch_connect_json(
     ctx: &Arc<ServerContext>,
     path: &str,
-    _auth_header: Option<&str>,
+    auth_header: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
     let req_json: Value = if body.is_empty() {
@@ -59,23 +59,30 @@ pub(super) async fn dispatch_connect_json(
         }
     };
 
+    if path == "/strata.v1.StrataData/Scan" {
+        return match handle_scan(ctx, auth_header, &req_json).await {
+            Ok((val, filter_errors)) => {
+                let headers = if filter_errors > 0 {
+                    vec![("Strata-Filter-Errors".to_owned(), filter_errors.to_string())]
+                } else {
+                    Vec::new()
+                };
+                HttpResponse::json_with_headers(200, "OK", &val, headers)
+            }
+            Err(status) => status_to_http(&status),
+        };
+    }
+
     let result = match path {
-        "/strata.v1.StrataAdmin/Health" => Ok(json!({
-            "node_id": ctx.node_id,
-            "zone": ctx.zone,
-            "ready": ctx.is_ready(),
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
-        "/strata.v1.StrataAdmin/GetRouting" => handle_get_routing(ctx, &req_json).await,
-        "/strata.v1.StrataAdmin/ListKeyspaces" => handle_list_keyspaces(ctx, &req_json).await,
-        "/strata.v1.StrataData/Get" => handle_get(ctx, &req_json).await,
-        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, &req_json).await,
-        "/strata.v1.StrataData/Put" => handle_put(ctx, &req_json).await,
-        "/strata.v1.StrataData/Patch" => handle_patch(ctx, &req_json).await,
-        "/strata.v1.StrataData/Delete" => handle_delete(ctx, &req_json).await,
-        "/strata.v1.StrataData/Scan" => handle_scan(ctx, &req_json).await,
-        "/strata.v1.StrataData/Explain" => handle_explain(ctx, &req_json).await,
-        _ => Err(Status::unimplemented(format!("unknown RPC path {path}"))),
+        "/strata.v1.StrataData/Get" => handle_get(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Put" => handle_put(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Patch" => handle_patch(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Delete" => handle_delete(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Batch" => handle_batch(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Explain" => handle_explain(ctx, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Snapshot" => handle_snapshot(ctx, auth_header, &req_json).await,
+        _ => dispatch_admin_or_feed(ctx, path, auth_header, &req_json).await,
     };
 
     match result {
@@ -84,76 +91,32 @@ pub(super) async fn dispatch_connect_json(
     }
 }
 
-async fn handle_get_routing(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
-    let svc = StrataAdminService::new(Arc::downgrade(ctx));
-    let req = v1::GetRoutingRequest {
-        keyspace: Some(parse_ks_ref(body)),
-        known_version: body.get("known_version").and_then(Value::as_u64),
-        min_version: body.get("min_version").and_then(Value::as_u64),
-        version: body.get("version").and_then(Value::as_u64),
-    };
-    let resp = svc.get_routing(Request::new(req)).await?.into_inner();
-    let partitions: Vec<Value> = resp
-        .partitions
-        .into_iter()
-        .map(|p| {
-            json!({
-                "partition_id": p.partition_id,
-                "epoch": p.epoch,
-                "owner_node_id": p.owner_node_id,
-                "owner_addr": p.owner_addr,
-                "replica_addrs": p.replica_addrs,
-                "sealed": p.sealed,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "routing_version": resp.routing_version,
-        "unchanged": resp.unchanged,
-        "partitions": partitions,
-    }))
-}
-
-async fn handle_list_keyspaces(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
-    let svc = StrataAdminService::new(Arc::downgrade(ctx));
-    let ns = body
-        .get("namespace")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_owned();
-    let resp = svc
-        .list_keyspaces(Request::new(v1::ListKeyspacesRequest { namespace: ns }))
-        .await?
-        .into_inner();
-    let list: Vec<Value> = resp
-        .keyspaces
-        .into_iter()
-        .map(|ks| {
-            json!({
-                "namespace": ks.keyspace.as_ref().map_or("default", |r| r.namespace.as_str()),
-                "keyspace": ks.keyspace.as_ref().map_or("", |r| r.keyspace.as_str()),
-                "group_depth": ks.group_depth,
-            })
-        })
-        .collect();
-    Ok(json!({ "keyspaces": list }))
-}
-
-async fn handle_get(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_get(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
     let req = v1::GetRequest {
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
         consistency: parse_consistency(body.get("consistency")),
     };
-    let resp = svc.get(Request::new(req)).await?.into_inner();
+    let resp = svc
+        .get(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     Ok(json!({
         "document": resp.document.as_ref().map(doc_to_json),
         "read_position": resp.read_position,
     }))
 }
 
-async fn handle_get_many(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_get_many(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
     let keys_arr = body
         .get("keys")
@@ -172,7 +135,10 @@ async fn handle_get_many(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value
             .map(str::to_owned),
         consistency: parse_consistency(body.get("consistency")),
     };
-    let mut stream = svc.get_many(Request::new(req)).await?.into_inner();
+    let mut stream = svc
+        .get_many(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     let mut items = Vec::new();
     while let Some(res) = stream.next().await {
         let item = res?;
@@ -185,19 +151,16 @@ async fn handle_get_many(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value
     Ok(json!({ "items": items }))
 }
 
-async fn handle_put(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_put(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
-    let doc_bytes = match body.get("json") {
-        Some(Value::String(s)) => Bytes::from(s.clone().into_bytes()),
-        Some(other) => Bytes::from(
-            serde_json::to_vec(other).map_err(|e| Status::invalid_argument(e.to_string()))?,
-        ),
-        None => return Err(Status::invalid_argument("missing json field")),
-    };
     let req = v1::PutRequest {
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
-        json: doc_bytes,
+        json: parse_json_bytes(body.get("json"))?,
         if_version: parse_version(body.get("if_version")),
         if_not_exists: body
             .get("if_not_exists")
@@ -213,30 +176,38 @@ async fn handle_put(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Sta
             .get("return_previous")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        durability: 0,
+        durability: parse_durability(body.get("durability")),
         never_expire: body
             .get("never_expire")
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let resp = svc.put(Request::new(req)).await?.into_inner();
+    let resp = svc
+        .put(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     Ok(json!({
-        "version": resp.version.map(|v| json!({"epoch": v.epoch, "position": v.position})),
+        "version": resp.version.map(version_to_json),
         "previous": resp.previous.as_ref().map(doc_to_json),
         "deduplicated": resp.deduplicated,
+        "achieved_durability": resp.achieved_durability,
     }))
 }
 
-async fn handle_patch(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_patch(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
     let ops_arr = body
         .get("ops")
         .and_then(Value::as_array)
         .ok_or_else(|| Status::invalid_argument("missing ops array"))?;
-    let mut ops = Vec::with_capacity(ops_arr.len());
-    for raw in ops_arr {
-        ops.push(parse_patch_op(raw)?);
-    }
+    let ops = ops_arr
+        .iter()
+        .map(parse_patch_op)
+        .collect::<Result<Vec<_>, _>>()?;
     let req = v1::PatchRequest {
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
@@ -256,21 +227,29 @@ async fn handle_patch(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, S
             .get("return_document")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        durability: 0,
+        durability: parse_durability(body.get("durability")),
         never_expire: body
             .get("never_expire")
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let resp = svc.patch(Request::new(req)).await?.into_inner();
+    let resp = svc
+        .patch(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     Ok(json!({
-        "version": resp.version.map(|v| json!({"epoch": v.epoch, "position": v.position})),
+        "version": resp.version.map(version_to_json),
         "document": resp.document.as_ref().map(doc_to_json),
         "deduplicated": resp.deduplicated,
+        "achieved_durability": resp.achieved_durability,
     }))
 }
 
-async fn handle_delete(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_delete(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
     let req = v1::DeleteRequest {
         keyspace: Some(parse_ks_ref(body)),
@@ -281,19 +260,91 @@ async fn handle_delete(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        durability: 0,
+        durability: parse_durability(body.get("durability")),
     };
-    let resp = svc.delete(Request::new(req)).await?.into_inner();
+    let resp = svc
+        .delete(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     Ok(json!({
         "deleted": resp.deleted,
-        "version": resp.version.map(|v| json!({"epoch": v.epoch, "position": v.position})),
+        "version": resp.version.map(version_to_json),
         "previous": resp.previous.as_ref().map(doc_to_json),
         "deduplicated": resp.deduplicated,
+        "achieved_durability": resp.achieved_durability,
     }))
 }
 
-async fn handle_scan(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_batch(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
+    let ks = parse_ks_ref(body);
+    let ops_arr = body
+        .get("ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Status::invalid_argument("missing ops array"))?;
+    let ops = ops_arr
+        .iter()
+        .map(|raw| parse_batch_op(raw, &ks))
+        .collect::<Result<Vec<_>, _>>()?;
+    let req = v1::BatchRequest {
+        keyspace: Some(ks),
+        ops,
+        idempotency_key: body
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        durability: parse_durability(body.get("durability")),
+    };
+    let resp = svc
+        .batch(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
+    let results: Vec<Value> = resp
+        .results
+        .into_iter()
+        .map(|r| match r.result {
+            Some(v1::batch_op_result::Result::Put(p)) => json!({
+                "op": "put",
+                "version": p.version.map(version_to_json),
+                "previous": p.previous.as_ref().map(doc_to_json),
+            }),
+            Some(v1::batch_op_result::Result::Patch(p)) => json!({
+                "op": "patch",
+                "version": p.version.map(version_to_json),
+                "document": p.document.as_ref().map(doc_to_json),
+            }),
+            Some(v1::batch_op_result::Result::Delete(d)) => json!({
+                "op": "delete",
+                "deleted": d.deleted,
+                "version": d.version.map(version_to_json),
+                "previous": d.previous.as_ref().map(doc_to_json),
+            }),
+            None => Value::Null,
+        })
+        .collect();
+    Ok(json!({
+        "version": resp.version.map(version_to_json),
+        "results": results,
+        "deduplicated": resp.deduplicated,
+        "achieved_durability": resp.achieved_durability,
+    }))
+}
+
+async fn handle_scan(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<(Value, u64), Status> {
+    let svc = StrataDataService::new(Arc::downgrade(ctx));
+    let page_token = match body.get("page_token").and_then(Value::as_str) {
+        Some(hex) if !hex.is_empty() => Bytes::from(decode_hex(hex)?),
+        _ => Bytes::new(),
+    };
     let req = v1::ScanRequest {
         keyspace: Some(parse_ks_ref(body)),
         pattern: Some(parse_pattern(body.get("pattern"))?),
@@ -306,7 +357,7 @@ async fn handle_scan(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, St
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(100),
-        page_token: Bytes::new(),
+        page_token,
         consistency: parse_consistency(body.get("consistency")),
         include_metrics: body
             .get("include_metrics")
@@ -321,7 +372,7 @@ async fn handle_scan(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, St
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let full = svc.scan(Request::new(req)).await?;
+    let full = svc.scan(request_with_auth(req, auth_header)?).await?;
     let filter_errors = full
         .metadata()
         .get("strata-filter-errors")
@@ -330,18 +381,33 @@ async fn handle_scan(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, St
         .unwrap_or(0);
     let resp = full.into_inner();
     let docs: Vec<Value> = resp.documents.iter().map(doc_to_json).collect();
-    Ok(json!({
-        "documents": docs,
-        "filter_errors": filter_errors,
-        "metrics": resp.metrics.map(|m| json!({
-            "keys_examined": m.keys_examined,
-            "docs_returned": m.docs_returned,
-            "seeks": m.seeks,
-        })),
-    }))
+    let next_page_token =
+        (!resp.next_page_token.is_empty()).then(|| encode_hex(&resp.next_page_token));
+    Ok((
+        json!({
+            "documents": docs,
+            "next_page_token": next_page_token,
+            "filter_errors": filter_errors,
+            "metrics": resp.metrics.map(|m| json!({
+                "keys_examined": m.keys_examined,
+                "docs_returned": m.docs_returned,
+                "seeks": m.seeks,
+                "sst_blocks_read": m.sst_blocks_read,
+                "cache_hits": m.cache_hits,
+                "execution_micros": m.execution_micros,
+                "used_index": m.used_index,
+                "index_name": m.index_name,
+            })),
+        }),
+        filter_errors,
+    ))
 }
 
-async fn handle_explain(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value, Status> {
+async fn handle_explain(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
     let req = v1::ExplainRequest {
         keyspace: Some(parse_ks_ref(body)),
@@ -356,11 +422,77 @@ async fn handle_explain(ctx: &Arc<ServerContext>, body: &Value) -> Result<Value,
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let resp = svc.explain(Request::new(req)).await?.into_inner();
+    let resp = svc
+        .explain(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
     Ok(json!({
         "mode": resp.mode,
         "routing_version": resp.routing_version,
         "pruned_partition_ids": resp.pruned_partition_ids,
         "reverse": resp.reverse,
+    }))
+}
+
+async fn handle_snapshot(
+    ctx: &Arc<ServerContext>,
+    auth_header: Option<&str>,
+    body: &Value,
+) -> Result<Value, Status> {
+    let svc = StrataDataService::new(Arc::downgrade(ctx));
+    let partition_id = body
+        .get("partition_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.partition_id)
+        .to_owned();
+    let resume_after = match body.get("resume_after").and_then(Value::as_str) {
+        Some(hex) if !hex.is_empty() => Bytes::from(decode_hex(hex)?),
+        _ => Bytes::new(),
+    };
+    let batch_size = body
+        .get("batch_size")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(100);
+    let max_batches = body
+        .get("max_batches")
+        .and_then(Value::as_u64)
+        .unwrap_or(64)
+        .clamp(1, 1024);
+    let req = v1::SnapshotRequest {
+        keyspace: Some(parse_ks_ref(body)),
+        partition_id,
+        resume_after,
+        batch_size,
+    };
+    let mut stream = svc
+        .snapshot(request_with_auth(req, auth_header)?)
+        .await?
+        .into_inner();
+    let mut documents = Vec::new();
+    let mut snapshot_position = None;
+    let mut next_resume = String::new();
+    let mut done = true;
+    for _ in 0..max_batches {
+        let Some(res) = stream.next().await else {
+            break;
+        };
+        let batch = res?;
+        snapshot_position = batch.snapshot_position.map(version_to_json);
+        for d in &batch.documents {
+            documents.push(doc_to_json(d));
+        }
+        next_resume = encode_hex(&batch.resume_after);
+        done = batch.done;
+        if done {
+            break;
+        }
+    }
+    Ok(json!({
+        "documents": documents,
+        "snapshot_position": snapshot_position,
+        "resume_after": (!next_resume.is_empty()).then_some(next_resume),
+        "done": done,
     }))
 }

@@ -128,12 +128,29 @@ impl JwtVerifier {
         self.cache.len()
     }
 
+    /// Returns the configured JWT `exp`/`nbf` clock-skew tolerance in seconds.
+    #[must_use]
+    pub const fn clock_skew_secs(&self) -> u64 {
+        self.config.clock_skew_secs
+    }
+
     /// Verifies an `Authorization: Bearer <token>` header at explicit Unix time `now_secs`.
     pub fn verify_bearer(
         &mut self,
         authorization_header: &str,
         now_secs: u64,
     ) -> Result<CallerIdentity, SecurityError> {
+        self.verify_bearer_with_expiry(authorization_header, now_secs)
+            .map(|(identity, _)| identity)
+    }
+
+    /// Verifies an `Authorization: Bearer <token>` header at explicit Unix time `now_secs`,
+    /// returning both the verified [`CallerIdentity`] and the token's `exp` Unix timestamp.
+    pub fn verify_bearer_with_expiry(
+        &mut self,
+        authorization_header: &str,
+        now_secs: u64,
+    ) -> Result<(CallerIdentity, u64), SecurityError> {
         let token = authorization_header
             .strip_prefix("Bearer ")
             .or_else(|| authorization_header.strip_prefix("bearer "))
@@ -148,7 +165,7 @@ impl JwtVerifier {
         let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(cached) = self.cache.get(&token_hash) {
             if cached.exp.saturating_add(self.config.clock_skew_secs) >= now_secs {
-                return Ok(cached.identity.clone());
+                return Ok((cached.identity.clone(), cached.exp));
             }
             self.cache.remove(&token_hash);
         }
@@ -161,7 +178,7 @@ impl JwtVerifier {
                 exp,
             },
         );
-        Ok(identity)
+        Ok((identity, exp))
     }
 
     fn verify_token_uncached(

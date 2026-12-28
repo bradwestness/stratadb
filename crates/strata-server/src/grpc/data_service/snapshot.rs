@@ -12,7 +12,8 @@ use tonic::{Response, Status};
 
 use crate::grpc::convert::{ensure_hosted_keyspace, stored_doc_to_proto, version_to_proto};
 use crate::grpc::{
-    TrackedRpcContext, map_doc_error, map_proto_error, not_owner_status, wait_for_shutdown,
+    TrackedRpcContext, map_doc_error, map_proto_error, not_owner_status, unauthenticated_status,
+    wait_for_shutdown,
 };
 
 use super::lock_owner_store_or_shutdown;
@@ -25,6 +26,7 @@ const SNAPSHOT_CHANNEL_CAPACITY: usize = 32;
 pub(super) fn snapshot_op(
     tracked: TrackedRpcContext,
     req: v1::SnapshotRequest,
+    token_expires_at_s: Option<u64>,
 ) -> Result<Response<SnapshotStream>, Status> {
     validate_snapshot_request(&req).map_err(|e| map_proto_error(&e))?;
     ensure_hosted_keyspace(
@@ -47,7 +49,7 @@ pub(super) fn snapshot_op(
     let initial_resume = (!req.resume_after.is_empty()).then_some(req.resume_after);
     let batch_size = req.batch_size as usize;
     tokio::spawn(async move {
-        stream_snapshot_pages(tracked, initial_resume, batch_size, tx).await;
+        stream_snapshot_pages(tracked, initial_resume, batch_size, token_expires_at_s, tx).await;
     });
     Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
 }
@@ -56,11 +58,18 @@ async fn stream_snapshot_pages(
     tracked: TrackedRpcContext,
     mut resume_after: Option<bytes::Bytes>,
     batch_size: usize,
+    token_expires_at_s: Option<u64>,
     tx: mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
     loop {
         if *shutdown_rx.borrow() || tx.is_closed() {
+            return;
+        }
+        if token_expires_at_s.is_some_and(|exp| tracked.ctx.now_unix_secs() > exp) {
+            let _ = tx
+                .send(Err(unauthenticated_status("bearer token expired")))
+                .await;
             return;
         }
         let mut guard = match lock_owner_store_or_shutdown(&tracked.ctx).await {
