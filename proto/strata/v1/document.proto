@@ -235,7 +235,27 @@ message ExplainResponse {
   bool reverse = 8;
 }
 
-// Client data-plane service for documents, guarded patches, atomic batches, and scans.
+// Request for a single-partition consistent snapshot cut for gap-free Snapshot -> Subscribe handoff.
+message SnapshotRequest {
+  KeyspaceRef keyspace = 1;
+  string partition_id = 2;
+  // Optional exclusive encoded key resume cursor (from previous SnapshotBatch.resume_after).
+  bytes resume_after = 3;
+  // Optional maximum documents per streamed batch (default 256, max 1000).
+  uint32 batch_size = 4;
+}
+
+// One streamed batch from StrataData.Snapshot at a consistent linearizable partition cut.
+message SnapshotBatch {
+  repeated Document documents = 1;
+  // Linearizable commit position at which this batch was read.
+  DocumentVersion snapshot_position = 2;
+  // Last encoded key in this batch (empty on final empty batch); pass as resume_after on retry.
+  bytes resume_after = 3;
+  bool done = 4;
+}
+
+// Client data-plane service for documents, guarded patches, atomic batches, scans, and snapshots.
 service StrataData {
   // Reads one document by full tuple key.
   rpc Get(GetRequest) returns (GetResponse);
@@ -257,4 +277,7 @@ service StrataData {
 
   // Returns the query execution plan and partition pruning for a Scan without executing it.
   rpc Explain(ExplainRequest) returns (ExplainResponse);
+
+  // Streams a consistent single-partition cut for gap-free Snapshot -> Subscribe handoff.
+  rpc Snapshot(SnapshotRequest) returns (stream SnapshotBatch);
 }

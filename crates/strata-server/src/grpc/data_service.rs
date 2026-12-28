@@ -29,6 +29,7 @@ mod oblog;
 mod reads;
 mod routing_guard;
 mod scan;
+mod snapshot;
 use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
 use routing_guard::{build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range};
@@ -124,6 +125,7 @@ pub(super) async fn run_mutation_op<T>(
 
 #[tonic::async_trait]
 impl StrataData for StrataDataService {
+    type SnapshotStream = snapshot::SnapshotStream;
     async fn get(
         &self,
         request: Request<v1::GetRequest>,
@@ -341,6 +343,14 @@ impl StrataData for StrataDataService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let resp = scan::handle_explain(&tracked.ctx, request.into_inner()).await?;
         Ok(Response::new(resp))
+    }
+
+    async fn snapshot(
+        &self,
+        request: Request<v1::SnapshotRequest>,
+    ) -> Result<Response<Self::SnapshotStream>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        snapshot::snapshot_op(tracked, request.into_inner())
     }
 }
 

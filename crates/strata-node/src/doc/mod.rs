@@ -25,6 +25,7 @@ pub mod record;
 mod replay;
 mod replica_view;
 pub mod scan;
+pub mod snapshot;
 mod state;
 pub mod store;
 pub mod ttl;
@@ -60,6 +61,9 @@ pub use replica_view::ReplicaDocumentView;
 pub use scan::{
     CompiledScanPlan, DEFAULT_SCAN_LIMIT, MAX_SCAN_LIMIT, SKIP_SCAN_FALLBACK_EMPTY_SEEKS,
     ScanComponent, ScanMetrics, ScanPage, ScanPattern, ScanRequest,
+};
+pub use snapshot::{
+    DEFAULT_SNAPSHOT_BATCH_SIZE, MAX_SNAPSHOT_BATCH_SIZE, SnapshotPage, SnapshotRequest,
 };
 pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
 pub use store::PartitionDocumentStore;
