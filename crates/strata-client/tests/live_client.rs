@@ -283,3 +283,107 @@ fn processor_poison_isolation_replay_key_pattern_naming_and_uuidv7() {
         .unwrap_err();
     assert!(matches!(err, ClientError::PoisonStop { .. }));
 }
+
+#[tokio::test]
+async fn typed_keyspace_and_token_cache_proactive_and_forced_refresh() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, SystemTime};
+    use stratadb_client::{AccessToken, FnTokenProvider, TokenCache};
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Product {
+        title: String,
+        price: u64,
+    }
+
+    // 1. TokenCache caches valid tokens, refreshes proactively near expiry, and honors force_refresh.
+    let calls = Arc::new(AtomicU32::new(0));
+    let calls_cl = Arc::clone(&calls);
+    let provider = FnTokenProvider::new(move |force_refresh: bool| {
+        let count = calls_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        async move {
+            let tok = if force_refresh {
+                format!("forced-{count}")
+            } else {
+                format!("tok-{count}")
+            };
+            Ok(AccessToken::with_expiry(
+                tok,
+                SystemTime::now() + Duration::from_secs(3600),
+            ))
+        }
+    });
+    let cache = TokenCache::new(None, Some(provider), Duration::from_secs(60));
+    assert!(cache.can_refresh());
+    assert_eq!(
+        cache.get_token(false).await.unwrap().as_deref(),
+        Some("tok-1")
+    );
+    assert_eq!(
+        cache.get_token(false).await.unwrap().as_deref(),
+        Some("tok-1")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cache.get_token(true).await.unwrap().as_deref(),
+        Some("forced-2")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 2. TypedKeyspace<Product> live gRPC CRUD + scan round-trip.
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = dev_config("typed-1".to_owned(), "zone-a".to_owned(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    let node = RunningNode::start(cfg).await.expect("start node");
+
+    let mut client_cfg = ClientConfig::new(format!("http://{}", node.local_addr()));
+    client_cfg.validate_on_start = false;
+    let client = StrataClient::connect(client_cfg).await.expect("connect");
+    let products = client.keyspace::<Product>("default");
+
+    let key = [KeyElement::str("audio"), KeyElement::str("sku-typed")];
+    let prod = Product {
+        title: "Studio Monitor".to_owned(),
+        price: 499,
+    };
+    products
+        .put(
+            &key,
+            &prod,
+            PutOptions {
+                if_not_exists: true,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .expect("typed put");
+
+    let fetched = products
+        .get(&key, None)
+        .await
+        .expect("typed get")
+        .expect("doc present");
+    assert_eq!(fetched.value, prod);
+
+    let scanned = products
+        .scan_pattern("audio:*", ScanOptions::default())
+        .await
+        .expect("typed scan");
+    assert_eq!(scanned.documents.len(), 1);
+    assert_eq!(scanned.documents[0].value, prod);
+
+    products
+        .delete(&key, DeleteOptions::default())
+        .await
+        .expect("typed delete");
+    assert!(
+        products
+            .get(&key, None)
+            .await
+            .expect("get after del")
+            .is_none()
+    );
+
+    node.shutdown().await.expect("shutdown");
+}
