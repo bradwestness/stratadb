@@ -1,10 +1,18 @@
 [package]
-name = "strata-host"
+name = "stratadb-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Host-local filesystem object store, formatted CRC32C journal, and gRPC transport adapters for StrataDB"
+keywords = ["database", "stratadb", "journal", "filesystem", "storage"]
+categories = ["database-implementations", "filesystem"]
+
+[lib]
+name = "strata_host"
 
 [features]
 default = ["grpc", "shared-journal"]

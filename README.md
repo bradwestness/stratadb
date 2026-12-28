@@ -72,15 +72,15 @@ flowchart LR
 
 ```bash
 # 1. Start a zero-config local dev node or multi-node cluster (no Docker or cloud account needed)
-cargo run -p strata-server -- dev
-cargo run -p strata-cli -- local up --nodes 2 --dir /tmp/strata-local
+cargo run -p stratadb-server -- dev
+cargo run -p stratadb-cli -- local up --nodes 2 --dir /tmp/strata-local
 
 # 2. Certify any local directory or cloud bucket against OS1–OS11 and generate strata.toml
-cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
-cargo run -p strata-server -- start --config /tmp/strata.toml
+cargo run -p stratadb-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
+cargo run -p stratadb-server -- start --config /tmp/strata.toml
 
 # 3. Or point directly at any cloud object store via URL (build with --features all-clouds)
-STRATA_STORE_URL="s3://my-bucket?region=us-west-2" cargo run -p strata-server --features all-clouds -- start
+STRATA_STORE_URL="s3://my-bucket?region=us-west-2" cargo run -p stratadb-server --features all-clouds -- start
 
 # 4. Run full local verification gates
 ./scripts/check-code-quality.sh

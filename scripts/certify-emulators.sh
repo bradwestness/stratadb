@@ -97,8 +97,8 @@ if [ "${#TARGETS[@]}" -eq 0 ]; then
 fi
 
 echo "==> Building strata-cli and emulator tests (--features all-clouds) using $ENGINE"
-cargo build -p strata-cli --features all-clouds
-cargo test -p strata-cloud --features all-clouds --no-run
+cargo build -p stratadb-cli --features all-clouds
+cargo test -p stratadb-cloud --features all-clouds --no-run
 
 STRATA_CLI="$REPO_ROOT/target/debug/strata-cli"
 
@@ -146,43 +146,43 @@ certify_s3() {
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="$store_url" \
-  cargo test -p strata-cloud --features all-clouds --test emulator_live \
+  cargo test -p stratadb-cloud --features all-clouds --test emulator_live \
     s3_compatible_live_emulator_passes_full_64mib_os1_through_os11 -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="s3://strata-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     pinned_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="s3://strata-quorum-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     quorum_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_STAGED_QUORUM_S3_URL="s3://strata-staged-quorum-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     staged_healthy_cut_pins_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="s3://strata-staged-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     staged_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="s3://strata-current-staged-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     staged_current_barrier_reclamation_on_s3_compatible -- --ignored --nocapture
 
   AWS_ACCESS_KEY_ID=strata \
   AWS_SECRET_ACCESS_KEY=stratapass \
   STRATA_TEST_S3_URL="s3://strata-shared-journal-reclaim?$store_query" \
-  cargo test -p strata-server --features s3-compatible --lib \
+  cargo test -p stratadb-server --features s3-compatible --lib \
     shared_runtime_reclamation_on_s3_compatible -- --ignored --nocapture
 }
 
@@ -232,13 +232,13 @@ PY
 
   AZURE_STORAGE_ACCOUNT_KEY="$AZURITE_KEY" \
   STRATA_TEST_AZURE_URL="$store_url" \
-  cargo test -p strata-cloud --features all-clouds --test emulator_live \
+  cargo test -p stratadb-cloud --features all-clouds --test emulator_live \
     azure_blob_live_emulator_passes_full_64mib_os1_through_os11 -- --ignored --nocapture
 }
 
 certify_gcs() {
   echo "==> [gcs] Running full 64 MiB OS1-OS11 against spec-faithful GCS XML wire emulator"
-  cargo test -p strata-cloud --features all-clouds --lib \
+  cargo test -p stratadb-cloud --features all-clouds --lib \
     gcs_wire_emulator_passes_full_64mib_os1_through_os11 -- --ignored --nocapture
 
   echo "==> [gcs] Starting fake-gcs-server ($FAKE_GCS_IMAGE) on 127.0.0.1:$FAKE_GCS_PORT"
@@ -258,7 +258,7 @@ certify_gcs() {
 
   GOOGLE_BEARER_TOKEN=emulator-token \
   STRATA_TEST_FAKE_GCS_URL="$store_url" \
-  cargo test -p strata-cloud --features all-clouds --test emulator_live \
+  cargo test -p stratadb-cloud --features all-clouds --test emulator_live \
     gcs_fake_gcs_server_smoke_and_precondition_gap_detection -- --ignored --nocapture
 }
 

@@ -3,15 +3,15 @@
 //! `KeyPattern::parse`, `FieldNamingPolicy`, and RFC 9562 `UUIDv7` generation.
 
 use bytes::Bytes;
-use strata_client::{
+use strata_node::security::LocalStaticKms;
+use strata_server::RunningNode;
+use strata_server::config::dev_config;
+use stratadb_client::{
     BatchMutation, ChangeFeedProcessor, ClientConfig, ClientError, DeleteOptions, EmbeddedClient,
     FeedBatchRecord, FieldEncryptor, FieldNamingPolicy, KeyElement, KeyPattern, KeyspaceRef,
     MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatternElem, PoisonPolicy, PutOptions, ReadMode,
     ScanOptions, StrataClient, build_uuidv7, parse_key_pattern_string, translate_field_name,
 };
-use strata_node::security::LocalStaticKms;
-use strata_server::RunningNode;
-use strata_server::config::dev_config;
 use tempfile::TempDir;
 
 #[tokio::test]

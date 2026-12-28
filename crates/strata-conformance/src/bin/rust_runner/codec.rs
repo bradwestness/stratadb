@@ -3,9 +3,9 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use serde_json::Value;
-use strata_client::{ClientError, DocVersion, PatchOp};
 use strata_conformance::protocol::RunnerResponse;
 use strata_keys::{KeyElement, KeyPattern, PatternElem};
+use stratadb_client::{ClientError, DocVersion, PatchOp};
 use uuid::Uuid;
 
 pub(crate) fn parse_typed_element(item: &Value) -> Result<KeyElement> {

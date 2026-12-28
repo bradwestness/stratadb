@@ -110,7 +110,7 @@ jobs:
       - name: Run Clippy (all, pedantic, cognitive complexity & length caps)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Clippy on cloud adapters (--features all-clouds)
-        run: cargo clippy -p strata-cloud -p strata-cli --features all-clouds --all-targets -- -D warnings
+        run: cargo clippy -p stratadb-cloud -p stratadb-cli --features all-clouds --all-targets -- -D warnings
       - name: Check Rust API docs (zero warnings / broken links)
         env:
           RUSTDOCFLAGS: -D warnings
@@ -118,7 +118,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run cloud adapter & GCS wire tests (--features all-clouds)
-        run: cargo test -p strata-cloud -p strata-cli --features all-clouds
+        run: cargo test -p stratadb-cloud -p stratadb-cli --features all-clouds
 
   substrate-emulators:
     runs-on: ubuntu-latest

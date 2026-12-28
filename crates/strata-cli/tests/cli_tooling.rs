@@ -4,9 +4,9 @@ use tokio::process::Command as AsyncCommand;
 
 use bytes::Bytes;
 use serde_json::Value;
-use strata_client::{ClientConfig, KeyElement, KeyspaceRef, PutOptions, StrataClient};
 use strata_server::RunningNode;
 use strata_server::config::dev_config;
+use stratadb_client::{ClientConfig, KeyElement, KeyspaceRef, PutOptions, StrataClient};
 use tempfile::TempDir;
 
 #[test]

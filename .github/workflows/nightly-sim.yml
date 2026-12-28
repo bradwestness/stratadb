@@ -28,4 +28,4 @@ jobs:
       - name: Run deterministic strata-sim suite (release)
         run: cargo test --release -p strata-sim -- --nocapture
       - name: Run benchmark regression budgets
-        run: cargo test --release -p strata-node --test bench_budgets
+        run: cargo test --release -p stratadb-node --test bench_budgets

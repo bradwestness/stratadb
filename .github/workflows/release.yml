@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify packaging and gates without publishing to crates.io"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-crates:
+    name: Publish Rust crates to crates.io (Trusted Publishing)
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify release version matches Cargo.toml
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          echo "Workspace version: ${ws_version}"
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            tag_version="${REF_NAME#v}"
+            if [[ "$tag_version" != "$ws_version" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match Cargo.toml workspace version ${ws_version}"
+              exit 1
+            fi
+          fi
+          echo "version=${ws_version}" >> "$GITHUB_OUTPUT"
+        id: meta
+
+      - name: Verify quality, lint, doc, and test gates
+        run: |
+          ./scripts/check-code-quality.sh
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p stratadb-cloud -p stratadb-cli --features all-clouds --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib
+          cargo test --workspace
+
+      - name: Dry-run crate packaging check
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          cargo package --workspace \
+            --exclude strata-sim \
+            --exclude strata-conformance \
+            --exclude strata-code-quality \
+            --locked
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish workspace crates to crates.io in dependency order
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          CRATES=(
+            stratadb-keys
+            stratadb-substrate
+            stratadb-proto
+            stratadb-node
+            stratadb-host
+            stratadb-cloud
+            stratadb-server
+            stratadb-client
+            stratadb-cli
+          )
+          wait_for_index() {
+            local crate="$1"
+            for _ in $(seq 1 30); do
+              local code
+              code="$(curl -s -o /dev/null -w "%{http_code}" -A "stratadb-release-bot" \
+                "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
+              if [[ "$code" == "200" ]]; then
+                return 0
+              fi
+              sleep 2
+            done
+          }
+          for crate in "${CRATES[@]}"; do
+            status="$(curl -s -o /dev/null -w "%{http_code}" -A "stratadb-release-bot" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
+            if [[ "$status" == "200" ]]; then
+              echo "==> Skipping ${crate} v${VERSION} (already published)"
+              continue
+            fi
+            echo "==> Publishing ${crate} v${VERSION}"
+            cargo publish -p "$crate" --locked
+            wait_for_index "$crate"
+          done
+
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: publish-crates
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists."
+          else
+            gh release create "$TAG" --title "StrataDB ${TAG}" --generate-notes
+          fi

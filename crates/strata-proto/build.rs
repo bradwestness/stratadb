@@ -18,7 +18,12 @@ const PROTO_FILES: &[&str] = &[
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let proto_root = manifest_dir.join("../../proto");
+    let local_proto = manifest_dir.join("proto");
+    let proto_root = if local_proto.join("strata/v1/types.proto").exists() {
+        local_proto
+    } else {
+        manifest_dir.join("../../proto")
+    };
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     println!("cargo:rerun-if-changed={}", proto_root.display());
