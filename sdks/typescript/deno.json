@@ -1,0 +1,17 @@
+{
+  "name": "@stratadb/client",
+  "version": "0.1.0",
+  "nodeModulesDir": "none",
+  "exports": "./src/mod.ts",
+  "tasks": {
+    "check": "deno check src/mod.ts runner.ts tests/sdk_test.ts",
+    "lint": "deno lint src runner.ts tests",
+    "fmt:check": "deno fmt --check src runner.ts tests",
+    "test": "deno test --allow-net --allow-env tests/sdk_test.ts"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "exactOptionalPropertyTypes": false
+  }
+}
