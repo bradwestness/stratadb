@@ -1,9 +1,9 @@
 //! Committed document state layered over an optional immutable base.
 
-use std::{any::Any, collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{any::Any, collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use strata_substrate::{LogPosition, ObjectStore};
+use strata_substrate::{LogPosition, MonoTime, ObjectStore};
 
 use crate::sst::{
     BaseSnapshot, FillAdmission,
@@ -39,6 +39,8 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
 pub(super) struct DocumentState {
     live: BTreeMap<Bytes, StoredDocument>,
     deleted: BTreeMap<Bytes, LogPosition>,
+    overlay_bytes: usize,
+    oldest_unfolded_at: Option<MonoTime>,
     base: Option<Arc<dyn DocumentBase>>,
     base_version: u64,
     base_prefix: Option<ManifestPrefix>,
@@ -98,8 +100,37 @@ impl DocumentState {
         }
         self.live.retain(|_, row| row.version.position > covered);
         self.deleted.retain(|_, position| *position > covered);
+        self.overlay_bytes = self.overlay_cost();
+        if self.live.is_empty() && self.deleted.is_empty() {
+            self.oldest_unfolded_at = None;
+        }
         self.install_base(base);
         true
+    }
+
+    pub(super) const fn memtable_bytes(&self) -> u64 {
+        self.overlay_bytes as u64
+    }
+
+    pub(super) fn note_unfolded_write(&mut self, now: MonoTime) {
+        if self.oldest_unfolded_at.is_none() && (!self.live.is_empty() || !self.deleted.is_empty())
+        {
+            self.oldest_unfolded_at = Some(now);
+        }
+    }
+
+    pub(super) fn note_base_advanced(&mut self, now: MonoTime) {
+        if self.live.is_empty() && self.deleted.is_empty() {
+            self.oldest_unfolded_at = None;
+        } else {
+            self.oldest_unfolded_at = Some(now);
+        }
+    }
+
+    pub(super) fn fold_age(&self, now: MonoTime) -> Duration {
+        self.oldest_unfolded_at.map_or(Duration::ZERO, |first| {
+            Duration::from_nanos(now.0.saturating_sub(first.0))
+        })
     }
 
     // Charge a fixed allowance for BTreeMap nodes and row/Bytes metadata in
@@ -154,6 +185,7 @@ impl DocumentState {
 
     pub(super) fn load_documents(&mut self, live: BTreeMap<Bytes, StoredDocument>) {
         self.live = live;
+        self.overlay_bytes = self.overlay_cost();
     }
 
     pub(super) fn resident_document_count(&self) -> usize {
@@ -181,6 +213,7 @@ impl DocumentState {
         version: DocumentVersion,
         updated_at_micros: i64,
     ) {
+        let prev = self.current_row_cost(key);
         if let Some(json) = value {
             self.deleted.remove(key);
             self.live.insert(
@@ -192,10 +225,20 @@ impl DocumentState {
                     updated_at_micros,
                 },
             );
+            self.overlay_bytes = self
+                .overlay_bytes
+                .saturating_sub(prev)
+                .saturating_add(Self::row_cost(key, Some(json)));
         } else {
             self.live.remove(key);
             if self.keep_tombstones {
                 self.deleted.insert(key.clone(), version.position);
+                self.overlay_bytes = self
+                    .overlay_bytes
+                    .saturating_sub(prev)
+                    .saturating_add(Self::row_cost(key, None));
+            } else {
+                self.overlay_bytes = self.overlay_bytes.saturating_sub(prev);
             }
         }
     }

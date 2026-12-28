@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use strata_substrate::{
@@ -16,6 +17,7 @@ use crate::coord::{CoordError, PartitionHead};
 use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
+use super::hysteresis::RegrowHysteresis;
 use super::quorum_recovery::{
     ActivationProposal, PeerProbeOutcome, probe_current_peers, validate_owner_head,
 };
@@ -43,6 +45,7 @@ pub struct PartitionOwner {
     pub(super) peer_first_failure_at: BTreeMap<String, MonoTime>,
     pub(super) learner_next_pos: BTreeMap<String, LogPosition>,
     pub(super) learner_durable: BTreeMap<String, (Epoch, LogPosition)>,
+    pub(super) regrow_hysteresis: Box<RegrowHysteresis>,
     pub(super) commit_index: LogPosition,
     pub(super) degraded_uploaded_pos: LogPosition,
     pub(super) degraded_committed_uploaded_pos: LogPosition,
@@ -88,6 +91,7 @@ impl PartitionOwner {
             peer_first_failure_at: BTreeMap::new(),
             learner_next_pos: BTreeMap::new(),
             learner_durable: BTreeMap::new(),
+            regrow_hysteresis: Box::default(),
             commit_index: LogPosition(0),
             degraded_uploaded_pos: LogPosition(0),
             degraded_committed_uploaded_pos: LogPosition(0),
@@ -126,6 +130,16 @@ impl PartitionOwner {
     #[must_use]
     pub const fn is_stepped_down(&self) -> bool {
         self.stepped_down
+    }
+
+    /// Returns the worst-case elapsed time since an active peer started failing acknowledgements.
+    #[must_use]
+    pub fn replica_lag(&self, now: MonoTime) -> Duration {
+        self.peer_first_failure_at
+            .values()
+            .map(|first| Duration::from_nanos(now.0.saturating_sub(first.0)))
+            .max()
+            .unwrap_or(Duration::ZERO)
     }
 
     /// Runs epoch recovery (`A1`, `A2`, `A4`, `A5`, `A6`):

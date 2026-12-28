@@ -74,6 +74,18 @@ impl PartitionDocumentStore {
         self.state.resident_document_count()
     }
 
+    /// Returns the estimated resident memtable overlay size in bytes for backpressure (`I12`).
+    #[must_use]
+    pub const fn memtable_bytes(&self) -> u64 {
+        self.state.memtable_bytes()
+    }
+
+    /// Returns the monotonic age of the oldest unfolded write in the memtable overlay (`I12`).
+    #[must_use]
+    pub fn fold_age(&self, now: MonoTime) -> std::time::Duration {
+        self.state.fold_age(now)
+    }
+
     /// Returns the number of cached durable idempotency entries currently retained.
     #[must_use]
     pub fn idempotency_count(&self) -> usize {
@@ -444,6 +456,7 @@ impl PartitionDocumentStore {
             }
         };
         self.sync_applied_log().await?;
+        self.state.note_unfolded_write(env.clock().now());
         let point = self
             .owner
             .local_replica()

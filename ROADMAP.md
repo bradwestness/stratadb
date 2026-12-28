@@ -4,8 +4,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ## Now — Phase 2: Tiered Storage & Base Store
 
-- **Phase 2.3 — Regrow flap hysteresis & graduated backpressure** ([docs/operations.md](docs/operations.md#2-graduated-backpressure), [specs/protocol.md](specs/protocol.md#55-degraded-mode--shrink--regrow-rf-2--rf-1--rf-2))
-  - Add RF-2 regrow flap hysteresis and graduated `RetryAfter` backpressure across upload lag, fold lag, replica lag, memtable memory, and retained journal disk (`I12`).
 - **Phase 2.4 — Stateless `object` & `memory-object` profiles** ([specs/protocol.md](specs/protocol.md#6-stateless-object-store-log-object--memory-object-profiles))
   - Wire the unified Phase 2.1 segment uploader for stateless nodes (`100 ms` default idle-silent flush tick tunable `25 ms`–`1000 ms`, `max_in_flight = 1..=4`, contiguous `seq` prefix commit, first-gap `STFN` fencing), coalesced owner read-index checks, and `Follow` streams for `memory-object` warm followers, verified by `O1`/`O2`.
 - **Phase 2.5 — Document TTL, expiry sweeper & `DeleteRange`** ([specs/formats.md](specs/formats.md#41-sstable-binary-layout-stst), [specs/proto.md](specs/proto.md#24-per-write-options--ttl))

@@ -5,6 +5,7 @@
 //! `strata-sim`.
 
 pub mod archive;
+pub mod backpressure;
 pub mod coord;
 pub mod doc;
 pub mod hlc;

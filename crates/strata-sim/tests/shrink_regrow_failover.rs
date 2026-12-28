@@ -15,8 +15,8 @@ use strata_node::coord::{
 };
 use strata_node::repl::{
     CommitOutcome, FailoverOutcome, LogRecord, PartitionOwner, ReconfigAction, ReconfigPolicy,
-    ReplError, ReplicaState, compute_archive_fence, select_learner_candidate,
-    takeover_and_activate,
+    RegrowHysteresisConfig, ReplError, ReplicaState, compute_archive_fence,
+    select_learner_candidate, takeover_and_activate,
 };
 use strata_sim::{
     CommittedRecord, EpochConfig, FaultEvent, HistoryOracle, LivenessOracle, NetworkFaults,
@@ -132,12 +132,9 @@ async fn count_degraded_segments<S: ObjectStore>(store: &S) -> usize {
 
 fn fast_policy() -> ReconfigPolicy {
     ReconfigPolicy {
-        peer_ack_timeout: Duration::from_secs(2),
-        retry_backoff: Duration::from_millis(100),
-        target_rf: 2,
         learner_catchup_lag: 16,
-        max_catchup_chunks_per_tick: 64,
-        require_distinct_zone: true,
+        hysteresis: RegrowHysteresisConfig::immediate(),
+        ..ReconfigPolicy::default()
     }
 }
 

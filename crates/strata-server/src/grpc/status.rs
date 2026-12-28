@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
+use strata_node::backpressure::BackpressureSignal;
 use strata_node::coord::CoordError;
 use strata_node::doc::{DocError, PatchError};
 use strata_node::repl::ReplError;
@@ -45,16 +46,27 @@ fn unavailable_detail(
     })
 }
 
-pub(crate) fn archive_backpressure() -> Status {
+pub(crate) fn backpressure_status(delay_ms: u64, signal: BackpressureSignal) -> Status {
+    let proto_signal = match signal {
+        BackpressureSignal::UploadLag => v1::BackpressureSignal::UploadLag,
+        BackpressureSignal::FoldLag => v1::BackpressureSignal::FoldLag,
+        BackpressureSignal::ReplicaLag => v1::BackpressureSignal::ReplicaLag,
+        BackpressureSignal::MemtableMemory => v1::BackpressureSignal::MemtableMemory,
+        BackpressureSignal::LocalDisk => v1::BackpressureSignal::LocalDisk,
+    };
     status_with_detail(
         Code::ResourceExhausted,
-        "too many mutations awaiting archive confirmation for this partition",
+        "partition write admission throttled by backpressure",
         "BACKPRESSURE",
         Some(v1::error_detail::Detail::RetryAfter(v1::RetryAfter {
-            delay_ms: 100,
-            signal: v1::BackpressureSignal::UploadLag as i32,
+            delay_ms,
+            signal: proto_signal as i32,
         })),
     )
+}
+
+pub(crate) fn archive_backpressure() -> Status {
+    backpressure_status(100, BackpressureSignal::UploadLag)
 }
 
 pub(crate) fn archive_timeout() -> Status {

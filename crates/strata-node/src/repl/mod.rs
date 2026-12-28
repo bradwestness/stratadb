@@ -11,6 +11,7 @@ pub mod error;
 pub mod failover;
 mod fenced_activation;
 mod fenced_restore;
+pub mod hysteresis;
 pub mod owner;
 mod probe;
 mod protected_takeover;
@@ -44,6 +45,10 @@ pub use fenced_restore::{
 };
 pub(crate) use fenced_restore::{
     MAX_FENCED_RESTORE_ENTRIES, MAX_PLANNED_RESTORE_SLOTS, PLANNED_RESTORE_PASSES, ReplayBudget,
+};
+pub use hysteresis::{
+    DEFAULT_FLAP_BACKOFF_CAP, DEFAULT_FLAP_BACKOFF_STEP, DEFAULT_FLAP_BACKOFF_WINDOW,
+    DEFAULT_PROMOTION_STABILITY, RegrowHysteresisConfig,
 };
 pub use owner::{JournalCutOwner, PartitionOwner};
 pub use protected_takeover::{
