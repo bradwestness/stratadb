@@ -10,6 +10,7 @@ mod base_recovery;
 mod delete_range;
 pub mod error;
 mod expiry_sweeper;
+pub mod explain;
 mod fold;
 mod group_cap;
 mod idempotency;
@@ -23,6 +24,7 @@ mod reclaimed_replay;
 pub mod record;
 mod replay;
 mod replica_view;
+pub mod scan;
 mod state;
 pub mod store;
 pub mod ttl;
@@ -41,6 +43,7 @@ pub use error::{DocError, PatchError};
 pub use expiry_sweeper::{
     DEFAULT_MAX_EXPIRED_DELETES_PER_SWEEP, ExpirySweepConfig, ExpirySweepReport,
 };
+pub use explain::{ExplainMode, ExplainPlan, explain_scan};
 pub use fold::{
     CommittedFold, DocumentCompaction, FoldAdoption, FoldError, FoldMeasurement,
     PreparedDocumentCompaction, PublishedFold,
@@ -54,6 +57,10 @@ pub use reclaimed_replay::{
 };
 pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
 pub use replica_view::ReplicaDocumentView;
+pub use scan::{
+    CompiledScanPlan, DEFAULT_SCAN_LIMIT, MAX_SCAN_LIMIT, SKIP_SCAN_FALLBACK_EMPTY_SEEKS,
+    ScanComponent, ScanMetrics, ScanPage, ScanPattern, ScanRequest,
+};
 pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
 pub use store::PartitionDocumentStore;
 pub use ttl::{DeleteReason, DocumentExpiry, TtlMode, WriteExpiry};

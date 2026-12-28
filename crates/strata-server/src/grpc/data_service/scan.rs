@@ -1,0 +1,197 @@
+//! Single-partition `Scan` and `Explain` gRPC handlers for `StrataDataService`.
+
+use std::num::NonZeroU64;
+
+use strata_node::catalog::{load_keyspace_schema, load_latest_routing};
+use strata_node::coord::PartitionState;
+use strata_node::doc::{ExplainMode, ScanComponent, ScanPattern, ScanRequest, explain_scan};
+use strata_proto::v1;
+use strata_proto::validate::{
+    validate_explain_request, validate_keyspace_ref, validate_scan_request,
+};
+use strata_substrate::Env;
+use tonic::Status;
+
+use crate::grpc::convert::{ensure_hosted_keyspace, key_value_to_element, stored_doc_to_proto};
+use crate::grpc::{ServerContext, map_doc_error, map_proto_error, wait_for_shutdown};
+
+use super::routing_guard::build_moved_status;
+use super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
+
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+pub(super) async fn handle_scan(
+    ctx: &ServerContext,
+    req: v1::ScanRequest,
+) -> Result<v1::ScanResponse, Status> {
+    if req.filter_cel.is_some() {
+        return Err(Status::unimplemented(
+            "CEL filter_cel pushdown is not yet implemented",
+        ));
+    }
+    if req.index_hint.is_some() {
+        return Err(Status::unimplemented(
+            "secondary index_hint is not yet implemented",
+        ));
+    }
+    validate_scan_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (ns, ks) = validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
+
+    let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
+    let total_levels = lookup_key_level_count(ctx, ns, ks).await;
+    let domain_req = ScanRequest {
+        pattern,
+        total_levels,
+        limit: req.limit as usize,
+        page_token: (!req.page_token.is_empty()).then_some(req.page_token),
+        reverse: req.reverse,
+        include_metrics: req.include_metrics,
+    };
+
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    let mut guard = lock_owner_store_or_shutdown(ctx).await?;
+    if guard.owner().head().state == PartitionState::Split {
+        let head = guard.owner().head().clone();
+        drop(guard);
+        return Err(build_moved_status(ctx, &head).await);
+    }
+    let page = if req.consistency == v1::ReadConsistency::Eventual as i32 {
+        run_store_op_or_cancel(
+            &mut shutdown_rx,
+            guard.scan_eventual(ctx.env.as_ref(), &domain_req),
+        )
+        .await?
+        .map_err(|e| map_doc_error(&e))?
+    } else {
+        run_store_op_or_cancel(
+            &mut shutdown_rx,
+            guard.scan_linearizable(ctx.env.as_ref(), &domain_req),
+        )
+        .await?
+        .map_err(|e| map_doc_error(&e))?
+    };
+    drop(guard);
+
+    let documents = page
+        .documents
+        .into_iter()
+        .map(stored_doc_to_proto)
+        .collect::<Result<Vec<_>, _>>()?;
+    let metrics = req.include_metrics.then_some(v1::QueryMetrics {
+        keys_examined: page.metrics.keys_examined,
+        docs_returned: page.metrics.docs_returned,
+        seeks: page.metrics.seeks,
+        sst_blocks_read: page.metrics.sst_blocks_read,
+        cache_hits: page.metrics.cache_hits,
+        execution_micros: page.metrics.execution_micros,
+        used_index: false,
+        index_name: String::new(),
+    });
+    Ok(v1::ScanResponse {
+        documents,
+        next_page_token: page.next_page_token.unwrap_or_default(),
+        metrics,
+    })
+}
+
+pub(super) async fn handle_explain(
+    ctx: &ServerContext,
+    req: v1::ExplainRequest,
+) -> Result<v1::ExplainResponse, Status> {
+    validate_explain_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (ns, ks) = validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
+
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    let store = ctx.env.primary_store();
+    let routing = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = load_latest_routing(store, DEFAULT_GENERATION, ns, ks) => {
+            res.ok().map(|(table, _)| table)
+        }
+    };
+    if routing.is_none() && (ns != ctx.namespace || ks != ctx.keyspace) {
+        return Err(Status::not_found(format!("keyspace {ns}/{ks} not found")));
+    }
+    let total_levels = lookup_key_level_count(ctx, ns, ks).await;
+    let plan = explain_scan(
+        &pattern,
+        total_levels,
+        req.reverse,
+        routing.as_ref(),
+        Some(ctx.partition_id.as_str()),
+    )
+    .map_err(|e| map_doc_error(&e))?;
+
+    let mode = match plan.mode {
+        ExplainMode::Exact => v1::ScanPlanMode::Exact,
+        ExplainMode::Prefix => v1::ScanPlanMode::Prefix,
+        ExplainMode::SkipScan => v1::ScanPlanMode::SkipScan,
+        ExplainMode::Full => v1::ScanPlanMode::Full,
+    };
+    Ok(v1::ExplainResponse {
+        mode: mode as i32,
+        start_key: plan.start_key,
+        end_key: plan.end_key,
+        skip_levels: plan
+            .skip_levels
+            .into_iter()
+            .filter_map(|lvl| u32::try_from(lvl).ok())
+            .collect(),
+        routing_version: plan.routing_version,
+        pruned_partition_ids: plan.pruned_partition_ids,
+        skip_scan_fallback_threshold: u32::try_from(plan.skip_scan_fallback_threshold)
+            .unwrap_or(u32::MAX),
+        reverse: plan.reverse,
+    })
+}
+
+async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &str) -> usize {
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => 0,
+        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+            res.map_or(0, |(schema, _)| schema.key_levels.len())
+        }
+    }
+}
+
+fn proto_pattern_to_domain(pattern: Option<&v1::KeyPattern>) -> Result<ScanPattern, Status> {
+    let Some(proto_pat) = pattern else {
+        return Ok(ScanPattern::new());
+    };
+    let mut components = Vec::with_capacity(proto_pat.components.len());
+    for comp in &proto_pat.components {
+        let converted = match comp.matcher.as_ref() {
+            None => {
+                return Err(Status::invalid_argument(
+                    "missing KeyComponentMatcher oneof",
+                ));
+            }
+            Some(v1::key_component_matcher::Matcher::Exact(kv)) => {
+                ScanComponent::Exact(key_value_to_element(kv)?)
+            }
+            Some(v1::key_component_matcher::Matcher::Any(_)) => ScanComponent::Any,
+            Some(v1::key_component_matcher::Matcher::Range(r)) => {
+                let start = r
+                    .start
+                    .as_ref()
+                    .map(|kv| Ok::<_, Status>((key_value_to_element(kv)?, r.start_inclusive)))
+                    .transpose()?;
+                let end = r
+                    .end
+                    .as_ref()
+                    .map(|kv| Ok::<_, Status>((key_value_to_element(kv)?, r.end_inclusive)))
+                    .transpose()?;
+                ScanComponent::Range { start, end }
+            }
+        };
+        components.push(converted);
+    }
+    Ok(ScanPattern { components })
+}

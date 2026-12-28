@@ -275,6 +275,25 @@ pub fn validate_scan_request(req: &v1::ScanRequest) -> Result<(), ProtoError> {
     Ok(())
 }
 
+/// Validates a client [`v1::ExplainRequest`] at the gRPC boundary.
+pub fn validate_explain_request(req: &v1::ExplainRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    validate_key_pattern(req.pattern.as_ref())?;
+    if let Some(cel) = &req.filter_cel
+        && cel.len() > MAX_CEL_EXPR_BYTES
+    {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "filter_cel",
+            size: cel.len(),
+            limit: MAX_CEL_EXPR_BYTES,
+        });
+    }
+    if let Some(hint) = &req.index_hint {
+        validate_identifier("index_hint", hint)?;
+    }
+    Ok(())
+}
+
 fn validate_patch_op(op: &v1::PatchOp) -> Result<usize, ProtoError> {
     match op.op.as_ref() {
         None => Err(ProtoError::MissingField { field: "ops.op" }),

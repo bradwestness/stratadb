@@ -6,7 +6,7 @@ use bytes::Bytes;
 use strata_substrate::{LogPosition, MonoTime, ObjectStore};
 
 use crate::sst::{
-    BaseSnapshot, FillAdmission, SstExpiryScanStats, SstRecord,
+    BaseSnapshot, FillAdmission, SstExpiryScanStats, SstRecord, SstScanStats,
     manifest::{ManifestPrefix, SstManifest},
 };
 
@@ -23,13 +23,21 @@ type BaseLookup<'a> =
 type BaseExpiryScan<'a> = Pin<
     Box<dyn Future<Output = Result<(Vec<SstRecord>, SstExpiryScanStats), DocError>> + Send + 'a>,
 >;
-type BaseRangeScan<'a> =
-    Pin<Box<dyn Future<Output = Result<BTreeMap<Bytes, SstRecord>, DocError>> + Send + 'a>>;
+type BaseRangeScan<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<(BTreeMap<Bytes, SstRecord>, SstScanStats), DocError>>
+            + Send
+            + 'a,
+    >,
+>;
+type BaseSeek<'a> =
+    Pin<Box<dyn Future<Output = Result<(Option<SstRecord>, SstScanStats), DocError>> + Send + 'a>>;
 
 trait DocumentBase: Any + Send + Sync {
     fn lookup<'a>(&'a self, key: &'a [u8], admission: FillAdmission) -> BaseLookup<'a>;
     fn scan_expiring(&self, now_us: u64) -> BaseExpiryScan<'_>;
-    fn scan_range<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a>;
+    fn scan_range_with_stats<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a>;
+    fn seek_ge<'a>(&'a self, seek_key: &'a [u8], end: &'a [u8]) -> BaseSeek<'a>;
 }
 
 impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
@@ -52,8 +60,12 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
         Box::pin(async move { Ok(self.scan_expiring(now_us).await?) })
     }
 
-    fn scan_range<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a> {
-        Box::pin(async move { Ok(self.scan_range(start, end).await?) })
+    fn scan_range_with_stats<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a> {
+        Box::pin(async move { Ok(self.scan_range_with_stats(start, end).await?) })
+    }
+
+    fn seek_ge<'a>(&'a self, seek_key: &'a [u8], end: &'a [u8]) -> BaseSeek<'a> {
+        Box::pin(async move { Ok(self.seek_ge(seek_key, end).await?) })
     }
 }
 
@@ -233,10 +245,29 @@ impl DocumentState {
         start: &[u8],
         end: &[u8],
     ) -> Result<BTreeMap<Bytes, SstRecord>, DocError> {
+        Ok(self.scan_base_range_with_stats(start, end).await?.0)
+    }
+
+    pub(super) async fn scan_base_range_with_stats(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<(BTreeMap<Bytes, SstRecord>, SstScanStats), DocError> {
         let Some(base) = &self.base else {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), SstScanStats::default()));
         };
-        base.scan_range(start, end).await
+        base.scan_range_with_stats(start, end).await
+    }
+
+    pub(super) async fn seek_base_ge(
+        &self,
+        seek_key: &[u8],
+        end: &[u8],
+    ) -> Result<(Option<SstRecord>, SstScanStats), DocError> {
+        let Some(base) = &self.base else {
+            return Ok((None, SstScanStats::default()));
+        };
+        base.seek_ge(seek_key, end).await
     }
 
     pub(super) fn resident_document_count(&self) -> usize {

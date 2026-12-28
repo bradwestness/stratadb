@@ -28,6 +28,7 @@ mod mutation;
 mod oblog;
 mod reads;
 mod routing_guard;
+mod scan;
 use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
 use routing_guard::{build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range};
@@ -326,11 +327,20 @@ impl StrataData for StrataDataService {
 
     async fn scan(
         &self,
-        _request: Request<v1::ScanRequest>,
+        request: Request<v1::ScanRequest>,
     ) -> Result<Response<v1::ScanResponse>, Status> {
-        Err(Status::unimplemented(
-            "Scan is not yet implemented (planned for Phase 3)",
-        ))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let resp = scan::handle_scan(&tracked.ctx, request.into_inner()).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn explain(
+        &self,
+        request: Request<v1::ExplainRequest>,
+    ) -> Result<Response<v1::ExplainResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let resp = scan::handle_explain(&tracked.ctx, request.into_inner()).await?;
+        Ok(Response::new(resp))
     }
 }
 
