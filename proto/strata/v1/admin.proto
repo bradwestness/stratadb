@@ -105,12 +105,40 @@ message ApplySchemaRequest {
   repeated KeyspaceSpec keyspaces = 2;
   // When true, computes the migration plan without mutating cluster metadata.
   bool dry_run = 3;
+  // Optional per-keyspace optimistic schema_version guards (`SCHEMA_VERSION_CONFLICT` on drift).
+  map<string, uint64> expected_schema_versions = 4;
+  // Optional list of keyspace names in `namespace` to soft-drop.
+  repeated string drop_keyspaces = 5;
+  // Optional soft-drop grace period in whole seconds (defaults to 7 days when unset).
+  optional uint64 drop_grace_seconds = 6;
 }
 
 // Result of planning or applying a declarative schema change.
 message ApplySchemaResponse {
   bool applied = 1;
   repeated SchemaChange changes = 2;
+}
+
+// Request to soft-drop a keyspace with a configurable grace period before purge.
+message DropKeyspaceRequest {
+  KeyspaceRef keyspace = 1;
+  optional uint64 grace_period_seconds = 2;
+}
+
+// Confirmation of soft-dropping a keyspace.
+message DropKeyspaceResponse {
+  bool dropped = 1;
+  uint64 purge_after_ms = 2;
+}
+
+// Request to restore a soft-dropped keyspace prior to its purge deadline.
+message UndropKeyspaceRequest {
+  KeyspaceRef keyspace = 1;
+}
+
+// Confirmation of restoring a soft-dropped keyspace.
+message UndropKeyspaceResponse {
+  bool restored = 1;
 }
 
 // Request for secondary index recommendations based on observed Scan telemetry.
@@ -230,6 +258,12 @@ service StrataAdmin {
 
   // Plans (dry_run = true) or applies declarative schema-as-code changes.
   rpc ApplySchema(ApplySchemaRequest) returns (ApplySchemaResponse);
+
+  // Soft-drops a keyspace with a configurable grace period before GC purge.
+  rpc DropKeyspace(DropKeyspaceRequest) returns (DropKeyspaceResponse);
+
+  // Restores a soft-dropped keyspace prior to its purge deadline.
+  rpc UndropKeyspace(UndropKeyspaceRequest) returns (UndropKeyspaceResponse);
 
   // Returns secondary index advice derived from recent query selectivity metrics.
   rpc GetIndexAdvice(GetIndexAdviceRequest) returns (GetIndexAdviceResponse);

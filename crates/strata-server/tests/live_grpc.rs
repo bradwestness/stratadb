@@ -386,9 +386,6 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
     let mut data = StrataDataClient::connect(node.endpoint_uri())
         .await
         .expect("connect data");
-    let mut admin = StrataAdminClient::connect(node.endpoint_uri())
-        .await
-        .expect("connect admin");
 
     // Unknown keyspace returns NotFound.
     let err = data
@@ -438,11 +435,6 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         data.scan(scan_req).await.unwrap_err().code(),
         Code::Unimplemented
     );
-    let err = admin
-        .apply_schema(v1::ApplySchemaRequest::default())
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::Unimplemented);
     node.shutdown().await.expect("shutdown");
 }
 

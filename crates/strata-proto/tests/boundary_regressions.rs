@@ -667,7 +667,7 @@ fn scan_page_token_and_schema_bounds_enforced() {
         validate_apply_schema_request(&v1::ApplySchemaRequest {
             namespace: "storefront".to_owned(),
             keyspaces: too_many_ks,
-            dry_run: true,
+            ..Default::default()
         }),
         Err(ProtoError::CountOutOfBounds {
             field: "keyspaces",

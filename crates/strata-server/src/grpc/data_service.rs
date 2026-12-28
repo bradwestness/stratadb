@@ -28,12 +28,15 @@ mod get_many;
 mod mutation;
 mod oblog;
 mod reads;
-mod routing_guard;
+pub(super) mod routing_guard;
 mod scan;
 mod snapshot;
 use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
-use routing_guard::{build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range};
+use routing_guard::{
+    build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range,
+    ensure_active_keyspace,
+};
 
 /// `strata.v1.StrataData` tonic service adapter.
 pub struct StrataDataService {
@@ -124,6 +127,29 @@ pub(super) async fn run_mutation_op<T>(
     run_store_op_or_cancel(&mut force_cancel, operation).await?
 }
 
+async fn execute_local_get(
+    ctx: &Arc<ServerContext>,
+    encoded_key: bytes::Bytes,
+    consistency: i32,
+) -> Result<Response<v1::GetResponse>, Status> {
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    let read = if consistency == v1::ReadConsistency::Eventual as i32 {
+        run_store_op_or_cancel(&mut shutdown_rx, reads::capture_eventual(ctx, &encoded_key))
+            .await??
+    } else {
+        ctx.read_rounds.capture(ctx, encoded_key).await?
+    };
+    let read_position = read.position().0;
+    let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
+        .await?
+        .map_err(|err| map_doc_error(&err))?;
+    let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
+    Ok(Response::new(v1::GetResponse {
+        document: proto_doc,
+        read_position,
+    }))
+}
+
 #[tonic::async_trait]
 impl StrataData for StrataDataService {
     type GetManyStream = get_many::GetManyStream;
@@ -140,6 +166,9 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        if req.consistency != v1::ReadConsistency::Eventual as i32 {
+            ensure_active_keyspace(&tracked.ctx).await?;
+        }
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
@@ -147,29 +176,7 @@ impl StrataData for StrataDataService {
                 oblog::oblog_get(&tracked.ctx, &stateless, encoded_key, req.consistency).await?;
             return Ok(Response::new(resp));
         }
-        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let read = if req.consistency == v1::ReadConsistency::Eventual as i32 {
-            run_store_op_or_cancel(
-                &mut shutdown_rx,
-                reads::capture_eventual(&tracked.ctx, &encoded_key),
-            )
-            .await??
-        } else {
-            tracked
-                .ctx
-                .read_rounds
-                .capture(&tracked.ctx, encoded_key)
-                .await?
-        };
-        let read_position = read.position().0;
-        let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
-            .await?
-            .map_err(|err| map_doc_error(&err))?;
-        let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
-        Ok(Response::new(v1::GetResponse {
-            document: proto_doc,
-            read_position,
-        }))
+        execute_local_get(&tracked.ctx, encoded_key, req.consistency).await
     }
 
     async fn put(
@@ -184,6 +191,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        ensure_active_keyspace(&tracked.ctx).await?;
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
@@ -224,6 +232,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        ensure_active_keyspace(&tracked.ctx).await?;
         let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
@@ -260,6 +269,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        ensure_active_keyspace(&tracked.ctx).await?;
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
@@ -300,6 +310,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        ensure_active_keyspace(&tracked.ctx).await?;
         let durability = req.durability();
         let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
         let batch_keys: Vec<&[u8]> = domain_req
@@ -359,6 +370,7 @@ impl StrataData for StrataDataService {
         request: Request<v1::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        ensure_active_keyspace(&tracked.ctx).await?;
         snapshot::snapshot_op(tracked, request.into_inner())
     }
 }

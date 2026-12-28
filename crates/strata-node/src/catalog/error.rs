@@ -25,6 +25,21 @@ pub enum CatalogError {
         keyspace: String,
         purge_after_ms: u64,
     },
+    #[error("keyspace {namespace}/{keyspace} purge deadline {purge_after_ms} has passed")]
+    KeyspacePurging {
+        namespace: String,
+        keyspace: String,
+        purge_after_ms: u64,
+    },
+    #[error(
+        "schema version conflict on {namespace}/{keyspace}: expected {expected}, actual {actual}"
+    )]
+    SchemaVersionConflict {
+        namespace: String,
+        keyspace: String,
+        expected: u64,
+        actual: u64,
+    },
     #[error("consumer group {consumer:?} not found for keyspace {namespace}/{keyspace}")]
     ConsumerNotFound {
         namespace: String,

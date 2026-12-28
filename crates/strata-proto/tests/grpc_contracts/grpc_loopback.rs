@@ -219,6 +219,23 @@ impl StrataAdmin for MockClientServices {
         }))
     }
 
+    async fn drop_keyspace(
+        &self,
+        _request: Request<v1::DropKeyspaceRequest>,
+    ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
+        Ok(Response::new(v1::DropKeyspaceResponse {
+            dropped: true,
+            purge_after_ms: 1_000,
+        }))
+    }
+
+    async fn undrop_keyspace(
+        &self,
+        _request: Request<v1::UndropKeyspaceRequest>,
+    ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
+        Ok(Response::new(v1::UndropKeyspaceResponse { restored: true }))
+    }
+
     async fn get_index_advice(
         &self,
         _request: Request<v1::GetIndexAdviceRequest>,

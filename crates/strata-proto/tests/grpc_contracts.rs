@@ -163,35 +163,27 @@ fn file_descriptor_set_contains_peer_and_client_services() {
     }
     assert!(
         checked_enums >= 8,
-        "expected >= 8 strata.v1 enums verified, got {checked_enums}"
+        "expected >= 8 strata.v1 enums, got {checked_enums}"
     );
-    let owned = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    assert_eq!(
-        services.get("strata.v1.StrataData"),
-        Some(&owned(&[
-            "Get", "GetMany", "Put", "Patch", "Delete", "Batch", "Scan", "Explain", "Snapshot"
-        ]))
-    );
-    assert_eq!(
-        services.get("strata.v1.StrataFeed"),
-        Some(&owned(&["Subscribe", "Checkpoint", "GetCheckpoints"]))
-    );
-    assert_eq!(
-        services.get("strata.v1.StrataAdmin"),
-        Some(&owned(&[
-            "GetRouting",
-            "CreateKeyspace",
-            "DescribeKeyspace",
-            "ListKeyspaces",
-            "ApplySchema",
-            "GetIndexAdvice",
-            "SplitPartition",
-            "EnsureConsumer",
-            "ListConsumers",
-            "DropConsumer",
-            "Health",
-        ]))
-    );
+    for (svc, methods) in [
+        (
+            "strata.v1.StrataData",
+            "Get GetMany Put Patch Delete Batch Scan Explain Snapshot",
+        ),
+        (
+            "strata.v1.StrataFeed",
+            "Subscribe Checkpoint GetCheckpoints",
+        ),
+        (
+            "strata.v1.StrataAdmin",
+            "GetRouting CreateKeyspace DescribeKeyspace ListKeyspaces ApplySchema DropKeyspace \
+             UndropKeyspace GetIndexAdvice SplitPartition EnsureConsumer ListConsumers \
+             DropConsumer Health",
+        ),
+    ] {
+        let expected: Vec<String> = methods.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(services.get(svc), Some(&expected));
+    }
 }
 
 #[test]
@@ -577,14 +569,14 @@ fn client_feed_and_schema_validators() {
     validate_apply_schema_request(&v1::ApplySchemaRequest {
         namespace: "storefront".to_owned(),
         keyspaces: vec![spec.clone()],
-        dry_run: true,
+        ..Default::default()
     })
     .expect("valid apply schema");
 
     let mut bad_schema = v1::ApplySchemaRequest {
         namespace: "other".to_owned(),
         keyspaces: vec![spec],
-        dry_run: true,
+        ..Default::default()
     };
     assert!(matches!(
         validate_apply_schema_request(&bad_schema),

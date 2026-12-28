@@ -18,6 +18,7 @@ use super::{
 mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
+mod schema_ops;
 mod split_ops;
 use advice_ops::get_index_advice_op;
 use catalog_ops::{
@@ -25,6 +26,7 @@ use catalog_ops::{
     single_head_route,
 };
 use consumer_ops::{drop_consumer_op, ensure_consumer_op, list_consumers_op};
+use schema_ops::{apply_schema_op, drop_keyspace_op, undrop_keyspace_op};
 use split_ops::split_partition_op;
 
 /// `strata.v1.StrataAdmin` tonic service adapter.
@@ -144,9 +146,32 @@ impl StrataAdmin for StrataAdminService {
 
     async fn apply_schema(
         &self,
-        _request: Request<v1::ApplySchemaRequest>,
+        request: Request<v1::ApplySchemaRequest>,
     ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
-        Err(Status::unimplemented("ApplySchema is not yet implemented"))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = apply_schema_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn drop_keyspace(
+        &self,
+        request: Request<v1::DropKeyspaceRequest>,
+    ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = drop_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn undrop_keyspace(
+        &self,
+        request: Request<v1::UndropKeyspaceRequest>,
+    ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = undrop_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn get_index_advice(
