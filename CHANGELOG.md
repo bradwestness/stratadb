@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Metadata-only partition `Split` engine (`strata-node::split`): group-aligned split-key selection (`choose_split_key`), `LogRecord::Seal` & `LogRecord::SplitChildBarrier` control records, `PartitionHead` split intent/result/lineage transitions, zero-copy inherited parent SST support with key-range isolation and child epoch monotonicity (`parent.epoch + 1`), and idempotent post-`Seal` roll-forward (`I7`).
 - Single-partition `Scan` and `Explain` over memtables and SST v2 bases (`strata-node::doc::{scan, explain}`, `strata-node::sst` binary-searched `seek_ge`), including prefix, full, reverse, component-range, and paginated scans with TTL expiry hiding, wildcard skip-scan with automatic high-cardinality sequential fallback after 64 empty seeks, `QueryMetrics` telemetry, and `S1` scan oracle verification.
 - Keyspace catalog in `strata-node::catalog`: create-only monotonic `KeyspaceId` claims, authoritative keyspace schema records (`CreateKeyspace`, `DescribeKeyspace`, `ListKeyspaces`), immutable versioned routing tables with crash-safe forward `v+1` probing (`GetRouting` supporting `known_version`, `min_version`, and historical `version`), structured `MOVED` / `NOT_OWNER` redirects in `strata-server`, and per-transaction-group byte caps (`max_group_bytes`) across memtables, SST bases, and TTL expiry.
 

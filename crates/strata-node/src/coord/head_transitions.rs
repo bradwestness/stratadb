@@ -12,6 +12,7 @@ use super::metadata::{OwnerHistoryEntry, PartitionState, TierProfile};
 mod activation;
 mod restart;
 mod shared_a5;
+mod split;
 
 impl PartitionHead {
     /// Rejects state transitions on terminal (`Split` / `Dropped`) partitions (`I7`).

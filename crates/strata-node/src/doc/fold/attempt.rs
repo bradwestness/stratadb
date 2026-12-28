@@ -48,6 +48,7 @@ impl FoldAttempt {
         {
             return Err(FoldError::CutRequiresLegacyRebuild(cut));
         }
+        let reserved = reserved.with_lineage_from(previous.as_ref());
         let (prefix, records) = batch.finish();
         let tables = prepare_tables(store, records)?;
         Ok(Self {

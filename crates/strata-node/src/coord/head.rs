@@ -18,6 +18,7 @@ use super::metadata::{
 };
 pub use super::metadata::{PrevQuorumRef, SealedRecoveryAnchor};
 use super::owner_history::validate_checkpoint_ref;
+use super::split_meta::{SplitIntent, SplitLineage, SplitResultMeta};
 
 mod wire;
 
@@ -143,6 +144,12 @@ pub struct PartitionHead {
     /// Partition key range `[min_key_hex, max_key_hex)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<KeyRangeHex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_intent: Option<Box<SplitIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_result: Option<Box<SplitResultMeta>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_lineage: Option<Box<SplitLineage>>,
     /// Bounded map of recent `epoch -> OwnerHistoryEntry` for archive/restore verification.
     pub owner_history: BTreeMap<u64, OwnerHistoryEntry>,
     /// Newest immutable checkpoint of epochs evicted from inline history.
@@ -203,6 +210,9 @@ impl PartitionHead {
             fresh_members: Vec::new(),
             followers: Vec::new(),
             range: None,
+            split_intent: None,
+            split_result: None,
+            split_lineage: None,
             owner_history,
             history_checkpoint: None,
             staged_a5_checkpoint_epoch: None,
@@ -234,43 +244,19 @@ impl PartitionHead {
                 "initial_stateless requires object or memory-object profile, got {tier_profile:?}"
             )));
         }
-        let partition_id = partition_id.into();
         let owner = owner.into();
-        let mut entry = OwnerHistoryEntry::new(Epoch(1), owner.clone());
-        entry.node_epoch = owner_node_epoch.get();
-        let mut owner_history = BTreeMap::new();
-        owner_history.insert(1, entry);
-        let head = Self {
+        let mut head = Self::initial(
             partition_id,
-            generation: initial_generation(),
-            epoch: Epoch(1),
-            revision: 1,
+            owner.clone(),
+            BTreeSet::from([owner]),
             write_nonce,
-            owner: owner.clone(),
-            owner_node_epoch: owner_node_epoch.get(),
-            replicas: BTreeSet::from([owner]),
-            learners: BTreeSet::new(),
-            target_rf: 1,
-            degraded: false,
-            activated: false,
-            sealed_recovery_required: false,
-            sealed_recovery_anchor: None,
-            archived_journal_cut: None,
-            tier_profile,
-            retention_class,
-            state: PartitionState::Active,
-            standby: BTreeSet::new(),
-            fresh_members: Vec::new(),
-            followers,
-            range: None,
-            owner_history,
-            history_checkpoint: None,
-            staged_a5_checkpoint_epoch: None,
-            shared_a5_since_epoch: None,
-            archive_fence: None,
-            prev_quorum: None,
-            updated_at_ms: 0,
-        };
+        )?;
+        head.owner_node_epoch = owner_node_epoch.get();
+        head.owner_history.get_mut(&1).expect("epoch 1").node_epoch = owner_node_epoch.get();
+        head.degraded = false;
+        head.tier_profile = tier_profile;
+        head.retention_class = retention_class;
+        head.followers = followers;
         head.validate()?;
         Ok(head)
     }
@@ -456,6 +442,15 @@ impl PartitionHead {
         }
         if let Some(range) = &self.range {
             range.validate()?;
+        }
+        if let Some(intent) = &self.split_intent {
+            intent.validate(&self.partition_id)?;
+        }
+        if let Some(result) = &self.split_result {
+            result.validate(&self.partition_id)?;
+        }
+        if let Some(lineage) = &self.split_lineage {
+            lineage.validate(&self.partition_id)?;
         }
         Ok(())
     }

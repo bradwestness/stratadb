@@ -184,7 +184,10 @@ impl Fixture {
         };
         for entry in entries {
             let (kind, prior, hlc_us) = match LogRecord::decode(&entry.payload).unwrap() {
-                LogRecord::Barrier { .. } => (StleKind::Barrier, Epoch(entry.epoch.0 - 1), 0),
+                LogRecord::Barrier { .. } | LogRecord::SplitChildBarrier { .. } => {
+                    (StleKind::Barrier, Epoch(entry.epoch.0 - 1), 0)
+                }
+                LogRecord::Seal { .. } => (StleKind::Seal, entry.epoch, 0),
                 LogRecord::Data { .. } => (StleKind::Write, entry.epoch, 42),
             };
             let frame = encode_stle(

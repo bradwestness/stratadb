@@ -34,6 +34,8 @@ fn fold_preflight_accounts_for_digests_added_by_publication() {
             last_mutation_position: LogPosition(1),
         }),
         table_refs_verified: true,
+        inherited_partitions: std::collections::BTreeSet::new(),
+        key_range: None,
         levels: vec![vec![]],
     };
     let header_size = serde_json::to_vec(&manifest).unwrap().len();

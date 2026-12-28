@@ -9,6 +9,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strata_substrate::{Epoch, LogPosition, ObjectPath};
 
+use crate::catalog::decode_hex;
+use crate::coord::KeyRangeHex;
+use crate::coord::error::validate_segment_id;
 use crate::sst::MAX_SST_BYTES;
 
 use super::{ManifestError, ManifestScope};
@@ -33,12 +36,43 @@ pub struct SstRef {
 }
 
 impl SstRef {
-    pub(in crate::sst) fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
+    /// Validates a table reference owned strictly by `scope.partition_id()`.
+    pub(in crate::sst) fn validate_local(
+        &self,
+        scope: &ManifestScope,
+    ) -> Result<(), ManifestError> {
         if self.source_partition_id != scope.partition_id() {
             return Err(ManifestError::Invalid(
                 "SST reference source is outside the manifest partition",
             ));
         }
+        self.validate_structure(scope)
+    }
+
+    /// Validates a table reference whose source is either `scope.partition_id()` or a declared
+    /// inherited ancestor partition in `inherited_partitions`.
+    pub(in crate::sst) fn validate_with_lineage(
+        &self,
+        scope: &ManifestScope,
+        inherited_partitions: &BTreeSet<String>,
+    ) -> Result<(), ManifestError> {
+        let allowed = self.source_partition_id == scope.partition_id()
+            || inherited_partitions.contains(&self.source_partition_id);
+        if !allowed {
+            return Err(ManifestError::Invalid(
+                "SST reference source is outside the manifest partition",
+            ));
+        }
+        self.validate_structure(scope)
+    }
+
+    /// Validates object path, bounds, size, and digest format against `scope.generation()`.
+    pub(in crate::sst) fn validate_structure(
+        &self,
+        scope: &ManifestScope,
+    ) -> Result<(), ManifestError> {
+        validate_segment_id(&self.source_partition_id)
+            .map_err(|_| ManifestError::Invalid("invalid SST source partition ID"))?;
         if self.path != scope.table_path(&self.source_partition_id, &self.file_id)? {
             return Err(ManifestError::Invalid(
                 "SST reference path does not match its source",
@@ -154,6 +188,12 @@ pub struct SstManifest {
     /// Whether publication verified all table references against durable objects.
     #[serde(default)]
     pub(in crate::sst) table_refs_verified: bool,
+    /// Ancestor partition IDs whose immutable SSTs may be referenced zero-copy after a split.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inherited_partitions: BTreeSet<String>,
+    /// Partition key range `[min_key_hex, max_key_hex)` filtering inherited parent SST records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<KeyRangeHex>,
     pub levels: Vec<Vec<SstRef>>,
 }
 
@@ -174,8 +214,73 @@ impl SstManifest {
             applied_hlc_us: prefix.applied_hlc_us,
             folded_replay: prefix.folded_replay,
             table_refs_verified: true,
+            inherited_partitions: BTreeSet::new(),
+            key_range: None,
             levels,
         }
+    }
+
+    /// Constructs a zero-copy v1 manifest for a newly split child partition inheriting
+    /// overlapping SST references from its sealed parent.
+    #[must_use]
+    pub fn inherited_split_child(
+        scope: &ManifestScope,
+        writer_epoch: Epoch,
+        applied_hlc_us: u64,
+        inherited_partitions: BTreeSet<String>,
+        key_range: KeyRangeHex,
+        levels: Vec<Vec<SstRef>>,
+    ) -> Self {
+        Self {
+            generation: scope.generation(),
+            partition_id: scope.partition_id().to_owned(),
+            manifest_version: NonZeroU64::MIN,
+            writer_epoch,
+            applied_position: LogPosition(1),
+            applied_hlc_us,
+            folded_replay: None,
+            table_refs_verified: true,
+            inherited_partitions,
+            key_range: Some(key_range),
+            levels,
+        }
+    }
+
+    /// Decodes `self.key_range` into raw `(min_key, max_key)` bytes (empty slices = unbounded).
+    pub(crate) fn decoded_key_range(&self) -> Result<(Bytes, Bytes), ManifestError> {
+        let Some(range) = &self.key_range else {
+            return Ok((Bytes::new(), Bytes::new()));
+        };
+        let min = decode_hex(&range.min_key_hex)
+            .map_err(|_| ManifestError::Invalid("invalid manifest min_key_hex"))?;
+        let max = decode_hex(&range.max_key_hex)
+            .map_err(|_| ManifestError::Invalid("invalid manifest max_key_hex"))?;
+        Ok((min, max))
+    }
+
+    /// Carries forward `inherited_partitions` (pruned to partitions still referenced in `levels`)
+    /// and `key_range` from `previous` across folds and compactions.
+    pub(super) fn inherit_lineage_from(&mut self, previous: &Self) {
+        self.apply_lineage(&previous.inherited_partitions, previous.key_range.as_ref());
+    }
+
+    pub(super) fn apply_lineage(
+        &mut self,
+        inherited: &BTreeSet<String>,
+        key_range: Option<&KeyRangeHex>,
+    ) {
+        self.key_range = key_range.cloned();
+        let referenced: BTreeSet<&str> = self
+            .levels
+            .iter()
+            .flatten()
+            .map(|r| r.source_partition_id.as_str())
+            .collect();
+        self.inherited_partitions = inherited
+            .iter()
+            .filter(|pid| referenced.contains(pid.as_str()))
+            .cloned()
+            .collect();
     }
 
     pub(crate) const fn prefix(&self) -> ManifestPrefix {
@@ -226,6 +331,24 @@ impl SstManifest {
         })
     }
 
+    fn validate_lineage_fields(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
+        if let Some(range) = &self.key_range {
+            range
+                .validate()
+                .map_err(|_| ManifestError::Invalid("invalid manifest key_range"))?;
+        }
+        for parent in &self.inherited_partitions {
+            validate_segment_id(parent)
+                .map_err(|_| ManifestError::Invalid("invalid inherited partition ID"))?;
+            if parent == scope.partition_id() {
+                return Err(ManifestError::Invalid(
+                    "manifest cannot list itself as an inherited partition",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self, scope: &ManifestScope) -> Result<(), ManifestError> {
         if self.generation != scope.generation() || self.partition_id != scope.partition_id() {
             return Err(ManifestError::Invalid("manifest scope mismatch"));
@@ -242,10 +365,11 @@ impl SstManifest {
                 self.writer_epoch,
             )?;
         }
+        self.validate_lineage_fields(scope)?;
         let mut paths = BTreeSet::new();
         for (level, tables) in self.levels.iter().enumerate() {
             for table in tables {
-                table.validate(scope)?;
+                table.validate_with_lineage(scope, &self.inherited_partitions)?;
                 if !paths.insert(&table.path) {
                     return Err(ManifestError::Invalid("duplicate SST reference"));
                 }
@@ -279,7 +403,7 @@ pub struct CurrentManifest {
     /// CRC32C of the exact immutable manifest bytes, absent before the first fold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_crc32c: Option<u32>,
-    pub(super) write_nonce: u64,
+    pub(crate) write_nonce: u64,
 }
 
 impl CurrentManifest {

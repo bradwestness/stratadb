@@ -13,6 +13,7 @@ pub mod hlc;
 mod object_io;
 pub mod oblog;
 pub mod repl;
+pub mod split;
 pub mod sst;
 
 pub use hlc::{BoundedHlc, DEFAULT_HLC_DRIFT_BOUND_US};

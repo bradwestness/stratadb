@@ -216,22 +216,65 @@ impl PartitionOwner {
 
         let prev = self.local_replica.last_point().await;
         let (entries, positions) = build_data_entries(self.head.epoch, prev.position, payloads)?;
-        let end_pos = *positions.last().expect("non-empty batch");
+        let _ = self
+            .commit_prepared_entries(env, log, prev, &entries)
+            .await?;
+        Ok(positions)
+    }
 
+    /// Commits a single replicated control [`super::LogRecord`] (such as `LogRecord::Seal`).
+    pub async fn commit_control_record<E: Env>(
+        &mut self,
+        env: &E,
+        record: super::LogRecord,
+    ) -> Result<LogPosition, ReplError> {
+        if self.stepped_down {
+            return Err(ReplError::SteppedDown);
+        }
+        if !self.head.activated || !self.ready {
+            return Err(ReplError::EpochNotActivated {
+                epoch: self.head.epoch,
+            });
+        }
+        let log = env.log_device().ok_or(ReplError::MissingLogDevice)?;
+        self.check_local_not_fenced(log).await?;
+        let prev = self.local_replica.last_point().await;
+        let pos = LogPosition(prev.position.0.saturating_add(1));
+        let entry = LogEntry {
+            position: pos,
+            epoch: self.head.epoch,
+            payload: record.encode()?,
+        };
+        self.commit_prepared_entries(env, log, prev, &[entry]).await
+    }
+
+    /// Updates this owner's cached head and CAS token after a same-epoch split head CAS.
+    pub(crate) fn adopt_head_update(&mut self, head: PartitionHead, token: VersionToken) {
+        if head.state != crate::coord::PartitionState::Active {
+            self.stepped_down = true;
+        }
+        self.set_head(head, token);
+    }
+
+    async fn commit_prepared_entries<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+        prev: LogPoint,
+        entries: &[LogEntry],
+    ) -> Result<LogPosition, ReplError> {
+        let end_pos = entries.last().expect("non-empty batch").position;
         if self.head.degraded {
             let pre = verify_degraded_authority(env, &self.head, &self.node_id, end_pos).await;
             self.map_fenced(pre)?;
         }
-
-        self.append_local_as_owner(log, prev, &entries).await?;
-
+        self.append_local_as_owner(log, prev, entries).await?;
         if self.head.degraded {
             self.upload_and_acknowledge_degraded(env, end_pos).await?;
         } else {
             let peers = self.peer_ids();
             self.replicate_all_peers(env, &peers, end_pos).await?;
         }
-
         self.commit_index = self.commit_index.max(end_pos);
         if self.head.degraded {
             self.degraded_committed_uploaded_pos = self
@@ -239,7 +282,7 @@ impl PartitionOwner {
                 .max(self.degraded_uploaded_pos.min(self.commit_index));
         }
         self.publish_commit().await;
-        Ok(positions)
+        Ok(end_pos)
     }
 
     /// Confirms linearizable read-index authority (`I5`), stepping down if fenced.
