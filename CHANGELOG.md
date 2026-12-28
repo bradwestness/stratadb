@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Strongly-typed generic .NET SDK APIs (`StrataClientOptions` with customizable `System.Text.Json.JsonSerializerOptions`, NativeAOT-ready `JsonTypeInfo<T>` overloads, `StrataKeyspace<T>`, `StrataKey`, `StrataDocument<T>`, `PatchOp` builders, and `IAsyncEnumerable` `ScanAllAsync`) in `sdks/dotnet/src/StrataDb.Client/`.
 - Zero-secret GitHub Packages Maven publishing for the Java/Kotlin SDK (`cc.westness:stratadb-client` via `sdks/jvm/pom.xml` and `publish-jvm` in `.github/workflows/release.yml`) and Go module proxy release tagging (`sdks/go/vX.Y.Z` via `publish-go` in `.github/workflows/release.yml`).
 - NuGet.org Trusted Publishing for the C#/.NET SDK (`StrataDb.Client` in `sdks/dotnet/src/StrataDb.Client/StrataDb.Client.csproj` and `publish-nuget` job in `.github/workflows/release.yml` using `NuGet/login@v1` with GitHub OIDC `id-token: write`).
 - PyPI Trusted Publishing for the Python SDK (`stratadb-client` in `sdks/python/pyproject.toml` and `publish-pypi` job in `.github/workflows/release.yml` using `pypa/gh-action-pypi-publish@release/v1` with GitHub OIDC `id-token: write`).
