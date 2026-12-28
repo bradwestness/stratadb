@@ -186,6 +186,22 @@ message HeadChangedRequest {
 // Acknowledgement of a HeadChanged hint.
 message HeadChangedResponse {}
 
+// Subscription request from a memory-object warm follower to tail committed STLE frames (O2).
+message FollowRequest {
+  string partition_id = 1;
+  uint64 min_epoch = 2;
+  uint64 from_position = 3;
+  string follower_node_id = 4;
+}
+
+// One committed STLE frame pushed over Follow to a warm memory-object follower (O2).
+message FollowFrame {
+  uint64 epoch = 1;
+  uint64 position = 2;
+  uint64 commit_index = 3;
+  bytes stle_frame = 4;
+}
+
 // Node-to-node partition replication, epoch recovery, read-index, and log-fetch service.
 service PeerReplication {
   // Appends a bounded batch of log entries with prev-point log matching (A1, A2, A3).
@@ -208,4 +224,7 @@ service PeerReplication {
 
   // Advisory hint prompting a peer to re-read head.json without waiting for periodic refresh.
   rpc HeadChanged(HeadChangedRequest) returns (HeadChangedResponse);
+
+  // Streams committed STLE frames to memory-object warm followers without joining write quorums (O2).
+  rpc Follow(FollowRequest) returns (stream FollowFrame);
 }

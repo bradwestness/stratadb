@@ -35,7 +35,7 @@ enum InheritedPin {
 async fn assert_restarts_with_inherited_pin(inherited_pin: InheritedPin) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let claim = prepare_inherited_claim(path, inherited_pin).await;
+    let claim = Box::pin(prepare_inherited_claim(path, inherited_pin)).await;
     if matches!(
         inherited_pin,
         InheritedPin::BeyondTip | InheritedPin::ConflictingTip
@@ -132,7 +132,7 @@ enum SuffixFault {
 async fn assert_suffix_failure(fault: SuffixFault) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let claim = prepare_inherited_claim(path, InheritedPin::BeyondTip).await;
+    let claim = Box::pin(prepare_inherited_claim(path, InheritedPin::BeyondTip)).await;
     let record = load_head(&claim.store, PARTITION).await.unwrap();
     assert_eq!(record.0, claim.pending);
     let env = TestEnv::new(open_quorum_journal(&journal_path(path, OWNER)))

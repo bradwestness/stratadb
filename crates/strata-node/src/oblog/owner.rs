@@ -124,6 +124,16 @@ impl OblogOwner {
         &self.committed
     }
 
+    /// Returns committed frames starting at `from_position` for `Follow` stream catch-up (`O2`).
+    #[must_use]
+    pub fn committed_frames_from(&self, from_position: LogPosition) -> Vec<CommittedOblogFrame> {
+        self.committed
+            .iter()
+            .filter(|frame| frame.position >= from_position)
+            .cloned()
+            .collect()
+    }
+
     /// Subscribes to newly committed `STLE` frames for `memory-object` warm follower streaming.
     #[must_use]
     pub fn subscribe_committed(&self) -> broadcast::Receiver<CommittedOblogFrame> {

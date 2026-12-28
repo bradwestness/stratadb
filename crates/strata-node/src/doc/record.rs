@@ -82,7 +82,7 @@ pub enum CommittedMutation {
 
 impl CommittedMutation {
     /// The key and value change to apply, with an absent value for a tombstone.
-    pub(super) fn effect(&self) -> Option<(&Bytes, Option<&Bytes>)> {
+    pub(crate) fn effect(&self) -> Option<(&Bytes, Option<&Bytes>)> {
         match self {
             Self::Put { key, new_json, .. } | Self::Patch { key, new_json, .. } => {
                 Some((key, Some(new_json)))
