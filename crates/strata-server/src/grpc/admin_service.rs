@@ -15,9 +15,11 @@ use super::{
     ServerContext, map_coord_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown,
 };
 
+mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
 mod split_ops;
+use advice_ops::get_index_advice_op;
 use catalog_ops::{
     create_keyspace_op, describe_keyspace_op, get_routing_from_catalog, list_keyspaces_op,
     single_head_route,
@@ -149,11 +151,13 @@ impl StrataAdmin for StrataAdminService {
 
     async fn get_index_advice(
         &self,
-        _request: Request<v1::GetIndexAdviceRequest>,
+        request: Request<v1::GetIndexAdviceRequest>,
     ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetIndexAdvice is not yet implemented",
-        ))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp =
+            get_index_advice_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn split_partition(
