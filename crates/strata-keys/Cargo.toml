@@ -1,10 +1,18 @@
 [package]
-name = "strata-keys"
+name = "stratadb-keys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Order-preserving hierarchical binary key tuple codec and skip-scan planner for StrataDB"
+keywords = ["database", "stratadb", "keys", "tuple", "encoding"]
+categories = ["database", "encoding"]
+
+[lib]
+name = "strata_keys"
 
 [dependencies]
 bytes.workspace = true

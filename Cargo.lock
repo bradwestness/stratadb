@@ -2039,71 +2039,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "strata-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "serde",
- "serde_json",
- "strata-client",
- "strata-cloud",
- "strata-host",
- "strata-keys",
- "strata-server",
- "strata-substrate",
- "tempfile",
- "tokio",
- "toml",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "strata-client"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "strata-host",
- "strata-keys",
- "strata-node",
- "strata-proto",
- "strata-server",
- "strata-substrate",
- "tempfile",
- "thiserror",
- "tokio",
- "tonic",
- "uuid",
-]
-
-[[package]]
-name = "strata-cloud"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "humantime",
- "object_store",
- "quick-xml",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "strata-node",
- "strata-substrate",
- "thiserror",
- "tokio",
- "toml",
- "url",
-]
-
-[[package]]
 name = "strata-code-quality"
 version = "0.1.0"
 dependencies = [
@@ -2120,10 +2055,10 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
- "strata-client",
- "strata-keys",
- "strata-proto",
- "strata-server",
+ "stratadb-client",
+ "stratadb-keys",
+ "stratadb-proto",
+ "stratadb-server",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2133,7 +2068,88 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-host"
+name = "strata-sim"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "stratadb-keys",
+ "stratadb-node",
+ "stratadb-substrate",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "stratadb-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "serde",
+ "serde_json",
+ "stratadb-client",
+ "stratadb-cloud",
+ "stratadb-host",
+ "stratadb-keys",
+ "stratadb-server",
+ "stratadb-substrate",
+ "tempfile",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "stratadb-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "stratadb-host",
+ "stratadb-keys",
+ "stratadb-node",
+ "stratadb-proto",
+ "stratadb-server",
+ "stratadb-substrate",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
+name = "stratadb-cloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "humantime",
+ "object_store",
+ "quick-xml",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "stratadb-node",
+ "stratadb-substrate",
+ "thiserror",
+ "tokio",
+ "toml",
+ "url",
+]
+
+[[package]]
+name = "stratadb-host"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -2141,9 +2157,9 @@ dependencies = [
  "rand 0.9.5",
  "rustix",
  "sha2",
- "strata-node",
- "strata-proto",
- "strata-substrate",
+ "stratadb-node",
+ "stratadb-proto",
+ "stratadb-substrate",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2153,7 +2169,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-keys"
+name = "stratadb-keys"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -2164,7 +2180,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-node"
+name = "stratadb-node"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -2173,8 +2189,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "strata-keys",
- "strata-substrate",
+ "stratadb-keys",
+ "stratadb-substrate",
  "thiserror",
  "tokio",
  "toml",
@@ -2183,7 +2199,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-proto"
+name = "stratadb-proto"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -2192,7 +2208,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
- "strata-substrate",
+ "stratadb-substrate",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -2202,7 +2218,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-server"
+name = "stratadb-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2213,12 +2229,12 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "strata-cloud",
- "strata-host",
- "strata-keys",
- "strata-node",
- "strata-proto",
- "strata-substrate",
+ "stratadb-cloud",
+ "stratadb-host",
+ "stratadb-keys",
+ "stratadb-node",
+ "stratadb-proto",
+ "stratadb-substrate",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -2231,23 +2247,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "strata-sim"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "strata-keys",
- "strata-node",
- "strata-substrate",
- "thiserror",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "strata-substrate"
+name = "stratadb-substrate"
 version = "0.1.0"
 dependencies = [
  "bytes",

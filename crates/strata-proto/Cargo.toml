@@ -1,10 +1,18 @@
 [package]
-name = "strata-proto"
+name = "stratadb-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Pure-Rust protobuf and gRPC wire contracts for StrataDB"
+keywords = ["database", "stratadb", "grpc", "protobuf", "tonic"]
+categories = ["database", "network-programming"]
+
+[lib]
+name = "strata_proto"
 
 [features]
 default = ["grpc"]

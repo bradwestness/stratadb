@@ -9,13 +9,13 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use strata_client::{
-    ClientConfig, DeleteOptions, FieldNamingPolicy, KeyspaceRef, PatchOptions, PutOptions,
-    ReadMode, ScanOptions, StrataClient, parse_key_pattern_string, translate_field_name,
-};
 use strata_conformance::parity::hex_encode;
 use strata_conformance::protocol::{RunnerRequest, RunnerResponse};
 use strata_keys::{KeyElement, PatternElem, decode_tuple, encode_tuple};
+use stratadb_client::{
+    ClientConfig, DeleteOptions, FieldNamingPolicy, KeyspaceRef, PatchOptions, PutOptions,
+    ReadMode, ScanOptions, StrataClient, parse_key_pattern_string, translate_field_name,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use self::codec::{

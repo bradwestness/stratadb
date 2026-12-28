@@ -1,11 +1,15 @@
 [package]
-name = "strata-client"
+name = "stratadb-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
 description = "First-class Rust client SDK and embedded object-profile engine for StrataDB"
+keywords = ["database", "stratadb", "client", "sdk", "document-store"]
+categories = ["database", "api-bindings"]
 
 [dependencies]
 bytes.workspace = true
@@ -24,7 +28,7 @@ tonic.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-strata-server = { path = "../strata-server" }
+strata-server.workspace = true
 tempfile.workspace = true
 
 [lints]

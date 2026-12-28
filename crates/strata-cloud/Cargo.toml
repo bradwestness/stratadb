@@ -1,10 +1,18 @@
 [package]
-name = "strata-cloud"
+name = "stratadb-cloud"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Multi-cloud object storage adapters (S3, Azure Blob, GCS, S3-compatible) for StrataDB"
+keywords = ["database", "stratadb", "s3", "azure", "gcs"]
+categories = ["database", "web-programming"]
+
+[lib]
+name = "strata_cloud"
 
 [features]
 default = []

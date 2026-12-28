@@ -5,12 +5,12 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY proto ./proto
-RUN cargo build --release --locked --bin strata-node --features strata-cloud/all-clouds \
-    && cargo build --release --locked --bin strata
+RUN cargo build --release --locked --bin strata-node --features stratadb-cloud/all-clouds \
+    && cargo build --release --locked --bin strata-cli
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /src/target/release/strata-node /usr/local/bin/strata-node
-COPY --from=builder /src/target/release/strata /usr/local/bin/strata
+COPY --from=builder /src/target/release/strata-cli /usr/local/bin/strata-cli
 EXPOSE 7000 9090
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/strata-node"]

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use strata_client::{KeyspaceRef, MAX_CLIENT_DOC_BYTES, generate_uuidv7};
 use strata_conformance::protocol::RunnerResponse;
+use stratadb_client::{KeyspaceRef, MAX_CLIENT_DOC_BYTES, generate_uuidv7};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 

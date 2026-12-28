@@ -1,10 +1,19 @@
 [package]
-name = "strata-cli"
+name = "stratadb-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Operator and developer CLI for StrataDB substrate certification, local clusters, and document inspection"
+keywords = ["database", "stratadb", "cli", "object-storage", "tooling"]
+categories = ["command-line-utilities", "database"]
+
+[[bin]]
+name = "strata-cli"
+path = "src/main.rs"
 
 [features]
 default = []
@@ -20,7 +29,7 @@ bytes.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-strata-client = { path = "../strata-client" }
+stratadb-client.workspace = true
 strata-cloud.workspace = true
 strata-host = { workspace = true, default-features = false }
 strata-keys.workspace = true
@@ -31,7 +40,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-strata-server = { path = "../strata-server" }
+strata-server.workspace = true
 tempfile.workspace = true
 
 [lints]

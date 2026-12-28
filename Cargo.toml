@@ -21,6 +21,8 @@ edition = "2024"
 license = "MIT"
 authors = ["Brad Westness <brad@westness.cc>"]
 repository = "https://github.com/bradwestness/stratadb"
+homepage = "https://stratadb.westness.cc"
+readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -51,12 +53,14 @@ url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 zstd = { version = "0.14", default-features = false }
 
-strata-substrate = { path = "crates/strata-substrate" }
-strata-keys = { path = "crates/strata-keys" }
-strata-proto = { path = "crates/strata-proto" }
-strata-host = { path = "crates/strata-host" }
-strata-cloud = { path = "crates/strata-cloud" }
-strata-node = { path = "crates/strata-node" }
+strata-substrate = { package = "stratadb-substrate", version = "0.1.0", path = "crates/strata-substrate" }
+strata-keys = { package = "stratadb-keys", version = "0.1.0", path = "crates/strata-keys" }
+strata-proto = { package = "stratadb-proto", version = "0.1.0", path = "crates/strata-proto" }
+strata-host = { package = "stratadb-host", version = "0.1.0", path = "crates/strata-host" }
+strata-cloud = { package = "stratadb-cloud", version = "0.1.0", path = "crates/strata-cloud" }
+strata-node = { package = "stratadb-node", version = "0.1.0", path = "crates/strata-node" }
+strata-server = { package = "stratadb-server", version = "0.1.0", path = "crates/strata-server" }
+stratadb-client = { version = "0.1.0", path = "crates/strata-client" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

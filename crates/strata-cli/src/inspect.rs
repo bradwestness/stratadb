@@ -3,11 +3,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
-use strata_client::{
+use strata_keys::encode_tuple;
+use stratadb_client::{
     ClientConfig, KeyElement, KeyspaceRef, PatternElem, ScanOptions, StrataClient,
     parse_key_pattern_string,
 };
-use strata_keys::encode_tuple;
 
 #[derive(Debug, Args)]
 pub(crate) struct InspectArgs {

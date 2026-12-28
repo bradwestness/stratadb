@@ -1,10 +1,18 @@
 [package]
-name = "strata-server"
+name = "stratadb-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "StrataDB server node binary and gRPC / Connect HTTP-JSON gateway"
+keywords = ["database", "stratadb", "server", "grpc", "document-store"]
+categories = ["database-implementations", "network-programming"]
+
+[lib]
+name = "strata_server"
 
 [[bin]]
 name = "strata-node"
