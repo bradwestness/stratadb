@@ -369,6 +369,7 @@ async fn publish_unbound_value(
             version,
             updated_at_micros: 0,
             value: Some(Bytes::from_static(OLD)),
+            expiry: strata_node::doc::DocumentExpiry::default(),
         })
         .unwrap();
     let tables = SstStore::new(env, scope.clone());

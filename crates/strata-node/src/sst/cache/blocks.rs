@@ -138,6 +138,7 @@ mod tests {
                 position: LogPosition(1),
             },
             updated_at_micros: 1,
+            expiry: crate::doc::DocumentExpiry::default(),
         };
         let mut table = SstBuilder::new();
         table.add(&record).unwrap();

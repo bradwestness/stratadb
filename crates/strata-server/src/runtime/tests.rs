@@ -361,6 +361,7 @@ fn put(key: &str) -> PutRequest {
         if_version: None,
         if_not_exists: false,
         idempotency_key: Some(key.into()),
+        expiry: None,
     }
 }
 
@@ -409,6 +410,7 @@ async fn a5_activation_of_uncommitted_tail_blocks_fresh_writes_until_archive_cat
                 key: put("original").key,
                 new_json: Bytes::from_static(b"{}"),
                 previous: None,
+                expiry: strata_node::doc::DocumentExpiry::default(),
             }],
         };
         let version = DocumentVersion {

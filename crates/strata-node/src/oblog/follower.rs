@@ -12,7 +12,7 @@ use strata_substrate::{Epoch, LogPosition};
 
 use crate::archive::ArchivePartition;
 use crate::coord::{LivenessRecord, PartitionHead};
-use crate::doc::DocLogRecord;
+use crate::doc::{DocLogRecord, DocumentExpiry};
 use crate::repl::{StleKind, decode_stle};
 
 use super::{CommittedOblogFrame, OblogError, OblogOwner};
@@ -30,6 +30,7 @@ pub struct WarmDocument {
     pub epoch: Epoch,
     pub position: LogPosition,
     pub updated_at_micros: i64,
+    pub expiry: DocumentExpiry,
 }
 
 /// Non-quorum `memory-object` warm follower tailing committed `STLE` frames (`O2`).
@@ -191,9 +192,9 @@ impl OblogFollower {
         for (key, value) in record
             .mutations
             .iter()
-            .filter_map(crate::doc::CommittedMutation::effect)
+            .filter_map(crate::doc::CommittedMutation::effect_with_expiry)
         {
-            if let Some(json) = value {
+            if let Some((json, expiry)) = value {
                 self.hot_docs.insert(
                     key.clone(),
                     WarmDocument {
@@ -201,6 +202,7 @@ impl OblogFollower {
                         epoch,
                         position,
                         updated_at_micros: record.updated_at_micros,
+                        expiry,
                     },
                 );
             } else {

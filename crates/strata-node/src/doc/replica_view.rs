@@ -40,6 +40,7 @@ struct AppliedPrefix {
     reset_count: u64,
     state: DocumentState,
     position: LogPosition,
+    committed_hlc_us: u64,
     overlay_bytes: usize,
     overflowed: bool,
     suffix_target: LogPosition,
@@ -68,6 +69,16 @@ impl ReplicaDocumentView {
         log: &impl LogDevice,
         key: &[u8],
     ) -> Result<Option<PointRead>, DocError> {
+        self.capture_at(log, key, 0).await
+    }
+
+    /// Captures one key using `effective_now_us` (floored by applied HLC) for TTL hiding (`T1`).
+    pub async fn capture_at(
+        &self,
+        log: &impl LogDevice,
+        key: &[u8],
+        effective_now_us: u64,
+    ) -> Result<Option<PointRead>, DocError> {
         validate_encoded_key(key)?;
         let (read, suffix, reset_count) = {
             let mut applied = self.applied();
@@ -75,8 +86,9 @@ impl ReplicaDocumentView {
                 if let Some(anchor) = anchor {
                     applied.reset_to(anchor.reset_count);
                 }
+                let now_us = applied.committed_hlc_us.max(effective_now_us);
                 (
-                    applied.state.capture(key, applied.position),
+                    applied.state.capture(key, applied.position, now_us),
                     applied.needs_suffix(),
                     applied.reset_count,
                 )
@@ -87,7 +99,7 @@ impl ReplicaDocumentView {
         if !suffix {
             return Ok((read.position() != LogPosition(0)).then_some(read));
         }
-        self.capture_from_suffix(log, key, reset_count)
+        self.capture_from_suffix(log, key, reset_count, effective_now_us)
             .await
             .map(Some)
     }
@@ -97,6 +109,7 @@ impl ReplicaDocumentView {
         log: &impl LogDevice,
         key: &[u8],
         reset_count: u64,
+        effective_now_us: u64,
     ) -> Result<PointRead, DocError> {
         let _permit = self
             .suffix_reads
@@ -112,8 +125,9 @@ impl ReplicaDocumentView {
             if applied.reset_count != reset_count {
                 return Err(DocError::ReplicaSuffixUnavailable);
             }
+            let now_us = applied.committed_hlc_us.max(effective_now_us);
             if !applied.needs_suffix() {
-                return Ok(applied.state.capture(key, applied.position));
+                return Ok(applied.state.capture(key, applied.position, now_us));
             }
             if target < applied.position.max(applied.suffix_target) {
                 return Err(DocError::ReplicaSuffixUnavailable);
@@ -121,7 +135,7 @@ impl ReplicaDocumentView {
             // A partial fold can free overlay space before the worker catches
             // up. Keep scanning until it reaches the position reads could see.
             applied.suffix_target = target;
-            applied.state.capture(key, applied.position)
+            applied.state.capture(key, applied.position, now_us)
         };
         let read = self.read_suffix(key, read, target, reset_count).await?;
         let current = self.replica.document_boundary(log).await?;
@@ -139,6 +153,7 @@ impl ReplicaDocumentView {
         reset_count: u64,
     ) -> Result<PointRead, DocError> {
         let mut cursor = read.position();
+        let mut now_us = read.effective_now_us;
         while cursor < target {
             let page = self
                 .replica
@@ -149,7 +164,8 @@ impl ReplicaDocumentView {
             }
             for entry in page {
                 check_successor(cursor, entry.position)?;
-                if let Some(changed) = point_effect(&entry, key)? {
+                if let Some((changed, entry_hlc)) = point_effect(&entry, key, now_us)? {
+                    now_us = now_us.max(entry_hlc);
                     read = changed;
                 }
                 cursor = entry.position;
@@ -157,6 +173,7 @@ impl ReplicaDocumentView {
             tokio::task::yield_now().await;
         }
         read.position = target;
+        read.effective_now_us = now_us;
         Ok(read)
     }
 
@@ -236,6 +253,9 @@ impl ReplicaDocumentView {
             return Ok(false);
         };
         let covered = base.applied_position();
+        let base_hlc = base
+            .manifest()
+            .map_or(0, |manifest| manifest.applied_hlc_us);
         let epoch = base
             .manifest()
             .and_then(|manifest| manifest.folded_replay)
@@ -254,6 +274,7 @@ impl ReplicaDocumentView {
                 applied.overlay_bytes = applied.state.overlay_cost();
                 applied.overflowed = false;
                 applied.position = applied.position.max(covered);
+                applied.committed_hlc_us = applied.committed_hlc_us.max(base_hlc);
                 true
             })
             .await?;
@@ -411,15 +432,18 @@ impl AppliedPrefix {
         }
         check_successor(self.position, entry.position)?;
         if let Some(payload) = LogRecord::data_payload(&entry.payload)? {
+            let decoded = DocLogRecord::decode(payload)?;
             self.overlay_bytes = self.state.apply_bounded(
                 DocumentVersion {
                     epoch: entry.epoch,
                     position: entry.position,
                 },
-                &DocLogRecord::decode(payload)?,
+                &decoded,
                 self.overlay_bytes,
                 OVERLAY_LIMIT,
             )?;
+            let hlc = u64::try_from(decoded.updated_at_micros).unwrap_or(0);
+            self.committed_hlc_us = self.committed_hlc_us.max(hlc);
         }
         self.position = entry.position;
         Ok(())
@@ -436,19 +460,24 @@ fn check_successor(after: LogPosition, position: LogPosition) -> Result<(), DocE
     Ok(())
 }
 
-fn point_effect(entry: &LogEntry, key: &[u8]) -> Result<Option<PointRead>, DocError> {
+fn point_effect(
+    entry: &LogEntry,
+    key: &[u8],
+    now_us: u64,
+) -> Result<Option<(PointRead, u64)>, DocError> {
     let Some(payload) = LogRecord::data_payload(&entry.payload)? else {
         return Ok(None);
     };
     let record = DocLogRecord::decode(payload)?;
+    let entry_hlc = u64::try_from(record.updated_at_micros).unwrap_or(0);
     let changed = record
         .mutations
         .iter()
         .rev()
-        .filter_map(CommittedMutation::effect)
+        .filter_map(CommittedMutation::effect_with_expiry)
         .find(|(affected, _)| affected.as_ref() == key);
     Ok(changed.map(|(key, value)| {
-        let document = value.map(|json| StoredDocument {
+        let document = value.map(|(json, expiry)| StoredDocument {
             key: Bytes::clone(key),
             json: Bytes::clone(json),
             version: DocumentVersion {
@@ -456,7 +485,11 @@ fn point_effect(entry: &LogEntry, key: &[u8]) -> Result<Option<PointRead>, DocEr
                 position: entry.position,
             },
             updated_at_micros: record.updated_at_micros,
+            expiry,
         });
-        PointRead::applied(document, entry.position)
+        (
+            PointRead::applied(document, entry.position, now_us.max(entry_hlc)),
+            entry_hlc,
+        )
     }))
 }

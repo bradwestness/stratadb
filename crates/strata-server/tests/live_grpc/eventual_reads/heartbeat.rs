@@ -47,9 +47,7 @@ async fn heartbeat_advertises_acknowledged_put_during_the_next_local_append() {
                 ])
                 .unwrap(),
                 json: Bytes::from_static(br#"{"value":2}"#),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         );
         tokio::pin!(append);

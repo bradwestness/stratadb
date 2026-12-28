@@ -12,6 +12,7 @@ use crate::repl::LogRecord;
 use super::error::DocError;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
 use super::store::PartitionDocumentStore;
+use super::ttl::DocumentExpiry;
 use super::types::{
     BatchOpOutcome, BatchResult, DeleteResult, DocumentVersion, PatchResult, PutResult,
     StoredDocument,
@@ -32,6 +33,7 @@ pub(crate) enum CachedMutationOutcome {
     Patch {
         key: Bytes,
         new_json: Bytes,
+        expiry: DocumentExpiry,
     },
     Delete {
         key: Bytes,
@@ -47,11 +49,17 @@ impl CachedMutationOutcome {
                 key: key.clone(),
                 previous: previous.clone(),
             },
-            CommittedMutation::Patch { key, new_json, .. } => Self::Patch {
+            CommittedMutation::Patch {
+                key,
+                new_json,
+                expiry,
+                ..
+            } => Self::Patch {
                 key: key.clone(),
                 new_json: new_json.clone(),
+                expiry: *expiry,
             },
-            CommittedMutation::Delete { key, previous } => Self::Delete {
+            CommittedMutation::Delete { key, previous, .. } => Self::Delete {
                 key: key.clone(),
                 previous: previous.clone(),
             },
@@ -65,7 +73,7 @@ impl CachedMutationOutcome {
             Self::Put { key, previous } => key
                 .len()
                 .saturating_add(previous.as_ref().map_or(0, |p| p.json.len())),
-            Self::Patch { key, new_json } => key.len().saturating_add(new_json.len()),
+            Self::Patch { key, new_json, .. } => key.len().saturating_add(new_json.len()),
             Self::Delete { key, previous } => key.len().saturating_add(previous.json.len()),
             Self::NoopDelete => 0,
         };
@@ -123,7 +131,12 @@ impl CachedIdempotency {
         return_document: bool,
         deduplicated: bool,
     ) -> Result<PatchResult, DocError> {
-        let Some(CachedMutationOutcome::Patch { key, new_json }) = self.outcomes.first() else {
+        let Some(CachedMutationOutcome::Patch {
+            key,
+            new_json,
+            expiry,
+        }) = self.outcomes.first()
+        else {
             return Err(DocError::Codec(
                 "cached Patch idempotency entry missing Patch mutation".to_owned(),
             ));
@@ -133,6 +146,7 @@ impl CachedIdempotency {
             json: new_json.clone(),
             version: self.version,
             updated_at_micros: self.updated_at_micros,
+            expiry: *expiry,
         });
         Ok(PatchResult {
             version: self.version,
@@ -181,18 +195,21 @@ impl CachedIdempotency {
                     previous: previous.as_ref().map(|p| snapshot_to_doc(key, p)),
                     deduplicated,
                 }),
-                CachedMutationOutcome::Patch { key, new_json } => {
-                    BatchOpOutcome::Patch(PatchResult {
+                CachedMutationOutcome::Patch {
+                    key,
+                    new_json,
+                    expiry,
+                } => BatchOpOutcome::Patch(PatchResult {
+                    version: self.version,
+                    document: return_doc.then(|| StoredDocument {
+                        key: key.clone(),
+                        json: new_json.clone(),
                         version: self.version,
-                        document: return_doc.then(|| StoredDocument {
-                            key: key.clone(),
-                            json: new_json.clone(),
-                            version: self.version,
-                            updated_at_micros: self.updated_at_micros,
-                        }),
-                        deduplicated,
-                    })
-                }
+                        updated_at_micros: self.updated_at_micros,
+                        expiry: *expiry,
+                    }),
+                    deduplicated,
+                }),
                 CachedMutationOutcome::Delete { key, previous } => {
                     BatchOpOutcome::Delete(DeleteResult {
                         deleted: true,
@@ -323,6 +340,7 @@ pub(crate) fn snapshot_to_doc(key: &Bytes, prev: &PreviousDocSnapshot) -> Stored
         json: prev.json.clone(),
         version: prev.version,
         updated_at_micros: prev.updated_at_micros,
+        expiry: prev.expiry,
     }
 }
 

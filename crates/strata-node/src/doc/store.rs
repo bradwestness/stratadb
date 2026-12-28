@@ -13,6 +13,7 @@ use super::idempotency::{CachedIdempotency, IdempotencyTable};
 use super::lookup::bound_staging;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
 use super::state::{DocumentState, MutationReads};
+use super::ttl::DocumentExpiry;
 use super::types::{
     BatchMutation, BatchRequest, BatchResult, DeleteRequest, DeleteResult, DocStoreConfig,
     DocumentVersion, MAX_DOC_LOG_RECORD_BYTES, PatchRequest, PatchResult, PutRequest, PutResult,
@@ -153,15 +154,22 @@ impl PartitionDocumentStore {
             return cached.to_put_result(true);
         }
 
-        let mutation = bound_staging(
+        let mut mutation = bound_staging(
             env.clock(),
             self.state.has_base(),
             self.evaluate_single(env, req, &req.key, reads, evaluate_put),
         )
         .await?;
+        let updated_at_micros = self.next_hlc_micros(env);
+        DocumentExpiry::stamp_put_expiry(
+            &mut mutation,
+            req.expiry,
+            self.config.default_ttl_s,
+            updated_at_micros,
+        );
         let record = DocLogRecord {
             kind: DocRecordKind::Put,
-            updated_at_micros: self.next_hlc_micros(env),
+            updated_at_micros,
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key.clone(),
             mutations: vec![mutation],
@@ -213,15 +221,22 @@ impl PartitionDocumentStore {
             return cached.to_patch_result(req.return_document, true);
         }
 
-        let mutation = bound_staging(
+        let mut mutation = bound_staging(
             env.clock(),
             self.state.has_base(),
             self.evaluate_single(env, req, &req.key, reads, evaluate_patch),
         )
         .await?;
+        let updated_at_micros = self.next_hlc_micros(env);
+        DocumentExpiry::stamp_patch_expiry(
+            &mut mutation,
+            req.expiry,
+            self.config.default_ttl_s,
+            updated_at_micros,
+        );
         let record = DocLogRecord {
             kind: DocRecordKind::Patch,
-            updated_at_micros: self.next_hlc_micros(env),
+            updated_at_micros,
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key.clone(),
             mutations: vec![mutation],
@@ -354,24 +369,26 @@ impl PartitionDocumentStore {
         let staged = bound_staging(
             env.clock(),
             self.state.has_base(),
-            self.evaluate_with_authority(env, &(req, reads), |s, &(req, reads)| {
+            self.evaluate_with_authority(env, &(req, reads, env), |s, &(req, reads, env)| {
                 Box::pin(async move {
                     let provisional_version = DocumentVersion {
                         epoch: s.owner.head().epoch,
                         position: LogPosition(s.owner.commit_index().0.saturating_add(1)),
                     };
-                    stage_batch_mutations(&s.state, req, provisional_version, reads).await
+                    let now_us = s.effective_expiry_now_us(env);
+                    stage_batch_mutations(&s.state, req, provisional_version, reads, now_us).await
                 })
             }),
         )
         .await?;
         let updated_at_micros = self.next_hlc_micros(env);
+        let default_ttl_s = self.config.default_ttl_s;
         let record = DocLogRecord {
             kind: DocRecordKind::Batch,
             updated_at_micros,
             request_fingerprint: fp,
             idempotency_key: req.idempotency_key.clone(),
-            mutations: staged.into_mutations(updated_at_micros),
+            mutations: staged.into_mutations(updated_at_micros, default_ttl_s),
         };
         let committed = self.commit_and_apply_record(env, record, admit).await?;
         committed.to_batch_result(&return_patch_docs, false)
@@ -395,9 +412,10 @@ impl PartitionDocumentStore {
         {
             // Confirm linearizable authority before reporting a non-existent key delete (`I5`).
             self.confirm_read_authority(env).await?;
+            let now_us = self.effective_expiry_now_us(env);
             if self
                 .state
-                .mutation_before_image(&req.key, reads)
+                .live_before_image(&req.key, reads, now_us)
                 .await?
                 .is_some()
             {

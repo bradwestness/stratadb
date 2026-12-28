@@ -115,6 +115,7 @@ async fn overlay_preserves_tombstones_and_matches_full_journal_replay() {
         if_version: Some(original.version),
         idempotency_key: None,
         return_document: true,
+        expiry: None,
     };
     let patched = overlay
         .patch(&*env, request)
@@ -178,9 +179,8 @@ async fn slow_base_batch_retains_durable_idempotency_after_cache_eviction() {
                     path: "/value".into(),
                     delta: IncrementDelta::Int(1),
                 }],
-                if_version: None,
-                idempotency_key: None,
                 return_document: true,
+                ..PatchRequest::default()
             }),
             BatchMutation::Put(put(&replaced, UPDATED)),
             BatchMutation::Delete(delete(replaced)),

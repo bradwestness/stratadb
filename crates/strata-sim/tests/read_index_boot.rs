@@ -266,9 +266,7 @@ async fn legacy_a5_read_rejects_the_unapplied_prefix_after_a_canceled_commit() {
             PutRequest {
                 key: key.clone(),
                 json: bytes::Bytes::from_static(br#"{"v":1}"#),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             }
         ));
         assert!(poll_once(put.as_mut()).is_pending());

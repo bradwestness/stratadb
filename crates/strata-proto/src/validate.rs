@@ -91,6 +91,7 @@ pub fn validate_put_request(req: &v1::PutRequest) -> Result<(), ProtoError> {
     if let Some(ver) = &req.if_version {
         validate_document_version(ver, "if_version")?;
     }
+    validate_ttl_options(req.ttl_seconds, req.never_expire)?;
     validate_idempotency_key(&req.idempotency_key)
 }
 
@@ -136,7 +137,26 @@ pub fn validate_patch_request(req: &v1::PatchRequest) -> Result<(), ProtoError> 
     if let Some(ver) = &req.if_version {
         validate_document_version(ver, "if_version")?;
     }
+    validate_ttl_options(req.ttl_seconds, req.never_expire)?;
     validate_idempotency_key(&req.idempotency_key)
+}
+
+fn validate_ttl_options(ttl_seconds: Option<u64>, never_expire: bool) -> Result<(), ProtoError> {
+    if never_expire && ttl_seconds.is_some() {
+        return Err(ProtoError::InvalidField {
+            field: "never_expire",
+            reason: "never_expire and ttl_seconds are mutually exclusive".to_owned(),
+        });
+    }
+    if let Some(secs) = ttl_seconds
+        && secs > u64::from(u32::MAX)
+    {
+        return Err(ProtoError::InvalidField {
+            field: "ttl_seconds",
+            reason: format!("ttl_seconds {secs} exceeds u32::MAX"),
+        });
+    }
+    Ok(())
 }
 
 /// Validates a client [`v1::DeleteRequest`] at the gRPC boundary.

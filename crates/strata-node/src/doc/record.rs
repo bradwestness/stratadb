@@ -13,12 +13,14 @@ use bytes::{BufMut, Bytes, BytesMut};
 use strata_keys::codec::MAX_ENCODED_KEY_BYTES;
 
 use super::error::DocError;
+use super::ttl::{DeleteReason, DocumentExpiry};
 use super::types::{
     DocumentVersion, MAX_BATCH_OPS, MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES,
     MAX_IDEMPOTENCY_KEY_BYTES,
 };
 
-const RECORD_VERSION: u8 = 0x01;
+pub(super) const RECORD_VERSION_V1: u8 = 0x01;
+pub(super) const RECORD_VERSION_V2: u8 = 0x02;
 const MUTATION_PUT: u8 = 0x01;
 const MUTATION_PATCH: u8 = 0x02;
 const MUTATION_DELETE: u8 = 0x03;
@@ -56,6 +58,7 @@ pub struct PreviousDocSnapshot {
     pub json: Bytes,
     pub version: DocumentVersion,
     pub updated_at_micros: i64,
+    pub expiry: DocumentExpiry,
 }
 
 /// One atomic document mutation inside a [`DocLogRecord`].
@@ -65,28 +68,40 @@ pub enum CommittedMutation {
         key: Bytes,
         new_json: Bytes,
         previous: Option<PreviousDocSnapshot>,
+        expiry: DocumentExpiry,
     },
     Patch {
         key: Bytes,
         new_json: Bytes,
         previous: PreviousDocSnapshot,
+        expiry: DocumentExpiry,
     },
     /// Deletion of an existing document carrying its exact previous bytes (`I14`).
     Delete {
         key: Bytes,
         previous: PreviousDocSnapshot,
+        reason: DeleteReason,
     },
     /// Deletion targeting a non-existent key (recorded for idempotency or batch order fidelity).
     NoopDelete { key: Bytes },
 }
 
 impl CommittedMutation {
-    /// The key and value change to apply, with an absent value for a tombstone.
-    pub(crate) fn effect(&self) -> Option<(&Bytes, Option<&Bytes>)> {
+    /// The key, value, and resolved TTL metadata to apply, or `None` for a tombstone.
+    pub(crate) fn effect_with_expiry(&self) -> Option<(&Bytes, Option<(&Bytes, DocumentExpiry)>)> {
         match self {
-            Self::Put { key, new_json, .. } | Self::Patch { key, new_json, .. } => {
-                Some((key, Some(new_json)))
+            Self::Put {
+                key,
+                new_json,
+                expiry,
+                ..
             }
+            | Self::Patch {
+                key,
+                new_json,
+                expiry,
+                ..
+            } => Some((key, Some((new_json, *expiry)))),
             Self::Delete { key, .. } => Some((key, None)),
             Self::NoopDelete { .. } => None,
         }
@@ -118,7 +133,7 @@ impl DocLogRecord {
             return Ok((timestamp, Some(Self::decode_body(header, cursor, count)?)));
         }
         for _ in 0..count {
-            BorrowedMutation::decode(&mut cursor)?;
+            BorrowedMutation::decode(&mut cursor, header.version)?;
         }
         cursor.finish()?;
         Ok((timestamp, None))
@@ -162,7 +177,7 @@ impl DocLogRecord {
         let idem_bytes = self.idempotency_key.as_deref().unwrap_or("").as_bytes();
 
         let mut buf = BytesMut::with_capacity(exact_len);
-        buf.put_u8(RECORD_VERSION);
+        buf.put_u8(RECORD_VERSION_V2);
         buf.put_u8(self.kind as u8);
         buf.put_i64(self.updated_at_micros);
         buf.put_u64(self.request_fingerprint);
@@ -195,6 +210,7 @@ impl DocLogRecord {
         count: usize,
     ) -> Result<Self, DocError> {
         let RecordHeader {
+            version,
             kind,
             updated_at_micros,
             request_fingerprint,
@@ -202,7 +218,7 @@ impl DocLogRecord {
         } = header;
         let mut mutations = Vec::with_capacity(count);
         for _ in 0..count {
-            mutations.push(BorrowedMutation::decode(&mut cursor)?.into_owned());
+            mutations.push(BorrowedMutation::decode(&mut cursor, version)?.into_owned());
         }
         cursor.finish()?;
         Ok(Self {
@@ -217,6 +233,7 @@ impl DocLogRecord {
 
 #[derive(Clone, Copy)]
 struct RecordHeader<'a> {
+    version: u8,
     kind: DocRecordKind,
     updated_at_micros: i64,
     request_fingerprint: u64,
@@ -244,7 +261,7 @@ impl<'a> RecordHeader<'a> {
 
     fn decode(cursor: &mut Cursor<'a>) -> Result<Self, DocError> {
         let version = cursor.read_u8()?;
-        if version != RECORD_VERSION {
+        if version != RECORD_VERSION_V1 && version != RECORD_VERSION_V2 {
             return Err(DocError::Codec(format!(
                 "unsupported doc log record version 0x{version:02x}"
             )));
@@ -268,6 +285,7 @@ impl<'a> RecordHeader<'a> {
         };
 
         Ok(Self {
+            version,
             kind,
             updated_at_micros,
             request_fingerprint,
@@ -296,8 +314,22 @@ fn checked_doc_len(doc: &[u8]) -> Result<usize, DocError> {
     Ok(4 + doc.len())
 }
 
+fn checked_expiry_len(expiry: DocumentExpiry) -> Result<usize, DocError> {
+    expiry
+        .validate()
+        .map_err(|msg| DocError::Codec(msg.to_owned()))?;
+    Ok(DocumentExpiry::WIRE_BYTES)
+}
+
 fn checked_prev_len(prev: &PreviousDocSnapshot) -> Result<usize, DocError> {
-    Ok(checked_doc_len(&prev.json)? + 24)
+    Ok(checked_doc_len(&prev.json)? + 24 + checked_expiry_len(prev.expiry)?)
+}
+
+fn checked_optional_prev_len(previous: Option<&PreviousDocSnapshot>) -> Result<usize, DocError> {
+    match previous {
+        None => Ok(1),
+        Some(prev) => Ok(1 + checked_prev_len(prev)?),
+    }
 }
 
 pub(crate) fn mutation_encoded_len(m: &CommittedMutation) -> Result<usize, DocError> {
@@ -306,25 +338,42 @@ pub(crate) fn mutation_encoded_len(m: &CommittedMutation) -> Result<usize, DocEr
             key,
             new_json,
             previous,
-        } => {
-            let prev_len = match previous {
-                None => 1,
-                Some(prev) => 1 + checked_prev_len(prev)?,
-            };
-            Ok(1 + checked_key_len(key)? + checked_doc_len(new_json)? + prev_len)
-        }
+            expiry,
+        } => Ok(1
+            + checked_key_len(key)?
+            + checked_doc_len(new_json)?
+            + checked_expiry_len(*expiry)?
+            + checked_optional_prev_len(previous.as_ref())?),
         CommittedMutation::Patch {
             key,
             new_json,
             previous,
+            expiry,
         } => Ok(1
             + checked_key_len(key)?
             + checked_doc_len(new_json)?
+            + checked_expiry_len(*expiry)?
             + checked_prev_len(previous)?),
-        CommittedMutation::Delete { key, previous } => {
-            Ok(1 + checked_key_len(key)? + checked_prev_len(previous)?)
+        CommittedMutation::Delete { key, previous, .. } => {
+            Ok(1 + checked_key_len(key)? + 1 + checked_prev_len(previous)?)
         }
         CommittedMutation::NoopDelete { key } => Ok(1 + checked_key_len(key)?),
+    }
+}
+
+fn encode_optional_prev(
+    buf: &mut BytesMut,
+    previous: Option<&PreviousDocSnapshot>,
+) -> Result<(), DocError> {
+    match previous {
+        None => {
+            buf.put_u8(0);
+            Ok(())
+        }
+        Some(prev) => {
+            buf.put_u8(1);
+            encode_prev_snapshot(buf, prev)
+        }
     }
 }
 
@@ -334,38 +383,50 @@ fn encode_mutation(buf: &mut BytesMut, m: &CommittedMutation) -> Result<(), DocE
             key,
             new_json,
             previous,
+            expiry,
         } => {
             buf.put_u8(MUTATION_PUT);
             encode_key_bytes(buf, key)?;
             encode_doc_bytes(buf, new_json)?;
-            match previous {
-                None => buf.put_u8(0),
-                Some(prev) => {
-                    buf.put_u8(1);
-                    encode_prev_snapshot(buf, prev)?;
-                }
-            }
+            encode_expiry(buf, *expiry)?;
+            encode_optional_prev(buf, previous.as_ref())
         }
         CommittedMutation::Patch {
             key,
             new_json,
             previous,
+            expiry,
         } => {
             buf.put_u8(MUTATION_PATCH);
             encode_key_bytes(buf, key)?;
             encode_doc_bytes(buf, new_json)?;
-            encode_prev_snapshot(buf, previous)?;
+            encode_expiry(buf, *expiry)?;
+            encode_prev_snapshot(buf, previous)
         }
-        CommittedMutation::Delete { key, previous } => {
+        CommittedMutation::Delete {
+            key,
+            previous,
+            reason,
+        } => {
             buf.put_u8(MUTATION_DELETE);
             encode_key_bytes(buf, key)?;
-            encode_prev_snapshot(buf, previous)?;
+            buf.put_u8(*reason as u8);
+            encode_prev_snapshot(buf, previous)
         }
         CommittedMutation::NoopDelete { key } => {
             buf.put_u8(MUTATION_NOOP_DELETE);
-            encode_key_bytes(buf, key)?;
+            encode_key_bytes(buf, key)
         }
     }
+}
+
+fn encode_expiry(buf: &mut BytesMut, expiry: DocumentExpiry) -> Result<(), DocError> {
+    expiry
+        .validate()
+        .map_err(|msg| DocError::Codec(msg.to_owned()))?;
+    buf.put_u8(expiry.ttl_mode as u8);
+    buf.put_u32(expiry.ttl_s);
+    buf.put_u64(expiry.expires_at_us);
     Ok(())
 }
 
@@ -403,5 +464,6 @@ fn encode_prev_snapshot(buf: &mut BytesMut, prev: &PreviousDocSnapshot) -> Resul
     buf.put_u64(prev.version.epoch.0);
     buf.put_u64(prev.version.position.0);
     buf.put_i64(prev.updated_at_micros);
+    encode_expiry(buf, prev.expiry)?;
     Ok(())
 }

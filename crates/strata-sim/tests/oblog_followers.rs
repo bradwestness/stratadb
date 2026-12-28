@@ -158,6 +158,7 @@ fn doc_put_payload(key_name: &str, json: &'static [u8], hlc_us: i64) -> Bytes {
             key,
             new_json: Bytes::from_static(json),
             previous: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         }],
     };
     rec.encode().unwrap()
@@ -176,7 +177,9 @@ fn doc_delete_payload(key_name: &str, prev: DocumentVersion, hlc_us: i64) -> Byt
                 json: Bytes::from_static(br#"{"v":1}"#),
                 version: prev,
                 updated_at_micros: 100,
+                expiry: strata_node::doc::DocumentExpiry::default(),
             },
+            reason: strata_node::doc::DeleteReason::default(),
         }],
     };
     rec.encode().unwrap()

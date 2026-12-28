@@ -193,6 +193,7 @@ async fn commit_future_quorum_put(node: &RunningNode, after: LogPoint) -> LogPoi
             key: request.key,
             new_json: request.json,
             previous: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         }],
     };
     let docs = node.context().owner_store().await.unwrap();

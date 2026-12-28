@@ -400,18 +400,18 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
         .expect_err("wrong keyspace");
     assert_eq!(err.code(), Code::NotFound);
 
-    // ttl_seconds fails closed with Unimplemented.
+    // Mutually exclusive ttl_seconds + never_expire fails closed with InvalidArgument.
     let err = data
         .put(v1::PutRequest {
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["k1"])),
             json: Bytes::from_static(b"{}"),
             ttl_seconds: Some(60),
+            never_expire: true,
             ..v1::PutRequest::default()
         })
-        .await
-        .expect_err("ttl_seconds");
-    assert_eq!(err.code(), Code::Unimplemented);
+        .await;
+    assert_eq!(err.unwrap_err().code(), Code::InvalidArgument);
 
     // precondition_cel fails closed with Unimplemented.
     let err = data

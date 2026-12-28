@@ -315,9 +315,7 @@ async fn i12_graduated_backpressure_bounds_memtable_and_signals_lag_with_retry_a
             PutRequest {
                 key,
                 json: payload.clone(),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await

@@ -168,6 +168,7 @@ impl BaseMerge {
                             json,
                             version: row.version,
                             updated_at_micros: row.updated_at_micros,
+                            expiry: row.expiry,
                         },
                     )
                 })
@@ -200,6 +201,7 @@ mod tests {
             },
             updated_at_micros: 1,
             value,
+            expiry: crate::doc::DocumentExpiry::default(),
         }
     }
 

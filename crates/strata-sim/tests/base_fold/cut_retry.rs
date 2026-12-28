@@ -150,6 +150,7 @@ async fn fill_manifest(env: &PausedEnv, scope: &ManifestScope, documents: &Parti
             },
             updated_at_micros: 0,
             value: None,
+            expiry: strata_node::doc::DocumentExpiry::default(),
         })
         .unwrap();
     let bytes = builder.finish().unwrap();

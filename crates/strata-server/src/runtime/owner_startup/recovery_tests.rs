@@ -178,9 +178,7 @@ async fn hot_eventual_get_completes_during_the_final_owner_authority_check() {
             PutRequest {
                 key: encode_tuple(&[KeyElement::str("hot")]).unwrap(),
                 json: json.clone(),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await
@@ -437,9 +435,7 @@ async fn write(node: &RunningNode, key: &Bytes) -> strata_node::doc::DocumentVer
             PutRequest {
                 key: key.clone(),
                 json: Bytes::from_static(br#"{"value":7}"#),
-                if_version: None,
-                if_not_exists: false,
-                idempotency_key: None,
+                ..PutRequest::default()
             },
         )
         .await

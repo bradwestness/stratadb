@@ -12,6 +12,7 @@ pub(super) fn record(key: &'static [u8], position: u64, value: Option<&'static [
         },
         updated_at_micros: 100,
         value: value.map(Bytes::from_static),
+        expiry: crate::doc::DocumentExpiry::default(),
     }
 }
 

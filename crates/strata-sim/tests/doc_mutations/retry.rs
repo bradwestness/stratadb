@@ -206,6 +206,7 @@ async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
         if_version: None,
         if_not_exists: true,
         idempotency_key: Some("idem-big-insert".to_owned()),
+        expiry: None,
     };
     let r1 = store
         .put(n1.env(), big_req.clone())
@@ -230,6 +231,7 @@ async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
                 if_version: None,
                 if_not_exists: true,
                 idempotency_key: None,
+                expiry: None,
             },
         )
         .await
@@ -243,6 +245,7 @@ async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
         if_version: None,
         idempotency_key: Some(format!("patch-{i}")),
         return_document: true,
+        expiry: None,
     };
     let first = store.patch(n1.env(), patch(1)).await.expect("first patch");
     for i in 2..=20 {

@@ -344,6 +344,7 @@ async fn uploader_collision_closes_admission_before_the_receipt_collector_exits(
                 if_version: None,
                 if_not_exists: false,
                 idempotency_key: Some("fresh".into()),
+                expiry: None,
             },
             || ctx.archive_durability.accepts_new_writes(),
         )

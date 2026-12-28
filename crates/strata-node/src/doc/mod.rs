@@ -22,6 +22,7 @@ mod replay;
 mod replica_view;
 mod state;
 pub mod store;
+pub mod ttl;
 pub mod types;
 mod validate;
 
@@ -48,6 +49,7 @@ pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnap
 pub use replica_view::ReplicaDocumentView;
 pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
 pub use store::PartitionDocumentStore;
+pub use ttl::{DeleteReason, DocumentExpiry, TtlMode, WriteExpiry};
 pub use types::{
     BatchMutation, BatchOpOutcome, BatchRequest, BatchResult, DEFAULT_MAX_IDEMPOTENCY_BYTES,
     DEFAULT_MAX_IDEMPOTENCY_ENTRIES, DeleteRequest, DeleteResult, DocStoreConfig, DocumentVersion,

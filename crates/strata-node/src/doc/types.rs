@@ -6,6 +6,7 @@ use strata_substrate::{Epoch, LogPosition};
 use crate::repl::ReconfigPolicy;
 
 use super::json_splice::{IncrementDelta, PatchOp};
+use super::ttl::{DocumentExpiry, WriteExpiry};
 
 /// Default maximum UTF-8 JSON document size (2 MiB, per `docs/design.md`).
 pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
@@ -44,6 +45,21 @@ pub struct StoredDocument {
     pub json: Bytes,
     pub version: DocumentVersion,
     pub updated_at_micros: i64,
+    pub expiry: DocumentExpiry,
+}
+
+impl StoredDocument {
+    /// Returns whether this document has expired at effective timestamp `now_us`.
+    #[must_use]
+    pub const fn is_expired(&self, now_us: u64) -> bool {
+        self.expiry.is_expired(now_us)
+    }
+
+    /// Returns `Some(expires_at_micros)` when this document has an expiration timestamp.
+    #[must_use]
+    pub const fn expires_at_micros(&self) -> Option<i64> {
+        self.expiry.expires_at_micros()
+    }
 }
 
 /// Configuration for [`super::PartitionDocumentStore`].
@@ -60,6 +76,8 @@ pub struct DocStoreConfig {
     pub max_idempotency_bytes: usize,
     /// Optional automatic shrink policy used on owner writes and reads during peer outages.
     pub reconfig_policy: Option<ReconfigPolicy>,
+    /// Optional keyspace default TTL in whole seconds (`None` = never expire by default).
+    pub default_ttl_s: Option<u32>,
 }
 
 impl Default for DocStoreConfig {
@@ -69,18 +87,20 @@ impl Default for DocStoreConfig {
             max_idempotency_entries: DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
             max_idempotency_bytes: DEFAULT_MAX_IDEMPOTENCY_BYTES,
             reconfig_policy: None,
+            default_ttl_s: None,
         }
     }
 }
 
 /// Upsert or conditional insert request for a single UTF-8 JSON document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PutRequest {
     pub key: Bytes,
     pub json: Bytes,
     pub if_version: Option<DocumentVersion>,
     pub if_not_exists: bool,
     pub idempotency_key: Option<String>,
+    pub expiry: Option<WriteExpiry>,
 }
 
 /// Result of a committed [`PutRequest`].
@@ -92,13 +112,14 @@ pub struct PutResult {
 }
 
 /// Atomic JSON-path patch request evaluated in log order on the partition owner (`I13`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchRequest {
     pub key: Bytes,
     pub ops: Vec<PatchOp>,
     pub if_version: Option<DocumentVersion>,
     pub idempotency_key: Option<String>,
     pub return_document: bool,
+    pub expiry: Option<WriteExpiry>,
 }
 
 /// Result of a committed [`PatchRequest`].
@@ -224,11 +245,13 @@ fn hash_put_fields(h: &mut FnvHasher, req: &PutRequest) {
     h.write_bytes(&req.json);
     h.write_version(req.if_version);
     h.write_u8(u8::from(req.if_not_exists));
+    hash_write_expiry(h, req.expiry);
 }
 
 fn hash_patch_fields(h: &mut FnvHasher, req: &PatchRequest) {
     h.write_bytes(&req.key);
     h.write_version(req.if_version);
+    hash_write_expiry(h, req.expiry);
     h.write_u64(req.ops.len() as u64);
     for op in &req.ops {
         match op {
@@ -278,6 +301,18 @@ fn hash_patch_fields(h: &mut FnvHasher, req: &PatchRequest) {
 fn hash_delete_fields(h: &mut FnvHasher, req: &DeleteRequest) {
     h.write_bytes(&req.key);
     h.write_version(req.if_version);
+}
+
+fn hash_write_expiry(h: &mut FnvHasher, expiry: Option<WriteExpiry>) {
+    match expiry {
+        None => h.write_u8(0),
+        Some(WriteExpiry::Default) => h.write_u8(1),
+        Some(WriteExpiry::NeverExpire) => h.write_u8(2),
+        Some(WriteExpiry::TtlSeconds(secs)) => {
+            h.write_u8(3);
+            h.write_u64(u64::from(secs));
+        }
+    }
 }
 
 struct FnvHasher {

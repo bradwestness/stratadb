@@ -277,6 +277,7 @@ fn put(key: &str) -> PutRequest {
         if_version: None,
         if_not_exists: false,
         idempotency_key: Some(key.into()),
+        expiry: None,
     }
 }
 

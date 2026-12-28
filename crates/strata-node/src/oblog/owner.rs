@@ -337,9 +337,9 @@ fn apply_frame_to_docs(docs: &mut BTreeMap<Bytes, WarmDocument>, frame: &Committ
     for (key, value) in record
         .mutations
         .iter()
-        .filter_map(crate::doc::CommittedMutation::effect)
+        .filter_map(crate::doc::CommittedMutation::effect_with_expiry)
     {
-        if let Some(json) = value {
+        if let Some((json, expiry)) = value {
             docs.insert(
                 key.clone(),
                 WarmDocument {
@@ -347,6 +347,7 @@ fn apply_frame_to_docs(docs: &mut BTreeMap<Bytes, WarmDocument>, frame: &Committ
                     epoch: frame.epoch,
                     position: frame.position,
                     updated_at_micros: record.updated_at_micros,
+                    expiry,
                 },
             );
         } else {

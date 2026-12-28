@@ -70,6 +70,7 @@ pub(super) fn put_req(name: &str, json: &'static [u8]) -> PutRequest {
         if_version: None,
         if_not_exists: false,
         idempotency_key: None,
+        expiry: None,
     }
 }
 

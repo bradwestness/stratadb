@@ -6,7 +6,7 @@ use strata_keys::{KeyElement, KeyTuple, decode_tuple, encode_tuple};
 use strata_node::doc::{
     BatchMutation, BatchOpOutcome, BatchRequest, BatchResult, DeleteRequest, DeleteResult,
     DocumentVersion, IncrementDelta, PatchOp, PatchRequest, PatchResult, PutRequest, PutResult,
-    StoredDocument,
+    StoredDocument, WriteExpiry,
 };
 use strata_proto::v1;
 use strata_proto::validate::validate_keyspace_ref;
@@ -76,14 +76,38 @@ pub const fn version_from_proto(ver: Option<v1::DocumentVersion>) -> Option<Docu
 /// Converts a domain [`StoredDocument`] into a protobuf [`v1::Document`].
 pub fn stored_doc_to_proto(doc: StoredDocument) -> Result<v1::Document, Status> {
     let key = encoded_bytes_to_tuple_key(&doc.key)?;
+    let expires_at_micros = doc.expires_at_micros();
     Ok(v1::Document {
         key: Some(key),
         encoded_key: doc.key,
         json: doc.json,
         version: Some(version_to_proto(doc.version)),
         updated_at_micros: doc.updated_at_micros,
-        expires_at_micros: None,
+        expires_at_micros,
     })
+}
+
+fn expiry_from_proto(
+    ttl_seconds: Option<u64>,
+    never_expire: bool,
+) -> Result<Option<WriteExpiry>, Status> {
+    if never_expire {
+        if ttl_seconds.is_some() {
+            return Err(Status::invalid_argument(
+                "never_expire and ttl_seconds are mutually exclusive",
+            ));
+        }
+        return Ok(Some(WriteExpiry::NeverExpire));
+    }
+    match ttl_seconds {
+        None => Ok(None),
+        Some(0) => Ok(Some(WriteExpiry::Default)),
+        Some(secs) => {
+            let secs = u32::try_from(secs)
+                .map_err(|_| Status::invalid_argument("ttl_seconds exceeds u32::MAX"))?;
+            Ok(Some(WriteExpiry::TtlSeconds(secs)))
+        }
+    }
 }
 
 /// Converts a validated [`v1::PutRequest`] into `(domain PutRequest, return_previous)`.
@@ -91,11 +115,7 @@ pub fn put_request_from_proto(
     req: v1::PutRequest,
     allow_idempotency_key: bool,
 ) -> Result<(PutRequest, bool), Status> {
-    if req.ttl_seconds.is_some() {
-        return Err(Status::unimplemented(
-            "per-document ttl_seconds is not yet supported",
-        ));
-    }
+    let expiry = expiry_from_proto(req.ttl_seconds, req.never_expire)?;
     if !allow_idempotency_key && !req.idempotency_key.is_empty() {
         return Err(Status::invalid_argument(
             "inner batch put must not set idempotency_key; set BatchRequest.idempotency_key instead",
@@ -111,6 +131,7 @@ pub fn put_request_from_proto(
             if_version: version_from_proto(req.if_version),
             if_not_exists: req.if_not_exists,
             idempotency_key,
+            expiry,
         },
         return_previous,
     ))
@@ -126,11 +147,7 @@ pub fn patch_request_from_proto(
             "CEL precondition_cel is not yet supported",
         ));
     }
-    if req.ttl_seconds.is_some() {
-        return Err(Status::unimplemented(
-            "per-document ttl_seconds is not yet supported",
-        ));
-    }
+    let expiry = expiry_from_proto(req.ttl_seconds, req.never_expire)?;
     if !allow_idempotency_key && !req.idempotency_key.is_empty() {
         return Err(Status::invalid_argument(
             "inner batch patch must not set idempotency_key; set BatchRequest.idempotency_key instead",
@@ -148,6 +165,7 @@ pub fn patch_request_from_proto(
         if_version: version_from_proto(req.if_version),
         idempotency_key: non_empty_string(req.idempotency_key),
         return_document: req.return_document,
+        expiry,
     })
 }
 

@@ -21,12 +21,13 @@ pub(super) fn compressed_len_bound(raw_len: usize) -> usize {
 }
 
 pub(super) fn decode(
+    version: u16,
     section: Bytes,
     raw_len: usize,
     records: usize,
     checksum: u32,
 ) -> Result<Vec<SstRecord>, SstError> {
-    validate_sizes(section.len(), raw_len, records)?;
+    validate_sizes(version, section.len(), raw_len, records)?;
     let compressed = wire::checked_section(section, "data block", Some(checksum))?;
     let frame_len = zstd::zstd_safe::find_frame_compressed_size(&compressed)
         .map_err(|_| SstError::Format("invalid zstd block frame"))?;
@@ -41,17 +42,20 @@ pub(super) fn decode(
     if raw.len() != raw_len {
         return Err(SstError::Format("uncompressed block length mismatch"));
     }
-    read_records(Bytes::from(raw), records)
+    read_records(version, Bytes::from(raw), records)
 }
 
 pub(super) fn validate_sizes(
+    version: u16,
     stored_len: usize,
     raw_len: usize,
     records: usize,
 ) -> Result<(), SstError> {
-    if !(record::MIN_RECORD_BYTES..=record::MAX_RECORD_BYTES).contains(&raw_len)
+    let min_record = record::min_record_bytes(version);
+    let max_record = record::max_record_bytes(version);
+    if !(min_record..=max_record).contains(&raw_len)
         || records == 0
-        || records > raw_len / record::MIN_RECORD_BYTES
+        || records > raw_len / min_record
         || (raw_len > SST_BLOCK_TARGET && records != 1)
     {
         return Err(SstError::Format("invalid data block record or byte count"));
@@ -62,10 +66,10 @@ pub(super) fn validate_sizes(
     Ok(())
 }
 
-fn read_records(mut data: Bytes, count: usize) -> Result<Vec<SstRecord>, SstError> {
+fn read_records(version: u16, mut data: Bytes, count: usize) -> Result<Vec<SstRecord>, SstError> {
     let mut records = Vec::<SstRecord>::with_capacity(count);
     for _ in 0..count {
-        let record = SstRecord::read(&mut data)?;
+        let record = SstRecord::read_for(version, &mut data)?;
         if records.last().is_some_and(|last| last.key >= record.key) {
             return Err(SstError::KeyOrder);
         }
