@@ -9,6 +9,7 @@ pub mod backpressure;
 pub mod catalog;
 pub mod coord;
 pub mod doc;
+pub mod feed;
 pub mod hlc;
 mod object_io;
 pub mod oblog;

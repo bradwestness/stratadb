@@ -1,6 +1,7 @@
 //! Structured gRPC status helpers for catalog errors and `MOVED` / `NOT_OWNER` redirects.
 
 use strata_node::catalog::CatalogError;
+use strata_node::feed::FeedError;
 use strata_node::split::SplitError;
 use strata_proto::v1;
 use tonic::{Code, Status};
@@ -9,6 +10,42 @@ use super::{
     map_coord_error, map_doc_error, map_repl_error, map_store_error, status_with_detail,
     unavailable_detail,
 };
+
+/// Builds a canonical `OUT_OF_RANGE` (`POSITION_EXPIRED`) status when a feed cursor predates retention.
+#[must_use]
+pub fn position_expired_status(earliest_available: u64, message: impl Into<String>) -> Status {
+    status_with_detail(
+        Code::OutOfRange,
+        message,
+        "POSITION_EXPIRED",
+        Some(v1::error_detail::Detail::PositionExpired(
+            v1::PositionExpired { earliest_available },
+        )),
+    )
+}
+
+/// Maps pull change-feed [`FeedError`]s into canonical gRPC statuses with `ErrorDetail`.
+#[must_use]
+pub fn map_feed_error(err: &FeedError) -> Status {
+    match err {
+        FeedError::PositionExpired { earliest_available } => {
+            position_expired_status(earliest_available.0, err.to_string())
+        }
+        FeedError::NotServing { partition_id } => not_owner_status(
+            String::new(),
+            Vec::new(),
+            format!("node does not serve partition {partition_id:?}"),
+        ),
+        FeedError::InvalidRequest(_) => {
+            status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
+        }
+        FeedError::Coord(e) => map_coord_error(e),
+        FeedError::Store(e) => map_store_error(e),
+        FeedError::Codec(_) | FeedError::Archive(_) => {
+            status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
+        }
+    }
+}
 
 /// Builds a canonical `UNAVAILABLE` (`SPLIT_IN_PROGRESS`) retryable status.
 #[must_use]

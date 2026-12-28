@@ -143,7 +143,7 @@ impl<'a, S: ObjectStore> ArchiveReader<'a, S> {
         Ok((reader, head_token))
     }
 
-    pub(super) fn open_pinned(
+    pub(crate) fn open_pinned(
         store: &'a S,
         head: &PartitionHead,
         retention_class: RetentionClass,

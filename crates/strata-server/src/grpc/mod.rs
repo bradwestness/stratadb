@@ -5,6 +5,7 @@ pub mod admin_service;
 mod backpressure;
 pub mod convert;
 pub mod data_service;
+pub mod feed_service;
 mod mutation_durability;
 mod owner_route;
 pub mod peer_service;
@@ -28,6 +29,7 @@ use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
 use strata_proto::v1::strata_admin_server::StrataAdminServer;
 use strata_proto::v1::strata_data_server::StrataDataServer;
+use strata_proto::v1::strata_feed_server::StrataFeedServer;
 use strata_substrate::{Clock, Env, MonoTime};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
 use tonic::Status;
@@ -35,8 +37,8 @@ use tonic::transport::server::Router;
 
 pub use self::status::{
     ERROR_DOMAIN, handoff_status, map_catalog_error, map_coord_error, map_doc_error,
-    map_proto_error, map_repl_error, map_split_error, moved_status, not_owner_status,
-    split_in_progress_status,
+    map_feed_error, map_proto_error, map_repl_error, map_split_error, moved_status,
+    not_owner_status, position_expired_status, split_in_progress_status,
 };
 
 use crate::archive_runtime::{
@@ -50,6 +52,7 @@ use crate::protected_takeover::ProtectedStreams;
 
 use self::admin_service::StrataAdminService;
 use self::data_service::StrataDataService;
+use self::feed_service::StrataFeedService;
 use self::owner_route::OwnerRoute;
 use self::peer_service::PeerReplicationService;
 
@@ -462,6 +465,9 @@ pub fn build_grpc_router(ctx: &Arc<ServerContext>) -> Router {
     let admin_svc = StrataAdminServer::new(StrataAdminService::new(Arc::downgrade(ctx)))
         .max_decoding_message_size(MAX_ADMIN_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_ADMIN_MESSAGE_BYTES);
+    let feed_svc = StrataFeedServer::new(StrataFeedService::new(Arc::downgrade(ctx)))
+        .max_decoding_message_size(MAX_DATA_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_DATA_MESSAGE_BYTES);
 
     tonic::transport::Server::builder()
         .tcp_nodelay(true)
@@ -473,4 +479,5 @@ pub fn build_grpc_router(ctx: &Arc<ServerContext>) -> Router {
         .add_service(peer_svc)
         .add_service(data_svc)
         .add_service(admin_svc)
+        .add_service(feed_svc)
 }
