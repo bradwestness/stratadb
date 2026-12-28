@@ -2,12 +2,13 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 
 namespace StrataDb.Client;
 
 public sealed record CallResult(JsonElement Value, int Attempts);
 
-/// <summary>Connect / HTTP-JSON StrataDB .NET client with retries and RFC 9562 UUIDv7 idempotency.</summary>
+/// <summary>Connect / HTTP-JSON StrataDB .NET client with retries, RFC 9562 UUIDv7 idempotency, and generic STJ serialization.</summary>
 public sealed class StrataClient : IDisposable
 {
     public const int MaxClientDocBytes = 2 * 1024 * 1024;
@@ -16,23 +17,88 @@ public sealed class StrataClient : IDisposable
     private readonly string _namespace;
     private readonly string _keyspace;
     private readonly int _maxRetries;
-    private readonly string? _bearerToken;
+    private readonly TokenCache _tokens;
     private readonly HttpClient _http;
+
+    /// <summary><see cref="JsonSerializerOptions"/> used by typed generic APIs.</summary>
+    public JsonSerializerOptions SerializerOptions { get; }
+
+    public StrataClient(StrataClientOptions options)
+    {
+        _baseUrl = options.BaseUrl.TrimEnd('/');
+        _namespace = options.DefaultNamespace;
+        _keyspace = options.DefaultKeyspace;
+        _maxRetries = Math.Max(0, options.MaxRetries);
+        _tokens = new TokenCache(options.BearerToken, options.TokenProvider, options.TokenRefreshAhead);
+        SerializerOptions = options.SerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        _http = new HttpClient { Timeout = options.Timeout };
+    }
 
     public StrataClient(
         string baseUrl,
         string @namespace = "default",
         string keyspace = "default",
         int maxRetries = 3,
-        string? bearerToken = null)
+        string? bearerToken = null,
+        JsonSerializerOptions? serializerOptions = null,
+        TokenProvider? tokenProvider = null)
+        : this(new StrataClientOptions
+        {
+            BaseUrl = baseUrl,
+            DefaultNamespace = @namespace,
+            DefaultKeyspace = keyspace,
+            MaxRetries = maxRetries,
+            BearerToken = bearerToken,
+            TokenProvider = tokenProvider,
+            SerializerOptions = serializerOptions,
+        })
     {
-        _baseUrl = baseUrl.TrimEnd('/');
-        _namespace = @namespace;
-        _keyspace = keyspace;
-        _maxRetries = Math.Max(0, maxRetries);
-        _bearerToken = bearerToken;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
     }
+
+    /// <summary>Returns a strongly-typed <see cref="StrataKeyspace{T}"/> handle.</summary>
+    public StrataKeyspace<T> GetKeyspace<T>(
+        string? keyspace = null,
+        string? @namespace = null,
+        JsonSerializerOptions? serializerOptions = null,
+        JsonTypeInfo<T>? typeInfo = null) =>
+        new(
+            this,
+            @namespace ?? _namespace,
+            keyspace ?? _keyspace,
+            serializerOptions ?? SerializerOptions,
+            typeInfo);
+
+    public Task<StrataDocument<T>?> GetAsync<T>(
+        StrataKey key,
+        ReadConsistency? consistency = null,
+        CancellationToken ct = default) =>
+        GetKeyspace<T>().GetAsync(key, consistency, ct);
+
+    public Task<PutResult<T>> PutAsync<T>(
+        StrataKey key,
+        T document,
+        PutOptions? options = null,
+        CancellationToken ct = default) =>
+        GetKeyspace<T>().PutAsync(key, document, options, ct);
+
+    public Task<PatchResult<T>> PatchAsync<T>(
+        StrataKey key,
+        IEnumerable<PatchOp> ops,
+        PatchOptions? options = null,
+        CancellationToken ct = default) =>
+        GetKeyspace<T>().PatchAsync(key, ops, options, ct);
+
+    public Task<DeleteResult<T>> DeleteAsync<T>(
+        StrataKey key,
+        DeleteOptions? options = null,
+        CancellationToken ct = default) =>
+        GetKeyspace<T>().DeleteAsync(key, options, ct);
+
+    public Task<ScanPage<T>> ScanAsync<T>(
+        string pattern,
+        ScanOptions? options = null,
+        CancellationToken ct = default) =>
+        GetKeyspace<T>().ScanAsync(pattern, options, ct);
 
     public Task<CallResult> HealthAsync(CancellationToken ct = default) =>
         PostRpcAsync("/strata.v1.StrataAdmin/Health", new JsonObject(), ct);
@@ -93,16 +159,18 @@ public sealed class StrataClient : IDisposable
     {
         var bodyText = payload.ToJsonString();
         var attempts = 0;
+        var authRefreshed = false;
         while (true)
         {
             attempts++;
             try
             {
+                var token = await _tokens.GetTokenAsync(forceRefresh: false, ct);
                 using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + path);
                 req.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
-                if (!string.IsNullOrEmpty(_bearerToken))
+                if (!string.IsNullOrEmpty(token))
                 {
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _bearerToken);
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 }
                 using var resp = await _http.SendAsync(req, ct);
                 var raw = await resp.Content.ReadAsStringAsync(ct);
@@ -126,6 +194,13 @@ public sealed class StrataClient : IDisposable
                             attempts);
                     }
                     return new CallResult(parsed, attempts);
+                }
+
+                if (status == 401 && _tokens.CanRefresh && !authRefreshed)
+                {
+                    authRefreshed = true;
+                    await _tokens.GetTokenAsync(forceRefresh: true, ct);
+                    continue;
                 }
 
                 var err = StrataException.FromHttpStatus(status, parsed, attempts);
@@ -158,5 +233,9 @@ public sealed class StrataClient : IDisposable
         }
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _tokens.Dispose();
+    }
 }
