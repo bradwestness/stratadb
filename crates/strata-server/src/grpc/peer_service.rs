@@ -1,6 +1,8 @@
 //! Live `strata.peer.v1.PeerReplication` gRPC service backed by [`ReplicaState`]
 //! and the node's local [`strata_substrate::LogDevice`].
 
+mod follow;
+
 use std::pin::Pin;
 use std::sync::Weak;
 
@@ -61,6 +63,7 @@ impl PeerReplication for PeerReplicationService {
         Pin<Box<dyn Stream<Item = Result<v1::AppendResponse, Status>> + Send + 'static>>;
     type FetchLogStream =
         Pin<Box<dyn Stream<Item = Result<v1::FetchLogChunk, Status>> + Send + 'static>>;
+    type FollowStream = follow::FollowStream;
 
     async fn append(
         &self,
@@ -235,6 +238,14 @@ impl PeerReplication for PeerReplicationService {
         let req = request.into_inner();
         validate_head_changed_request(&req).map_err(|e| map_proto_error(&e))?;
         Ok(Response::new(v1::HeadChangedResponse {}))
+    }
+
+    async fn follow(
+        &self,
+        request: Request<v1::FollowRequest>,
+    ) -> Result<Response<Self::FollowStream>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        follow::handle_follow(tracked, request.into_inner()).await
     }
 }
 

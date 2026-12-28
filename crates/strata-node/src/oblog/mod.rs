@@ -7,9 +7,14 @@
 //! - Strict contiguous `seq` prefix commit visibility (gaps never hide acknowledged writes)
 //! - First-gap `STFN` create-only fencing on takeover so deposed owners stop immediately (`I1`–`I4`).
 
+mod follower;
 mod owner;
 mod takeover;
 
+pub use follower::{
+    DEFAULT_MEMORY_OBJECT_FOLLOWERS, MAX_MEMORY_OBJECT_FOLLOWERS, OblogFollower, WarmDocument,
+    select_oblog_takeover_order,
+};
 pub use owner::{OblogOwner, PendingOblogCommit};
 pub use takeover::{OblogTakeoverOutcome, takeover_oblog_partition};
 

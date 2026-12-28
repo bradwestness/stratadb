@@ -5,16 +5,14 @@ mod eventual_reads;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::Stream;
 use strata_node::{NodeConfig, TierProfile};
 use strata_proto::peer::v1 as peer_v1;
 use strata_proto::peer::v1::peer_replication_client::PeerReplicationClient;
-use strata_proto::peer::v1::peer_replication_server::{PeerReplication, PeerReplicationServer};
+use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
 use strata_proto::peer_codec::{log_point_to_proto, validate_fetch_log_chunk};
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
@@ -30,7 +28,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::{Code, Request, Response, Status, Streaming};
+use tonic::{Code, Request, Status};
 
 fn ks_ref(namespace: &str, keyspace: &str) -> v1::KeyspaceRef {
     v1::KeyspaceRef {
@@ -1202,72 +1200,9 @@ async fn dropping_running_node_aborts_liveness_and_releases_journal_lock() {
     restarted.shutdown().await.expect("shutdown restarted");
 }
 
-struct StallingPeerService {
-    read_index_entered: Arc<Notify>,
-    append_entered: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-#[tonic::async_trait]
-impl PeerReplication for StallingPeerService {
-    type AppendStreamStream =
-        Pin<Box<dyn Stream<Item = Result<peer_v1::AppendResponse, Status>> + Send + 'static>>;
-    type FetchLogStream =
-        Pin<Box<dyn Stream<Item = Result<peer_v1::FetchLogChunk, Status>> + Send + 'static>>;
-
-    async fn append(
-        &self,
-        _request: Request<peer_v1::AppendRequest>,
-    ) -> Result<Response<peer_v1::AppendResponse>, Status> {
-        self.append_entered.notify_waiters();
-        self.release.notified().await;
-        Err(Status::unavailable("mock peer released"))
-    }
-
-    async fn append_stream(
-        &self,
-        _request: Request<Streaming<peer_v1::AppendRequest>>,
-    ) -> Result<Response<Self::AppendStreamStream>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn probe(
-        &self,
-        _request: Request<peer_v1::ProbeRequest>,
-    ) -> Result<Response<peer_v1::ProbeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn read_index(
-        &self,
-        _request: Request<peer_v1::ReadIndexRequest>,
-    ) -> Result<Response<peer_v1::ReadIndexResponse>, Status> {
-        self.read_index_entered.notify_waiters();
-        self.release.notified().await;
-        Err(Status::unavailable("mock peer released"))
-    }
-
-    async fn fetch_log(
-        &self,
-        _request: Request<peer_v1::FetchLogRequest>,
-    ) -> Result<Response<Self::FetchLogStream>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn heartbeat(
-        &self,
-        _request: Request<peer_v1::HeartbeatRequest>,
-    ) -> Result<Response<peer_v1::HeartbeatResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn head_changed(
-        &self,
-        _request: Request<peer_v1::HeadChangedRequest>,
-    ) -> Result<Response<peer_v1::HeadChangedResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-}
+#[path = "live_grpc/stalling_peer.rs"]
+mod stalling_peer;
+use stalling_peer::StallingPeerService;
 
 async fn spawn_stalling_peer() -> (
     String,

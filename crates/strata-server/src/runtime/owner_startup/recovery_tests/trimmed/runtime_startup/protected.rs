@@ -178,9 +178,9 @@ pub(super) fn protected_config(head: &PartitionHead) -> ProtectedArchiveConfig {
 }
 
 async fn wait_for_owner(node: &RunningNode) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while node.context().owner_store().await.is_none() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

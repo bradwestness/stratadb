@@ -18,6 +18,7 @@ use std::time::Duration;
 use strata_node::backpressure::{
     BackpressureConfig, BackpressureConfigError, BackpressureDecision,
 };
+use strata_node::oblog::OblogOwner;
 use strata_node::repl::ReplicaState;
 use strata_node::{
     TierProfile,
@@ -111,6 +112,7 @@ pub struct ServerContext {
     pub env: Arc<ServerEnv>,
     pub replica: Option<Arc<ReplicaState>>,
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
+    pub oblog_owner: Arc<RwLock<Option<Arc<Mutex<OblogOwner>>>>>,
     read_rounds: data_service::ReadRounds,
     owner_route: watch::Sender<Option<Arc<OwnerRoute>>>,
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
@@ -161,6 +163,7 @@ impl ServerContext {
             env,
             replica,
             store: Arc::new(RwLock::new(None)),
+            oblog_owner: Arc::new(RwLock::new(None)),
             read_rounds: data_service::ReadRounds::default(),
             owner_route: watch::Sender::new(None),
             replica_documents: None,

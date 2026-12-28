@@ -184,3 +184,49 @@ pub fn log_entry_from_proto(entry: v1::LogEntry) -> Result<LogEntry, ProtoError>
         payload: entry.payload,
     })
 }
+
+/// Validates a `strata.peer.v1.FollowRequest` for `memory-object` warm follower streaming (`O2`).
+pub fn validate_follow_request(req: &v1::FollowRequest) -> Result<(), ProtoError> {
+    validate_identifier("partition_id", &req.partition_id)?;
+    validate_identifier("follower_node_id", &req.follower_node_id)?;
+    if req.from_position == 0 {
+        return Err(ProtoError::InvalidField {
+            field: "from_position",
+            reason: "from_position must be >= 1".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a committed `strata.peer.v1.FollowFrame` streamed to a warm follower (`O2`).
+pub fn validate_follow_frame(frame: &v1::FollowFrame) -> Result<(), ProtoError> {
+    if frame.epoch == 0 || frame.position == 0 {
+        return Err(ProtoError::InvalidField {
+            field: "follow_frame",
+            reason: "epoch and position must both be >= 1".to_owned(),
+        });
+    }
+    if frame.commit_index < frame.position {
+        return Err(ProtoError::InvalidField {
+            field: "commit_index",
+            reason: format!(
+                "commit_index ({}) must be >= frame position ({}) so uncommitted frames are never streamed",
+                frame.commit_index, frame.position
+            ),
+        });
+    }
+    if frame.stle_frame.is_empty() {
+        return Err(ProtoError::MissingField {
+            field: "stle_frame",
+        });
+    }
+    let max_frame = MAX_LOG_ENTRY_PAYLOAD_BYTES + 64;
+    if frame.stle_frame.len() > max_frame {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "stle_frame",
+            size: frame.stle_frame.len(),
+            limit: max_frame,
+        });
+    }
+    Ok(())
+}
