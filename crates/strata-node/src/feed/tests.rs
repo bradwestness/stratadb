@@ -247,6 +247,7 @@ async fn feed_stitches_archived_segments_before_live_tail_and_detects_position_e
             LogRecord::Barrier { .. } | LogRecord::SplitChildBarrier { .. } => StleKind::Barrier,
             LogRecord::Data { .. } => StleKind::Write,
             LogRecord::Seal { .. } => StleKind::Seal,
+            LogRecord::ProfileSeal { .. } => StleKind::ProfileSeal,
         };
         let frame = stle_from_log_entry(0, kind, prev_epoch, 1_700_000_000_000_000, entry).unwrap();
         prev_epoch = entry.epoch;

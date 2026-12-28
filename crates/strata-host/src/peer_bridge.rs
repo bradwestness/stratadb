@@ -28,7 +28,11 @@ pub fn append_request_to_proto(req: &AppendRequest) -> Result<v1::AppendRequest,
     for entry in &req.entries {
         let mut proto_entry = log_entry_to_proto(entry)?;
         let kind = match LogRecord::decode(&entry.payload) {
-            Ok(LogRecord::Barrier { .. }) => StleKind::Barrier,
+            Ok(LogRecord::Barrier { .. } | LogRecord::SplitChildBarrier { .. }) => {
+                StleKind::Barrier
+            }
+            Ok(LogRecord::Seal { .. }) => StleKind::Seal,
+            Ok(LogRecord::ProfileSeal { .. }) => StleKind::ProfileSeal,
             _ => StleKind::Write,
         };
         let frame = stle_from_log_entry(0, kind, prev_epoch, 0, entry).map_err(|e| {
