@@ -6,7 +6,7 @@ use bytes::Bytes;
 use strata_substrate::{LogPosition, MonoTime, ObjectStore};
 
 use crate::sst::{
-    BaseSnapshot, FillAdmission,
+    BaseSnapshot, FillAdmission, SstExpiryScanStats, SstRecord,
     manifest::{ManifestPrefix, SstManifest},
 };
 
@@ -14,11 +14,22 @@ use super::{
     DocError, DocLogRecord, DocumentExpiry, DocumentVersion, PartitionDocumentStore, StoredDocument,
 };
 
+mod reads;
+use reads::ReadSource;
+pub use reads::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
+
 type BaseLookup<'a> =
     Pin<Box<dyn Future<Output = Result<Option<StoredDocument>, DocError>> + Send + 'a>>;
+type BaseExpiryScan<'a> = Pin<
+    Box<dyn Future<Output = Result<(Vec<SstRecord>, SstExpiryScanStats), DocError>> + Send + 'a>,
+>;
+type BaseRangeScan<'a> =
+    Pin<Box<dyn Future<Output = Result<BTreeMap<Bytes, SstRecord>, DocError>> + Send + 'a>>;
 
 trait DocumentBase: Any + Send + Sync {
     fn lookup<'a>(&'a self, key: &'a [u8], admission: FillAdmission) -> BaseLookup<'a>;
+    fn scan_expiring(&self, now_us: u64) -> BaseExpiryScan<'_>;
+    fn scan_range<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a>;
 }
 
 impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
@@ -35,6 +46,14 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
                 })
             }))
         })
+    }
+
+    fn scan_expiring(&self, now_us: u64) -> BaseExpiryScan<'_> {
+        Box::pin(async move { Ok(self.scan_expiring(now_us).await?) })
+    }
+
+    fn scan_range<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a> {
+        Box::pin(async move { Ok(self.scan_range(start, end).await?) })
     }
 }
 
@@ -191,6 +210,35 @@ impl DocumentState {
         self.overlay_bytes = self.overlay_cost();
     }
 
+    pub(super) fn live_documents(&self) -> &BTreeMap<Bytes, StoredDocument> {
+        &self.live
+    }
+
+    pub(super) fn tombstones(&self) -> &BTreeMap<Bytes, LogPosition> {
+        &self.deleted
+    }
+
+    pub(super) async fn scan_base_expiring(
+        &self,
+        now_us: u64,
+    ) -> Result<(Vec<SstRecord>, SstExpiryScanStats), DocError> {
+        let Some(base) = &self.base else {
+            return Ok((Vec::new(), SstExpiryScanStats::default()));
+        };
+        base.scan_expiring(now_us).await
+    }
+
+    pub(super) async fn scan_base_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<BTreeMap<Bytes, SstRecord>, DocError> {
+        let Some(base) = &self.base else {
+            return Ok(BTreeMap::new());
+        };
+        base.scan_range(start, end).await
+    }
+
     pub(super) fn resident_document_count(&self) -> usize {
         self.live.len()
     }
@@ -304,134 +352,6 @@ impl DocumentState {
             position,
             effective_now_us,
         }
-    }
-}
-
-/// Request-local before-images resolved while the caller is outside the owner lock.
-#[derive(Default)]
-pub struct MutationReads {
-    base_identity: Option<Arc<()>>,
-    documents: BTreeMap<Bytes, Option<StoredDocument>>,
-}
-
-impl MutationReads {
-    /// Discards reads whose base changed or whose key is now masked by the overlay.
-    pub fn retain_current(&mut self, store: &PartitionDocumentStore) {
-        let state = &store.state;
-        if !self
-            .base_identity
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, &state.base_identity))
-        {
-            *self = Self::default();
-            return;
-        }
-        self.documents
-            .retain(|key, _| !state.live.contains_key(key) && !state.deleted.contains_key(key));
-    }
-
-    /// Resolves the entire before-image before reacquiring the owner lock.
-    pub async fn resolve(&mut self, read: ColdMutationRead) -> Result<(), DocError> {
-        let ColdMutationRead {
-            base,
-            base_identity,
-            key,
-        } = read;
-        let document = base.lookup(&key, FillAdmission::Wait).await?;
-        if self
-            .base_identity
-            .as_ref()
-            .is_none_or(|old| !Arc::ptr_eq(old, &base_identity))
-        {
-            self.documents.clear();
-            self.base_identity = Some(base_identity);
-        }
-        self.documents.insert(key, document);
-        Ok(())
-    }
-
-    fn before_image(
-        &self,
-        base_identity: &Arc<()>,
-        base: &Arc<dyn DocumentBase>,
-        key: &[u8],
-    ) -> Result<Option<StoredDocument>, DocError> {
-        if self
-            .base_identity
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, base_identity))
-            && let Some(document) = self.documents.get(key)
-        {
-            return Ok(document.clone());
-        }
-        Err(DocError::MutationReadRequired(ColdMutationRead {
-            base: Arc::clone(base),
-            base_identity: Arc::clone(base_identity),
-            key: Bytes::copy_from_slice(key),
-        }))
-    }
-}
-
-/// A before-image lookup pinned to the immutable base used during staging.
-pub struct ColdMutationRead {
-    base: Arc<dyn DocumentBase>,
-    base_identity: Arc<()>,
-    key: Bytes,
-}
-
-impl std::fmt::Debug for ColdMutationRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ColdMutationRead").finish_non_exhaustive()
-    }
-}
-
-enum ReadSource {
-    Applied(Option<StoredDocument>),
-    Base {
-        key: Bytes,
-        base: Arc<dyn DocumentBase>,
-    },
-}
-
-/// A point lookup captured from an applied document view.
-///
-/// The capture keeps the resolved overlay value or its immutable base alive so
-/// the caller can release the document-store lock before reading table objects.
-pub struct PointRead {
-    state: ReadSource,
-    pub(super) position: LogPosition,
-    pub(super) effective_now_us: u64,
-}
-
-/// A point lookup captured after owner read-index confirmation.
-pub type OwnerRead = PointRead;
-
-impl PointRead {
-    pub(super) const fn applied(
-        document: Option<StoredDocument>,
-        position: LogPosition,
-        effective_now_us: u64,
-    ) -> Self {
-        Self {
-            state: ReadSource::Applied(document),
-            position,
-            effective_now_us,
-        }
-    }
-
-    /// Applied position represented by this point read, including misses.
-    #[must_use]
-    pub const fn position(&self) -> LogPosition {
-        self.position
-    }
-
-    /// Resolves the captured value at its applied committed prefix, hiding expired documents (`T1`).
-    pub async fn resolve(self) -> Result<Option<StoredDocument>, DocError> {
-        let doc = match self.state {
-            ReadSource::Applied(document) => document,
-            ReadSource::Base { key, base } => base.lookup(&key, FillAdmission::Wait).await?,
-        };
-        Ok(doc.filter(|d| !d.is_expired(self.effective_now_us)))
     }
 }
 

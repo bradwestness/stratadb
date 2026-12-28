@@ -37,6 +37,12 @@ pub enum InvariantId {
     I5,
     /// Idempotency: retried mutations with the same idempotency key commit at most once.
     I6,
+    /// Base-store fidelity: memtable + SST manifest reads match replaying the log from position 1.
+    I9,
+    /// Compaction & GC safety: never drops live keys, snapshots, or pinned split lineage.
+    I10,
+    /// Backpressure & resource bounds: memory and retained journal remain bounded with `RetryAfter`.
+    I12,
     /// Patch splicing fidelity: spliced JSON bytes equal reference JSON evaluation.
     I13,
     /// Delete before-image fidelity: deleting an existing document records its exact prior bytes.
@@ -45,28 +51,17 @@ pub enum InvariantId {
     L1,
     /// Liveness: degraded RF-1 partition regrows back to RF 2 after zone heal within budget.
     L2,
+    /// Stateless `oblog` safety: parallel puts commit in contiguous `seq` prefix order with first-gap fencing.
+    O1,
+    /// Warm follower consistency: `memory-object` followers apply strictly committed frames in order.
+    O2,
+    /// TTL & expiry oracle: immediate read hiding, `IfNotExists` over expired docs, and `EXPIRED` tombstones.
+    T1,
 }
 
 impl fmt::Display for InvariantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::A1 => "A1",
-            Self::A2 => "A2",
-            Self::A3 => "A3",
-            Self::A4 => "A4",
-            Self::A5 => "A5",
-            Self::A6 => "A6",
-            Self::I1 => "I1",
-            Self::I2 => "I2",
-            Self::I3 => "I3",
-            Self::I4 => "I4",
-            Self::I5 => "I5",
-            Self::I6 => "I6",
-            Self::I13 => "I13",
-            Self::I14 => "I14",
-            Self::L1 => "L1",
-            Self::L2 => "L2",
-        })
+        write!(f, "{self:?}")
     }
 }
 

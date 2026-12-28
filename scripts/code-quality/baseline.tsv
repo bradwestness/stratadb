@@ -25,6 +25,5 @@ complexity	crates/strata-node/src/repl/reconfig.rs	PartitionOwner::resume_reconf
 complexity	crates/strata-node/src/repl/rpc.rs	validate_append_request	18
 complexity	crates/strata-proto/src/validate.rs	validate_patch_op	20
 complexity	crates/strata-sim/src/history.rs	HistoryOracle::verify_archive_completeness	16
-complexity	crates/strata-sim/src/invariants.rs	<InvariantId as fmt :: Display>::fmt	16
 complexity	crates/strata-substrate/src/testkit/object_store.rs	check_os4_os5_os7_os8	18
 complexity	crates/strata-substrate/src/testkit/object_store.rs	check_os6_ordered_list	16

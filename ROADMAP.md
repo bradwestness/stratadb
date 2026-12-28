@@ -2,19 +2,17 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Phase 2: Tiered Storage & Base Store
-
-- **Phase 2.5 — Document TTL, expiry sweeper & `DeleteRange`** ([specs/formats.md](specs/formats.md#41-sstable-binary-layout-stst), [specs/proto.md](specs/proto.md#24-per-write-options--ttl))
-  - Bump write payload and SST format to v2 (`min_expires_at_us` per block), implement immediate read/scan hiding, `IfNotExists` over expired docs, and background sweeper emitting `EXPIRED` feed tombstones with before-images (`T1`).
-
----
-
-## Next — Phases 3 & 4: Multi-Partition Splits & Pull Change Feed
+## Now — Phase 3: Keyspaces, Routing, Scans & Metadata-Only Splits
 
 - **Phase 3 — Keyspaces, routing, scans & metadata-only splits** ([specs/protocol.md](specs/protocol.md#7-partition-splits-metadata-only-zero-data-copy), [specs/proto.md](specs/proto.md#3-stratadata-service))
   - Implement keyspace ID claims, schema records, versioned routing tables (`GetRouting` with `min_version` / `version`), `Moved`/`NotOwner` redirects, and per-group size caps.
   - Implement single-partition `Scan`, `Explain`, and wildcard skip-scan seek loops with automatic high-cardinality fallback over memtables + SSTs (`S1`).
   - Implement metadata-only `Split` (`pre-flush → pause → Seal → zero-copy child manifests & heads → routing v+1`) with crash-safe roll-forward (`I7`), inherited-SST compaction prioritization, and graceful partition handoff.
+
+---
+
+## Next — Phase 4: Pull Change Feed & Consumer Groups
+
 - **Phase 4 — Pull-model change feed, `Snapshot` handoff & consumer groups** ([specs/proto.md](specs/proto.md#4-stratafeed-service), [specs/client-behavior.md](specs/client-behavior.md#5-change-feed-cursors-lineage--snapshot-handoff))
   - Implement `StrataFeed.Subscribe` from live logs and archived segments (`1 s` heartbeats, `PositionExpired`, delete before-images, `LineageEvent` transitions `I8`).
   - Implement `StrataData.Snapshot` for gap-free `Snapshot → Subscribe` handoff (`CursorSet.handoff`).

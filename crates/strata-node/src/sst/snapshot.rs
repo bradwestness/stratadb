@@ -21,6 +21,15 @@ use super::{
 
 const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// Telemetry from scanning a pinned SST base for expired documents (`T1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SstExpiryScanStats {
+    pub tables_skipped: usize,
+    pub tables_scanned: usize,
+    pub blocks_skipped: usize,
+    pub blocks_scanned: usize,
+}
+
 /// A pinned manifest for reading the folded prefix.
 pub struct BaseSnapshot<'a, S: ObjectStore> {
     source: SnapshotSource<'a, S>,
@@ -279,6 +288,105 @@ impl<'a, S: ObjectStore> BaseSnapshot<'a, S> {
         }
         Ok(reader)
     }
+
+    /// Scans only SST tables and v2 blocks whose `min_expires_at_us <= now_us` (`T1`),
+    /// returning every potentially expired live record without decompressing unaffected blocks.
+    pub(crate) async fn scan_expiring(
+        &self,
+        now_us: u64,
+    ) -> Result<(Vec<SstRecord>, SstExpiryScanStats), SstStoreError> {
+        let mut stats = SstExpiryScanStats::default();
+        let Some(manifest) = &self.manifest else {
+            return Ok((Vec::new(), stats));
+        };
+        let tables = self.table_reader();
+        let mut expired = Vec::new();
+        for table in manifest.levels.iter().flatten() {
+            if table.min_expires_at_us.is_none_or(|ts| ts > now_us) {
+                stats.tables_skipped += 1;
+                continue;
+            }
+            stats.tables_scanned += 1;
+            let reader = Self::open_at_prefix(&tables, manifest, table).await?;
+            for block in 0..reader.block_count() {
+                if reader
+                    .block_min_expires_at_us(block)
+                    .is_none_or(|ts| ts > now_us)
+                {
+                    stats.blocks_skipped += 1;
+                    continue;
+                }
+                stats.blocks_scanned += 1;
+                for record in reader.read_block(block)?.into_iter().flatten() {
+                    if record.value.is_some() && record.expiry.is_expired(now_us) {
+                        expired.push(record);
+                    }
+                }
+            }
+        }
+        Ok((expired, stats))
+    }
+
+    /// Scans all latest records (including tombstones) within half-open `[start, end)`.
+    /// An empty `end` represents an unbounded upper bound.
+    pub(crate) async fn scan_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<BTreeMap<bytes::Bytes, SstRecord>, SstStoreError> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(BTreeMap::new());
+        };
+        let tables = self.table_reader();
+        let mut merged: BTreeMap<bytes::Bytes, SstRecord> = BTreeMap::new();
+        for table in manifest.levels.iter().flatten() {
+            if !table_overlaps_range(table, start, end) {
+                continue;
+            }
+            let reader = Self::open_at_prefix(&tables, manifest, table).await?;
+            for block in 0..reader.block_count() {
+                if !block_overlaps_range(&reader, block, start, end) {
+                    continue;
+                }
+                for record in reader.read_block(block)?.into_iter().flatten() {
+                    if !key_in_range(&record.key, start, end) {
+                        continue;
+                    }
+                    let replace = merged
+                        .get(&record.key)
+                        .is_none_or(|prev| record.version > prev.version);
+                    if replace {
+                        let key = bytes::Bytes::copy_from_slice(&record.key);
+                        let value = record.value.map(|v| bytes::Bytes::copy_from_slice(&v));
+                        merged.insert(
+                            key.clone(),
+                            SstRecord {
+                                key,
+                                value,
+                                ..record
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+}
+
+fn key_in_range(key: &[u8], start: &[u8], end: &[u8]) -> bool {
+    key >= start && (end.is_empty() || key < end)
+}
+
+fn table_overlaps_range(table: &SstRef, start: &[u8], end: &[u8]) -> bool {
+    table.max_key.as_ref() >= start && (end.is_empty() || table.min_key.as_ref() < end)
+}
+
+fn block_overlaps_range(reader: &SstReader, block: usize, start: &[u8], end: &[u8]) -> bool {
+    let Some(bounds) = reader.block_keys(block) else {
+        return false;
+    };
+    *bounds.end() >= start && (end.is_empty() || *bounds.start() < end)
 }
 
 impl<S: ObjectStore + 'static> BaseSnapshot<'_, S> {
