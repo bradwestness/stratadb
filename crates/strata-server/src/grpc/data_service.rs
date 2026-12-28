@@ -24,6 +24,7 @@ use super::mutation_durability::{MutationArchive, OwnerStore};
 use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
+mod get_many;
 mod mutation;
 mod oblog;
 mod reads;
@@ -125,6 +126,7 @@ pub(super) async fn run_mutation_op<T>(
 
 #[tonic::async_trait]
 impl StrataData for StrataDataService {
+    type GetManyStream = get_many::GetManyStream;
     type SnapshotStream = snapshot::SnapshotStream;
     async fn get(
         &self,
@@ -332,8 +334,15 @@ impl StrataData for StrataDataService {
         request: Request<v1::ScanRequest>,
     ) -> Result<Response<v1::ScanResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
-        let resp = scan::handle_scan(&tracked.ctx, request.into_inner()).await?;
-        Ok(Response::new(resp))
+        scan::handle_scan(&tracked.ctx, request.into_inner()).await
+    }
+
+    async fn get_many(
+        &self,
+        request: Request<v1::GetManyRequest>,
+    ) -> Result<Response<Self::GetManyStream>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        get_many::handle_get_many(&tracked.ctx, request.into_inner()).await
     }
 
     async fn explain(

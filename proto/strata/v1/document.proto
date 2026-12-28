@@ -255,10 +255,29 @@ message SnapshotBatch {
   bool done = 4;
 }
 
+// Request to batch-fetch up to 100 keys on one partition with optional CEL filter pushdown.
+message GetManyRequest {
+  KeyspaceRef keyspace = 1;
+  repeated TupleKey keys = 2;
+  optional string filter_cel = 3;
+  ReadConsistency consistency = 4;
+}
+
+// One streamed result item from StrataData.GetMany tagged by original request_index.
+message GetManyItem {
+  uint32 request_index = 1;
+  optional Document document = 2;
+  bool filter_error = 3;
+  DocumentVersion read_position = 4;
+}
+
 // Client data-plane service for documents, guarded patches, atomic batches, scans, and snapshots.
 service StrataData {
   // Reads one document by full tuple key.
   rpc Get(GetRequest) returns (GetResponse);
+
+  // Batch-reads up to 100 keys on one partition with a single read-index check and optional CEL filter.
+  rpc GetMany(GetManyRequest) returns (stream GetManyItem);
 
   // Inserts or replaces one UTF-8 JSON document with optional optimistic concurrency.
   rpc Put(PutRequest) returns (PutResponse);

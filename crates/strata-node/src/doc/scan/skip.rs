@@ -3,8 +3,9 @@
 use std::ops::Bound;
 
 use bytes::Bytes;
-use strata_keys::{decode_tuple, next_skip_seek_key};
+use strata_keys::{KeyElement, KeyTuple, decode_tuple, next_skip_seek_key};
 
+use crate::cel::{CelMatch, CelProgram};
 use crate::doc::error::DocError;
 use crate::doc::state::DocumentState;
 use crate::doc::types::StoredDocument;
@@ -13,6 +14,53 @@ use super::{
     CompiledScanPlan, SKIP_SCAN_FALLBACK_EMPTY_SEEKS, ScanMetrics, ScanRequest,
     collect_merged_range, key_successor,
 };
+
+pub(crate) fn compile_optional_filter(expr: Option<&str>) -> Result<Option<CelProgram>, DocError> {
+    expr.map(CelProgram::compile)
+        .transpose()
+        .map_err(|e| DocError::InvalidRequest(e.to_string()))
+}
+
+pub(super) fn passes_cel_filter(
+    filter: Option<&CelProgram>,
+    json: &[u8],
+    tuple: &KeyTuple,
+    metrics: &mut ScanMetrics,
+) -> bool {
+    let Some(program) = filter else {
+        return true;
+    };
+    match program.eval_bool(json, tuple) {
+        CelMatch::Matched => true,
+        CelMatch::NotMatched => false,
+        CelMatch::RuntimeError => {
+            metrics.filter_errors += 1;
+            false
+        }
+    }
+}
+
+pub(super) fn effective_bounds(
+    start: &Bytes,
+    end: Option<&Bytes>,
+    req: &ScanRequest,
+) -> (Bytes, Bytes) {
+    let mut lo = start.clone();
+    let mut hi = end.cloned().unwrap_or_default();
+    if let Some(tok) = &req.page_token {
+        if req.reverse {
+            if hi.is_empty() || tok.as_ref() < hi.as_ref() {
+                hi = tok.clone();
+            }
+        } else {
+            let after = key_successor(tok);
+            if after.as_ref() > lo.as_ref() {
+                lo = after;
+            }
+        }
+    }
+    (lo, hi)
+}
 
 fn initial_skip_cursor(plan: &CompiledScanPlan, req: &ScanRequest) -> Bytes {
     match &req.page_token {
@@ -28,10 +76,12 @@ fn initial_skip_cursor(plan: &CompiledScanPlan, req: &ScanRequest) -> Bytes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_skip(
     state: &DocumentState,
     plan: &CompiledScanPlan,
     req: &ScanRequest,
+    filter: Option<&CelProgram>,
     limit: usize,
     now_us: u64,
     metrics: &mut ScanMetrics,
@@ -51,11 +101,13 @@ pub(super) async fn scan_skip(
         let tuple = decode_tuple(&doc.key)?;
         if req.pattern.matches_tuple(&tuple) {
             empty_seeks = 0;
-            if results.len() == limit {
-                return Ok((results, true));
-            }
             let next_cursor = key_successor(&doc.key);
-            results.push(doc);
+            if passes_cel_filter(filter, &doc.json, &tuple, metrics) {
+                if results.len() == limit {
+                    return Ok((results, true));
+                }
+                results.push(doc);
+            }
             cursor = next_cursor;
             continue;
         }
@@ -69,6 +121,7 @@ pub(super) async fn scan_skip(
                 &tail_start,
                 &end,
                 req,
+                filter,
                 limit,
                 now_us,
                 &mut results,
@@ -95,6 +148,7 @@ async fn finish_sequential_tail(
     tail_start: &Bytes,
     end: &Bytes,
     req: &ScanRequest,
+    filter: Option<&CelProgram>,
     limit: usize,
     now_us: u64,
     results: &mut Vec<StoredDocument>,
@@ -107,7 +161,9 @@ async fn finish_sequential_tail(
     for (_, doc) in merged {
         metrics.keys_examined += 1;
         let tuple = decode_tuple(&doc.key)?;
-        if !req.pattern.matches_tuple(&tuple) {
+        if !req.pattern.matches_tuple(&tuple)
+            || !passes_cel_filter(filter, &doc.json, &tuple, metrics)
+        {
             continue;
         }
         if results.len() == limit {
@@ -161,6 +217,26 @@ async fn next_live_ge(
             }));
         }
         cursor = key_successor(&rec.key);
+    }
+}
+
+pub(super) fn component_matches(comp: &super::ScanComponent, actual: &KeyElement) -> bool {
+    match comp {
+        super::ScanComponent::Exact(expected) => actual == expected,
+        super::ScanComponent::Any => true,
+        super::ScanComponent::Range { start, end } => {
+            let above_start = match start {
+                None => true,
+                Some((lo, true)) => actual >= lo,
+                Some((lo, false)) => actual > lo,
+            };
+            let below_end = match end {
+                None => true,
+                Some((hi, true)) => actual <= hi,
+                Some((hi, false)) => actual < hi,
+            };
+            above_start && below_end
+        }
     }
 }
 

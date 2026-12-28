@@ -12,6 +12,7 @@ pub mod error;
 mod expiry_sweeper;
 pub mod explain;
 mod fold;
+pub mod get_many;
 mod group_cap;
 mod idempotency;
 mod json_lexer;
@@ -49,6 +50,7 @@ pub use fold::{
     CommittedFold, DocumentCompaction, FoldAdoption, FoldError, FoldMeasurement,
     PreparedDocumentCompaction, PublishedFold,
 };
+pub use get_many::{GetManyEntry, GetManyRequest, GetManyResult, MAX_GET_MANY_KEYS};
 pub use json_scan::{MAX_JSON_DEPTH, MAX_JSON_POINTER_BYTES, parse_json_pointer};
 pub use json_splice::{IncrementDelta, PatchOp, apply_patch_ops};
 pub use lookup::OwnerReadView;

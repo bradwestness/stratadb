@@ -14,6 +14,8 @@ use strata_keys::{
 };
 use strata_substrate::{Clock, Env, LogPosition};
 
+use crate::cel::CelProgram;
+
 use super::error::DocError;
 use super::state::DocumentState;
 use super::store::PartitionDocumentStore;
@@ -200,6 +202,7 @@ pub struct ScanRequest {
     pub page_token: Option<Bytes>,
     pub reverse: bool,
     pub include_metrics: bool,
+    pub filter_cel: Option<String>,
 }
 
 /// Execution telemetry recorded during a `Scan`.
@@ -213,6 +216,7 @@ pub struct ScanMetrics {
     pub execution_micros: u64,
     pub used_skip_scan: bool,
     pub fallback_to_sequential: bool,
+    pub filter_errors: u64,
 }
 
 /// Paginated single-partition `Scan` result.
@@ -273,16 +277,37 @@ async fn execute_scan<E: Env>(
 ) -> Result<ScanPage, DocError> {
     let limit = normalize_limit(req.limit)?;
     let plan = req.pattern.plan(req.total_levels)?;
+    let filter = compile_optional_filter(req.filter_cel.as_deref())?;
     let mut metrics = ScanMetrics::default();
 
     let (mut docs, has_more) = match &plan.range_plan {
         RangePlan::Exact { key } if !req.pattern.has_range_matcher() => {
-            scan_exact(state, key, req, now_us, &mut metrics).await?
+            scan_exact(state, key, req, filter.as_ref(), now_us, &mut metrics).await?
         }
         RangePlan::SkipScan { .. } if !req.reverse && !req.pattern.has_range_matcher() => {
-            skip::scan_skip(state, &plan, req, limit, now_us, &mut metrics).await?
+            skip::scan_skip(
+                state,
+                &plan,
+                req,
+                filter.as_ref(),
+                limit,
+                now_us,
+                &mut metrics,
+            )
+            .await?
         }
-        _ => scan_sequential(state, &plan, req, limit, now_us, &mut metrics).await?,
+        _ => {
+            scan_sequential(
+                state,
+                &plan,
+                req,
+                filter.as_ref(),
+                limit,
+                now_us,
+                &mut metrics,
+            )
+            .await?
+        }
     };
 
     if docs.len() > limit {
@@ -307,6 +332,7 @@ async fn scan_exact(
     state: &DocumentState,
     key: &Bytes,
     req: &ScanRequest,
+    filter: Option<&CelProgram>,
     now_us: u64,
     metrics: &mut ScanMetrics,
 ) -> Result<(Vec<StoredDocument>, bool), DocError> {
@@ -317,18 +343,22 @@ async fn scan_exact(
         return Ok((Vec::new(), false));
     }
     metrics.seeks += 1;
-    let doc = state.capture(key, LogPosition(0), now_us).resolve().await?;
-    if let Some(doc) = doc {
-        metrics.keys_examined += 1;
-        return Ok((vec![doc], false));
+    let Some(doc) = state.capture(key, LogPosition(0), now_us).resolve().await? else {
+        return Ok((Vec::new(), false));
+    };
+    metrics.keys_examined += 1;
+    let tuple = decode_tuple(&doc.key)?;
+    if !skip::passes_cel_filter(filter, &doc.json, &tuple, metrics) {
+        return Ok((Vec::new(), false));
     }
-    Ok((Vec::new(), false))
+    Ok((vec![doc], false))
 }
 
 pub(super) async fn scan_sequential(
     state: &DocumentState,
     plan: &CompiledScanPlan,
     req: &ScanRequest,
+    filter: Option<&CelProgram>,
     limit: usize,
     now_us: u64,
     metrics: &mut ScanMetrics,
@@ -342,14 +372,14 @@ pub(super) async fn scan_sequential(
     let mut has_more = false;
     if req.reverse {
         for (_, doc) in merged.into_iter().rev() {
-            if push_if_matches(&doc, &req.pattern, limit, &mut results, metrics)? {
+            if push_if_matches(&doc, &req.pattern, filter, limit, &mut results, metrics)? {
                 has_more = true;
                 break;
             }
         }
     } else {
         for (_, doc) in merged {
-            if push_if_matches(&doc, &req.pattern, limit, &mut results, metrics)? {
+            if push_if_matches(&doc, &req.pattern, filter, limit, &mut results, metrics)? {
                 has_more = true;
                 break;
             }
@@ -410,13 +440,16 @@ pub(super) async fn collect_merged_range(
 fn push_if_matches(
     doc: &StoredDocument,
     pattern: &ScanPattern,
+    filter: Option<&CelProgram>,
     limit: usize,
     results: &mut Vec<StoredDocument>,
     metrics: &mut ScanMetrics,
 ) -> Result<bool, DocError> {
     metrics.keys_examined += 1;
     let tuple = decode_tuple(&doc.key)?;
-    if !pattern.matches_tuple(&tuple) {
+    if !pattern.matches_tuple(&tuple)
+        || !skip::passes_cel_filter(filter, &doc.json, &tuple, metrics)
+    {
         return Ok(false);
     }
     if results.len() == limit {
@@ -426,23 +459,8 @@ fn push_if_matches(
     Ok(false)
 }
 
-fn effective_bounds(start: &Bytes, end: Option<&Bytes>, req: &ScanRequest) -> (Bytes, Bytes) {
-    let mut lo = start.clone();
-    let mut hi = end.cloned().unwrap_or_default();
-    if let Some(tok) = &req.page_token {
-        if req.reverse {
-            if hi.is_empty() || tok.as_ref() < hi.as_ref() {
-                hi = tok.clone();
-            }
-        } else {
-            let after = key_successor(tok);
-            if after.as_ref() > lo.as_ref() {
-                lo = after;
-            }
-        }
-    }
-    (lo, hi)
-}
+pub(crate) use skip::compile_optional_filter;
+use skip::{component_matches, effective_bounds};
 
 pub(super) fn key_successor(key: &[u8]) -> Bytes {
     let mut out = Vec::with_capacity(key.len() + 1);
@@ -461,24 +479,4 @@ fn normalize_limit(limit: usize) -> Result<usize, DocError> {
         )));
     }
     Ok(limit)
-}
-
-fn component_matches(comp: &ScanComponent, actual: &KeyElement) -> bool {
-    match comp {
-        ScanComponent::Exact(expected) => actual == expected,
-        ScanComponent::Any => true,
-        ScanComponent::Range { start, end } => {
-            let above_start = match start {
-                None => true,
-                Some((lo, true)) => actual >= lo,
-                Some((lo, false)) => actual > lo,
-            };
-            let below_end = match end {
-                None => true,
-                Some((hi, true)) => actual <= hi,
-                Some((hi, false)) => actual < hi,
-            };
-            above_start && below_end
-        }
-    }
 }

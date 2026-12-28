@@ -72,10 +72,39 @@ pub const MAX_SUBSCRIBE_BATCH_SIZE: u32 = 4096;
 /// Maximum documents per streamed batch permitted in a `SnapshotRequest`.
 pub const MAX_SNAPSHOT_BATCH_SIZE: u32 = 1000;
 
+/// Maximum keys permitted in a single-partition `GetManyRequest` (`specs/proto.md` §3).
+pub const MAX_GET_MANY_KEYS: usize = 100;
+
 /// Validates a client [`v1::GetRequest`] at the gRPC boundary.
 pub fn validate_get_request(req: &v1::GetRequest) -> Result<(), ProtoError> {
     let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
     validate_tuple_key(req.key.as_ref())?;
+    let _ = validate_read_consistency(req.consistency)?;
+    Ok(())
+}
+
+/// Validates a client [`v1::GetManyRequest`] at the gRPC boundary.
+pub fn validate_get_many_request(req: &v1::GetManyRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    if req.keys.is_empty() || req.keys.len() > MAX_GET_MANY_KEYS {
+        return Err(ProtoError::CountOutOfBounds {
+            field: "keys",
+            count: req.keys.len(),
+            limit: MAX_GET_MANY_KEYS,
+        });
+    }
+    for key in &req.keys {
+        validate_tuple_key(Some(key))?;
+    }
+    if let Some(cel) = &req.filter_cel
+        && cel.len() > MAX_CEL_EXPR_BYTES
+    {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "filter_cel",
+            size: cel.len(),
+            limit: MAX_CEL_EXPR_BYTES,
+        });
+    }
     let _ = validate_read_consistency(req.consistency)?;
     Ok(())
 }

@@ -10,7 +10,8 @@ use strata_proto::validate::{
     validate_explain_request, validate_keyspace_ref, validate_scan_request,
 };
 use strata_substrate::Env;
-use tonic::Status;
+use tonic::metadata::MetadataValue;
+use tonic::{Response, Status};
 
 use crate::grpc::convert::{ensure_hosted_keyspace, key_value_to_element, stored_doc_to_proto};
 use crate::grpc::{ServerContext, map_doc_error, map_proto_error, wait_for_shutdown};
@@ -23,12 +24,7 @@ const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 pub(super) async fn handle_scan(
     ctx: &ServerContext,
     req: v1::ScanRequest,
-) -> Result<v1::ScanResponse, Status> {
-    if req.filter_cel.is_some() {
-        return Err(Status::unimplemented(
-            "CEL filter_cel pushdown is not yet implemented",
-        ));
-    }
+) -> Result<Response<v1::ScanResponse>, Status> {
     if req.index_hint.is_some() {
         return Err(Status::unimplemented(
             "secondary index_hint is not yet implemented",
@@ -47,6 +43,7 @@ pub(super) async fn handle_scan(
         page_token: (!req.page_token.is_empty()).then_some(req.page_token),
         reverse: req.reverse,
         include_metrics: req.include_metrics,
+        filter_cel: req.filter_cel,
     };
 
     let mut shutdown_rx = ctx.subscribe_shutdown();
@@ -73,12 +70,19 @@ pub(super) async fn handle_scan(
     };
     drop(guard);
 
+    build_scan_response(page, req.include_metrics)
+}
+
+fn build_scan_response(
+    page: strata_node::doc::ScanPage,
+    include_metrics: bool,
+) -> Result<Response<v1::ScanResponse>, Status> {
     let documents = page
         .documents
         .into_iter()
         .map(stored_doc_to_proto)
         .collect::<Result<Vec<_>, _>>()?;
-    let metrics = req.include_metrics.then_some(v1::QueryMetrics {
+    let metrics = include_metrics.then_some(v1::QueryMetrics {
         keys_examined: page.metrics.keys_examined,
         docs_returned: page.metrics.docs_returned,
         seeks: page.metrics.seeks,
@@ -88,11 +92,17 @@ pub(super) async fn handle_scan(
         used_index: false,
         index_name: String::new(),
     });
-    Ok(v1::ScanResponse {
+    let mut resp = Response::new(v1::ScanResponse {
         documents,
         next_page_token: page.next_page_token.unwrap_or_default(),
         metrics,
-    })
+    });
+    if page.metrics.filter_errors > 0
+        && let Ok(val) = MetadataValue::try_from(page.metrics.filter_errors.to_string())
+    {
+        resp.metadata_mut().insert("strata-filter-errors", val);
+    }
+    Ok(resp)
 }
 
 pub(super) async fn handle_explain(
