@@ -173,6 +173,12 @@ impl LivenessTracker {
         self.peers.get(node_id)
     }
 
+    /// Returns all currently tracked peers in deterministic `node_id` order.
+    #[must_use]
+    pub const fn peers(&self) -> &BTreeMap<String, ObservedPeer> {
+        &self.peers
+    }
+
     /// Removes a node whose liveness object was deleted or not found.
     pub fn mark_missing(&mut self, node_id: &str) {
         self.peers.remove(node_id);

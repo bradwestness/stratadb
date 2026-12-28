@@ -264,6 +264,11 @@ impl LivenessRenewer {
         Ok(())
     }
 
+    /// Marks or clears this node's draining state for subsequent liveness renewals.
+    pub const fn set_draining(&mut self, draining: bool) {
+        self.capabilities.draining = draining;
+    }
+
     /// Updates the capped list of degraded RF-1 partitions owned by this node.
     pub fn set_degraded_owned(&mut self, ids: impl IntoIterator<Item = String>) {
         let (list, truncated) = cap_owned_partition_list(ids);
