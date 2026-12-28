@@ -34,8 +34,9 @@ use tonic::Status;
 use tonic::transport::server::Router;
 
 pub use self::status::{
-    ERROR_DOMAIN, map_catalog_error, map_coord_error, map_doc_error, map_proto_error,
-    map_repl_error, moved_status, not_owner_status,
+    ERROR_DOMAIN, handoff_status, map_catalog_error, map_coord_error, map_doc_error,
+    map_proto_error, map_repl_error, map_split_error, moved_status, not_owner_status,
+    split_in_progress_status,
 };
 
 use crate::archive_runtime::{

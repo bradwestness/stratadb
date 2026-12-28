@@ -125,12 +125,16 @@ impl<'a, E: Env> CompactionPlan<'a, E> {
             return Err(ManifestError::Conflict.into());
         }
         let reservation = writer.reserve_current(current, true).await?;
+        let reserved = reservation
+            .reserved()
+            .with_lineage_parts(prepared.inherited_partitions(), prepared.key_range());
+        let reservation = writer.resume_fold(reserved.clone());
         reservation.preflight_fold(prepared.prefix(), prepared.levels().to_vec())?;
         Ok(ReservedCompaction {
             env: store.env,
             scope: store.scope.clone(),
             head: head.clone(),
-            reservation: reservation.reserved(),
+            reservation: reserved,
             prepared,
             uploaded: 0,
             verified: BTreeSet::new(),

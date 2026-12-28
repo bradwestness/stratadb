@@ -37,4 +37,14 @@ impl ReservedManifest {
         }
         self
     }
+
+    pub(crate) fn with_lineage_parts(
+        mut self,
+        inherited: &BTreeSet<String>,
+        key_range: Option<&KeyRangeHex>,
+    ) -> Self {
+        self.inherited_partitions.clone_from(inherited);
+        self.key_range = key_range.cloned();
+        self
+    }
 }

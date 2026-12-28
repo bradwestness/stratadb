@@ -40,6 +40,8 @@ impl PublicationMode<'_> {
             MetadataIo::Background => tables.readback_reader(),
         };
         let (position, epoch) = manifest.table_version_limits();
+        let has_split_lineage =
+            manifest.key_range.is_some() || !manifest.inherited_partitions.is_empty();
         let mut verified = match self {
             Self::Compaction(verified) => Some(verified),
             _ => None,
@@ -59,6 +61,7 @@ impl PublicationMode<'_> {
                     reference,
                     position,
                     epoch,
+                    has_split_lineage,
                     prior_digests.get(&reference.path).copied(),
                 )
                 .await

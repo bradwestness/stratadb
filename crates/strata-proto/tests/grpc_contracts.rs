@@ -194,6 +194,7 @@ fn file_descriptor_set_contains_peer_and_client_services() {
             "ListKeyspaces".to_owned(),
             "ApplySchema".to_owned(),
             "GetIndexAdvice".to_owned(),
+            "SplitPartition".to_owned(),
             "Health".to_owned(),
         ])
     );
@@ -784,44 +785,41 @@ mod grpc_loopback {
                 created: true,
             }))
         }
-
         async fn describe_keyspace(
             &self,
             _request: Request<v1::DescribeKeyspaceRequest>,
         ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
             Ok(Response::new(v1::DescribeKeyspaceResponse {
-                spec: None,
                 routing_version: 1,
+                ..Default::default()
             }))
         }
-
         async fn list_keyspaces(
             &self,
             _request: Request<v1::ListKeyspacesRequest>,
         ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
-            Ok(Response::new(v1::ListKeyspacesResponse {
-                keyspaces: vec![],
-            }))
+            Ok(Response::new(v1::ListKeyspacesResponse::default()))
         }
-
         async fn apply_schema(
             &self,
             request: Request<v1::ApplySchemaRequest>,
         ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
-            let dry_run = request.into_inner().dry_run;
             Ok(Response::new(v1::ApplySchemaResponse {
-                applied: !dry_run,
-                changes: vec![],
+                applied: !request.into_inner().dry_run,
+                ..Default::default()
             }))
         }
-
         async fn get_index_advice(
             &self,
             _request: Request<v1::GetIndexAdviceRequest>,
         ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
-            Ok(Response::new(v1::GetIndexAdviceResponse {
-                recommendations: vec![],
-            }))
+            Ok(Response::new(v1::GetIndexAdviceResponse::default()))
+        }
+        async fn split_partition(
+            &self,
+            _request: Request<v1::SplitPartitionRequest>,
+        ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
+            Ok(Response::new(v1::SplitPartitionResponse::default()))
         }
 
         async fn health(

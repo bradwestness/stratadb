@@ -1,15 +1,24 @@
-//! Prepares one oldest level-zero table and its overlapping level-one range.
+//! Prepares one oldest level-zero table and its overlapping level-one range,
+//! plus inherited parent SST compaction prioritization and key-range trimming.
 
+mod inherited;
 mod merge;
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::ops::Range;
 
 use strata_substrate::Env;
 
+use crate::coord::KeyRangeHex;
+
+pub use self::inherited::{
+    INHERITED_FANOUT_PRIORITY_THRESHOLD, should_prioritize_inherited_compaction,
+};
 use self::merge::TableMerge;
 use super::{
-    MAX_SST_BYTES, PreparedTable, SstBuilder, SstError, SstRecord, SstStore, SstStoreError,
+    MAX_SST_BYTES, PreparedTable, SstBuilder, SstError, SstReader, SstRecord, SstStore,
+    SstStoreError,
     manifest::{CurrentManifest, ManifestPrefix, ManifestSnapshot, SstManifest, SstRef},
 };
 
@@ -29,9 +38,35 @@ pub struct PreparedCompaction {
     prefix: ManifestPrefix,
     levels: Vec<Vec<SstRef>>,
     tables: Vec<PreparedTable>,
+    inherited_partitions: BTreeSet<String>,
+    key_range: Option<KeyRangeHex>,
 }
 
 impl PreparedCompaction {
+    pub(super) fn from_manifest(
+        current: &CurrentManifest,
+        manifest: &SstManifest,
+        levels: Vec<Vec<SstRef>>,
+        tables: Vec<PreparedTable>,
+    ) -> Self {
+        Self {
+            source_version: manifest.manifest_version,
+            source_crc32c: current.manifest_crc32c,
+            prefix: manifest.prefix(),
+            levels,
+            tables,
+            inherited_partitions: manifest.inherited_partitions.clone(),
+            key_range: manifest.key_range.clone(),
+        }
+    }
+
+    pub(in crate::sst) const fn inherited_partitions(&self) -> &BTreeSet<String> {
+        &self.inherited_partitions
+    }
+
+    pub(in crate::sst) const fn key_range(&self) -> Option<&KeyRangeHex> {
+        self.key_range.as_ref()
+    }
     /// Source manifest version to pin in the same store and partition scope.
     #[must_use]
     pub const fn source_version(&self) -> NonZeroU64 {
@@ -86,6 +121,21 @@ impl<E: Env> SstStore<'_, E> {
             .await
     }
 
+    /// Prepares a bounded compaction rewriting one inherited parent SST into child-owned SST(s),
+    /// stripping all out-of-range sibling keys (`I7`, `I10`).
+    pub async fn prepare_inherited_compaction(
+        &self,
+    ) -> Result<Option<PreparedCompaction>, SstStoreError> {
+        let Some(ManifestSnapshot {
+            current,
+            manifest: Some(manifest),
+        }) = self.load_manifest_snapshot().await?
+        else {
+            return Ok(None);
+        };
+        inherited::prepare_inherited_rewrite(self, &current, &manifest).await
+    }
+
     pub(super) async fn prepare_compaction(
         &self,
         policy: CompactionPolicy,
@@ -97,16 +147,39 @@ impl<E: Env> SstStore<'_, E> {
         else {
             return Ok(None);
         };
+        if matches!(policy, CompactionPolicy::AllowRewrites)
+            && should_prioritize_inherited_compaction(&manifest)
+            && let Some(plan) =
+                inherited::prepare_inherited_rewrite(self, &current, &manifest).await?
+        {
+            return Ok(Some(plan));
+        }
         let Some(selection) = Selection::oldest(&manifest, policy) else {
+            if matches!(policy, CompactionPolicy::AllowRewrites) {
+                return inherited::prepare_inherited_rewrite(self, &current, &manifest).await;
+            }
             return Ok(None);
         };
-        let (replace, tables) = if selection.overlap.is_empty() {
-            // The checksum-checked source already binds this exact reference to
-            // its prefix. Publication checks that those bounds still carry over.
+        self.prepare_l0_selection(&current, &manifest, &selection, policy)
+            .await
+    }
+
+    async fn prepare_l0_selection(
+        &self,
+        current: &CurrentManifest,
+        manifest: &SstManifest,
+        selection: &Selection<'_>,
+        policy: CompactionPolicy,
+    ) -> Result<Option<PreparedCompaction>, SstStoreError> {
+        let (min_bound, max_bound) = manifest.decoded_key_range()?;
+        let must_rewrite_inherited = selection.oldest.source_partition_id != manifest.partition_id
+            && matches!(policy, CompactionPolicy::AllowRewrites);
+        let (replace, tables) = if selection.overlap.is_empty() && !must_rewrite_inherited {
             (vec![selection.oldest.clone()], Vec::new())
         } else {
-            let merge = self.read_compaction_inputs(&manifest, &selection).await?;
-            let Some(tables) = OutputRun::prepare(self, merge)? else {
+            let merge = self.read_compaction_inputs(manifest, selection).await?;
+            let Some(tables) = OutputRun::prepare_in_range(self, merge, &min_bound, &max_bound)?
+            else {
                 return Ok(None);
             };
             (
@@ -117,13 +190,12 @@ impl<E: Env> SstStore<'_, E> {
                 tables,
             )
         };
-        Ok(Some(PreparedCompaction {
-            source_version: manifest.manifest_version,
-            source_crc32c: current.manifest_crc32c,
-            prefix: manifest.prefix(),
-            levels: selection.replace(&manifest, replace),
+        Ok(Some(PreparedCompaction::from_manifest(
+            current,
+            manifest,
+            selection.replace(manifest, replace),
             tables,
-        }))
+        )))
     }
 
     async fn read_compaction_inputs(
@@ -132,15 +204,26 @@ impl<E: Env> SstStore<'_, E> {
         selection: &Selection<'_>,
     ) -> Result<TableMerge, SstStoreError> {
         let mut readers = Vec::with_capacity(selection.overlap.len() + 1);
-        let (position, epoch) = manifest.table_version_limits();
         for table in selection.inputs() {
-            let reader = self.readback_reader().open_retained(table).await?;
-            if !reader.fits_prefix(position, epoch) {
-                return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
-            }
-            readers.push(reader);
+            readers.push(self.read_verified_input(manifest, table).await?);
         }
         Ok(TableMerge::new(readers)?)
+    }
+
+    pub(super) async fn read_verified_input(
+        &self,
+        manifest: &SstManifest,
+        table: &SstRef,
+    ) -> Result<SstReader, SstStoreError> {
+        let (position, epoch) = manifest.table_version_limits();
+        let reader = self.readback_reader().open_retained(table).await?;
+        let is_local = table.source_partition_id == manifest.partition_id;
+        let has_split_lineage =
+            manifest.key_range.is_some() || !manifest.inherited_partitions.is_empty();
+        if !reader.fits_manifest_prefix(position, epoch, is_local, has_split_lineage) {
+            return Err(SstStoreError::BeyondAppliedPrefix(table.path.clone()));
+        }
+        Ok(reader)
     }
 }
 
@@ -202,15 +285,27 @@ struct OutputRun {
 }
 
 impl OutputRun {
-    fn prepare<E: Env>(
+    pub(super) fn prepare_in_range<E: Env>(
         store: &SstStore<'_, E>,
         mut merge: TableMerge,
+        min_bound: &[u8],
+        max_bound: &[u8],
     ) -> Result<Option<Vec<PreparedTable>>, SstStoreError> {
         let mut run = Self::default();
+        let mut any_kept = false;
         while let Some(record) = merge.next()? {
+            if record.key.as_ref() < min_bound
+                || (!max_bound.is_empty() && record.key.as_ref() >= max_bound)
+            {
+                continue;
+            }
+            any_kept = true;
             if !run.add(store, &record)? {
                 return Ok(None);
             }
+        }
+        if !any_kept {
+            return Ok(Some(Vec::new()));
         }
         if !run.flush(store)? {
             return Ok(None);

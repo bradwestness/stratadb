@@ -16,10 +16,12 @@ use super::{
 };
 
 pub(crate) mod catalog_ops;
+mod split_ops;
 use catalog_ops::{
     create_keyspace_op, describe_keyspace_op, get_routing_from_catalog, list_keyspaces_op,
     single_head_route,
 };
+use split_ops::split_partition_op;
 
 /// `strata.v1.StrataAdmin` tonic service adapter.
 pub struct StrataAdminService {
@@ -150,6 +152,16 @@ impl StrataAdmin for StrataAdminService {
         Err(Status::unimplemented(
             "GetIndexAdvice is not yet implemented",
         ))
+    }
+
+    async fn split_partition(
+        &self,
+        request: Request<v1::SplitPartitionRequest>,
+    ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = split_partition_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn health(

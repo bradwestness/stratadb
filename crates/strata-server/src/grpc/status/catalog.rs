@@ -1,10 +1,65 @@
 //! Structured gRPC status helpers for catalog errors and `MOVED` / `NOT_OWNER` redirects.
 
 use strata_node::catalog::CatalogError;
+use strata_node::split::SplitError;
 use strata_proto::v1;
 use tonic::{Code, Status};
 
-use super::{map_coord_error, map_store_error, status_with_detail};
+use super::{
+    map_coord_error, map_doc_error, map_repl_error, map_store_error, status_with_detail,
+    unavailable_detail,
+};
+
+/// Builds a canonical `UNAVAILABLE` (`SPLIT_IN_PROGRESS`) retryable status.
+#[must_use]
+pub fn split_in_progress_status(partition_id: String, retry_after_ms: u64) -> Status {
+    status_with_detail(
+        Code::Unavailable,
+        format!("partition {partition_id:?} is splitting; retry shortly"),
+        "SPLIT_IN_PROGRESS",
+        Some(v1::error_detail::Detail::SplitInProgress(
+            v1::SplitInProgress {
+                partition_id,
+                retry_after_ms,
+            },
+        )),
+    )
+}
+
+/// Builds a canonical `UNAVAILABLE` (`HANDOFF`) retryable status during graceful ownership transfer.
+#[must_use]
+pub fn handoff_status(retry_after_ms: u64) -> Status {
+    status_with_detail(
+        Code::Unavailable,
+        "partition ownership handoff in progress; retry shortly",
+        "HANDOFF",
+        Some(unavailable_detail(
+            v1::UnavailableReason::Handoff,
+            retry_after_ms,
+        )),
+    )
+}
+
+/// Maps metadata-only [`SplitError`]s into canonical gRPC statuses with `ErrorDetail`.
+#[must_use]
+pub fn map_split_error(err: &SplitError) -> Status {
+    match err {
+        SplitError::NoValidSplitKey(_) | SplitError::InvalidRequest(_) | SplitError::Key(_) => {
+            status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
+        }
+        SplitError::AbortedBeforeSeal | SplitError::Conflict(_) => {
+            status_with_detail(Code::Aborted, err.to_string(), "SPLIT_CONFLICT", None)
+        }
+        SplitError::Coord(e) => map_coord_error(e),
+        SplitError::Repl(e) => map_repl_error(e),
+        SplitError::Doc(e) => map_doc_error(e),
+        SplitError::Catalog(e) => map_catalog_error(e),
+        SplitError::Store(e) => map_store_error(e),
+        SplitError::Fold(_) | SplitError::Manifest(_) | SplitError::Sst(_) => {
+            status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
+        }
+    }
+}
 
 /// Builds a canonical `FAILED_PRECONDITION` (`MOVED`) redirect status with fresh routing info.
 #[must_use]
