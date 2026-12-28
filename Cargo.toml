@@ -9,6 +9,7 @@ members = [
     "crates/strata-node",
     "crates/strata-sim",
     "crates/strata-server",
+    "crates/strata-client",
     "crates/strata-cli",
     "scripts/code-quality",
 ]

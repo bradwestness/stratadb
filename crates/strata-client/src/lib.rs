@@ -1,0 +1,31 @@
+//! First-class Rust SDK (`StrataClient`), scale-out change-feed processor, opt-in
+//! client-side field encryption, and embedded in-process `object`-profile mode for StrataDB
+//! (`specs/client-behavior.md`).
+
+pub mod client;
+pub mod crypto;
+pub mod embedded;
+pub mod error;
+pub mod processor;
+pub mod routing;
+pub mod types;
+mod wire;
+
+pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
+pub use crypto::FieldEncryptor;
+pub use embedded::EmbeddedClient;
+pub use error::{ClientError, IndexQueryState};
+pub use processor::{
+    ChangeFeedProcessor, FeedBatchRecord, PoisonChange, PoisonPolicy, ProcessorBatchOutcome,
+};
+pub use routing::{
+    CachedRoutingTable, ClientConfig, MAX_IMMEDIATE_REDIRECTS, NODE_FAILURES_BEFORE_REFRESH,
+    PartitionRouteEntry, RoutingCache, compute_backoff,
+};
+pub use strata_keys::{KeyElement, KeyPattern, PatternElem};
+pub use types::{
+    BatchMutation, BatchOutcome, DeleteOptions, DeleteOutcome, DocVersion, Document,
+    FieldNamingPolicy, KeyspaceRef, MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome,
+    PutOptions, PutOutcome, QueryMetricsSummary, ReadMode, ScanOptions, ScanPage, WriteDurability,
+    build_uuidv7, generate_uuidv7, parse_key_pattern_string, translate_field_name,
+};
