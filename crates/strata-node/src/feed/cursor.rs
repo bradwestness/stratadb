@@ -96,7 +96,8 @@ impl CursorSet {
     }
 
     /// Applies a transparent split [`LineageEvent`] (`I8`): removes the sealed parent partition,
-    /// inserts every child starting at `lineage.seal_position`, and clips any remaining handoff
+    /// inserts every child starting at `LogPosition(0)` (since each split child begins its own
+    /// log at position 1 after inheriting parent SSTs), and carries forward any remaining handoff
     /// segments onto the children.
     pub fn apply_lineage(&mut self, lineage: &LineageEvent) {
         self.partitions.remove(&lineage.partition_id);
@@ -104,7 +105,7 @@ impl CursorSet {
         for child_id in &lineage.child_partition_ids {
             self.partitions
                 .entry(child_id.clone())
-                .or_insert(lineage.seal_position);
+                .or_insert(LogPosition(0));
             if let Some(segs) = &parent_handoff {
                 self.handoff.insert(child_id.clone(), segs.clone());
             }

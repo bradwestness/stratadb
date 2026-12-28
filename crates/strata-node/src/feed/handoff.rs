@@ -158,7 +158,7 @@ mod tests {
             child_partition_ids: vec!["p1".into(), "p2".into()],
         });
         assert!(!cursor.partitions.contains_key("p0"));
-        assert_eq!(cursor.partitions.get("p1"), Some(&LogPosition(42)));
-        assert_eq!(cursor.partitions.get("p2"), Some(&LogPosition(42)));
+        assert_eq!(cursor.partitions.get("p1"), Some(&LogPosition(0)));
+        assert_eq!(cursor.partitions.get("p2"), Some(&LogPosition(0)));
     }
 }

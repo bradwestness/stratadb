@@ -2,16 +2,7 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Phase 4: Pull Change Feed & Consumer Groups
-
-- **Phase 4 — Pull-model change feed, `Snapshot` handoff & consumer groups** ([specs/proto.md](specs/proto.md#4-stratafeed-service), [specs/client-behavior.md](specs/client-behavior.md#5-change-feed-cursors-lineage--snapshot-handoff))
-  - Implement `StrataFeed.Subscribe` from live logs and archived segments (`1 s` heartbeats, `PositionExpired`, delete before-images, `LineageEvent` transitions `I8`).
-  - Implement `StrataData.Snapshot` for gap-free `Snapshot → Subscribe` handoff (`CursorSet.handoff`).
-  - Implement `EnsureConsumer`, `ListConsumers`, `DropConsumer`, `{ks}.leases.{consumer}` checkpoint/balancing processor, `OnPositionExpired` opt-in restart policies, and automatic idle consumer-group cleanup (`consumer_group_ttl`).
-
----
-
-## Next — Phase 5: Secondary Indexes, CEL Pushdown, Metrics & Schema-as-Code
+## Now — Phase 5: Secondary Indexes, CEL Pushdown, Metrics & Schema-as-Code
 
 - **Phase 5 — Secondary indexes, CEL pushdown, metrics & schema-as-code** ([specs/proto.md](specs/proto.md#5-strataadmin-service))
   - Implement `GetMany` streaming RPC, CEL filter pushdown (`doc`, `key`, `filter_errors`, `S2`), and query planner.
@@ -22,7 +13,8 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ---
 
-## Later — Phases 6–7: Multi-Cloud Operations, Security & SDKs
+## Next — Phase 6: Decentralized Operations, HA/DR Seams, Security, TLA+ & Packaging
+
 - **Phase 6 — Decentralized operations, HA/DR seams, security, TLA+ & packaging** ([docs/operations.md](docs/operations.md), [specs/simulation.md](specs/simulation.md#5-tiered-ci-simulation-profiles))
   - Implement zero-seed peer discovery via liveness `advertise_addr`, decentralized placement/rebalancing, relaxed same-zone regrow, auto-splits, and optional RF 3 three-zone mode.
   - Implement opt-in cross-region / cross-cloud dual-upload DR mirroring over the `primary` + `secondary` `ObjectStore` seam ([specs/formats.md](specs/formats.md#54-secondary-store-dual-upload-mirroring-opt-in-seam)) and in-place live tier-profile migrations (`ProfileSeal`, `object` ↔ `memory-object` ↔ `full`, `R1`).
@@ -30,6 +22,10 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
   - Implement cloud-neutral OIDC/JWT namespace RBAC (`access:` roles/scopes, `Strata.Cluster.Admin`), mTLS peer transport, and KMS-agnostic envelope encryption.
   - Add tiered nightly `strata-sim` CI profiles (`storage`, `split`, `profile_switch`, `skew`, `nightly_fuzz`), TLA+ protocol specs (`spec/`), and `strata-bench` CI regression budgets.
   - Ship static `all-clouds` binaries, distroless OCI image, Docker Compose, `systemd` unit, cloud-agnostic Helm chart, and OpenTelemetry + Prometheus dashboards.
+
+---
+
+## Later — Phase 7: Multi-Language SDKs, Conformance Harness & Developer Tooling
 - **Phase 7 — Multi-language SDKs, conformance harness & developer tooling** ([specs/client-behavior.md](specs/client-behavior.md), [specs/conformance.md](specs/conformance.md))
   - Build the Rust conformance orchestrator, fault-injecting gRPC proxy, `TestControl` (`test-hooks`), and `KY`–`TP` YAML scenarios.
   - Ship first-class **Rust** (`strata-client`), **TypeScript** (Node/Deno/Bun/edge), **Go**, **Python**, **C# (.NET)**, and **Java/Kotlin** SDKs with full processor, `PoisonChange`/dead-letter replay, and opt-in client-side field encryption, verified against the conformance suite.

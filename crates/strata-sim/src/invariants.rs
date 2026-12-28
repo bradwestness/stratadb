@@ -39,6 +39,8 @@ pub enum InvariantId {
     I6,
     /// Metadata-only split atomicity: zero lost, duplicated, or misrouted keys across all crash points.
     I7,
+    /// Change-feed completeness & lineage: zero gaps or duplicates across splits, archives, and handoffs.
+    I8,
     /// Base-store fidelity: memtable + SST manifest reads match replaying the log from position 1.
     I9,
     /// Compaction & GC safety: never drops live keys, snapshots, or pinned split lineage.
