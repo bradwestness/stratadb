@@ -16,6 +16,7 @@ pub mod hlc;
 pub mod index;
 mod object_io;
 pub mod oblog;
+pub mod ops;
 pub mod repl;
 pub mod split;
 pub mod sst;

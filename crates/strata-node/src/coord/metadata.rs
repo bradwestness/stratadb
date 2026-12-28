@@ -283,6 +283,10 @@ pub struct NodeCapabilities {
     pub memory_bytes: u64,
     #[serde(default = "default_full_profiles")]
     pub profiles: Vec<TierProfile>,
+    /// Set to `true` when an operator drains this node (`DrainNode`); excludes it from new
+    /// placements and triggers graceful partition handoffs.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 impl Default for NodeCapabilities {
@@ -291,6 +295,7 @@ impl Default for NodeCapabilities {
             log_device: default_log_device_kind(),
             memory_bytes: 0,
             profiles: default_full_profiles(),
+            draining: false,
         }
     }
 }
@@ -303,7 +308,20 @@ impl NodeCapabilities {
             log_device: "none".to_owned(),
             memory_bytes,
             profiles: vec![TierProfile::Object, TierProfile::MemoryObject],
+            draining: false,
         }
+    }
+
+    /// Returns `true` if this node advertises support for `profile` (and has a log device for `Full`).
+    #[must_use]
+    pub fn supports_profile(&self, profile: TierProfile) -> bool {
+        if !self.profiles.contains(&profile) {
+            return false;
+        }
+        if profile == TierProfile::Full {
+            return self.log_device != "none";
+        }
+        true
     }
 
     /// Validates the advertised log-device kind and profile list.
