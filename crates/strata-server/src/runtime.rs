@@ -7,7 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use strata_node::coord::{LivenessRenewer, PartitionHead, reserve_boot_incarnation};
+use strata_node::TierProfile;
+use strata_node::coord::{
+    LivenessRenewer, NodeCapabilities, PartitionHead, reserve_boot_incarnation,
+};
+use strata_node::oblog::OblogConfig;
 use strata_proto::peer_codec::validate_identifier;
 use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
@@ -26,6 +30,7 @@ mod compaction_runtime;
 mod fold_runtime;
 mod gc_runtime;
 mod journal_reclaim;
+mod oblog_runtime;
 mod owner_startup;
 mod partition_startup;
 mod replica_reads;
@@ -94,13 +99,17 @@ impl RunningNode {
             reserve_boot_incarnation(env.primary_store(), &node_cfg.node_id, env.clock().wall())
                 .await
                 .context("reserve boot incarnation")?;
-        let mut renewer = LivenessRenewer::new(
-            &node_cfg.node_id,
-            &node_cfg.zone,
+        let is_stateless = matches!(
+            node_cfg.default_profile,
+            TierProfile::Object | TierProfile::MemoryObject
+        ) && replica.is_none();
+        let mut renewer = build_liveness_renewer(
+            &node_cfg,
             &advertise_addr,
-            incarnation.get(),
-        )
-        .context("construct liveness renewer")?;
+            incarnation,
+            &cfg.network.partition_id,
+            is_stateless,
+        )?;
         env.set_local_identity(node_cfg.node_id.clone(), incarnation);
 
         let mut ctx = ServerContext::new(
@@ -143,18 +152,72 @@ impl RunningNode {
         let server_task = spawn_grpc_server(listener, &ctx, ctx.subscribe_shutdown());
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
-        Self {
+        let running = Self {
             local_addr,
             ctx,
             server_task: Some(server_task),
             liveness_task: Some(liveness_task),
             partition_task: None,
             bootstrap_archive_task,
+        };
+        if is_stateless {
+            return running
+                .complete_stateless_startup(node_cfg.default_profile, incarnation)
+                .await;
         }
-        .complete_startup(partition_head, takeover, cfg.network.group_depth)
-        .await
+        running
+            .complete_startup(partition_head, takeover, cfg.network.group_depth)
+            .await
     }
 
+    async fn complete_stateless_startup(
+        mut self,
+        profile: TierProfile,
+        incarnation: std::num::NonZeroU64,
+    ) -> Result<Self> {
+        let task = match oblog_runtime::start_stateless(
+            &self.ctx,
+            profile,
+            incarnation,
+            OblogConfig::default(),
+        )
+        .await
+        {
+            Ok(task) => task,
+            Err(err) => {
+                let _ = self.shutdown().await;
+                return Err(err);
+            }
+        };
+        self.partition_task = Some(task);
+        Ok(self)
+    }
+}
+
+fn build_liveness_renewer(
+    node_cfg: &strata_node::NodeConfig,
+    advertise_addr: &str,
+    incarnation: std::num::NonZeroU64,
+    partition_id: &str,
+    is_stateless: bool,
+) -> Result<LivenessRenewer> {
+    let mut renewer = LivenessRenewer::new(
+        &node_cfg.node_id,
+        &node_cfg.zone,
+        advertise_addr,
+        incarnation.get(),
+    )
+    .context("construct liveness renewer")?;
+    if is_stateless {
+        renewer
+            .set_capabilities(NodeCapabilities::stateless(0))
+            .context("set stateless node capabilities")?;
+        renewer.set_oblog_owned([partition_id.to_owned()]);
+    }
+    Ok(renewer)
+}
+
+impl RunningNode {
     async fn complete_startup(
         mut self,
         head: Option<(PartitionHead, VersionToken)>,
@@ -209,6 +272,7 @@ impl RunningNode {
     pub async fn shutdown(mut self) -> Result<()> {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
+        *self.ctx.stateless.write().await = None;
         if let Some(task) = self.liveness_task.take() {
             let _ = task.await;
         }

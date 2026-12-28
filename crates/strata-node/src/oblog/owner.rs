@@ -1,5 +1,6 @@
 //! Stateless `object` and `memory-object` partition owner driving contiguous-prefix commits (`O1`).
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
@@ -9,9 +10,10 @@ use tokio::sync::broadcast;
 
 use crate::archive::{ArchivePartition, UploadError, UploadHandle, UploadReceipt};
 use crate::coord::{HeadCasOutcome, PartitionHead, cas_update_head, head_path};
+use crate::doc::DocLogRecord;
 use crate::repl::{STLE_VERSION_V1, StleHeader, StleKind, encode_stle};
 
-use super::{CommittedOblogFrame, OblogError, require_stateless_profile};
+use super::{CommittedOblogFrame, OblogError, WarmDocument, require_stateless_profile};
 
 /// Broadcast channel capacity for committed frames tailed by `memory-object` warm followers.
 const FOLLOWER_BROADCAST_CAPACITY: usize = 1024;
@@ -51,6 +53,7 @@ pub struct OblogOwner {
     prev_epoch: Epoch,
     commit_index: LogPosition,
     committed: Vec<CommittedOblogFrame>,
+    docs: BTreeMap<Bytes, WarmDocument>,
     follower_tx: broadcast::Sender<CommittedOblogFrame>,
     stepped_down: bool,
 }
@@ -77,6 +80,10 @@ impl OblogOwner {
         let (last_pos, prev_epoch) = replayed
             .last()
             .map_or((LogPosition(0), Epoch(0)), |f| (f.position, f.epoch));
+        let mut docs = BTreeMap::new();
+        for frame in &replayed {
+            apply_frame_to_docs(&mut docs, frame);
+        }
         let (follower_tx, _) = broadcast::channel(FOLLOWER_BROADCAST_CAPACITY);
         Ok(Self {
             node_id,
@@ -89,6 +96,7 @@ impl OblogOwner {
             prev_epoch,
             commit_index: last_pos,
             committed: replayed,
+            docs,
             follower_tx,
             stepped_down: false,
         })
@@ -116,6 +124,12 @@ impl OblogOwner {
     #[must_use]
     pub const fn is_stepped_down(&self) -> bool {
         self.stepped_down
+    }
+
+    /// Returns the latest committed document at `key`, if present.
+    #[must_use]
+    pub fn get_document(&self, key: &[u8]) -> Option<&WarmDocument> {
+        self.docs.get(key)
     }
 
     /// Returns all committed frames known to this owner in ascending position order.
@@ -307,8 +321,37 @@ impl OblogOwner {
 
     fn record_committed_frame(&mut self, frame: CommittedOblogFrame) {
         self.commit_index = self.commit_index.max(frame.position);
+        apply_frame_to_docs(&mut self.docs, &frame);
         let _ = self.follower_tx.send(frame.clone());
         self.committed.push(frame);
+    }
+}
+
+fn apply_frame_to_docs(docs: &mut BTreeMap<Bytes, WarmDocument>, frame: &CommittedOblogFrame) {
+    if frame.kind != StleKind::Write {
+        return;
+    }
+    let Ok(record) = DocLogRecord::decode(&frame.payload) else {
+        return;
+    };
+    for (key, value) in record
+        .mutations
+        .iter()
+        .filter_map(crate::doc::CommittedMutation::effect)
+    {
+        if let Some(json) = value {
+            docs.insert(
+                key.clone(),
+                WarmDocument {
+                    json: json.clone(),
+                    epoch: frame.epoch,
+                    position: frame.position,
+                    updated_at_micros: record.updated_at_micros,
+                },
+            );
+        } else {
+            docs.remove(key);
+        }
     }
 }
 
