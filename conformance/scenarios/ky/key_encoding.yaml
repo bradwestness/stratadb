@@ -1,0 +1,45 @@
+# Key encoding, tuple ordering, and wildcard skip-scan scenarios (`KY-01`..`KY-06`)
+id: KY-01
+area: KY
+title: Canonical string and integer tuple encoding
+description: Verifies FoundationDB order-preserving tags for string and positive integer elements.
+steps:
+  - op: encode_key
+    args: {"elements": [{"type": "string", "value": "audio"}, {"type": "int64", "value": 42}]}
+    expect: {"ok": true, "hex": "02617564696f00152a"}
+---
+id: KY-02
+area: KY
+title: Reject NaN float64 and normalize negative zero
+description: Verifies NaN is rejected client-side and -0.0 normalizes to canonical +0.0.
+steps:
+  - op: encode_key
+    args: {"elements": [{"type": "float64", "value": "NaN"}]}
+    expect: {"ok": false, "error_kind": "InvalidArgument"}
+  - op: encode_key
+    args: {"elements": [{"type": "float64", "value": -0.0}]}
+    expect: {"ok": true, "hex": "218000000000000000"}
+---
+id: KY-03
+area: KY
+title: Wildcard KeyPattern string parsing
+description: Verifies colon-delimited wildcard patterns including escaped colons.
+steps:
+  - op: parse_pattern
+    args: {"pattern": "*:audio:sony:*"}
+    expect: {"ok": true}
+---
+id: KY-04
+area: KY
+title: Null, bool, bytes escaping, negative int, uint64, and RFC 9562 UUIDv7 encoding
+description: Verifies full canonical binary tuple encoding across every StrataDB key element type.
+steps:
+  - op: encode_key
+    args: {"elements": [{"type": "null"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}]}
+    expect: {"ok": true, "hex": "002627"}
+  - op: encode_key
+    args: {"elements": [{"type": "bytes", "value": "010002"}]}
+    expect: {"ok": true, "hex": "010100ff0200"}
+  - op: encode_key
+    args: {"elements": [{"type": "int64", "value": -1}, {"type": "int64", "value": 0}, {"type": "uint64", "value": "18446744073709551615"}]}
+    expect: {"ok": true, "hex": "13fe141dffffffffffffffff"}

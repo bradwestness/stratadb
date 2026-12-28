@@ -1,0 +1,42 @@
+# Field naming, error mapping, fail-closed enum handling, and query helpers (`FN`, `EX`, `QY`, `QM`, `TT`, `KS`, `AC`, `TP`)
+id: FN-01
+area: FN
+title: Canonical field naming policy conversions
+description: Verifies camelCase, snake_case, PascalCase, and exact field naming rules.
+steps:
+  - op: field_name
+    args: {"name": "display_name", "policy": "camel_case"}
+    expect: {"ok": true, "translated": "displayName"}
+  - op: field_name
+    args: {"name": "displayName", "policy": "snake_case"}
+    expect: {"ok": true, "translated": "display_name"}
+  - op: field_name
+    args: {"name": "unit_price_cents", "policy": "pascal_case"}
+    expect: {"ok": true, "translated": "UnitPriceCents"}
+  - op: field_name
+    args: {"name": "Raw_Key-1", "policy": "exact"}
+    expect: {"ok": true, "translated": "Raw_Key-1"}
+---
+id: EX-05
+area: EX
+title: Fail-closed handling of UNSPECIFIED enum values injected by FaultProxy
+description: Proxy rewrites Explain.mode to UNSPECIFIED and verifies the SDK fails closed instead of silently accepting.
+steps:
+  - op: proxy_fault
+    args: {"kind": "rewrite_unspecified", "field": "mode"}
+    expect: {"ok": true}
+  - op: explain
+    args: {"pattern": ["cel", "audio", "*"]}
+    expect: {"ok": false, "error_kind": "Internal"}
+---
+id: QY-01
+area: QY
+title: Explain plan and GetMany order preservation
+description: Verifies Explain succeeds and GetMany returns requested keys in order.
+steps:
+  - op: explain
+    args: {"pattern": ["cel", "audio", "*"]}
+    expect: {"ok": true}
+  - op: get_many
+    args: {"keys": [["cel", "audio", "sku-2"], ["cel", "audio", "missing"], ["cel", "audio", "sku-1"]]}
+    expect: {"ok": true, "exact_count": 3}

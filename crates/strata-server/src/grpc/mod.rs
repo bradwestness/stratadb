@@ -10,6 +10,7 @@ mod mutation_durability;
 mod owner_route;
 pub mod peer_service;
 pub mod status;
+pub mod test_control;
 
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};

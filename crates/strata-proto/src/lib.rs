@@ -42,6 +42,19 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/strata.v1.rs"));
 }
 
+/// Generated conformance test-control protobuf and gRPC types (`strata.testing.v1`).
+pub mod testing {
+    #[allow(
+        clippy::all,
+        clippy::pedantic,
+        clippy::cognitive_complexity,
+        missing_docs
+    )]
+    pub mod v1 {
+        include!(concat!(env!("OUT_DIR"), "/strata.testing.v1.rs"));
+    }
+}
+
 /// Maximum encoded size of a structured `strata.v1.ErrorDetail` payload (64 KiB).
 pub const MAX_ERROR_DETAIL_BYTES: usize = 64 * 1024;
 
