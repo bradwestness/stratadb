@@ -170,6 +170,7 @@ fn orders_params(if_not_exists: bool) -> CreateKeyspaceParams {
         max_group_bytes: Some(4096),
         feed_images: FeedImagePolicy::NewAndOld,
         default_ttl_s: Some(3600),
+        indexes: Vec::new(),
         initial_partition_id: "p0".to_owned(),
         owner_node_id: "node-1".to_owned(),
         replica_node_ids: vec!["node-1".to_owned()],

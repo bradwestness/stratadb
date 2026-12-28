@@ -6,9 +6,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use strata_node::TierProfile;
 use strata_node::catalog::{
-    CatalogError, CreateKeyspaceParams, FeedImagePolicy, KeyLevelDef, KeyLevelKind, KeyspaceSchema,
-    PartitionRoutingEntry, RoutingTable, create_keyspace_catalog, decode_hex, list_keyspaces,
-    load_keyspace_schema, load_latest_routing, load_routing_version,
+    CatalogError, CreateKeyspaceParams, FeedImagePolicy, IndexDef, IndexKeyLevelDef, IndexScope,
+    IndexState, KeyLevelDef, KeyLevelKind, KeyspaceSchema, PartitionRoutingEntry, RoutingTable,
+    create_keyspace_catalog, decode_hex, list_keyspaces, load_keyspace_schema, load_latest_routing,
+    load_routing_version,
 };
 use strata_node::coord::RetentionClass;
 use strata_proto::v1;
@@ -87,6 +88,7 @@ pub(super) fn schema_to_proto(schema: &KeyspaceSchema) -> v1::KeyspaceSpec {
             level_type: key_level_kind_to_proto(lvl.level_type) as i32,
         })
         .collect();
+    let indexes = schema.indexes.iter().map(index_def_to_proto).collect();
     v1::KeyspaceSpec {
         keyspace: Some(v1::KeyspaceRef {
             namespace: schema.namespace.clone(),
@@ -97,9 +99,77 @@ pub(super) fn schema_to_proto(schema: &KeyspaceSchema) -> v1::KeyspaceSpec {
         group_depth: schema.group_depth,
         feed_images: feed_images as i32,
         default_ttl_seconds: schema.default_ttl_s.map(u64::from),
-        indexes: Vec::new(),
+        indexes,
         max_group_bytes: schema.max_group_bytes,
     }
+}
+
+pub(crate) fn index_def_to_proto(idx: &IndexDef) -> v1::IndexSpec {
+    let scope = match idx.scope {
+        IndexScope::Local => v1::IndexScope::Local,
+        IndexScope::Global => v1::IndexScope::Global,
+    };
+    let state = match idx.state {
+        IndexState::Building => v1::IndexState::Building,
+        IndexState::Active => v1::IndexState::Active,
+        IndexState::Dropping => v1::IndexState::Dropping,
+    };
+    let key_levels = idx
+        .key_levels
+        .iter()
+        .map(|lvl| v1::IndexKeyLevelSpec {
+            name: lvl.name.clone(),
+            level_type: key_level_kind_to_proto(lvl.level_type) as i32,
+            source_expr: lvl.source_expr.clone(),
+        })
+        .collect();
+    v1::IndexSpec {
+        name: idx.name.clone(),
+        scope: scope as i32,
+        key_levels,
+        state: state as i32,
+    }
+}
+
+pub(crate) fn index_def_from_proto(spec: v1::IndexSpec) -> Result<IndexDef, Status> {
+    let scope = match v1::IndexScope::try_from(spec.scope) {
+        Ok(v1::IndexScope::Local) => IndexScope::Local,
+        Ok(v1::IndexScope::Global) => IndexScope::Global,
+        _ => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported index scope {}",
+                spec.scope
+            )));
+        }
+    };
+    let state = match v1::IndexState::try_from(spec.state) {
+        Ok(v1::IndexState::Active) => IndexState::Active,
+        Ok(v1::IndexState::Dropping) => IndexState::Dropping,
+        Ok(v1::IndexState::Building | v1::IndexState::Unspecified) => IndexState::Building,
+        Err(_) => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported index state {}",
+                spec.state
+            )));
+        }
+    };
+    let key_levels = spec
+        .key_levels
+        .into_iter()
+        .map(|lvl| {
+            Ok(IndexKeyLevelDef {
+                name: lvl.name,
+                level_type: key_level_kind_from_proto(lvl.level_type)?,
+                source_expr: lvl.source_expr,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    Ok(IndexDef {
+        name: spec.name,
+        scope,
+        key_levels,
+        state,
+    })
 }
 
 fn key_level_kind_to_proto(kind: KeyLevelKind) -> v1::KeyLevelType {
@@ -198,6 +268,11 @@ pub(super) async fn create_keyspace_op(
             })
         })
         .collect::<Result<Vec<_>, Status>>()?;
+    let indexes = spec
+        .indexes
+        .into_iter()
+        .map(index_def_from_proto)
+        .collect::<Result<Vec<_>, Status>>()?;
     let initial_partition_id = if namespace == ctx.namespace && keyspace == ctx.keyspace {
         ctx.partition_id.clone()
     } else {
@@ -214,6 +289,7 @@ pub(super) async fn create_keyspace_op(
         max_group_bytes: spec.max_group_bytes,
         feed_images: feed_images_from_proto(spec.feed_images),
         default_ttl_s,
+        indexes,
         initial_partition_id,
         owner_node_id: ctx.node_id.clone(),
         replica_node_ids: vec![ctx.node_id.clone()],

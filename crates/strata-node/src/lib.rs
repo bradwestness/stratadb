@@ -12,6 +12,7 @@ pub mod coord;
 pub mod doc;
 pub mod feed;
 pub mod hlc;
+pub mod index;
 mod object_io;
 pub mod oblog;
 pub mod repl;
