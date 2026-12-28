@@ -1,0 +1,45 @@
+# Atomic JSON Patch, conditional writes, and CEL filter scenarios (`PA`, `CW`, `CEL`)
+id: PA-01
+area: PA
+title: Atomic JSON Patch set and increment operations
+description: Creates a document, atomically updates fields and increments price, then verifies the patched document.
+steps:
+  - op: put
+    args: {"key": ["patch", "audio", "sku-pa01"], "json": {"title": "Amp", "price": 500}, "if_not_exists": true}
+    expect: {"ok": true}
+  - op: patch
+    args: {"key": ["patch", "audio", "sku-pa01"], "ops": [{"op": "set", "path": "/title", "value": "Amp Mk2"}, {"op": "increment", "path": "/price", "delta": 50}]}
+    expect: {"ok": true}
+  - op: get
+    args: {"key": ["patch", "audio", "sku-pa01"]}
+    expect: {"ok": true, "doc_field": "price", "doc_value": 550}
+---
+id: CW-01
+area: CW
+title: Conditional write if_not_exists and if_version enforcement
+description: Verifies if_not_exists rejects duplicates and stale if_version fails with VersionConflict.
+steps:
+  - op: put
+    args: {"key": ["cond", "audio", "sku-cw01"], "json": {"title": "Preamp", "stock": 5}, "if_not_exists": true}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["cond", "audio", "sku-cw01"], "json": {"title": "Dup", "stock": 1}, "if_not_exists": true}
+    expect: {"ok": false, "error_kind": "VersionConflict"}
+  - op: patch
+    args: {"key": ["cond", "audio", "sku-cw01"], "ops": [{"op": "increment", "path": "/stock", "delta": -1}], "if_version": {"epoch": 1, "position": 999999}}
+    expect: {"ok": false, "error_kind": "VersionConflict"}
+---
+id: CEL-01
+area: CEL
+title: Server-side CEL filtering on Scan
+description: Writes two sibling documents and verifies CEL filter returns only matching documents.
+steps:
+  - op: put
+    args: {"key": ["cel", "audio", "sku-1"], "json": {"brand": "sony", "price": 100}}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["cel", "audio", "sku-2"], "json": {"brand": "bose", "price": 300}}
+    expect: {"ok": true}
+  - op: scan
+    args: {"pattern": ["cel", "audio", "*"], "filter_cel": "doc.price >= 200", "include_metrics": true}
+    expect: {"ok": true, "exact_count": 1}

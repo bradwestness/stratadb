@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package strata.testing.v1;
+
+// Conformance test-control RPCs enabled only on isolated test-harness clusters
+// (`specs/conformance.md` §1). Never mounted in production server builds.
+service TestControl {
+  // Pauses commit completion for a matching idempotency key to exercise RY-03/RY-05.
+  rpc PauseCommit(PauseCommitRequest) returns (TestControlAck);
+  // Advances the minimum retained log position to exercise PE-01..PE-06.
+  rpc ExpireBefore(ExpireBeforeRequest) returns (TestControlAck);
+  // Holds or releases partition split execution after sealing to exercise SP-01..SP-04.
+  rpc HoldSplit(HoldSplitRequest) returns (TestControlAck);
+  // Holds or releases background secondary index backfill to exercise IX-01..IX-06.
+  rpc HoldIndex(HoldIndexRequest) returns (TestControlAck);
+  // Holds or releases live tier-profile transitions after ProfileSeal to exercise TP-04.
+  rpc HoldProfileChange(HoldProfileChangeRequest) returns (TestControlAck);
+  // Triggers an immediate TTL expiry sweep (`TT-02`).
+  rpc RunExpirySweep(RunExpirySweepRequest) returns (RunExpirySweepResponse);
+  // Triggers immediate idle consumer group cleanup (`LS-07`).
+  rpc RunConsumerCleanup(RunConsumerCleanupRequest) returns (RunConsumerCleanupResponse);
+  // Cuts or restores simulated peer links to a target node id (`FO-03`).
+  rpc CutPeerLink(CutPeerLinkRequest) returns (TestControlAck);
+  // Resets all active test hooks back to clean defaults.
+  rpc ResetHooks(ResetHooksRequest) returns (TestControlAck);
+}
+
+message TestControlAck {
+  bool ok = 1;
+  string active_hook = 2;
+}
+
+message PauseCommitRequest {
+  string idempotency_key = 1;
+  uint64 delay_ms = 2;
+  bool clear = 3;
+}
+
+message ExpireBeforeRequest {
+  string partition_id = 1;
+  uint64 min_position = 2;
+}
+
+message HoldSplitRequest {
+  string partition_id = 1;
+  bool hold = 2;
+}
+
+message HoldIndexRequest {
+  string index_name = 1;
+  bool hold = 2;
+}
+
+message HoldProfileChangeRequest {
+  string partition_id = 1;
+  bool hold = 2;
+}
+
+message RunExpirySweepRequest {
+  string keyspace = 1;
+  uint64 now_micros = 2;
+}
+
+message RunExpirySweepResponse {
+  uint64 expired_count = 1;
+}
+
+message RunConsumerCleanupRequest {
+  string group_id = 1;
+  uint64 idle_cutoff_micros = 2;
+}
+
+message RunConsumerCleanupResponse {
+  uint64 dropped_groups = 1;
+}
+
+message CutPeerLinkRequest {
+  string peer_node_id = 1;
+  bool cut = 2;
+}
+
+message ResetHooksRequest {}

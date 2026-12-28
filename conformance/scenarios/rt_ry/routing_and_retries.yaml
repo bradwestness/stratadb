@@ -1,0 +1,42 @@
+# Routing, fault-proxy redirects, retries, and idempotency scenarios (`RT`, `RY`, `IM`)
+id: RT-01
+area: RT
+title: Initial routing fetch routed through fault proxy
+description: Verifies GetRouting rewrites node addresses through FaultProxy and succeeds.
+steps:
+  - op: get_routing
+    args: {}
+    expect: {"ok": true}
+  - op: proxy_assert_hits
+    args: {"min_requests": 1, "min_routing_rewrites": 1}
+    expect: {"ok": true}
+---
+id: RY-01
+area: RY
+title: Retry on UNAVAILABLE with RetryAfter hint and automatic UUIDv7 idempotency
+description: Injects one 503 UNAVAILABLE with retry_after_ms=15 and verifies the SDK retries and succeeds.
+steps:
+  - op: proxy_fault
+    args: {"kind": "status", "http_status": 503, "code": "Unavailable", "reason": "OVERLOADED", "retry_after_ms": 15}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["retry", "audio", "sku-ry01"], "json": {"title": "Retry Mic", "price": 199}}
+    expect: {"ok": true, "min_attempts": 2}
+  - op: get
+    args: {"key": ["retry", "audio", "sku-ry01"]}
+    expect: {"ok": true, "doc_field": "title", "doc_value": "Retry Mic"}
+---
+id: RY-04
+area: RY
+title: Caller-supplied idempotency key deduplication and conflict detection
+description: Replaying the same idempotency key with same payload deduplicates; different payload fails with IdempotencyConflict.
+steps:
+  - op: put
+    args: {"key": ["idem", "audio", "sku-im01"], "json": {"title": "DAC", "price": 100}, "idempotency_key": "conformance-idem-key-1"}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["idem", "audio", "sku-im01"], "json": {"title": "DAC", "price": 100}, "idempotency_key": "conformance-idem-key-1"}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["idem", "audio", "sku-im01"], "json": {"title": "DIFFERENT", "price": 999}, "idempotency_key": "conformance-idem-key-1"}
+    expect: {"ok": false, "error_kind": "IdempotencyConflict"}

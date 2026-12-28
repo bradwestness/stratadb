@@ -13,6 +13,7 @@ const PROTO_FILES: &[&str] = &[
     "strata/v1/document.proto",
     "strata/v1/feed.proto",
     "strata/v1/admin.proto",
+    "strata/testing/v1/test_control.proto",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

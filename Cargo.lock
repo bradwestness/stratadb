@@ -2113,6 +2113,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-conformance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "serde",
+ "serde_json",
+ "strata-client",
+ "strata-keys",
+ "strata-proto",
+ "strata-server",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "strata-host"
 version = "0.1.0"
 dependencies = [
