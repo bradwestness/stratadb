@@ -1,5 +1,6 @@
 """StrataDB Python SDK."""
 
+from .auth import AccessToken, TokenCache, TokenProvider
 from .client import MAX_CLIENT_DOC_BYTES, CallResult, StrataClient
 from .crypto import FieldEncryptor
 from .errors import StrataError, map_http_status_to_error
@@ -17,18 +18,41 @@ from .processor import (
     PoisonChange,
     deadletter_idempotency_key,
 )
+from .typed import (
+    DeleteResult,
+    DocVersion,
+    Keyspace,
+    PatchOp,
+    PatchResult,
+    PutResult,
+    QueryMetrics,
+    ScanPage,
+    StrataDocument,
+)
 
 __all__ = [
+    "AccessToken",
     "BatchOutcome",
     "CallResult",
     "ChangeFeedProcessor",
+    "DeleteResult",
+    "DocVersion",
     "FeedRecord",
     "FieldEncryptor",
+    "Keyspace",
     "MAX_CLIENT_DOC_BYTES",
     "MAX_ENCODED_KEY_BYTES",
+    "PatchOp",
+    "PatchResult",
     "PoisonChange",
+    "PutResult",
+    "QueryMetrics",
+    "ScanPage",
     "StrataClient",
+    "StrataDocument",
     "StrataError",
+    "TokenCache",
+    "TokenProvider",
     "deadletter_idempotency_key",
     "encode_key_tuple",
     "exclusive_prefix_end",

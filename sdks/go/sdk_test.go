@@ -2,10 +2,15 @@ package stratadb
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestKeyTupleEncodingVectors(t *testing.T) {
@@ -116,5 +121,108 @@ func TestFieldEncryptorAndChangeFeedProcessor(t *testing.T) {
 	failSecond = false
 	if replayed := proc.ReplayDeadLetters(handler); replayed != 1 || len(proc.PendingDeadLetters()) != 0 {
 		t.Fatalf("unexpected replay result: replayed=%d remaining=%d", replayed, len(proc.PendingDeadLetters()))
+	}
+}
+
+type testProduct struct {
+	Title string `json:"title"`
+	Price int    `json:"price"`
+}
+
+func TestTypedKeyspaceAndTokenProviderRefresh(t *testing.T) {
+	var stored map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer fresh-go" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "Unauthenticated", "reason": "EXPIRED", "message": "expired",
+			})
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/strata.v1.StrataData/Put":
+			stored, _ = body["json"].(map[string]any)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": map[string]any{"epoch": 1, "position": 10}, "deduplicated": false,
+			})
+		case "/strata.v1.StrataData/Get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"document": map[string]any{
+					"key":     []any{"audio", "sku-1"},
+					"json":    stored,
+					"version": map[string]any{"epoch": 1, "position": 10},
+				},
+			})
+		case "/strata.v1.StrataData/Patch":
+			stored = map[string]any{"title": "Synth", "price": 349}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": map[string]any{"epoch": 1, "position": 11},
+				"document": map[string]any{
+					"key":     []any{"audio", "sku-1"},
+					"json":    stored,
+					"version": map[string]any{"epoch": 1, "position": 11},
+				},
+				"deduplicated": false,
+			})
+		case "/strata.v1.StrataData/Scan":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"documents": []any{
+					map[string]any{
+						"key":     []any{"audio", "sku-1"},
+						"json":    stored,
+						"version": map[string]any{"epoch": 1, "position": 11},
+					},
+				},
+				"filter_errors": 0,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	calls := 0
+	client := NewClient(ClientConfig{
+		BaseURL: srv.URL,
+		TokenProvider: func(_ context.Context, forceRefresh bool) (AccessToken, error) {
+			calls++
+			tok := "stale-go"
+			if forceRefresh {
+				tok = "fresh-go"
+			}
+			return AccessToken{Token: tok, ExpiresAt: time.Now().Add(time.Hour)}, nil
+		},
+	})
+
+	ctx := context.Background()
+	products := OpenKeyspace[testProduct](client, "default", "products")
+	putRes, err := products.Put(ctx, Key("audio", "sku-1"), testProduct{Title: "Synth", Price: 299}, WithIfNotExists())
+	if err != nil || putRes.Attempts != 2 || calls != 2 {
+		t.Fatalf("expected 401 refresh retry: res=%+v calls=%d err=%v", putRes, calls, err)
+	}
+
+	fetched, err := products.Get(ctx, Key("audio", "sku-1"))
+	if err != nil || fetched == nil || fetched.Value.Title != "Synth" || calls != 2 {
+		t.Fatalf("unexpected typed get: doc=%+v calls=%d err=%v", fetched, calls, err)
+	}
+
+	patched, err := products.Patch(ctx, Key("audio", "sku-1"), []map[string]any{PatchIncrement("/price", 50)})
+	if err != nil || patched.Document == nil || patched.Document.Value.Price != 349 {
+		t.Fatalf("unexpected typed patch: res=%+v err=%v", patched, err)
+	}
+
+	count := 0
+	for item, err := range products.ScanIter(ctx, "audio:*") {
+		if err != nil {
+			t.Fatalf("ScanIter error: %v", err)
+		}
+		if item.Value.Price != 349 {
+			t.Fatalf("unexpected ScanIter item: %+v", item)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 scanned item, got %d", count)
 	}
 }

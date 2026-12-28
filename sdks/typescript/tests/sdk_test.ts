@@ -5,6 +5,8 @@ import {
   FieldEncryptor,
   generateUuidV7,
   parseKeyPattern,
+  PatchOp,
+  StrataClient,
   StrataError,
   translateFieldName,
 } from "../src/mod.ts";
@@ -124,4 +126,113 @@ Deno.test("AES-256-GCM FieldEncryptor roundtrip and ChangeFeedProcessor DLQ repl
   const replayed = await proc.replayDeadLetters(() => {});
   assertEq(replayed, 1, "replayed dead letter");
   assertEq(proc.pendingDeadLetters().length, 0, "empty DLQ after replay");
+});
+
+Deno.test("typed Keyspace<T>, custom codec, and TokenProvider 401 refresh retry", async () => {
+  interface Product {
+    title: string;
+    price: number;
+  }
+
+  let stored: Record<string, unknown> = {};
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (req) => {
+      const auth = req.headers.get("authorization");
+      if (auth !== "Bearer fresh-jwt") {
+        return new Response(
+          JSON.stringify({
+            code: "Unauthenticated",
+            reason: "TOKEN_EXPIRED",
+            message: "expired",
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const url = new URL(req.url);
+      const body = await req.json() as Record<string, unknown>;
+      if (url.pathname === "/strata.v1.StrataData/Put") {
+        stored = body.json as Record<string, unknown>;
+        return Response.json({
+          version: { epoch: 1, position: 3 },
+          deduplicated: false,
+        });
+      }
+      if (url.pathname === "/strata.v1.StrataData/Get") {
+        return Response.json({
+          document: {
+            key: ["audio", "sku-1"],
+            json: stored,
+            version: { epoch: 1, position: 3 },
+            updated_at_micros: 1234,
+          },
+        });
+      }
+      if (url.pathname === "/strata.v1.StrataData/Patch") {
+        stored = { ...stored, price: 349 };
+        return Response.json({
+          version: { epoch: 1, position: 4 },
+          document: {
+            key: ["audio", "sku-1"],
+            json: stored,
+            version: { epoch: 1, position: 4 },
+          },
+          deduplicated: false,
+        });
+      }
+      if (url.pathname === "/strata.v1.StrataData/Scan") {
+        return Response.json({
+          documents: [{
+            key: ["audio", "sku-1"],
+            json: stored,
+            version: { epoch: 1, position: 4 },
+          }],
+          filter_errors: 0,
+        });
+      }
+      return Response.json({});
+    },
+  );
+
+  try {
+    let providerCalls = 0;
+    const addr = server.addr as Deno.NetAddr;
+    const client = new StrataClient({
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      tokenProvider: ({ forceRefresh }) => {
+        providerCalls++;
+        return {
+          token: forceRefresh ? "fresh-jwt" : "stale-jwt",
+          expiresAtMs: Date.now() + 3600_000,
+        };
+      },
+    });
+    const products = client.keyspace<Product>("products");
+    const putRes = await products.put(["audio", "sku-1"], {
+      title: "Synth",
+      price: 299,
+    }, {
+      ifNotExists: true,
+    });
+    assertEq(putRes.attempts, 2, "401 triggered 1 refresh retry");
+    assertEq(providerCalls, 2, "initial + forced refresh");
+
+    const fetched = await products.get(["audio", "sku-1"]);
+    assertEq(fetched?.value.title, "Synth", "typed get");
+    assertEq(providerCalls, 2, "cached token reused");
+
+    const patched = await products.patch(["audio", "sku-1"], [
+      PatchOp.increment("/price", 50),
+    ]);
+    assertEq(patched.document?.value.price, 349, "typed patch");
+
+    const scanned: Product[] = [];
+    for await (const doc of products.scanIter("audio:*")) {
+      scanned.push(doc.value);
+    }
+    assertEq(scanned.length, 1, "scanIter count");
+    assertEq(scanned[0].price, 349, "scanIter item");
+  } finally {
+    await server.shutdown();
+  }
 });

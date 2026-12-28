@@ -16,12 +16,14 @@ const MaxClientDocBytes = 2 * 1024 * 1024
 
 // ClientConfig configures a Connect/HTTP-JSON StrataDB Go client.
 type ClientConfig struct {
-	BaseURL     string
-	Namespace   string
-	Keyspace    string
-	MaxRetries  int
-	Timeout     time.Duration
-	BearerToken string
+	BaseURL           string
+	Namespace         string
+	Keyspace          string
+	MaxRetries        int
+	Timeout           time.Duration
+	BearerToken       string
+	TokenProvider     TokenProvider
+	TokenRefreshAhead time.Duration
 }
 
 // CallResult wraps a decoded RPC response along with the SDK attempt count.
@@ -35,7 +37,7 @@ type Client struct {
 	baseURL         string
 	defaultKeyspace map[string]string
 	maxRetries      int
-	bearerToken     string
+	tokens          *tokenCache
 	httpClient      *http.Client
 }
 
@@ -63,9 +65,9 @@ func NewClient(cfg ClientConfig) *Client {
 			"namespace": ns,
 			"keyspace":  ks,
 		},
-		maxRetries:  retries,
-		bearerToken: cfg.BearerToken,
-		httpClient:  &http.Client{Timeout: timeout},
+		maxRetries: retries,
+		tokens:     newTokenCache(cfg.BearerToken, cfg.TokenProvider, cfg.TokenRefreshAhead),
+		httpClient: &http.Client{Timeout: timeout},
 	}
 }
 
@@ -141,15 +143,20 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_JSON", Message: err.Error(), Attempts: 1}
 	}
 	attempts := 0
+	authRefreshed := false
 	for {
 		attempts++
+		token, err := c.tokens.getToken(ctx, false)
+		if err != nil {
+			return CallResult{}, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_URL", Message: err.Error(), Attempts: attempts}
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if c.bearerToken != "" {
-			req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -182,6 +189,13 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 				}
 			}
 			return CallResult{Value: parsed, Attempts: attempts}, nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized && c.tokens.canRefresh() && !authRefreshed {
+			authRefreshed = true
+			if _, refreshErr := c.tokens.getToken(ctx, true); refreshErr != nil {
+				return CallResult{}, refreshErr
+			}
+			continue
 		}
 		se := MapHTTPStatusToError(resp.StatusCode, parsed, attempts)
 		if (resp.StatusCode == 429 || resp.StatusCode == 503) && attempts <= c.maxRetries {

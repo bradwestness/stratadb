@@ -1,4 +1,10 @@
 export {
+  type AccessToken,
+  TokenCache,
+  type TokenProvider,
+  type TokenResult,
+} from "./auth.ts";
+export {
   type CallResult,
   type ClientConfig,
   type DocVersion,
@@ -36,3 +42,19 @@ export {
   type PoisonChange,
   type PoisonPolicy,
 } from "./processor.ts";
+export {
+  type DeleteOptions,
+  type DeleteResult,
+  type DocumentCodec,
+  Keyspace,
+  PatchOp,
+  type PatchOpObject,
+  type PatchOptions,
+  type PatchResult,
+  type PutOptions,
+  type PutResult,
+  type QueryMetrics,
+  type ScanOptions,
+  type ScanPage,
+  type StrataDocument,
+} from "./typed.ts";
