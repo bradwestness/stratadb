@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Zero-secret GitHub Packages Maven publishing for the Java/Kotlin SDK (`cc.westness:stratadb-client` via `sdks/jvm/pom.xml` and `publish-jvm` in `.github/workflows/release.yml`) and Go module proxy release tagging (`sdks/go/vX.Y.Z` via `publish-go` in `.github/workflows/release.yml`).
 - NuGet.org Trusted Publishing for the C#/.NET SDK (`StrataDb.Client` in `sdks/dotnet/src/StrataDb.Client/StrataDb.Client.csproj` and `publish-nuget` job in `.github/workflows/release.yml` using `NuGet/login@v1` with GitHub OIDC `id-token: write`).
 - PyPI Trusted Publishing for the Python SDK (`stratadb-client` in `sdks/python/pyproject.toml` and `publish-pypi` job in `.github/workflows/release.yml` using `pypa/gh-action-pypi-publish@release/v1` with GitHub OIDC `id-token: write`).
 - JSR Trusted Publishing for the TypeScript SDK (`@stratadb/client` in `sdks/typescript/deno.json` and `publish-jsr` job in `.github/workflows/release.yml` using GitHub OIDC `id-token: write` via `deno publish`).
