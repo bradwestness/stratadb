@@ -7,12 +7,15 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TypeVar
 
+from .auth import TokenCache, TokenProvider
 from .errors import StrataError, map_http_status_to_error
 from .keys import generate_uuidv7
+from .typed import Keyspace
 
 MAX_CLIENT_DOC_BYTES = 2 * 1024 * 1024
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -31,12 +34,42 @@ class StrataClient:
         max_retries: int = 3,
         timeout_seconds: float = 10.0,
         bearer_token: str | None = None,
+        token_provider: TokenProvider | None = None,
+        token_refresh_ahead_seconds: float = 60.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_keyspace = {"namespace": namespace, "keyspace": keyspace}
         self.max_retries = max_retries
         self.timeout_seconds = timeout_seconds
-        self._bearer_token = bearer_token
+        self._tokens = TokenCache(
+            bearer_token=bearer_token,
+            token_provider=token_provider,
+            refresh_ahead_seconds=token_refresh_ahead_seconds,
+        )
+
+    def __enter__(self) -> StrataClient:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def keyspace(
+        self,
+        keyspace: str | None = None,
+        *,
+        namespace: str | None = None,
+        model: type[T] | None = None,
+        serializer: Callable[[T], Any] | None = None,
+        deserializer: Callable[[Any], T] | None = None,
+    ) -> Keyspace[T]:
+        return Keyspace(
+            self,
+            namespace or self.default_keyspace["namespace"],
+            keyspace or self.default_keyspace["keyspace"],
+            model=model,
+            serializer=serializer,
+            deserializer=deserializer,
+        )
 
     def health(self) -> CallResult:
         return self._post_rpc("/strata.v1.StrataAdmin/Health", {})
@@ -93,12 +126,14 @@ class StrataClient:
 
     def _post_rpc(self, path: str, payload: dict[str, Any]) -> CallResult:
         body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self._bearer_token:
-            headers["Authorization"] = f"Bearer {self._bearer_token}"
         attempts = 0
+        auth_refreshed = False
         while True:
             attempts += 1
+            headers = {"Content-Type": "application/json"}
+            token = self._tokens.get_token(force_refresh=False)
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             req = urllib.request.Request(
                 f"{self.base_url}{path}", data=body, headers=headers, method="POST"
             )
@@ -115,8 +150,15 @@ class StrataClient:
                         )
                     return CallResult(value=parsed, attempts=attempts)
             except urllib.error.HTTPError as exc:
-                raw = exc.read().decode("utf-8", errors="replace")
+                try:
+                    raw = exc.read().decode("utf-8", errors="replace")
+                finally:
+                    exc.close()
                 parsed = _safe_json(raw)
+                if exc.code == 401 and self._tokens.can_refresh and not auth_refreshed:
+                    auth_refreshed = True
+                    self._tokens.get_token(force_refresh=True)
+                    continue
                 err = map_http_status_to_error(exc.code, parsed, attempts)
                 if exc.code in (429, 503) and attempts <= self.max_retries:
                     delay_ms = min(err.retry_after_ms or 10, 200)
