@@ -10,6 +10,9 @@ use thiserror::Error;
 
 use crate::faults::{FailureArtifact, FaultSchedule, SimTrace};
 
+mod liveness;
+pub use liveness::LivenessOracle;
+
 /// Named StrataDB invariants from `docs/simulation.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InvariantId {
@@ -25,6 +28,8 @@ pub enum InvariantId {
     A5,
     /// Archive takeover places a create-only fence at the dead survivor's next sequence before activation.
     A6,
+    /// Bounded HLC drift: timestamps stay strictly monotonic and bounded within `±drift_bound` of peer/store clocks.
+    H1,
     /// Durability: no acknowledged write is ever lost.
     I1,
     /// Archive completeness: every entry at or below archive watermark is readable from object storage.
@@ -61,6 +66,8 @@ pub enum InvariantId {
     O1,
     /// Warm follower consistency: `memory-object` followers apply strictly committed frames in order.
     O2,
+    /// Live tier-profile migration: `ProfileSeal` preserves `partition_id`, monotonic epochs, and rolls forward cleanly.
+    R1,
     /// Scan & skip-scan equivalence: routed scans match full-scan oracle across single and split partitions.
     S1,
     /// CEL filter oracle: server-side CEL pushdown filters match reference evaluation and error counts.
@@ -435,64 +442,6 @@ impl MutationOracle {
                 "actual_present",
                 recorded_before_image.is_some().to_string(),
             ));
-        }
-        Ok(())
-    }
-}
-
-/// Offline/online checker for liveness invariants `L1` (failover recovery) and `L2` (RF-2 regrow).
-#[derive(Clone, Debug, Default)]
-pub struct LivenessOracle;
-
-impl LivenessOracle {
-    /// Checks `L1`: after `fault_healed_at_ms`, a writer must commit a new entry within `budget_ms`.
-    pub fn check_writer_recovery(
-        fault_healed_at_ms: u64,
-        first_commit_at_ms: Option<u64>,
-        budget_ms: u64,
-    ) -> Result<(), InvariantViolation> {
-        let Some(commit_ms) = first_commit_at_ms else {
-            return Err(InvariantViolation::new(
-                InvariantId::L1,
-                format!(
-                    "partition failed to recover a writer within {budget_ms}ms after t={fault_healed_at_ms}ms"
-                ),
-            ));
-        };
-        let elapsed = commit_ms.saturating_sub(fault_healed_at_ms);
-        if elapsed > budget_ms {
-            return Err(InvariantViolation::new(
-                InvariantId::L1,
-                format!("writer recovery took {elapsed}ms, exceeding budget {budget_ms}ms"),
-            )
-            .with_ctx("elapsed_ms", elapsed.to_string())
-            .with_ctx("budget_ms", budget_ms.to_string()));
-        }
-        Ok(())
-    }
-
-    /// Checks `L2`: after `zone_healed_at_ms`, a degraded RF-1 partition must regrow to RF 2 within `budget_ms`.
-    pub fn check_rf2_regrow(
-        zone_healed_at_ms: u64,
-        regrown_at_ms: Option<u64>,
-        budget_ms: u64,
-    ) -> Result<(), InvariantViolation> {
-        let Some(regrow_ms) = regrown_at_ms else {
-            return Err(InvariantViolation::new(
-                InvariantId::L2,
-                format!(
-                    "degraded partition failed to regrow to RF 2 within {budget_ms}ms after zone heal at t={zone_healed_at_ms}ms"
-                ),
-            ));
-        };
-        let elapsed = regrow_ms.saturating_sub(zone_healed_at_ms);
-        if elapsed > budget_ms {
-            return Err(InvariantViolation::new(
-                InvariantId::L2,
-                format!("RF-2 regrow took {elapsed}ms, exceeding budget {budget_ms}ms"),
-            )
-            .with_ctx("elapsed_ms", elapsed.to_string())
-            .with_ctx("budget_ms", budget_ms.to_string()));
         }
         Ok(())
     }

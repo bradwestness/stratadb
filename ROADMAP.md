@@ -2,19 +2,7 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now — Phase 6: Decentralized Operations, HA/DR Seams, Security, TLA+ & Packaging
-
-- **Phase 6 — Decentralized operations, HA/DR seams, security, TLA+ & packaging** ([docs/operations.md](docs/operations.md), [specs/simulation.md](specs/simulation.md#5-tiered-ci-simulation-profiles))
-  - Implement zero-seed peer discovery via liveness `advertise_addr`, decentralized placement/rebalancing, relaxed same-zone regrow, auto-splits, and optional RF 3 three-zone mode.
-  - Implement opt-in cross-region / cross-cloud dual-upload DR mirroring over the `primary` + `secondary` `ObjectStore` seam ([specs/formats.md](specs/formats.md#54-secondary-store-dual-upload-mirroring-opt-in-seam)) and in-place live tier-profile migrations (`ProfileSeal`, `object` ↔ `memory-object` ↔ `full`, `R1`).
-  - Implement operator admin RPCs (`DrainNode`, `Scrub`, `RestoreToPoint`, `RestoreCluster`, `UnsafeRecover`), object-storage-aware rolling-upgrade gate pause, and `audit/` logging.
-  - Implement cloud-neutral OIDC/JWT namespace RBAC (`access:` roles/scopes, `Strata.Cluster.Admin`), mTLS peer transport, and KMS-agnostic envelope encryption.
-  - Add tiered nightly `strata-sim` CI profiles (`storage`, `split`, `profile_switch`, `skew`, `nightly_fuzz`), TLA+ protocol specs (`spec/`), and `strata-bench` CI regression budgets.
-  - Ship static `all-clouds` binaries, distroless OCI image, Docker Compose, `systemd` unit, cloud-agnostic Helm chart, and OpenTelemetry + Prometheus dashboards.
-
----
-
-## Next — Phase 7: Multi-Language SDKs, Conformance Harness & Developer Tooling
+## Now — Phase 7: Multi-Language SDKs, Conformance Harness & Developer Tooling
 
 - **Phase 7 — Multi-language SDKs, conformance harness & developer tooling** ([specs/client-behavior.md](specs/client-behavior.md), [specs/conformance.md](specs/conformance.md))
   - Build the Rust conformance orchestrator, fault-injecting gRPC proxy, `TestControl` (`test-hooks`), and `KY`–`TP` YAML scenarios.
@@ -23,6 +11,13 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 
 ---
 
-## Later — Exploratory Query Extensions
+## Next — Exploratory Query Extensions
 
 - Explore live queries (`Watch` with `ENTERED`/`UPDATED`/`LEFT`), time-travel `as_of` / `History` reads, and aggregate pushdown.
+
+---
+
+## Later — Ecosystem & Multi-Region Extensions
+
+- Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
+- Active-passive automated DR failover orchestration and cross-region read replicas.
