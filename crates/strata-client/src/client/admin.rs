@@ -10,28 +10,27 @@ use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
 use strata_proto::v1::strata_feed_client::StrataFeedClient;
 
-use crate::error::{ClientError, IndexQueryState, WireFailure, classify_status};
+use crate::error::{ClientError, IndexQueryState};
 use crate::routing::CachedRoutingTable;
 use crate::types::KeyspaceRef;
 use crate::wire::{ks_to_proto, routing_from_proto};
 
-use super::{ConsumerRegistration, HealthStatus, StrataClient, map_final_or_internal};
+use super::retry::{RpcError, authorized_req};
+use super::{ConsumerRegistration, HealthStatus, StrataClient};
 
 impl StrataClient {
     /// Checks server node health via `StrataAdmin::Health`.
     pub async fn health(&self) -> Result<HealthStatus, ClientError> {
-        let mut admin = StrataAdminClient::new(self.channel.clone());
-        let resp = admin
-            .health(self.authorized(v1::HealthRequest {}))
-            .await
-            .map_err(|s| match classify_status(&s) {
-                WireFailure::Final(err) => err,
-                WireFailure::Retryable { message, .. } => ClientError::Internal { message },
-                WireFailure::Moved { .. } | WireFailure::NotOwner => ClientError::Internal {
-                    message: s.message().to_owned(),
-                },
-            })?
-            .into_inner();
+        let resp = self
+            .execute_with_auth_retry(|chan, token| async move {
+                let mut admin = StrataAdminClient::new(chan);
+                admin
+                    .health(authorized_req(v1::HealthRequest {}, token.as_deref())?)
+                    .await
+                    .map(tonic::Response::into_inner)
+                    .map_err(RpcError::from)
+            })
+            .await?;
         Ok(HealthStatus {
             node_id: resp.node_id,
             zone: resp.zone,
@@ -46,17 +45,25 @@ impl StrataClient {
         ks: &KeyspaceRef,
         min_version: Option<u64>,
     ) -> Result<CachedRoutingTable, ClientError> {
-        let mut admin = StrataAdminClient::new(self.channel.clone());
-        let resp = admin
-            .get_routing(self.authorized(v1::GetRoutingRequest {
-                keyspace: Some(ks_to_proto(ks)),
-                known_version: None,
-                min_version,
-                version: None,
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
+        let req_proto = v1::GetRoutingRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            known_version: None,
+            min_version,
+            version: None,
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .get_routing(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         let table = routing_from_proto(resp);
         self.routing.write().await.update(ks.clone(), table.clone());
         Ok(table)
@@ -64,13 +71,22 @@ impl StrataClient {
 
     /// Checks whether `ks` exists via `DescribeKeyspace`.
     pub async fn describe_keyspace_exists(&self, ks: &KeyspaceRef) -> Result<(), ClientError> {
-        let mut admin = StrataAdminClient::new(self.channel.clone());
-        admin
-            .describe_keyspace(self.authorized(v1::DescribeKeyspaceRequest {
-                keyspace: Some(ks_to_proto(ks)),
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?;
+        let req_proto = v1::DescribeKeyspaceRequest {
+            keyspace: Some(ks_to_proto(ks)),
+        };
+        let _ = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .describe_keyspace(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         Ok(())
     }
 
@@ -82,14 +98,22 @@ impl StrataClient {
         index_name: &str,
         allow_partial: bool,
     ) -> Result<(), ClientError> {
-        let mut admin = StrataAdminClient::new(self.channel.clone());
-        let desc = admin
-            .describe_keyspace(self.authorized(v1::DescribeKeyspaceRequest {
-                keyspace: Some(ks_to_proto(ks)),
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
+        let req_proto = v1::DescribeKeyspaceRequest {
+            keyspace: Some(ks_to_proto(ks)),
+        };
+        let desc = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .describe_keyspace(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         let Some(spec) = desc.spec else {
             return Err(ClientError::IndexNotQueryable {
                 index: index_name.to_owned(),
@@ -127,16 +151,24 @@ impl StrataClient {
         consumer_group: &str,
         principal: &str,
     ) -> Result<ConsumerRegistration, ClientError> {
-        let mut admin = StrataAdminClient::new(self.channel.clone());
-        let resp = admin
-            .ensure_consumer(self.authorized(v1::EnsureConsumerRequest {
-                keyspace: Some(ks_to_proto(ks)),
-                consumer_group: consumer_group.to_owned(),
-                principal: principal.to_owned(),
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
+        let req_proto = v1::EnsureConsumerRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            consumer_group: consumer_group.to_owned(),
+            principal: principal.to_owned(),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .ensure_consumer(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         Ok(ConsumerRegistration {
             consumer_group: resp.consumer_group,
             lease_keyspace: resp.lease_keyspace,
@@ -152,15 +184,22 @@ impl StrataClient {
         ks: &KeyspaceRef,
         consumer_group: &str,
     ) -> Result<Vec<(String, u64, u64)>, ClientError> {
-        let mut feed = StrataFeedClient::new(self.channel.clone());
-        let resp = feed
-            .get_checkpoints(self.authorized(v1::GetCheckpointsRequest {
-                keyspace: Some(ks_to_proto(ks)),
-                consumer_group: consumer_group.to_owned(),
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
+        let req_proto = v1::GetCheckpointsRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            consumer_group: consumer_group.to_owned(),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut feed = StrataFeedClient::new(chan);
+                    feed.get_checkpoints(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         Ok(resp
             .cursors
             .into_iter()

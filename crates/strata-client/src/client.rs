@@ -4,21 +4,21 @@
 
 mod admin;
 mod query;
+mod retry;
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use bytes::Bytes;
 use strata_keys::KeyElement;
 use strata_proto::v1;
 use strata_proto::v1::strata_data_client::StrataDataClient;
 use tokio::sync::RwLock;
-use tonic::Request;
-use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 
-use crate::error::{ClientError, WireFailure, classify_status};
-use crate::routing::{ClientConfig, MAX_IMMEDIATE_REDIRECTS, RoutingCache, compute_backoff};
+use crate::auth::TokenCache;
+use crate::error::ClientError;
+use crate::routing::{ClientConfig, RoutingCache};
+use crate::typed::TypedKeyspace;
 use crate::types::{
     BatchMutation, BatchOutcome, DeleteOptions, DeleteOutcome, DocVersion, Document, KeyspaceRef,
     MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome, PutOptions, PutOutcome, ReadMode,
@@ -28,6 +28,8 @@ use crate::wire::{
     batch_op_to_proto, consistency_to_proto, doc_from_proto, durability_to_proto, ks_to_proto,
     patch_op_to_proto, tuple_to_proto, version_from_proto, version_to_proto,
 };
+
+use self::retry::{RpcError, authorized_req};
 
 /// Result of a `Health` check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub struct StrataClient {
     pub(super) config: Arc<ClientConfig>,
     pub(super) channel: Channel,
     pub(super) routing: Arc<RwLock<RoutingCache>>,
+    pub(super) tokens: Arc<TokenCache>,
 }
 
 impl StrataClient {
@@ -80,10 +83,16 @@ impl StrataClient {
             .map_err(|e| ClientError::Internal {
                 message: format!("connect failed: {e}"),
             })?;
+        let tokens = Arc::new(TokenCache::new(
+            config.bearer_token.clone(),
+            config.token_provider.clone(),
+            config.token_refresh_ahead,
+        ));
         let client = Self {
             config: Arc::new(config),
             channel,
             routing: Arc::new(RwLock::new(RoutingCache::default())),
+            tokens,
         };
         if client.config.validate_on_start {
             for raw_ks in &client.config.pre_registered_keyspaces {
@@ -92,6 +101,12 @@ impl StrataClient {
             }
         }
         Ok(client)
+    }
+
+    /// Returns a strongly-typed [`TypedKeyspace<T>`] handle for `name` (`"keyspace"` or `"namespace/keyspace"`).
+    #[must_use]
+    pub fn keyspace<T>(&self, name: &str) -> TypedKeyspace<T> {
+        TypedKeyspace::new(self.clone(), self.resolve_keyspace(name))
     }
 
     /// Resolves a bare or qualified `"namespace/keyspace"` name using `default_namespace`.
@@ -123,9 +138,10 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    data.get(authorized_req(req, token.as_deref()))
+                    data.get(authorized_req(req, token.as_deref())?)
                         .await
                         .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
                 }
             })
             .await?;
@@ -159,9 +175,10 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    data.put(authorized_req(req, token.as_deref()))
+                    data.put(authorized_req(req, token.as_deref())?)
                         .await
                         .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
                 }
             })
             .await?;
@@ -199,9 +216,10 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    data.patch(authorized_req(req, token.as_deref()))
+                    data.patch(authorized_req(req, token.as_deref())?)
                         .await
                         .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
                 }
             })
             .await?;
@@ -233,9 +251,10 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    data.delete(authorized_req(req, token.as_deref()))
+                    data.delete(authorized_req(req, token.as_deref())?)
                         .await
                         .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
                 }
             })
             .await?;
@@ -277,9 +296,10 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    data.batch(authorized_req(req, token.as_deref()))
+                    data.batch(authorized_req(req, token.as_deref())?)
                         .await
                         .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
                 }
             })
             .await?;
@@ -290,125 +310,6 @@ impl StrataClient {
             attempts,
         })
     }
-
-    pub(super) fn authorized<T>(&self, msg: T) -> Request<T> {
-        authorized_req(msg, self.config.bearer_token.as_deref())
-    }
-
-    pub(super) async fn execute_with_retry<T, F, Fut>(
-        &self,
-        ks: &KeyspaceRef,
-        is_write: bool,
-        mut op: F,
-    ) -> Result<(T, u32), ClientError>
-    where
-        F: FnMut(Channel, Option<String>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, tonic::Status>>,
-    {
-        let start = Instant::now();
-        let deadline = if is_write {
-            self.config
-                .operation_timeout
-                .min(self.config.write_retry_window)
-        } else {
-            self.config.operation_timeout
-        };
-        let mut attempts = 0_u32;
-        let mut immediate_redirects = 0_u32;
-        let mut transmitted = false;
-        let mut last_error = String::new();
-
-        while attempts < self.config.max_attempts && start.elapsed() < deadline {
-            attempts += 1;
-            transmitted = true;
-            match op(self.channel.clone(), self.config.bearer_token.clone()).await {
-                Ok(val) => {
-                    self.routing
-                        .write()
-                        .await
-                        .record_node_success(&self.config.endpoint);
-                    return Ok((val, attempts));
-                }
-                Err(status) => {
-                    if let Some(err) = self
-                        .handle_retry_failure(
-                            ks,
-                            &status,
-                            attempts,
-                            &mut immediate_redirects,
-                            &mut last_error,
-                        )
-                        .await
-                    {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        Err(ClientError::Timeout {
-            outcome_unknown: is_write && transmitted,
-            last_error,
-        })
-    }
-
-    async fn handle_retry_failure(
-        &self,
-        ks: &KeyspaceRef,
-        status: &tonic::Status,
-        attempts: u32,
-        immediate_redirects: &mut u32,
-        last_error: &mut String,
-    ) -> Option<ClientError> {
-        match classify_status(status) {
-            WireFailure::Final(err) => Some(err),
-            WireFailure::Moved { routing_version } => {
-                status.message().clone_into(last_error);
-                let _ = self.refresh_routing(ks, Some(routing_version)).await;
-                self.delay_or_redirect(attempts, immediate_redirects).await;
-                None
-            }
-            WireFailure::NotOwner => {
-                status.message().clone_into(last_error);
-                let _ = self.refresh_routing(ks, None).await;
-                self.delay_or_redirect(attempts, immediate_redirects).await;
-                None
-            }
-            WireFailure::Retryable {
-                retry_after_ms,
-                message,
-            } => {
-                *last_error = message;
-                let should_refresh = self
-                    .routing
-                    .write()
-                    .await
-                    .record_node_failure(&self.config.endpoint);
-                if should_refresh {
-                    let _ = self.refresh_routing(ks, None).await;
-                }
-                tokio::time::sleep(compute_backoff(attempts, retry_after_ms)).await;
-                None
-            }
-        }
-    }
-
-    async fn delay_or_redirect(&self, attempts: u32, immediate_redirects: &mut u32) {
-        if *immediate_redirects < MAX_IMMEDIATE_REDIRECTS {
-            *immediate_redirects += 1;
-        } else {
-            tokio::time::sleep(compute_backoff(attempts, None)).await;
-        }
-    }
-}
-
-pub(super) fn authorized_req<T>(msg: T, token: Option<&str>) -> Request<T> {
-    let mut req = Request::new(msg);
-    if let Some(tok) = token
-        && let Ok(val) = MetadataValue::try_from(format!("Bearer {tok}"))
-    {
-        req.metadata_mut().insert("authorization", val);
-    }
-    req
 }
 
 fn validate_doc_size(len: usize) -> Result<(), ClientError> {
@@ -421,14 +322,4 @@ fn validate_doc_size(len: usize) -> Result<(), ClientError> {
         });
     }
     Ok(())
-}
-
-pub(super) fn map_final_or_internal(status: &tonic::Status) -> ClientError {
-    match classify_status(status) {
-        WireFailure::Final(err) => err,
-        WireFailure::Retryable { message, .. } => ClientError::Internal { message },
-        WireFailure::Moved { .. } | WireFailure::NotOwner => ClientError::Internal {
-            message: status.message().to_owned(),
-        },
-    }
 }

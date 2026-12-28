@@ -2,15 +2,18 @@
 //! client-side field encryption, and embedded in-process `object`-profile mode for StrataDB
 //! (`specs/client-behavior.md`).
 
+pub mod auth;
 pub mod client;
 pub mod crypto;
 pub mod embedded;
 pub mod error;
 pub mod processor;
 pub mod routing;
+pub mod typed;
 pub mod types;
 mod wire;
 
+pub use auth::{AccessToken, FnTokenProvider, TokenCache, TokenFuture, TokenProvider};
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
 pub use crypto::FieldEncryptor;
 pub use embedded::EmbeddedClient;
@@ -23,6 +26,7 @@ pub use routing::{
     PartitionRouteEntry, RoutingCache, compute_backoff,
 };
 pub use strata_keys::{KeyElement, KeyPattern, PatternElem};
+pub use typed::{TypedDocument, TypedKeyspace, TypedScanPage};
 pub use types::{
     BatchMutation, BatchOutcome, DeleteOptions, DeleteOutcome, DocVersion, Document,
     FieldNamingPolicy, KeyspaceRef, MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome,

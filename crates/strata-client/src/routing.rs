@@ -2,11 +2,14 @@
 //! and full-jitter retry backoff (`specs/client-behavior.md` §1–§2).
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use uuid::Uuid;
 
+use crate::auth::TokenProvider;
 use crate::types::{FieldNamingPolicy, KeyspaceRef, ReadMode};
 
 /// Maximum immediate redirects before falling back to backoff (`specs/client-behavior.md` §1).
@@ -16,7 +19,7 @@ pub const MAX_IMMEDIATE_REDIRECTS: u32 = 3;
 pub const NODE_FAILURES_BEFORE_REFRESH: u32 = 2;
 
 /// Configuration for [`crate::StrataClient`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub endpoint: String,
     pub additional_endpoints: Vec<String>,
@@ -29,7 +32,27 @@ pub struct ClientConfig {
     pub max_attempts: u32,
     pub write_retry_window: Duration,
     pub bearer_token: Option<String>,
+    pub token_provider: Option<Arc<dyn TokenProvider>>,
+    pub token_refresh_ahead: Duration,
     pub field_naming: FieldNamingPolicy,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("endpoint", &self.endpoint)
+            .field("default_namespace", &self.default_namespace)
+            .field("zone", &self.zone)
+            .field("validate_on_start", &self.validate_on_start)
+            .field("operation_timeout", &self.operation_timeout)
+            .field("attempt_timeout", &self.attempt_timeout)
+            .field("max_attempts", &self.max_attempts)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_token_provider", &self.token_provider.is_some())
+            .field("token_refresh_ahead", &self.token_refresh_ahead)
+            .field("field_naming", &self.field_naming)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientConfig {
@@ -48,6 +71,8 @@ impl ClientConfig {
             max_attempts: 50,
             write_retry_window: Duration::from_secs(240),
             bearer_token: None,
+            token_provider: None,
+            token_refresh_ahead: Duration::from_secs(60),
             field_naming: FieldNamingPolicy::CamelCase,
         }
     }

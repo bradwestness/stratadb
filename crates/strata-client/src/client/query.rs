@@ -13,7 +13,8 @@ use crate::wire::{
     tuple_to_proto,
 };
 
-use super::{ExplainPlan, StrataClient, authorized_req, map_final_or_internal};
+use super::retry::{RpcError, authorized_req, map_final_or_internal};
+use super::{ExplainPlan, StrataClient};
 
 impl StrataClient {
     /// Batch point fetch (`GetMany`) preserving input order, `None` for missing keys, and duplicates.
@@ -31,26 +32,39 @@ impl StrataClient {
         for k in keys {
             proto_keys.push(tuple_to_proto(k)?);
         }
-        let mut data = StrataDataClient::new(self.channel.clone());
-        let mut stream = data
-            .get_many(self.authorized(v1::GetManyRequest {
-                keyspace: Some(ks_to_proto(ks)),
-                keys: proto_keys,
-                filter_cel,
-                consistency: consistency_to_proto(consistency),
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
-        let mut out = vec![None; keys.len()];
-        while let Some(item) = stream.next().await {
-            let item = item.map_err(|s| map_final_or_internal(&s))?;
-            let idx = item.request_index as usize;
-            if idx < out.len() {
-                out[idx] = item.document.map(doc_from_proto).transpose()?;
+        let req_proto = v1::GetManyRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            keys: proto_keys,
+            filter_cel,
+            consistency: consistency_to_proto(consistency),
+        };
+        let expected_len = keys.len();
+        self.execute_with_auth_retry(|chan, token| {
+            let req = req_proto.clone();
+            async move {
+                let mut data = StrataDataClient::new(chan);
+                let mut stream = data
+                    .get_many(authorized_req(req, token.as_deref())?)
+                    .await?
+                    .into_inner();
+                let mut out = vec![None; expected_len];
+                let mut received_any = false;
+                while let Some(item) = stream.next().await {
+                    let item = match item {
+                        Ok(i) => i,
+                        Err(s) if !received_any => return Err(RpcError::Status(s)),
+                        Err(s) => return Err(RpcError::Client(map_final_or_internal(&s))),
+                    };
+                    received_any = true;
+                    let idx = item.request_index as usize;
+                    if idx < out.len() {
+                        out[idx] = item.document.map(doc_from_proto).transpose()?;
+                    }
+                }
+                Ok(out)
             }
-        }
-        Ok(out)
+        })
+        .await
     }
 
     /// Executes a prefix or wildcard skip-scan with optional CEL pushdown and metrics.
@@ -76,7 +90,7 @@ impl StrataClient {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
-                    let full = data.scan(authorized_req(req, token.as_deref())).await?;
+                    let full = data.scan(authorized_req(req, token.as_deref())?).await?;
                     let errs = full
                         .metadata()
                         .get("strata-filter-errors")
@@ -112,18 +126,25 @@ impl StrataClient {
         filter_cel: Option<String>,
         reverse: bool,
     ) -> Result<ExplainPlan, ClientError> {
-        let mut data = StrataDataClient::new(self.channel.clone());
-        let resp = data
-            .explain(self.authorized(v1::ExplainRequest {
-                keyspace: Some(ks_to_proto(ks)),
-                pattern: Some(pattern_to_proto(pattern)?),
-                filter_cel,
-                index_hint: None,
-                reverse,
-            }))
-            .await
-            .map_err(|s| map_final_or_internal(&s))?
-            .into_inner();
+        let req_proto = v1::ExplainRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            pattern: Some(pattern_to_proto(pattern)?),
+            filter_cel,
+            index_hint: None,
+            reverse,
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut data = StrataDataClient::new(chan);
+                    data.explain(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
         let mode = format!("{:?}", v1::ScanPlanMode::try_from(resp.mode).ok());
         Ok(ExplainPlan {
             mode,
