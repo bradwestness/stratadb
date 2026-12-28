@@ -68,6 +68,9 @@ pub const MAX_CHECKPOINT_CURSORS: usize = 1024;
 /// Maximum event batch size permitted in a single `SubscribeRequest`.
 pub const MAX_SUBSCRIBE_BATCH_SIZE: u32 = 4096;
 
+/// Maximum documents per streamed batch permitted in a `SnapshotRequest`.
+pub const MAX_SNAPSHOT_BATCH_SIZE: u32 = 1000;
+
 /// Validates a client [`v1::GetRequest`] at the gRPC boundary.
 pub fn validate_get_request(req: &v1::GetRequest) -> Result<(), ProtoError> {
     let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
@@ -290,6 +293,27 @@ pub fn validate_explain_request(req: &v1::ExplainRequest) -> Result<(), ProtoErr
     }
     if let Some(hint) = &req.index_hint {
         validate_identifier("index_hint", hint)?;
+    }
+    Ok(())
+}
+
+/// Validates a client [`v1::SnapshotRequest`] at the gRPC boundary.
+pub fn validate_snapshot_request(req: &v1::SnapshotRequest) -> Result<(), ProtoError> {
+    let _ = validate_keyspace_ref(req.keyspace.as_ref())?;
+    validate_identifier("partition_id", &req.partition_id)?;
+    if req.resume_after.len() > MAX_PAGE_TOKEN_BYTES {
+        return Err(ProtoError::PayloadTooLarge {
+            field: "resume_after",
+            size: req.resume_after.len(),
+            limit: MAX_PAGE_TOKEN_BYTES,
+        });
+    }
+    if req.batch_size > MAX_SNAPSHOT_BATCH_SIZE {
+        return Err(ProtoError::CountOutOfBounds {
+            field: "batch_size",
+            count: req.batch_size as usize,
+            limit: MAX_SNAPSHOT_BATCH_SIZE as usize,
+        });
     }
     Ok(())
 }

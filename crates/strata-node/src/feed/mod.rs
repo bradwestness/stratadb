@@ -6,7 +6,9 @@
 //! `PositionExpired` detection when history ages out, and `LineageEvent` markers strictly after
 //! all parent records `<= seal_position`.
 
+mod cursor;
 mod decode;
+mod handoff;
 mod reader;
 #[cfg(test)]
 mod tests;
@@ -20,7 +22,9 @@ use thiserror::Error;
 use crate::coord::CoordError;
 use crate::doc::{DeleteReason, DocumentVersion};
 
+pub use cursor::{CursorSet, HandoffSegment};
 pub use decode::{DecodedFeedEntry, decode_log_entry};
+pub use handoff::SnapshotHandoffBuilder;
 pub use reader::{
     FeedReadRequest, load_archived_entries_after, read_feed_batch, resolve_start_position,
 };
