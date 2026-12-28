@@ -1,8 +1,17 @@
 {
   "name": "@stratadb/client",
   "version": "0.1.0",
+  "license": "MIT",
   "nodeModulesDir": "none",
   "exports": "./src/mod.ts",
+  "publish": {
+    "include": [
+      "LICENSE",
+      "README.md",
+      "deno.json",
+      "src/**/*.ts"
+    ]
+  },
   "tasks": {
     "check": "deno check src/mod.ts runner.ts tests/sdk_test.ts",
     "lint": "deno lint src runner.ts tests",
