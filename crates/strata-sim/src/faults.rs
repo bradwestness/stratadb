@@ -34,6 +34,10 @@ pub enum SimProfile {
     Skew,
     /// Tiered storage workload: SST flushes, compaction, GC, oblog, TTL expiry, and backpressure.
     Storage,
+    /// In-place live tier-profile migrations (`object` <-> `memory-object` <-> `full`) with crash roll-forward (`R1`).
+    ProfileSwitch,
+    /// Combined nightly chaos fuzzing mixing zone cuts, crashes, skew, and object-store faults.
+    NightlyFuzz,
 }
 
 impl fmt::Display for SimProfile {
@@ -47,6 +51,8 @@ impl fmt::Display for SimProfile {
             Self::OsDown => "osdown",
             Self::Skew => "skew",
             Self::Storage => "storage",
+            Self::ProfileSwitch => "profile-switch",
+            Self::NightlyFuzz => "nightly-fuzz",
         };
         f.write_str(name)
     }
@@ -138,6 +144,8 @@ const fn profile_salt(profile: SimProfile) -> u64 {
         SimProfile::OsDown => 0x51A0_0006,
         SimProfile::Skew => 0x51A0_0007,
         SimProfile::Storage => 0x51A0_0008,
+        SimProfile::ProfileSwitch => 0x51A0_0009,
+        SimProfile::NightlyFuzz => 0x51A0_000A,
     }
 }
 

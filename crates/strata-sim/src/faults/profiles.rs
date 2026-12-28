@@ -26,6 +26,8 @@ pub(super) fn generate_events(
         SimProfile::OsDown => gen_os_down(rng, horizon_ms, out),
         SimProfile::Skew => gen_skew(rng, nodes, horizon_ms, out),
         SimProfile::Storage => gen_storage(rng, nodes, horizon_ms, out),
+        SimProfile::ProfileSwitch => gen_profile_switch(rng, nodes, horizon_ms, out),
+        SimProfile::NightlyFuzz => gen_nightly_fuzz(rng, nodes, zones, horizon_ms, out),
     }
 }
 
@@ -285,5 +287,55 @@ fn gen_skew(rng: &mut SmallRng, nodes: &[String], horizon_ms: u64, out: &mut Vec
             node_id: paused,
             duration_ms: rand_range(rng, 100, 1500),
         },
+    });
+}
+
+fn gen_profile_switch(
+    rng: &mut SmallRng,
+    nodes: &[String],
+    horizon_ms: u64,
+    out: &mut Vec<ScheduledFault>,
+) {
+    let victim = pick(rng, nodes).to_owned();
+    let t_crash = rand_range(rng, horizon_ms / 5, horizon_ms / 2);
+    out.push(ScheduledFault {
+        at_ms: 0,
+        event: FaultEvent::SetObjectStoreFaults {
+            faults: ObjectStoreFaults {
+                unavailable_prob: 0.03,
+                throttle_prob: 0.05,
+                indeterminate_prob: 0.03,
+                outage: false,
+                min_latency_ms: 2,
+                max_latency_ms: 15,
+            },
+        },
+    });
+    out.push(ScheduledFault {
+        at_ms: t_crash,
+        event: FaultEvent::CrashNode {
+            node_id: victim.clone(),
+            wipe_disk: false,
+        },
+    });
+    out.push(ScheduledFault {
+        at_ms: t_crash.saturating_add(120).min(horizon_ms),
+        event: FaultEvent::RestartNode { node_id: victim },
+    });
+}
+
+fn gen_nightly_fuzz(
+    rng: &mut SmallRng,
+    nodes: &[String],
+    zones: &[String],
+    horizon_ms: u64,
+    out: &mut Vec<ScheduledFault>,
+) {
+    gen_storage(rng, nodes, horizon_ms, out);
+    gen_zone_cut(rng, zones, horizon_ms, out);
+    gen_skew(rng, nodes, horizon_ms, out);
+    out.push(ScheduledFault {
+        at_ms: horizon_ms.saturating_mul(4) / 5,
+        event: FaultEvent::HealAll,
     });
 }
