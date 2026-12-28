@@ -4,6 +4,7 @@
 //! or cloud SDK dependencies so the entire engine runs identically inside
 //! `strata-sim`.
 
+pub mod advice;
 pub mod archive;
 pub mod backpressure;
 pub mod catalog;
