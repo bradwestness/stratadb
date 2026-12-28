@@ -62,14 +62,18 @@ flowchart LR
 | `crates/strata-cloud` | Multi-cloud PaaS object-store adapters over `object_store` behind cargo features (`s3`, `azure`, `gcs`, `s3-compatible`) — strictly isolated from engine crates |
 | `crates/strata-node` | Cloud-agnostic, deterministic database engine library generic over `E: Env` |
 | `crates/strata-sim` | Deterministic simulation harness, virtual seams, fault injector, and invariant checkers (never links `strata-host` or `strata-cloud`) |
-| `crates/strata-server` | Thin composition-root binary (`strata-node`) wiring TOML-selected adapters into `strata-node` |
-| `crates/strata-cli` | Engineering & operator CLI (`strata-cli check-substrate` certifies any configured object store against `OS1`–`OS11`) |
+| `crates/strata-server` | Thin composition-root binary (`strata-node`) wiring TOML-selected adapters, gRPC services, and the Connect/HTTP-JSON + SSE gateway & built-in Web Inspector into `strata-node` |
+| `crates/strata-client` | First-class async Rust SDK (`StrataClient`), `ChangeFeedProcessor`, `FieldEncryptor`, and embedded in-process `object`-profile mode (`EmbeddedClient`) |
+| `crates/strata-conformance` | Cross-language SDK conformance harness, fault-injecting proxy (`FaultProxy`), stdio JSON-lines runner protocol, and YAML scenario suite (`conformance/scenarios/`) |
+| `crates/strata-cli` | Engineering & operator CLI (`strata-cli check-substrate`, `strata-cli local up/status/down`, and NDJSON `strata-cli inspect`) |
+| `sdks/` | Multi-language SDKs (`typescript` via zero-Node Deno, `python`, `go`, `dotnet`, and `jvm`) sharing byte-identical `strata-keys` encoding and conformance runners |
 
 ## Quick start
 
 ```bash
-# 1. Start a zero-config local dev node (no Docker or cloud account needed)
+# 1. Start a zero-config local dev node or multi-node cluster (no Docker or cloud account needed)
 cargo run -p strata-server -- dev
+cargo run -p strata-cli -- local up --nodes 2 --dir /tmp/strata-local
 
 # 2. Certify any local directory or cloud bucket against OS1–OS11 and generate strata.toml
 cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml

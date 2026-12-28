@@ -1,0 +1,86 @@
+name: SDKs & Conformance Matrix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sdks/**'
+      - 'conformance/**'
+      - 'crates/strata-conformance/**'
+      - 'crates/strata-client/**'
+      - 'crates/strata-server/src/http_gateway/**'
+      - '.github/workflows/sdks.yml'
+  pull_request:
+    paths:
+      - 'sdks/**'
+      - 'conformance/**'
+      - 'crates/strata-conformance/**'
+      - 'crates/strata-client/**'
+      - 'crates/strata-server/src/http_gateway/**'
+      - '.github/workflows/sdks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk-conformance:
+    name: Multi-Language SDKs & Conformance Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Test TypeScript (Deno) SDK
+        working-directory: sdks/typescript
+        run: |
+          deno task fmt:check
+          deno task lint
+          deno task check
+          deno task test
+
+      - name: Test Python SDK
+        working-directory: sdks/python
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Test Go SDK
+        working-directory: sdks/go
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Test C# (.NET) SDK
+        run: |
+          dotnet build sdks/dotnet/src/StrataDb.ConformanceRunner/StrataDb.ConformanceRunner.csproj
+          dotnet run --project sdks/dotnet/tests/StrataDb.Client.Tests/StrataDb.Client.Tests.csproj
+
+      - name: Test Java / Kotlin (JVM) SDK
+        run: |
+          mkdir -p /tmp/strata-jvm-out
+          javac -d /tmp/strata-jvm-out sdks/jvm/src/main/java/io/stratadb/client/*.java sdks/jvm/src/test/java/io/stratadb/client/*.java
+          java -cp /tmp/strata-jvm-out io.stratadb.client.StrataSdkTest
+
+      - name: Run 6-language live conformance matrix
+        run: cargo test -p strata-conformance --test cross_language_matrix -- --nocapture
