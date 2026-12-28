@@ -91,7 +91,7 @@ After a shared-only owner regrows, quorum startup can reuse an earlier reclaimed
 
 An already shared-only degraded owner can restart from a verified cut before its retained activation barrier. Startup verifies the archived cut and barrier before publishing the new boot. The new boot can seal the prior stream once durable liveness confirms that the prior uploader is superseded. If the restart is interrupted after publishing a sealed claim, the next boot verifies the claim's checkpoint before completing protected recovery.
 
-A reclaimed shared A5 standby can take over using confirmed seals or seal the current stream after its uploader's retirement is confirmed. When a failed uploader has an unsealed stream and its retirement is still pending, use a standby with a complete local journal to run protected takeover.
+A reclaimed shared A5 standby can take over using confirmed seals or retire an expired shared-only uploader and seal its unsealed stream within the bounded takeover replay limits. If a racing segment lands at the observed gap before sealing completes, the standby re-checks the replay budget before sealing any later slot.
 
 The standby waits for owner expiry, checks the head after the preference delay, and installs the recovered document store before serving owner traffic. With legacy activation, shared archiving begins after the document store opens. A terminal failure of a required staged uploader stops liveness renewal so an eligible standby can recover ownership. Protected recovery checkpoints in the formatted journal require Unix directory sync.
 

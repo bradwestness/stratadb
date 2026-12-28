@@ -196,7 +196,10 @@ async fn a_late_segment_at_the_observed_gap_does_not_retire_the_uploader() {
     ));
 }
 
-async fn long_checkpoint_prefix(current_slots: u64, shared: bool) -> (Fixture, PartitionHead) {
+pub(super) async fn long_checkpoint_prefix(
+    current_slots: u64,
+    shared: bool,
+) -> (Fixture, PartitionHead) {
     let mut first = initial_head();
     let barrier_at = HISTORICAL_SLOTS_AT_LIMIT + 1;
     first.owner_history.get_mut(&1).unwrap().last_position =

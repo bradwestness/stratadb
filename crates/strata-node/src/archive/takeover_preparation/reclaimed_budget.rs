@@ -9,9 +9,9 @@ use strata_substrate::{Clock, Epoch, LogEntry, LogPoint, LogPosition, ObjectStor
 use crate::archive::checkpoint_recovery::starts_checkpoint_scan;
 use crate::archive::recovery_plan::Range;
 use crate::archive::{
-    ArchiveIncarnation, ArchiveReadError, ArchiveReader, CatalogReplay, FenceError, FenceStep,
-    FencedReplayError, ReplayDiscoveryStep, ReplayError, ReplayStep, ReplayStreamDiscovery,
-    SegmentFence, TakeoverSnapshot,
+    ArchiveReadError, ArchiveReader, CatalogReplay, FenceError, FenceStep, FencedReplayError,
+    ReplayDiscoveryStep, ReplayError, ReplayStep, ReplayStreamDiscovery, SegmentFence,
+    TakeoverSnapshot,
 };
 use crate::coord::{LivenessTracker, RetentionClass, StormGuard};
 use crate::repl::{
@@ -201,7 +201,7 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
                 // Every logical walk must agree on the physical gap and fit the
                 // budget before the current activation can authorize its seal.
                 gap = Some(ReclaimedGap {
-                    epoch: self.snapshot.head().epoch,
+                    epoch: range.epoch,
                     sequence,
                     stream_to_seal: Some(index),
                 });
@@ -223,18 +223,17 @@ impl<S: ObjectStore> ArchiveTakeoverPreparation<'_, S> {
 
     fn sealable_stream(&self) -> Option<usize> {
         let head = self.snapshot.head();
-        if !head.activated || !head.uses_shared_a5() {
+        let shared_since = head.shared_a5_since_epoch?;
+        if !(head.uses_shared_a5() || head.requires_protected_a5_recovery()) {
+            return None;
+        }
+        let final_range = self.discovery.as_ref()?.planner().ranges().first()?;
+        if final_range.through.is_some() || final_range.epoch.0 < shared_since.get() {
             return None;
         }
         self.fences
             .indices
-            .get(&(
-                ArchiveIncarnation {
-                    node_id: head.owner.clone(),
-                    node_epoch: head.owner_node_epoch,
-                },
-                head.retention_class,
-            ))
+            .get(&(final_range.incarnation.clone(), head.retention_class))
             .copied()
     }
 
