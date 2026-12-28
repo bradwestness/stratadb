@@ -4,3 +4,9 @@
 .DS_Store
 .env
 .strata-local/
+__pycache__/
+*.py[cod]
+sdks/dotnet/**/bin/
+sdks/dotnet/**/obj/
+sdks/jvm/out/
+*.class

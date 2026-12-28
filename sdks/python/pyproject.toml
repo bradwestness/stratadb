@@ -1,0 +1,10 @@
+[project]
+name = "stratadb-client"
+version = "0.1.0"
+description = "Zero-dependency Python SDK for StrataDB (Connect/HTTP-JSON + canonical key tuple codec)"
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"

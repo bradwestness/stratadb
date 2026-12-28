@@ -1,0 +1,221 @@
+/** Thin Deno stdio JSON-lines conformance runner (`specs/conformance.md` §1.3). */
+
+import {
+  bytesToHex,
+  encodeKeyTuple,
+  type FieldNamingPolicy,
+  hexToBytes,
+  type KeyElement,
+  parseKeyPattern,
+  StrataClient,
+  StrataError,
+  translateFieldName,
+} from "./src/mod.ts";
+
+interface RunnerReq {
+  op: string;
+  args?: Record<string, unknown>;
+}
+
+let client: StrataClient | null = null;
+
+function okResp(value: unknown, attempts = 1): string {
+  return JSON.stringify({ ok: true, value, error: null, attempts });
+}
+
+function errResp(err: unknown): string {
+  if (err instanceof StrataError) {
+    return JSON.stringify({
+      ok: false,
+      value: null,
+      error: {
+        kind: err.kind,
+        reason: err.reason,
+        message: err.message,
+        outcome_unknown: err.outcomeUnknown,
+      },
+      attempts: err.attempts,
+    });
+  }
+  return JSON.stringify({
+    ok: false,
+    value: null,
+    error: {
+      kind: "Internal",
+      reason: "INTERNAL",
+      message: err instanceof Error ? err.message : String(err),
+      outcome_unknown: false,
+    },
+    attempts: 1,
+  });
+}
+
+function parseTypedElements(raw: unknown): KeyElement[] {
+  if (!Array.isArray(raw)) {
+    throw new StrataError("InvalidArgument", "missing elements array");
+  }
+  return raw.map((item): KeyElement => {
+    const obj = item as Record<string, unknown>;
+    const ty = String(obj.type ?? "");
+    switch (ty) {
+      case "null":
+        return { type: "null" };
+      case "bool":
+        return { type: "bool", value: Boolean(obj.value) };
+      case "string":
+        return { type: "string", value: String(obj.value) };
+      case "bytes":
+        return { type: "bytes", value: hexToBytes(String(obj.value)) };
+      case "int64":
+        return { type: "int64", value: BigInt(String(obj.value)) };
+      case "timestamp":
+        return { type: "timestamp", value: BigInt(String(obj.value)) };
+      case "uint64":
+        return { type: "uint64", value: BigInt(String(obj.value)) };
+      case "float64":
+        return {
+          type: "float64",
+          value: obj.value === "NaN" ? Number.NaN : Number(obj.value),
+        };
+      case "uuid":
+        return { type: "uuid", value: String(obj.value) };
+      default:
+        throw new StrataError(
+          "InvalidArgument",
+          `unknown element type '${ty}'`,
+        );
+    }
+  });
+}
+
+function requireClient(): StrataClient {
+  if (!client) {
+    throw new StrataError("InvalidArgument", "runner not configured");
+  }
+  return client;
+}
+
+async function handle(req: RunnerReq): Promise<string> {
+  const args = req.args ?? {};
+  try {
+    switch (req.op) {
+      case "configure":
+        client = new StrataClient({
+          baseUrl: String(args.base_url ?? ""),
+          namespace: typeof args.namespace === "string"
+            ? args.namespace
+            : "default",
+          keyspace: typeof args.keyspace === "string"
+            ? args.keyspace
+            : "default",
+          maxRetries: typeof args.max_retries === "number"
+            ? args.max_retries
+            : 3,
+        });
+        return okResp({ configured: true });
+      case "encode_key": {
+        const bytes = encodeKeyTuple(parseTypedElements(args.elements));
+        return okResp({ hex: bytesToHex(bytes) });
+      }
+      case "field_name": {
+        const policy = String(args.policy ?? "exact") as FieldNamingPolicy;
+        return okResp({
+          translated: translateFieldName(String(args.name ?? ""), policy),
+        });
+      }
+      case "parse_pattern": {
+        const parsed = parseKeyPattern(String(args.pattern ?? ""));
+        return okResp({
+          elements: parsed.map((
+            p,
+          ) => (p.kind === "any" ? "*" : p.element.type)),
+        });
+      }
+      case "health": {
+        const res = await requireClient().health();
+        return okResp(res.value, res.attempts);
+      }
+      case "get_routing": {
+        const res = await requireClient().getRouting();
+        return okResp(res.value, res.attempts);
+      }
+      case "put": {
+        const res = await requireClient().put(
+          args as Parameters<StrataClient["put"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "get": {
+        const res = await requireClient().get(
+          args as Parameters<StrataClient["get"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "get_many": {
+        const res = await requireClient().getMany(
+          args as Parameters<StrataClient["getMany"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "patch": {
+        const res = await requireClient().patch(
+          args as Parameters<StrataClient["patch"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "delete": {
+        const res = await requireClient().delete(
+          args as Parameters<StrataClient["delete"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "scan": {
+        const res = await requireClient().scan(
+          args as Parameters<StrataClient["scan"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "explain": {
+        const res = await requireClient().explain(
+          args as Parameters<StrataClient["explain"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "close":
+        return okResp({ closed: true });
+      default:
+        throw new StrataError("InvalidArgument", `unsupported op '${req.op}'`);
+    }
+  } catch (err) {
+    return errResp(err);
+  }
+}
+
+async function main(): Promise<void> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  const chunk = new Uint8Array(16384);
+
+  while (true) {
+    const n = await Deno.stdin.read(chunk);
+    if (n === null) break;
+    buffer += decoder.decode(chunk.subarray(0, n), { stream: true });
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line.length > 0) {
+        const req = JSON.parse(line) as RunnerReq;
+        const out = await handle(req);
+        await Deno.stdout.write(encoder.encode(`${out}\n`));
+        if (req.op === "close") return;
+      }
+      nl = buffer.indexOf("\n");
+    }
+  }
+}
+
+if (import.meta.main) {
+  await main();
+}
