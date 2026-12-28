@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Keyspace catalog in `strata-node::catalog`: create-only monotonic `KeyspaceId` claims, authoritative keyspace schema records (`CreateKeyspace`, `DescribeKeyspace`, `ListKeyspaces`), immutable versioned routing tables with crash-safe forward `v+1` probing (`GetRouting` supporting `known_version`, `min_version`, and historical `version`), structured `MOVED` / `NOT_OWNER` redirects in `strata-server`, and per-transaction-group byte caps (`max_group_bytes`) across memtables, SST bases, and TTL expiry.
+
 ### Changed
 - Refined the project site (`site/`) from heavy skeuomorphic mountaineering props to an architectural alpine-strata enterprise design anchored to the StrataDB mark, reducing every site source file below the 500-line quality ceiling and removing the `site/` baseline exceptions.
 

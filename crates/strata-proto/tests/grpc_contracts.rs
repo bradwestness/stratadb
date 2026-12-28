@@ -565,7 +565,6 @@ fn client_feed_and_schema_validators() {
         ],
         group_depth: 1,
         feed_images: v1::FeedImageMode::NewAndOld as i32,
-        default_ttl_seconds: None,
         indexes: vec![v1::IndexSpec {
             name: "by_sku".to_owned(),
             scope: v1::IndexScope::Global as i32,
@@ -576,6 +575,7 @@ fn client_feed_and_schema_validators() {
             }],
             state: v1::IndexState::Active as i32,
         }],
+        ..v1::KeyspaceSpec::default()
     };
     validate_keyspace_spec(&spec).expect("valid keyspace spec");
     validate_apply_schema_request(&v1::ApplySchemaRequest {

@@ -1,18 +1,25 @@
-//! Live `strata.v1.StrataAdmin` gRPC service (`Health`, `GetRouting`, and fail-closed
-//! control-plane placeholders for upcoming schema/index phases).
+//! Live `strata.v1.StrataAdmin` gRPC service (`Health`, `GetRouting`, keyspace catalog
+//! operations, and fail-closed placeholders for upcoming schema/index phases).
 
 use std::sync::Weak;
 
-use bytes::Bytes;
 use strata_node::coord::{PartitionHead, load_head};
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_server::StrataAdmin;
+use strata_proto::validate::validate_keyspace_ref;
 use strata_substrate::{Env, ObjectStore, VersionToken};
 use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
-use super::convert::ensure_hosted_keyspace;
-use super::{ServerContext, map_coord_error, upgrade_active_ctx, wait_for_shutdown};
+use super::{
+    ServerContext, map_coord_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown,
+};
+
+pub(crate) mod catalog_ops;
+use catalog_ops::{
+    create_keyspace_op, describe_keyspace_op, get_routing_from_catalog, list_keyspaces_op,
+    single_head_route,
+};
 
 /// `strata.v1.StrataAdmin` tonic service adapter.
 pub struct StrataAdminService {
@@ -25,16 +32,6 @@ impl StrataAdminService {
     pub const fn new(ctx: Weak<ServerContext>) -> Self {
         Self { ctx }
     }
-}
-
-fn resolve_node_addr(ctx: &ServerContext, node_id: &str) -> String {
-    if node_id == ctx.node_id {
-        return ctx.advertise_addr.clone();
-    }
-    ctx.env
-        .transport()
-        .peer_addr(node_id)
-        .unwrap_or_else(|| node_id.to_owned())
 }
 
 async fn load_head_or_shutdown<S: ObjectStore>(
@@ -71,11 +68,19 @@ impl StrataAdmin for StrataAdminService {
             return Err(Status::unavailable("server shutting down"));
         }
         let req = request.into_inner();
-        ensure_hosted_keyspace(
-            req.keyspace.as_ref(),
-            &tracked.ctx.namespace,
-            &tracked.ctx.keyspace,
-        )?;
+        let (namespace, keyspace) =
+            validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+        if let Some(resp) =
+            get_routing_from_catalog(&tracked.ctx, namespace, keyspace, &req, &mut shutdown_rx)
+                .await?
+        {
+            return Ok(Response::new(resp));
+        }
+        if namespace != tracked.ctx.namespace || keyspace != tracked.ctx.keyspace {
+            return Err(Status::not_found(format!(
+                "keyspace {namespace}/{keyspace} not found"
+            )));
+        }
         let (head, _token) = load_head_or_shutdown(
             tracked.ctx.env.primary_store(),
             &tracked.ctx.partition_id,
@@ -83,30 +88,16 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let routing_version = head.revision;
-        if req.known_version == Some(routing_version) {
+        if req.known_version == Some(routing_version)
+            && req.min_version.is_none_or(|min_v| routing_version >= min_v)
+        {
             return Ok(Response::new(v1::GetRoutingResponse {
                 routing_version,
                 unchanged: true,
                 partitions: Vec::new(),
             }));
         }
-        let owner_addr = resolve_node_addr(&tracked.ctx, &head.owner);
-        let replica_addrs = head
-            .replicas
-            .iter()
-            .map(|id| resolve_node_addr(&tracked.ctx, id))
-            .collect();
-        let route = v1::PartitionRoute {
-            partition_id: head.partition_id,
-            start_key: Bytes::new(),
-            end_key: Bytes::new(),
-            epoch: head.epoch.0,
-            owner_node_id: head.owner,
-            owner_addr,
-            replica_addrs,
-            sealed: false,
-            child_partition_ids: Vec::new(),
-        };
+        let route = single_head_route(&tracked.ctx, &head);
         Ok(Response::new(v1::GetRoutingResponse {
             routing_version,
             unchanged: false,
@@ -116,29 +107,33 @@ impl StrataAdmin for StrataAdminService {
 
     async fn create_keyspace(
         &self,
-        _request: Request<v1::CreateKeyspaceRequest>,
+        request: Request<v1::CreateKeyspaceRequest>,
     ) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
-        Err(Status::unimplemented(
-            "CreateKeyspace is not yet implemented",
-        ))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = create_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn describe_keyspace(
         &self,
-        _request: Request<v1::DescribeKeyspaceRequest>,
+        request: Request<v1::DescribeKeyspaceRequest>,
     ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
-        Err(Status::unimplemented(
-            "DescribeKeyspace is not yet implemented",
-        ))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp =
+            describe_keyspace_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn list_keyspaces(
         &self,
-        _request: Request<v1::ListKeyspacesRequest>,
+        request: Request<v1::ListKeyspacesRequest>,
     ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
-        Err(Status::unimplemented(
-            "ListKeyspaces is not yet implemented",
-        ))
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = list_keyspaces_op(&tracked.ctx, request.into_inner(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn apply_schema(
@@ -176,6 +171,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    use bytes::Bytes;
 
     use strata_host::{TonicPeerTransport, TonicTransportConfig};
     use strata_substrate::memory::MemoryObjectStore;

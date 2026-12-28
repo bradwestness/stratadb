@@ -27,8 +27,10 @@ use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, w
 mod mutation;
 mod oblog;
 mod reads;
+mod routing_guard;
 use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
+use routing_guard::{build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range};
 
 /// `strata.v1.StrataData` tonic service adapter.
 pub struct StrataDataService {
@@ -46,12 +48,10 @@ impl StrataDataService {
 async fn require_owner_store(
     ctx: &ServerContext,
 ) -> Result<Arc<Mutex<PartitionDocumentStore>>, Status> {
-    ctx.owner_store().await.ok_or_else(|| {
-        Status::failed_precondition(format!(
-            "node {:?} is not the active owner for partition {:?}",
-            ctx.node_id, ctx.partition_id
-        ))
-    })
+    if let Some(store) = ctx.owner_store().await {
+        return Ok(store);
+    }
+    Err(build_not_owner_status(ctx).await)
 }
 
 async fn lock_owner_store_or_shutdown(
@@ -136,6 +136,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.keyspace,
         )?;
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
+        check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
             let resp =
                 oblog::oblog_get(&tracked.ctx, &stateless, encoded_key, req.consistency).await?;
@@ -180,6 +181,7 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
+        check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
             let resp =
                 oblog::oblog_put(&tracked.ctx, &stateless, domain_req, return_previous).await?;
@@ -219,6 +221,7 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
+        check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
         let (result, mutation, mut archive) =
             mutate_with_reads(
                 &tracked.ctx,
@@ -254,6 +257,7 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
+        check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
             let resp = oblog::oblog_delete(&tracked.ctx, &stateless, domain_req).await?;
             return Ok(Response::new(resp));
@@ -293,6 +297,12 @@ impl StrataData for StrataDataService {
         )?;
         let durability = req.durability();
         let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
+        let batch_keys: Vec<&[u8]> = domain_req
+            .ops
+            .iter()
+            .map(strata_node::doc::BatchMutation::key)
+            .collect();
+        check_owner_keys_in_range(&tracked.ctx, &batch_keys).await?;
         let (result, mutation, mut archive) =
             mutate_with_reads(
                 &tracked.ctx,

@@ -53,7 +53,6 @@ fn valid_spec(name: &str) -> v1::KeyspaceSpec {
         }],
         group_depth: 1,
         feed_images: v1::FeedImageMode::NewAndOld as i32,
-        default_ttl_seconds: None,
         indexes: vec![v1::IndexSpec {
             name: "by_id".to_owned(),
             scope: v1::IndexScope::Global as i32,
@@ -64,6 +63,7 @@ fn valid_spec(name: &str) -> v1::KeyspaceSpec {
             }],
             state: v1::IndexState::Active as i32,
         }],
+        ..v1::KeyspaceSpec::default()
     }
 }
 

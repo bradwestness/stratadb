@@ -11,6 +11,7 @@ mod delete_range;
 pub mod error;
 mod expiry_sweeper;
 mod fold;
+mod group_cap;
 mod idempotency;
 mod json_lexer;
 mod json_pointer;

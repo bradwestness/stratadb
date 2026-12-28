@@ -60,6 +60,12 @@ pub enum DocError {
         expected_group: Bytes,
         actual_group: Bytes,
     },
+    #[error("transaction group size ({actual} bytes) exceeds max_group_bytes limit {limit}")]
+    GroupSizeLimitExceeded {
+        group_prefix: Bytes,
+        limit: u64,
+        actual: u64,
+    },
     #[error("idempotency key {key:?} was already committed with a different mutation")]
     IdempotencyConflict { key: String },
     #[error("committed journal idempotency lookup could not complete")]
