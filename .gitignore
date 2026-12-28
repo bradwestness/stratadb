@@ -11,4 +11,5 @@ sdks/python/dist/
 sdks/dotnet/**/bin/
 sdks/dotnet/**/obj/
 sdks/jvm/out/
+sdks/jvm/target/
 *.class

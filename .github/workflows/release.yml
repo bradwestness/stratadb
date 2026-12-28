@@ -307,10 +307,123 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
+  publish-jvm:
+    name: Publish JVM SDK to GitHub Packages (Maven)
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          server-id: github
+          server-username: ${{ github.actor }}
+          server-password: GITHUB_TOKEN
+
+      - name: Verify release version matches pom.xml
+        id: meta
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(sed -n 's|^  <version>\([^<]*\)</version>.*|\1|p' sdks/jvm/pom.xml | head -n1)"
+          echo "JVM Maven version: ${pkg_version}"
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            tag_version="${REF_NAME#v}"
+            if [[ "$tag_version" != "$pkg_version" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match sdks/jvm/pom.xml version ${pkg_version}"
+              exit 1
+            fi
+          fi
+          echo "version=${pkg_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Run JVM SDK unit tests and package JAR
+        run: |
+          mkdir -p /tmp/strata-jvm-test
+          javac -d /tmp/strata-jvm-test sdks/jvm/src/main/java/io/stratadb/client/*.java sdks/jvm/src/test/java/io/stratadb/client/*.java
+          java -cp /tmp/strata-jvm-test io.stratadb.client.StrataSdkTest
+          mvn -B -f sdks/jvm/pom.xml package
+
+      - name: Deploy cc.westness:stratadb-client to GitHub Packages
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          status="$(curl -s -o /dev/null -w "%{http_code}" -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+            "https://maven.pkg.github.com/bradwestness/stratadb/cc/westness/stratadb-client/${VERSION}/stratadb-client-${VERSION}.pom")"
+          if [[ "$status" == "200" ]]; then
+            echo "==> Skipping cc.westness:stratadb-client:${VERSION} (already published)"
+            exit 0
+          fi
+          mvn -B -f sdks/jvm/pom.xml deploy
+
+  publish-go:
+    name: Tag & Warm Go Module Proxy (sdks/go)
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify Go SDK tests
+        working-directory: sdks/go
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Tag sdks/go/vX.Y.Z and warm proxy.golang.org
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            version="${REF_NAME#v}"
+          else
+            version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          fi
+          go_tag="sdks/go/v${version}"
+          if git rev-parse -q --verify "refs/tags/${go_tag}" >/dev/null; then
+            echo "==> Tag ${go_tag} already exists"
+          else
+            git config user.name "stratadb-release-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${go_tag}" -m "Go SDK v${version}"
+            git push origin "${go_tag}"
+          fi
+          echo "==> Warming proxy.golang.org for ${go_tag}"
+          curl -fsSL "https://proxy.golang.org/github.com/bradwestness/stratadb/sdks/go/@v/v${version}.info" || true
+
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget]
+    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write
