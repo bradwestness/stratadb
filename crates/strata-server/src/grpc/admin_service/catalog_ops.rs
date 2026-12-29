@@ -301,11 +301,27 @@ pub(super) async fn create_keyspace_op(
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
+    sync_local_schema_limits(ctx, namespace, keyspace, &created.schema).await;
     Ok(v1::CreateKeyspaceResponse {
         spec: Some(schema_to_proto(&created.schema)),
         routing_version: created.routing.version.get(),
         created: created.created,
     })
+}
+
+async fn sync_local_schema_limits(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    schema: &strata_node::catalog::KeyspaceSchema,
+) {
+    if namespace == ctx.namespace
+        && keyspace == ctx.keyspace
+        && let Some(store_handle) = ctx.owner_store().await
+    {
+        let mut guard = store_handle.lock().await;
+        guard.update_schema_limits(schema.default_ttl_s, schema.max_group_bytes);
+    }
 }
 
 pub(super) async fn describe_keyspace_op(

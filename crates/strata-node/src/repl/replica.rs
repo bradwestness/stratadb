@@ -220,12 +220,28 @@ impl ReplicaState {
             });
         }
         let prev_pos = LogPosition(next_pos.0.saturating_sub(1));
-        let prev = guard.point_at(prev_pos).ok_or_else(|| {
-            ReplError::InvalidRequest(format!(
-                "missing local log point at prev pos {}",
-                prev_pos.0
-            ))
-        })?;
+        let replay_base = guard.replay_point();
+        let earliest_entry = guard.entries.keys().next().copied();
+        let prev = match guard.point_at(prev_pos) {
+            Some(prev) => prev,
+            None if prev_pos < replay_base.position
+                || earliest_entry.is_some_and(|first| prev_pos < first) =>
+            {
+                return Err(ReplError::QuorumFailed {
+                    position: target_pos,
+                    reason: format!(
+                        "peer prev pos {} precedes retained local log (replay_base={})",
+                        prev_pos.0, replay_base.position.0
+                    ),
+                });
+            }
+            None => {
+                return Err(ReplError::InvalidRequest(format!(
+                    "missing local log point at prev pos {}",
+                    prev_pos.0
+                )));
+            }
+        };
         let target_point = guard
             .point_at(target_pos)
             .unwrap_or_else(|| guard.last_point());

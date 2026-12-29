@@ -142,6 +142,7 @@ impl RunningNode {
         )
         .await?;
         replica_reads::configure(&mut ctx, partition_head.as_ref().map(|(head, _)| head))?;
+        Box::pin(crate::grpc::data_service::routing_guard::refresh_keyspace_drop_cache(&ctx)).await;
         let _ = renewer
             .renew(ctx.env.as_ref())
             .await

@@ -1,8 +1,7 @@
-//! `StrataData::Snapshot` server-streaming handler for consistent single-partition cuts.
+//! `StrataData::Snapshot` server-streaming handler pinned to one consistent `snapshot_position`.
 
 use std::pin::Pin;
 
-use strata_node::doc::SnapshotRequest;
 use strata_proto::v1;
 use strata_proto::validate::validate_snapshot_request;
 use tokio::sync::mpsc;
@@ -62,6 +61,34 @@ async fn stream_snapshot_pages(
     tx: mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+    // Pin a single linearizable point-in-time cut once at stream open so every streamed page
+    // observes the exact same `snapshot_position` without holding the owner lock across pages.
+    let cut = {
+        let mut guard = match lock_owner_store_or_shutdown(&tracked.ctx).await {
+            Ok(g) => g,
+            Err(status) => {
+                let _ = tx.send(Err(status)).await;
+                return;
+            }
+        };
+        let cut_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = tx.send(Err(Status::unavailable("server shutting down"))).await;
+                return;
+            }
+            res = guard.capture_snapshot_cut(tracked.ctx.env.as_ref()) => res,
+        };
+        drop(guard);
+        match cut_res {
+            Ok(cut) => cut,
+            Err(err) => {
+                let _ = tx.send(Err(map_doc_error(&err))).await;
+                return;
+            }
+        }
+    };
+
     loop {
         if *shutdown_rx.borrow() || tx.is_closed() {
             return;
@@ -72,27 +99,14 @@ async fn stream_snapshot_pages(
                 .await;
             return;
         }
-        let mut guard = match lock_owner_store_or_shutdown(&tracked.ctx).await {
-            Ok(g) => g,
-            Err(status) => {
-                let _ = tx.send(Err(status)).await;
-                return;
-            }
-        };
-        let snap_req = SnapshotRequest {
-            resume_after: resume_after.clone(),
-            batch_size,
-        };
         let page_res = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_rx) => {
                 let _ = tx.send(Err(Status::unavailable("server shutting down"))).await;
                 return;
             }
-            res = guard.snapshot_page(tracked.ctx.env.as_ref(), &snap_req) => res,
+            res = cut.next_page(tracked.ctx.env.as_ref(), resume_after.clone(), batch_size) => res,
         };
-        drop(guard);
-
         let page = match page_res {
             Ok(p) => p,
             Err(err) => {

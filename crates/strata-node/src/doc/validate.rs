@@ -57,6 +57,24 @@ fn evaluate_patch_with_limit(
 ) -> Result<CommittedMutation, DocError> {
     let existing = current.ok_or(DocError::NotFound)?;
     check_if_version(req.if_version, Some(existing))?;
+    if let Some(expr) = req.precondition_cel.as_deref() {
+        let prog = crate::cel::CelProgram::compile(expr)
+            .map_err(|e| DocError::InvalidRequest(format!("invalid precondition_cel: {e}")))?;
+        let tuple = strata_keys::decode_tuple(&req.key)?;
+        match prog.eval_bool(&existing.json, &tuple) {
+            crate::cel::CelMatch::Matched => {}
+            crate::cel::CelMatch::NotMatched => {
+                return Err(DocError::ConditionFailed(format!(
+                    "precondition_cel evaluated to false: {expr}"
+                )));
+            }
+            crate::cel::CelMatch::RuntimeError => {
+                return Err(DocError::ConditionFailed(format!(
+                    "precondition_cel runtime evaluation error: {expr}"
+                )));
+            }
+        }
+    }
     if let Some(running) = running_encoded_len {
         // 1 tag + (2 + key) + (4 + >=1 new_json) + 13 expiry + (4 + prev_json + 37)
         let min_patch_len = 62_usize
@@ -352,6 +370,10 @@ pub(crate) fn validate_patch_request(req: &PatchRequest) -> Result<(), DocError>
         ));
     }
     validate_idempotency_key(req.idempotency_key.as_deref())?;
+    if let Some(expr) = req.precondition_cel.as_deref() {
+        let _ = crate::cel::CelProgram::compile(expr)
+            .map_err(|e| DocError::InvalidRequest(format!("invalid precondition_cel: {e}")))?;
+    }
     for op in &req.ops {
         validate_patch_op(op)?;
     }

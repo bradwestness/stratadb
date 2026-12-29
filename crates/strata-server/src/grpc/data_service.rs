@@ -29,7 +29,7 @@ mod get_many;
 mod mutation;
 mod oblog;
 mod reads;
-pub(super) mod routing_guard;
+pub(crate) mod routing_guard;
 mod scan;
 mod snapshot;
 use mutation::mutate_with_reads;
@@ -172,9 +172,7 @@ impl StrataData for StrataDataService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
-        if req.consistency != v1::ReadConsistency::Eventual as i32 {
-            ensure_active_keyspace(&tracked.ctx).await?;
-        }
+        routing_guard::ensure_active_keyspace_for_get(&tracked.ctx, req.consistency).await?;
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {

@@ -237,6 +237,7 @@ async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
         .await
         .expect("seed k_seq");
     let patch = |i| PatchRequest {
+        precondition_cel: None,
         key: k_seq.clone(),
         ops: vec![PatchOp::Increment {
             path: "/i".to_owned(),
@@ -272,4 +273,107 @@ async fn idempotency_table_enforces_byte_budget_and_drops_unused_payloads() {
         Err(DocError::IdempotencyConflict { .. })
     ));
     assert_eq!(store.applied_position(), before);
+}
+
+async fn setup_rf2_cel_fence_store(
+    seed: u64,
+    key: &Bytes,
+) -> (
+    SimCluster,
+    strata_node::StrataNode<strata_sim::SimEnv>,
+    strata_node::StrataNode<strata_sim::SimEnv>,
+    Arc<ReplicaState>,
+    PartitionDocumentStore,
+) {
+    let mut cluster = SimCluster::new(seed, Redundancy::MultiZone);
+    let (n1, r1) = wire_node_replica(&mut cluster, "n1", "az-a").await;
+    let (n2, r2) = wire_node_replica(&mut cluster, "n2", "az-b").await;
+    let head = PartitionHead::initial(
+        "p0",
+        "n1",
+        BTreeSet::from(["n1".to_owned(), "n2".to_owned()]),
+        seed,
+    )
+    .expect("head");
+    let token = create_head(n1.env().primary_store(), &head)
+        .await
+        .expect("create head");
+    let mut owner = PartitionOwner::new("n1", head, token, r1).expect("owner");
+    owner
+        .recover_and_activate(n1.env())
+        .await
+        .expect("activate");
+    let mut store = PartitionDocumentStore::open_recovered(owner, DocStoreConfig::default())
+        .await
+        .expect("open store");
+    store
+        .put(
+            n1.env(),
+            PutRequest {
+                key: key.clone(),
+                json: Bytes::from_static(br#"{"status":"pending"}"#),
+                if_version: None,
+                if_not_exists: true,
+                idempotency_key: None,
+                expiry: None,
+            },
+        )
+        .await
+        .expect("seed put");
+    (cluster, n1, n2, r2, store)
+}
+
+#[tokio::test]
+async fn patch_and_batch_precondition_cel_failure_confirms_read_authority_on_stale_owner() {
+    let key = encode_tuple(&[
+        KeyElement::String("doc".into()),
+        KeyElement::String("k1".into()),
+    ])
+    .expect("encode key");
+    let make_patch = || PatchRequest {
+        key: key.clone(),
+        ops: vec![PatchOp::Set {
+            path: "/status".to_owned(),
+            value: Bytes::from_static(br#""done""#),
+        }],
+        if_version: None,
+        idempotency_key: None,
+        return_document: false,
+        expiry: None,
+        precondition_cel: Some("doc.status == 'ready'".to_owned()),
+    };
+
+    // 1. Standalone Patch with failing precondition_cel MUST discover fence via confirm_read_authority.
+    let (_c1, n1, n2, r2, mut store1) = setup_rf2_cel_fence_store(99, &key).await;
+    r2.fence_epoch(n2.env().log_device().expect("log2"), Epoch(2))
+        .await
+        .expect("fence r2");
+    let patch_err = store1
+        .patch(n1.env(), make_patch())
+        .await
+        .expect_err("stale owner patch must fail");
+    assert!(
+        matches!(patch_err, DocError::Repl(ReplError::Fenced { .. })),
+        "expected Fenced instead of ConditionFailed on stale owner Patch, got {patch_err:?}"
+    );
+
+    // 2. Batch with failing precondition_cel MUST also discover fence via confirm_read_authority.
+    let (_c2, a1, a2, ra2, mut store2) = setup_rf2_cel_fence_store(100, &key).await;
+    ra2.fence_epoch(a2.env().log_device().expect("log2"), Epoch(2))
+        .await
+        .expect("fence ra2");
+    let batch_err = store2
+        .batch(
+            a1.env(),
+            BatchRequest {
+                ops: vec![BatchMutation::Patch(make_patch())],
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("stale owner batch must fail");
+    assert!(
+        matches!(batch_err, DocError::Repl(ReplError::Fenced { .. })),
+        "expected Fenced instead of ConditionFailed on stale owner Batch, got {batch_err:?}"
+    );
 }

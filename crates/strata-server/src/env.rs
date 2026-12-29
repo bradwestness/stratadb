@@ -291,6 +291,7 @@ pub struct ServerEnv {
     primary: Arc<ConfiguredObjectStore>,
     log: Option<ConfiguredLogDevice>,
     log_partition: Option<String>,
+    journal_dir: Option<std::path::PathBuf>,
     clock: Arc<SystemClock>,
     transport: TonicPeerTransport,
     rng: Mutex<SmallRng>,
@@ -312,11 +313,21 @@ impl ServerEnv {
             primary: Arc::new(primary),
             log,
             log_partition: None,
+            journal_dir: None,
             clock: Arc::new(SystemClock::new()),
             transport,
             rng: Mutex::new(SmallRng::from_seed(seed)),
             local_identity: None,
         }
+    }
+
+    pub(crate) fn with_journal_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.journal_dir = dir;
+        self
+    }
+
+    pub(crate) fn journal_dir(&self) -> Option<&std::path::Path> {
+        self.journal_dir.as_deref()
     }
 
     pub(crate) fn set_local_identity(&mut self, node_id: String, incarnation: NonZeroU64) {
@@ -411,7 +422,9 @@ pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_str())),
     )?;
+    let journal_dir = cfg.substrate.log.as_ref().map(|l| l.path.clone());
     let env = ServerEnv::new(primary, log, transport)
-        .with_log_partition(cfg.network.partition_id.clone());
+        .with_log_partition(cfg.network.partition_id.clone())
+        .with_journal_dir(journal_dir);
     Ok(StrataNode::start(cfg.node.clone(), env)?)
 }

@@ -53,6 +53,8 @@ pub enum DocError {
     MutationReadRequired(ColdMutationRead),
     #[error("document not found")]
     NotFound,
+    #[error("precondition failed: {0}")]
+    ConditionFailed(String),
     #[error(
         "batch spans multiple transaction groups (expected prefix {expected_group:?}, got {actual_group:?})"
     )]

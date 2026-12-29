@@ -142,11 +142,7 @@ pub fn patch_request_from_proto(
     req: v1::PatchRequest,
     allow_idempotency_key: bool,
 ) -> Result<PatchRequest, Status> {
-    if req.precondition_cel.is_some() {
-        return Err(Status::unimplemented(
-            "CEL precondition_cel is not yet supported",
-        ));
-    }
+    let precondition_cel = req.precondition_cel.and_then(non_empty_string);
     let expiry = expiry_from_proto(req.ttl_seconds, req.never_expire)?;
     if !allow_idempotency_key && !req.idempotency_key.is_empty() {
         return Err(Status::invalid_argument(
@@ -162,6 +158,7 @@ pub fn patch_request_from_proto(
     Ok(PatchRequest {
         key,
         ops,
+        precondition_cel,
         if_version: version_from_proto(req.if_version),
         idempotency_key: non_empty_string(req.idempotency_key),
         return_document: req.return_document,

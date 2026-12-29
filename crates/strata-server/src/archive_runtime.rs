@@ -421,8 +421,17 @@ async fn drive_journal(
     queue: &Mutex<JournalUploadQueue>,
     applied: &watch::Receiver<Option<ArchivePrefix>>,
 ) -> Result<()> {
+    let mut lagging_since_ns: Option<u64> = None;
     loop {
-        queue_committed(ctx, queue, applied).await?;
+        let still_lagging = queue_committed(ctx, queue, applied).await?;
+        let now_ns = ctx.env.clock().now().0;
+        if still_lagging {
+            let start = *lagging_since_ns.get_or_insert(now_ns);
+            ctx.record_upload_lag(Duration::from_nanos(now_ns.saturating_sub(start)));
+        } else {
+            lagging_since_ns = None;
+            ctx.record_upload_lag(Duration::ZERO);
+        }
         ctx.env.clock().sleep(POLL_INTERVAL).await;
     }
 }
@@ -431,7 +440,7 @@ async fn queue_committed(
     ctx: &ServerContext,
     queue: &Mutex<JournalUploadQueue>,
     applied: &watch::Receiver<Option<ArchivePrefix>>,
-) -> Result<()> {
+) -> Result<bool> {
     let replica = ctx
         .replica
         .as_ref()
@@ -443,11 +452,11 @@ async fn queue_committed(
     loop {
         let prefix = applied.borrow().clone();
         let Some(prefix) = prefix else {
-            return Ok(());
+            return Ok(false);
         };
         let mut queue = queue.lock().await;
         if !queue.needs_applied_prefix(&prefix) {
-            return Ok(());
+            return Ok(false);
         }
         let source = ArchiveJournal::committed(&prefix);
         match queue.queue_batch(log, replica, &source).await {
@@ -461,7 +470,7 @@ async fn queue_committed(
                     | ReplError::Fenced { .. },
                 )),
             ) => {
-                return Ok(());
+                return Ok(queue.needs_applied_prefix(&prefix));
             }
             Err(err) => return Err(err.into()),
         }

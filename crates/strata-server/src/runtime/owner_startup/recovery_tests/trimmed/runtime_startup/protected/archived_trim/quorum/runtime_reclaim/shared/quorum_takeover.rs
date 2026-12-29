@@ -18,7 +18,7 @@ struct QuorumCutFixture {
 #[tokio::test]
 async fn shared_quorum_worker_reclaims_beyond_legacy_a5_and_recovers_after_shrink() {
     let dir = tempfile::tempdir().unwrap();
-    let (peer, fixture) = run_worker_reclaim_beyond_legacy(dir.path()).await;
+    let (peer, fixture) = Box::pin(run_worker_reclaim_beyond_legacy(dir.path())).await;
     let settings = quorum_worker_settings(dir.path(), &peer, false);
     let enabled = quorum_worker_settings(dir.path(), &peer, true);
     let owner = RunningNode::start(enabled).await.unwrap();
@@ -54,7 +54,7 @@ async fn shared_quorum_worker_reclaims_beyond_legacy_a5_and_recovers_after_shrin
 #[tokio::test]
 async fn standby_takes_over_after_worker_generated_quorum_cut_beyond_legacy_a5() {
     let dir = tempfile::tempdir().unwrap();
-    let (peer, fixture) = run_worker_reclaim_beyond_legacy(dir.path()).await;
+    let (peer, fixture) = Box::pin(run_worker_reclaim_beyond_legacy(dir.path())).await;
     let enabled = quorum_worker_settings(dir.path(), &peer, true);
     let owner = RunningNode::start(enabled).await.unwrap();
     let active = load_head(&fixture.store, PARTITION).await.unwrap().0;

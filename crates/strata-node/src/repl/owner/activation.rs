@@ -176,4 +176,105 @@ impl PartitionOwner {
 
         Ok(recovered_commit)
     }
+
+    pub(super) async fn rehydrate_activated<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+    ) -> Result<LogPosition, ReplError> {
+        self.discard_unconfirmed_activation_uploads();
+        let peers = self.peer_ids();
+        let recovered_commit = if self.head.degraded {
+            let res = self.verify_recovery_authority(env).await;
+            self.map_fenced(res)?;
+            self.recover_reclaimed_upload_progress(env, log).await?;
+            self.local_replica.commit_index().await
+        } else {
+            self.probe_and_reconcile_peers(env, log, &peers)
+                .await?
+                .commit_index
+        };
+
+        let local_tip = self.local_replica.last_point().await.position;
+        let stage_scope = if self.head.degraded {
+            if self
+                .head
+                .acknowledged_a5_position()
+                .is_some_and(|pos| pos > local_tip)
+            {
+                return Err(ReplError::InvalidRequest(
+                    "local log ends before the acknowledged A5 watermark".into(),
+                ));
+            }
+            let stage_scope = self.upload_and_acknowledge_degraded(env, local_tip).await?;
+            if self.head.acknowledged_a5_position() > Some(local_tip) {
+                return Err(ReplError::QuorumFailed {
+                    position: local_tip,
+                    reason: "A5 watermark advanced during rehydration".into(),
+                });
+            }
+            stage_scope
+        } else {
+            self.replicate_all_peers(env, &peers, local_tip).await?;
+            None
+        };
+
+        self.commit_index = self
+            .commit_index
+            .max(recovered_commit.min(local_tip))
+            .max(local_tip);
+        if self.head.degraded {
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+        }
+        self.publish_commit().await;
+        crate::repl::archive_commit::StagedArchiveScope::verify_boot(
+            stage_scope,
+            env,
+            &self.node_id,
+        )
+        .await?;
+        self.prepared_activation = None;
+        self.ambiguous_activation = None;
+        self.set_ready(true);
+        Ok(self.commit_index)
+    }
+
+    pub(super) async fn probe_and_reconcile_peers<E: Env>(
+        &mut self,
+        env: &E,
+        log: &E::Log,
+        peers: &[String],
+    ) -> Result<crate::repl::quorum_recovery::PeerProbeOutcome, ReplError> {
+        let res = crate::repl::quorum_recovery::probe_current_peers(
+            env,
+            log,
+            &self.head,
+            &self.local_replica,
+            peers,
+            self.commit_index,
+            &mut self.peer_next_pos,
+        )
+        .await;
+        self.map_fenced(res)
+    }
+
+    pub(in crate::repl) async fn finish_activation(
+        &mut self,
+        barrier_pos: LogPosition,
+        recovered_commit: LogPosition,
+    ) {
+        self.commit_index = self
+            .commit_index
+            .max(recovered_commit.min(barrier_pos))
+            .max(barrier_pos);
+        if self.head.degraded {
+            self.degraded_committed_uploaded_pos = self
+                .degraded_committed_uploaded_pos
+                .max(self.degraded_uploaded_pos.min(self.commit_index));
+        }
+        self.publish_commit().await;
+        self.set_ready(true);
+    }
 }

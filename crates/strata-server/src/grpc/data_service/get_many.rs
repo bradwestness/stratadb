@@ -6,7 +6,7 @@ use strata_node::coord::PartitionState;
 use strata_node::doc::{DocumentVersion, GetManyRequest, GetManyResult};
 use strata_proto::v1;
 use strata_proto::validate::validate_get_many_request;
-use strata_substrate::Epoch;
+use strata_substrate::{Env, Epoch};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
@@ -60,6 +60,28 @@ async fn execute_get_many_locked(
     consistency: i32,
 ) -> Result<(GetManyResult, Epoch), Status> {
     let mut shutdown_rx = ctx.subscribe_shutdown();
+    let serves_owner = ctx
+        .owner_route()
+        .and_then(|route| route.serving_epoch())
+        .is_some();
+    if consistency == v1::ReadConsistency::Eventual as i32
+        && !serves_owner
+        && let (Some(view), Some(log)) = (&ctx.replica_documents, ctx.env.log_device())
+    {
+        let now_us = strata_substrate::Clock::wall(ctx.env.clock()).0;
+        let res = run_store_op_or_cancel(
+            &mut shutdown_rx,
+            view.get_many_eventual(log, domain_req, now_us),
+        )
+        .await?
+        .map_err(|e| map_doc_error(&e))?
+        .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))?;
+        let epoch = match &ctx.replica {
+            Some(r) => r.promised_epoch().await,
+            None => Epoch(0),
+        };
+        return Ok((res, epoch));
+    }
     let mut guard = lock_owner_store_or_shutdown(ctx).await?;
     if guard.owner().head().state == PartitionState::Split {
         let head = guard.owner().head().clone();

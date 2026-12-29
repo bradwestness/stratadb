@@ -1,6 +1,6 @@
 //! Prior-quorum witness verification, including barriers covered by a replay base.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use strata_substrate::{Env, Epoch, LogPoint, LogPosition};
 
@@ -91,6 +91,19 @@ async fn peer_satisfies_prev_quorum<E: Env>(
         .is_some_and(|barrier_pos| peer_last.position >= barrier_pos))
 }
 
+/// Number of distinct fenced witnesses from `prev_quorum.replicas` needed to guarantee quorum
+/// intersection with any committed write (`W = N / 2 + 1`) and prevent split-brain (`N - W + 1`).
+const fn required_prior_witnesses(prev_quorum: &PrevQuorumRef) -> usize {
+    prev_quorum.replicas.len().div_ceil(2)
+}
+
+async fn has_superseding_barrier(local_replica: &ReplicaState, prev_epoch: Epoch) -> bool {
+    match prev_epoch.0.checked_add(1).map(Epoch) {
+        Some(after_prev) => local_replica.contains_barrier_at_or_after(after_prev).await,
+        None => false,
+    }
+}
+
 /// Ensures that any activated prior non-degraded quorum (`head.prev_quorum`) has been fenced at
 /// `head.epoch` and its committed prefix reconciled into `local_replica` before activating
 /// `head.epoch` (`A1`, `I1`, `I3`).
@@ -110,15 +123,44 @@ pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
     // (either from a prior attempt of `head.epoch`, a peer, or an intermediate degraded epoch
     // that already fenced `prev_quorum` and uploaded its barrier), `prev_quorum` is already
     // superseded.
-    if let Some(after_prev) = prev_quorum.epoch.0.checked_add(1).map(Epoch)
-        && local_replica.contains_barrier_at_or_after(after_prev).await
+    if has_superseding_barrier(local_replica, prev_quorum.epoch).await {
+        return Ok(LogPosition(0));
+    }
+
+    let required = required_prior_witnesses(prev_quorum);
+    let witnessed =
+        collect_existing_witnesses(env, log, node_id, head, local_replica, probed, prev_quorum)
+            .await?;
+    if witnessed.len() >= required
+        || has_superseding_barrier(local_replica, prev_quorum.epoch).await
     {
         return Ok(LogPosition(0));
     }
 
-    // Fast path: either this owner itself belonged to `prev_quorum` and already held
-    // `Barrier(prev_quorum.epoch)` on its own durable disk before probing, OR an already-probed
-    // peer in `prev_quorum.replicas` reached `prev_quorum.epoch` (at or past its barrier).
+    recover_from_remaining_prior_peers(
+        env,
+        log,
+        node_id,
+        head,
+        local_replica,
+        probed.commit_index,
+        prev_quorum,
+        witnessed,
+        required,
+    )
+    .await
+}
+
+async fn collect_existing_witnesses<E: Env>(
+    env: &E,
+    log: &E::Log,
+    node_id: &str,
+    head: &PartitionHead,
+    local_replica: &ReplicaState,
+    probed: &PeerProbeOutcome,
+    prev_quorum: &PrevQuorumRef,
+) -> Result<BTreeSet<String>, ReplError> {
+    let mut witnessed = BTreeSet::new();
     if prev_quorum.replicas.contains(node_id) {
         let full_witness = probed.local_had_prev_barrier
             && local_replica
@@ -128,9 +170,10 @@ pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
             || local_reclaimed_quorum_witness(env, log, head, local_replica, prev_quorum.epoch)
                 .await?
         {
-            return Ok(LogPosition(0));
+            witnessed.insert(node_id.to_owned());
         }
     }
+
     let ctx = ReplicationContext {
         partition_id: &head.partition_id,
         epoch: head.epoch,
@@ -149,22 +192,13 @@ pub(crate) async fn reconcile_prev_quorum_if_needed<E: Env>(
             )
             .await?
         {
-            return Ok(LogPosition(0));
+            witnessed.insert(peer.clone());
         }
     }
-
-    recover_from_remaining_prior_peers(
-        env,
-        log,
-        node_id,
-        head,
-        local_replica,
-        probed.commit_index,
-        prev_quorum,
-    )
-    .await
+    Ok(witnessed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn recover_from_remaining_prior_peers<E: Env>(
     env: &E,
     log: &E::Log,
@@ -173,6 +207,8 @@ async fn recover_from_remaining_prior_peers<E: Env>(
     local_replica: &ReplicaState,
     commit_index: LogPosition,
     prev_quorum: &PrevQuorumRef,
+    mut witnessed: BTreeSet<String>,
+    required: usize,
 ) -> Result<LogPosition, ReplError> {
     let ctx = ReplicationContext {
         partition_id: &head.partition_id,
@@ -185,7 +221,10 @@ async fn recover_from_remaining_prior_peers<E: Env>(
 
     for candidate in &prev_quorum.replicas {
         // Skip self and any peer already probed as part of `head.replicas`.
-        if candidate == node_id || head.replicas.contains(candidate) {
+        if candidate == node_id
+            || head.replicas.contains(candidate)
+            || witnessed.contains(candidate)
+        {
             continue;
         }
         match probe_peer_and_reconcile(
@@ -201,6 +240,9 @@ async fn recover_from_remaining_prior_peers<E: Env>(
         {
             Ok(Some(summary)) => {
                 recovered_commit = recovered_commit.max(summary.commit_index);
+                if has_superseding_barrier(local_replica, prev_quorum.epoch).await {
+                    return Ok(recovered_commit);
+                }
                 if peer_satisfies_prev_quorum(
                     env,
                     ctx,
@@ -212,15 +254,23 @@ async fn recover_from_remaining_prior_peers<E: Env>(
                 )
                 .await?
                 {
-                    return Ok(recovered_commit);
+                    witnessed.insert(candidate.clone());
+                    if witnessed.len() >= required {
+                        return Ok(recovered_commit);
+                    }
+                    last_reason = format!(
+                        "collected {}/{required} prior quorum witnesses",
+                        witnessed.len()
+                    );
+                } else {
+                    last_reason = format!(
+                        "prior replica {candidate} at ({}, {}, witness_complete={}) missing intact barrier for epoch {}",
+                        summary.last_point.position.0,
+                        summary.last_point.epoch.0,
+                        summary.witness_complete,
+                        prev_quorum.epoch.0
+                    );
                 }
-                last_reason = format!(
-                    "prior replica {candidate} at ({}, {}, witness_complete={}) missing intact barrier for epoch {}",
-                    summary.last_point.position.0,
-                    summary.last_point.epoch.0,
-                    summary.witness_complete,
-                    prev_quorum.epoch.0
-                );
             }
             Ok(None) => {
                 last_reason = format!("prior replica {candidate} lacks a matching replay boundary");
@@ -235,8 +285,9 @@ async fn recover_from_remaining_prior_peers<E: Env>(
     Err(ReplError::QuorumFailed {
         position: commit_index,
         reason: format!(
-            "failed to fence and recover prior quorum epoch {} ({last_reason})",
-            prev_quorum.epoch.0
+            "failed to fence and recover prior quorum epoch {} (collected {}/{required} witnesses; {last_reason})",
+            prev_quorum.epoch.0,
+            witnessed.len()
         ),
     })
 }

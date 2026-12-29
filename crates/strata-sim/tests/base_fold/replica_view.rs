@@ -231,6 +231,7 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
     let (replica, follower) = copy_to_follower(owner.owner()).await;
     let log = follower.log_device().unwrap();
     let view = ReplicaDocumentView::new(scope.generation(), Arc::clone(&replica)).unwrap();
+    assert_replica_eventual_blocked(&view, &env, log, &kept, false).await;
     let version = write.version;
     confirm_commit(&replica, log, version.epoch, version.position).await;
     assert!(view.refresh_base(log, &env).await.unwrap());
@@ -264,6 +265,7 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
         view.capture(log, &updated).await,
         Err(DocError::ReplicaSuffixUnavailable)
     ));
+    assert_replica_eventual_blocked(&view, &env, log, &updated, true).await;
     // The worker must reconcile even when the overlay cannot admit another record.
     assert!(!view.apply_page(&gate).await.unwrap());
     assert_eq!(replica.commit_index().await, version.position);
@@ -295,6 +297,35 @@ async fn full_replica_overlay_reads_through_fixed_manifest_to_confirmed_suffix()
         read.resolve().await.unwrap().unwrap().json.as_ref(),
         UPDATED
     );
+}
+
+async fn assert_replica_eventual_blocked(
+    view: &ReplicaDocumentView,
+    env: &impl strata_substrate::Env,
+    log: &impl LogDevice,
+    key: &Bytes,
+    expect_overflow: bool,
+) {
+    let scan = view
+        .scan_eventual(env, log, &strata_node::doc::ScanRequest::default(), 0)
+        .await;
+    let gm = view
+        .get_many_eventual(
+            log,
+            &strata_node::doc::GetManyRequest {
+                keys: vec![key.clone()],
+                filter_cel: None,
+            },
+            0,
+        )
+        .await;
+    if expect_overflow {
+        assert!(matches!(scan, Err(DocError::ReplicaSuffixUnavailable)));
+        assert!(matches!(gm, Err(DocError::ReplicaSuffixUnavailable)));
+    } else {
+        assert!(scan.unwrap().is_none());
+        assert!(gm.unwrap().is_none());
+    }
 }
 
 async fn cancel_after_durable_append(

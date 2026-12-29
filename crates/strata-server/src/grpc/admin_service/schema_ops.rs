@@ -71,6 +71,10 @@ pub(super) async fn apply_schema_op(
         .await?
         .map_err(|e| map_catalog_error(&e))?;
 
+    if report.applied {
+        hot_reload_hosted_schema_limits(ctx).await;
+    }
+
     let changes = report
         .changes
         .into_iter()
@@ -84,6 +88,25 @@ pub(super) async fn apply_schema_op(
         applied: report.applied,
         changes,
     })
+}
+
+async fn hot_reload_hosted_schema_limits(ctx: &ServerContext) {
+    use strata_substrate::Env;
+    let Ok((schema, _)) = strata_node::catalog::load_keyspace_schema(
+        ctx.env.primary_store(),
+        DEFAULT_GENERATION,
+        &ctx.namespace,
+        &ctx.keyspace,
+    )
+    .await
+    else {
+        return;
+    };
+    crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(ctx, &schema);
+    if let Some(store_handle) = ctx.owner_store().await {
+        let mut guard = store_handle.lock().await;
+        guard.update_schema_limits(schema.default_ttl_s, schema.max_group_bytes);
+    }
 }
 
 pub(super) async fn drop_keyspace_op(
@@ -108,6 +131,11 @@ pub(super) async fn drop_keyspace_op(
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
+    if namespace == ctx.namespace && keyspace == ctx.keyspace {
+        crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(
+            ctx, &schema,
+        );
+    }
     Ok(v1::DropKeyspaceResponse {
         dropped,
         purge_after_ms: schema.purge_after_ms.unwrap_or(0),
@@ -121,12 +149,17 @@ pub(super) async fn undrop_keyspace_op(
 ) -> Result<v1::UndropKeyspaceResponse, Status> {
     let (namespace, keyspace) =
         validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
-    let (_, restored) = run_or_shutdown(
+    let (schema, restored) = run_or_shutdown(
         shutdown_rx,
         undrop_keyspace(ctx.env.as_ref(), DEFAULT_GENERATION, namespace, keyspace),
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
+    if namespace == ctx.namespace && keyspace == ctx.keyspace {
+        crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(
+            ctx, &schema,
+        );
+    }
     Ok(v1::UndropKeyspaceResponse { restored })
 }
 

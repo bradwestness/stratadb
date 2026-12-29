@@ -424,8 +424,8 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
             ..v1::PatchRequest::default()
         })
         .await
-        .expect_err("precondition_cel");
-    assert_eq!(err.code(), Code::Unimplemented);
+        .expect_err("precondition_cel on missing key");
+    assert_eq!(err.code(), Code::NotFound);
 
     let scan_req = v1::ScanRequest {
         index_hint: Some("by_status".to_owned()),

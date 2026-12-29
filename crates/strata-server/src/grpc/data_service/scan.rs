@@ -48,30 +48,74 @@ pub(super) async fn handle_scan(
     };
 
     let mut shutdown_rx = ctx.subscribe_shutdown();
+    if req.consistency == v1::ReadConsistency::Eventual as i32
+        && let Some(page) = try_replica_eventual_scan(ctx, &domain_req, &mut shutdown_rx).await?
+    {
+        return build_scan_response(page, req.include_metrics);
+    }
+    let page = run_owner_scan(
+        ctx,
+        &domain_req,
+        req.consistency == v1::ReadConsistency::Eventual as i32,
+        &mut shutdown_rx,
+    )
+    .await?;
+    build_scan_response(page, req.include_metrics)
+}
+
+async fn try_replica_eventual_scan(
+    ctx: &ServerContext,
+    domain_req: &ScanRequest,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<strata_node::doc::ScanPage>, Status> {
+    if ctx
+        .owner_route()
+        .and_then(|route| route.serving_epoch())
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let (Some(view), Some(log)) = (&ctx.replica_documents, ctx.env.log_device()) else {
+        return Ok(None);
+    };
+    let now_us = strata_substrate::Clock::wall(ctx.env.clock()).0;
+    let page = run_store_op_or_cancel(
+        shutdown_rx,
+        view.scan_eventual(ctx.env.as_ref(), log, domain_req, now_us),
+    )
+    .await?
+    .map_err(|e| map_doc_error(&e))?
+    .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))?;
+    Ok(Some(page))
+}
+
+async fn run_owner_scan(
+    ctx: &ServerContext,
+    domain_req: &ScanRequest,
+    eventual: bool,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<strata_node::doc::ScanPage, Status> {
     let mut guard = lock_owner_store_or_shutdown(ctx).await?;
     if guard.owner().head().state == PartitionState::Split {
         let head = guard.owner().head().clone();
         drop(guard);
         return Err(build_moved_status(ctx, &head).await);
     }
-    let page = if req.consistency == v1::ReadConsistency::Eventual as i32 {
+    if eventual {
         run_store_op_or_cancel(
-            &mut shutdown_rx,
-            guard.scan_eventual(ctx.env.as_ref(), &domain_req),
+            shutdown_rx,
+            guard.scan_eventual(ctx.env.as_ref(), domain_req),
         )
         .await?
-        .map_err(|e| map_doc_error(&e))?
+        .map_err(|e| map_doc_error(&e))
     } else {
         run_store_op_or_cancel(
-            &mut shutdown_rx,
-            guard.scan_linearizable(ctx.env.as_ref(), &domain_req),
+            shutdown_rx,
+            guard.scan_linearizable(ctx.env.as_ref(), domain_req),
         )
         .await?
-        .map_err(|e| map_doc_error(&e))?
-    };
-    drop(guard);
-
-    build_scan_response(page, req.include_metrics)
+        .map_err(|e| map_doc_error(&e))
+    }
 }
 
 fn build_scan_response(

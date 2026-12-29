@@ -14,18 +14,15 @@ use tokio::sync::watch;
 
 use crate::coord::{CoordError, PartitionHead};
 
-use super::archive_commit::StagedArchiveScope;
 use super::degraded::verify_degraded_authority;
 use super::error::ReplError;
 use super::hysteresis::RegrowHysteresis;
-use super::quorum_recovery::{
-    ActivationProposal, PeerProbeOutcome, probe_current_peers, validate_owner_head,
-};
+use super::quorum_recovery::{ActivationProposal, validate_owner_head};
 use super::reconfig::PendingReconfig;
 use super::replica::ReplicaState;
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
 use super::staged_authority::StagedArchive;
-use super::transport::{ReplicationContext, confirm_read_index_peers, replicate_to_peer};
+use super::transport::{ReplicationContext, confirm_read_index_peers};
 
 mod activation;
 mod journal_cut;
@@ -273,7 +270,7 @@ impl PartitionOwner {
             self.upload_and_acknowledge_degraded(env, end_pos).await?;
         } else {
             let peers = self.peer_ids();
-            self.replicate_all_peers(env, &peers, end_pos).await?;
+            self.replicate_quorum_peers(env, &peers, end_pos).await?;
         }
         self.commit_index = self.commit_index.max(end_pos);
         if self.head.degraded {
@@ -305,104 +302,6 @@ impl PartitionOwner {
         .await;
         self.map_fenced(res)?;
         Ok(target)
-    }
-
-    async fn rehydrate_activated<E: Env>(
-        &mut self,
-        env: &E,
-        log: &E::Log,
-    ) -> Result<LogPosition, ReplError> {
-        // Recovery has synchronized the durable promise and checked the activation
-        // barrier. Rehydration checks authority and the shared receipt again.
-        self.discard_unconfirmed_activation_uploads();
-        let peers = self.peer_ids();
-        let recovered_commit = if self.head.degraded {
-            let res = self.verify_recovery_authority(env).await;
-            self.map_fenced(res)?;
-            self.recover_reclaimed_upload_progress(env, log).await?;
-            self.local_replica.commit_index().await
-        } else {
-            self.probe_and_reconcile_peers(env, log, &peers)
-                .await?
-                .commit_index
-        };
-
-        let local_tip = self.local_replica.last_point().await.position;
-        let stage_scope = if self.head.degraded {
-            if self
-                .head
-                .acknowledged_a5_position()
-                .is_some_and(|pos| pos > local_tip)
-            {
-                return Err(ReplError::InvalidRequest(
-                    "local log ends before the acknowledged A5 watermark".into(),
-                ));
-            }
-            let stage_scope = self.upload_and_acknowledge_degraded(env, local_tip).await?;
-            if self.head.acknowledged_a5_position() > Some(local_tip) {
-                return Err(ReplError::QuorumFailed {
-                    position: local_tip,
-                    reason: "A5 watermark advanced during rehydration".into(),
-                });
-            }
-            stage_scope
-        } else {
-            self.replicate_all_peers(env, &peers, local_tip).await?;
-            None
-        };
-
-        self.commit_index = self
-            .commit_index
-            .max(recovered_commit.min(local_tip))
-            .max(local_tip);
-        if self.head.degraded {
-            self.degraded_committed_uploaded_pos = self
-                .degraded_committed_uploaded_pos
-                .max(self.degraded_uploaded_pos.min(self.commit_index));
-        }
-        self.publish_commit().await;
-        StagedArchiveScope::verify_boot(stage_scope, env, &self.node_id).await?;
-        self.prepared_activation = None;
-        self.ambiguous_activation = None;
-        self.set_ready(true);
-        Ok(self.commit_index)
-    }
-
-    async fn probe_and_reconcile_peers<E: Env>(
-        &mut self,
-        env: &E,
-        log: &E::Log,
-        peers: &[String],
-    ) -> Result<PeerProbeOutcome, ReplError> {
-        let res = probe_current_peers(
-            env,
-            log,
-            &self.head,
-            &self.local_replica,
-            peers,
-            self.commit_index,
-            &mut self.peer_next_pos,
-        )
-        .await;
-        self.map_fenced(res)
-    }
-
-    pub(super) async fn finish_activation(
-        &mut self,
-        barrier_pos: LogPosition,
-        recovered_commit: LogPosition,
-    ) {
-        self.commit_index = self
-            .commit_index
-            .max(recovered_commit.min(barrier_pos))
-            .max(barrier_pos);
-        if self.head.degraded {
-            self.degraded_committed_uploaded_pos = self
-                .degraded_committed_uploaded_pos
-                .max(self.degraded_uploaded_pos.min(self.commit_index));
-        }
-        self.publish_commit().await;
-        self.set_ready(true);
     }
 
     pub(super) fn peer_ids(&self) -> Vec<String> {
@@ -472,6 +371,7 @@ impl PartitionOwner {
         self.pending_reconfig = None;
     }
 
+    /// Replicates `target_pos` to every peer (used for epoch activation/rehydration barriers).
     pub(super) async fn replicate_all_peers<E: Env>(
         &mut self,
         env: &E,
@@ -484,7 +384,7 @@ impl PartitionOwner {
                 epoch: self.head.epoch,
                 commit_index: self.commit_index,
             };
-            let res = replicate_to_peer(
+            let res = super::transport::replicate_to_peer(
                 env,
                 ctx,
                 &self.local_replica,
@@ -496,5 +396,29 @@ impl PartitionOwner {
             self.map_fenced(res)?;
         }
         Ok(())
+    }
+
+    /// Replicates `target_pos` to a strict majority quorum of peers (steady-state `W`).
+    pub(super) async fn replicate_quorum_peers<E: Env>(
+        &mut self,
+        env: &E,
+        peers: &[String],
+        target_pos: LogPosition,
+    ) -> Result<(), ReplError> {
+        let ctx = ReplicationContext {
+            partition_id: &self.head.partition_id,
+            epoch: self.head.epoch,
+            commit_index: self.commit_index,
+        };
+        let res = super::quorum::replicate_peer_quorum(
+            env,
+            ctx,
+            &self.local_replica,
+            peers,
+            target_pos,
+            &mut self.peer_next_pos,
+        )
+        .await;
+        self.map_fenced(res)
     }
 }
