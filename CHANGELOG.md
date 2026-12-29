@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Full `specs/client-behavior.md` and `specs/conformance.md` (`AC-01`..`AC-06`) parity across `strata-server` and all 6 language SDKs:
+  - **Server & HTTP Gateway (`strata-server`)**: Wired live OIDC/JWT verification and namespace RBAC (`ServerAuth`) into `ServerContext`, all gRPC services (including `AC-06` mid-stream JWT expiry enforcement on `Subscribe` and `Snapshot`), and the Connect/HTTP-JSON gateway (`http_gateway`), plus complete gateway RPC coverage (`Batch`, `Snapshot`, `DescribeKeyspace`, `DropKeyspace`, `UndropKeyspace`, `EnsureConsumer`, `ListConsumers`, `DropConsumer`, `GetIndexAdvice`, `Subscribe`, `Checkpoint`, `GetCheckpoints`, `Scan` pagination + `Strata-Filter-Errors` header, and structured `ErrorDetail` + HTTP `410` `PositionExpired`).
+  - **Rust SDK (`stratadb-client`)**: Multi-node single-flight `ChannelPool` with `additional_endpoints` and 3-seed failover, `Moved`/`NotOwner` redirect dialing, §2 retry/timeout defaults (`5 min` default `token_refresh_ahead`), sub-second TTL rejection (`TT-05`), chunked 16-stream `GetMany`, multi-partition `scan_all_partitions` with prefix pruning and live split resume, 10 s cached `Index(name).Scan` with `sourceVersion` verify, concurrent multi-partition `FeedSubscription` with `v1.<b64url>` `CursorSet` and transparent `AC-06` mid-stream JWT refresh, gap-free `snapshot_with_handoff`, and live `LiveFeedProcessor`.
+  - **.NET, TypeScript, Python, Go, and JVM SDKs**: Hardened single-flight `TokenCache` (`5 min` default refresh-ahead, `refreshIfMatches` concurrent `401` coalescing, pre-await stale eviction, strict visible-ASCII bearer validation, short-TTL direct token reuse, and closed-client guards), multi-endpoint seed failover, `Moved`/`NotOwner` redirects, §2 timeout/retry/jitter defaults, sub-second TTL and naive timestamp rejection, local query advisor, `Batch`/`DescribeKeyspace`/`Snapshot`/`EnsureConsumer`/`Subscribe`/`Checkpoint`/`GetCheckpoints`, paginated scans, 10 s cached `IndexScan` with `sourceVersion` verification, and live `LiveChangeFeedProcessor` with canonical `dl:{pid}:{pos}:{op}` dead-letter keys.
+  - **Cross-Language Conformance Suite (`strata-conformance`)**: Expanded all 6 stdio runners and declarative YAML suites (`BT-01`, `TT-05`, `KS-01`, `SN-01`, `FD-01`, `QM-01`, `RY-02`, `RY-03`) plus a live 6-language OIDC/JWT + RBAC (`AC-01`..`AC-05`) and `EX-02` matrix test (`auth_conformance_matrix.rs`).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from typing import Any
 
 from stratadb import (
+    AccessToken,
     StrataClient,
     StrataError,
     encode_key_tuple,
@@ -49,6 +51,20 @@ def err_resp(exc: Exception) -> str:
     )
 
 
+def _build_token_provider(raw: Any) -> Any:
+    if not isinstance(raw, list) or not raw:
+        return None
+    tokens = [str(t) for t in raw]
+    state = {"idx": 0}
+
+    def provider(force_refresh: bool) -> AccessToken:
+        if force_refresh and state["idx"] + 1 < len(tokens):
+            state["idx"] += 1
+        return AccessToken(tokens[state["idx"]], expires_at=time.time() + 3600.0)
+
+    return provider
+
+
 def main() -> None:
     client: StrataClient | None = None
 
@@ -67,11 +83,21 @@ def main() -> None:
             op = str(req.get("op", ""))
             args = req.get("args") or {}
             if op == "configure":
+                if client is not None:
+                    client.close()
+                provider = _build_token_provider(args.get("refresh_tokens"))
+                bearer = (
+                    str(args["bearer_token"])
+                    if provider is None and isinstance(args.get("bearer_token"), str)
+                    else None
+                )
                 client = StrataClient(
                     str(args.get("base_url", "")),
                     namespace=str(args.get("namespace", "default")),
                     keyspace=str(args.get("keyspace", "default")),
                     max_retries=int(args.get("max_retries", 3)),
+                    bearer_token=bearer,
+                    token_provider=provider,
                 )
                 out = ok_resp({"configured": True})
             elif op == "encode_key":
@@ -92,6 +118,12 @@ def main() -> None:
             elif op == "get_routing":
                 res = require_client().get_routing()
                 out = ok_resp(res.value, res.attempts)
+            elif op == "describe_keyspace":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().describe_keyspace(
+                    namespace=ks.get("namespace"), keyspace=ks.get("keyspace")
+                )
+                out = ok_resp(res.value, res.attempts)
             elif op == "put":
                 res = require_client().put(args)
                 out = ok_resp(res.value, res.attempts)
@@ -107,13 +139,44 @@ def main() -> None:
             elif op == "delete":
                 res = require_client().delete(args)
                 out = ok_resp(res.value, res.attempts)
+            elif op == "batch":
+                res = require_client().batch(args)
+                out = ok_resp(res.value, res.attempts)
             elif op == "scan":
                 res = require_client().scan(args)
                 out = ok_resp(res.value, res.attempts)
             elif op == "explain":
                 res = require_client().explain(args)
                 out = ok_resp(res.value, res.attempts)
+            elif op == "snapshot":
+                res = require_client().snapshot(args)
+                out = ok_resp(res.value, res.attempts)
+            elif op == "ensure_consumer":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().ensure_consumer(
+                    str(args.get("consumer_group", "")),
+                    principal=str(args.get("principal", "python-runner")),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "subscribe":
+                res = require_client().subscribe_batch(args)
+                out = ok_resp(res.value, res.attempts)
+            elif op == "checkpoint":
+                res = require_client().checkpoint(args)
+                out = ok_resp(res.value, res.attempts)
+            elif op == "get_checkpoints":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().get_checkpoints(
+                    str(args.get("consumer_group", "")),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
             elif op == "close":
+                if client is not None:
+                    client.close()
                 is_close = True
                 out = ok_resp({"closed": True})
             else:

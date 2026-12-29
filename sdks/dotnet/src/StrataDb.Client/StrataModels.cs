@@ -54,15 +54,15 @@ public sealed class StrataKey
     private static JsonNode? SerializeKeyPart(object part) => part switch
     {
         DateTime dt when dt.Kind == DateTimeKind.Unspecified =>
-            throw new StrataException("InvalidRequest", "naive DateTime (DateTimeKind.Unspecified) is not allowed in keys; use DateTimeOffset or UTC DateTime"),
+            throw new StrataException("InvalidArgument", "naive DateTime (DateTimeKind.Unspecified) is not allowed in keys; use DateTimeOffset or UTC DateTime"),
         DateTime dt => new JsonObject { ["$ts"] = new DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds() * 1000L },
         DateTimeOffset dto => new JsonObject { ["$ts"] = dto.ToUniversalTime().ToUnixTimeMilliseconds() * 1000L },
         Guid g => new JsonObject { ["$uuid"] = g.ToString("D") },
         byte[] bytes => new JsonObject { ["$bytes"] = "0x" + Convert.ToHexString(bytes).ToLowerInvariant() },
         double d when double.IsNaN(d) =>
-            throw new StrataException("InvalidRequest", "NaN is not allowed in tuple keys"),
+            throw new StrataException("InvalidArgument", "NaN is not allowed in tuple keys"),
         ulong u when u > long.MaxValue =>
-            throw new StrataException("InvalidRequest", "u64 values exceeding i64::MAX are rejected in tuple keys"),
+            throw new StrataException("InvalidArgument", "u64 values exceeding i64::MAX are rejected in tuple keys"),
         _ => JsonValue.Create(part),
     };
 
@@ -247,13 +247,13 @@ public static class TtlValidator
         {
             if (span <= TimeSpan.Zero || span.TotalSeconds < 1.0 || span.Ticks % TimeSpan.TicksPerSecond != 0)
             {
-                throw new StrataException("InvalidRequest", $"TTL must be whole seconds >= 1 s (got {span})");
+                throw new StrataException("InvalidArgument", $"TTL must be whole seconds >= 1 s (got {span})", "INVALID_TTL");
             }
             return (ulong)span.TotalSeconds;
         }
         if (ttlSeconds == 0)
         {
-            throw new StrataException("InvalidRequest", "ttl_seconds must be >= 1");
+            throw new StrataException("InvalidArgument", "ttl_seconds must be >= 1", "INVALID_TTL");
         }
         return ttlSeconds;
     }

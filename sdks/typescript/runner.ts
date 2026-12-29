@@ -9,6 +9,7 @@ import {
   parseKeyPattern,
   StrataClient,
   StrataError,
+  type TokenProvider,
   translateFieldName,
 } from "./src/mod.ts";
 
@@ -95,11 +96,30 @@ function requireClient(): StrataClient {
   return client;
 }
 
+function buildTokenProvider(raw: unknown): TokenProvider | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
+  const tokens = raw.map((t) => String(t));
+  let idx = 0;
+  return ({ forceRefresh }) => {
+    if (forceRefresh && idx + 1 < tokens.length) {
+      idx++;
+    }
+    return { token: tokens[idx], expiresAtMs: Date.now() + 3_600_000 };
+  };
+}
+
 async function handle(req: RunnerReq): Promise<string> {
   const args = req.args ?? {};
   try {
     switch (req.op) {
-      case "configure":
+      case "configure": {
+        client?.close();
+        const provider = buildTokenProvider(args.refresh_tokens);
+        const bearerToken = !provider && typeof args.bearer_token === "string"
+          ? args.bearer_token
+          : undefined;
         client = new StrataClient({
           baseUrl: String(args.base_url ?? ""),
           namespace: typeof args.namespace === "string"
@@ -111,8 +131,11 @@ async function handle(req: RunnerReq): Promise<string> {
           maxRetries: typeof args.max_retries === "number"
             ? args.max_retries
             : 3,
+          bearerToken,
+          tokenProvider: provider,
         });
         return okResp({ configured: true });
+      }
       case "encode_key": {
         const bytes = encodeKeyTuple(parseTypedElements(args.elements));
         return okResp({ hex: bytesToHex(bytes) });
@@ -137,6 +160,13 @@ async function handle(req: RunnerReq): Promise<string> {
       }
       case "get_routing": {
         const res = await requireClient().getRouting();
+        return okResp(res.value, res.attempts);
+      }
+      case "describe_keyspace": {
+        const ks = args.keyspace && typeof args.keyspace === "object"
+          ? (args.keyspace as { namespace: string; keyspace: string })
+          : undefined;
+        const res = await requireClient().describeKeyspace(ks);
         return okResp(res.value, res.attempts);
       }
       case "put": {
@@ -169,6 +199,12 @@ async function handle(req: RunnerReq): Promise<string> {
         );
         return okResp(res.value, res.attempts);
       }
+      case "batch": {
+        const res = await requireClient().batch(
+          args as Parameters<StrataClient["batch"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
       case "scan": {
         const res = await requireClient().scan(
           args as Parameters<StrataClient["scan"]>[0],
@@ -181,7 +217,38 @@ async function handle(req: RunnerReq): Promise<string> {
         );
         return okResp(res.value, res.attempts);
       }
+      case "snapshot": {
+        const res = await requireClient().snapshot(
+          args as Parameters<StrataClient["snapshot"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "ensure_consumer": {
+        const res = await requireClient().ensureConsumer(
+          args as Parameters<StrataClient["ensureConsumer"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "subscribe": {
+        const res = await requireClient().subscribeBatch(
+          args as Parameters<StrataClient["subscribeBatch"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "checkpoint": {
+        const res = await requireClient().checkpoint(
+          args as Parameters<StrataClient["checkpoint"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "get_checkpoints": {
+        const res = await requireClient().getCheckpoints(
+          args as Parameters<StrataClient["getCheckpoints"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
       case "close":
+        client?.close();
         return okResp({ closed: true });
       default:
         throw new StrataError("InvalidArgument", `unsupported op '${req.op}'`);

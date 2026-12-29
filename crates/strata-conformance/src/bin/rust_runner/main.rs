@@ -4,6 +4,8 @@
 mod codec;
 mod http;
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -22,13 +24,14 @@ use self::codec::{
     hex_decode, map_client_error, parse_opt_version, parse_patch_ops, parse_simple_key,
     parse_simple_pattern, parse_typed_element,
 };
-use self::http::handle_http_op;
+use self::http::{HttpAuthState, handle_http_op};
 
 struct RunnerState {
     base_url: Option<String>,
     grpc_client: Option<StrataClient>,
     keyspace: KeyspaceRef,
     max_retries: u32,
+    http_auth: HttpAuthState,
 }
 
 impl Default for RunnerState {
@@ -38,6 +41,7 @@ impl Default for RunnerState {
             grpc_client: None,
             keyspace: KeyspaceRef::new("default", "default"),
             max_retries: 3,
+            http_auth: HttpAuthState::default(),
         }
     }
 }
@@ -98,8 +102,11 @@ async fn handle_request(state: &mut RunnerState, req: RunnerRequest) -> RunnerRe
         "decode_key" => handle_decode_key(&req.args),
         "field_name" => handle_field_name(&req.args),
         "parse_pattern" => handle_parse_pattern(&req.args),
-        "health" | "get_routing" | "put" | "get" | "get_many" | "patch" | "delete" | "scan"
-        | "explain" => handle_data_op(state, &req.op, &req.args).await,
+        "health" | "get_routing" | "describe_keyspace" | "put" | "get" | "get_many" | "patch"
+        | "delete" | "batch" | "scan" | "explain" | "snapshot" | "ensure_consumer"
+        | "subscribe" | "checkpoint" | "get_checkpoints" => {
+            handle_data_op(state, &req.op, &req.args).await
+        }
         "close" => RunnerResponse::success(json!({"closed": true}), 1),
         other => RunnerResponse::failure(
             "InvalidArgument",
@@ -127,6 +134,27 @@ async fn handle_configure(state: &mut RunnerState, args: &Value) -> RunnerRespon
         .map(str::to_owned);
     state.max_retries =
         u32::try_from(args.get("max_retries").and_then(Value::as_u64).unwrap_or(3)).unwrap_or(3);
+    let refresh_tokens: Vec<String> = args
+        .get("refresh_tokens")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let bearer_token = if refresh_tokens.is_empty() {
+        args.get("bearer_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    state.http_auth = HttpAuthState {
+        bearer_token,
+        refresh_tokens: Arc::new(refresh_tokens),
+        refresh_idx: Arc::new(AtomicUsize::new(0)),
+    };
     state.grpc_client = None;
 
     if let Some(grpc_url) = args.get("grpc_url").and_then(Value::as_str) {
@@ -232,7 +260,15 @@ async fn handle_data_op(state: &RunnerState, op: &str, args: &Value) -> RunnerRe
         return handle_grpc_op(client, &state.keyspace, op, args).await;
     }
     if let Some(base_url) = &state.base_url {
-        return handle_http_op(base_url, &state.keyspace, state.max_retries, op, args).await;
+        return handle_http_op(
+            base_url,
+            &state.keyspace,
+            state.max_retries,
+            &state.http_auth,
+            op,
+            args,
+        )
+        .await;
     }
     RunnerResponse::failure(
         "InvalidArgument",

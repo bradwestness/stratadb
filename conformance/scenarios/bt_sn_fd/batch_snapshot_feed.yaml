@@ -1,0 +1,60 @@
+# Atomic Batch, TTL validation, Keyspace describe, Snapshot, and Change-Feed round-trip (`BT`, `TT`, `KS`, `SN`, `FD`)
+id: BT-01
+area: BT
+title: Atomic Batch write followed by GetMany verification
+description: Verifies StrataData/Batch atomically commits multiple operations and GetMany reads them back.
+steps:
+  - op: batch
+    args: {"ops": [{"op": "put", "key": ["batch", "g1", "k1"], "json": {"title": "Amp", "qty": 2}}, {"op": "put", "key": ["batch", "g1", "k2"], "json": {"title": "Cab", "qty": 4}}]}
+    expect: {"ok": true}
+  - op: get_many
+    args: {"keys": [["batch", "g1", "k1"], ["batch", "g1", "k2"]]}
+    expect: {"ok": true, "exact_count": 2}
+---
+id: TT-05
+area: TT
+title: Client-side rejection of zero TTL seconds
+description: Verifies every SDK rejects ttl_seconds=0 client-side with InvalidArgument before hitting the server.
+steps:
+  - op: put
+    args: {"key": ["ttl", "bad-zero"], "json": {"v": 1}, "ttl_seconds": 0}
+    expect: {"ok": false, "error_kind": "InvalidArgument"}
+---
+id: KS-01
+area: KS
+title: DescribeKeyspace returns canonical KeyspaceNotFound for unregistered keyspace
+description: Verifies DescribeKeyspace maps missing keyspace consistently to KeyspaceNotFound across all SDKs.
+steps:
+  - op: describe_keyspace
+    args: {"keyspace": {"namespace": "default", "keyspace": "missing_ks_conformance"}}
+    expect: {"ok": false, "error_kind": "KeyspaceNotFound"}
+---
+id: SN-01
+area: SN
+title: Snapshot returns consistent committed documents
+description: Writes a document and verifies Snapshot returns at least one document.
+steps:
+  - op: put
+    args: {"key": ["snap", "item-1"], "json": {"kind": "snapshot-doc"}}
+    expect: {"ok": true}
+  - op: snapshot
+    args: {"pattern": ["snap", "*"], "batch_size": 50}
+    expect: {"ok": true, "min_count": 1}
+---
+id: FD-01
+area: FD
+title: Consumer registration, Subscribe, Checkpoint, and GetCheckpoints round-trip
+description: Registers a consumer group, subscribes from beginning, saves a checkpoint, and reads checkpoints back.
+steps:
+  - op: ensure_consumer
+    args: {"consumer_group": "cg_conf_fd01", "principal": "conformance"}
+    expect: {"ok": true}
+  - op: subscribe
+    args: {"consumer_group": "cg_conf_fd01", "from_beginning": true, "max_items": 20}
+    expect: {"ok": true, "min_count": 1}
+  - op: checkpoint
+    args: {"consumer_group": "cg_conf_fd01", "cursors": [{"partition_id": "p0", "epoch": 1, "position": 1}]}
+    expect: {"ok": true}
+  - op: get_checkpoints
+    args: {"consumer_group": "cg_conf_fd01"}
+    expect: {"ok": true}
