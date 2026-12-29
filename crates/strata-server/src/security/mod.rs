@@ -128,6 +128,11 @@ impl PreparedSecurity {
 
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Ensures `rustls` uses the `ring` crypto provider across tonic, reqwest, and HTTP TLS.
 pub fn ensure_crypto_provider() {
     CRYPTO_PROVIDER_INIT.call_once(|| {
@@ -246,7 +251,9 @@ pub fn build_http_tls_acceptor(cfg: &TlsConfig) -> Result<Option<TlsAcceptor>> {
     let key = PrivateKeyDer::from_pem_file(key_path)
         .with_context(|| format!("read HTTP TLS private key {}", key_path.display()))?;
 
-    let builder = RustlsServerConfig::builder();
+    let builder = RustlsServerConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("configure HTTP TLS protocol versions")?;
     let server_cfg = if cfg.require_client_cert {
         let ca_path = cfg
             .client_ca_path
@@ -270,7 +277,7 @@ pub fn build_http_tls_acceptor(cfg: &TlsConfig) -> Result<Option<TlsAcceptor>> {
 pub(crate) fn build_client_cert_verifier(ca_path: &Path) -> Result<Arc<dyn ClientCertVerifier>> {
     ensure_crypto_provider();
     let roots = load_client_ca_roots(ca_path)?;
-    WebPkiClientVerifier::builder(Arc::new(roots))
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring_crypto_provider())
         .build()
         .context("build mTLS client certificate verifier")
 }
