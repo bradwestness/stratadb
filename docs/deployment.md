@@ -14,6 +14,51 @@ cargo run -p strata-server -- dev
 cargo run -p strata-server -- dev --in-memory
 ```
 
+### Lightweight Emulator Container (Testcontainers & .NET Aspire)
+
+For integration tests, CI, Testcontainers, and .NET Aspire, StrataDB publishes a minimal distroless multi-arch (`linux/amd64` + `linux/arm64`) in-memory emulator image (`deploy/Dockerfile.emulator`) to GitHub Container Registry:
+
+```bash
+# Start in-memory emulator (HTTP/Connect + Web Inspector on :8080, gRPC on :7000)
+docker run --rm -p 8080:8080 -p 7000:7000 ghcr.io/bradwestness/stratadb-emulator:latest
+
+# Optional: persist data to a mounted volume instead of memory
+docker run --rm -p 8080:8080 -p 7000:7000 \
+  -e STRATA_IN_MEMORY=false \
+  -v strata-dev-data:/data \
+  ghcr.io/bradwestness/stratadb-emulator:latest
+```
+
+**Testcontainers (.NET example):**
+
+```csharp
+await using var emulator = new ContainerBuilder()
+    .WithImage("ghcr.io/bradwestness/stratadb-emulator:0.2.0")
+    .WithPortBinding(8080, assignRandomHostPort: true)
+    .WithPortBinding(7000, assignRandomHostPort: true)
+    .WithWaitStrategy(Wait.ForUnixContainer()
+        .UntilHttpRequestIsSucceeded(r => r.ForPort(8080).ForPath("/readyz")))
+    .Build();
+
+await emulator.StartAsync();
+using var client = new StrataClient($"http://{emulator.Hostname}:{emulator.GetMappedPublicPort(8080)}");
+```
+
+**.NET Aspire (`StrataDb.Aspire.Hosting` + `StrataDb.Aspire`):**
+
+```csharp
+// AppHost Program.cs
+var strata = builder.AddStrataDb("strata");
+var products = strata.AddKeyspace("products");
+
+builder.AddProject<Projects.MyApi>("api")
+    .WithReference(products)
+    .WaitFor(strata);
+
+// Service Program.cs
+builder.AddStrataDbClient("products");
+```
+
 ## 2. Single-URL Configuration (`STRATA_STORE_URL`)
 
 Instead of writing a TOML file, you can point `strata-node` or `strata-cli` at any supported storage URL via `--store-url` or the `STRATA_STORE_URL` environment variable. Cloud adapters automatically use each provider's standard credential chain (AWS IRSA / Pod Identity / `~/.aws`, GCP ADC / Workload Identity, Azure Workload Identity / env vars).

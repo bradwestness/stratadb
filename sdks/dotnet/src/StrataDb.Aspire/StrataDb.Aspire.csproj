@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>StrataDb.Aspire</PackageId>
+    <Version>0.2.0</Version>
+    <Authors>Brad Westness</Authors>
+    <Description>.NET Aspire client integration for StrataDB: registers StrataClient in DI from Aspire connection strings with built-in health checks and keyed service support.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://stratadb.westness.cc</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/bradwestness/stratadb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>stratadb;aspire;database;client;di;healthchecks</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../StrataDb.Client/StrataDb.Client.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

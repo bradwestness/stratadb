@@ -71,8 +71,9 @@ flowchart LR
 ## Quick start
 
 ```bash
-# 1. Start a zero-config local dev node or multi-node cluster (no Docker or cloud account needed)
+# 1. Start a zero-config local dev node, emulator container, or multi-node cluster
 cargo run -p stratadb-server -- dev
+docker run --rm -p 8080:8080 -p 7000:7000 ghcr.io/bradwestness/stratadb-emulator:latest
 cargo run -p stratadb-cli -- local up --nodes 2 --dir /tmp/strata-local
 
 # 2. Certify any local directory or cloud bucket against OS1–OS11 and generate strata.toml

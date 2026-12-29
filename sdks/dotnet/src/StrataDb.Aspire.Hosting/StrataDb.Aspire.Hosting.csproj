@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>StrataDb.Aspire.Hosting</PackageId>
+    <Version>0.2.0</Version>
+    <Authors>Brad Westness</Authors>
+    <Description>.NET Aspire AppHost integration for running the lightweight in-memory StrataDB emulator container with HTTP/Connect, gRPC, Web Inspector, and /readyz health checks.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://stratadb.westness.cc</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/bradwestness/stratadb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>stratadb;aspire;aspire-hosting;database;emulator;testcontainers</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting" Version="17.0.2" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

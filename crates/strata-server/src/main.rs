@@ -4,10 +4,12 @@
 //! `STRATA_STORE_URL`, and full TOML configuration (`strata-node start --config`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use strata_node::{NodeConfig, TierProfile};
+use strata_server::healthcheck::{default_readyz_url, probe_ready, wait_for_shutdown_signal};
 use strata_server::{
     CliLogAdapter, CliTierProfile, LogAdapterKind, LogDeviceConfig, NetworkConfig, RunningNode,
     ServerConfig, SubstrateSection, dev_config, parse_peer_arg, parse_store_url,
@@ -29,28 +31,41 @@ enum Command {
     Dev(DevArgs),
     /// Starts a node from a TOML config file and/or `STRATA_STORE_URL`.
     Start(StartArgs),
+    /// Probes the HTTP `/readyz` endpoint and exits 0 iff ready (for container HEALTHCHECK).
+    Healthcheck(HealthcheckArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct HealthcheckArgs {
+    /// Explicit readiness URL (defaults to `STRATA_HTTP_ADDR` + `/readyz` or `http://127.0.0.1:8080/readyz`).
+    #[arg(long)]
+    url: Option<String>,
+
+    /// Probe timeout in milliseconds.
+    #[arg(long, default_value_t = 2_000)]
+    timeout_ms: u64,
 }
 
 #[derive(Debug, clap::Args)]
 struct DevArgs {
     /// Local data directory for `filesystem` mode.
-    #[arg(long, default_value = ".strata-local")]
+    #[arg(long, env = "STRATA_DATA_DIR", default_value = ".strata-local")]
     data_dir: PathBuf,
 
     /// Run completely in memory instead of persisting to `--data-dir`.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "STRATA_IN_MEMORY", default_value_t = false)]
     in_memory: bool,
 
     /// Node identifier.
-    #[arg(long, default_value = "dev-1")]
+    #[arg(long, env = "STRATA_NODE_ID", default_value = "dev-1")]
     node_id: String,
 
     /// Zone label.
-    #[arg(long, default_value = "local")]
+    #[arg(long, env = "STRATA_ZONE", default_value = "local")]
     zone: String,
 
     /// gRPC listen address (`host:port`).
-    #[arg(long, default_value = "127.0.0.1:7000")]
+    #[arg(long, env = "STRATA_LISTEN_ADDR", default_value = "127.0.0.1:7000")]
     listen_addr: String,
 
     /// Optional HTTP/JSON + Web Inspector + `/readyz` + `/metrics` listen address (`host:port`).
@@ -211,6 +226,12 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg = match cli.command {
+        Command::Healthcheck(args) => {
+            let url = args.url.unwrap_or_else(|| {
+                default_readyz_url(std::env::var("STRATA_HTTP_ADDR").ok().as_deref())
+            });
+            return probe_ready(&url, Duration::from_millis(args.timeout_ms.max(1))).await;
+        }
         Command::Dev(args) => {
             let mut cfg = dev_config(args.node_id, args.zone, &args.data_dir, args.in_memory);
             cfg.network.listen_addr = args.listen_addr;
@@ -238,7 +259,7 @@ async fn main() -> Result<()> {
         result = shutdown.wait_for(|stopping| *stopping) => {
             result.context("wait for runtime shutdown")?;
         }
-        result = tokio::signal::ctrl_c() => result.context("wait for shutdown signal")?,
+        result = wait_for_shutdown_signal() => result.context("wait for shutdown signal")?,
     }
     tracing::info!("draining gRPC server");
     running.shutdown().await?;
