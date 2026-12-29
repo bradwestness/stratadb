@@ -330,6 +330,10 @@ func validateRawTTL(args map[string]any) error {
 		if v < 1 {
 			return &StrataError{Kind: "InvalidArgument", Reason: "INVALID_TTL", Message: "ttl_seconds must be >= 1", Attempts: 1}
 		}
+	case float64:
+		if v < 1 || float64(int64(v)) != v {
+			return &StrataError{Kind: "InvalidArgument", Reason: "INVALID_TTL", Message: "ttl_seconds must be a whole integer >= 1", Attempts: 1}
+		}
 	}
 	return nil
 }

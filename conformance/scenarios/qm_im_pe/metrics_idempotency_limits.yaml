@@ -1,0 +1,45 @@
+# Query metrics pagination and retry resilience (`QM`, `RY`)
+id: QM-01
+area: QM
+title: Scan with include_metrics and pagination limit
+description: Seeds two keys and scans with include_metrics=true and limit=1.
+steps:
+  - op: put
+    args: {"key": ["qm", "p1"], "json": {"rank": 1}}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["qm", "p2"], "json": {"rank": 2}}
+    expect: {"ok": true}
+  - op: scan
+    args: {"pattern": ["qm", "*"], "limit": 1, "include_metrics": true}
+    expect: {"ok": true, "exact_count": 1}
+---
+id: RY-02
+area: RY
+title: Retry on HTTP 429 RateLimited with RetryAfter hint
+description: Injects one 429 RateLimited with retry_after_ms=10 and verifies the SDK retries and succeeds.
+steps:
+  - op: proxy_fault
+    args: {"kind": "status", "http_status": 429, "code": "RateLimited", "reason": "RATE_LIMITED", "retry_after_ms": 10}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["retry", "rate-429"], "json": {"title": "Backoff OK"}}
+    expect: {"ok": true, "min_attempts": 2}
+  - op: get
+    args: {"key": ["retry", "rate-429"]}
+    expect: {"ok": true, "doc_field": "title", "doc_value": "Backoff OK"}
+---
+id: RY-03
+area: RY
+title: Retry on transient TCP connection drop with automatic UUIDv7 idempotency
+description: Injects one connection drop via FaultProxy and verifies the SDK retries and succeeds cleanly.
+steps:
+  - op: proxy_fault
+    args: {"kind": "drop"}
+    expect: {"ok": true}
+  - op: put
+    args: {"key": ["retry", "drop-ry03"], "json": {"title": "Recovered"}}
+    expect: {"ok": true, "min_attempts": 2}
+  - op: get
+    args: {"key": ["retry", "drop-ry03"]}
+    expect: {"ok": true, "doc_field": "title", "doc_value": "Recovered"}

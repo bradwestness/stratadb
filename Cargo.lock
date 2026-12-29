@@ -2057,6 +2057,7 @@ dependencies = [
  "serde_json",
  "stratadb-client",
  "stratadb-keys",
+ "stratadb-node",
  "stratadb-proto",
  "stratadb-server",
  "tempfile",

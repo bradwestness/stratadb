@@ -1,5 +1,7 @@
-//! Connect / HTTP-JSON transport helper with retry + fail-closed checks for the Rust runner.
+//! Connect / HTTP-JSON transport helper with auth refresh, retry, and fail-closed checks for the Rust runner.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -9,13 +11,64 @@ use stratadb_client::{KeyspaceRef, MAX_CLIENT_DOC_BYTES, generate_uuidv7};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+#[derive(Clone, Default)]
+pub(crate) struct HttpAuthState {
+    pub bearer_token: Option<String>,
+    pub refresh_tokens: Arc<Vec<String>>,
+    pub refresh_idx: Arc<AtomicUsize>,
+}
+
+impl HttpAuthState {
+    pub(crate) fn current_token(&self) -> Option<String> {
+        if !self.refresh_tokens.is_empty() {
+            let idx = self
+                .refresh_idx
+                .load(Ordering::Relaxed)
+                .min(self.refresh_tokens.len() - 1);
+            return Some(self.refresh_tokens[idx].clone());
+        }
+        self.bearer_token.clone()
+    }
+
+    pub(crate) fn can_refresh(&self) -> bool {
+        self.refresh_tokens.len() > 1
+    }
+
+    pub(crate) fn advance_token(&self) -> Option<String> {
+        if self.refresh_tokens.is_empty() {
+            return None;
+        }
+        let max_idx = self.refresh_tokens.len() - 1;
+        let next = self
+            .refresh_idx
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some((cur + 1).min(max_idx))
+            })
+            .map_or(max_idx, |prev| (prev + 1).min(max_idx));
+        Some(self.refresh_tokens[next].clone())
+    }
+}
+
 pub(crate) async fn handle_http_op(
     base_url: &str,
     ks: &KeyspaceRef,
     max_retries: u32,
+    auth: &HttpAuthState,
     op: &str,
     args: &Value,
 ) -> RunnerResponse {
+    if matches!(op, "put" | "patch")
+        && let Some(ttl) = args.get("ttl_seconds")
+        && ttl.as_u64().is_none_or(|v| v == 0)
+    {
+        return RunnerResponse::failure(
+            "InvalidArgument",
+            "INVALID_TTL",
+            "ttl_seconds must be an integer >= 1",
+            false,
+            1,
+        );
+    }
     if op == "put" {
         let payload_len =
             serde_json::to_vec(args.get("json").unwrap_or(&Value::Null)).map_or(0, |b| b.len());
@@ -36,29 +89,44 @@ pub(crate) async fn handle_http_op(
     if let Some(obj) = payload.as_object_mut() {
         obj.entry("keyspace")
             .or_insert_with(|| json!({ "namespace": ks.namespace, "keyspace": ks.keyspace }));
-        if matches!(op, "put" | "patch" | "delete") && !obj.contains_key("idempotency_key") {
+        if matches!(op, "put" | "patch" | "delete" | "batch")
+            && !obj.contains_key("idempotency_key")
+        {
             obj.insert(
                 "idempotency_key".to_owned(),
                 Value::String(generate_uuidv7()),
             );
         }
     }
-    http_post_with_retry(base_url, path, &payload, max_retries).await
+    http_post_with_retry(base_url, path, &payload, max_retries, auth).await
 }
 
+const OP_PATHS: &[(&str, &str)] = &[
+    ("health", "/strata.v1.StrataAdmin/Health"),
+    ("get_routing", "/strata.v1.StrataAdmin/GetRouting"),
+    (
+        "describe_keyspace",
+        "/strata.v1.StrataAdmin/DescribeKeyspace",
+    ),
+    ("ensure_consumer", "/strata.v1.StrataAdmin/EnsureConsumer"),
+    ("put", "/strata.v1.StrataData/Put"),
+    ("get", "/strata.v1.StrataData/Get"),
+    ("get_many", "/strata.v1.StrataData/GetMany"),
+    ("patch", "/strata.v1.StrataData/Patch"),
+    ("delete", "/strata.v1.StrataData/Delete"),
+    ("batch", "/strata.v1.StrataData/Batch"),
+    ("scan", "/strata.v1.StrataData/Scan"),
+    ("explain", "/strata.v1.StrataData/Explain"),
+    ("snapshot", "/strata.v1.StrataData/Snapshot"),
+    ("subscribe", "/strata.v1.StrataFeed/Subscribe"),
+    ("checkpoint", "/strata.v1.StrataFeed/Checkpoint"),
+    ("get_checkpoints", "/strata.v1.StrataFeed/GetCheckpoints"),
+];
+
 fn op_to_connect_path(op: &str) -> Option<&'static str> {
-    Some(match op {
-        "health" => "/strata.v1.StrataAdmin/Health",
-        "get_routing" => "/strata.v1.StrataAdmin/GetRouting",
-        "put" => "/strata.v1.StrataData/Put",
-        "get" => "/strata.v1.StrataData/Get",
-        "get_many" => "/strata.v1.StrataData/GetMany",
-        "patch" => "/strata.v1.StrataData/Patch",
-        "delete" => "/strata.v1.StrataData/Delete",
-        "scan" => "/strata.v1.StrataData/Scan",
-        "explain" => "/strata.v1.StrataData/Explain",
-        _ => return None,
-    })
+    OP_PATHS
+        .iter()
+        .find_map(|(name, path)| (*name == op).then_some(*path))
 }
 
 async fn http_post_with_retry(
@@ -66,12 +134,20 @@ async fn http_post_with_retry(
     path: &str,
     payload: &Value,
     max_retries: u32,
+    auth: &HttpAuthState,
 ) -> RunnerResponse {
     let mut attempts = 0_u32;
+    let mut auth_refreshed = false;
+    let mut pending_token: Option<String> = None;
     loop {
         attempts = attempts.saturating_add(1);
-        match http_post_once(base_url, path, payload).await {
+        let token = pending_token.take().or_else(|| auth.current_token());
+        match http_post_once(base_url, path, payload, token.as_deref()).await {
             Ok((200, val)) => return check_http_success(val, attempts),
+            Ok((401, _)) if auth.can_refresh() && !auth_refreshed => {
+                auth_refreshed = true;
+                pending_token = auth.advance_token();
+            }
             Ok((status, val)) => {
                 if matches!(status, 429 | 503) && attempts <= max_retries {
                     let delay_ms = extract_retry_after_ms(&val).unwrap_or(10);
@@ -111,20 +187,30 @@ fn check_http_success(val: Value, attempts: u32) -> RunnerResponse {
 }
 
 fn extract_retry_after_ms(val: &Value) -> Option<u64> {
-    val.get("metadata")
-        .and_then(|m| m.get("retry_after_ms"))
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
+    val.get("retry_after_ms")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("metadata")
+                .and_then(|m| m.get("retry_after_ms"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+        })
 }
 
 fn map_http_failure(status: u16, val: &Value, attempts: u32) -> RunnerResponse {
     let reason = val.get("reason").and_then(Value::as_str).unwrap_or("");
     let kind = match (status, reason) {
+        (410, _) | (_, "POSITION_EXPIRED") => "PositionExpired",
         (409, "IDEMPOTENCY_CONFLICT") => "IdempotencyConflict",
         (409, _) => "VersionConflict",
         (412, "CONDITION_FAILED") => "ConditionFailed",
         (412, _) => "PatchFailed",
+        (404, "KEYSPACE_DROPPED") => "KeyspaceDropped",
+        (404, "KEYSPACE_NOT_FOUND") => "KeyspaceNotFound",
         (404, _) => "NotFound",
+        (400, "LIMIT_EXCEEDED") => "LimitExceeded",
         (400, _) => "InvalidArgument",
         (401, _) => "Unauthenticated",
         (403, _) => "PermissionDenied",
@@ -139,7 +225,12 @@ fn map_http_failure(status: u16, val: &Value, attempts: u32) -> RunnerResponse {
     RunnerResponse::failure(kind, reason, msg, false, attempts)
 }
 
-async fn http_post_once(base_url: &str, path: &str, payload: &Value) -> Result<(u16, Value)> {
+async fn http_post_once(
+    base_url: &str,
+    path: &str,
+    payload: &Value,
+    bearer_token: Option<&str>,
+) -> Result<(u16, Value)> {
     let host_port = base_url
         .trim_start_matches("http://")
         .trim_start_matches("https://")
@@ -148,8 +239,9 @@ async fn http_post_once(base_url: &str, path: &str, payload: &Value) -> Result<(
         .await
         .with_context(|| format!("connect {host_port}"))?;
     let body = serde_json::to_vec(payload)?;
+    let auth_header = bearer_token.map_or_default(|tok| format!("Authorization: Bearer {tok}\r\n"));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(req.as_bytes()).await?;

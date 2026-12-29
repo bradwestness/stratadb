@@ -35,17 +35,47 @@ while ((line = await Console.In.ReadLineAsync()) is not null)
 }
 client?.Dispose();
 
+TokenProvider? BuildTokenProvider(JsonNode? raw)
+{
+    if (raw is not JsonArray arr || arr.Count == 0)
+    {
+        return null;
+    }
+    var tokens = arr.Select(n => n?.GetValue<string>() ?? "").ToArray();
+    var idx = 0;
+    var gate = new object();
+    return (forceRefresh, _) =>
+    {
+        string tok;
+        lock (gate)
+        {
+            if (forceRefresh && idx + 1 < tokens.Length)
+            {
+                idx++;
+            }
+            tok = tokens[idx];
+        }
+        return Task.FromResult(new AccessToken(tok, DateTimeOffset.UtcNow.AddHours(1)));
+    };
+}
+
 async Task<(string, bool)> HandleAsync(string op, JsonObject args)
 {
     switch (op)
     {
         case "configure":
             client?.Dispose();
-            client = new StrataClient(
-                args["base_url"]?.GetValue<string>() ?? "",
-                args["namespace"]?.GetValue<string>() ?? "default",
-                args["keyspace"]?.GetValue<string>() ?? "default",
-                args["max_retries"]?.GetValue<int>() ?? 3);
+            var provider = BuildTokenProvider(args["refresh_tokens"]);
+            var bearer = provider is null ? args["bearer_token"]?.GetValue<string>() : null;
+            client = new StrataClient(new StrataClientOptions
+            {
+                BaseUrl = args["base_url"]?.GetValue<string>() ?? "",
+                DefaultNamespace = args["namespace"]?.GetValue<string>() ?? "default",
+                DefaultKeyspace = args["keyspace"]?.GetValue<string>() ?? "default",
+                MaxRetries = args["max_retries"]?.GetValue<int>() ?? 3,
+                BearerToken = bearer,
+                TokenProvider = provider,
+            });
             return (OkJson(new JsonObject { ["configured"] = true }, 1), false);
         case "encode_key":
             var elems = ParseTypedElements(args["elements"]);
@@ -66,17 +96,32 @@ async Task<(string, bool)> HandleAsync(string op, JsonObject args)
             {
                 throw new StrataException("InvalidArgument", "runner not configured", "NOT_CONFIGURED");
             }
+            var ksObj = args["keyspace"] as JsonObject;
+            var ns = ksObj?["namespace"]?.GetValue<string>();
+            var ks = ksObj?["keyspace"]?.GetValue<string>();
             var res = op switch
             {
                 "health" => await client.HealthAsync(),
-                "get_routing" => await client.GetRoutingAsync(),
+                "get_routing" => await client.GetRoutingAsync(ns, ks),
+                "describe_keyspace" => await client.DescribeKeyspaceAsync(ns, ks),
                 "put" => await client.PutAsync(args),
                 "get" => await client.GetAsync(args),
                 "get_many" => await client.GetManyAsync(args),
                 "patch" => await client.PatchAsync(args),
                 "delete" => await client.DeleteAsync(args),
+                "batch" => await client.BatchAsync(args),
                 "scan" => await client.ScanAsync(args),
                 "explain" => await client.ExplainAsync(args),
+                "snapshot" => await client.SnapshotAsync(args),
+                "ensure_consumer" => await client.EnsureConsumerAsync(
+                    args["consumer_group"]?.GetValue<string>() ?? "",
+                    args["principal"]?.GetValue<string>() ?? "dotnet-runner",
+                    ns,
+                    ks),
+                "subscribe" => await client.SubscribeBatchAsync(args),
+                "checkpoint" => await client.CheckpointAsync(args),
+                "get_checkpoints" => await client.GetCheckpointsAsync(
+                    args["consumer_group"]?.GetValue<string>() ?? "", ns, ks),
                 _ => throw new StrataException("InvalidArgument", $"unsupported op '{op}'", "UNKNOWN_OP"),
             };
             return (OkJson(JsonNode.Parse(res.Value.GetRawText()), res.Attempts), false);

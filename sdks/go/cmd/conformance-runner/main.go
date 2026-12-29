@@ -12,6 +12,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	stratadb "github.com/bradwestness/stratadb/sdks/go"
 )
@@ -99,6 +101,27 @@ func emit(w *bufio.Writer, resp runnerResp) {
 	_ = w.Flush()
 }
 
+func buildTokenProvider(raw any) stratadb.TokenProvider {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	tokens := make([]string, len(arr))
+	for i, item := range arr {
+		tokens[i], _ = item.(string)
+	}
+	var mu sync.Mutex
+	idx := 0
+	return func(_ context.Context, forceRefresh bool) (stratadb.AccessToken, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if forceRefresh && idx+1 < len(tokens) {
+			idx++
+		}
+		return stratadb.AccessToken{Token: tokens[idx], ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+}
+
 func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 	args := req.Args
 	if args == nil {
@@ -107,6 +130,9 @@ func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 	ctx := context.Background()
 	switch req.Op {
 	case "configure":
+		if *clientPtr != nil {
+			_ = (*clientPtr).Close()
+		}
 		baseURL, _ := args["base_url"].(string)
 		ns, _ := args["namespace"].(string)
 		ks, _ := args["keyspace"].(string)
@@ -114,11 +140,18 @@ func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 		if f, ok := args["max_retries"].(float64); ok {
 			maxRetries = int(f)
 		}
+		provider := buildTokenProvider(args["refresh_tokens"])
+		bearer := ""
+		if provider == nil {
+			bearer, _ = args["bearer_token"].(string)
+		}
 		*clientPtr = stratadb.NewClient(stratadb.ClientConfig{
-			BaseURL:    baseURL,
-			Namespace:  ns,
-			Keyspace:   ks,
-			MaxRetries: maxRetries,
+			BaseURL:       baseURL,
+			Namespace:     ns,
+			Keyspace:      ks,
+			MaxRetries:    maxRetries,
+			BearerToken:   bearer,
+			TokenProvider: provider,
 		})
 		return okJSON(map[string]any{"configured": true}, 1), false
 	case "encode_key":
@@ -143,6 +176,9 @@ func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 		}
 		return okJSON(map[string]any{"count": len(parsed)}, 1), false
 	case "close":
+		if *clientPtr != nil {
+			_ = (*clientPtr).Close()
+		}
 		return okJSON(map[string]any{"closed": true}, 1), true
 	default:
 		if *clientPtr == nil {
@@ -157,11 +193,16 @@ func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 }
 
 func dispatchRPC(ctx context.Context, c *stratadb.Client, op string, args map[string]any) (stratadb.CallResult, error) {
+	ksMap, _ := args["keyspace"].(map[string]any)
+	ns, _ := ksMap["namespace"].(string)
+	ks, _ := ksMap["keyspace"].(string)
 	switch op {
 	case "health":
 		return c.Health(ctx)
 	case "get_routing":
 		return c.GetRouting(ctx)
+	case "describe_keyspace":
+		return c.DescribeKeyspace(ctx, ns, ks)
 	case "put":
 		return c.Put(ctx, args)
 	case "get":
@@ -172,10 +213,25 @@ func dispatchRPC(ctx context.Context, c *stratadb.Client, op string, args map[st
 		return c.Patch(ctx, args)
 	case "delete":
 		return c.Delete(ctx, args)
+	case "batch":
+		return c.Batch(ctx, args)
 	case "scan":
 		return c.Scan(ctx, args)
 	case "explain":
 		return c.Explain(ctx, args)
+	case "snapshot":
+		return c.Snapshot(ctx, args)
+	case "ensure_consumer":
+		cg, _ := args["consumer_group"].(string)
+		pr, _ := args["principal"].(string)
+		return c.EnsureConsumer(ctx, cg, pr, ns, ks)
+	case "subscribe":
+		return c.SubscribeBatch(ctx, args)
+	case "checkpoint":
+		return c.Checkpoint(ctx, args)
+	case "get_checkpoints":
+		cg, _ := args["consumer_group"].(string)
+		return c.GetCheckpoints(ctx, cg, ns, ks)
 	default:
 		return stratadb.CallResult{}, &stratadb.StrataError{Kind: "InvalidArgument", Reason: "UNKNOWN_OP", Message: fmt.Sprintf("unsupported op %q", op), Attempts: 1}
 	}

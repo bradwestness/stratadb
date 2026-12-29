@@ -30,7 +30,7 @@ internal static class ParityTests
             _ = new PutOptions { Ttl = TimeSpan.FromMilliseconds(500) }.ResolveValidatedTtlSeconds();
             throw new Exception("expected sub-second TTL to be rejected");
         }
-        catch (StrataException ex) when (ex.Kind == "InvalidRequest") { }
+        catch (StrataException ex) when (ex.Kind == "InvalidArgument") { }
 
         // Naive DateTime rejected client-side (§3)
         try
@@ -38,7 +38,7 @@ internal static class ParityTests
             _ = StrataKey.Of(new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Unspecified)).ToJsonArray();
             throw new Exception("expected naive DateTime to be rejected");
         }
-        catch (StrataException ex) when (ex.Kind == "InvalidRequest") { }
+        catch (StrataException ex) when (ex.Kind == "InvalidArgument") { }
 
         // UTC DateTimeOffset accepted
         var tsArr = StrataKey.Of(DateTimeOffset.UnixEpoch.AddSeconds(42)).ToJsonArray();

@@ -4,11 +4,14 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Thin JVM stdio JSON-lines conformance runner ({@code specs/conformance.md} §1.3). */
 public final class ConformanceRunner {
@@ -38,6 +41,7 @@ public final class ConformanceRunner {
                                 ? (Map<String, Object>) m
                                 : Map.of();
                 if ("close".equals(op)) {
+                    if (client != null) client.close();
                     shouldClose = true;
                     out = okJson(Map.of("closed", true), 1);
                 } else {
@@ -54,15 +58,36 @@ public final class ConformanceRunner {
         }
     }
 
+    private static TokenProvider buildTokenProvider(Object raw) {
+        if (!(raw instanceof List<?> arr) || arr.isEmpty()) {
+            return null;
+        }
+        List<String> tokens = new ArrayList<>(arr.size());
+        for (Object item : arr) {
+            tokens.add(String.valueOf(item));
+        }
+        AtomicInteger idx = new AtomicInteger(0);
+        return forceRefresh -> {
+            int i = forceRefresh ? idx.updateAndGet(cur -> Math.min(cur + 1, tokens.size() - 1)) : idx.get();
+            return TokenProvider.AccessToken.of(tokens.get(i), Instant.now().plusSeconds(3600));
+        };
+    }
+
     private String handle(String op, Map<String, Object> args) {
         return switch (op) {
             case "configure" -> {
+                if (this.client != null) this.client.close();
                 String baseUrl = String.valueOf(args.getOrDefault("base_url", ""));
                 String ns = String.valueOf(args.getOrDefault("namespace", "default"));
                 String ks = String.valueOf(args.getOrDefault("keyspace", "default"));
                 int maxRetries =
                         args.get("max_retries") instanceof Number n ? n.intValue() : 3;
-                this.client = new StrataClient(baseUrl, ns, ks, maxRetries, null);
+                TokenProvider provider = buildTokenProvider(args.get("refresh_tokens"));
+                String bearer =
+                        provider == null && args.get("bearer_token") instanceof String s ? s : null;
+                this.client =
+                        new StrataClient(
+                                baseUrl, ns, ks, maxRetries, bearer, provider, Duration.ofMinutes(5));
                 yield okJson(Map.of("configured", true), 1);
             }
             case "encode_key" -> {
@@ -88,17 +113,37 @@ public final class ConformanceRunner {
         if (client == null) {
             throw new StrataException("InvalidArgument", "runner not configured");
         }
+        String ns = null;
+        String ks = null;
+        if (args.get("keyspace") instanceof Map<?, ?> km) {
+            if (km.get("namespace") instanceof String s) ns = s;
+            if (km.get("keyspace") instanceof String s) ks = s;
+        }
         StrataClient.CallResult res =
                 switch (op) {
                     case "health" -> client.health();
                     case "get_routing" -> client.getRouting();
+                    case "describe_keyspace" -> client.describeKeyspace(ns, ks);
                     case "put" -> client.put(args);
                     case "get" -> client.get(args);
                     case "get_many" -> client.getMany(args);
                     case "patch" -> client.patch(args);
                     case "delete" -> client.delete(args);
+                    case "batch" -> client.batch(args);
                     case "scan" -> client.scan(args);
                     case "explain" -> client.explain(args);
+                    case "snapshot" -> client.snapshot(args);
+                    case "ensure_consumer" ->
+                            client.ensureConsumer(
+                                    String.valueOf(args.getOrDefault("consumer_group", "")),
+                                    String.valueOf(args.getOrDefault("principal", "jvm-runner")),
+                                    ns,
+                                    ks);
+                    case "subscribe" -> client.subscribeBatch(args);
+                    case "checkpoint" -> client.checkpoint(args);
+                    case "get_checkpoints" ->
+                            client.getCheckpoints(
+                                    String.valueOf(args.getOrDefault("consumer_group", "")), ns, ks);
                     default -> throw new StrataException("InvalidArgument", "unsupported op: " + op);
                 };
         return okJson(res.value(), res.attempts());

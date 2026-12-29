@@ -138,6 +138,7 @@ public sealed class StrataClient : IDisposable
 
     public Task<CallResult> PutAsync(JsonObject args, CancellationToken ct = default)
     {
+        ValidateRawTtl(args);
         var docBytes = Encoding.UTF8.GetByteCount(args["json"]?.ToJsonString() ?? "null");
         if (docBytes > MaxClientDocBytes)
         {
@@ -152,8 +153,11 @@ public sealed class StrataClient : IDisposable
     public Task<CallResult> GetManyAsync(JsonObject args, CancellationToken ct = default) =>
         PostRpcAsync("/strata.v1.StrataData/GetMany", WithDefaults(args, false), isWrite: false, ct);
 
-    public Task<CallResult> PatchAsync(JsonObject args, CancellationToken ct = default) =>
-        PostRpcAsync("/strata.v1.StrataData/Patch", WithDefaults(args, true), isWrite: true, ct);
+    public Task<CallResult> PatchAsync(JsonObject args, CancellationToken ct = default)
+    {
+        ValidateRawTtl(args);
+        return PostRpcAsync("/strata.v1.StrataData/Patch", WithDefaults(args, true), isWrite: true, ct);
+    }
 
     public Task<CallResult> DeleteAsync(JsonObject args, CancellationToken ct = default) =>
         PostRpcAsync("/strata.v1.StrataData/Delete", WithDefaults(args, true), isWrite: true, ct);
@@ -239,6 +243,17 @@ public sealed class StrataClient : IDisposable
             }
         }
         throw new StrataException("IndexNotQueryable", $"index {indexName} not found", "MISSING");
+    }
+
+    private static void ValidateRawTtl(JsonObject args)
+    {
+        if (args.TryGetPropertyValue("ttl_seconds", out var ttlNode) && ttlNode is JsonValue val)
+        {
+            if (val.TryGetValue<double>(out var d) && (d < 1.0 || Math.Truncate(d) != d || double.IsNaN(d)))
+            {
+                throw new StrataException("InvalidArgument", $"ttl_seconds must be a whole integer >= 1 (got {d})", "INVALID_TTL");
+            }
+        }
     }
 
     private (string Ns, string Ks) ResolveKeyspaceName(string raw)
