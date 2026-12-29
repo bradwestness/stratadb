@@ -1,4 +1,6 @@
-//! Periodic `cluster/nodes/{node_id}` liveness renewal task for [`crate::RunningNode`].
+//! Periodic `cluster/nodes/{node_id}` liveness renewal task for [`crate::RunningNode`],
+//! sharing its [`LivenessRenewer`] with [`crate::grpc::ServerContext`] so `DrainNode`
+//! publishes `capabilities.draining` immediately without heartbeat sequence races.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use strata_node::coord::{LivenessRenewer, NodeCapabilities};
 use strata_substrate::Env;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::env::ServerEnv;
@@ -40,15 +42,30 @@ pub(super) fn build_liveness_renewer(
 
 pub(super) fn spawn_liveness_task(
     env: Arc<ServerEnv>,
-    renewer: LivenessRenewer,
+    renewer: Arc<Mutex<LivenessRenewer>>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    spawn_liveness_task_with_interval(env, renewer, shutdown_rx, LIVENESS_RENEW_INTERVAL)
+    spawn_shared_liveness_task_with_interval(env, renewer, shutdown_rx, LIVENESS_RENEW_INTERVAL)
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
     env: Arc<E>,
-    mut renewer: LivenessRenewer,
+    renewer: LivenessRenewer,
+    shutdown_rx: watch::Receiver<bool>,
+    interval: Duration,
+) -> JoinHandle<()> {
+    spawn_shared_liveness_task_with_interval(
+        env,
+        Arc::new(Mutex::new(renewer)),
+        shutdown_rx,
+        interval,
+    )
+}
+
+fn spawn_shared_liveness_task_with_interval<E: Env + 'static>(
+    env: Arc<E>,
+    renewer: Arc<Mutex<LivenessRenewer>>,
     mut shutdown_rx: watch::Receiver<bool>,
     interval: Duration,
 ) -> JoinHandle<()> {
@@ -62,7 +79,10 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
             if *shutdown_rx.borrow() {
                 break;
             }
-            let renew_fut = renewer.renew(env.as_ref());
+            let renew_fut = async {
+                let mut guard = renewer.lock().await;
+                guard.renew(env.as_ref()).await
+            };
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => break,

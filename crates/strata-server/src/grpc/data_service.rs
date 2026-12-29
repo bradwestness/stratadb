@@ -31,7 +31,7 @@ mod get_many;
 mod index_scan;
 mod index_write;
 mod mutation;
-mod oblog;
+pub(super) mod oblog;
 mod reads;
 pub(crate) mod routing_guard;
 mod scan;

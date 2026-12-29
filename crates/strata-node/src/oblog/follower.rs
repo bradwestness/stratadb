@@ -103,6 +103,12 @@ impl OblogFollower {
         self.hot_docs.get(key)
     }
 
+    /// Returns all warm cached documents in key order.
+    #[must_use]
+    pub const fn documents(&self) -> &BTreeMap<Bytes, WarmDocument> {
+        &self.hot_docs
+    }
+
     /// Returns all applied committed frames in ascending position order.
     #[must_use]
     pub fn committed_frames(&self) -> &[CommittedOblogFrame] {

@@ -1,0 +1,133 @@
+//! Control-plane operational helpers on [`ServerContext`]: liveness draining propagation,
+//! test hooks, zero-seed peer discovery refresh, DR mirroring, membership reconciliation,
+//! failover trigger, expiry sweep, and idle consumer cleanup.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use anyhow::Result;
+use strata_node::catalog::{KeyspaceState, list_all_keyspace_schemas, sweep_idle_consumers};
+use strata_node::coord::{LivenessRenewer, LivenessTracker, StormGuard};
+use strata_node::dr::MirrorFlushReport;
+use strata_node::repl::{ReconfigAction, ReconfigPolicy};
+use strata_substrate::{Clock, Env};
+use tokio::sync::Mutex;
+
+use crate::runtime::{discovery_runtime, dr_runtime, expiry_runtime, repl_runtime};
+
+use super::ServerContext;
+use super::test_control::TestHooksState;
+
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+impl ServerContext {
+    /// Attaches the node's shared [`LivenessRenewer`] so `DrainNode` publishes draining status
+    /// immediately to `cluster/nodes/{node_id}`.
+    pub(crate) async fn attach_liveness_renewer(&self, renewer: Arc<Mutex<LivenessRenewer>>) {
+        *self.liveness_renewer.write().await = Some(renewer);
+    }
+
+    /// Updates `capabilities.draining` on the shared [`LivenessRenewer`] and publishes an
+    /// immediate liveness renewal to object storage if attached, rolling back on failure.
+    pub(crate) async fn publish_draining_liveness(&self, draining: bool) -> Result<()> {
+        let maybe_renewer = self.liveness_renewer.read().await.clone();
+        if let Some(renewer) = maybe_renewer {
+            let mut guard = renewer.lock().await;
+            let previous = guard.is_draining();
+            guard.set_draining(draining);
+            if let Err(err) = guard.renew(self.env.as_ref()).await {
+                guard.set_draining(previous);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches conformance [`TestHooksState`] to this server context.
+    pub fn attach_test_hooks(&self, hooks: TestHooksState) {
+        let mut guard = self
+            .test_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(hooks);
+    }
+
+    /// Returns a cloned handle to attached [`TestHooksState`], if mounted.
+    #[must_use]
+    pub fn test_hooks(&self) -> Option<TestHooksState> {
+        self.test_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns `true` if `peer_node_id` is currently severed by a `TestControl::CutPeerLink` hook.
+    #[must_use]
+    pub fn is_peer_cut(&self, peer_node_id: &str) -> bool {
+        self.test_hooks()
+            .is_some_and(|hooks| hooks.snapshot().cut_peers.contains(peer_node_id))
+    }
+
+    /// Runs one deterministic zero-seed peer discovery pass from `cluster/nodes/*`.
+    pub async fn refresh_discovered_peers_once(&self) -> Result<usize> {
+        discovery_runtime::refresh_peers_once(self).await
+    }
+
+    /// Runs one deterministic DR mirroring pass to `[substrate.secondary]`, if configured.
+    pub async fn run_dr_mirror_once(&self) -> Result<Option<MirrorFlushReport>> {
+        dr_runtime::mirror_once(self).await
+    }
+
+    /// Runs one deterministic replication membership reconciliation pass on the primary owner.
+    pub async fn run_membership_reconcile_once(
+        &self,
+        policy: &ReconfigPolicy,
+    ) -> Result<ReconfigAction> {
+        repl_runtime::reconcile_membership_once(self, policy).await
+    }
+
+    /// Runs one standard RF=2/RF=3 failover attempt on a non-owner replica.
+    pub async fn try_standard_failover_once(
+        &self,
+        tracker: &mut LivenessTracker,
+        storm_guard: &mut StormGuard,
+    ) -> Result<bool> {
+        repl_runtime::try_standard_failover_once(
+            self,
+            tracker,
+            storm_guard,
+            self.configured_group_depth,
+        )
+        .await
+    }
+
+    /// Runs one TTL expiry sweep across the primary partition and all dynamically mounted
+    /// partitions, returning the total number of expired documents deleted.
+    pub async fn run_expiry_sweep_all_once(&self) -> Result<u64> {
+        expiry_runtime::sweep_all_once(self).await
+    }
+
+    /// Runs idle consumer cleanup across all active catalog keyspaces, returning the total
+    /// number of dropped consumer groups.
+    pub async fn run_consumer_cleanup_once(&self) -> Result<u64> {
+        let now_ms = (self.env.clock().wall().0 / 1_000).max(1);
+        let schemas =
+            list_all_keyspace_schemas(self.env.primary_store(), DEFAULT_GENERATION).await?;
+        let mut total_dropped = 0_u64;
+        for schema in schemas {
+            if schema.state != KeyspaceState::Active {
+                continue;
+            }
+            let dropped = sweep_idle_consumers(
+                self.env.as_ref(),
+                DEFAULT_GENERATION,
+                &schema.namespace,
+                &schema.keyspace,
+                now_ms,
+            )
+            .await?;
+            total_dropped = total_dropped.saturating_add(dropped.len() as u64);
+        }
+        Ok(total_dropped)
+    }
+}

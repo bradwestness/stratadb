@@ -4,7 +4,7 @@
 //! clusters (`specs/conformance.md` §1); never exposed by [`super::build_grpc_router`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use strata_proto::testing::v1 as tv1;
 use strata_proto::testing::v1::test_control_server::{TestControl, TestControlServer};
@@ -64,13 +64,24 @@ impl TestHooksState {
 #[derive(Clone, Debug)]
 pub struct TestControlService {
     hooks: TestHooksState,
+    ctx: Option<Weak<ServerContext>>,
 }
 
 impl TestControlService {
-    /// Creates a new `TestControl` service backed by `hooks`.
+    /// Creates a new standalone `TestControl` service backed by `hooks`.
     #[must_use]
     pub const fn new(hooks: TestHooksState) -> Self {
-        Self { hooks }
+        Self { hooks, ctx: None }
+    }
+
+    /// Creates a `TestControl` service attached to a live [`ServerContext`].
+    #[must_use]
+    pub fn with_context(ctx: &Arc<ServerContext>, hooks: TestHooksState) -> Self {
+        ctx.attach_test_hooks(hooks.clone());
+        Self {
+            hooks,
+            ctx: Some(Arc::downgrade(ctx)),
+        }
     }
 }
 
@@ -166,27 +177,39 @@ impl TestControl for TestControlService {
         &self,
         _request: Request<tv1::RunExpirySweepRequest>,
     ) -> Result<Response<tv1::RunExpirySweepResponse>, Status> {
-        let mut count = 0_u64;
+        let mut sweep_runs = 0_u64;
         self.hooks.mutate(|h| {
             h.expiry_sweeps_run = h.expiry_sweeps_run.saturating_add(1);
-            count = h.expiry_sweeps_run;
+            sweep_runs = h.expiry_sweeps_run;
         });
-        Ok(Response::new(tv1::RunExpirySweepResponse {
-            expired_count: count,
-        }))
+        let expired_count = if let Some(ctx) = self.ctx.as_ref().and_then(Weak::upgrade) {
+            ctx.run_expiry_sweep_all_once()
+                .await
+                .map_err(|e| Status::internal(format!("expiry sweep failed: {e}")))?
+        } else {
+            sweep_runs
+        };
+        Ok(Response::new(tv1::RunExpirySweepResponse { expired_count }))
     }
 
     async fn run_consumer_cleanup(
         &self,
         _request: Request<tv1::RunConsumerCleanupRequest>,
     ) -> Result<Response<tv1::RunConsumerCleanupResponse>, Status> {
-        let mut count = 0_u64;
+        let mut cleanup_runs = 0_u64;
         self.hooks.mutate(|h| {
             h.consumer_cleanups_run = h.consumer_cleanups_run.saturating_add(1);
-            count = h.consumer_cleanups_run;
+            cleanup_runs = h.consumer_cleanups_run;
         });
+        let dropped_groups = if let Some(ctx) = self.ctx.as_ref().and_then(Weak::upgrade) {
+            ctx.run_consumer_cleanup_once()
+                .await
+                .map_err(|e| Status::internal(format!("consumer cleanup failed: {e}")))?
+        } else {
+            cleanup_runs
+        };
         Ok(Response::new(tv1::RunConsumerCleanupResponse {
-            dropped_groups: count,
+            dropped_groups,
         }))
     }
 
@@ -195,6 +218,7 @@ impl TestControl for TestControlService {
         request: Request<tv1::CutPeerLinkRequest>,
     ) -> Result<Response<tv1::TestControlAck>, Status> {
         let req = request.into_inner();
+        let peer_id = req.peer_node_id.clone();
         self.hooks.mutate(|h| {
             if req.cut {
                 h.cut_peers.insert(req.peer_node_id);
@@ -202,6 +226,13 @@ impl TestControl for TestControlService {
                 h.cut_peers.remove(&req.peer_node_id);
             }
         });
+        if let Some(ctx) = self.ctx.as_ref().and_then(Weak::upgrade) {
+            if req.cut {
+                let _ = ctx.env.remove_peer(&peer_id);
+            } else {
+                let _ = ctx.refresh_discovered_peers_once().await;
+            }
+        }
         Ok(Response::new(tv1::TestControlAck {
             ok: true,
             active_hook: "cut_peer_link".to_owned(),
@@ -213,6 +244,9 @@ impl TestControl for TestControlService {
         _request: Request<tv1::ResetHooksRequest>,
     ) -> Result<Response<tv1::TestControlAck>, Status> {
         self.hooks.reset();
+        if let Some(ctx) = self.ctx.as_ref().and_then(Weak::upgrade) {
+            let _ = ctx.refresh_discovered_peers_once().await;
+        }
         Ok(Response::new(tv1::TestControlAck {
             ok: true,
             active_hook: "reset_hooks".to_owned(),
@@ -226,5 +260,7 @@ pub fn build_grpc_router_with_test_control(
     ctx: &Arc<ServerContext>,
     hooks: TestHooksState,
 ) -> Router {
-    build_grpc_router(ctx).add_service(TestControlServer::new(TestControlService::new(hooks)))
+    build_grpc_router(ctx).add_service(TestControlServer::new(TestControlService::with_context(
+        ctx, hooks,
+    )))
 }

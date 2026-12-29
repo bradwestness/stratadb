@@ -7,20 +7,36 @@ use anyhow::{Context, Result};
 use rand::RngCore;
 use strata_node::TierProfile;
 use strata_node::coord::{CoordError, PartitionHead, RetentionClass, create_head, load_head};
+use strata_node::doc::{DocLogRecord, DocumentVersion};
 use strata_node::oblog::{
-    CoalescedNodeEpochChecker, OblogConfig, OblogOwner, takeover_oblog_partition,
+    CoalescedNodeEpochChecker, OblogConfig, OblogFollower, OblogOwner, takeover_oblog_partition,
 };
-use strata_substrate::Env;
+use strata_node::repl::StleKind;
+use strata_substrate::{Clock, Env};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::grpc::{ServerContext, StatelessRuntime};
+use crate::grpc::{OblogIdempotencyCache, ServerContext, StatelessRuntime};
+
+/// Activates or takes over a stateless `object`/`memory-object` runtime on `ctx` during a live
+/// transition (`UnsafeRecover` or `R1` profile switch) using `ctx.env`'s boot incarnation.
+pub(crate) async fn activate_stateless_on_context(
+    ctx: &ServerContext,
+    profile: TierProfile,
+) -> Result<()> {
+    let incarnation = ctx
+        .env
+        .local_node_epoch(&ctx.node_id)
+        .unwrap_or(NonZeroU64::MIN);
+    let _task = start_stateless(ctx, profile, incarnation, OblogConfig::default()).await?;
+    Ok(())
+}
 
 /// Bootstraps or takes over a stateless `object`/`memory-object` partition on `ctx`,
 /// spawns its unified Phase 2.1 segment uploader, installs the active `OblogOwner` and
 /// coalesced node-wide read-index checker, and returns the uploader background task.
 pub(super) async fn start_stateless(
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     profile: TierProfile,
     incarnation: NonZeroU64,
     config: OblogConfig,
@@ -84,16 +100,53 @@ pub(super) async fn start_stateless(
         Err(err) => return Err(err).context("load stateless partition head"),
     };
 
+    let now_us = i64::try_from(ctx.env.clock().wall().0).unwrap_or(i64::MAX);
+    let idempotency = rehydrate_oblog_idempotency(&owner, now_us);
+    let follower = if profile == TierProfile::MemoryObject {
+        let mut warm = OblogFollower::new(&ctx.partition_id)
+            .context("construct warm memory-object follower cache")?;
+        let _ = warm.catch_up_from_owner(&owner);
+        Some(Arc::new(Mutex::new(warm)))
+    } else {
+        None
+    };
+
     let epoch_checker = Arc::new(CoalescedNodeEpochChecker::new(
         ctx.node_id.clone(),
         incarnation,
     ));
     *ctx.stateless.write().await = Some(StatelessRuntime {
         owner: Arc::new(Mutex::new(owner)),
+        follower,
         epoch_checker,
+        idempotency: Arc::new(Mutex::new(idempotency)),
     });
     ctx.set_ready(true);
     Ok(uploader_task)
+}
+
+fn rehydrate_oblog_idempotency(owner: &OblogOwner, now_us: i64) -> OblogIdempotencyCache {
+    let mut idempotency = OblogIdempotencyCache::new();
+    let mut latest_hlc_us = now_us;
+    for frame in owner.committed_frames() {
+        if frame.kind != StleKind::Write {
+            continue;
+        }
+        if let Ok(rec) = DocLogRecord::decode(&frame.payload) {
+            latest_hlc_us = latest_hlc_us.max(rec.updated_at_micros);
+            if rec.idempotency_key.is_some() {
+                idempotency.record_from_log(
+                    DocumentVersion {
+                        epoch: frame.epoch,
+                        position: frame.position,
+                    },
+                    &rec,
+                    latest_hlc_us,
+                );
+            }
+        }
+    }
+    idempotency
 }
 
 #[cfg(test)]
@@ -124,6 +177,7 @@ mod tests {
                     adapter: FilesystemTag::Filesystem,
                     path: dir.join("store"),
                 }),
+                secondary: None,
                 log: None,
             },
             network: NetworkConfig {

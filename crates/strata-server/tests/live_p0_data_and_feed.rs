@@ -343,6 +343,7 @@ async fn start_two_node_cluster() -> (TempDir, RunningNode, RunningNode) {
                 adapter: FilesystemTag::Filesystem,
                 path: obj_dir.clone(),
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: jdir.to_path_buf(),

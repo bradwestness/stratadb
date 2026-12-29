@@ -93,6 +93,7 @@ pub struct ServerConfig {
 /// Networking, peer directory, and single-partition bootstrap settings (`[network]`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct NetworkConfig {
     /// Socket address to bind the gRPC listener on (e.g. `127.0.0.1:7000` or `127.0.0.1:0`).
     #[serde(default = "default_listen_addr")]
@@ -149,6 +150,9 @@ pub struct NetworkConfig {
     /// Optional TLS/mTLS and OIDC/RBAC security settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<Box<SecurityConfig>>,
+    /// Enable live automatic replication shrink/regrow and standard RF=2/RF=3 failover watchdog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_auto_membership: bool,
 }
 
 /// Operator-verified protection for full-profile archives in one generation.
@@ -191,6 +195,7 @@ impl Default for NetworkConfig {
                 default_cloud_journal_reclaim_authority_timeout_secs(),
             protected_archive: None,
             security: None,
+            enable_auto_membership: false,
         }
     }
 }
@@ -220,6 +225,8 @@ fn default_keyspace() -> String {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SubstrateSection {
     pub primary: PrimaryStoreConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<PrimaryStoreConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogDeviceConfig>,
 }
@@ -428,7 +435,11 @@ pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: boo
             allow_volatile_log: in_memory,
             default_profile: TierProfile::Full,
         },
-        substrate: SubstrateSection { primary, log },
+        substrate: SubstrateSection {
+            primary,
+            secondary: None,
+            log,
+        },
         network: NetworkConfig::default(),
     }
 }

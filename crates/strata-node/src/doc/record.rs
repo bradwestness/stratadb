@@ -26,7 +26,7 @@ const MUTATION_PATCH: u8 = 0x02;
 const MUTATION_DELETE: u8 = 0x03;
 const MUTATION_NOOP_DELETE: u8 = 0x04;
 /// Fixed header overhead in bytes before `idempotency_key` and encoded mutations.
-pub(crate) const DOC_RECORD_HEADER_BYTES: usize = 22;
+pub const DOC_RECORD_HEADER_BYTES: usize = 22;
 
 /// Top-level logical request kind recorded in [`DocLogRecord`] for exact idempotent replay (`I6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +88,8 @@ pub enum CommittedMutation {
 
 impl CommittedMutation {
     /// The key, value, and resolved TTL metadata to apply, or `None` for a tombstone.
-    pub(crate) fn effect_with_expiry(&self) -> Option<(&Bytes, Option<(&Bytes, DocumentExpiry)>)> {
+    #[must_use]
+    pub fn effect_with_expiry(&self) -> Option<(&Bytes, Option<(&Bytes, DocumentExpiry)>)> {
         match self {
             Self::Put {
                 key,
@@ -332,7 +333,8 @@ fn checked_optional_prev_len(previous: Option<&PreviousDocSnapshot>) -> Result<u
     }
 }
 
-pub(crate) fn mutation_encoded_len(m: &CommittedMutation) -> Result<usize, DocError> {
+/// Computes the exact binary encoded byte length of one [`CommittedMutation`].
+pub fn mutation_encoded_len(m: &CommittedMutation) -> Result<usize, DocError> {
     match m {
         CommittedMutation::Put {
             key,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use strata_node::TierProfile;
 use strata_node::catalog::{
     CatalogError, KeyspaceSchema, KeyspaceState, PartitionRoutingEntry, PurgeReport, RoutingTable,
     decode_hex, list_all_keyspace_schemas, load_keyspace_schema, load_latest_routing,
@@ -70,15 +71,18 @@ impl PartitionRegistry {
                 continue;
             }
             let (head, token) = ensure_or_load_dynamic_head(ctx, part).await?;
-            if head.state != PartitionState::Active || head.owner != ctx.node_id {
+            if head.state != PartitionState::Active
+                || head.owner != ctx.node_id
+                || head.tier_profile != TierProfile::Full
+            {
                 continue;
             }
             let mounted = match self.find_by_id(&head.partition_id).await {
-                Some(existing) => {
+                Some(existing) if !existing.store.lock().await.owner().is_stepped_down() => {
                     validate_existing_owner(&existing, &schema.namespace, &schema.keyspace)?;
                     existing
                 }
-                None => {
+                _ => {
                     open_and_activate_partition(
                         ctx,
                         &schema.namespace,
@@ -122,6 +126,80 @@ impl PartitionRegistry {
             if !entry.contains(&part.partition_id) {
                 entry.push(part.partition_id.clone());
             }
+        }
+        Ok(())
+    }
+
+    /// Removes a single mounted partition from both `by_keyspace` and `by_id` under `mount_lock`
+    /// and steps down its local owner (e.g. after profile switch or graceful handoff).
+    pub async fn remove_partition(&self, partition_id: &str) -> Option<Arc<MountedPartition>> {
+        let _mount_guard = self.mount_lock.lock().await;
+        let removed = {
+            let mut guard = self.inner.write().await;
+            let part = guard.by_id.remove(partition_id)?;
+            if let Some(ids) = guard
+                .by_keyspace
+                .get_mut(&(part.namespace.clone(), part.keyspace.clone()))
+            {
+                ids.retain(|id| id != partition_id);
+            }
+            part
+        };
+        removed.store.lock().await.owner_mut().step_down();
+        Some(removed)
+    }
+
+    /// Replaces or removes a dynamic partition after `UnsafeRecover` under `mount_lock`:
+    /// steps down and removes any stale mount from both `by_id` and `by_keyspace`, and when
+    /// `new_owner == ctx.node_id` immediately re-opens and activates a fresh `Full` owner.
+    pub async fn replace_after_unsafe_recover(
+        &self,
+        ctx: &ServerContext,
+        partition_id: &str,
+        new_owner: &str,
+    ) -> Result<()> {
+        let _mount_guard = self.mount_lock.lock().await;
+        let old = {
+            let mut guard = self.inner.write().await;
+            let removed = guard.by_id.remove(partition_id);
+            if let Some(ref part) = removed
+                && let Some(ids) = guard
+                    .by_keyspace
+                    .get_mut(&(part.namespace.clone(), part.keyspace.clone()))
+            {
+                ids.retain(|id| id != partition_id);
+            }
+            removed
+        };
+        let Some(old) = old else {
+            return Ok(());
+        };
+        old.store.lock().await.owner_mut().step_down();
+        let (ns, ks) = (old.namespace.clone(), old.keyspace.clone());
+        drop(old);
+
+        if new_owner != ctx.node_id {
+            return Ok(());
+        }
+        let (head, token) = load_head(ctx.env.primary_store(), partition_id)
+            .await
+            .with_context(|| format!("reload recovered head for {partition_id}"))?;
+        if head.state != PartitionState::Active
+            || head.owner != ctx.node_id
+            || head.tier_profile != TierProfile::Full
+        {
+            return Ok(());
+        }
+        let doc_cfg = ctx
+            .index_schemas
+            .get(&ns, &ks)
+            .map_or_else(DocStoreConfig::default, |s| doc_config_from_schema(&s));
+        let fresh = open_and_activate_partition(ctx, &ns, &ks, head, token, doc_cfg).await?;
+        let mut guard = self.inner.write().await;
+        guard.by_id.insert(partition_id.to_owned(), fresh);
+        let entry = guard.by_keyspace.entry((ns, ks)).or_default();
+        if !entry.iter().any(|id| id == partition_id) {
+            entry.push(partition_id.to_owned());
         }
         Ok(())
     }

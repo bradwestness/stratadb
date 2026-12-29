@@ -203,7 +203,7 @@ pub struct BatchResult {
 
 /// Computes a deterministic 64-bit FNV-1a fingerprint for a [`PutRequest`].
 #[must_use]
-pub(crate) fn fingerprint_put(req: &PutRequest) -> u64 {
+pub fn fingerprint_put(req: &PutRequest) -> u64 {
     let mut h = FnvHasher::new(0x01);
     hash_put_fields(&mut h, req);
     h.finish()
@@ -211,7 +211,7 @@ pub(crate) fn fingerprint_put(req: &PutRequest) -> u64 {
 
 /// Computes a deterministic 64-bit FNV-1a fingerprint for a [`PatchRequest`].
 #[must_use]
-pub(crate) fn fingerprint_patch(req: &PatchRequest) -> u64 {
+pub fn fingerprint_patch(req: &PatchRequest) -> u64 {
     let mut h = FnvHasher::new(0x02);
     hash_patch_fields(&mut h, req);
     h.finish()
@@ -219,7 +219,7 @@ pub(crate) fn fingerprint_patch(req: &PatchRequest) -> u64 {
 
 /// Computes a deterministic 64-bit FNV-1a fingerprint for a [`DeleteRequest`].
 #[must_use]
-pub(crate) fn fingerprint_delete(req: &DeleteRequest) -> u64 {
+pub fn fingerprint_delete(req: &DeleteRequest) -> u64 {
     let mut h = FnvHasher::new(0x03);
     hash_delete_fields(&mut h, req);
     h.finish()
@@ -227,7 +227,7 @@ pub(crate) fn fingerprint_delete(req: &DeleteRequest) -> u64 {
 
 /// Computes a deterministic 64-bit FNV-1a fingerprint for a [`BatchRequest`].
 #[must_use]
-pub(crate) fn fingerprint_batch(req: &BatchRequest) -> u64 {
+pub fn fingerprint_batch(req: &BatchRequest) -> u64 {
     let mut h = FnvHasher::new(0x04);
     h.write_u64(req.ops.len() as u64);
     for op in &req.ops {

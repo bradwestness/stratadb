@@ -97,6 +97,12 @@ impl PeerDiscovery {
         self.snapshot(now).into_iter().filter(|p| p.live).collect()
     }
 
+    /// Returns live peer [`crate::coord::LivenessRecord`]s keyed by `node_id` at `now`.
+    #[must_use]
+    pub fn live_records(&self, now: MonoTime) -> BTreeMap<String, crate::coord::LivenessRecord> {
+        self.tracker.live_peers(now)
+    }
+
     /// Builds a deterministic `node_id -> advertise_addr` endpoint directory for all live peers.
     #[must_use]
     pub fn live_endpoint_map(&self, now: MonoTime) -> BTreeMap<String, String> {

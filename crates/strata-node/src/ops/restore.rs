@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, PutMode, StoreError};
 
+use crate::catalog::KeyspaceSchema;
+use crate::coord::PartitionHead;
 use crate::doc::{PartitionDocumentStore, PutRequest, ScanRequest};
 use crate::dr::should_mirror_path;
 
@@ -52,13 +54,15 @@ pub async fn restore_cluster_from_secondary<P: ObjectStore, S: ObjectStore>(
     }
     let all_paths = list_all_paths(secondary).await?;
     let plan = build_restore_plan(all_paths);
-    if !dry_run {
-        apply_restore_plan(primary, secondary, &plan).await?;
-    }
-
-    let restored_heads = plan.latest_heads.len();
-    let restored_schemas = plan.latest_schemas.len();
-    let copied_objects = plan.immutable_paths.len();
+    let (restored_heads, restored_schemas, copied_objects) = if dry_run {
+        (
+            plan.latest_heads.len(),
+            plan.latest_schemas.len(),
+            plan.immutable_paths.len(),
+        )
+    } else {
+        apply_restore_plan(primary, secondary, &plan).await?
+    };
     let audit_path = record_restore_cluster_audit(
         primary,
         generation,
@@ -98,21 +102,30 @@ async fn apply_restore_plan<P: ObjectStore, S: ObjectStore>(
     primary: &P,
     secondary: &S,
     plan: &ClusterRestorePlan,
-) -> Result<(), OpsError> {
+) -> Result<(usize, usize, usize), OpsError> {
+    let mut copied_objects = 0usize;
     for path in &plan.immutable_paths {
-        copy_create_idempotent(secondary, primary, path, path).await?;
+        if copy_create_idempotent(secondary, primary, path, path).await? {
+            copied_objects += 1;
+        }
     }
+    let mut restored_heads = 0usize;
     for (pid, (_, src_path)) in &plan.latest_heads {
         let dst = ObjectPath::parse(format!("partitions/{pid}/head"))
             .map_err(|e| OpsError::InvalidArgument(e.to_string()))?;
-        copy_create_idempotent(secondary, primary, src_path, &dst).await?;
+        if restore_head_object(secondary, primary, src_path, &dst).await? {
+            restored_heads += 1;
+        }
     }
+    let mut restored_schemas = 0usize;
     for (target_key, (_, src_path)) in &plan.latest_schemas {
         let dst = ObjectPath::parse(target_key.clone())
             .map_err(|e| OpsError::InvalidArgument(e.to_string()))?;
-        copy_create_idempotent(secondary, primary, src_path, &dst).await?;
+        if restore_schema_object(secondary, primary, src_path, &dst).await? {
+            restored_schemas += 1;
+        }
     }
-    Ok(())
+    Ok((restored_heads, restored_schemas, copied_objects))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,10 +284,88 @@ async fn copy_create_idempotent<S: ObjectStore, P: ObjectStore>(
     dst: &P,
     src_path: &ObjectPath,
     dst_path: &ObjectPath,
-) -> Result<(), OpsError> {
+) -> Result<bool, OpsError> {
     let obj = src.get(src_path, None).await?;
     match dst.put(dst_path, obj.bytes, PutMode::Create).await {
-        Ok(_) | Err(StoreError::AlreadyExists(_)) => Ok(()),
+        Ok(_) => Ok(true),
+        Err(StoreError::AlreadyExists(_)) => Ok(false),
+        Err(err) => Err(OpsError::Store(err)),
+    }
+}
+
+async fn restore_head_object<S: ObjectStore, P: ObjectStore>(
+    src: &S,
+    dst: &P,
+    src_path: &ObjectPath,
+    dst_path: &ObjectPath,
+) -> Result<bool, OpsError> {
+    let backup = src.get(src_path, None).await?;
+    match dst
+        .put(dst_path, backup.bytes.clone(), PutMode::Create)
+        .await
+    {
+        Ok(_) => return Ok(true),
+        Err(StoreError::AlreadyExists(_)) => {}
+        Err(err) => return Err(OpsError::Store(err)),
+    }
+    let existing = dst.get(dst_path, None).await?;
+    if existing.bytes == backup.bytes {
+        return Ok(false);
+    }
+    let backup_head: Option<PartitionHead> = serde_json::from_slice(&backup.bytes).ok();
+    let existing_head: Option<PartitionHead> = serde_json::from_slice(&existing.bytes).ok();
+    if let (Some(bh), Some(eh)) = (backup_head, existing_head)
+        && (bh.epoch, bh.revision) > (eh.epoch, eh.revision)
+    {
+        return cas_overwrite_restored(dst, dst_path, backup.bytes, existing.token).await;
+    }
+    Err(OpsError::HeadCasConflict(format!(
+        "{dst_path} already exists with different non-older head"
+    )))
+}
+
+async fn restore_schema_object<S: ObjectStore, P: ObjectStore>(
+    src: &S,
+    dst: &P,
+    src_path: &ObjectPath,
+    dst_path: &ObjectPath,
+) -> Result<bool, OpsError> {
+    let backup = src.get(src_path, None).await?;
+    match dst
+        .put(dst_path, backup.bytes.clone(), PutMode::Create)
+        .await
+    {
+        Ok(_) => return Ok(true),
+        Err(StoreError::AlreadyExists(_)) => {}
+        Err(err) => return Err(OpsError::Store(err)),
+    }
+    let existing = dst.get(dst_path, None).await?;
+    if existing.bytes == backup.bytes {
+        return Ok(false);
+    }
+    let backup_schema: Option<KeyspaceSchema> = serde_json::from_slice(&backup.bytes).ok();
+    let existing_schema: Option<KeyspaceSchema> = serde_json::from_slice(&existing.bytes).ok();
+    if let (Some(bs), Some(es)) = (backup_schema, existing_schema)
+        && (bs.schema_version, bs.state_version) > (es.schema_version, es.state_version)
+    {
+        return cas_overwrite_restored(dst, dst_path, backup.bytes, existing.token).await;
+    }
+    Err(OpsError::HeadCasConflict(format!(
+        "{dst_path} already exists with different non-older schema"
+    )))
+}
+
+async fn cas_overwrite_restored<P: ObjectStore>(
+    dst: &P,
+    dst_path: &ObjectPath,
+    bytes: Bytes,
+    token: strata_substrate::VersionToken,
+) -> Result<bool, OpsError> {
+    match dst.put(dst_path, bytes, PutMode::Update(token)).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::Precondition(_) | StoreError::AlreadyExists(_)) => {
+            Err(OpsError::HeadCasConflict(dst_path.as_str().to_owned()))
+        }
         Err(err) => Err(OpsError::Store(err)),
     }
 }
@@ -302,10 +393,23 @@ fn parse_versioned_head_path(path: &str) -> Option<(String, u64)> {
 }
 
 fn parse_versioned_schema_path(path: &str) -> Option<(String, (u64, u64))> {
-    let (prefix, tail) = path.split_once("/schema/v-")?;
-    let ver_pair = tail.strip_suffix(".json")?;
+    let rest = path.strip_prefix("gen-")?;
+    let (gen_str, tail) = rest.split_once('/')?;
+    let gen_num = gen_str.parse::<u64>().ok().filter(|&g| g >= 1)?;
+    let ks_tail = tail
+        .strip_prefix("keyspaces/")
+        .or_else(|| tail.strip_prefix("catalog/"))?;
+    let (ns_ks, ver_tail) = ks_tail.split_once("/schema/v-")?;
+    let (ns, ks) = ns_ks.split_once('/')?;
+    if ns.is_empty() || ks.is_empty() || ks.contains('/') {
+        return None;
+    }
+    let ver_pair = ver_tail.strip_suffix(".json")?;
     let (sv, stv) = ver_pair.split_once('-')?;
     let schema_ver = sv.parse::<u64>().ok()?;
     let state_ver = stv.parse::<u64>().ok()?;
-    Some((format!("{prefix}/schema.json"), (schema_ver, state_ver)))
+    Some((
+        format!("gen-{gen_num}/keyspaces/{ns}/{ks}/schema.json"),
+        (schema_ver, state_ver),
+    ))
 }

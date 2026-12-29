@@ -316,6 +316,7 @@ impl ObjectStore for ConfiguredObjectStore {
 /// Production host environment bundling object storage, journal, live gRPC transport, clock, and RNG.
 pub struct ServerEnv {
     primary: Arc<ConfiguredObjectStore>,
+    secondary: Option<Arc<ConfiguredObjectStore>>,
     log: Option<ConfiguredLogDevice>,
     log_partition: Option<String>,
     journal_dir: Option<std::path::PathBuf>,
@@ -338,6 +339,7 @@ impl ServerEnv {
         seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
             primary: Arc::new(primary),
+            secondary: None,
             log,
             log_partition: None,
             journal_dir: None,
@@ -346,6 +348,44 @@ impl ServerEnv {
             rng: Mutex::new(SmallRng::from_seed(seed)),
             local_identity: None,
         }
+    }
+
+    /// Attaches an optional secondary DR object store (`[substrate.secondary]`).
+    #[must_use]
+    pub fn with_secondary(mut self, secondary: Option<ConfiguredObjectStore>) -> Self {
+        self.secondary = secondary.map(Arc::new);
+        self
+    }
+
+    /// Returns the configured secondary DR object store, if any.
+    #[must_use]
+    pub fn secondary_store(&self) -> Option<&ConfiguredObjectStore> {
+        self.secondary.as_deref()
+    }
+
+    /// Returns a cloned `Arc` handle to the configured secondary DR object store, if any.
+    #[must_use]
+    pub fn shared_secondary_store(&self) -> Option<Arc<ConfiguredObjectStore>> {
+        self.secondary.clone()
+    }
+
+    /// Dynamically registers or updates a peer endpoint URI on the underlying gRPC transport.
+    pub fn set_peer_addr(&self, peer_id: String, addr: &str) -> Result<String> {
+        self.transport
+            .set_peer_addr(peer_id, addr)
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Removes a peer endpoint URI from the underlying gRPC transport.
+    #[must_use]
+    pub fn remove_peer(&self, peer_id: &str) -> bool {
+        self.transport.remove_peer(peer_id)
+    }
+
+    /// Returns the currently registered peer endpoint directory (`node_id -> uri`).
+    #[must_use]
+    pub fn peer_addrs(&self) -> std::collections::BTreeMap<String, String> {
+        self.transport.peer_addrs()
     }
 
     pub(crate) fn with_journal_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {

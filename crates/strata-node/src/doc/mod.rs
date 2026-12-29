@@ -59,7 +59,10 @@ pub use reclaimed_replay::{
     ArchivedJournalCut, ArchivedJournalCutError, ArchivedJournalCutRef, DocumentReplayContext,
     ReclaimedJournalStartup, ReclaimedReplayError, SealedRecoveryCut,
 };
-pub use record::{CommittedMutation, DocLogRecord, DocRecordKind, PreviousDocSnapshot};
+pub use record::{
+    CommittedMutation, DOC_RECORD_HEADER_BYTES, DocLogRecord, DocRecordKind, PreviousDocSnapshot,
+    mutation_encoded_len,
+};
 pub use replica_view::ReplicaDocumentView;
 pub use scan::{
     CompiledScanPlan, DEFAULT_SCAN_LIMIT, MAX_SCAN_LIMIT, SKIP_SCAN_FALLBACK_EMPTY_SEEKS,
@@ -77,4 +80,8 @@ pub use types::{
     DEFAULT_MAX_IDEMPOTENCY_ENTRIES, DeleteRequest, DeleteResult, DocStoreConfig, DocumentVersion,
     MAX_BATCH_OPS, MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_PATCH_OPS, PatchRequest, PatchResult, PutRequest, PutResult, StoredDocument,
+    fingerprint_batch, fingerprint_delete, fingerprint_patch, fingerprint_put,
+};
+pub use validate::{
+    validate_batch_request, validate_delete_request, validate_patch_request, validate_put_request,
 };

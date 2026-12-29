@@ -59,8 +59,8 @@ pub(super) async fn apply_schema_op(
     let reload_ns = namespace.clone();
     let params = ApplySchemaParams {
         generation: DEFAULT_GENERATION,
-        namespace,
-        keyspaces: desired,
+        namespace: namespace.clone(),
+        keyspaces: desired.clone(),
         drop_keyspaces: req.drop_keyspaces,
         expected_schema_versions,
         drop_grace_ms,
@@ -68,6 +68,36 @@ pub(super) async fn apply_schema_op(
         owner_node_id: ctx.node_id.clone(),
         replica_node_ids: vec![ctx.node_id.clone()],
     };
+
+    // 1. Validate schema changes (expected_schema_versions, immutable fields, REJECT items)
+    //    via dry-run BEFORE executing any irreversible tier-profile switch (`R1`).
+    let dry_params = ApplySchemaParams {
+        dry_run: true,
+        ..params.clone()
+    };
+    let dry_report = run_or_shutdown(shutdown_rx, apply_schema(ctx.env.as_ref(), dry_params))
+        .await?
+        .map_err(|e| map_catalog_error(&e))?;
+    if dry_report.rejected {
+        return Ok(apply_report_to_proto(dry_report));
+    }
+
+    // 2. Pre-validate all profile-switch prerequisites across every changing keyspace/partition.
+    let switch_plans = super::profile_switch::plan_pending_profile_switches(
+        ctx,
+        &namespace,
+        &desired,
+        shutdown_rx,
+    )
+    .await?;
+    if req.dry_run {
+        return Ok(apply_report_to_proto(dry_report));
+    }
+
+    // 3. Execute pre-validated profile switches, then commit the catalog schema updates.
+    super::profile_switch::execute_planned_profile_switches(ctx, &switch_plans, shutdown_rx)
+        .await?;
+
     let report = run_or_shutdown(shutdown_rx, apply_schema(ctx.env.as_ref(), params))
         .await?
         .map_err(|e| map_catalog_error(&e))?;
@@ -76,6 +106,12 @@ pub(super) async fn apply_schema_op(
         hot_reload_hosted_schema_limits(ctx, &reload_ns).await;
     }
 
+    Ok(apply_report_to_proto(report))
+}
+
+fn apply_report_to_proto(
+    report: strata_node::catalog::ApplySchemaReport,
+) -> v1::ApplySchemaResponse {
     let changes = report
         .changes
         .into_iter()
@@ -85,10 +121,10 @@ pub(super) async fn apply_schema_op(
             detail: c.detail,
         })
         .collect();
-    Ok(v1::ApplySchemaResponse {
+    v1::ApplySchemaResponse {
         applied: report.applied,
         changes,
-    })
+    }
 }
 
 async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {

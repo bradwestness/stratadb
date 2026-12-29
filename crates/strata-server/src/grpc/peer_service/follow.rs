@@ -242,7 +242,9 @@ mod tests {
         let owner_arc = Arc::new(Mutex::new(owner));
         *ctx.stateless.write().await = Some(StatelessRuntime {
             owner: Arc::clone(&owner_arc),
+            follower: None,
             epoch_checker: Arc::new(CoalescedNodeEpochChecker::new("n1", NonZeroU64::MIN)),
+            idempotency: Arc::new(Mutex::new(crate::grpc::OblogIdempotencyCache::new())),
         });
 
         let svc = PeerReplicationService::new(Arc::downgrade(&ctx));

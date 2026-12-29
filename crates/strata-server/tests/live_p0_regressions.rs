@@ -80,6 +80,7 @@ async fn start_two_node_cluster() -> (TempDir, RunningNode, RunningNode) {
                 adapter: FilesystemTag::Filesystem,
                 path: obj_dir.clone(),
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: jdir.to_path_buf(),
@@ -175,6 +176,7 @@ async fn unapplied_follower_eventual_scan_and_get_many_fail_closed() {
                 adapter: FilesystemTag::Filesystem,
                 path: obj_dir,
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: j2_dir,

@@ -97,7 +97,7 @@ where
     Ok(items)
 }
 
-fn parse_subscribe_start(
+pub(super) fn parse_subscribe_start(
     body: &Value,
     default_partition: &str,
 ) -> Result<v1::subscribe_request::StartFrom, Status> {
@@ -200,7 +200,7 @@ pub(super) async fn handle_get_checkpoints(
     Ok(json!({ "cursors": cursors }))
 }
 
-fn subscribe_item_to_json(item: v1::SubscribeItem) -> Value {
+pub(super) fn subscribe_item_to_json(item: v1::SubscribeItem) -> Value {
     match item.item {
         Some(v1::subscribe_item::Item::Change(ch)) => {
             let cursor = ch.cursor.map(|c| {

@@ -11,14 +11,18 @@
 //! from the committed `ProfileSeal` record (`R1`).
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use strata_substrate::{Env, LogPosition, VersionToken};
 
 use crate::TierProfile;
 use crate::coord::{HeadCasOutcome, PartitionHead, cas_update_head, load_head};
-use crate::doc::PartitionDocumentStore;
+use crate::doc::{DocumentVersion, PartitionDocumentStore};
+use crate::oblog::OblogOwner;
 use crate::ops::{DiscoveredPeer, PlacementPolicy, plan_initial_placement};
 use crate::repl::{LogRecord, ReplicaState};
+use crate::sst::manifest::{ManifestScope, ManifestStore};
+use crate::sst::{SstBuilder, SstRecord, SstStore};
 
 use super::DrError;
 
@@ -201,7 +205,84 @@ pub async fn execute_profile_switch<E: Env>(
         ));
     }
 
-    publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await
+    let result =
+        publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await?;
+    store.owner_mut().step_down();
+    Ok(result)
+}
+
+/// Executes an in-place profile migration from a live stateless [`OblogOwner`]:
+/// commits `LogRecord::ProfileSeal`, folds committed documents into an SST manifest,
+/// CAS-updates `PartitionHead` to `plan.to` at `epoch + 1`, and fences the old owner (`R1`).
+pub async fn execute_stateless_profile_switch<E: Env>(
+    env: &E,
+    owner: &mut OblogOwner,
+    plan: &ProfileSwitchPlan,
+    crash_after: Option<ProfileSwitchCrashPoint>,
+) -> Result<ProfileSwitchResult, DrError> {
+    let seal_position = owner.commit_profile_seal(env, plan.from, plan.to).await?;
+    if crash_after == Some(ProfileSwitchCrashPoint::AfterProfileSealBeforeFold) {
+        return Err(DrError::SimulatedCrash(
+            ProfileSwitchCrashPoint::AfterProfileSealBeforeFold,
+        ));
+    }
+
+    let folded_manifest_version = fold_stateless_owner_to_sst(env, owner).await?;
+    if crash_after == Some(ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas) {
+        return Err(DrError::SimulatedCrash(
+            ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas,
+        ));
+    }
+
+    let result =
+        publish_profile_head_cas(env, plan, Some(seal_position), folded_manifest_version).await?;
+    owner.mark_fenced();
+    Ok(result)
+}
+
+async fn fold_stateless_owner_to_sst<E: Env>(
+    env: &E,
+    owner: &OblogOwner,
+) -> Result<Option<u64>, DrError> {
+    if owner.documents().is_empty() {
+        return Ok(None);
+    }
+    let scope = ManifestScope::new(NonZeroU64::MIN, &owner.head().partition_id)?;
+    let manifest_store = ManifestStore::new(env, scope.clone())?;
+    let writer = manifest_store.fence(owner.head()).await?;
+    let reservation = writer.reserve().await?;
+    let sst_store = SstStore::new(env, scope);
+
+    let mut builder = SstBuilder::new();
+    let mut max_hlc_us = 0_u64;
+    for (key, doc) in owner.documents() {
+        let hlc = u64::try_from(doc.updated_at_micros).unwrap_or(0);
+        max_hlc_us = max_hlc_us.max(hlc);
+        builder
+            .add(&SstRecord {
+                key: key.clone(),
+                version: DocumentVersion {
+                    epoch: doc.epoch,
+                    position: doc.position,
+                },
+                updated_at_micros: doc.updated_at_micros,
+                value: Some(doc.json.clone()),
+                expiry: doc.expiry,
+            })
+            .map_err(crate::doc::FoldError::Encoding)?;
+    }
+    let table_bytes = builder.finish().map_err(crate::doc::FoldError::Encoding)?;
+    let prepared = sst_store
+        .prepare(table_bytes)
+        .map_err(crate::doc::FoldError::Objects)?;
+    let sst_ref = sst_store
+        .upload(&prepared)
+        .await
+        .map_err(crate::doc::FoldError::Objects)?;
+    let published = reservation
+        .publish(owner.commit_index(), max_hlc_us, vec![vec![sst_ref]])
+        .await?;
+    Ok(published.manifest.map(|m| m.manifest_version.get()))
 }
 
 /// Idempotently completes a profile migration after a crash following `LogRecord::ProfileSeal` (`R1`).
@@ -223,11 +304,16 @@ pub async fn roll_forward_profile_switch<E: Env>(
             token: current_token,
         });
     }
-    let folded_manifest_version = match store {
-        Some(doc_store) => fold_if_dirty(env, doc_store).await?,
-        None => None,
+    let (folded_manifest_version, doc_store_opt) = match store {
+        Some(doc_store) => (fold_if_dirty(env, doc_store).await?, Some(doc_store)),
+        None => (None, None),
     };
-    publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await
+    let result =
+        publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await?;
+    if let Some(doc_store) = doc_store_opt {
+        doc_store.owner_mut().step_down();
+    }
+    Ok(result)
 }
 
 async fn ensure_profile_seal_committed<E: Env>(

@@ -26,6 +26,20 @@ fn index_err_to_doc_err(err: IndexError) -> DocError {
     }
 }
 
+async fn maybe_pause_commit_hook(ctx: &ServerContext, idem_key: Option<&str>) {
+    let Some(key) = idem_key else {
+        return;
+    };
+    let delay_ms = ctx
+        .test_hooks()
+        .and_then(|h| h.snapshot().paused_commits.get(key).copied());
+    if let Some(ms) = delay_ms
+        && ms > 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(ms.min(5_000))).await;
+    }
+}
+
 pub(super) async fn execute_primary_put(
     ctx: &ServerContext,
     durability: v1::Durability,
@@ -36,6 +50,7 @@ pub(super) async fn execute_primary_put(
         let resp = super::oblog::oblog_put(ctx, &stateless, domain_req, return_previous).await?;
         return Ok(Response::new(resp));
     }
+    maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
     let local_schema = ctx
         .index_schemas
         .local_index_schema(&ctx.namespace, &ctx.keyspace);
@@ -79,6 +94,11 @@ pub(super) async fn execute_primary_patch(
     durability: v1::Durability,
     domain_req: PatchRequest,
 ) -> Result<Response<v1::PatchResponse>, Status> {
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        let resp = super::oblog::oblog_patch(ctx, &stateless, domain_req).await?;
+        return Ok(Response::new(resp));
+    }
+    maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
     let local_schema = ctx
         .index_schemas
         .local_index_schema(&ctx.namespace, &ctx.keyspace);
@@ -130,6 +150,7 @@ pub(super) async fn execute_primary_delete(
         let resp = super::oblog::oblog_delete(ctx, &stateless, domain_req).await?;
         return Ok(Response::new(resp));
     }
+    maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
     let local_schema = ctx
         .index_schemas
         .local_index_schema(&ctx.namespace, &ctx.keyspace);
@@ -178,6 +199,12 @@ pub(super) async fn execute_primary_batch(
     domain_req: BatchRequest,
     return_previous_flags: &[bool],
 ) -> Result<Response<v1::BatchResponse>, Status> {
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        let resp =
+            super::oblog::oblog_batch(ctx, &stateless, domain_req, return_previous_flags).await?;
+        return Ok(Response::new(resp));
+    }
+    maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
     let local_schema = ctx
         .index_schemas
         .local_index_schema(&ctx.namespace, &ctx.keyspace);

@@ -269,6 +269,12 @@ impl LivenessRenewer {
         self.capabilities.draining = draining;
     }
 
+    /// Returns whether this renewer is currently configured to advertise `draining = true`.
+    #[must_use]
+    pub const fn is_draining(&self) -> bool {
+        self.capabilities.draining
+    }
+
     /// Updates the capped list of degraded RF-1 partitions owned by this node.
     pub fn set_degraded_owned(&mut self, ids: impl IntoIterator<Item = String>) {
         let (list, truncated) = cap_owned_partition_list(ids);

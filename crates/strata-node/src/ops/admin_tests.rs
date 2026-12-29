@@ -224,7 +224,7 @@ async fn restore_cluster_from_secondary_recovers_latest_heads_schemas_and_ssts()
     assert_eq!(head.bytes, Bytes::from_static(br#"{"rev":4}"#));
     let schema = recovered_primary
         .get(
-            &ObjectPath::parse("gen-1/catalog/default/orders/schema.json").unwrap(),
+            &ObjectPath::parse("gen-1/keyspaces/default/orders/schema.json").unwrap(),
             None,
         )
         .await
@@ -233,6 +233,97 @@ async fn restore_cluster_from_secondary_recovers_latest_heads_schemas_and_ssts()
     assert_eq!(
         recovered_primary.get(&sst, None).await.unwrap().bytes,
         Bytes::from_static(b"sst-payload")
+    );
+}
+
+#[tokio::test]
+async fn restore_cluster_normalizes_legacy_catalog_prefix_and_fails_closed_on_conflicting_head() {
+    let secondary = MemoryObjectStore::new(Redundancy::MultiZone);
+    let legacy_schema = ObjectPath::parse(
+        "gen-1/catalog/app/items/schema/v-00000000000000000001-00000000000000000001.json",
+    )
+    .unwrap();
+    secondary
+        .put(
+            &legacy_schema,
+            Bytes::from_static(br#"{"legacy":true}"#),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+
+    let head_backup = PartitionHead::initial(
+        "p0",
+        "n1",
+        std::collections::BTreeSet::from(["n1".to_owned()]),
+        10,
+    )
+    .unwrap();
+    let head_v1 = ObjectPath::parse("partitions/p0/head/v-00000000000000000001.json").unwrap();
+    secondary
+        .put(
+            &head_v1,
+            Bytes::from(serde_json::to_vec(&head_backup).unwrap()),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+
+    // 1. Conflicting non-older existing bootstrap head fails closed instead of silently skipping.
+    let conflicting_primary = MemoryObjectStore::new(Redundancy::MultiZone);
+    let local_bootstrap = PartitionHead::initial(
+        "p0",
+        "n2",
+        std::collections::BTreeSet::from(["n2".to_owned()]),
+        10,
+    )
+    .unwrap();
+    conflicting_primary
+        .put(
+            &ObjectPath::parse("partitions/p0/head").unwrap(),
+            Bytes::from(serde_json::to_vec(&local_bootstrap).unwrap()),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+    let err = restore_cluster_from_secondary(
+        &conflicting_primary,
+        &secondary,
+        1,
+        1_766_966_400_000_000,
+        false,
+        AuditActor::local_operator(),
+        "must reject conflicting head",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, OpsError::HeadCasConflict(_)));
+
+    // 2. Clean primary restores legacy catalog/ schema to canonical keyspaces/ prefix.
+    let clean_primary = MemoryObjectStore::new(Redundancy::MultiZone);
+    let report = restore_cluster_from_secondary(
+        &clean_primary,
+        &secondary,
+        1,
+        1_766_966_400_000_000,
+        false,
+        AuditActor::local_operator(),
+        "legacy normalize",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.restored_heads, 1);
+    assert_eq!(report.restored_schemas, 1);
+    assert_eq!(
+        clean_primary
+            .get(
+                &ObjectPath::parse("gen-1/keyspaces/app/items/schema.json").unwrap(),
+                None
+            )
+            .await
+            .unwrap()
+            .bytes,
+        Bytes::from_static(br#"{"legacy":true}"#)
     );
 }
 

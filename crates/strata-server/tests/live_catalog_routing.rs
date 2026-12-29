@@ -90,6 +90,7 @@ fn rf2_node_config(
                 adapter: FilesystemTag::Filesystem,
                 path: store_dir.to_path_buf(),
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: journal_dir.to_path_buf(),
