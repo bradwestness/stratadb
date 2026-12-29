@@ -1,136 +1,51 @@
-/** Strongly-typed generic Keyspace<T>, PatchOp builders, and custom codec hooks. */
+/** Strongly-typed generic Keyspace<T> operations (`Get`, `Put`, `Patch`, `Delete`, `Batch`, `Scan`, `IndexScan`). */
 
-import type { DocVersion, KeyspaceRef, StrataClient } from "./client.ts";
+import type {
+  CallResult,
+  DocVersion,
+  KeyspaceRef,
+  StrataClient,
+  WriteDurability,
+} from "./client.ts";
 import { StrataError } from "./errors.ts";
+import {
+  type BatchWriteOp,
+  type DeleteOptions,
+  type DeleteResult,
+  type DocumentCodec,
+  type IndexScanOptions,
+  normalizeKeyComponents,
+  type PatchOpObject,
+  type PatchOptions,
+  type PatchResult,
+  type PutOptions,
+  type PutResult,
+  type QueryMetrics,
+  type ScanOptions,
+  type ScanPage,
+  type StrataDocument,
+} from "./models.ts";
 import { parseKeyPattern } from "./pattern.ts";
+import { analyzeQuery } from "./routing.ts";
 
-export interface DocumentCodec<T> {
-  readonly serialize: (value: T) => unknown;
-  readonly deserialize: (raw: unknown) => T;
-}
-
-export interface StrataDocument<T> {
-  readonly key: readonly unknown[];
-  readonly value: T;
-  readonly version: DocVersion;
-  readonly updatedAtMicros: number;
-  readonly expiresAtMicros?: number;
-}
-
-export interface PutOptions {
-  readonly ifVersion?: DocVersion;
-  readonly ifNotExists?: boolean;
-  readonly idempotencyKey?: string;
-  readonly ttlSeconds?: number;
-  readonly neverExpire?: boolean;
-  readonly returnPrevious?: boolean;
-  readonly signal?: AbortSignal;
-}
-
-export interface PutResult<T> {
-  readonly version: DocVersion;
-  readonly previous: StrataDocument<T> | null;
-  readonly deduplicated: boolean;
-  readonly attempts: number;
-}
-
-export interface PatchOpObject {
-  readonly op: "set" | "add" | "replace" | "remove" | "increment" | "move";
-  readonly path: string;
-  readonly value?: unknown;
-  readonly delta?: number;
-  readonly from_path?: string;
-}
-
-export const PatchOp: {
-  set(path: string, value: unknown): PatchOpObject;
-  add(path: string, value: unknown): PatchOpObject;
-  replace(path: string, value: unknown): PatchOpObject;
-  remove(path: string): PatchOpObject;
-  increment(path: string, delta: number): PatchOpObject;
-  move(fromPath: string, toPath: string): PatchOpObject;
-} = {
-  set: (path: string, value: unknown): PatchOpObject => ({
-    op: "set",
-    path,
-    value,
-  }),
-  add: (path: string, value: unknown): PatchOpObject => ({
-    op: "add",
-    path,
-    value,
-  }),
-  replace: (path: string, value: unknown): PatchOpObject => ({
-    op: "replace",
-    path,
-    value,
-  }),
-  remove: (path: string): PatchOpObject => ({ op: "remove", path }),
-  increment: (path: string, delta: number): PatchOpObject => ({
-    op: "increment",
-    path,
-    delta,
-  }),
-  move: (fromPath: string, toPath: string): PatchOpObject => ({
-    op: "move",
-    from_path: fromPath,
-    path: toPath,
-  }),
-};
-
-export interface PatchOptions {
-  readonly preconditionCel?: string;
-  readonly ifVersion?: DocVersion;
-  readonly idempotencyKey?: string;
-  readonly ttlSeconds?: number;
-  readonly neverExpire?: boolean;
-  readonly returnDocument?: boolean;
-  readonly signal?: AbortSignal;
-}
-
-export interface PatchResult<T> {
-  readonly version: DocVersion;
-  readonly document: StrataDocument<T> | null;
-  readonly deduplicated: boolean;
-  readonly attempts: number;
-}
-
-export interface DeleteOptions {
-  readonly ifVersion?: DocVersion;
-  readonly idempotencyKey?: string;
-  readonly signal?: AbortSignal;
-}
-
-export interface DeleteResult<T> {
-  readonly deleted: boolean;
-  readonly version: DocVersion | null;
-  readonly previous: StrataDocument<T> | null;
-  readonly deduplicated: boolean;
-  readonly attempts: number;
-}
-
-export interface ScanOptions {
-  readonly filterCel?: string;
-  readonly limit?: number;
-  readonly consistency?: "owner" | "linearizable" | "eventual";
-  readonly includeMetrics?: boolean;
-  readonly indexHint?: string;
-  readonly reverse?: boolean;
-  readonly signal?: AbortSignal;
-}
-
-export interface QueryMetrics {
-  readonly keysExamined: number;
-  readonly docsReturned: number;
-  readonly seeks: number;
-}
-
-export interface ScanPage<T> {
-  readonly documents: readonly StrataDocument<T>[];
-  readonly filterErrors: number;
-  readonly metrics: QueryMetrics | null;
-  readonly attempts: number;
-}
+export {
+  type BatchWriteOp,
+  type DeleteOptions,
+  type DeleteResult,
+  type DocumentCodec,
+  type IndexScanOptions,
+  normalizeKeyComponents,
+  PatchOp,
+  type PatchOpObject,
+  type PatchOptions,
+  type PatchResult,
+  type PutOptions,
+  type PutResult,
+  type QueryMetrics,
+  type ScanOptions,
+  type ScanPage,
+  type StrataDocument,
+} from "./models.ts";
 
 export class Keyspace<T> {
   readonly keyspaceRef: KeyspaceRef;
@@ -158,7 +73,7 @@ export class Keyspace<T> {
     },
   ): Promise<StrataDocument<T> | null> {
     const res = await this.client.get({
-      key,
+      key: normalizeKeyComponents(key),
       keyspace: this.keyspaceRef,
       consistency: opts?.consistency,
       signal: opts?.signal,
@@ -175,7 +90,7 @@ export class Keyspace<T> {
     },
   ): Promise<readonly (StrataDocument<T> | null)[]> {
     const res = await this.client.getMany({
-      keys,
+      keys: keys.map((k) => normalizeKeyComponents(k)),
       keyspace: this.keyspaceRef,
       filter_cel: opts?.filterCel,
       consistency: opts?.consistency,
@@ -201,7 +116,7 @@ export class Keyspace<T> {
     opts?: PutOptions,
   ): Promise<PutResult<T>> {
     const res = await this.client.put({
-      key,
+      key: normalizeKeyComponents(key),
       json: this.codec.serialize(document),
       keyspace: this.keyspaceRef,
       if_version: opts?.ifVersion,
@@ -210,6 +125,7 @@ export class Keyspace<T> {
       ttl_seconds: opts?.ttlSeconds,
       never_expire: opts?.neverExpire,
       return_previous: opts?.returnPrevious,
+      durability: opts?.durability,
       signal: opts?.signal,
     });
     return {
@@ -226,7 +142,7 @@ export class Keyspace<T> {
     opts?: PatchOptions,
   ): Promise<PatchResult<T>> {
     const res = await this.client.patch({
-      key,
+      key: normalizeKeyComponents(key),
       ops: ops as unknown as readonly Record<string, unknown>[],
       keyspace: this.keyspaceRef,
       precondition_cel: opts?.preconditionCel,
@@ -235,6 +151,7 @@ export class Keyspace<T> {
       ttl_seconds: opts?.ttlSeconds,
       never_expire: opts?.neverExpire,
       return_document: opts?.returnDocument ?? true,
+      durability: opts?.durability,
       signal: opts?.signal,
     });
     return {
@@ -250,10 +167,11 @@ export class Keyspace<T> {
     opts?: DeleteOptions,
   ): Promise<DeleteResult<T>> {
     const res = await this.client.delete({
-      key,
+      key: normalizeKeyComponents(key),
       keyspace: this.keyspaceRef,
       if_version: opts?.ifVersion,
       idempotency_key: opts?.idempotencyKey,
+      durability: opts?.durability,
       signal: opts?.signal,
     });
     const ver = res.value.version ? parseVersion(res.value.version) : null;
@@ -264,6 +182,38 @@ export class Keyspace<T> {
       deduplicated: Boolean(res.value.deduplicated),
       attempts: res.attempts,
     };
+  }
+
+  /** Executes an atomic multi-key batch write (`StrataData/Batch`). */
+  batch(
+    ops: readonly BatchWriteOp[],
+    opts?: {
+      readonly idempotencyKey?: string;
+      readonly durability?: WriteDurability;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<CallResult<Record<string, unknown>>> {
+    const wireOps = ops.map((item) => {
+      const obj: Record<string, unknown> = {
+        op: item.op,
+        key: normalizeKeyComponents(item.key),
+      };
+      if (item.op === "put") {
+        obj.json = this.codec.serialize(item.json as T);
+        if (item.ifNotExists) obj.if_not_exists = true;
+      } else if (item.op === "patch" && item.ops) {
+        obj.ops = item.ops;
+      }
+      if (item.ifVersion) obj.if_version = item.ifVersion;
+      return obj;
+    });
+    return this.client.batch({
+      ops: wireOps,
+      keyspace: this.keyspaceRef,
+      idempotency_key: opts?.idempotencyKey,
+      durability: opts?.durability,
+      signal: opts?.signal,
+    });
   }
 
   async scan(
@@ -282,6 +232,7 @@ export class Keyspace<T> {
       keyspace: this.keyspaceRef,
       filter_cel: opts?.filterCel,
       limit: opts?.limit,
+      page_token: opts?.pageToken,
       consistency: opts?.consistency,
       include_metrics: opts?.includeMetrics,
       index_hint: opts?.indexHint,
@@ -300,29 +251,91 @@ export class Keyspace<T> {
         seeks: Number(m.seeks ?? 0),
       }
       : null;
+    const nextPageToken = typeof res.value.next_page_token === "string" &&
+        res.value.next_page_token.length > 0
+      ? res.value.next_page_token
+      : undefined;
     return {
       documents: docs,
       filterErrors: Number(res.value.filter_errors ?? 0),
       metrics,
       attempts: res.attempts,
+      nextPageToken,
+      recommendations: analyzeQuery(metrics, Boolean(opts?.filterCel)),
     };
   }
 
+  /** Iterates across all pages of a scan following `nextPageToken`. */
   async *scanIter(
     pattern: string | readonly unknown[],
     opts?: ScanOptions,
   ): AsyncGenerator<StrataDocument<T>, void, void> {
-    const page = await this.scan(pattern, opts);
-    for (const doc of page.documents) {
-      yield doc;
+    let pageToken = opts?.pageToken;
+    while (true) {
+      const page = await this.scan(pattern, { ...opts, pageToken });
+      for (const doc of page.documents) {
+        yield doc;
+      }
+      if (!page.nextPageToken) {
+        break;
+      }
+      pageToken = page.nextPageToken;
     }
   }
 
-  private parseOptionalDoc(raw: unknown): StrataDocument<T> | null {
-    if (!raw || typeof raw !== "object") {
-      return null;
+  /** Executes an indexed scan with 10 s cached schema check and `sourceVersion` verify (`IX-01`..`IX-06`). */
+  async indexScan(
+    indexName: string,
+    pattern: string | readonly unknown[],
+    opts?: IndexScanOptions,
+  ): Promise<readonly StrataDocument<T>[]> {
+    await this.client.checkIndexQueryable(indexName, {
+      allowPartial: opts?.allowPartial,
+      keyspace: this.keyspaceRef,
+      signal: opts?.signal,
+    });
+    const idxKs = this.client.keyspace<Record<string, unknown>>(
+      `${this.keyspaceRef.keyspace}.${indexName}`,
+      { namespace: this.keyspaceRef.namespace },
+    );
+    const page = await idxKs.scan(pattern, {
+      limit: opts?.limit,
+      consistency: opts?.consistency,
+      signal: opts?.signal,
+    });
+    if (page.documents.length === 0) {
+      return [];
     }
-    return this.parseDoc(raw);
+    const keys: (readonly unknown[])[] = [];
+    const expectedVersions: (number | undefined)[] = [];
+    for (const idxDoc of page.documents) {
+      const sk = idxDoc.value.sourceKey;
+      keys.push(Array.isArray(sk) ? sk : idxDoc.key);
+      const sv = idxDoc.value.sourceVersion;
+      expectedVersions.push(typeof sv === "number" ? sv : undefined);
+    }
+    const fetched = await this.getMany(keys, {
+      consistency: opts?.consistency,
+      signal: opts?.signal,
+    });
+    const verify = opts?.verifySourceVersion ?? true;
+    const out: StrataDocument<T>[] = [];
+    fetched.forEach((doc, i) => {
+      if (!doc) return;
+      if (
+        verify &&
+        expectedVersions[i] !== undefined &&
+        doc.version.position < expectedVersions[i]!
+      ) {
+        return;
+      }
+      out.push(doc);
+    });
+    return out;
+  }
+
+  private parseOptionalDoc(raw: unknown): StrataDocument<T> | null {
+    return raw && typeof raw === "object" ? this.parseDoc(raw) : null;
   }
 
   private parseDoc(raw: unknown): StrataDocument<T> {
@@ -331,10 +344,9 @@ export class Keyspace<T> {
     }
     const obj = raw as Record<string, unknown>;
     try {
-      const value = this.codec.deserialize(obj.json);
       return {
         key: Array.isArray(obj.key) ? obj.key : [],
-        value,
+        value: this.codec.deserialize(obj.json),
         version: parseVersion(obj.version),
         updatedAtMicros: Number(obj.updated_at_micros ?? 0),
         expiresAtMicros: typeof obj.expires_at_micros === "number"

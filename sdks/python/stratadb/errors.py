@@ -17,6 +17,10 @@ class StrataError(Exception):
         outcome_unknown: bool = False,
         attempts: int = 1,
         retry_after_ms: int | None = None,
+        redirect_endpoint: str | None = None,
+        routing_version: int | None = None,
+        namespace: str | None = None,
+        required_level: str | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -25,6 +29,10 @@ class StrataError(Exception):
         self.outcome_unknown = outcome_unknown
         self.attempts = attempts
         self.retry_after_ms = retry_after_ms
+        self.redirect_endpoint = redirect_endpoint
+        self.routing_version = routing_version
+        self.namespace = namespace
+        self.required_level = required_level
 
 
 def map_http_status_to_error(
@@ -35,16 +43,39 @@ def map_http_status_to_error(
     payload = body or {}
     reason = str(payload.get("reason") or "")
     message = str(payload.get("message") or f"HTTP {status}")
-    meta = payload.get("metadata")
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+
+    raw_retry = payload.get("retry_after_ms")
+    if raw_retry is None:
+        raw_retry = meta.get("retry_after_ms")
     retry_after_ms: int | None = None
-    if isinstance(meta, dict) and "retry_after_ms" in meta:
+    if raw_retry is not None:
         try:
-            retry_after_ms = int(meta["retry_after_ms"])
+            retry_after_ms = int(raw_retry)
         except (TypeError, ValueError):
             retry_after_ms = None
 
+    redirect_endpoint: str | None = None
+    routing_version: int | None = None
+    redirect_obj = payload.get("moved") if isinstance(payload.get("moved"), dict) else (
+        payload.get("not_owner") if isinstance(payload.get("not_owner"), dict) else None
+    )
+    if redirect_obj is not None:
+        if isinstance(redirect_obj.get("owner_addr"), str):
+            redirect_endpoint = redirect_obj["owner_addr"]
+        if isinstance(redirect_obj.get("routing_version"), int):
+            routing_version = redirect_obj["routing_version"]
+    if redirect_endpoint is None and isinstance(meta.get("owner_addr"), str):
+        redirect_endpoint = meta["owner_addr"]
+
     kind = "Internal"
-    if status == 409 and reason == "IDEMPOTENCY_CONFLICT":
+    if status == 410 or reason == "POSITION_EXPIRED":
+        kind = "PositionExpired"
+    elif reason == "MOVED" or "moved" in payload:
+        kind = "Moved"
+    elif reason == "NOT_OWNER" or "not_owner" in payload:
+        kind = "NotOwner"
+    elif status == 409 and reason == "IDEMPOTENCY_CONFLICT":
         kind = "IdempotencyConflict"
     elif status == 409:
         kind = "VersionConflict"
@@ -52,10 +83,14 @@ def map_http_status_to_error(
         kind = "ConditionFailed"
     elif status == 412:
         kind = "PatchFailed"
+    elif status == 404 and reason == "KEYSPACE_DROPPED":
+        kind = "KeyspaceDropped"
     elif status == 404 and reason == "KEYSPACE_NOT_FOUND":
         kind = "KeyspaceNotFound"
     elif status == 404:
         kind = "NotFound"
+    elif status == 400 and reason == "LIMIT_EXCEEDED":
+        kind = "LimitExceeded"
     elif status == 400:
         kind = "InvalidArgument"
     elif status == 401:
@@ -73,4 +108,10 @@ def map_http_status_to_error(
         reason=reason,
         attempts=attempts,
         retry_after_ms=retry_after_ms,
+        redirect_endpoint=redirect_endpoint,
+        routing_version=routing_version,
+        namespace=meta.get("namespace") if isinstance(meta.get("namespace"), str) else None,
+        required_level=(
+            meta.get("required_level") if isinstance(meta.get("required_level"), str) else None
+        ),
     )

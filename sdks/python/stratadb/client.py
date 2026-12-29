@@ -7,11 +7,19 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Sequence, TypeVar
 
 from .auth import TokenCache, TokenProvider
 from .errors import StrataError, map_http_status_to_error
 from .keys import generate_uuidv7
+from .routing import (
+    MAX_IMMEDIATE_REDIRECTS,
+    RoutingState,
+    compute_backoff_seconds,
+    is_http_endpoint,
+    normalize_endpoint_url,
+    validate_ttl_seconds,
+)
 from .typed import Keyspace
 
 MAX_CLIENT_DOC_BYTES = 2 * 1024 * 1024
@@ -29,29 +37,63 @@ class StrataClient:
         self,
         base_url: str,
         *,
+        additional_endpoints: Sequence[str] | None = None,
+        zone: str | None = None,
         namespace: str = "default",
         keyspace: str = "default",
-        max_retries: int = 3,
-        timeout_seconds: float = 10.0,
+        max_retries: int = 49,
+        timeout_seconds: float | None = None,
+        operation_timeout_seconds: float = 30.0,
+        attempt_timeout_seconds: float = 5.0,
+        write_retry_window_seconds: float = 240.0,
+        validate_on_start: bool = False,
+        pre_registered_keyspaces: Sequence[str] | None = None,
         bearer_token: str | None = None,
         token_provider: TokenProvider | None = None,
-        token_refresh_ahead_seconds: float = 60.0,
+        token_refresh_ahead_seconds: float = 300.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = normalize_endpoint_url(base_url)
+        self.zone = zone
         self.default_keyspace = {"namespace": namespace, "keyspace": keyspace}
-        self.max_retries = max_retries
-        self.timeout_seconds = timeout_seconds
+        self.max_retries = max(0, max_retries)
+        self.operation_timeout_seconds = (
+            max(0.001, timeout_seconds)
+            if timeout_seconds is not None
+            else max(0.001, operation_timeout_seconds)
+        )
+        self.attempt_timeout_seconds = max(0.001, attempt_timeout_seconds)
+        self.write_retry_window_seconds = max(0.001, write_retry_window_seconds)
+        self.timeout_seconds = self.attempt_timeout_seconds
+        self._validate_on_start = validate_on_start
+        self._pre_registered_keyspaces = list(pre_registered_keyspaces or ())
         self._tokens = TokenCache(
             bearer_token=bearer_token,
             token_provider=token_provider,
             refresh_ahead_seconds=token_refresh_ahead_seconds,
         )
+        self._routing = RoutingState(self.base_url, additional_endpoints)
+        self._closed = False
 
     def __enter__(self) -> StrataClient:
         return self
 
     def __exit__(self, *_exc: Any) -> None:
-        return None
+        self.close()
+
+    def close(self) -> None:
+        """Marks this client closed; subsequent calls fail fast with `CLIENT_CLOSED`."""
+        self._closed = True
+
+    def start(self) -> None:
+        """Validates pre-registered keyspaces at startup when `validate_on_start=True` (`EX-06`)."""
+        if not self._validate_on_start:
+            return
+        for raw in self._pre_registered_keyspaces:
+            if "/" in raw:
+                ns, ks = raw.split("/", 1)
+            else:
+                ns, ks = self.default_keyspace["namespace"], raw
+            self.describe_keyspace(namespace=ns, keyspace=ks)
 
     def keyspace(
         self,
@@ -72,14 +114,72 @@ class StrataClient:
         )
 
     def health(self) -> CallResult:
-        return self._post_rpc("/strata.v1.StrataAdmin/Health", {})
+        return self._post_rpc("/strata.v1.StrataAdmin/Health", {}, is_write=False)
 
-    def get_routing(self) -> CallResult:
+    def get_routing(
+        self,
+        *,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> CallResult:
+        ks_ref = {
+            "namespace": namespace or self.default_keyspace["namespace"],
+            "keyspace": keyspace or self.default_keyspace["keyspace"],
+        }
+        res = self._post_rpc("/strata.v1.StrataAdmin/GetRouting", {"keyspace": ks_ref}, is_write=False)
+        self._routing.update_routes(f"{ks_ref['namespace']}/{ks_ref['keyspace']}", res.value)
+        return res
+
+    def describe_keyspace(
+        self,
+        *,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> CallResult:
+        ks_ref = {
+            "namespace": namespace or self.default_keyspace["namespace"],
+            "keyspace": keyspace or self.default_keyspace["keyspace"],
+        }
         return self._post_rpc(
-            "/strata.v1.StrataAdmin/GetRouting", {"keyspace": self.default_keyspace}
+            "/strata.v1.StrataAdmin/DescribeKeyspace",
+            {"keyspace": ks_ref},
+            is_write=False,
         )
 
+    def check_index_queryable(
+        self,
+        index_name: str,
+        *,
+        allow_partial: bool = False,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> None:
+        """Checks index queryability via 10 s cached `DescribeKeyspace` (`IX-01`..`IX-06`)."""
+        ns = namespace or self.default_keyspace["namespace"]
+        ks = keyspace or self.default_keyspace["keyspace"]
+        cache_key = f"{ns}/{ks}"
+        spec = self._routing.get_cached_schema(cache_key)
+        if spec is None:
+            res = self.describe_keyspace(namespace=ns, keyspace=ks)
+            raw_spec = res.value.get("spec")
+            if not isinstance(raw_spec, dict):
+                raise StrataError("IndexNotQueryable", f"index {index_name} missing", reason="MISSING")
+            spec = raw_spec
+            self._routing.put_cached_schema(cache_key, spec)
+        indexes = spec.get("indexes") or []
+        for idx in indexes:
+            if isinstance(idx, dict) and idx.get("name") == index_name:
+                st = int(idx.get("state", 0))
+                if st == 2 or (st == 1 and allow_partial):
+                    return
+                label = "BUILDING" if st == 1 else ("DROPPING" if st == 3 else "UNKNOWN")
+                raise StrataError("IndexNotQueryable", f"index {index_name} is {label}", reason=label)
+        raise StrataError("IndexNotQueryable", f"index {index_name} not found", reason="MISSING")
+
     def put(self, args: dict[str, Any]) -> CallResult:
+        if "ttl_seconds" in args and args["ttl_seconds"] is not None:
+            args = dict(args)
+            args["ttl_seconds"] = validate_ttl_seconds(args["ttl_seconds"])
         encoded = json.dumps(args.get("json")).encode("utf-8")
         if len(encoded) > MAX_CLIENT_DOC_BYTES:
             raise StrataError(
@@ -90,65 +190,153 @@ class StrataClient:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
         payload.setdefault("idempotency_key", generate_uuidv7())
-        return self._post_rpc("/strata.v1.StrataData/Put", payload)
+        return self._post_rpc("/strata.v1.StrataData/Put", payload, is_write=True)
 
     def get(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
-        return self._post_rpc("/strata.v1.StrataData/Get", payload)
+        return self._post_rpc("/strata.v1.StrataData/Get", payload, is_write=False)
 
     def get_many(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
-        return self._post_rpc("/strata.v1.StrataData/GetMany", payload)
+        return self._post_rpc("/strata.v1.StrataData/GetMany", payload, is_write=False)
 
     def patch(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
+        if "ttl_seconds" in payload and payload["ttl_seconds"] is not None:
+            payload["ttl_seconds"] = validate_ttl_seconds(payload["ttl_seconds"])
         payload.setdefault("keyspace", self.default_keyspace)
         payload.setdefault("idempotency_key", generate_uuidv7())
-        return self._post_rpc("/strata.v1.StrataData/Patch", payload)
+        return self._post_rpc("/strata.v1.StrataData/Patch", payload, is_write=True)
 
     def delete(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
         payload.setdefault("idempotency_key", generate_uuidv7())
-        return self._post_rpc("/strata.v1.StrataData/Delete", payload)
+        return self._post_rpc("/strata.v1.StrataData/Delete", payload, is_write=True)
+
+    def batch(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("keyspace", self.default_keyspace)
+        payload.setdefault("idempotency_key", generate_uuidv7())
+        return self._post_rpc("/strata.v1.StrataData/Batch", payload, is_write=True)
 
     def scan(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
-        return self._post_rpc("/strata.v1.StrataData/Scan", payload)
+        return self._post_rpc("/strata.v1.StrataData/Scan", payload, is_write=False)
 
     def explain(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)
-        return self._post_rpc("/strata.v1.StrataData/Explain", payload)
+        return self._post_rpc("/strata.v1.StrataData/Explain", payload, is_write=False)
 
-    def _post_rpc(self, path: str, payload: dict[str, Any]) -> CallResult:
+    def snapshot(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("keyspace", self.default_keyspace)
+        return self._post_rpc("/strata.v1.StrataData/Snapshot", payload, is_write=False)
+
+    def ensure_consumer(
+        self,
+        consumer_group: str,
+        *,
+        principal: str = "python-sdk",
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> CallResult:
+        ks_ref = {
+            "namespace": namespace or self.default_keyspace["namespace"],
+            "keyspace": keyspace or self.default_keyspace["keyspace"],
+        }
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/EnsureConsumer",
+            {"keyspace": ks_ref, "consumer_group": consumer_group, "principal": principal},
+            is_write=False,
+        )
+
+    def subscribe_batch(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("keyspace", self.default_keyspace)
+        return self._post_rpc("/strata.v1.StrataFeed/Subscribe", payload, is_write=False)
+
+    def checkpoint(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("keyspace", self.default_keyspace)
+        return self._post_rpc("/strata.v1.StrataFeed/Checkpoint", payload, is_write=False)
+
+    def get_checkpoints(
+        self,
+        consumer_group: str,
+        *,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> CallResult:
+        ks_ref = {
+            "namespace": namespace or self.default_keyspace["namespace"],
+            "keyspace": keyspace or self.default_keyspace["keyspace"],
+        }
+        return self._post_rpc(
+            "/strata.v1.StrataFeed/GetCheckpoints",
+            {"keyspace": ks_ref, "consumer_group": consumer_group},
+            is_write=False,
+        )
+
+    def _post_rpc(self, path: str, payload: dict[str, Any], *, is_write: bool) -> CallResult:
+        if self._closed:
+            raise StrataError("InvalidArgument", "StrataClient has been closed", reason="CLIENT_CLOSED")
         body = json.dumps(payload).encode("utf-8")
+        ks_obj = payload.get("keyspace") if isinstance(payload.get("keyspace"), dict) else self.default_keyspace
+        ks_key = f"{ks_obj.get('namespace', 'default')}/{ks_obj.get('keyspace', 'default')}"
+        endpoint = self._routing.select_endpoint(ks_key)
+        max_attempts = self.max_retries + 1
+        deadline = (
+            min(self.operation_timeout_seconds, self.write_retry_window_seconds)
+            if is_write
+            else self.operation_timeout_seconds
+        )
+        started = time.monotonic()
         attempts = 0
+        immediate_redirects = 0
         auth_refreshed = False
-        while True:
+        ambiguous_write = False
+        pending_fresh: str | None = None
+        has_pending_fresh = False
+        last_error = "operation timed out"
+
+        while (attempts < max_attempts or has_pending_fresh) and (time.monotonic() - started) < deadline:
             attempts += 1
+            if has_pending_fresh:
+                used_token = pending_fresh
+                pending_fresh = None
+                has_pending_fresh = False
+            else:
+                used_token = self._tokens.get_token(force_refresh=False)
+
             headers = {"Content-Type": "application/json"}
-            token = self._tokens.get_token(force_refresh=False)
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-            req = urllib.request.Request(
-                f"{self.base_url}{path}", data=body, headers=headers, method="POST"
-            )
+            if used_token:
+                headers["Authorization"] = f"Bearer {used_token}"
+            req = urllib.request.Request(f"{endpoint}{path}", data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                with urllib.request.urlopen(req, timeout=self.attempt_timeout_seconds) as resp:
                     raw = resp.read().decode("utf-8")
-                    parsed = json.loads(raw) if raw else {}
-                    if parsed.get("mode") == "UNSPECIFIED":
-                        raise StrataError(
-                            "Internal",
-                            "server returned UNSPECIFIED enum value",
-                            reason="UNSPECIFIED_ENUM",
-                            attempts=attempts,
-                        )
-                    return CallResult(value=parsed, attempts=attempts)
+                self._routing.record_success(endpoint)
+                parsed = _safe_json(raw) if raw.strip() else {}
+                if parsed is None:
+                    raise StrataError(
+                        "Deserialization",
+                        "HTTP 200 response was not valid JSON",
+                        reason="BAD_JSON",
+                        attempts=attempts,
+                    )
+                if parsed.get("mode") == "UNSPECIFIED":
+                    raise StrataError(
+                        "Internal",
+                        "server returned UNSPECIFIED enum value",
+                        reason="UNSPECIFIED_ENUM",
+                        attempts=attempts,
+                    )
+                return CallResult(value=parsed, attempts=attempts)
             except urllib.error.HTTPError as exc:
                 try:
                     raw = exc.read().decode("utf-8", errors="replace")
@@ -157,27 +345,52 @@ class StrataClient:
                 parsed = _safe_json(raw)
                 if exc.code == 401 and self._tokens.can_refresh and not auth_refreshed:
                     auth_refreshed = True
-                    self._tokens.get_token(force_refresh=True)
+                    pending_fresh = self._tokens.refresh_if_matches(used_token)
+                    has_pending_fresh = True
                     continue
                 err = map_http_status_to_error(exc.code, parsed, attempts)
-                if exc.code in (429, 503) and attempts <= self.max_retries:
-                    delay_ms = min(err.retry_after_ms or 10, 200)
-                    time.sleep(delay_ms / 1000.0)
+                if err.kind in ("Moved", "NotOwner"):
+                    last_error = err.message
+                    if err.redirect_endpoint and is_http_endpoint(err.redirect_endpoint):
+                        endpoint = normalize_endpoint_url(err.redirect_endpoint)
+                    if immediate_redirects < MAX_IMMEDIATE_REDIRECTS:
+                        immediate_redirects += 1
+                    else:
+                        time.sleep(compute_backoff_seconds(attempts, err.retry_after_ms))
+                    continue
+                if exc.code in (429, 503) and attempts < max_attempts:
+                    ambiguous_write = ambiguous_write or is_write
+                    last_error = err.message
+                    if self._routing.record_failure(endpoint):
+                        endpoint = self._routing.next_alternate_seed(endpoint)
+                    time.sleep(compute_backoff_seconds(attempts, err.retry_after_ms))
                     continue
                 raise err from None
             except StrataError:
                 raise
             except Exception as exc:
-                if attempts <= self.max_retries:
-                    time.sleep(0.01)
+                ambiguous_write = ambiguous_write or is_write
+                last_error = str(exc)
+                if self._routing.record_failure(endpoint):
+                    endpoint = self._routing.next_alternate_seed(endpoint)
+                if attempts < max_attempts and (time.monotonic() - started) < deadline:
+                    time.sleep(compute_backoff_seconds(attempts))
                     continue
                 raise StrataError(
-                    "Unavailable",
-                    str(exc),
-                    reason="CONNECTION_ERROR",
-                    outcome_unknown=True,
+                    "Timeout",
+                    last_error,
+                    reason="TIMEOUT",
+                    outcome_unknown=ambiguous_write,
                     attempts=attempts,
                 ) from None
+
+        raise StrataError(
+            "Timeout",
+            last_error,
+            reason="TIMEOUT",
+            outcome_unknown=ambiguous_write,
+            attempts=attempts,
+        )
 
 
 def _safe_json(raw: str) -> dict[str, Any] | None:
