@@ -11,17 +11,18 @@ use tonic::Status;
 use crate::grpc::ServerContext;
 use crate::grpc::admin_service::StrataAdminService;
 
+use super::HttpAuth;
 use super::codec::{parse_ks_ref, request_with_auth, route_to_json};
 use super::rpc_feed::{handle_checkpoint, handle_get_checkpoints, handle_subscribe};
 
 pub(super) async fn dispatch_admin_or_feed(
     ctx: &Arc<ServerContext>,
     path: &str,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     if path.starts_with("/strata.v1.StrataFeed/") {
-        return dispatch_feed(ctx, path, auth_header, body).await;
+        return dispatch_feed(ctx, path, auth, body).await;
     }
     match path {
         "/strata.v1.StrataAdmin/Health" => Ok(json!({
@@ -30,27 +31,17 @@ pub(super) async fn dispatch_admin_or_feed(
             "ready": ctx.is_ready(),
             "version": env!("CARGO_PKG_VERSION"),
         })),
-        "/strata.v1.StrataAdmin/GetRouting" => handle_get_routing(ctx, auth_header, body).await,
+        "/strata.v1.StrataAdmin/GetRouting" => handle_get_routing(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/DescribeKeyspace" => {
-            handle_describe_keyspace(ctx, auth_header, body).await
+            handle_describe_keyspace(ctx, auth, body).await
         }
-        "/strata.v1.StrataAdmin/ListKeyspaces" => {
-            handle_list_keyspaces(ctx, auth_header, body).await
-        }
-        "/strata.v1.StrataAdmin/DropKeyspace" => handle_drop_keyspace(ctx, auth_header, body).await,
-        "/strata.v1.StrataAdmin/UndropKeyspace" => {
-            handle_undrop_keyspace(ctx, auth_header, body).await
-        }
-        "/strata.v1.StrataAdmin/EnsureConsumer" => {
-            handle_ensure_consumer(ctx, auth_header, body).await
-        }
-        "/strata.v1.StrataAdmin/ListConsumers" => {
-            handle_list_consumers(ctx, auth_header, body).await
-        }
-        "/strata.v1.StrataAdmin/DropConsumer" => handle_drop_consumer(ctx, auth_header, body).await,
-        "/strata.v1.StrataAdmin/GetIndexAdvice" => {
-            handle_get_index_advice(ctx, auth_header, body).await
-        }
+        "/strata.v1.StrataAdmin/ListKeyspaces" => handle_list_keyspaces(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/DropKeyspace" => handle_drop_keyspace(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/UndropKeyspace" => handle_undrop_keyspace(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/EnsureConsumer" => handle_ensure_consumer(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/ListConsumers" => handle_list_consumers(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/DropConsumer" => handle_drop_consumer(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/GetIndexAdvice" => handle_get_index_advice(ctx, auth, body).await,
         _ => Err(Status::unimplemented(format!("unknown RPC path {path}"))),
     }
 }
@@ -58,22 +49,20 @@ pub(super) async fn dispatch_admin_or_feed(
 async fn dispatch_feed(
     ctx: &Arc<ServerContext>,
     path: &str,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     match path {
-        "/strata.v1.StrataFeed/Subscribe" => handle_subscribe(ctx, auth_header, body).await,
-        "/strata.v1.StrataFeed/Checkpoint" => handle_checkpoint(ctx, auth_header, body).await,
-        "/strata.v1.StrataFeed/GetCheckpoints" => {
-            handle_get_checkpoints(ctx, auth_header, body).await
-        }
+        "/strata.v1.StrataFeed/Subscribe" => handle_subscribe(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/Checkpoint" => handle_checkpoint(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/GetCheckpoints" => handle_get_checkpoints(ctx, auth, body).await,
         _ => Err(Status::unimplemented(format!("unknown RPC path {path}"))),
     }
 }
 
 async fn handle_get_routing(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -84,7 +73,7 @@ async fn handle_get_routing(
         version: body.get("version").and_then(Value::as_u64),
     };
     let resp = svc
-        .get_routing(request_with_auth(req, auth_header)?)
+        .get_routing(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let partitions: Vec<Value> = resp.partitions.iter().map(route_to_json).collect();
@@ -97,7 +86,7 @@ async fn handle_get_routing(
 
 async fn handle_describe_keyspace(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -105,7 +94,7 @@ async fn handle_describe_keyspace(
         keyspace: Some(parse_ks_ref(body)),
     };
     let resp = svc
-        .describe_keyspace(request_with_auth(req, auth_header)?)
+        .describe_keyspace(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({
@@ -116,7 +105,7 @@ async fn handle_describe_keyspace(
 
 async fn handle_list_keyspaces(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -129,7 +118,7 @@ async fn handle_list_keyspaces(
     let resp = svc
         .list_keyspaces(request_with_auth(
             v1::ListKeyspacesRequest { namespace: ns },
-            auth_header,
+            auth,
         )?)
         .await?
         .into_inner();
@@ -139,7 +128,7 @@ async fn handle_list_keyspaces(
 
 async fn handle_drop_keyspace(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -148,7 +137,7 @@ async fn handle_drop_keyspace(
         grace_period_seconds: body.get("grace_period_seconds").and_then(Value::as_u64),
     };
     let resp = svc
-        .drop_keyspace(request_with_auth(req, auth_header)?)
+        .drop_keyspace(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({
@@ -159,7 +148,7 @@ async fn handle_drop_keyspace(
 
 async fn handle_undrop_keyspace(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -167,7 +156,7 @@ async fn handle_undrop_keyspace(
         keyspace: Some(parse_ks_ref(body)),
     };
     let resp = svc
-        .undrop_keyspace(request_with_auth(req, auth_header)?)
+        .undrop_keyspace(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({ "restored": resp.restored }))
@@ -175,7 +164,7 @@ async fn handle_undrop_keyspace(
 
 async fn handle_ensure_consumer(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -193,7 +182,7 @@ async fn handle_ensure_consumer(
             .to_owned(),
     };
     let resp = svc
-        .ensure_consumer(request_with_auth(req, auth_header)?)
+        .ensure_consumer(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({
@@ -207,7 +196,7 @@ async fn handle_ensure_consumer(
 
 async fn handle_list_consumers(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -215,7 +204,7 @@ async fn handle_list_consumers(
         keyspace: Some(parse_ks_ref(body)),
     };
     let resp = svc
-        .list_consumers(request_with_auth(req, auth_header)?)
+        .list_consumers(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let consumers: Vec<Value> = resp
@@ -240,7 +229,7 @@ async fn handle_list_consumers(
 
 async fn handle_drop_consumer(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -254,7 +243,7 @@ async fn handle_drop_consumer(
         force: body.get("force").and_then(Value::as_bool).unwrap_or(false),
     };
     let resp = svc
-        .drop_consumer(request_with_auth(req, auth_header)?)
+        .drop_consumer(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({ "dropped": resp.dropped }))
@@ -262,7 +251,7 @@ async fn handle_drop_consumer(
 
 async fn handle_get_index_advice(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
@@ -270,7 +259,7 @@ async fn handle_get_index_advice(
         keyspace: Some(parse_ks_ref(body)),
     };
     let resp = svc
-        .get_index_advice(request_with_auth(req, auth_header)?)
+        .get_index_advice(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let recs: Vec<Value> = resp

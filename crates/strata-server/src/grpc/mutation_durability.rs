@@ -218,6 +218,7 @@ impl<'a> OwnerStore<'a> {
 
 impl Drop for OwnerStore<'_> {
     fn drop(&mut self) {
+        self.ctx.record_memtable_bytes(self.store.memtable_bytes());
         record_degraded_progress(self.ctx, self.store.owner());
     }
 }

@@ -27,7 +27,9 @@ mod tests;
 pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
 pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
-pub use security::{AuthConfig, SecurityConfig, TlsConfig};
+pub use security::{
+    AuthConfig, DEFAULT_JWKS_REFRESH_INTERVAL_SECS, KmsConfig, SecurityConfig, TlsConfig,
+};
 
 /// Default local gRPC listen address (`127.0.0.1:7000`).
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7000";
@@ -95,6 +97,9 @@ pub struct NetworkConfig {
     /// Socket address to bind the gRPC listener on (e.g. `127.0.0.1:7000` or `127.0.0.1:0`).
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
+    /// Optional HTTP/JSON + Connect + SSE + Web Inspector + `/readyz` + `/metrics` listen address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_listen_addr: Option<String>,
     /// Address advertised to peers and clients (defaults to bound `listen_addr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
@@ -168,6 +173,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_listen_addr(),
+            http_listen_addr: None,
             advertise_addr: None,
             peers: BTreeMap::new(),
             partition_id: default_partition_id(),

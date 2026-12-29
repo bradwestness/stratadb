@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Server P0 Security, RS256/ES256 JWKS, TLS/mTLS, KMS & HTTP Entrypoint Parity (`stratadb-node`, `stratadb-host`, `stratadb-server`)**:
+  - Added deterministic `RS256` and `ES256` JWT signature verification and RFC 7517 JWKS parsing with strict algorithm-to-key binding (`crates/strata-node/src/security/jwks.rs`).
+  - Wired `[network.security]` (`tls`, `peer_tls`, `auth`, `kms`) into `strata-node` startup and `RunningNode`, including a live HTTP JWKS fetcher with 24 h periodic refresh and coalesced, rate-limited unknown-`kid` refresh (`crates/strata-server/src/security/`).
+  - Wired server TLS and mTLS across gRPC (`tonic` `tls-ring`), peer replication (`TonicPeerTransport` over `https://` mTLS), and the HTTP/JSON gateway (`tokio-rustls`), with fail-closed peer RPC authentication and explicit mTLS subject-to-role RBAC mapping.
+  - Wired transparent KMS envelope encryption (`EncryptedObjectStore` backed by `EnvelopeCipher<LocalStaticKms>`) into primary object storage when `[network.security.kms]` is enabled.
+  - Recorded verified caller identities (`AuditActor` with `sub` and `client_id`) on all operator audit records (`DrainNode`, `Scrub`, `RestoreToPoint`, `RestoreCluster`, `UnsafeRecover`).
+  - Wired `--http-addr` / `STRATA_HTTP_ADDR` / `[network.http_listen_addr]` into `strata-node dev` and `strata-node start`, launching the Connect/HTTP-JSON gateway, Web Inspector, `GET /readyz` (200/503), and non-blocking Prometheus `GET /metrics`.
 - **Server P0 Data, Quorum, Snapshot & Feed Parity (`stratadb-node`, `stratadb-proto`, `stratadb-server`)**:
   - True RF=3 majority quorum (`W=2, R=2`) for steady-state writes and linearizable `read_index` with immediate fail-closed `Fenced` propagation, shared per-peer progress preservation across cancellations, and strict majority prior-quorum witness verification during takeover (`crates/strata-node/src/repl/{quorum.rs,owner.rs,shrink.rs,quorum_recovery/prior.rs}`).
   - Full `Patch.precondition_cel` validation, evaluation, idempotency hashing, and atomic `Batch` support returning structured `FAILED_PRECONDITION (CONDITION_FAILED)`.

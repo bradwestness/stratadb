@@ -12,6 +12,7 @@ use strata_substrate::{Env, ObjectStore, VersionToken};
 use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
+use super::auth::{GrpcPeerInfo, extract_grpc_peer_info};
 use super::{
     ServerContext, map_coord_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown,
 };
@@ -50,6 +51,7 @@ impl StrataAdminService {
 async fn auth_ks(
     ctx: &ServerContext,
     meta: &tonic::metadata::MetadataMap,
+    peer: &GrpcPeerInfo,
     ks: Option<&v1::KeyspaceRef>,
     level: AccessLevel,
 ) -> Result<(), Status> {
@@ -57,13 +59,14 @@ async fn auth_ks(
         .map(|k| k.namespace.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
-    ctx.authorize_grpc(meta, ns, None, level).await?;
+    ctx.authorize_grpc(meta, peer, ns, None, level).await?;
     Ok(())
 }
 
 async fn auth_ns(
     ctx: &ServerContext,
     meta: &tonic::metadata::MetadataMap,
+    peer: &GrpcPeerInfo,
     namespace: &str,
     level: AccessLevel,
 ) -> Result<(), Status> {
@@ -72,7 +75,7 @@ async fn auth_ns(
     } else {
         namespace
     };
-    ctx.authorize_grpc(meta, ns, None, level).await?;
+    ctx.authorize_grpc(meta, peer, ns, None, level).await?;
     Ok(())
 }
 
@@ -109,12 +112,13 @@ impl StrataAdmin for StrataAdminService {
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
         }
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let (namespace, keyspace) =
             validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
         tracked
             .ctx
-            .authorize_grpc(&meta, namespace, Some(keyspace), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, namespace, Some(keyspace), AccessLevel::Read)
             .await?;
         if let Some(resp) =
             get_routing_from_catalog(&tracked.ctx, namespace, keyspace, &req, &mut shutdown_rx)
@@ -156,9 +160,10 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::CreateKeyspaceRequest>,
     ) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let ks = req.spec.as_ref().and_then(|s| s.keyspace.as_ref());
-        auth_ks(&tracked.ctx, &meta, ks, AccessLevel::Admin).await?;
+        auth_ks(&tracked.ctx, &meta, &peer, ks, AccessLevel::Admin).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = create_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -169,10 +174,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DescribeKeyspaceRequest>,
     ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Read,
         )
@@ -187,8 +194,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ListKeyspacesRequest>,
     ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ns(&tracked.ctx, &meta, &req.namespace, AccessLevel::Read).await?;
+        auth_ns(
+            &tracked.ctx,
+            &meta,
+            &peer,
+            &req.namespace,
+            AccessLevel::Read,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = list_keyspaces_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -199,8 +214,16 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ApplySchemaRequest>,
     ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ns(&tracked.ctx, &meta, &req.namespace, AccessLevel::Admin).await?;
+        auth_ns(
+            &tracked.ctx,
+            &meta,
+            &peer,
+            &req.namespace,
+            AccessLevel::Admin,
+        )
+        .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = apply_schema_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -211,10 +234,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DropKeyspaceRequest>,
     ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Admin,
         )
@@ -229,10 +254,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::UndropKeyspaceRequest>,
     ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Admin,
         )
@@ -247,10 +274,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::GetIndexAdviceRequest>,
     ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Read,
         )
@@ -265,10 +294,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::SplitPartitionRequest>,
     ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Admin,
         )
@@ -283,10 +314,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::EnsureConsumerRequest>,
     ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Read,
         )
@@ -301,10 +334,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ListConsumersRequest>,
     ) -> Result<Response<v1::ListConsumersResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Read,
         )
@@ -319,10 +354,12 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DropConsumerRequest>,
     ) -> Result<Response<v1::DropConsumerResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         auth_ks(
             &tracked.ctx,
             &meta,
+            &peer,
             req.keyspace.as_ref(),
             AccessLevel::Admin,
         )
@@ -337,10 +374,14 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::DrainNodeRequest>,
     ) -> Result<Response<v1::DrainNodeResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drain_node_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = drain_node_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -349,10 +390,14 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::ScrubRequest>,
     ) -> Result<Response<v1::ScrubResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = scrub_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = scrub_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -361,10 +406,15 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::RestoreToPointRequest>,
     ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = restore_to_point_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp =
+            restore_to_point_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -373,10 +423,14 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::RestoreClusterRequest>,
     ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = restore_cluster_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = restore_cluster_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -385,10 +439,14 @@ impl StrataAdmin for StrataAdminService {
         request: Request<v1::UnsafeRecoverRequest>,
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        tracked.ctx.authorize_grpc_cluster_admin(&meta).await?;
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = unsafe_recover_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = unsafe_recover_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 

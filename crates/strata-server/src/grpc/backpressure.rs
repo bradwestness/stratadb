@@ -17,6 +17,7 @@ pub(crate) struct BackpressureState {
     evaluator: Mutex<BackpressureEvaluator>,
     upload_lag_ms: AtomicU64,
     retained_journal_bytes: AtomicU64,
+    memtable_bytes: AtomicU64,
 }
 
 impl Default for BackpressureState {
@@ -28,6 +29,7 @@ impl Default for BackpressureState {
             ),
             upload_lag_ms: AtomicU64::new(0),
             retained_journal_bytes: AtomicU64::new(0),
+            memtable_bytes: AtomicU64::new(0),
         }
     }
 }
@@ -55,16 +57,33 @@ impl BackpressureState {
         self.retained_journal_bytes.store(bytes, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_memtable_bytes(&self, bytes: u64) {
+        self.memtable_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn memtable_bytes(&self) -> u64 {
+        self.memtable_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot_gauges(&self) -> (u64, u64) {
+        (
+            self.upload_lag_ms.load(Ordering::Relaxed),
+            self.retained_journal_bytes.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn evaluate_store(
         &self,
         store: &PartitionDocumentStore,
         now: MonoTime,
     ) -> BackpressureDecision {
+        let memtable_bytes = store.memtable_bytes();
+        self.memtable_bytes.store(memtable_bytes, Ordering::Relaxed);
         let signals = BackpressureSignals {
             upload_lag: Duration::from_millis(self.upload_lag_ms.load(Ordering::Relaxed)),
             fold_age: store.fold_age(now),
             replica_lag: store.owner().replica_lag(now),
-            memtable_bytes: store.memtable_bytes(),
+            memtable_bytes,
             retained_journal_bytes: self.retained_journal_bytes.load(Ordering::Relaxed),
         };
         let guard = self

@@ -11,8 +11,11 @@ pub mod feed_service;
 mod mutation_durability;
 mod owner_route;
 pub mod peer_service;
+mod router;
 pub mod status;
 pub mod test_control;
+
+pub use router::{build_grpc_router, build_grpc_router_with_tls};
 
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,15 +31,9 @@ use strata_node::{
     TierProfile,
     doc::{PartitionDocumentStore, ReplicaDocumentView},
 };
-use strata_proto::peer::v1::peer_replication_server::PeerReplicationServer;
-use strata_proto::peer_codec::MAX_PEER_MESSAGE_BYTES;
-use strata_proto::v1::strata_admin_server::StrataAdminServer;
-use strata_proto::v1::strata_data_server::StrataDataServer;
-use strata_proto::v1::strata_feed_server::StrataFeedServer;
 use strata_substrate::{Clock, Env, MonoTime};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
 use tonic::Status;
-use tonic::transport::server::Router;
 
 pub use self::status::{
     ERROR_DOMAIN, handoff_status, map_catalog_error, map_coord_error, map_doc_error,
@@ -54,11 +51,7 @@ use crate::config::{
 use crate::env::ServerEnv;
 use crate::protected_takeover::ProtectedStreams;
 
-use self::admin_service::StrataAdminService;
-use self::data_service::StrataDataService;
-use self::feed_service::StrataFeedService;
 use self::owner_route::OwnerRoute;
-use self::peer_service::PeerReplicationService;
 
 /// Maximum serialized client data-plane gRPC message size (8 MiB).
 pub const MAX_DATA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -66,10 +59,6 @@ pub const MAX_DATA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ADMIN_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP/2 streams permitted per client or peer connection.
 pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 256;
-const CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
-const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// RAII handle binding an in-flight unary or streaming RPC to [`ServerContext`].
 ///
@@ -120,6 +109,7 @@ pub struct ServerContext {
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
+    pub(crate) auth_enabled: AtomicBool,
     read_rounds: data_service::ReadRounds,
     owner_route: watch::Sender<Option<Arc<OwnerRoute>>>,
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
@@ -174,6 +164,7 @@ impl ServerContext {
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
+            auth_enabled: AtomicBool::new(false),
             read_rounds: data_service::ReadRounds::default(),
             owner_route: watch::Sender::new(None),
             replica_documents: None,
@@ -240,6 +231,28 @@ impl ServerContext {
     /// Records the latest observed retained local journal disk usage for write backpressure.
     pub fn record_retained_journal_bytes(&self, bytes: u64) {
         self.backpressure.record_retained_journal_bytes(bytes);
+    }
+
+    /// Updates the cached lock-free owner memtable byte gauge for `/metrics`.
+    pub(crate) fn record_memtable_bytes(&self, bytes: u64) {
+        self.backpressure.record_memtable_bytes(bytes);
+    }
+
+    /// Returns the active owner memtable bytes without ever blocking on the data-plane mutex.
+    #[must_use]
+    pub fn memtable_bytes_nonblocking(&self) -> u64 {
+        if let Ok(slot) = self.store.try_read() {
+            let Some(store_arc) = slot.as_ref() else {
+                self.backpressure.record_memtable_bytes(0);
+                return 0;
+            };
+            if let Ok(guard) = store_arc.try_lock() {
+                let bytes = guard.memtable_bytes();
+                self.backpressure.record_memtable_bytes(bytes);
+                return bytes;
+            }
+        }
+        self.backpressure.memtable_bytes()
     }
 
     /// Evaluates graduated write backpressure against live owner and node signals (`I12`).
@@ -382,6 +395,7 @@ impl ServerContext {
         mut slot: RwLockWriteGuard<'_, Option<Arc<Mutex<PartitionDocumentStore>>>>,
     ) {
         self.flush_pending_external_wall(&mut store);
+        self.record_memtable_bytes(store.memtable_bytes());
         let owner = store.owner();
         let progress = owner.watch_progress();
         let promise = owner.local_replica().watch_promise();
@@ -446,6 +460,12 @@ impl ServerContext {
         }
     }
 
+    /// Returns `(upload_lag_ms, retained_journal_bytes)` for metrics exposition.
+    #[must_use]
+    pub fn backpressure_gauges(&self) -> (u64, u64) {
+        self.backpressure.snapshot_gauges()
+    }
+
     /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).
     pub(crate) fn flush_pending_external_wall(&self, store: &mut PartitionDocumentStore) {
         let sample = {
@@ -459,36 +479,4 @@ impl ServerContext {
             store.observe_external_wall_at(wall_us, now);
         }
     }
-}
-
-/// Builds a `tonic` gRPC [`Router`] with `PeerReplication`, `StrataData`, and `StrataAdmin`
-/// wired with strict message-size, stream-concurrency, and keepalive bounds.
-///
-/// The router holds only weak references to `ctx` so stalled HTTP/2 connections cannot keep
-/// `ServerEnv` / `FormattedJournal` alive past [`crate::RunningNode::shutdown`].
-pub fn build_grpc_router(ctx: &Arc<ServerContext>) -> Router {
-    let peer_svc = PeerReplicationServer::new(PeerReplicationService::new(Arc::downgrade(ctx)))
-        .max_decoding_message_size(MAX_PEER_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_PEER_MESSAGE_BYTES);
-    let data_svc = StrataDataServer::new(StrataDataService::new(Arc::downgrade(ctx)))
-        .max_decoding_message_size(MAX_DATA_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_DATA_MESSAGE_BYTES);
-    let admin_svc = StrataAdminServer::new(StrataAdminService::new(Arc::downgrade(ctx)))
-        .max_decoding_message_size(MAX_ADMIN_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_ADMIN_MESSAGE_BYTES);
-    let feed_svc = StrataFeedServer::new(StrataFeedService::new(Arc::downgrade(ctx)))
-        .max_decoding_message_size(MAX_DATA_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_DATA_MESSAGE_BYTES);
-
-    tonic::transport::Server::builder()
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(TCP_KEEPALIVE))
-        .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
-        .max_concurrent_streams(MAX_CONCURRENT_STREAMS_PER_CONNECTION)
-        .concurrency_limit_per_connection(CONCURRENCY_LIMIT_PER_CONNECTION)
-        .add_service(peer_svc)
-        .add_service(data_svc)
-        .add_service(admin_svc)
-        .add_service(feed_svc)
 }

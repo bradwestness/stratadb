@@ -13,13 +13,13 @@ use tonic::Status;
 use crate::grpc::ServerContext;
 use crate::grpc::data_service::StrataDataService;
 
-use super::HttpResponse;
 use super::codec::{
     decode_hex, doc_to_json, encode_hex, parse_batch_op, parse_consistency, parse_durability,
     parse_json_bytes, parse_ks_ref, parse_patch_op, parse_pattern, parse_tuple_key, parse_version,
     request_with_auth, status_to_http, version_to_json,
 };
 use super::rpc_admin::dispatch_admin_or_feed;
+use super::{HttpAuth, HttpResponse};
 
 pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
     HttpResponse::json(
@@ -37,7 +37,7 @@ pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
 pub(super) async fn dispatch_connect_json(
     ctx: &Arc<ServerContext>,
     path: &str,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &[u8],
 ) -> HttpResponse {
     let req_json: Value = if body.is_empty() {
@@ -60,7 +60,7 @@ pub(super) async fn dispatch_connect_json(
     };
 
     if path == "/strata.v1.StrataData/Scan" {
-        return match handle_scan(ctx, auth_header, &req_json).await {
+        return match handle_scan(ctx, auth, &req_json).await {
             Ok((val, filter_errors)) => {
                 let headers = if filter_errors > 0 {
                     vec![("Strata-Filter-Errors".to_owned(), filter_errors.to_string())]
@@ -74,15 +74,15 @@ pub(super) async fn dispatch_connect_json(
     }
 
     let result = match path {
-        "/strata.v1.StrataData/Get" => handle_get(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Put" => handle_put(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Patch" => handle_patch(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Delete" => handle_delete(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Batch" => handle_batch(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Explain" => handle_explain(ctx, auth_header, &req_json).await,
-        "/strata.v1.StrataData/Snapshot" => handle_snapshot(ctx, auth_header, &req_json).await,
-        _ => dispatch_admin_or_feed(ctx, path, auth_header, &req_json).await,
+        "/strata.v1.StrataData/Get" => handle_get(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Put" => handle_put(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Patch" => handle_patch(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Delete" => handle_delete(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Batch" => handle_batch(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Explain" => handle_explain(ctx, auth, &req_json).await,
+        "/strata.v1.StrataData/Snapshot" => handle_snapshot(ctx, auth, &req_json).await,
+        _ => dispatch_admin_or_feed(ctx, path, auth, &req_json).await,
     };
 
     match result {
@@ -93,7 +93,7 @@ pub(super) async fn dispatch_connect_json(
 
 async fn handle_get(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -102,10 +102,7 @@ async fn handle_get(
         key: Some(parse_tuple_key(body.get("key"))?),
         consistency: parse_consistency(body.get("consistency")),
     };
-    let resp = svc
-        .get(request_with_auth(req, auth_header)?)
-        .await?
-        .into_inner();
+    let resp = svc.get(request_with_auth(req, auth)?).await?.into_inner();
     Ok(json!({
         "document": resp.document.as_ref().map(doc_to_json),
         "read_position": resp.read_position,
@@ -114,7 +111,7 @@ async fn handle_get(
 
 async fn handle_get_many(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -136,7 +133,7 @@ async fn handle_get_many(
         consistency: parse_consistency(body.get("consistency")),
     };
     let mut stream = svc
-        .get_many(request_with_auth(req, auth_header)?)
+        .get_many(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let mut items = Vec::new();
@@ -153,7 +150,7 @@ async fn handle_get_many(
 
 async fn handle_put(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -182,10 +179,7 @@ async fn handle_put(
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let resp = svc
-        .put(request_with_auth(req, auth_header)?)
-        .await?
-        .into_inner();
+    let resp = svc.put(request_with_auth(req, auth)?).await?.into_inner();
     Ok(json!({
         "version": resp.version.map(version_to_json),
         "previous": resp.previous.as_ref().map(doc_to_json),
@@ -196,7 +190,7 @@ async fn handle_put(
 
 async fn handle_patch(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -233,10 +227,7 @@ async fn handle_patch(
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let resp = svc
-        .patch(request_with_auth(req, auth_header)?)
-        .await?
-        .into_inner();
+    let resp = svc.patch(request_with_auth(req, auth)?).await?.into_inner();
     Ok(json!({
         "version": resp.version.map(version_to_json),
         "document": resp.document.as_ref().map(doc_to_json),
@@ -247,7 +238,7 @@ async fn handle_patch(
 
 async fn handle_delete(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -263,7 +254,7 @@ async fn handle_delete(
         durability: parse_durability(body.get("durability")),
     };
     let resp = svc
-        .delete(request_with_auth(req, auth_header)?)
+        .delete(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({
@@ -277,7 +268,7 @@ async fn handle_delete(
 
 async fn handle_batch(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -300,10 +291,7 @@ async fn handle_batch(
             .to_owned(),
         durability: parse_durability(body.get("durability")),
     };
-    let resp = svc
-        .batch(request_with_auth(req, auth_header)?)
-        .await?
-        .into_inner();
+    let resp = svc.batch(request_with_auth(req, auth)?).await?.into_inner();
     let results: Vec<Value> = resp
         .results
         .into_iter()
@@ -337,7 +325,7 @@ async fn handle_batch(
 
 async fn handle_scan(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<(Value, u64), Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -372,7 +360,7 @@ async fn handle_scan(
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let full = svc.scan(request_with_auth(req, auth_header)?).await?;
+    let full = svc.scan(request_with_auth(req, auth)?).await?;
     let filter_errors = full
         .metadata()
         .get("strata-filter-errors")
@@ -405,7 +393,7 @@ async fn handle_scan(
 
 async fn handle_explain(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -423,7 +411,7 @@ async fn handle_explain(
             .unwrap_or(false),
     };
     let resp = svc
-        .explain(request_with_auth(req, auth_header)?)
+        .explain(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({
@@ -436,7 +424,7 @@ async fn handle_explain(
 
 async fn handle_snapshot(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
@@ -467,7 +455,7 @@ async fn handle_snapshot(
         batch_size,
     };
     let mut stream = svc
-        .snapshot(request_with_auth(req, auth_header)?)
+        .snapshot(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let mut documents = Vec::new();

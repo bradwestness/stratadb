@@ -22,6 +22,7 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use super::auth::extract_grpc_peer_info;
 use super::convert::ensure_hosted_keyspace;
 use super::feed_proto::{
     cursor_to_proto, ensure_partition_belongs_to_keyspace, feed_item_to_proto, send_not_owner_hint,
@@ -67,6 +68,7 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_subscribe_request(&req).map_err(|e| map_proto_error(&e))?;
         let ns = request_namespace(req.keyspace.as_ref());
@@ -77,7 +79,7 @@ impl StrataFeed for StrataFeedService {
             .filter(|s| !s.is_empty());
         let verified = tracked
             .ctx
-            .authorize_grpc(&meta, ns, ks, AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, ks, AccessLevel::Read)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -114,12 +116,13 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::CheckpointRequest>,
     ) -> Result<Response<v1::CheckpointResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_checkpoint_request(&req).map_err(|e| map_proto_error(&e))?;
         let ns = request_namespace(req.keyspace.as_ref());
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, None, AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, None, AccessLevel::Read)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -154,11 +157,12 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::GetCheckpointsRequest>,
     ) -> Result<Response<v1::GetCheckpointsResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let ns = request_namespace(req.keyspace.as_ref());
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, None, AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, None, AccessLevel::Read)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),

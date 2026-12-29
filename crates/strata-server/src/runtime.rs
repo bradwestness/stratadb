@@ -17,13 +17,14 @@ use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::{ServerEnv, boot_node};
-use crate::grpc::{ServerContext, build_grpc_router, wait_for_shutdown};
+use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::http_gateway::HttpGatewayHandle;
 use crate::protected_takeover::TakeoverPolicy;
+use crate::security::PreparedSecurity;
 
 mod base_adoption;
 mod compaction_runtime;
@@ -51,9 +52,13 @@ const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Handle to a running `strata-node` instance serving live HTTP/2 gRPC traffic.
 pub struct RunningNode {
     local_addr: SocketAddr,
+    tls_enabled: bool,
+    http_tls: Option<tokio_rustls::TlsAcceptor>,
     ctx: Arc<ServerContext>,
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
+    jwks_task: Option<JoinHandle<()>>,
+    http_gateway: Option<HttpGatewayHandle>,
     partition_task: Option<JoinHandle<Result<()>>>,
     bootstrap_archive_task: Option<JoinHandle<Result<()>>>,
 }
@@ -68,7 +73,7 @@ impl RunningNode {
         let listener = TcpListener::bind(&cfg.network.listen_addr)
             .await
             .with_context(|| format!("bind gRPC listener on {}", cfg.network.listen_addr))?;
-        Self::start_with_listener(cfg, listener).await
+        Box::pin(Self::start_with_listener(cfg, listener)).await
     }
 
     /// Boots substrate adapters and serves live gRPC traffic on an already-bound [`TcpListener`].
@@ -77,13 +82,12 @@ impl RunningNode {
     /// incarnation, publishing liveness, or serving peer RPCs on the bound listener.
     pub async fn start_with_listener(cfg: ServerConfig, listener: TcpListener) -> Result<Self> {
         validate_network_identifiers(&cfg.network)?;
+        let security =
+            Box::new(Box::pin(PreparedSecurity::load(cfg.network.security.as_deref())).await?);
+        let tls_enabled = security.grpc_tls.is_some();
         let takeover = TakeoverPolicy::configured(&cfg)?;
         let local_addr = listener.local_addr().context("query bound local_addr")?;
-        let advertise_addr = cfg
-            .network
-            .advertise_addr
-            .clone()
-            .unwrap_or_else(|| format!("http://{local_addr}"));
+        let advertise_addr = resolve_advertise_addr(&cfg.network, local_addr, tls_enabled);
 
         let node = boot_node(&cfg)?;
         let (node_cfg, mut env) = node.into_parts();
@@ -113,28 +117,14 @@ impl RunningNode {
         )?;
         env.set_local_identity(node_cfg.node_id.clone(), incarnation);
 
-        let mut ctx = ServerContext::new(
-            node_cfg.node_id.clone(),
-            node_cfg.zone.clone(),
+        let mut ctx = build_server_context(
+            &node_cfg,
+            &cfg.network,
             advertise_addr,
-            cfg.network.partition_id.clone(),
-            cfg.network.namespace.clone(),
-            cfg.network.keyspace.clone(),
-            Arc::new(env),
+            env,
             replica,
+            protected_streams,
         );
-        ctx.require_degraded_archive = cfg.network.require_degraded_archive;
-        ctx.shared_only_a5 = cfg.network.shared_only_a5;
-        ctx.staged_a5_journal_reclaim = cfg.network.staged_a5_journal_reclaim;
-        ctx.cloud_journal_reclaim = cfg.network.cloud_journal_reclaim;
-        ctx.cloud_journal_reclaim_authority_timeout = Duration::from_secs(u64::from(
-            cfg.network
-                .cloud_journal_reclaim_authority_timeout_secs
-                .get(),
-        ));
-        if cfg.network.stages_a5() {
-            ctx.staged_a5 = protected_streams.cloned();
-        }
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
             partition_head.as_mut(),
@@ -148,17 +138,20 @@ impl RunningNode {
             .await
             .context("publish initial node liveness")?;
         let ctx = Arc::new(ctx);
-
+        let started = Box::pin(security.start_services(listener, &ctx, &cfg.network)).await?;
         let liveness_task =
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
-        let server_task = spawn_grpc_server(listener, &ctx, ctx.subscribe_shutdown());
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let running = Self {
             local_addr,
+            tls_enabled,
+            http_tls: started.http_tls,
             ctx,
-            server_task: Some(server_task),
+            server_task: Some(started.server_task),
             liveness_task: Some(liveness_task),
+            jwks_task: started.jwks_task,
+            http_gateway: started.http_gateway,
             partition_task: None,
             bootstrap_archive_task,
         };
@@ -250,10 +243,25 @@ impl RunningNode {
         self.local_addr
     }
 
-    /// Returns the HTTP/2 endpoint URI (`http://<local_addr>`) for connecting gRPC clients.
+    /// Returns the HTTP/2 endpoint URI (`http://` or `https://<local_addr>`) for gRPC clients.
     #[must_use]
     pub fn endpoint_uri(&self) -> String {
-        format!("http://{}", self.local_addr)
+        let scheme = if self.tls_enabled { "https" } else { "http" };
+        format!("{scheme}://{}", self.local_addr)
+    }
+
+    /// Returns the bound HTTP gateway address when `[network.http_listen_addr]` is enabled.
+    #[must_use]
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_gateway
+            .as_ref()
+            .map(HttpGatewayHandle::local_addr)
+    }
+
+    /// Returns the HTTP gateway base URL (`http://` or `https://`) when enabled.
+    #[must_use]
+    pub fn http_base_url(&self) -> Option<String> {
+        self.http_gateway.as_ref().map(HttpGatewayHandle::base_url)
     }
 
     /// Returns the shared [`ServerContext`] mounted in all gRPC services.
@@ -262,12 +270,18 @@ impl RunningNode {
         &self.ctx
     }
 
-    /// Starts the Connect / HTTP-JSON + SSE gateway and built-in web inspector bound to `listen_addr`.
+    /// Starts the Connect / HTTP-JSON + SSE gateway and built-in web inspector bound to `listen_addr`,
+    /// inheriting the node's configured TLS / mTLS acceptor whenever TLS is enabled.
     pub async fn start_http_gateway(
         &self,
         listen_addr: &str,
     ) -> Result<crate::http_gateway::HttpGatewayHandle> {
-        crate::http_gateway::HttpGatewayHandle::start(listen_addr, Arc::clone(&self.ctx)).await
+        crate::http_gateway::HttpGatewayHandle::start_with_tls(
+            listen_addr,
+            Arc::clone(&self.ctx),
+            self.http_tls.clone(),
+        )
+        .await
     }
 
     /// Returns the node's [`ServerEnv`] (e.g., to dynamically update peer addresses).
@@ -283,6 +297,12 @@ impl RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         *self.ctx.stateless.write().await = None;
+        if let Some(gateway) = self.http_gateway.take() {
+            gateway.shutdown().await;
+        }
+        if let Some(task) = self.jwks_task.take() {
+            let _ = task.await;
+        }
         if let Some(task) = self.liveness_task.take() {
             let _ = task.await;
         }
@@ -342,6 +362,9 @@ impl Drop for RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
+        if let Some(task) = self.jwks_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.liveness_task.take() {
             task.abort();
         }
@@ -371,13 +394,57 @@ fn validate_network_identifiers(network: &NetworkConfig) -> Result<()> {
     Ok(())
 }
 
+fn resolve_advertise_addr(
+    network: &NetworkConfig,
+    local_addr: SocketAddr,
+    tls_enabled: bool,
+) -> String {
+    let scheme = if tls_enabled { "https" } else { "http" };
+    network
+        .advertise_addr
+        .clone()
+        .unwrap_or_else(|| format!("{scheme}://{local_addr}"))
+}
+
+fn build_server_context(
+    node_cfg: &strata_node::NodeConfig,
+    network: &NetworkConfig,
+    advertise_addr: String,
+    env: ServerEnv,
+    replica: Option<Arc<strata_node::repl::ReplicaState>>,
+    protected_streams: Option<&crate::protected_takeover::ProtectedStreams>,
+) -> ServerContext {
+    let mut ctx = ServerContext::new(
+        node_cfg.node_id.clone(),
+        node_cfg.zone.clone(),
+        advertise_addr,
+        network.partition_id.clone(),
+        network.namespace.clone(),
+        network.keyspace.clone(),
+        Arc::new(env),
+        replica,
+    );
+    ctx.require_degraded_archive = network.require_degraded_archive;
+    ctx.shared_only_a5 = network.shared_only_a5;
+    ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;
+    ctx.cloud_journal_reclaim = network.cloud_journal_reclaim;
+    ctx.cloud_journal_reclaim_authority_timeout = Duration::from_secs(u64::from(
+        network.cloud_journal_reclaim_authority_timeout_secs.get(),
+    ));
+    if network.stages_a5() {
+        ctx.staged_a5 = protected_streams.cloned();
+    }
+    ctx
+}
+
+#[cfg(test)]
 fn spawn_grpc_server(
     listener: TcpListener,
     ctx: &Arc<ServerContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<Result<(), tonic::transport::Error>> {
-    let incoming = TcpListenerStream::new(listener);
-    let router = build_grpc_router(ctx);
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let router = crate::grpc::build_grpc_router(ctx);
     tokio::spawn(async move {
         router
             .serve_with_incoming_shutdown(incoming, async move {

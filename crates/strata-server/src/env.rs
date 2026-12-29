@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 use crate::config::ServerConfig;
 
+mod encrypted_store;
 mod journal;
+pub use encrypted_store::{EncryptedObjectStore, PlainObjectStore};
 pub use journal::ConfiguredLogDevice;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_store;
@@ -31,6 +33,7 @@ pub enum ConfiguredObjectStore {
     Filesystem(FilesystemObjectStore),
     Memory(MemoryObjectStore),
     Cloud(CloudObjectStore),
+    Encrypted(Box<EncryptedObjectStore>),
     #[cfg(all(test, target_os = "linux"))]
     PausedMemory(test_store::PausedMemoryStore),
 }
@@ -41,6 +44,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.redundancy(),
             Self::Memory(s) => s.redundancy(),
             Self::Cloud(s) => s.redundancy(),
+            Self::Encrypted(s) => s.redundancy(),
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.redundancy(),
         }
@@ -51,6 +55,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.get(path, range).await,
             Self::Memory(s) => s.get(path, range).await,
             Self::Cloud(s) => s.get(path, range).await,
+            Self::Encrypted(s) => Box::pin(s.get(path, range)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
                 s.delay_read().await;
@@ -68,6 +73,7 @@ impl ObjectStore for ConfiguredObjectStore {
         match self {
             Self::Filesystem(store) => store.get_for_readback(path, range).await,
             Self::Cloud(store) => store.get_for_readback(path, range).await,
+            Self::Encrypted(store) => Box::pin(store.get_for_readback(path, range)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(_) => self.get(path, range).await,
             Self::Memory(store) => store.get_for_readback(path, range).await,
@@ -79,6 +85,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.head(path).await,
             Self::Memory(s) => s.head(path).await,
             Self::Cloud(s) => s.head(path).await,
+            Self::Encrypted(s) => Box::pin(s.head(path)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
                 s.delay_head().await;
@@ -97,6 +104,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.put(path, body, mode).await,
             Self::Memory(s) => s.put(path, body, mode).await,
             Self::Cloud(s) => s.put(path, body, mode).await,
+            Self::Encrypted(s) => Box::pin(s.put(path, body, mode)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
                 let stored = s.inner.put(path, body, mode).await?;
@@ -117,6 +125,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.put_admitted(path, body, mode, admission).await,
             Self::Memory(s) => s.put_admitted(path, body, mode, admission).await,
             Self::Cloud(s) => s.put_admitted(path, body, mode, admission).await,
+            Self::Encrypted(s) => Box::pin(s.put_admitted(path, body, mode, admission)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
                 s.pause(path, test_store::Operation::AdmittedWrite).await;
@@ -133,6 +142,7 @@ impl ObjectStore for ConfiguredObjectStore {
     ) -> Result<Stored, StoreError> {
         match self {
             Self::Filesystem(store) => store.put_background(path, body, mode).await,
+            Self::Encrypted(store) => Box::pin(store.put_background(path, body, mode)).await,
             _ => self.put(path, body, mode).await,
         }
     }
@@ -150,6 +160,9 @@ impl ObjectStore for ConfiguredObjectStore {
                     .put_admitted_background(path, body, mode, admission)
                     .await
             }
+            Self::Encrypted(store) => {
+                Box::pin(store.put_admitted_background(path, body, mode, admission)).await
+            }
             _ => self.put_admitted(path, body, mode, admission).await,
         }
     }
@@ -163,6 +176,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list(prefix, start_after).await,
             Self::Memory(s) => s.list(prefix, start_after).await,
             Self::Cloud(s) => s.list(prefix, start_after).await,
+            Self::Encrypted(s) => Box::pin(s.list(prefix, start_after)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.list(prefix, start_after).await,
         }
@@ -175,6 +189,7 @@ impl ObjectStore for ConfiguredObjectStore {
     ) -> Result<Vec<ObjectMeta>, StoreError> {
         match self {
             Self::Filesystem(store) => store.list_for_readback(prefix, start_after).await,
+            Self::Encrypted(store) => Box::pin(store.list_for_readback(prefix, start_after)).await,
             _ => self.list(prefix, start_after).await,
         }
     }
@@ -184,6 +199,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.delete(path).await,
             Self::Memory(s) => s.delete(path).await,
             Self::Cloud(s) => s.delete(path).await,
+            Self::Encrypted(s) => Box::pin(s.delete(path)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.delete(path).await,
         }
@@ -211,6 +227,9 @@ impl ObjectStore for ConfiguredObjectStore {
                     .list_child_objects_page(prefix, continuation, limit)
                     .await
             }
+            Self::Encrypted(store) => {
+                Box::pin(store.list_child_objects_page(prefix, continuation, limit)).await
+            }
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => {
                 s.inner
@@ -232,6 +251,10 @@ impl ObjectStore for ConfiguredObjectStore {
                     .list_child_objects_page_for_readback(prefix, continuation, limit)
                     .await
             }
+            Self::Encrypted(store) => {
+                Box::pin(store.list_child_objects_page_for_readback(prefix, continuation, limit))
+                    .await
+            }
             _ => {
                 self.list_child_objects_page(prefix, continuation, limit)
                     .await
@@ -249,6 +272,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(store) => store.child_object_listing(prefix, limit, for_readback),
             Self::Memory(store) => store.child_object_listing(prefix, limit, for_readback),
             Self::Cloud(store) => store.child_object_listing(prefix, limit, for_readback),
+            Self::Encrypted(store) => store.child_object_listing(prefix, limit, for_readback),
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(store) => {
                 store
@@ -266,6 +290,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list_child_prefixes(prefix).await,
             Self::Memory(s) => s.list_child_prefixes(prefix).await,
             Self::Cloud(s) => s.list_child_prefixes(prefix).await,
+            Self::Encrypted(s) => Box::pin(s.list_child_prefixes(prefix)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.list_child_prefixes(prefix).await,
         }
@@ -280,6 +305,7 @@ impl ObjectStore for ConfiguredObjectStore {
             Self::Filesystem(s) => s.list_child_prefixes_page(prefix, continuation).await,
             Self::Memory(s) => s.list_child_prefixes_page(prefix, continuation).await,
             Self::Cloud(s) => s.list_child_prefixes_page(prefix, continuation).await,
+            Self::Encrypted(s) => Box::pin(s.list_child_prefixes_page(prefix, continuation)).await,
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.list_child_prefixes_page(prefix, continuation).await,
         }
@@ -408,15 +434,48 @@ pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
                 .is_none_or(|log| !log.adapter.shared()),
         "the shared journal requires the full tier profile"
     );
-    let primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
+    if let Some(sec) = &cfg.network.security {
+        sec.validate()?;
+    }
+    let mut primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
+    if let Some(sec) = &cfg.network.security
+        && let Some((key_id, kms)) = sec.kms.load_local_kms()?
+    {
+        let plain = match primary {
+            ConfiguredObjectStore::Filesystem(s) => PlainObjectStore::Filesystem(s),
+            ConfiguredObjectStore::Memory(s) => PlainObjectStore::Memory(s),
+            ConfiguredObjectStore::Cloud(s) => PlainObjectStore::Cloud(s),
+            ConfiguredObjectStore::Encrypted(_) => {
+                unreachable!("from_config only produces Filesystem/Memory/Cloud")
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            ConfiguredObjectStore::PausedMemory(_) => {
+                unreachable!("from_config only produces Filesystem/Memory/Cloud")
+            }
+        };
+        primary = ConfiguredObjectStore::Encrypted(Box::new(EncryptedObjectStore::new(
+            plain, key_id, kms,
+        )));
+    }
     let log = cfg
         .substrate
         .log
         .as_ref()
         .map(|log| log.open_for_partition(&cfg.network.partition_id))
         .transpose()?;
+    let peer_tls = cfg
+        .network
+        .security
+        .as_ref()
+        .map(|sec| crate::security::build_peer_client_tls(&sec.peer_tls, &sec.tls))
+        .transpose()?
+        .flatten();
+    let transport_cfg = TonicTransportConfig {
+        tls: peer_tls,
+        ..TonicTransportConfig::default()
+    };
     let transport = TonicPeerTransport::with_peers(
-        TonicTransportConfig::default(),
+        transport_cfg,
         cfg.network
             .peers
             .iter()

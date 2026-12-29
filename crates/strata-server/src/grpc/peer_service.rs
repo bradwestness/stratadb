@@ -70,6 +70,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::AppendRequest>,
     ) -> Result<Response<v1::AppendResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let (replica, log) = replica_and_log(&tracked.ctx)?;
         let proto_req = request.into_inner();
         let resp = handle_single_append(replica, log, proto_req).await?;
@@ -80,8 +81,9 @@ impl PeerReplication for PeerReplicationService {
         &self,
         request: Request<Streaming<v1::AppendRequest>>,
     ) -> Result<Response<Self::AppendStreamStream>, Status> {
-        // Validate replica/log availability and shutdown state up front before spawning.
+        // Validate peer auth, replica/log availability, and shutdown state up front before spawning.
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let _ = replica_and_log(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         if *shutdown_rx.borrow() {
@@ -102,6 +104,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::ProbeRequest>,
     ) -> Result<Response<v1::ProbeResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let (replica, log) = replica_and_log(&tracked.ctx)?;
         let domain_req =
             probe_request_from_proto(request.into_inner()).map_err(|e| map_proto_error(&e))?;
@@ -119,6 +122,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::ReadIndexRequest>,
     ) -> Result<Response<v1::ReadIndexResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let (replica, log) = replica_and_log(&tracked.ctx)?;
         let domain_req =
             read_index_request_from_proto(request.into_inner()).map_err(|e| map_proto_error(&e))?;
@@ -136,6 +140,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::FetchLogRequest>,
     ) -> Result<Response<Self::FetchLogStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
@@ -192,6 +197,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::HeartbeatRequest>,
     ) -> Result<Response<v1::HeartbeatResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let (replica, log) = replica_and_log(&tracked.ctx)?;
         let req = request.into_inner();
         validate_heartbeat_request(&req).map_err(|e| map_proto_error(&e))?;
@@ -234,7 +240,8 @@ impl PeerReplication for PeerReplicationService {
         &self,
         request: Request<v1::HeadChangedRequest>,
     ) -> Result<Response<v1::HeadChangedResponse>, Status> {
-        let _tracked = upgrade_active_ctx(&self.ctx)?;
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         let req = request.into_inner();
         validate_head_changed_request(&req).map_err(|e| map_proto_error(&e))?;
         Ok(Response::new(v1::HeadChangedResponse {}))
@@ -245,6 +252,7 @@ impl PeerReplication for PeerReplicationService {
         request: Request<v1::FollowRequest>,
     ) -> Result<Response<Self::FollowStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        tracked.ctx.authorize_peer_grpc(&request).await?;
         follow::handle_follow(tracked, request.into_inner()).await
     }
 }

@@ -1,4 +1,4 @@
-//! Deterministic, zero-unsafe, pure-Rust OIDC/JWT (`HS256`) bearer token verifier with
+//! Deterministic, zero-unsafe OIDC/JWT (`HS256`, `RS256`, `ES256`) bearer token verifier with
 //! clock-skew tolerance (`300 s`) and bounded SHA-256 validation caching (`docs/security.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::SecurityError;
+use super::jwks::{VerificationKey, parse_jwks_json, verify_jws_signature};
 use super::rbac::CallerIdentity;
 
 /// Default JWT `exp`/`nbf` clock-skew tolerance (5 minutes, per `docs/security.md`).
@@ -21,7 +22,7 @@ pub struct OidcVerifierConfig {
     pub issuer: String,
     pub audience: String,
     pub clock_skew_secs: u64,
-    pub keys: BTreeMap<String, Vec<u8>>,
+    pub keys: BTreeMap<String, VerificationKey>,
 }
 
 impl OidcVerifierConfig {
@@ -38,7 +39,28 @@ impl OidcVerifierConfig {
 
     /// Registers a symmetric HMAC-SHA256 verification key by `kid`.
     pub fn add_hs256_key(&mut self, kid: impl Into<String>, secret: impl Into<Vec<u8>>) {
-        self.keys.insert(kid.into(), secret.into());
+        self.keys
+            .insert(kid.into(), VerificationKey::Hs256(secret.into()));
+    }
+
+    /// Registers an RSA (`RS256`) public key by `kid` (`n`, `e` big-endian bytes).
+    pub fn add_rs256_key(&mut self, kid: impl Into<String>, n: Vec<u8>, e: Vec<u8>) {
+        self.keys
+            .insert(kid.into(), VerificationKey::Rs256 { n, e });
+    }
+
+    /// Registers an EC P-256 (`ES256`) public key by `kid` (`x`, `y` 32-byte big-endian coordinates).
+    pub fn add_es256_key(&mut self, kid: impl Into<String>, x: Vec<u8>, y: Vec<u8>) {
+        self.keys
+            .insert(kid.into(), VerificationKey::Es256 { x, y });
+    }
+
+    /// Loads keys from an RFC 7517 JWKS JSON string into this verifier configuration.
+    pub fn add_jwks_json(&mut self, raw: &str) -> Result<usize, SecurityError> {
+        let parsed = parse_jwks_json(raw)?;
+        let count = parsed.len();
+        self.keys.extend(parsed);
+        Ok(count)
     }
 }
 
@@ -134,6 +156,14 @@ impl JwtVerifier {
         self.config.clock_skew_secs
     }
 
+    /// Atomically replaces the active JWKS key set and clears cached tokens if any key changed.
+    pub fn replace_keys(&mut self, keys: BTreeMap<String, VerificationKey>) {
+        if self.config.keys != keys {
+            self.config.keys = keys;
+            self.cache.clear();
+        }
+    }
+
     /// Verifies an `Authorization: Bearer <token>` header at explicit Unix time `now_secs`.
     pub fn verify_bearer(
         &mut self,
@@ -198,29 +228,19 @@ impl JwtVerifier {
         let header_bytes = b64url_decode(h_b64)?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_| SecurityError::Unauthenticated("invalid JWT header JSON".to_owned()))?;
-        if header.alg != "HS256" {
-            return Err(SecurityError::Unauthenticated(format!(
-                "unsupported JWT algorithm {:?}",
-                header.alg
-            )));
-        }
         let kid = header
             .kid
             .as_deref()
             .ok_or_else(|| SecurityError::Unauthenticated("JWT header missing kid".to_owned()))?;
-        let key =
-            self.config.keys.get(kid).ok_or_else(|| {
-                SecurityError::Unauthenticated(format!("unknown JWT kid {kid:?}"))
-            })?;
+        let key = self
+            .config
+            .keys
+            .get(kid)
+            .ok_or_else(|| SecurityError::UnknownKid(kid.to_owned()))?;
 
         let signing_input = format!("{h_b64}.{p_b64}");
-        let expected_sig = hmac_sha256(key, signing_input.as_bytes());
         let actual_sig = b64url_decode(s_b64)?;
-        if !ct_eq(&expected_sig, &actual_sig) {
-            return Err(SecurityError::Unauthenticated(
-                "invalid JWT signature".to_owned(),
-            ));
-        }
+        verify_jws_signature(&header.alg, key, signing_input.as_bytes(), &actual_sig)?;
 
         let claims_bytes = b64url_decode(p_b64)?;
         let claims: JwtClaims = serde_json::from_slice(&claims_bytes)
@@ -349,7 +369,9 @@ pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64url_encode(input: &[u8]) -> String {
+/// Encodes bytes as unpadded base64url (RFC 4648 §5).
+#[must_use]
+pub fn b64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -376,7 +398,7 @@ fn b64url_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64url_decode(input: &str) -> Result<Vec<u8>, SecurityError> {
+pub(super) fn b64url_decode(input: &str) -> Result<Vec<u8>, SecurityError> {
     let bytes = input.as_bytes();
     if bytes.len() % 4 == 1 {
         return Err(SecurityError::Unauthenticated(

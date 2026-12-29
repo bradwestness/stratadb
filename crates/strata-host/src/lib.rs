@@ -13,6 +13,8 @@ pub mod journal;
 pub mod peer_bridge;
 #[cfg(feature = "grpc")]
 pub mod transport;
+#[cfg(feature = "grpc")]
+mod transport_tls;
 
 pub use clock::SystemClock;
 pub use filesystem::FilesystemObjectStore;
@@ -23,3 +25,5 @@ pub use journal::{
 pub use journal::{NodeJournal, PartitionJournal, PartitionJournals};
 #[cfg(feature = "grpc")]
 pub use transport::{TonicPeerTransport, TonicTransportConfig, normalize_peer_uri};
+#[cfg(feature = "grpc")]
+pub use transport_tls::PeerClientTlsConfig;

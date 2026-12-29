@@ -52,6 +52,10 @@ struct DevArgs {
     /// gRPC listen address (`host:port`).
     #[arg(long, default_value = "127.0.0.1:7000")]
     listen_addr: String,
+
+    /// Optional HTTP/JSON + Web Inspector + `/readyz` + `/metrics` listen address (`host:port`).
+    #[arg(long, env = "STRATA_HTTP_ADDR")]
+    http_addr: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -91,6 +95,10 @@ struct StartArgs {
     /// gRPC listen address (`host:port`), overriding config file when set.
     #[arg(long, env = "STRATA_LISTEN_ADDR")]
     listen_addr: Option<String>,
+
+    /// Optional HTTP/JSON + Web Inspector + `/readyz` + `/metrics` listen address (`host:port`).
+    #[arg(long, env = "STRATA_HTTP_ADDR")]
+    http_addr: Option<String>,
 
     /// Advertised gRPC endpoint (`http://host:port`), overriding config file when set.
     #[arg(long, env = "STRATA_ADVERTISE_ADDR")]
@@ -171,6 +179,9 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
     if let Some(listen_addr) = args.listen_addr {
         cfg.network.listen_addr = listen_addr;
     }
+    if let Some(http_addr) = args.http_addr {
+        cfg.network.http_listen_addr = Some(http_addr);
+    }
     if let Some(advertise_addr) = args.advertise_addr {
         cfg.network.advertise_addr = Some(advertise_addr);
     }
@@ -199,6 +210,7 @@ async fn main() -> Result<()> {
         Command::Dev(args) => {
             let mut cfg = dev_config(args.node_id, args.zone, &args.data_dir, args.in_memory);
             cfg.network.listen_addr = args.listen_addr;
+            cfg.network.http_listen_addr = args.http_addr;
             cfg
         }
         Command::Start(args) => resolve_start_config(args)?,
@@ -210,6 +222,7 @@ async fn main() -> Result<()> {
         zone = %running.context().zone,
         partition_id = %running.context().partition_id,
         listen_addr = %running.local_addr(),
+        http_addr = ?running.http_addr(),
         redundancy = ?running.env().primary_store().redundancy(),
         ready = running.context().is_ready(),
         "StrataDB gRPC listener started"
@@ -247,6 +260,7 @@ mod tests {
             log_dir: None,
             log_adapter: None,
             listen_addr: None,
+            http_addr: None,
             advertise_addr: None,
             peers: Vec::new(),
             partition_id: None,

@@ -13,13 +13,14 @@ use tonic::Status;
 use crate::grpc::ServerContext;
 use crate::grpc::feed_service::StrataFeedService;
 
+use super::HttpAuth;
 use super::codec::{
     encode_hex, parse_ks_ref, request_with_auth, tuple_key_to_json, version_to_json,
 };
 
 pub(super) async fn handle_subscribe(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
@@ -57,7 +58,7 @@ pub(super) async fn handle_subscribe(
         max_batch_size,
     };
     let mut stream = svc
-        .subscribe(request_with_auth(req, auth_header)?)
+        .subscribe(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let items = collect_subscribe_items(&mut stream, max_items, wait_ms).await?;
@@ -131,7 +132,7 @@ fn parse_subscribe_start(
 
 pub(super) async fn handle_checkpoint(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
@@ -161,7 +162,7 @@ pub(super) async fn handle_checkpoint(
         cursors,
     };
     let resp = svc
-        .checkpoint(request_with_auth(req, auth_header)?)
+        .checkpoint(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     Ok(json!({ "updated_count": resp.updated_count }))
@@ -169,7 +170,7 @@ pub(super) async fn handle_checkpoint(
 
 pub(super) async fn handle_get_checkpoints(
     ctx: &Arc<ServerContext>,
-    auth_header: Option<&str>,
+    auth: HttpAuth<'_>,
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
@@ -182,7 +183,7 @@ pub(super) async fn handle_get_checkpoints(
             .to_owned(),
     };
     let resp = svc
-        .get_checkpoints(request_with_auth(req, auth_header)?)
+        .get_checkpoints(request_with_auth(req, auth)?)
         .await?
         .into_inner();
     let cursors: Vec<Value> = resp

@@ -82,19 +82,15 @@ impl KeyManagementService for LocalStaticKms {
             .keks
             .get(key_id)
             .ok_or_else(|| SecurityError::UnknownKeyId(key_id.to_owned()))?;
-        let mask = derive_wrap_mask(kek, key_id);
+        let siv = derive_wrap_siv(kek, key_id, plaintext_dek);
+        let mask = derive_wrap_mask(kek, key_id, &siv);
         let mut ciphertext = [0_u8; DEK_LEN];
         for i in 0..DEK_LEN {
             ciphertext[i] = plaintext_dek[i] ^ mask[i];
         }
-        let mut mac_input = Vec::with_capacity(key_id.len() + DEK_LEN + 16);
-        mac_input.extend_from_slice(b"strata-kek-wrap-v1:");
-        mac_input.extend_from_slice(key_id.as_bytes());
-        mac_input.extend_from_slice(&ciphertext);
-        let tag = hmac_sha256(kek, &mac_input);
-        let mut wrapped_key = Vec::with_capacity(DEK_LEN + TAG_LEN);
+        let mut wrapped_key = Vec::with_capacity(TAG_LEN + DEK_LEN);
+        wrapped_key.extend_from_slice(&siv);
         wrapped_key.extend_from_slice(&ciphertext);
-        wrapped_key.extend_from_slice(&tag);
         Ok(WrappedDek {
             key_id: key_id.to_owned(),
             wrapped_key,
@@ -106,37 +102,54 @@ impl KeyManagementService for LocalStaticKms {
             .keks
             .get(&wrapped.key_id)
             .ok_or_else(|| SecurityError::UnknownKeyId(wrapped.key_id.clone()))?;
-        if wrapped.wrapped_key.len() != DEK_LEN + TAG_LEN {
+        if wrapped.wrapped_key.len() != TAG_LEN + DEK_LEN {
             return Err(SecurityError::Crypto(
                 "invalid wrapped DEK length".to_owned(),
             ));
         }
-        let (ciphertext, tag) = wrapped.wrapped_key.split_at(DEK_LEN);
-        let mut mac_input = Vec::with_capacity(wrapped.key_id.len() + DEK_LEN + 16);
-        mac_input.extend_from_slice(b"strata-kek-wrap-v1:");
-        mac_input.extend_from_slice(wrapped.key_id.as_bytes());
-        mac_input.extend_from_slice(ciphertext);
-        let expected_tag = hmac_sha256(kek, &mac_input);
-        if !ct_eq(&expected_tag, tag) {
-            return Err(SecurityError::Crypto(
-                "wrapped DEK authentication tag mismatch".to_owned(),
-            ));
-        }
-        let mask = derive_wrap_mask(kek, &wrapped.key_id);
+        let siv: [u8; TAG_LEN] = wrapped.wrapped_key[..TAG_LEN]
+            .try_into()
+            .map_err(|_| SecurityError::Crypto("invalid wrapped DEK SIV".to_owned()))?;
+        let ciphertext = &wrapped.wrapped_key[TAG_LEN..];
+        let mask = derive_wrap_mask(kek, &wrapped.key_id, &siv);
         let mut dek = [0_u8; DEK_LEN];
         for i in 0..DEK_LEN {
             dek[i] = ciphertext[i] ^ mask[i];
+        }
+        let expected_siv = derive_wrap_siv(kek, &wrapped.key_id, &dek);
+        if !ct_eq(&expected_siv, &siv) {
+            return Err(SecurityError::Crypto(
+                "wrapped DEK authentication tag mismatch".to_owned(),
+            ));
         }
         Ok(dek)
     }
 }
 
-fn derive_wrap_mask(kek: &[u8; DEK_LEN], key_id: &str) -> [u8; DEK_LEN] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"strata-kek-mask-v1:");
-    hasher.update(kek);
-    hasher.update(key_id.as_bytes());
-    hasher.finalize().into()
+fn build_wrap_domain_input(domain: &[u8], key_id: &str, parts: &[&[u8]]) -> Vec<u8> {
+    let extra: usize = parts.iter().map(|p| p.len()).sum();
+    let mut input = Vec::with_capacity(domain.len() + 8 + key_id.len() + extra);
+    input.extend_from_slice(domain);
+    input.extend_from_slice(&(key_id.len() as u64).to_be_bytes());
+    input.extend_from_slice(key_id.as_bytes());
+    for part in parts {
+        input.extend_from_slice(part);
+    }
+    input
+}
+
+fn derive_wrap_siv(
+    kek: &[u8; DEK_LEN],
+    key_id: &str,
+    plaintext_dek: &[u8; DEK_LEN],
+) -> [u8; TAG_LEN] {
+    let input = build_wrap_domain_input(b"strata-kek-siv-v2:", key_id, &[plaintext_dek]);
+    hmac_sha256(kek, &input)
+}
+
+fn derive_wrap_mask(kek: &[u8; DEK_LEN], key_id: &str, siv: &[u8; TAG_LEN]) -> [u8; DEK_LEN] {
+    let input = build_wrap_domain_input(b"strata-kek-mask-v2:", key_id, &[siv]);
+    hmac_sha256(kek, &input)
 }
 
 /// Pure-Rust Encrypt-then-MAC envelope cipher backed by any [`KeyManagementService`].
