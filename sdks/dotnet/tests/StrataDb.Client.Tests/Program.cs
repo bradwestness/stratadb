@@ -89,9 +89,10 @@ failSecond = false;
 AssertEq(proc.ReplayDeadLetters(Handler), 1, "replayed dead letter");
 AssertEq(proc.PendingDeadLetters().Count, 0, "empty DLQ after replay");
 
-// 4. Typed generic StrataKeyspace<T> + custom JsonSerializerOptions (snake_case) + TokenProvider 401 refresh.
+// 4. Typed generic StrataKeyspace<T> + custom JsonSerializerOptions (snake_case) + TokenProvider 401 refresh + full spec parity.
 await VerifyTypedKeyspaceRoundTripAsync();
 await VerifyTokenProviderRefreshAsync();
+await ParityTests.RunAllAsync();
 
 Console.WriteLine("StrataDb.Client.Tests: ALL PASSED");
 
