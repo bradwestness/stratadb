@@ -550,18 +550,21 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
         })
         .expect("I6");
 
-    // 1. Committed Patch retry returns deduplicated=true and does NOT decrement stock twice.
-    let dec_req = PatchRequest {
+    let inc = |delta: i64, idem: &str| PatchRequest {
         key: key.clone(),
         ops: vec![PatchOp::Increment {
             path: "/stock".to_owned(),
-            delta: IncrementDelta::Int(-2),
+            delta: IncrementDelta::Int(delta),
         }],
         if_version: None,
-        idempotency_key: Some("reserve-1".to_owned()),
+        precondition_cel: None,
+        idempotency_key: Some(idem.to_owned()),
         return_document: true,
         expiry: None,
     };
+
+    // 1. Committed Patch retry returns deduplicated=true and does NOT decrement stock twice.
+    let dec_req = inc(-2, "reserve-1");
     let r1 = store
         .patch(n1.env(), dec_req.clone())
         .await
@@ -574,20 +577,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
 
     // 2. Reusing same idempotency_key with a different mutation returns IdempotencyConflict.
     let conflict = store
-        .patch(
-            n1.env(),
-            PatchRequest {
-                key: key.clone(),
-                ops: vec![PatchOp::Increment {
-                    path: "/stock".to_owned(),
-                    delta: IncrementDelta::Int(-5),
-                }],
-                if_version: None,
-                idempotency_key: Some("reserve-1".to_owned()),
-                return_document: true,
-                expiry: None,
-            },
-        )
+        .patch(n1.env(), inc(-5, "reserve-1"))
         .await
         .expect_err("reusing idempotency key with different payload must fail");
     assert!(matches!(conflict, DocError::IdempotencyConflict { .. }));
@@ -595,17 +585,7 @@ async fn idempotency_deduplicates_retries_detects_conflicts_and_survives_interru
     // 3. Interrupted RF-2 quorum: zone cut causes local append + QuorumFailed; after heal, retry
     //    commits the pending entry ONCE without applying Increment(-1) twice (`I6`)!
     cluster.network().cut_zone("az-b");
-    let inflight_req = PatchRequest {
-        key: key.clone(),
-        ops: vec![PatchOp::Increment {
-            path: "/stock".to_owned(),
-            delta: IncrementDelta::Int(-1),
-        }],
-        if_version: None,
-        idempotency_key: Some("reserve-inflight".to_owned()),
-        return_document: true,
-        expiry: None,
-    };
+    let inflight_req = inc(-1, "reserve-inflight");
     let err = store
         .patch(n1.env(), inflight_req.clone())
         .await
@@ -710,6 +690,7 @@ async fn durable_idempotency_and_documents_survive_auto_shrink_and_a6_archive_ta
 
     cluster.network().cut_zone("az-b");
     let patch_req = PatchRequest {
+        precondition_cel: None,
         key: key.clone(),
         ops: vec![PatchOp::Increment {
             path: "/count".to_owned(),
@@ -1105,6 +1086,7 @@ async fn max_size_2mib_documents_update_and_patch_cleanly_and_oversized_batch_is
         .patch(
             n1.env(),
             PatchRequest {
+                precondition_cel: None,
                 key: key.clone(),
                 ops: vec![PatchOp::Increment {
                     path: "/c".to_owned(),
@@ -1446,6 +1428,7 @@ async fn auto_shrink_recovers_after_transient_indeterminate_and_outage_object_st
     // Partition peer n2 and inject post-apply AmbiguousWrite during auto-shrink head CAS.
     cluster.network().cut_zone("az-b");
     let patch_req = PatchRequest {
+        precondition_cel: None,
         key: key.clone(),
         ops: vec![PatchOp::Increment {
             path: "/n".to_owned(),
@@ -1655,6 +1638,7 @@ async fn seed_cached_idem_ops(
         .await
         .expect("seed patch target");
     let patch_orig = PatchRequest {
+        precondition_cel: None,
         key: patch_key,
         ops: vec![PatchOp::Increment {
             path: "/c".to_owned(),
@@ -1993,6 +1977,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
             BatchRequest {
                 ops: vec![
                     BatchMutation::Patch(PatchRequest {
+                        precondition_cel: None,
                         key: key.clone(),
                         ops: vec![PatchOp::Increment {
                             path: "/i".to_owned(),
@@ -2004,6 +1989,7 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
                         expiry: None,
                     }),
                     BatchMutation::Patch(PatchRequest {
+                        precondition_cel: None,
                         key,
                         ops: vec![PatchOp::Increment {
                             path: "/i".to_owned(),

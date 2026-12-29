@@ -19,6 +19,7 @@ const BASE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const INITIAL_BASE_BUDGET: Duration = Duration::from_secs(10);
 const COMMIT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(50);
 const FINAL_HEARTBEAT_BUDGET: Duration = Duration::from_secs(1);
+const DROP_CACHE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) fn configure(ctx: &mut ServerContext, head: Option<&PartitionHead>) -> Result<()> {
     let Some(head) = head.filter(|head| head.tier_profile == TierProfile::Full) else {
@@ -41,7 +42,13 @@ pub(super) async fn run(ctx: &ServerContext) -> Result<()> {
     tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown) => {}
-        () = async { tokio::join!(follow(ctx), broadcast_commits(ctx)); } => {}
+        () = async {
+            tokio::join!(
+                follow(ctx),
+                broadcast_commits(ctx),
+                refresh_drop_cache(ctx),
+            );
+        } => {}
     }
     Ok(())
 }
@@ -166,6 +173,13 @@ fn committed_heartbeat(ctx: &ServerContext) -> Option<(Arc<[String]>, HeartbeatR
         wall_clock_us: ctx.env.clock().wall().0,
     };
     Some((peers, request))
+}
+
+async fn refresh_drop_cache(ctx: &ServerContext) {
+    loop {
+        ctx.env.clock().sleep(DROP_CACHE_REFRESH_INTERVAL).await;
+        crate::grpc::data_service::routing_guard::refresh_keyspace_drop_cache(ctx).await;
+    }
 }
 
 async fn send_heartbeat(ctx: &ServerContext, peer: &str, request: HeartbeatRequest) {

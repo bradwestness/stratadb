@@ -119,6 +119,7 @@ pub struct PutResult {
 pub struct PatchRequest {
     pub key: Bytes,
     pub ops: Vec<PatchOp>,
+    pub precondition_cel: Option<String>,
     pub if_version: Option<DocumentVersion>,
     pub idempotency_key: Option<String>,
     pub return_document: bool,
@@ -254,6 +255,12 @@ fn hash_put_fields(h: &mut FnvHasher, req: &PutRequest) {
 fn hash_patch_fields(h: &mut FnvHasher, req: &PatchRequest) {
     h.write_bytes(&req.key);
     h.write_version(req.if_version);
+    if let Some(expr) = &req.precondition_cel {
+        h.write_u8(1);
+        h.write_bytes(expr.as_bytes());
+    } else {
+        h.write_u8(0);
+    }
     hash_write_expiry(h, req.expiry);
     h.write_u64(req.ops.len() as u64);
     for op in &req.ops {

@@ -69,7 +69,7 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DocumentState {
     live: BTreeMap<Bytes, StoredDocument>,
     deleted: BTreeMap<Bytes, LogPosition>,

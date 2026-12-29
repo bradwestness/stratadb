@@ -5,13 +5,11 @@ use std::pin::Pin;
 use std::sync::Weak;
 use std::time::Duration;
 
-use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema, load_latest_routing};
+use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema, record_consumer_activity};
 use strata_node::coord::{PartitionHead, load_head};
-use strata_node::doc::DeleteReason;
 use strata_node::feed::{
-    DEFAULT_FEED_HEARTBEAT, FeedChange, FeedChangeKind, FeedCursor, FeedItem, FeedReadRequest,
-    FeedStart, load_consumer_checkpoints, read_feed_batch, resolve_start_position,
-    save_consumer_checkpoints,
+    DEFAULT_FEED_HEARTBEAT, FeedCursor, FeedItem, FeedReadRequest, FeedStart,
+    load_consumer_checkpoints, read_feed_batch, resolve_start_position, save_consumer_checkpoints,
 };
 use strata_node::security::AccessLevel;
 use strata_proto::peer_codec::validate_identifier;
@@ -24,7 +22,10 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-use super::convert::{encoded_bytes_to_tuple_key, ensure_hosted_keyspace, version_to_proto};
+use super::convert::ensure_hosted_keyspace;
+use super::feed_proto::{
+    cursor_to_proto, ensure_partition_belongs_to_keyspace, feed_item_to_proto, send_not_owner_hint,
+};
 use super::{
     ServerContext, TrackedRpcContext, map_feed_error, map_proto_error, not_owner_status,
     unauthenticated_status, upgrade_active_ctx, wait_for_shutdown,
@@ -33,6 +34,7 @@ use super::{
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CONSUMER_ACTIVITY_INTERVAL_NS: u64 = 60 * 1_000_000_000;
 
 /// Concrete `strata.v1.StrataFeed` gRPC service mounted on `strata-server`.
 pub struct StrataFeedService {
@@ -88,8 +90,13 @@ impl StrataFeed for StrataFeedService {
         let feed_images = resolve_feed_images(&tracked.ctx).await;
 
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let principal = verified
+            .as_ref()
+            .map_or_else(|| "anonymous".to_owned(), |v| v.identity.sub.clone());
         let cfg = StreamConfig {
             partition_id: req.partition_id,
+            consumer_group: (!req.consumer_group.is_empty()).then_some(req.consumer_group),
+            principal,
             start,
             max_batch_size: req.max_batch_size as usize,
             feed_images,
@@ -119,6 +126,7 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        super::data_service::routing_guard::ensure_active_keyspace(&tracked.ctx).await?;
         let cursors: Vec<FeedCursor> = req
             .cursors
             .into_iter()
@@ -157,6 +165,7 @@ impl StrataFeed for StrataFeedService {
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
+        super::data_service::routing_guard::ensure_active_keyspace(&tracked.ctx).await?;
         validate_identifier("consumer_group", &req.consumer_group)
             .map_err(|e| map_proto_error(&e))?;
         let cursors = load_consumer_checkpoints(
@@ -177,6 +186,8 @@ impl StrataFeed for StrataFeedService {
 
 struct StreamConfig {
     partition_id: String,
+    consumer_group: Option<String>,
+    principal: String,
     start: FeedStart,
     max_batch_size: usize,
     feed_images: FeedImagePolicy,
@@ -227,6 +238,16 @@ async fn resolve_feed_images(ctx: &ServerContext) -> FeedImagePolicy {
     }
 }
 
+struct SubscribeLoopState {
+    local_replica: Option<std::sync::Arc<strata_node::repl::ReplicaState>>,
+    head: Option<PartitionHead>,
+    last_pos: LogPosition,
+    last_epoch: Epoch,
+    last_emit_ns: u64,
+    last_activity_ns: u64,
+    heartbeat_ns: u64,
+}
+
 async fn run_subscribe_loop(
     tracked: TrackedRpcContext,
     cfg: StreamConfig,
@@ -240,25 +261,26 @@ async fn run_subscribe_loop(
         .await
         .ok()
         .map(|(h, _)| h);
-
     if local_replica.is_none() && head.is_none() {
+        let msg = format!(
+            "partition {:?} is not hosted on this node",
+            cfg.partition_id
+        );
         let _ = tx
-            .send(Err(not_owner_status(
-                String::new(),
-                Vec::new(),
-                format!(
-                    "partition {:?} is not hosted on this node",
-                    cfg.partition_id
-                ),
-            )))
+            .send(Err(not_owner_status(String::new(), Vec::new(), msg)))
             .await;
         return;
     }
 
-    let mut last_pos = resolve_start_position(local_replica.as_deref(), cfg.start).await;
-    let mut last_epoch = head.as_ref().map_or(Epoch(0), |h| h.epoch);
-    let mut last_emit_ns = tracked.ctx.env.clock().now().0;
-    let heartbeat_ns = u64::try_from(DEFAULT_FEED_HEARTBEAT.as_nanos()).unwrap_or(u64::MAX);
+    let mut st = SubscribeLoopState {
+        last_pos: resolve_start_position(local_replica.as_deref(), cfg.start).await,
+        last_epoch: head.as_ref().map_or(Epoch(0), |h| h.epoch),
+        last_emit_ns: tracked.ctx.env.clock().now().0,
+        last_activity_ns: 0,
+        heartbeat_ns: u64::try_from(DEFAULT_FEED_HEARTBEAT.as_nanos()).unwrap_or(u64::MAX),
+        local_replica,
+        head,
+    };
 
     loop {
         if *shutdown_rx.borrow() || tx.is_closed() {
@@ -270,16 +292,17 @@ async fn run_subscribe_loop(
                 .await;
             return;
         }
+        let req = FeedReadRequest {
+            partition_id: &cfg.partition_id,
+            after_position: st.last_pos,
+            max_entries: cfg.max_batch_size,
+            feed_images: cfg.feed_images,
+        };
         let batch = match read_feed_batch(
             tracked.ctx.env.as_ref(),
-            head.as_ref(),
-            local_replica.as_deref(),
-            &FeedReadRequest {
-                partition_id: &cfg.partition_id,
-                after_position: last_pos,
-                max_entries: cfg.max_batch_size,
-                feed_images: cfg.feed_images,
-            },
+            st.head.as_ref(),
+            st.local_replica.as_deref(),
+            &req,
         )
         .await
         {
@@ -290,45 +313,99 @@ async fn run_subscribe_loop(
             }
         };
 
-        let prev_pos = last_pos;
-        last_pos = batch.last_position;
+        let prev_pos = st.last_pos;
+        st.last_pos = batch.last_position;
         if batch.last_epoch.0 > 0 {
-            last_epoch = batch.last_epoch;
+            st.last_epoch = batch.last_epoch;
         }
-
         if !batch.items.is_empty() {
             if !emit_items(&tracked.ctx, cfg.token_expires_at_s, &tx, batch.items).await
                 || batch.sealed
             {
                 return;
             }
-            last_emit_ns = tracked.ctx.env.clock().now().0;
+            let now_ns = tracked.ctx.env.clock().now().0;
+            st.last_emit_ns = now_ns;
+            maybe_record_activity(&tracked.ctx, &cfg, &mut st, now_ns).await;
             continue;
         }
-        if last_pos > prev_pos {
+        if st.last_pos > prev_pos {
             continue;
         }
-        if local_replica.is_none() {
-            // Historical-only archive serving finished; redirect client to live owner/replicas.
-            send_not_owner_hint(&tx, head.as_ref()).await;
+        if st.local_replica.is_none() {
+            send_not_owner_hint(&tx, st.head.as_ref()).await;
             return;
         }
-        let now_ns = tracked.ctx.env.clock().now().0;
-        if !maybe_emit_heartbeat(
-            &tx,
-            &cfg.partition_id,
-            last_epoch,
-            last_pos,
-            now_ns,
-            &mut last_emit_ns,
-            heartbeat_ns,
-        )
-        .await
-            || !wait_idle_poll(&mut shutdown_rx, &tx).await
-        {
+        if !handle_idle_tick(&tracked.ctx, &cfg, &mut st, &mut shutdown_rx, &tx).await {
             return;
         }
     }
+}
+
+async fn handle_idle_tick(
+    ctx: &ServerContext,
+    cfg: &StreamConfig,
+    st: &mut SubscribeLoopState,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+) -> bool {
+    let now_ns = ctx.env.clock().now().0;
+    if now_ns.saturating_sub(st.last_emit_ns) >= st.heartbeat_ns {
+        if let Err(status) = super::data_service::routing_guard::ensure_active_keyspace(ctx).await {
+            let _ = tx.send(Err(status)).await;
+            return false;
+        }
+        if let Ok((fresh_head, _)) = load_head(ctx.env.primary_store(), &cfg.partition_id).await {
+            st.head = Some(fresh_head);
+        }
+        maybe_record_activity(ctx, cfg, st, now_ns).await;
+    }
+    maybe_emit_heartbeat(
+        tx,
+        &cfg.partition_id,
+        st.last_epoch,
+        st.last_pos,
+        now_ns,
+        &mut st.last_emit_ns,
+        st.heartbeat_ns,
+    )
+    .await
+        && wait_idle_poll(shutdown_rx, tx).await
+}
+
+async fn maybe_record_activity(
+    ctx: &ServerContext,
+    cfg: &StreamConfig,
+    st: &mut SubscribeLoopState,
+    now_ns: u64,
+) {
+    let Some(consumer) = cfg.consumer_group.as_deref() else {
+        return;
+    };
+    if st.last_activity_ns != 0
+        && now_ns.saturating_sub(st.last_activity_ns) < CONSUMER_ACTIVITY_INTERVAL_NS
+    {
+        return;
+    }
+    st.last_activity_ns = now_ns;
+    let tip = match st.local_replica.as_deref() {
+        Some(r) => r.commit_index().await.0,
+        None => st.last_pos.0,
+    };
+    let lag = tip.saturating_sub(st.last_pos.0);
+    let wall_ms = ctx.env.clock().wall().0 / 1_000;
+    let _ = record_consumer_activity(
+        ctx.env.primary_store(),
+        DEFAULT_GENERATION,
+        &ctx.namespace,
+        &ctx.keyspace,
+        consumer,
+        &cfg.principal,
+        lag,
+        0,
+        wall_ms,
+    )
+    .await;
 }
 
 fn is_token_expired(ctx: &ServerContext, expires_at_s: Option<u64>) -> bool {
@@ -391,108 +468,4 @@ async fn emit_items(
         }
     }
     true
-}
-
-async fn ensure_partition_belongs_to_keyspace(
-    ctx: &ServerContext,
-    partition_id: &str,
-) -> Result<(), Status> {
-    if partition_id == ctx.partition_id {
-        return Ok(());
-    }
-    let store = ctx.env.primary_store();
-    if let Ok((table, _)) =
-        load_latest_routing(store, DEFAULT_GENERATION, &ctx.namespace, &ctx.keyspace).await
-        && table
-            .partitions
-            .iter()
-            .any(|p| p.partition_id == partition_id)
-    {
-        return Ok(());
-    }
-    Err(not_owner_status(
-        String::new(),
-        Vec::new(),
-        format!(
-            "partition {partition_id:?} not in {}/{}",
-            ctx.namespace, ctx.keyspace
-        ),
-    ))
-}
-
-async fn send_not_owner_hint(
-    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
-    head: Option<&PartitionHead>,
-) {
-    let (owner, replicas) = match head {
-        Some(h) => (h.owner.clone(), h.replicas.iter().cloned().collect()),
-        None => (String::new(), Vec::new()),
-    };
-    let _ = tx
-        .send(Err(not_owner_status(
-            owner,
-            replicas,
-            "archived history exhausted; reconnect to partition owner/replica for live tailing",
-        )))
-        .await;
-}
-
-fn feed_item_to_proto(item: FeedItem) -> v1::SubscribeItem {
-    let inner = match item {
-        FeedItem::Change(change) => v1::subscribe_item::Item::Change(change_to_proto(change)),
-        FeedItem::Lineage(ev) => v1::subscribe_item::Item::Sealed(v1::PartitionSealed {
-            partition_id: ev.partition_id,
-            split_at_position: ev.seal_position.0,
-            child_partition_ids: ev.child_partition_ids,
-        }),
-        FeedItem::Heartbeat(cur) => v1::subscribe_item::Item::Heartbeat(cursor_to_proto(cur)),
-    };
-    v1::SubscribeItem { item: Some(inner) }
-}
-
-fn cursor_to_proto(cur: FeedCursor) -> v1::FeedCursor {
-    v1::FeedCursor {
-        partition_id: cur.partition_id,
-        epoch: cur.epoch.0,
-        position: cur.position.0,
-    }
-}
-
-fn change_to_proto(change: FeedChange) -> v1::ChangeEvent {
-    let tuple = encoded_bytes_to_tuple_key(&change.key).ok();
-    let kind = match change.kind {
-        FeedChangeKind::Upsert {
-            old_json,
-            new_json,
-            version,
-        } => v1::change_event::Kind::Upsert(v1::UpsertEvent {
-            old_json,
-            new_json,
-            version: Some(version_to_proto(version)),
-        }),
-        FeedChangeKind::Delete {
-            old_json,
-            version,
-            reason,
-        } => v1::change_event::Kind::Delete(v1::DeleteEvent {
-            old_json,
-            version: Some(version_to_proto(version)),
-            reason: delete_reason_to_proto(reason) as i32,
-        }),
-    };
-    v1::ChangeEvent {
-        cursor: Some(cursor_to_proto(change.cursor)),
-        key: tuple,
-        encoded_key: change.key,
-        committed_at_micros: change.committed_at_micros,
-        kind: Some(kind),
-    }
-}
-
-const fn delete_reason_to_proto(reason: DeleteReason) -> v1::DeleteReason {
-    match reason {
-        DeleteReason::Write => v1::DeleteReason::Explicit,
-        DeleteReason::Expired => v1::DeleteReason::Expired,
-        DeleteReason::Evicted => v1::DeleteReason::Unspecified,
-    }
 }

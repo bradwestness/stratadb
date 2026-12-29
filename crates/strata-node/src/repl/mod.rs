@@ -16,6 +16,7 @@ pub mod hysteresis;
 pub mod owner;
 mod probe;
 mod protected_takeover;
+mod quorum;
 mod quorum_recovery;
 pub mod reconfig;
 mod recovery_anchor;

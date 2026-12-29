@@ -9,6 +9,7 @@ enum DeleteReason {
   DELETE_REASON_UNSPECIFIED = 0;
   DELETE_REASON_EXPLICIT = 1;
   DELETE_REASON_EXPIRED = 2;
+  DELETE_REASON_EVICTED = 3;
 }
 
 // Durable partition-scoped position cursor for pull-model change-feed consumers.

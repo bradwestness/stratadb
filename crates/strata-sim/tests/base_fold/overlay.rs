@@ -107,6 +107,7 @@ async fn overlay_preserves_tombstones_and_matches_full_journal_replay() {
         .unwrap();
     assert_eq!(deleted.previous.unwrap().json.as_ref(), ORIGINAL);
     let request = PatchRequest {
+        precondition_cel: None,
         key: kept_key.clone(),
         ops: vec![PatchOp::Replace {
             path: "/value".into(),

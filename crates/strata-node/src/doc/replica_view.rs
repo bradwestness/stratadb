@@ -5,7 +5,6 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use strata_substrate::{
@@ -19,8 +18,10 @@ use crate::sst::{
 };
 
 use super::{
-    CommittedMutation, DocError, DocLogRecord, DocumentReplayContext, DocumentVersion, PointRead,
-    StoredDocument, state::DocumentState, validate::validate_encoded_key,
+    DocError, DocLogRecord, DocumentReplayContext, DocumentVersion, PointRead,
+    snapshot::{check_successor, point_effect},
+    state::DocumentState,
+    validate::validate_encoded_key,
 };
 
 const MAX_SUFFIX_READS: usize = 4;
@@ -102,6 +103,29 @@ impl ReplicaDocumentView {
         self.capture_from_suffix(log, key, reset_count, effective_now_us)
             .await
             .map(Some)
+    }
+
+    pub(super) fn snapshot_applied_state(
+        &self,
+        log: &impl LogDevice,
+        effective_now_us: u64,
+    ) -> Result<Option<(DocumentState, LogPosition, u64)>, DocError> {
+        let mut applied = self.applied();
+        log.with_replay_anchor(|anchor| {
+            if let Some(anchor) = anchor {
+                applied.reset_to(anchor.reset_count);
+            }
+            if applied.needs_suffix() {
+                return Err(DocError::ReplicaSuffixUnavailable);
+            }
+            if applied.position == LogPosition(0) {
+                return Ok(None);
+            }
+            let now_us = applied.committed_hlc_us.max(effective_now_us);
+            Ok(Some((applied.state.clone(), applied.position, now_us)))
+        })
+        .map_err(ReplError::from)?
+        .ok_or(ReplError::ReplayAnchorChanged)?
     }
 
     async fn capture_from_suffix(
@@ -448,48 +472,4 @@ impl AppliedPrefix {
         self.position = entry.position;
         Ok(())
     }
-}
-
-fn check_successor(after: LogPosition, position: LogPosition) -> Result<(), DocError> {
-    if after.0.checked_add(1) != Some(position.0) {
-        return Err(DocError::Codec(format!(
-            "non-contiguous applied replica journal at position {} after {}",
-            position.0, after.0
-        )));
-    }
-    Ok(())
-}
-
-fn point_effect(
-    entry: &LogEntry,
-    key: &[u8],
-    now_us: u64,
-) -> Result<Option<(PointRead, u64)>, DocError> {
-    let Some(payload) = LogRecord::data_payload(&entry.payload)? else {
-        return Ok(None);
-    };
-    let record = DocLogRecord::decode(payload)?;
-    let entry_hlc = u64::try_from(record.updated_at_micros).unwrap_or(0);
-    let changed = record
-        .mutations
-        .iter()
-        .rev()
-        .filter_map(CommittedMutation::effect_with_expiry)
-        .find(|(affected, _)| affected.as_ref() == key);
-    Ok(changed.map(|(key, value)| {
-        let document = value.map(|(json, expiry)| StoredDocument {
-            key: Bytes::clone(key),
-            json: Bytes::clone(json),
-            version: DocumentVersion {
-                epoch: entry.epoch,
-                position: entry.position,
-            },
-            updated_at_micros: record.updated_at_micros,
-            expiry,
-        });
-        (
-            PointRead::applied(document, entry.position, now_us.max(entry_hlc)),
-            entry_hlc,
-        )
-    }))
 }

@@ -11,12 +11,7 @@ use super::hysteresis::DEFAULT_FLAP_BACKOFF_WINDOW;
 use super::owner::PartitionOwner;
 use super::reconfig::{CommitOutcome, ReconfigPolicy};
 use super::rpc::{MAX_ENTRIES_PER_RPC, build_data_entries};
-use super::transport::{
-    ReplicationContext, confirm_read_index_peer_with_timeout, replicate_to_peer_with_timeout,
-};
-
-/// Maximum `Append` RPCs per active-quorum replication attempt.
-const MAX_ACTIVE_REPLICATE_RPCS: usize = 1024;
+use super::transport::ReplicationContext;
 
 enum PeerAckStatus {
     AllAcked,
@@ -190,7 +185,7 @@ impl PartitionOwner {
                 PeerAckStatus::TimedOut => self.shrink_to_degraded(env).await,
             }
         } else {
-            self.replicate_all_peers(env, &peers, local_tip).await?;
+            self.replicate_quorum_peers(env, &peers, local_tip).await?;
             self.commit_index = self.commit_index.max(local_tip);
             self.publish_commit().await;
             Ok(self.commit_index)
@@ -289,49 +284,54 @@ impl PartitionOwner {
         target_pos: LogPosition,
         policy: &ReconfigPolicy,
     ) -> Result<PeerAckStatus, ReplError> {
+        if peers.is_empty() {
+            return Ok(PeerAckStatus::AllAcked);
+        }
         let clock = env.clock();
-        for peer in peers {
-            let mut attempted_in_call = false;
-            loop {
-                self.check_local_not_fenced(log).await?;
-                let now = clock.now();
-                let Some(remaining) = self.attempt_timeout(peer, now, policy, attempted_in_call)
-                else {
-                    return Ok(PeerAckStatus::TimedOut);
-                };
-                attempted_in_call = true;
-                let ctx = ReplicationContext {
-                    partition_id: &self.head.partition_id,
-                    epoch: self.head.epoch,
-                    commit_index: self.commit_index,
-                };
-                let res = replicate_to_peer_with_timeout(
-                    env,
-                    ctx,
-                    &self.local_replica,
-                    peer,
-                    target_pos,
-                    &mut self.peer_next_pos,
-                    MAX_ACTIVE_REPLICATE_RPCS,
-                    true,
-                    remaining,
-                )
-                .await;
-                match res {
-                    Ok(_) => {
-                        self.peer_first_failure_at.remove(peer);
-                        break;
+        let quorum_key = "__quorum__";
+        let mut attempted_in_call = false;
+        loop {
+            self.check_local_not_fenced(log).await?;
+            let now = clock.now();
+            let Some(remaining) = self.attempt_timeout(quorum_key, now, policy, attempted_in_call)
+            else {
+                return Ok(PeerAckStatus::TimedOut);
+            };
+            attempted_in_call = true;
+            let ctx = ReplicationContext {
+                partition_id: &self.head.partition_id,
+                epoch: self.head.epoch,
+                commit_index: self.commit_index,
+            };
+            match super::quorum::replicate_peer_quorum_with_timeout(
+                env,
+                ctx,
+                &self.local_replica,
+                peers,
+                target_pos,
+                &mut self.peer_next_pos,
+                remaining,
+            )
+            .await
+            {
+                Ok(acked) => {
+                    self.peer_first_failure_at.remove(quorum_key);
+                    for peer in acked {
+                        self.peer_first_failure_at.remove(&peer);
                     }
-                    Err(ReplError::QuorumFailed { .. }) => {
-                        if self.backoff_or_timeout(clock, peer, now, policy).await {
-                            return Ok(PeerAckStatus::TimedOut);
-                        }
-                    }
-                    Err(err) => return self.map_fenced(Err(err)),
+                    return Ok(PeerAckStatus::AllAcked);
                 }
+                Err(ReplError::QuorumFailed { .. }) => {
+                    if self
+                        .backoff_or_timeout(clock, quorum_key, now, policy)
+                        .await
+                    {
+                        return Ok(PeerAckStatus::TimedOut);
+                    }
+                }
+                Err(err) => return self.map_fenced(Err(err)),
             }
         }
-        Ok(PeerAckStatus::AllAcked)
     }
 
     async fn confirm_read_index_until_ack_or_timeout<E: Env>(
@@ -342,40 +342,47 @@ impl PartitionOwner {
         target: LogPosition,
         policy: &ReconfigPolicy,
     ) -> Result<PeerAckStatus, ReplError> {
+        if peers.is_empty() {
+            return Ok(PeerAckStatus::AllAcked);
+        }
         let clock = env.clock();
-        for peer in peers {
-            let mut attempted_in_call = false;
-            loop {
-                self.check_local_not_fenced(log).await?;
-                let now = clock.now();
-                let Some(remaining) = self.attempt_timeout(peer, now, policy, attempted_in_call)
-                else {
-                    return Ok(PeerAckStatus::TimedOut);
-                };
-                attempted_in_call = true;
-                let res = confirm_read_index_peer_with_timeout(
-                    env,
-                    &self.head.partition_id,
-                    self.head.epoch,
-                    target,
-                    peer,
-                    remaining,
-                )
-                .await;
-                match res {
-                    Ok(()) => {
-                        self.peer_first_failure_at.remove(peer);
-                        break;
+        let quorum_key = "__quorum__";
+        let mut attempted_in_call = false;
+        loop {
+            self.check_local_not_fenced(log).await?;
+            let now = clock.now();
+            let Some(remaining) = self.attempt_timeout(quorum_key, now, policy, attempted_in_call)
+            else {
+                return Ok(PeerAckStatus::TimedOut);
+            };
+            attempted_in_call = true;
+            match super::quorum::confirm_read_index_quorum_with_timeout(
+                env,
+                &self.head.partition_id,
+                self.head.epoch,
+                target,
+                peers,
+                remaining,
+            )
+            .await
+            {
+                Ok(acked) => {
+                    self.peer_first_failure_at.remove(quorum_key);
+                    for peer in acked {
+                        self.peer_first_failure_at.remove(&peer);
                     }
-                    Err(ReplError::QuorumFailed { .. }) => {
-                        if self.backoff_or_timeout(clock, peer, now, policy).await {
-                            return Ok(PeerAckStatus::TimedOut);
-                        }
-                    }
-                    Err(err) => return self.map_fenced(Err(err)),
+                    return Ok(PeerAckStatus::AllAcked);
                 }
+                Err(ReplError::QuorumFailed { .. }) => {
+                    if self
+                        .backoff_or_timeout(clock, quorum_key, now, policy)
+                        .await
+                    {
+                        return Ok(PeerAckStatus::TimedOut);
+                    }
+                }
+                Err(err) => return self.map_fenced(Err(err)),
             }
         }
-        Ok(PeerAckStatus::AllAcked)
     }
 }

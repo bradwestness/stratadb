@@ -46,6 +46,9 @@ pub(super) async fn run(ctx: &Arc<ServerContext>, policy: Option<&TakeoverPolicy
     let mut rolls = log.trimmer().watch_segment_rolls();
     loop {
         let drained_batch = reclaim_batch(ctx, log, &mode, policy, &mut shutdown).await;
+        if let Some(dir) = ctx.env.journal_dir() {
+            ctx.record_retained_journal_bytes(measure_dir_bytes(dir));
+        }
         let delay = if drained_batch {
             Duration::ZERO
         } else {
@@ -55,6 +58,18 @@ pub(super) async fn run(ctx: &Arc<ServerContext>, policy: Option<&TakeoverPolicy
             return Ok(());
         }
     }
+}
+
+fn measure_dir_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len())
+        .sum()
 }
 
 async fn wait_for_reclaim_tick(

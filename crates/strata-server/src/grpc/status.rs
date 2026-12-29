@@ -271,6 +271,17 @@ pub fn map_doc_error(err: &DocError) -> Status {
         DocError::NotFound => {
             status_with_detail(Code::NotFound, err.to_string(), "DOCUMENT_NOT_FOUND", None)
         }
+        DocError::ConditionFailed(expression) => status_with_detail(
+            Code::FailedPrecondition,
+            err.to_string(),
+            "CONDITION_FAILED",
+            Some(v1::error_detail::Detail::ConditionFailed(
+                v1::ConditionFailed {
+                    op_index: 0,
+                    expression: expression.clone(),
+                },
+            )),
+        ),
         DocError::IdempotencyConflict { .. } => status_with_detail(
             Code::AlreadyExists,
             err.to_string(),

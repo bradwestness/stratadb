@@ -6,6 +6,7 @@ pub mod auth;
 mod backpressure;
 pub mod convert;
 pub mod data_service;
+mod feed_proto;
 pub mod feed_service;
 mod mutation_durability;
 mod owner_route;
@@ -61,23 +62,13 @@ use self::peer_service::PeerReplicationService;
 
 /// Maximum serialized client data-plane gRPC message size (8 MiB).
 pub const MAX_DATA_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-
 /// Maximum serialized admin control-plane gRPC message size (4 MiB).
 pub const MAX_ADMIN_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-
 /// Maximum concurrent HTTP/2 streams permitted per client or peer connection.
 pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 256;
-
-/// Maximum concurrent in-flight unary RPC executions per connection.
 const CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
-
-/// Server-side HTTP/2 PING keepalive interval to detect dead or half-open connections.
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Timeout waiting for an HTTP/2 PING ACK before closing a dead connection.
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// TCP keepalive interval for detecting silently dropped peer hosts.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// RAII handle binding an in-flight unary or streaming RPC to [`ServerContext`].
@@ -145,6 +136,7 @@ pub struct ServerContext {
     #[cfg(all(test, unix))]
     pub(crate) protected_install_unavailable: tokio::sync::Notify,
     pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
+    pub(crate) keyspace_drop_cache: StdMutex<data_service::routing_guard::KeyspaceDropCache>,
     ready: AtomicBool,
     draining: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -200,6 +192,9 @@ impl ServerContext {
             #[cfg(all(test, unix))]
             protected_install_unavailable: tokio::sync::Notify::new(),
             pending_external_wall: StdMutex::new(None),
+            keyspace_drop_cache: StdMutex::new(
+                data_service::routing_guard::KeyspaceDropCache::default(),
+            ),
             ready: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             shutdown_tx,

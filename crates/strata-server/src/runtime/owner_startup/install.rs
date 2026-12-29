@@ -1,12 +1,15 @@
 //! Replays and publishes the document store while retaining owner state on failed installation.
 
+use std::num::NonZeroU64;
+
 use anyhow::{Context, Result};
 use strata_node::TierProfile;
+use strata_node::catalog::load_keyspace_schema;
 use strata_node::coord::CoordError;
 use strata_node::doc::{DocError, DocStoreConfig, PartitionDocumentStore};
 use strata_node::repl::{PartitionOwner, ReplError};
 use strata_node::sst::{SstStoreError, manifest::ManifestError};
-use strata_substrate::StoreError;
+use strata_substrate::{Env, StoreError};
 
 use crate::archive_runtime::{BootstrapArchive, PreparedOwnerArchive};
 use crate::grpc::ServerContext;
@@ -43,8 +46,11 @@ pub(crate) async fn try_install_activated_store(
             return Err((with_install_fence(err, || owner_head(&owner)), None));
         }
     }
+    let (default_ttl_s, max_group_bytes) = load_keyspace_limits(ctx).await;
     let doc_cfg = DocStoreConfig {
         group_depth,
+        default_ttl_s,
+        max_group_bytes,
         ..DocStoreConfig::default()
     };
     let attempted = owner_head(&owner);
@@ -109,6 +115,26 @@ pub(super) async fn prepare_and_install_store(
     ctx.install_recovered_store(store, prepared)
         .await
         .map_err(|(err, owner)| (err, Some(owner)))
+}
+
+async fn load_keyspace_limits(ctx: &ServerContext) -> (Option<u32>, Option<u64>) {
+    let gen_id = NonZeroU64::MIN;
+    match load_keyspace_schema(
+        ctx.env.primary_store(),
+        gen_id,
+        &ctx.namespace,
+        &ctx.keyspace,
+    )
+    .await
+    {
+        Ok((schema, _)) => {
+            crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(
+                ctx, &schema,
+            );
+            (schema.default_ttl_s, schema.max_group_bytes)
+        }
+        Err(_) => (None, None),
+    }
 }
 
 pub(crate) fn owner_recovery_unavailable(err: &anyhow::Error) -> bool {

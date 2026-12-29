@@ -65,7 +65,8 @@ pub use scan::{
     ScanComponent, ScanMetrics, ScanPage, ScanPattern, ScanRequest,
 };
 pub use snapshot::{
-    DEFAULT_SNAPSHOT_BATCH_SIZE, MAX_SNAPSHOT_BATCH_SIZE, SnapshotPage, SnapshotRequest,
+    DEFAULT_SNAPSHOT_BATCH_SIZE, FrozenSnapshotCut, MAX_SNAPSHOT_BATCH_SIZE, SnapshotPage,
+    SnapshotRequest,
 };
 pub use state::{ColdMutationRead, MutationReads, OwnerRead, PointRead};
 pub use store::PartitionDocumentStore;

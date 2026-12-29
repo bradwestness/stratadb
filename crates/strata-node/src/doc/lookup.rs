@@ -259,6 +259,7 @@ const fn is_state_dependent_error(err: &DocError) -> bool {
         err,
         DocError::NotFound
             | DocError::VersionMismatch { .. }
+            | DocError::ConditionFailed(_)
             | DocError::Patch(_)
             | DocError::InvalidRequest(_)
     )

@@ -65,41 +65,45 @@ impl PartitionDocumentStore {
         now_us: u64,
         req: &GetManyRequest,
     ) -> Result<GetManyResult, DocError> {
-        if req.keys.len() > MAX_GET_MANY_KEYS {
-            return Err(DocError::InvalidRequest(format!(
-                "GetMany key count {} exceeds maximum {MAX_GET_MANY_KEYS}",
-                req.keys.len()
-            )));
-        }
-        let filter = compile_optional_filter(req.filter_cel.as_deref())?;
-        let read_position = self.applied_position;
-        let mut entries = Vec::with_capacity(req.keys.len());
-        let mut filter_errors = 0_u64;
-
-        for (idx, key) in req.keys.iter().enumerate() {
-            let request_index = u32::try_from(idx).unwrap_or(u32::MAX);
-            let found = self
-                .state
-                .capture(key, read_position, now_us)
-                .resolve()
-                .await?;
-            let (document, filter_error) = apply_get_many_filter(found, filter.as_ref());
-            if filter_error {
-                filter_errors += 1;
-            }
-            entries.push(GetManyEntry {
-                request_index,
-                document,
-                filter_error,
-            });
-        }
-
-        Ok(GetManyResult {
-            entries,
-            read_position,
-            filter_errors,
-        })
+        execute_get_many_on_state(&self.state, self.applied_position, now_us, req).await
     }
+}
+
+pub(super) async fn execute_get_many_on_state(
+    state: &super::state::DocumentState,
+    read_position: LogPosition,
+    now_us: u64,
+    req: &GetManyRequest,
+) -> Result<GetManyResult, DocError> {
+    if req.keys.len() > MAX_GET_MANY_KEYS {
+        return Err(DocError::InvalidRequest(format!(
+            "GetMany key count {} exceeds maximum {MAX_GET_MANY_KEYS}",
+            req.keys.len()
+        )));
+    }
+    let filter = compile_optional_filter(req.filter_cel.as_deref())?;
+    let mut entries = Vec::with_capacity(req.keys.len());
+    let mut filter_errors = 0_u64;
+
+    for (idx, key) in req.keys.iter().enumerate() {
+        let request_index = u32::try_from(idx).unwrap_or(u32::MAX);
+        let found = state.capture(key, read_position, now_us).resolve().await?;
+        let (document, filter_error) = apply_get_many_filter(found, filter.as_ref());
+        if filter_error {
+            filter_errors += 1;
+        }
+        entries.push(GetManyEntry {
+            request_index,
+            document,
+            filter_error,
+        });
+    }
+
+    Ok(GetManyResult {
+        entries,
+        read_position,
+        filter_errors,
+    })
 }
 
 fn apply_get_many_filter(

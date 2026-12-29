@@ -267,7 +267,7 @@ impl PartitionDocumentStore {
     }
 }
 
-async fn execute_scan<E: Env>(
+pub(super) async fn execute_scan<E: Env>(
     state: &DocumentState,
     read_position: LogPosition,
     now_us: u64,
