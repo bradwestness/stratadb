@@ -601,22 +601,250 @@ jobs:
             -t "ghcr.io/bradwestness/stratadb-emulator:latest" \
             "${sources[@]}"
 
-  github-release:
-    name: Create GitHub Release
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-bin-${{ matrix.target }}
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            tag_version="${REF_NAME#v}"
+            if [[ "$tag_version" != "$ws_version" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match Cargo.toml workspace version ${ws_version}"
+              exit 1
+            fi
+          fi
+          echo "version=${ws_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build strata-node and strata-cli (all-clouds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p stratadb-server --bin strata-node --features all-clouds
+          cargo build --release --locked --target "${{ matrix.target }}" -p stratadb-cli --bin strata-cli --features all-clouds
+
+      - name: Package release archive
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="dist/stratadb-${VERSION}-${TARGET}"
+          mkdir -p "$stage"
+          cp "target/${TARGET}/release/strata-node" "$stage/"
+          cp "target/${TARGET}/release/strata-cli" "$stage/"
+          cp LICENSE README.md "$stage/"
+          tar -C dist -czf "dist/stratadb-${VERSION}-${TARGET}.tar.gz" "stratadb-${VERSION}-${TARGET}"
+          rm -rf "$stage"
+          ls -lh "dist/stratadb-${VERSION}-${TARGET}.tar.gz"
+
+      - name: Upload binary archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bin-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image-build:
+    name: Build Production Container (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build production image (dry-run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: stratadb:dry-run-${{ matrix.arch }}
+          cache-from: type=gha,scope=prod-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=prod-${{ matrix.arch }}
+
+      - name: Build and push production image by digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/bradwestness/stratadb,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=prod-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=prod-${{ matrix.arch }}
+
+      - name: Export digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        run: |
+          mkdir -p /tmp/prod-digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/prod-digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prod-digest-${{ matrix.arch }}
+          path: /tmp/prod-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish Multi-Arch Production Manifest to GHCR
     runs-on: ubuntu-latest
-    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-emulator]
+    needs: [publish-image-build]
+    environment: release
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Skip manifest push on dry-run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: echo "Dry-run completed for amd64 and arm64 production image builds."
+
+      - name: Download architecture digests
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/prod-digests
+          pattern: prod-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          minor_version="${ws_version%.*}"
+          sources=()
+          for file in /tmp/prod-digests/*; do
+            sources+=("ghcr.io/bradwestness/stratadb@sha256:$(basename "$file")")
+          done
+          docker buildx imagetools create \
+            -t "ghcr.io/bradwestness/stratadb:${ws_version}" \
+            -t "ghcr.io/bradwestness/stratadb:${minor_version}" \
+            -t "ghcr.io/bradwestness/stratadb:latest" \
+            "${sources[@]}"
+
+  github-release:
+    name: Create GitHub Release & Attach Binaries
+    runs-on: ubuntu-latest
+    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-emulator, publish-image, build-binaries]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Create GitHub Release
+      - name: Download release binary archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-bin-*
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists."
+            echo "GitHub Release ${TAG} already exists; uploading missing/updated assets."
+            gh release upload "$TAG" release-assets/* --clobber
           else
-            gh release create "$TAG" --title "StrataDB ${TAG}" --generate-notes
+            gh release create "$TAG" release-assets/* --title "StrataDB ${TAG}" --generate-notes
           fi

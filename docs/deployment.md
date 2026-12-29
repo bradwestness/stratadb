@@ -139,8 +139,9 @@ For millisecond commits (`full` profile), run a cloud-agnostic `StatefulSet` wit
 - Pod anti-affinity across `topology.kubernetes.io/zone`
 - Standard cloud workload identity attached to the pod's ServiceAccount
 
-## 5. Distribution Targets (Planned)
+## 5. Distribution Targets
 
-- **Static binaries:** Prebuilt GitHub Release archives (`x86_64` / `aarch64` Linux & macOS) with all cloud adapters compiled in (`all-clouds`), plus `cargo install`.
-- **Single distroless OCI image:** `ghcr.io/bradwestness/stratadb` with all cloud adapters compiled in.
-- **Embedded Rust mode:** Because `strata-node` is a pure library generic over `Env`, Rust applications will be able to embed a stateless `object`-profile node directly in-process over any `ObjectStore`.
+- **Prebuilt release binaries:** GitHub Release archives (`x86_64` / `aarch64` Linux & macOS, with `SHA256SUMS.txt`) bundling both `strata-node` and `strata-cli` with all cloud adapters compiled in (`all-clouds`), plus `cargo install stratadb-server stratadb-cli`.
+- **Production distroless OCI image:** Multi-arch (`linux/amd64` + `linux/arm64`) `ghcr.io/bradwestness/stratadb` built from `deploy/Dockerfile` with all cloud adapters compiled in (`strata-node` + `strata-cli`).
+- **Lightweight emulator OCI image:** Multi-arch (`linux/amd64` + `linux/arm64`) `ghcr.io/bradwestness/stratadb-emulator` built from `deploy/Dockerfile.emulator` for Testcontainers and .NET Aspire.
+- **Embedded Rust mode:** `stratadb_client::EmbeddedClient` runs a single-node `object`-profile instance directly in-process over any `ObjectStore`.
