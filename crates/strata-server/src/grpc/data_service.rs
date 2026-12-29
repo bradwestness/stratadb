@@ -14,9 +14,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tonic::{Request, Response, Status};
 
 use super::convert::{
-    batch_request_from_proto, batch_result_to_proto, delete_request_from_proto,
-    delete_result_to_proto, ensure_hosted_keyspace, patch_request_from_proto,
-    patch_result_to_proto, put_request_from_proto, put_result_to_proto, stored_doc_to_proto,
+    batch_request_from_proto, delete_request_from_proto, ensure_hosted_keyspace,
+    patch_request_from_proto, put_request_from_proto, stored_doc_to_proto,
     tuple_key_to_encoded_bytes,
 };
 use crate::archive_runtime::durability::DEGRADED_WAIT_LIMIT;
@@ -29,13 +28,14 @@ use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, w
 mod dynamic;
 mod dynamic_scan;
 mod get_many;
+mod index_scan;
+mod index_write;
 mod mutation;
 mod oblog;
 mod reads;
 pub(crate) mod routing_guard;
 mod scan;
 mod snapshot;
-use mutation::mutate_with_reads;
 pub(super) use reads::ReadRounds;
 use routing_guard::{
     build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range,
@@ -224,29 +224,8 @@ impl StrataData for StrataDataService {
         let durability = req.durability();
         let (domain_req, return_previous) = put_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
-        if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
-            let resp =
-                oblog::oblog_put(&tracked.ctx, &stateless, domain_req, return_previous).await?;
-            return Ok(Response::new(resp));
-        }
-        let (result, mutation, mut archive) = mutate_with_reads(
-            &tracked.ctx,
-            durability,
-            domain_req.idempotency_key.is_some(),
-            &domain_req,
-            |store, env, req, reads, archive| {
-                Box::pin(
-                    store.put_with_reads(env, req, Some(reads), |owner| archive.admit_write(owner)),
-                )
-            },
-        )
-        .await?;
-        let version = Some(result.version);
-        archive.classify_commit(mutation.store.owner().head(), version);
-        drop(mutation);
-        let mut resp = put_result_to_proto(result, return_previous)?;
-        resp.achieved_durability = archive.confirm(version).await?;
-        Ok(Response::new(resp))
+        index_write::execute_primary_put(&tracked.ctx, durability, domain_req, return_previous)
+            .await
     }
 
     async fn patch(
@@ -276,25 +255,7 @@ impl StrataData for StrataDataService {
         let durability = req.durability();
         let domain_req = patch_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
-        let (result, mutation, mut archive) =
-            mutate_with_reads(
-                &tracked.ctx,
-                durability,
-                domain_req.idempotency_key.is_some(),
-                &domain_req,
-                |store, env, req, reads, archive| {
-                    Box::pin(store.patch_with_reads(env, req, Some(reads), |owner| {
-                        archive.admit_write(owner)
-                    }))
-                },
-            )
-            .await?;
-        let version = Some(result.version);
-        archive.classify_commit(mutation.store.owner().head(), version);
-        drop(mutation);
-        let mut resp = patch_result_to_proto(result)?;
-        resp.achieved_durability = archive.confirm(version).await?;
-        Ok(Response::new(resp))
+        index_write::execute_primary_patch(&tracked.ctx, durability, domain_req).await
     }
 
     async fn delete(
@@ -324,29 +285,7 @@ impl StrataData for StrataDataService {
         let durability = req.durability();
         let domain_req = delete_request_from_proto(req, true)?;
         check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
-        if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
-            let resp = oblog::oblog_delete(&tracked.ctx, &stateless, domain_req).await?;
-            return Ok(Response::new(resp));
-        }
-        let (result, mutation, mut archive) =
-            mutate_with_reads(
-                &tracked.ctx,
-                durability,
-                domain_req.idempotency_key.is_some(),
-                &domain_req,
-                |store, env, req, reads, archive| {
-                    Box::pin(store.delete_with_reads(env, req, Some(reads), |owner| {
-                        archive.admit_write(owner)
-                    }))
-                },
-            )
-            .await?;
-        let version = result.commit_version;
-        archive.classify_commit(mutation.store.owner().head(), version);
-        drop(mutation);
-        let mut resp = delete_result_to_proto(result)?;
-        resp.achieved_durability = archive.confirm(version).await?;
-        Ok(Response::new(resp))
+        index_write::execute_primary_delete(&tracked.ctx, durability, domain_req).await
     }
 
     async fn batch(
@@ -388,25 +327,13 @@ impl StrataData for StrataDataService {
             .map(strata_node::doc::BatchMutation::key)
             .collect();
         check_owner_keys_in_range(&tracked.ctx, &batch_keys).await?;
-        let (result, mutation, mut archive) =
-            mutate_with_reads(
-                &tracked.ctx,
-                durability,
-                domain_req.idempotency_key.is_some(),
-                &domain_req,
-                |store, env, req, reads, archive| {
-                    Box::pin(store.batch_with_reads(env, req, Some(reads), |owner| {
-                        archive.admit_write(owner)
-                    }))
-                },
-            )
-            .await?;
-        let version = Some(result.version);
-        archive.classify_commit(mutation.store.owner().head(), version);
-        drop(mutation);
-        let mut resp = batch_result_to_proto(result, &return_previous_flags)?;
-        resp.achieved_durability = archive.confirm(version).await?;
-        Ok(Response::new(resp))
+        index_write::execute_primary_batch(
+            &tracked.ctx,
+            durability,
+            domain_req,
+            &return_previous_flags,
+        )
+        .await
     }
 
     async fn scan(
@@ -480,20 +407,7 @@ impl StrataData for StrataDataService {
     }
 }
 
-fn ks_ref_parts<'a>(
-    ks_ref: Option<&'a v1::KeyspaceRef>,
-    ctx: &'a ServerContext,
-) -> (&'a str, &'a str) {
-    let ns = ks_ref
-        .map(|k| k.namespace.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
-    let ks = ks_ref
-        .map(|k| k.keyspace.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(ctx.keyspace.as_str());
-    (ns, ks)
-}
+use index_write::ks_ref_parts;
 
 #[cfg(test)]
 mod tests;

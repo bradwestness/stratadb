@@ -397,7 +397,7 @@ impl PartitionDocumentStore {
         self.finish_owner_operation(result).await
     }
 
-    async fn stage_delete<E: Env>(
+    pub(super) async fn stage_delete<E: Env>(
         &mut self,
         env: &E,
         req: &DeleteRequest,

@@ -100,6 +100,7 @@ async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
         return;
     };
     for schema in &schemas {
+        ctx.index_schemas.upsert(schema.clone());
         if schema.namespace == ctx.namespace && schema.keyspace == ctx.keyspace {
             crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(
                 ctx, schema,
@@ -160,6 +161,7 @@ pub(super) async fn drop_keyspace_op(
             ctx, &schema,
         );
     }
+    ctx.index_schemas.remove(namespace, keyspace);
     ctx.partitions
         .set_keyspace_dropped(
             namespace,
@@ -191,6 +193,7 @@ pub(super) async fn undrop_keyspace_op(
             ctx, &schema,
         );
     }
+    ctx.index_schemas.upsert(schema);
     ctx.partitions
         .set_keyspace_dropped(namespace, keyspace, None)
         .await;

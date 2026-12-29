@@ -36,8 +36,10 @@ pub use consumers::{
 };
 pub use error::CatalogError;
 pub use index_schema::{
-    IndexDef, IndexKeyLevelDef, IndexScope, IndexState, MAX_INDEXES_PER_KEYSPACE,
-    index_keyspace_name, transition_index_state,
+    IndexDef, IndexKeyLevelDef, IndexProgressPhase, IndexScope, IndexState,
+    MAX_INDEXES_PER_KEYSPACE, all_partitions_completed_index_phase, index_keyspace_name,
+    record_index_partition_progress, remove_dropping_index, transition_index_state,
+    transition_index_state_from,
 };
 pub use purge::{
     PurgeReport, list_all_keyspace_schemas, purge_expired_dropped_keyspaces, purge_expired_keyspace,

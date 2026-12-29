@@ -301,6 +301,7 @@ pub(super) async fn create_keyspace_op(
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
+    ctx.index_schemas.upsert(created.schema.clone());
     sync_local_schema_limits(ctx, namespace, keyspace, &created.schema).await;
     if let Err(err) = ctx
         .partitions

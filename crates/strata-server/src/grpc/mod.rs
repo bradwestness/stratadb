@@ -2,6 +2,7 @@
 //! `strata.v1.StrataData`, and `strata.v1.StrataAdmin`) and error-to-status mapping.
 
 pub mod admin_service;
+mod advice_collector;
 pub mod auth;
 mod backpressure;
 pub mod convert;
@@ -9,19 +10,22 @@ pub mod data_service;
 mod feed_proto;
 pub mod feed_service;
 mod feed_stream;
+mod index_cache;
 mod mutation_durability;
 mod owner_route;
 pub mod partitions;
 pub mod peer_service;
 mod router;
+mod rpc_guard;
 pub mod status;
 pub mod test_control;
 
 pub use router::{build_grpc_router, build_grpc_router_with_tls};
+pub(crate) use rpc_guard::{TrackedRpcContext, upgrade_active_ctx, wait_for_shutdown};
 
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use strata_node::backpressure::{
@@ -35,7 +39,6 @@ use strata_node::{
 };
 use strata_substrate::{Clock, Env, MonoTime};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
-use tonic::Status;
 
 pub use self::status::{
     ERROR_DOMAIN, handoff_status, map_catalog_error, map_coord_error, map_doc_error,
@@ -62,35 +65,6 @@ pub const MAX_ADMIN_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP/2 streams permitted per client or peer connection.
 pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 256;
 
-/// RAII handle binding an in-flight unary or streaming RPC to [`ServerContext`].
-///
-/// Field declaration order guarantees `ctx` (`Arc<ServerContext>` -> `ServerEnv` ->
-/// `FormattedJournal`) is dropped *before* `_guard`, so [`ServerContext::drain_rpcs`]
-/// only resolves once every in-flight RPC has released its context handle.
-pub(crate) struct TrackedRpcContext {
-    pub(crate) ctx: Arc<ServerContext>,
-    _guard: mpsc::Sender<()>,
-}
-
-/// Upgrades a weak service context handle and registers an in-flight RPC guard,
-/// failing closed with `Status::unavailable` once graceful shutdown begins.
-pub(crate) fn upgrade_active_ctx(weak: &Weak<ServerContext>) -> Result<TrackedRpcContext, Status> {
-    let ctx = weak
-        .upgrade()
-        .ok_or_else(|| Status::unavailable("server shutting down"))?;
-    ctx.track_rpc()
-        .ok_or_else(|| Status::unavailable("server shutting down"))
-}
-
-/// Waits until graceful shutdown is signaled on `shutdown_rx` (or its sender is dropped).
-pub(crate) async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
-    while !*shutdown_rx.borrow() {
-        if shutdown_rx.changed().await.is_err() {
-            break;
-        }
-    }
-}
-
 /// Mounted stateless `object`/`memory-object` partition owner and coalesced read-index checker.
 #[derive(Clone)]
 pub struct StatelessRuntime {
@@ -111,6 +85,8 @@ pub struct ServerContext {
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
     pub(crate) partitions: partitions::PartitionRegistry,
+    pub(crate) advice_collector: advice_collector::AdviceCollector,
+    pub(crate) index_schemas: index_cache::KeyspaceSchemaCache,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     pub(crate) auth_enabled: AtomicBool,
     read_rounds: data_service::ReadRounds,
@@ -167,6 +143,8 @@ impl ServerContext {
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
             partitions: partitions::PartitionRegistry::default(),
+            advice_collector: advice_collector::AdviceCollector::default(),
+            index_schemas: index_cache::KeyspaceSchemaCache::default(),
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             auth_enabled: AtomicBool::new(false),
             read_rounds: data_service::ReadRounds::default(),
@@ -333,10 +311,7 @@ impl ServerContext {
         if self.is_shutting_down() {
             return None;
         }
-        Some(TrackedRpcContext {
-            ctx: Arc::clone(self),
-            _guard: guard,
-        })
+        Some(TrackedRpcContext::new(Arc::clone(self), guard))
     }
 
     /// Closes new RPC tracking and waits until all active unary and streaming RPCs exit

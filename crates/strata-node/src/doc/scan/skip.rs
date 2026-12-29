@@ -11,9 +11,28 @@ use crate::doc::state::DocumentState;
 use crate::doc::types::StoredDocument;
 
 use super::{
-    CompiledScanPlan, SKIP_SCAN_FALLBACK_EMPTY_SEEKS, ScanMetrics, ScanRequest,
-    collect_merged_range, key_successor,
+    CompiledScanPlan, DEFAULT_SCAN_LIMIT, MAX_SCAN_LIMIT, SKIP_SCAN_FALLBACK_EMPTY_SEEKS,
+    ScanMetrics, ScanRequest, collect_merged_range,
 };
+
+pub(in crate::doc) fn key_successor(key: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(key.len() + 1);
+    out.extend_from_slice(key);
+    out.push(0x00);
+    Bytes::from(out)
+}
+
+pub(super) fn normalize_limit(limit: usize) -> Result<usize, DocError> {
+    if limit == 0 {
+        return Ok(DEFAULT_SCAN_LIMIT);
+    }
+    if limit > MAX_SCAN_LIMIT {
+        return Err(DocError::InvalidRequest(format!(
+            "scan limit {limit} exceeds maximum {MAX_SCAN_LIMIT}"
+        )));
+    }
+    Ok(limit)
+}
 
 pub(crate) fn compile_optional_filter(expr: Option<&str>) -> Result<Option<CelProgram>, DocError> {
     expr.map(CelProgram::compile)

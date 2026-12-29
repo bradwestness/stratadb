@@ -433,7 +433,7 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
     };
     assert_eq!(
         data.scan(scan_req).await.unwrap_err().code(),
-        Code::Unimplemented
+        Code::InvalidArgument
     );
     node.shutdown().await.expect("shutdown");
 }

@@ -106,6 +106,9 @@ impl ScanPattern {
     /// Evaluates whether decoded tuple `tuple` satisfies every component constraint.
     #[must_use]
     pub fn matches_tuple(&self, tuple: &KeyTuple) -> bool {
+        if !self.targets_local_index() && crate::index::tuple_is_local_index_key(tuple) {
+            return false;
+        }
         if tuple.len() < self.components.len() {
             return false;
         }
@@ -113,6 +116,16 @@ impl ScanPattern {
             .iter()
             .enumerate()
             .all(|(idx, comp)| component_matches(comp, &tuple.0[idx]))
+    }
+
+    pub(super) fn targets_local_index(&self) -> bool {
+        self.components.iter().any(|c| {
+            matches!(
+                c,
+                ScanComponent::Exact(KeyElement::String(s))
+                    if s.starts_with(crate::index::LOCAL_INDEX_MARKER_PREFIX)
+            )
+        })
     }
 
     /// Computes tightened half-open `[start, end)` key bounds and the underlying [`RangePlan`].
@@ -235,6 +248,7 @@ impl PartitionDocumentStore {
         env: &E,
         req: &ScanRequest,
     ) -> Result<ScanPage, DocError> {
+        reject_client_local_index_pattern(&req.pattern)?;
         self.confirm_read_authority(env).await?;
         let now_us = self.effective_expiry_now_us(env);
         execute_scan(
@@ -254,6 +268,7 @@ impl PartitionDocumentStore {
         env: &E,
         req: &ScanRequest,
     ) -> Result<ScanPage, DocError> {
+        reject_client_local_index_pattern(&req.pattern)?;
         let now_us = self.effective_expiry_now_us(env);
         execute_scan(
             &self.state,
@@ -265,6 +280,15 @@ impl PartitionDocumentStore {
         )
         .await
     }
+}
+
+fn reject_client_local_index_pattern(pattern: &ScanPattern) -> Result<(), DocError> {
+    if pattern.targets_local_index() {
+        return Err(DocError::InvalidKeyBytes(
+            "reserved internal local index prefix is forbidden in client scans".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn execute_scan<E: Env>(
@@ -348,7 +372,9 @@ async fn scan_exact(
     };
     metrics.keys_examined += 1;
     let tuple = decode_tuple(&doc.key)?;
-    if !skip::passes_cel_filter(filter, &doc.json, &tuple, metrics) {
+    if !req.pattern.matches_tuple(&tuple)
+        || !skip::passes_cel_filter(filter, &doc.json, &tuple, metrics)
+    {
         return Ok((Vec::new(), false));
     }
     Ok((vec![doc], false))
@@ -460,23 +486,5 @@ fn push_if_matches(
 }
 
 pub(crate) use skip::compile_optional_filter;
-use skip::{component_matches, effective_bounds};
-
-pub(super) fn key_successor(key: &[u8]) -> Bytes {
-    let mut out = Vec::with_capacity(key.len() + 1);
-    out.extend_from_slice(key);
-    out.push(0x00);
-    Bytes::from(out)
-}
-
-fn normalize_limit(limit: usize) -> Result<usize, DocError> {
-    if limit == 0 {
-        return Ok(DEFAULT_SCAN_LIMIT);
-    }
-    if limit > MAX_SCAN_LIMIT {
-        return Err(DocError::InvalidRequest(format!(
-            "scan limit {limit} exceeds maximum {MAX_SCAN_LIMIT}"
-        )));
-    }
-    Ok(limit)
-}
+pub(super) use skip::key_successor;
+use skip::{component_matches, effective_bounds, normalize_limit};

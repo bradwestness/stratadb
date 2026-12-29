@@ -35,6 +35,7 @@ mod compaction_runtime;
 mod expiry_runtime;
 mod fold_runtime;
 mod gc_runtime;
+mod index_runtime;
 mod journal_reclaim;
 mod liveness_runtime;
 mod oblog_runtime;
@@ -42,6 +43,7 @@ mod owner_startup;
 mod partition_startup;
 mod replica_reads;
 use catalog_runtime::spawn_keyspace_purger_task;
+use index_runtime::spawn_index_and_advice_task;
 #[cfg(test)]
 pub(crate) use liveness_runtime::spawn_liveness_task_with_interval;
 use liveness_runtime::{build_liveness_renewer, spawn_liveness_task};
@@ -65,6 +67,7 @@ pub struct RunningNode {
     liveness_task: Option<JoinHandle<()>>,
     jwks_task: Option<JoinHandle<()>>,
     keyspace_purger_task: Option<JoinHandle<()>>,
+    index_advice_task: Option<JoinHandle<()>>,
     http_gateway: Option<HttpGatewayHandle>,
     partition_task: Option<JoinHandle<Result<()>>>,
     bootstrap_archive_task: Option<JoinHandle<Result<()>>>,
@@ -150,6 +153,8 @@ impl RunningNode {
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
         let keyspace_purger_task =
             spawn_keyspace_purger_task(Arc::clone(&ctx), ctx.subscribe_shutdown());
+        let index_advice_task =
+            spawn_index_and_advice_task(Arc::clone(&ctx), ctx.subscribe_shutdown());
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let running = Self {
@@ -161,6 +166,7 @@ impl RunningNode {
             liveness_task: Some(liveness_task),
             jwks_task: started.jwks_task,
             keyspace_purger_task: Some(keyspace_purger_task),
+            index_advice_task: Some(index_advice_task),
             http_gateway: started.http_gateway,
             partition_task: None,
             bootstrap_archive_task,
@@ -297,6 +303,9 @@ impl RunningNode {
         if let Some(task) = self.keyspace_purger_task.take() {
             let _ = task.await;
         }
+        if let Some(task) = self.index_advice_task.take() {
+            let _ = task.await;
+        }
         if let Some(task) = self.liveness_task.take() {
             let _ = task.await;
         }
@@ -360,6 +369,9 @@ impl Drop for RunningNode {
             task.abort();
         }
         if let Some(task) = self.keyspace_purger_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.index_advice_task.take() {
             task.abort();
         }
         if let Some(task) = self.liveness_task.take() {
