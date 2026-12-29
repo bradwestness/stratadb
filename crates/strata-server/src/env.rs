@@ -4,13 +4,12 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bytes::Bytes;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use strata_cloud::CloudObjectStore;
-use strata_host::{FilesystemObjectStore, SystemClock, TonicPeerTransport, TonicTransportConfig};
-use strata_node::{StrataNode, TierProfile};
+use strata_host::{FilesystemObjectStore, SystemClock, TonicPeerTransport};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
     ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Env, Object, ObjectMeta,
@@ -19,12 +18,14 @@ use strata_substrate::{
 };
 use uuid::Uuid;
 
-use crate::config::ServerConfig;
-
+mod boot;
 mod encrypted_store;
 mod journal;
+mod partition_env;
+pub use boot::boot_node;
 pub use encrypted_store::{EncryptedObjectStore, PlainObjectStore};
 pub use journal::ConfiguredLogDevice;
+pub use partition_env::PartitionEnv;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_store;
 
@@ -421,69 +422,4 @@ impl SharedPrimaryStore for ServerEnv {
     fn shared_clock(&self) -> Arc<Self::EnvClock> {
         Arc::clone(&self.clock)
     }
-}
-
-/// Instantiates substrate adapters and validates node startup invariants for `cfg`.
-pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
-    ensure!(
-        cfg.node.default_profile == TierProfile::Full
-            || cfg
-                .substrate
-                .log
-                .as_ref()
-                .is_none_or(|log| !log.adapter.shared()),
-        "the shared journal requires the full tier profile"
-    );
-    if let Some(sec) = &cfg.network.security {
-        sec.validate()?;
-    }
-    let mut primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
-    if let Some(sec) = &cfg.network.security
-        && let Some((key_id, kms)) = sec.kms.load_local_kms()?
-    {
-        let plain = match primary {
-            ConfiguredObjectStore::Filesystem(s) => PlainObjectStore::Filesystem(s),
-            ConfiguredObjectStore::Memory(s) => PlainObjectStore::Memory(s),
-            ConfiguredObjectStore::Cloud(s) => PlainObjectStore::Cloud(s),
-            ConfiguredObjectStore::Encrypted(_) => {
-                unreachable!("from_config only produces Filesystem/Memory/Cloud")
-            }
-            #[cfg(all(test, target_os = "linux"))]
-            ConfiguredObjectStore::PausedMemory(_) => {
-                unreachable!("from_config only produces Filesystem/Memory/Cloud")
-            }
-        };
-        primary = ConfiguredObjectStore::Encrypted(Box::new(EncryptedObjectStore::new(
-            plain, key_id, kms,
-        )));
-    }
-    let log = cfg
-        .substrate
-        .log
-        .as_ref()
-        .map(|log| log.open_for_partition(&cfg.network.partition_id))
-        .transpose()?;
-    let peer_tls = cfg
-        .network
-        .security
-        .as_ref()
-        .map(|sec| crate::security::build_peer_client_tls(&sec.peer_tls, &sec.tls))
-        .transpose()?
-        .flatten();
-    let transport_cfg = TonicTransportConfig {
-        tls: peer_tls,
-        ..TonicTransportConfig::default()
-    };
-    let transport = TonicPeerTransport::with_peers(
-        transport_cfg,
-        cfg.network
-            .peers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str())),
-    )?;
-    let journal_dir = cfg.substrate.log.as_ref().map(|l| l.path.clone());
-    let env = ServerEnv::new(primary, log, transport)
-        .with_log_partition(cfg.network.partition_id.clone())
-        .with_journal_dir(journal_dir);
-    Ok(StrataNode::start(cfg.node.clone(), env)?)
 }

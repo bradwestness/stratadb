@@ -1,39 +1,70 @@
 //! `StrataData::Snapshot` server-streaming handler pinned to one consistent `snapshot_position`.
 
+use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use strata_node::catalog::load_latest_routing;
+use strata_node::coord::PartitionState;
+use strata_node::doc::FrozenSnapshotCut;
 use strata_proto::v1;
 use strata_proto::validate::validate_snapshot_request;
-use tokio::sync::mpsc;
+use strata_substrate::Env;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Response, Status};
 
+use crate::grpc::admin_service::catalog_ops::routing_table_to_proto_partitions;
 use crate::grpc::convert::{ensure_hosted_keyspace, stored_doc_to_proto, version_to_proto};
+use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{
-    TrackedRpcContext, map_doc_error, map_proto_error, not_owner_status, unauthenticated_status,
-    wait_for_shutdown,
+    TrackedRpcContext, map_doc_error, map_proto_error, moved_status, not_owner_status,
+    unauthenticated_status, wait_for_shutdown,
 };
 
 use super::lock_owner_store_or_shutdown;
+use super::routing_guard::{build_moved_status_for, ensure_active_keyspace_for};
 
 pub(super) type SnapshotStream =
     Pin<Box<dyn Stream<Item = Result<v1::SnapshotBatch, Status>> + Send + 'static>>;
 
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const SNAPSHOT_CHANNEL_CAPACITY: usize = 32;
 
-pub(super) fn snapshot_op(
+pub(super) async fn snapshot_op(
     tracked: TrackedRpcContext,
+    ns: String,
+    ks: String,
     req: v1::SnapshotRequest,
     token_expires_at_s: Option<u64>,
 ) -> Result<Response<SnapshotStream>, Status> {
     validate_snapshot_request(&req).map_err(|e| map_proto_error(&e))?;
-    ensure_hosted_keyspace(
-        req.keyspace.as_ref(),
-        &tracked.ctx.namespace,
-        &tracked.ctx.keyspace,
-    )?;
-    if req.partition_id != tracked.ctx.partition_id {
+    let dynamic_part = tracked.ctx.partitions.find_by_id(&req.partition_id).await;
+    if let Some(ref part) = dynamic_part {
+        if part.namespace != ns || part.keyspace != ks {
+            return Err(not_owner_status(
+                String::new(),
+                Vec::new(),
+                format!(
+                    "partition {:?} does not belong to {ns}/{ks}",
+                    req.partition_id
+                ),
+            ));
+        }
+    } else if ns != tracked.ctx.namespace
+        || ks != tracked.ctx.keyspace
+        || req.partition_id != tracked.ctx.partition_id
+    {
+        if let Some(moved) = try_catalog_moved_status(&tracked, &ns, &ks, &req.partition_id).await?
+        {
+            return Err(moved);
+        }
+        ensure_hosted_keyspace(
+            req.keyspace.as_ref(),
+            &tracked.ctx.namespace,
+            &tracked.ctx.keyspace,
+        )?;
         return Err(not_owner_status(
             String::new(),
             Vec::new(),
@@ -48,44 +79,120 @@ pub(super) fn snapshot_op(
     let initial_resume = (!req.resume_after.is_empty()).then_some(req.resume_after);
     let batch_size = req.batch_size as usize;
     tokio::spawn(async move {
-        stream_snapshot_pages(tracked, initial_resume, batch_size, token_expires_at_s, tx).await;
+        stream_snapshot_pages(
+            tracked,
+            ns,
+            ks,
+            dynamic_part,
+            initial_resume,
+            batch_size,
+            token_expires_at_s,
+            tx,
+        )
+        .await;
     });
     Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
 }
 
+async fn try_catalog_moved_status(
+    tracked: &TrackedRpcContext,
+    ns: &str,
+    ks: &str,
+    partition_id: &str,
+) -> Result<Option<Status>, Status> {
+    let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+    let loaded = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = load_latest_routing(tracked.ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+            res.ok().map(|(table, _)| table)
+        }
+    };
+    let Some(table) = loaded else {
+        return Ok(None);
+    };
+    let routes = routing_table_to_proto_partitions(&tracked.ctx, &table).unwrap_or_default();
+    Ok(Some(moved_status(
+        table.version.get(),
+        routes,
+        format!("partition {partition_id:?} in {ns}/{ks} is not hosted on this node"),
+    )))
+}
+
+async fn capture_cut(
+    tracked: &TrackedRpcContext,
+    dynamic_part: Option<&Arc<MountedPartition>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<FrozenSnapshotCut, Status> {
+    if let Some(part) = dynamic_part {
+        if *shutdown_rx.borrow() {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        let mut guard = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                return Err(Status::unavailable("server shutting down"));
+            }
+            guard = part.store.lock() => guard,
+        };
+        if tracked.ctx.is_shutting_down() {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        if guard.owner().head().state == PartitionState::Split || guard.owner().is_stepped_down() {
+            let head = guard.owner().head().clone();
+            drop(guard);
+            return Err(build_moved_status_for(
+                &tracked.ctx,
+                &part.namespace,
+                &part.keyspace,
+                &head,
+            )
+            .await);
+        }
+        return tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => Err(Status::unavailable("server shutting down")),
+            res = guard.capture_snapshot_cut(part.env.as_ref()) => res.map_err(|e| map_doc_error(&e)),
+        };
+    }
+    let mut guard = lock_owner_store_or_shutdown(&tracked.ctx).await?;
+    if guard.owner().head().state == PartitionState::Split || guard.owner().is_stepped_down() {
+        let head = guard.owner().head().clone();
+        drop(guard);
+        return Err(build_moved_status_for(
+            &tracked.ctx,
+            &tracked.ctx.namespace,
+            &tracked.ctx.keyspace,
+            &head,
+        )
+        .await);
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => Err(Status::unavailable("server shutting down")),
+        res = guard.capture_snapshot_cut(tracked.ctx.env.as_ref()) => res.map_err(|e| map_doc_error(&e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_snapshot_pages(
     tracked: TrackedRpcContext,
+    ns: String,
+    ks: String,
+    dynamic_part: Option<Arc<MountedPartition>>,
     mut resume_after: Option<bytes::Bytes>,
     batch_size: usize,
     token_expires_at_s: Option<u64>,
     tx: mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-    // Pin a single linearizable point-in-time cut once at stream open so every streamed page
-    // observes the exact same `snapshot_position` without holding the owner lock across pages.
-    let cut = {
-        let mut guard = match lock_owner_store_or_shutdown(&tracked.ctx).await {
-            Ok(g) => g,
-            Err(status) => {
-                let _ = tx.send(Err(status)).await;
-                return;
-            }
-        };
-        let cut_res = tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut shutdown_rx) => {
-                let _ = tx.send(Err(Status::unavailable("server shutting down"))).await;
-                return;
-            }
-            res = guard.capture_snapshot_cut(tracked.ctx.env.as_ref()) => res,
-        };
-        drop(guard);
-        match cut_res {
-            Ok(cut) => cut,
-            Err(err) => {
-                let _ = tx.send(Err(map_doc_error(&err))).await;
-                return;
-            }
+    let cut = match capture_cut(&tracked, dynamic_part.as_ref(), &mut shutdown_rx).await {
+        Ok(cut) => cut,
+        Err(status) => {
+            let _ = tx.try_send(Err(status));
+            return;
         }
     };
 
@@ -93,16 +200,22 @@ async fn stream_snapshot_pages(
         if *shutdown_rx.borrow() || tx.is_closed() {
             return;
         }
-        if token_expires_at_s.is_some_and(|exp| tracked.ctx.now_unix_secs() > exp) {
-            let _ = tx
-                .send(Err(unauthenticated_status("bearer token expired")))
-                .await;
+        if !check_snapshot_active(
+            &tracked,
+            &ns,
+            &ks,
+            dynamic_part.as_ref(),
+            token_expires_at_s,
+            &tx,
+        )
+        .await
+        {
             return;
         }
         let page_res = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_rx) => {
-                let _ = tx.send(Err(Status::unavailable("server shutting down"))).await;
+                let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
                 return;
             }
             res = cut.next_page(tracked.ctx.env.as_ref(), resume_after.clone(), batch_size) => res,
@@ -110,7 +223,7 @@ async fn stream_snapshot_pages(
         let page = match page_res {
             Ok(p) => p,
             Err(err) => {
-                let _ = tx.send(Err(map_doc_error(&err))).await;
+                let _ = tx.try_send(Err(map_doc_error(&err)));
                 return;
             }
         };
@@ -119,7 +232,7 @@ async fn stream_snapshot_pages(
             match stored_doc_to_proto(doc) {
                 Ok(proto) => docs.push(proto),
                 Err(status) => {
-                    let _ = tx.send(Err(status)).await;
+                    let _ = tx.try_send(Err(status));
                     return;
                 }
             }
@@ -132,9 +245,53 @@ async fn stream_snapshot_pages(
             resume_after: next_resume.clone().unwrap_or_default(),
             done,
         };
-        if tx.send(Ok(batch)).await.is_err() || done {
+        if !send_snapshot_batch(&tx, batch, &mut shutdown_rx).await || done {
             return;
         }
         resume_after = next_resume;
+    }
+}
+
+async fn check_snapshot_active(
+    tracked: &TrackedRpcContext,
+    ns: &str,
+    ks: &str,
+    dynamic_part: Option<&Arc<MountedPartition>>,
+    token_expires_at_s: Option<u64>,
+    tx: &mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
+) -> bool {
+    if token_expires_at_s.is_some_and(|exp| tracked.ctx.now_unix_secs() > exp) {
+        let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+        return false;
+    }
+    if let Some(part) = dynamic_part
+        && !tracked
+            .ctx
+            .partitions
+            .is_same_mount(&part.partition_id, part)
+            .await
+    {
+        let _ = tx.try_send(Err(Status::not_found("keyspace unmounted or purged")));
+        return false;
+    }
+    if let Err(status) = ensure_active_keyspace_for(&tracked.ctx, ns, ks).await {
+        let _ = tx.try_send(Err(status));
+        return false;
+    }
+    true
+}
+
+async fn send_snapshot_batch(
+    tx: &mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
+    batch: v1::SnapshotBatch,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
+            false
+        }
+        res = tx.send(Ok(batch)) => res.is_ok(),
     }
 }

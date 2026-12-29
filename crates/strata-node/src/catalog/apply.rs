@@ -108,6 +108,13 @@ pub async fn ensure_keyspace_active(
                     purge_after_ms: schema.purge_after_ms.unwrap_or(0),
                 });
             }
+            if schema.state == KeyspaceState::Purging {
+                return Err(CatalogError::KeyspacePurging {
+                    namespace: schema.namespace,
+                    keyspace: schema.keyspace,
+                    purge_after_ms: schema.purge_after_ms.unwrap_or(0),
+                });
+            }
             Ok(Some(schema))
         }
         Err(CatalogError::KeyspaceNotFound { .. }) => Ok(None),
@@ -129,6 +136,13 @@ pub async fn soft_drop_keyspace<E: Env>(
     let (current, token) = load_keyspace_schema(store, generation, namespace, keyspace).await?;
     if current.state == KeyspaceState::Dropped {
         return Ok((current, false));
+    }
+    if current.state == KeyspaceState::Purging {
+        return Err(CatalogError::KeyspacePurging {
+            namespace: current.namespace,
+            keyspace: current.keyspace,
+            purge_after_ms: current.purge_after_ms.unwrap_or(0),
+        });
     }
     let mut updated = current.clone();
     updated.state = KeyspaceState::Dropped;
@@ -157,6 +171,13 @@ pub async fn undrop_keyspace<E: Env>(
     let (current, token) = load_keyspace_schema(store, generation, namespace, keyspace).await?;
     if current.state == KeyspaceState::Active {
         return Ok((current, false));
+    }
+    if current.state == KeyspaceState::Purging {
+        return Err(CatalogError::KeyspacePurging {
+            namespace: current.namespace,
+            keyspace: current.keyspace,
+            purge_after_ms: current.purge_after_ms.unwrap_or(0),
+        });
     }
     if let Some(purge_after_ms) = current.purge_after_ms
         && now_ms >= purge_after_ms
@@ -246,7 +267,7 @@ async fn execute_planned_ops<E: Env>(
                         feed_images: spec.feed_images,
                         default_ttl_s: spec.default_ttl_s,
                         indexes,
-                        initial_partition_id: format!("{}_{}_p0", params.namespace, spec.keyspace),
+                        initial_partition_id: String::new(),
                         owner_node_id: params.owner_node_id.clone(),
                         replica_node_ids: params.replica_node_ids.clone(),
                         if_not_exists: false,

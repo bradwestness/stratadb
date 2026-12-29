@@ -9,6 +9,7 @@ mod claim;
 mod consumers;
 mod error;
 mod index_schema;
+mod purge;
 mod routing;
 mod schema;
 
@@ -37,6 +38,9 @@ pub use error::CatalogError;
 pub use index_schema::{
     IndexDef, IndexKeyLevelDef, IndexScope, IndexState, MAX_INDEXES_PER_KEYSPACE,
     index_keyspace_name, transition_index_state,
+};
+pub use purge::{
+    PurgeReport, list_all_keyspace_schemas, purge_expired_dropped_keyspaces, purge_expired_keyspace,
 };
 pub use routing::{
     PartitionRoutingEntry, RoutingPointer, RoutingTable, decode_hex, encode_hex,
@@ -196,6 +200,11 @@ fn initial_routing_table(
     keyspace_id: strata_keys::KeyspaceId,
     updated_at_ms: u64,
 ) -> RoutingTable {
+    let partition_id = if params.initial_partition_id.is_empty() {
+        format!("ks{}_p0", keyspace_id.get())
+    } else {
+        params.initial_partition_id.clone()
+    };
     RoutingTable {
         generation: params.generation,
         keyspace_id,
@@ -204,7 +213,7 @@ fn initial_routing_table(
         version: NonZeroU64::MIN,
         updated_at_ms,
         partitions: vec![PartitionRoutingEntry {
-            partition_id: params.initial_partition_id.clone(),
+            partition_id,
             min_key_hex: String::new(),
             max_key_hex: String::new(),
             epoch: Epoch(1),

@@ -52,7 +52,7 @@ impl PartitionOwner {
         self.progress.subscribe()
     }
 
-    pub(in crate::repl) fn step_down(&mut self) {
+    pub(crate) fn step_down(&mut self) {
         self.stepped_down = true;
         self.progress
             .send_modify(|progress| progress.stepped_down = true);

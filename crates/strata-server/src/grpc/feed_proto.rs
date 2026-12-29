@@ -80,14 +80,22 @@ pub(super) const fn delete_reason_to_proto(reason: DeleteReason) -> v1::DeleteRe
 
 pub(super) async fn ensure_partition_belongs_to_keyspace(
     ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
     partition_id: &str,
 ) -> Result<(), Status> {
-    if partition_id == ctx.partition_id {
+    if partition_id == ctx.partition_id && namespace == ctx.namespace && keyspace == ctx.keyspace {
+        return Ok(());
+    }
+    if let Some(part) = ctx.partitions.find_by_id(partition_id).await
+        && part.namespace == namespace
+        && part.keyspace == keyspace
+    {
         return Ok(());
     }
     let store = ctx.env.primary_store();
     if let Ok((table, _)) =
-        load_latest_routing(store, DEFAULT_GENERATION, &ctx.namespace, &ctx.keyspace).await
+        load_latest_routing(store, DEFAULT_GENERATION, namespace, keyspace).await
         && table
             .partitions
             .iter()
@@ -98,14 +106,11 @@ pub(super) async fn ensure_partition_belongs_to_keyspace(
     Err(not_owner_status(
         String::new(),
         Vec::new(),
-        format!(
-            "partition {partition_id:?} not in {}/{}",
-            ctx.namespace, ctx.keyspace
-        ),
+        format!("partition {partition_id:?} not in {namespace}/{keyspace}"),
     ))
 }
 
-pub(super) async fn send_not_owner_hint(
+pub(super) fn send_not_owner_hint(
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
     head: Option<&PartitionHead>,
 ) {
@@ -113,11 +118,9 @@ pub(super) async fn send_not_owner_hint(
         Some(h) => (h.owner.clone(), h.replicas.iter().cloned().collect()),
         None => (String::new(), Vec::new()),
     };
-    let _ = tx
-        .send(Err(not_owner_status(
-            owner,
-            replicas,
-            "archived history exhausted; reconnect to partition owner/replica for live tailing",
-        )))
-        .await;
+    let _ = tx.try_send(Err(not_owner_status(
+        owner,
+        replicas,
+        "archived history exhausted; reconnect to partition owner/replica for live tailing",
+    )));
 }

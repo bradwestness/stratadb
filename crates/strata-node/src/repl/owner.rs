@@ -248,7 +248,7 @@ impl PartitionOwner {
     /// Updates this owner's cached head and CAS token after a same-epoch split head CAS.
     pub(crate) fn adopt_head_update(&mut self, head: PartitionHead, token: VersionToken) {
         if head.state != crate::coord::PartitionState::Active {
-            self.stepped_down = true;
+            self.step_down();
         }
         self.set_head(head, token);
     }

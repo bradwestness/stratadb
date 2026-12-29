@@ -258,11 +258,17 @@ fn check_empty_or_expired(
             });
         }
     }
+    let sealed = head.is_some_and(|h| {
+        h.state == crate::coord::PartitionState::Split
+            && h.split_result
+                .as_deref()
+                .is_some_and(|meta| after_position >= meta.seal_position)
+    });
     Ok(FeedReadBatch {
         items: Vec::new(),
         last_position: after_position,
         last_epoch: head.map_or(Epoch(0), |h| h.epoch),
-        sealed: false,
+        sealed,
     })
 }
 

@@ -179,10 +179,15 @@ async fn seal_parent_for_split<E: SharedPrimaryStore>(
         left_child_id: req.left_child_id.clone(),
         right_child_id: req.right_child_id.clone(),
     };
-    let seal_position = store
+    let seal_res = store
         .owner_mut()
         .commit_control_record(env, seal_record)
-        .await?;
+        .await;
+    // Once `LogRecord::Seal` has been submitted to the parent's replicated log,
+    // immediately step down the owner so no post-Seal mutation can ever commit
+    // even if a subsequent metadata/roll-forward step fails.
+    store.owner_mut().step_down();
+    let seal_position = seal_res?;
     store.sync_applied_log().await?;
 
     let parent_scope = ManifestScope::new(req.generation, &head.partition_id)?;

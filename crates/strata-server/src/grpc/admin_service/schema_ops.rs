@@ -56,6 +56,7 @@ pub(super) async fn apply_schema_op(
     let expected_schema_versions: BTreeMap<String, u64> =
         req.expected_schema_versions.into_iter().collect();
     let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
+    let reload_ns = namespace.clone();
     let params = ApplySchemaParams {
         generation: DEFAULT_GENERATION,
         namespace,
@@ -72,7 +73,7 @@ pub(super) async fn apply_schema_op(
         .map_err(|e| map_catalog_error(&e))?;
 
     if report.applied {
-        hot_reload_hosted_schema_limits(ctx).await;
+        hot_reload_hosted_schema_limits(ctx, &reload_ns).await;
     }
 
     let changes = report
@@ -90,22 +91,45 @@ pub(super) async fn apply_schema_op(
     })
 }
 
-async fn hot_reload_hosted_schema_limits(ctx: &ServerContext) {
+async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
     use strata_substrate::Env;
-    let Ok((schema, _)) = strata_node::catalog::load_keyspace_schema(
-        ctx.env.primary_store(),
-        DEFAULT_GENERATION,
-        &ctx.namespace,
-        &ctx.keyspace,
-    )
-    .await
+    let store = ctx.env.primary_store();
+    let Ok(schemas) =
+        strata_node::catalog::list_keyspaces(store, DEFAULT_GENERATION, namespace).await
     else {
         return;
     };
-    crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(ctx, &schema);
-    if let Some(store_handle) = ctx.owner_store().await {
-        let mut guard = store_handle.lock().await;
-        guard.update_schema_limits(schema.default_ttl_s, schema.max_group_bytes);
+    for schema in &schemas {
+        if schema.namespace == ctx.namespace && schema.keyspace == ctx.keyspace {
+            crate::grpc::data_service::routing_guard::update_cached_drop_state_from_schema(
+                ctx, schema,
+            );
+            if let Some(store_handle) = ctx.owner_store().await {
+                let mut guard = store_handle.lock().await;
+                guard.update_schema_limits(schema.default_ttl_s, schema.max_group_bytes);
+            }
+        }
+        ctx.partitions
+            .update_keyspace_limits(
+                &schema.namespace,
+                &schema.keyspace,
+                schema.default_ttl_s,
+                schema.max_group_bytes,
+            )
+            .await;
+        if let Ok((routing, _)) = strata_node::catalog::load_latest_routing(
+            store,
+            DEFAULT_GENERATION,
+            &schema.namespace,
+            &schema.keyspace,
+        )
+        .await
+        {
+            let _ = ctx
+                .partitions
+                .mount_keyspace_partitions(ctx, schema, &routing)
+                .await;
+        }
     }
 }
 
@@ -136,6 +160,13 @@ pub(super) async fn drop_keyspace_op(
             ctx, &schema,
         );
     }
+    ctx.partitions
+        .set_keyspace_dropped(
+            namespace,
+            keyspace,
+            Some(schema.purge_after_ms.unwrap_or(0)),
+        )
+        .await;
     Ok(v1::DropKeyspaceResponse {
         dropped,
         purge_after_ms: schema.purge_after_ms.unwrap_or(0),
@@ -160,6 +191,9 @@ pub(super) async fn undrop_keyspace_op(
             ctx, &schema,
         );
     }
+    ctx.partitions
+        .set_keyspace_dropped(namespace, keyspace, None)
+        .await;
     Ok(v1::UndropKeyspaceResponse { restored })
 }
 

@@ -8,8 +8,10 @@ pub mod convert;
 pub mod data_service;
 mod feed_proto;
 pub mod feed_service;
+mod feed_stream;
 mod mutation_durability;
 mod owner_route;
+pub mod partitions;
 pub mod peer_service;
 mod router;
 pub mod status;
@@ -108,6 +110,7 @@ pub struct ServerContext {
     pub replica: Option<Arc<ReplicaState>>,
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
+    pub(crate) partitions: partitions::PartitionRegistry,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     pub(crate) auth_enabled: AtomicBool,
     read_rounds: data_service::ReadRounds,
@@ -163,6 +166,7 @@ impl ServerContext {
             replica,
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
+            partitions: partitions::PartitionRegistry::default(),
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             auth_enabled: AtomicBool::new(false),
             read_rounds: data_service::ReadRounds::default(),
@@ -417,6 +421,13 @@ impl ServerContext {
         self.store.read().await.clone()
     }
 
+    /// Detaches and clears the primary bootstrap owner store (e.g. after physical keyspace purge).
+    pub(crate) async fn clear_owner_store(&self) {
+        *self.store.write().await = None;
+        *self.archive_source.write().await = None;
+        self.owner_route.send_replace(None);
+    }
+
     pub(crate) fn owner_route(&self) -> Option<Arc<OwnerRoute>> {
         self.owner_route.borrow().clone()
     }
@@ -464,6 +475,13 @@ impl ServerContext {
     #[must_use]
     pub fn backpressure_gauges(&self) -> (u64, u64) {
         self.backpressure.snapshot_gauges()
+    }
+
+    /// Physically purges any soft-dropped keyspaces past `purge_after_ms` and unmounts them.
+    pub async fn run_keyspace_purge_once(
+        &self,
+    ) -> Result<strata_node::catalog::PurgeReport, strata_node::catalog::CatalogError> {
+        self.partitions.purge_expired_keyspaces(self).await
     }
 
     /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).

@@ -184,6 +184,9 @@ fn check_reject_reasons(
     desired: &DesiredKeyspaceSpec,
     now_ms: u64,
 ) -> Option<String> {
+    if current.state == KeyspaceState::Purging {
+        return Some("cannot undrop or alter keyspace that is currently purging".to_owned());
+    }
     if current.state == KeyspaceState::Dropped
         && current.purge_after_ms.is_some_and(|p| now_ms >= p)
     {
@@ -228,7 +231,7 @@ fn plan_drop_keyspace(
             actual: current.schema_version.get(),
         });
     }
-    if current.state == KeyspaceState::Dropped {
+    if current.state == KeyspaceState::Dropped || current.state == KeyspaceState::Purging {
         return Ok((
             PlannedSchemaChange {
                 target,

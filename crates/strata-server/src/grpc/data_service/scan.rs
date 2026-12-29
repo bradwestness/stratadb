@@ -31,12 +31,19 @@ pub(super) async fn handle_scan(
         ));
     }
     validate_scan_request(&req).map_err(|e| map_proto_error(&e))?;
-    let (ns, ks) = validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let (ns, ks) = {
+        let (ns, ks) =
+            validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+        (ns.to_owned(), ks.to_owned())
+    };
+    if ctx.partitions.has_keyspace(&ns, &ks).await {
+        return super::dynamic_scan::dynamic_scan(ctx, &ns, &ks, req).await;
+    }
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
     ensure_active_keyspace(ctx).await?;
 
     let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
-    let total_levels = lookup_key_level_count(ctx, ns, ks).await;
+    let total_levels = lookup_key_level_count(ctx, &ns, &ks).await;
     let domain_req = ScanRequest {
         pattern,
         total_levels,
@@ -118,7 +125,7 @@ async fn run_owner_scan(
     }
 }
 
-fn build_scan_response(
+pub(super) fn build_scan_response(
     page: strata_node::doc::ScanPage,
     include_metrics: bool,
 ) -> Result<Response<v1::ScanResponse>, Status> {
@@ -205,7 +212,7 @@ pub(super) async fn handle_explain(
     })
 }
 
-async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &str) -> usize {
+pub(super) async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &str) -> usize {
     let mut shutdown_rx = ctx.subscribe_shutdown();
     tokio::select! {
         biased;
@@ -216,7 +223,9 @@ async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &str) -> usiz
     }
 }
 
-fn proto_pattern_to_domain(pattern: Option<&v1::KeyPattern>) -> Result<ScanPattern, Status> {
+pub(super) fn proto_pattern_to_domain(
+    pattern: Option<&v1::KeyPattern>,
+) -> Result<ScanPattern, Status> {
     let Some(proto_pat) = pattern else {
         return Ok(ScanPattern::new());
     };
