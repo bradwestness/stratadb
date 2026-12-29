@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 - **Lightweight Emulator Container Image & .NET Aspire Integrations (`stratadb-server`, `deploy/`, `StrataDb.Aspire.Hosting`, `StrataDb.Aspire`)**:
   - Added `deploy/Dockerfile.emulator` and `.dockerignore` producing a minimal non-root distroless in-memory emulator image (`ghcr.io/bradwestness/stratadb-emulator`, multi-arch `linux/amd64` + `linux/arm64` in `.github/workflows/release.yml`) for Testcontainers, .NET Aspire, and CI, exposing HTTP/Connect + Web Inspector (`:8080`) and gRPC (`:7000`) with zero disk writes by default and optional `/data` persistence.
