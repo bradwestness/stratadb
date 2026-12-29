@@ -22,8 +22,8 @@ pub use mirror::{
 };
 pub use profile_switch::{
     ProfileSwitchCrashPoint, ProfileSwitchPlan, ProfileSwitchResult, execute_profile_switch,
-    find_profile_seal, plan_profile_switch, roll_forward_profile_switch,
-    validate_profile_prerequisites,
+    execute_stateless_profile_switch, find_profile_seal, plan_profile_switch,
+    roll_forward_profile_switch, validate_profile_prerequisites,
 };
 
 /// Errors raised by DR mirroring and live tier-profile migrations.
@@ -62,6 +62,8 @@ pub enum DrError {
     Fold(#[from] FoldError),
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    #[error(transparent)]
+    Oblog(#[from] crate::oblog::OblogError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }

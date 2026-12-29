@@ -21,6 +21,7 @@ mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
 mod ops_admin;
+mod profile_switch;
 mod schema_ops;
 mod split_ops;
 use advice_ops::get_index_advice_op;
@@ -446,7 +447,13 @@ impl StrataAdmin for StrataAdminService {
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = unsafe_recover_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
+        let resp = Box::pin(unsafe_recover_op(
+            &tracked.ctx,
+            req,
+            caller.as_ref(),
+            &mut shutdown_rx,
+        ))
+        .await?;
         Ok(Response::new(resp))
     }
 
@@ -458,7 +465,7 @@ impl StrataAdmin for StrataAdminService {
         Ok(Response::new(v1::HealthResponse {
             node_id: tracked.ctx.node_id.clone(),
             zone: tracked.ctx.zone.clone(),
-            ready: tracked.ctx.is_ready(),
+            ready: tracked.ctx.is_ready() && !tracked.ctx.is_draining(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
     }

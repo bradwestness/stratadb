@@ -14,6 +14,7 @@ use crate::grpc::admin_service::StrataAdminService;
 use super::HttpAuth;
 use super::codec::{parse_ks_ref, request_with_auth, route_to_json};
 use super::rpc_feed::{handle_checkpoint, handle_get_checkpoints, handle_subscribe};
+use super::rpc_ops::dispatch_admin_ops;
 
 pub(super) async fn dispatch_admin_or_feed(
     ctx: &Arc<ServerContext>,
@@ -24,11 +25,15 @@ pub(super) async fn dispatch_admin_or_feed(
     if path.starts_with("/strata.v1.StrataFeed/") {
         return dispatch_feed(ctx, path, auth, body).await;
     }
+    if let Some(res) = dispatch_admin_ops(ctx, path, auth, body).await {
+        return res;
+    }
     match path {
         "/strata.v1.StrataAdmin/Health" => Ok(json!({
             "node_id": ctx.node_id,
             "zone": ctx.zone,
-            "ready": ctx.is_ready(),
+            "ready": ctx.is_ready() && !ctx.is_draining(),
+            "draining": ctx.is_draining(),
             "version": env!("CARGO_PKG_VERSION"),
         })),
         "/strata.v1.StrataAdmin/GetRouting" => handle_get_routing(ctx, auth, body).await,

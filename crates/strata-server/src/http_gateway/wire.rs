@@ -1,40 +1,38 @@
 //! Bounded HTTP/1.1 wire parsing, incremental body reading, and timed response writing for
 //! the `strata-server` HTTP/JSON + Connect + SSE gateway.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
-use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::grpc::wait_for_shutdown;
 
 use super::HttpResponse;
 
 /// Maximum accepted HTTP request body size (`4 MiB`).
 pub(super) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-/// Maximum accepted HTTP request header section bytes (`32 KiB`).
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
-
-/// Maximum upfront body allocation before growing incrementally as payload bytes arrive (`8 KiB`).
 const INITIAL_HTTP_BODY_CAP: usize = 8 * 1024;
-
-/// Chunk size for incremental HTTP request body reads.
 const HTTP_BODY_CHUNK_BYTES: usize = 8 * 1024;
-
-/// Maximum time allowed to read an HTTP request's headers and body.
 pub(super) const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Maximum time allowed to flush an HTTP response to the client socket.
 pub(super) const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct HttpRequest {
     pub(super) method: String,
     pub(super) path: String,
     pub(super) auth_header: Option<String>,
+    pub(super) accept_header: Option<String>,
     pub(super) body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub(super) fn wants_sse(&self) -> bool {
+        self.accept_header
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+    }
 }
 
 async fn read_line_bounded<S: AsyncRead + Unpin>(
@@ -62,6 +60,7 @@ fn apply_header_line(
     line: &str,
     content_length: &mut Option<usize>,
     auth_header: &mut Option<String>,
+    accept_header: &mut Option<String>,
 ) -> std::result::Result<(), String> {
     let Some((k, v)) = line.split_once(':') else {
         return Ok(());
@@ -81,6 +80,8 @@ fn apply_header_line(
             return Err("multiple Authorization headers are not permitted".to_owned());
         }
         *auth_header = Some(val.to_owned());
+    } else if key.eq_ignore_ascii_case("accept") {
+        *accept_header = Some(val.to_owned());
     }
     Ok(())
 }
@@ -97,6 +98,7 @@ pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
 
     let mut content_length: Option<usize> = None;
     let mut auth_header: Option<String> = None;
+    let mut accept_header: Option<String> = None;
     let mut remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(request_line.len());
     loop {
         let Some(line) = read_line_bounded(reader, remaining.max(1)).await? else {
@@ -109,7 +111,12 @@ pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
             return Err("HTTP headers exceed limit".to_owned());
         }
         remaining = remaining.saturating_sub(line.len());
-        apply_header_line(&line, &mut content_length, &mut auth_header)?;
+        apply_header_line(
+            &line,
+            &mut content_length,
+            &mut auth_header,
+            &mut accept_header,
+        )?;
     }
 
     let body_len = content_length.unwrap_or(0);
@@ -121,6 +128,7 @@ pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
         method,
         path,
         auth_header,
+        accept_header,
         body,
     }))
 }
@@ -148,18 +156,27 @@ async fn read_body_incremental<S: AsyncRead + Unpin>(
     Ok(body)
 }
 
-async fn run_timed_write<F: Future<Output = std::io::Result<()>>>(
+pub(super) async fn run_timed_write<F: Future<Output = std::io::Result<()>>>(
     shutdown_rx: &mut watch::Receiver<bool>,
+    op: F,
+) -> Result<()> {
+    run_timed_write_with_timeout(shutdown_rx, HTTP_WRITE_TIMEOUT, op).await
+}
+
+pub(super) async fn run_timed_write_with_timeout<F: Future<Output = std::io::Result<()>>>(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
     op: F,
 ) -> Result<()> {
     tokio::select! {
         biased;
-        () = wait_for_shutdown(shutdown_rx) => Ok(()),
-        res = tokio::time::timeout(HTTP_WRITE_TIMEOUT, op) => {
-            if let Ok(io_res) = res {
+        () = wait_for_shutdown(shutdown_rx) => anyhow::bail!("HTTP gateway shutting down"),
+        res = tokio::time::timeout(timeout, op) => match res {
+            Ok(io_res) => {
                 io_res?;
+                Ok(())
             }
-            Ok(())
+            Err(_) => anyhow::bail!("HTTP write timed out"),
         }
     }
 }
@@ -172,7 +189,7 @@ pub(super) async fn write_cors_preflight<S: AsyncWrite + Unpin>(
         "HTTP/1.1 204 No Content\r\n",
         "Access-Control-Allow-Origin: *\r\n",
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Content-Type, Authorization, Connect-Protocol-Version, X-Grpc-Web\r\n",
+        "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Connect-Protocol-Version, X-Grpc-Web\r\n",
         "Content-Length: 0\r\n",
         "Connection: close\r\n\r\n"
     );
@@ -214,33 +231,27 @@ pub(super) async fn write_http_response<S: AsyncWrite + Unpin>(
     .await
 }
 
-pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    ctx: &Arc<ServerContext>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    let header = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Connection: close\r\n\r\n"
-    );
-    let payload = serde_json::json!({
-        "node_id": ctx.node_id,
-        "zone": ctx.zone,
-        "partition_id": ctx.partition_id,
-        "ready": ctx.is_ready(),
-    });
-    let frame = format!("event: heartbeat\ndata: {payload}\n\n");
-    run_timed_write(shutdown_rx, async {
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(frame.as_bytes()).await?;
-        stream.flush().await
-    })
-    .await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Wait briefly for shutdown or close cleanly so SSE clients receive the initial event.
-    let _ = tokio::time::timeout(Duration::from_millis(50), wait_for_shutdown(shutdown_rx)).await;
-    Ok(())
+    #[tokio::test]
+    async fn run_timed_write_returns_err_on_timeout_and_shutdown() {
+        let (_tx, mut rx) = watch::channel(false);
+        let err = run_timed_write_with_timeout(&mut rx, Duration::from_millis(10), async {
+            std::future::pending::<std::io::Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+
+        let (tx2, mut rx2) = watch::channel(true);
+        let err2 = run_timed_write_with_timeout(&mut rx2, Duration::from_secs(1), async {
+            std::future::pending::<std::io::Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        drop(tx2);
+        assert!(err2.to_string().contains("shutting down"));
+    }
 }

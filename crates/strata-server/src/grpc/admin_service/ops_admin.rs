@@ -1,5 +1,8 @@
-//! Operator control-plane handlers for `StrataAdminService`: `DrainNode`, `Scrub`,
-//! `RestoreToPoint`, `RestoreCluster`, and `UnsafeRecover`.
+//! Operator control-plane handlers for `StrataAdminService`: `DrainNode` (with live liveness
+//! `draining` publish + graceful ownership handoff), `Scrub`, `RestoreToPoint`,
+//! `RestoreCluster` (secondary -> primary), and `UnsafeRecover` (with local owner reload).
+
+mod restore;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -8,6 +11,7 @@ use strata_node::ops::{
     AuditAction, AuditActor, AuditRecord, OpsError, restore_cluster_from_secondary,
     scrub_partition, unsafe_recover_head, write_audit_record,
 };
+use strata_node::repl::{DEFAULT_HANDOFF_CATCHUP_BUDGET, execute_graceful_handoff};
 use strata_proto::v1;
 use strata_substrate::{Clock, Env};
 use tokio::sync::watch;
@@ -15,6 +19,9 @@ use tonic::Status;
 
 use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_coord_error, map_doc_error, wait_for_shutdown};
+use crate::runtime::discovery_runtime;
+
+use self::restore::{execute_restore_to_point, reconcile_local_after_unsafe_recover};
 
 fn actor_from_caller(caller: Option<&VerifiedCaller>) -> AuditActor {
     match caller {
@@ -23,7 +30,7 @@ fn actor_from_caller(caller: Option<&VerifiedCaller>) -> AuditActor {
     }
 }
 
-async fn run_or_shutdown<T>(
+pub(super) async fn run_or_shutdown<T>(
     shutdown_rx: &mut watch::Receiver<bool>,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, Status> {
@@ -37,7 +44,7 @@ async fn run_or_shutdown<T>(
     }
 }
 
-fn validate_id(field: &str, id: &str) -> Result<(), Status> {
+pub(super) fn validate_id(field: &str, id: &str) -> Result<(), Status> {
     if id.is_empty()
         || id.len() > 128
         || !id
@@ -49,7 +56,7 @@ fn validate_id(field: &str, id: &str) -> Result<(), Status> {
     Ok(())
 }
 
-fn map_ops_error(err: &OpsError) -> Status {
+pub(super) fn map_ops_error(err: &OpsError) -> Status {
     match err {
         OpsError::InvalidArgument(_) | OpsError::InvalidReplicationFactor(_) => {
             Status::invalid_argument(err.to_string())
@@ -84,10 +91,23 @@ pub(super) async fn drain_node_op(
             ctx.node_id
         )));
     }
+    run_or_shutdown(shutdown_rx, ctx.publish_draining_liveness(req.drain))
+        .await?
+        .map_err(|e| Status::unavailable(format!("publish draining liveness: {e}")))?;
     ctx.set_draining(req.drain);
+
+    let handed_off = if req.drain {
+        run_or_shutdown(shutdown_rx, handoff_owned_partitions(ctx)).await??
+    } else {
+        Vec::new()
+    };
+
     let now_us = ctx.env.clock().wall().0;
     let mut details = BTreeMap::new();
     details.insert("draining".to_owned(), req.drain.to_string());
+    if !handed_off.is_empty() {
+        details.insert("handed_off_partitions".to_owned(), handed_off.join(","));
+    }
     let record = AuditRecord {
         record_id: AuditRecord::deterministic_id(now_us, 10),
         generation: 1,
@@ -114,6 +134,120 @@ pub(super) async fn drain_node_op(
         draining: req.drain,
         audit_record_path: path.as_str().to_owned(),
     })
+}
+
+async fn handoff_owned_partitions(ctx: &ServerContext) -> Result<Vec<String>, Status> {
+    let live_peers = discovery_runtime::discover_live_peers(ctx)
+        .await
+        .unwrap_or_default();
+    let _ = discovery_runtime::refresh_peers_once(ctx).await;
+    let mut handed_off = Vec::new();
+
+    if let Some(entry) = handoff_primary_partition(ctx, &live_peers).await? {
+        handed_off.push(entry);
+    }
+    for part in ctx.partitions.list_all_active().await {
+        if let Some(entry) = handoff_dynamic_partition(ctx, &part, &live_peers).await? {
+            handed_off.push(entry);
+        }
+    }
+    Ok(handed_off)
+}
+
+async fn handoff_primary_partition(
+    ctx: &ServerContext,
+    live_peers: &[strata_node::ops::DiscoveredPeer],
+) -> Result<Option<String>, Status> {
+    let _lifecycle = ctx.owner_lifecycle.lock().await;
+    if let Some(stateless) = ctx.stateless.write().await.take() {
+        stateless.owner.lock().await.mark_fenced();
+        return Ok(Some(format!("{}=>stepped_down", ctx.partition_id)));
+    }
+    let Some(store_arc) = ctx.owner_store().await else {
+        return Ok(None);
+    };
+    let maybe_target = {
+        let guard = store_arc.lock().await;
+        select_handoff_target(ctx, &guard.owner().head().replicas, live_peers)
+    };
+    let Some(target) = maybe_target else {
+        return Ok(None);
+    };
+    let (outcome, stepped_down) = {
+        let mut guard = store_arc.lock().await;
+        let res = execute_graceful_handoff(
+            ctx.env.as_ref(),
+            guard.owner_mut(),
+            &target,
+            DEFAULT_HANDOFF_CATCHUP_BUDGET,
+        )
+        .await;
+        let stepped = guard.owner().is_stepped_down();
+        (res, stepped)
+    };
+    if stepped_down {
+        ctx.clear_owner_store().await;
+    }
+    let done = outcome.map_err(|e| Status::unavailable(format!("graceful handoff failed: {e}")))?;
+    Ok(Some(format!(
+        "{}=>{}",
+        done.partition_id, done.target_owner
+    )))
+}
+
+async fn handoff_dynamic_partition(
+    ctx: &ServerContext,
+    part: &std::sync::Arc<crate::grpc::partitions::MountedPartition>,
+    live_peers: &[strata_node::ops::DiscoveredPeer],
+) -> Result<Option<String>, Status> {
+    let maybe_target = {
+        let guard = part.store.lock().await;
+        select_handoff_target(ctx, &guard.owner().head().replicas, live_peers)
+    };
+    let Some(target) = maybe_target else {
+        return Ok(None);
+    };
+    let (outcome, stepped_down) = {
+        let mut guard = part.store.lock().await;
+        let res = execute_graceful_handoff(
+            part.env.as_ref(),
+            guard.owner_mut(),
+            &target,
+            DEFAULT_HANDOFF_CATCHUP_BUDGET,
+        )
+        .await;
+        let stepped = guard.owner().is_stepped_down();
+        (res, stepped)
+    };
+    if stepped_down {
+        let _ = ctx.partitions.remove_partition(&part.partition_id).await;
+    }
+    let done = outcome.map_err(|e| {
+        Status::unavailable(format!(
+            "graceful handoff for {} failed: {e}",
+            part.partition_id
+        ))
+    })?;
+    Ok(Some(format!(
+        "{}=>{}",
+        done.partition_id, done.target_owner
+    )))
+}
+
+fn select_handoff_target(
+    ctx: &ServerContext,
+    replicas: &std::collections::BTreeSet<String>,
+    live_peers: &[strata_node::ops::DiscoveredPeer],
+) -> Option<String> {
+    replicas
+        .iter()
+        .find(|peer_id| {
+            peer_id.as_str() != ctx.node_id
+                && live_peers
+                    .iter()
+                    .any(|p| p.node_id == **peer_id && p.live && !p.capabilities.draining)
+        })
+        .cloned()
 }
 
 pub(super) async fn scrub_op(
@@ -156,91 +290,7 @@ pub(super) async fn restore_to_point_op(
     caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::RestoreToPointResponse, Status> {
-    if req.reason.trim().is_empty() {
-        return Err(Status::invalid_argument(
-            "RestoreToPoint requires a non-empty reason",
-        ));
-    }
-    let source_pid = if req.source_partition_id.is_empty() {
-        ctx.partition_id.clone()
-    } else {
-        validate_id("source_partition_id", &req.source_partition_id)?;
-        req.source_partition_id
-    };
-    if source_pid != ctx.partition_id {
-        return Err(Status::not_found(format!(
-            "source partition {source_pid:?} is not mounted on this node"
-        )));
-    }
-    let store_arc = {
-        let guard = ctx.store.read().await;
-        guard
-            .clone()
-            .ok_or_else(|| Status::failed_precondition("partition document store not mounted"))?
-    };
-    let (restored, skipped) = run_or_shutdown(shutdown_rx, async {
-        let mut store = store_arc.lock().await;
-        let mut restored_docs = 0_u64;
-        let mut skipped_docs = 0_u64;
-        let mut token = None;
-        loop {
-            let page = store
-                .scan_linearizable(
-                    ctx.env.as_ref(),
-                    &strata_node::doc::ScanRequest {
-                        limit: 256,
-                        page_token: token,
-                        ..strata_node::doc::ScanRequest::default()
-                    },
-                )
-                .await?;
-            for doc in page.documents {
-                if u64::try_from(doc.updated_at_micros).unwrap_or(0) <= req.target_timestamp_us {
-                    restored_docs = restored_docs.saturating_add(1);
-                } else {
-                    skipped_docs = skipped_docs.saturating_add(1);
-                }
-            }
-            if page.next_page_token.is_none() {
-                break;
-            }
-            token = page.next_page_token;
-        }
-        Ok::<_, strata_node::doc::DocError>((restored_docs, skipped_docs))
-    })
-    .await?
-    .map_err(|e| map_doc_error(&e))?;
-
-    let now_us = ctx.env.clock().wall().0;
-    let mut details = BTreeMap::new();
-    details.insert("target_partition".to_owned(), req.target_partition_id);
-    details.insert(
-        "target_timestamp_us".to_owned(),
-        req.target_timestamp_us.to_string(),
-    );
-    details.insert("restored_documents".to_owned(), restored.to_string());
-    let record = AuditRecord {
-        record_id: AuditRecord::deterministic_id(now_us, 11),
-        generation: 1,
-        timestamp_us: now_us,
-        actor: actor_from_caller(caller),
-        action: AuditAction::RestoreToPoint,
-        target: source_pid,
-        reason: req.reason,
-        outcome: "restored".to_owned(),
-        details,
-    };
-    let audit_path = run_or_shutdown(
-        shutdown_rx,
-        write_audit_record(ctx.env.primary_store(), &record),
-    )
-    .await?
-    .map_err(|e| map_ops_error(&e))?;
-    Ok(v1::RestoreToPointResponse {
-        restored_documents: restored,
-        skipped_after_target: skipped,
-        audit_record_path: audit_path.as_str().to_owned(),
-    })
+    execute_restore_to_point(ctx, req, actor_from_caller(caller), shutdown_rx).await
 }
 
 pub(super) async fn restore_cluster_op(
@@ -251,11 +301,20 @@ pub(super) async fn restore_cluster_op(
 ) -> Result<v1::RestoreClusterResponse, Status> {
     let generation = req.generation.unwrap_or(1);
     let now_us = ctx.env.clock().wall().0;
+    let secondary = match ctx.env.secondary_store() {
+        Some(sec) => sec,
+        None if req.dry_run => ctx.env.primary_store(),
+        None => {
+            return Err(Status::failed_precondition(
+                "RestoreCluster requires [substrate.secondary] object store to be configured",
+            ));
+        }
+    };
     let report = run_or_shutdown(
         shutdown_rx,
         restore_cluster_from_secondary(
             ctx.env.primary_store(),
-            ctx.env.primary_store(),
+            secondary,
             generation,
             now_us,
             req.dry_run,
@@ -265,12 +324,40 @@ pub(super) async fn restore_cluster_op(
     )
     .await?
     .map_err(|e| map_ops_error(&e))?;
+    if !req.dry_run && report.restored_heads > 0 {
+        step_down_stale_local_owner_after_restore(ctx).await;
+    }
     Ok(v1::RestoreClusterResponse {
         restored_heads: report.restored_heads as u64,
         restored_schemas: report.restored_schemas as u64,
         copied_objects: report.copied_objects as u64,
         audit_record_path: report.audit_path,
     })
+}
+
+async fn step_down_stale_local_owner_after_restore(ctx: &ServerContext) {
+    let Ok((fresh_head, _)) =
+        strata_node::coord::load_head(ctx.env.primary_store(), &ctx.partition_id).await
+    else {
+        return;
+    };
+    let _lifecycle = ctx.owner_lifecycle.lock().await;
+    if let Some(store_arc) = ctx.owner_store().await {
+        let stale = {
+            let mut guard = store_arc.lock().await;
+            let cur = guard.owner().head();
+            let changed = cur.epoch != fresh_head.epoch
+                || cur.revision != fresh_head.revision
+                || cur.owner != fresh_head.owner;
+            if changed {
+                guard.owner_mut().step_down();
+            }
+            changed
+        };
+        if stale {
+            ctx.clear_owner_store().await;
+        }
+    }
 }
 
 pub(super) async fn unsafe_recover_op(
@@ -304,6 +391,13 @@ pub(super) async fn unsafe_recover_op(
     )
     .await?
     .map_err(|e| map_ops_error(&e))?;
+
+    Box::pin(run_or_shutdown(
+        shutdown_rx,
+        reconcile_local_after_unsafe_recover(ctx, &report.partition_id, &report.new_owner),
+    ))
+    .await??;
+
     Ok(v1::UnsafeRecoverResponse {
         partition_id: report.partition_id,
         previous_epoch: report.previous_epoch,

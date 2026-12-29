@@ -52,7 +52,10 @@ impl Startup {
     }
 }
 
-async fn attach_bootstrap(ctx: &ServerContext, owner: PartitionOwner) -> Result<PartitionOwner> {
+pub(crate) async fn attach_bootstrap(
+    ctx: &ServerContext,
+    owner: PartitionOwner,
+) -> Result<PartitionOwner> {
     archive_runtime::validate_staged_scope(ctx, owner.head())?;
     if let Some(bootstrap) = &ctx.bootstrap_archive {
         let queue = bootstrap.queue(owner.head())?;

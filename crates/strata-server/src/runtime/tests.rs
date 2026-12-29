@@ -299,7 +299,11 @@ async fn permanent_staged_startup_failure_stops_liveness() {
         .await
         .unwrap();
     let renewer = LivenessRenewer::new("node-a", "zone-a", &ctx.advertise_addr, 1).unwrap();
-    let liveness = spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
+    let liveness = spawn_liveness_task(
+        Arc::clone(&ctx.env),
+        Arc::new(tokio::sync::Mutex::new(renewer)),
+        ctx.subscribe_shutdown(),
+    );
     let failed = spawn_partition_task(&ctx, Some(takeover), None, startup)
         .await
         .unwrap()

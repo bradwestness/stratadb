@@ -32,6 +32,10 @@ pub(super) async fn split_partition_op(
         .as_ref()
         .and_then(|s| (s.group_depth > 0).then_some(s.group_depth as usize));
 
+    let crash_after = ctx
+        .test_hooks()
+        .filter(|h| h.snapshot().held_splits.contains(&req.partition_id))
+        .map(|_| strata_node::split::SplitCrashPoint::AfterSealBeforeChildManifests);
     let split_req = SplitRequest {
         generation: DEFAULT_GENERATION,
         namespace: namespace.to_owned(),
@@ -41,7 +45,7 @@ pub(super) async fn split_partition_op(
         group_depth,
         explicit_split_key: req.split_key,
         right_child_owner: None,
-        crash_after: None,
+        crash_after,
     };
 
     let outcome = execute_split_on_target(

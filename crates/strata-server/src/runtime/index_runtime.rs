@@ -112,6 +112,12 @@ async fn run_index_maintenance_once_with_shutdown(
             if *shutdown_rx.borrow() {
                 break;
             }
+            if ctx
+                .test_hooks()
+                .is_some_and(|h| h.snapshot().held_indexes.contains(&idx.name))
+            {
+                continue;
+            }
             if let Err(err) = maintain_single_index(ctx, &schema, idx, shutdown_rx).await {
                 tracing::warn!(
                     namespace = %schema.namespace,

@@ -61,7 +61,9 @@ pub(super) async fn handle_scan(
     };
 
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let page = if req.consistency == v1::ReadConsistency::Eventual as i32
+    let page = if let Some(stateless) = ctx.stateless.read().await.clone() {
+        super::oblog::queries::oblog_scan(ctx, &stateless, &domain_req, req.consistency).await?
+    } else if req.consistency == v1::ReadConsistency::Eventual as i32
         && let Some(page) = try_replica_eventual_scan(ctx, &domain_req, &mut shutdown_rx).await?
     {
         page

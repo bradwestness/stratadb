@@ -56,9 +56,7 @@ fn rf2_node_config(
     initial_owner: &str,
     peers: BTreeMap<String, String>,
 ) -> ServerConfig {
-    let mut replicas = BTreeSet::new();
-    replicas.insert("node-1".to_owned());
-    replicas.insert("node-2".to_owned());
+    let replicas = BTreeSet::from(["node-1".to_owned(), "node-2".to_owned()]);
     ServerConfig {
         node: NodeConfig {
             node_id: node_id.to_owned(),
@@ -72,6 +70,7 @@ fn rf2_node_config(
                 adapter: FilesystemTag::Filesystem,
                 path: store_dir.to_path_buf(),
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: journal_dir.to_path_buf(),

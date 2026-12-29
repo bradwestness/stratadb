@@ -52,7 +52,8 @@ impl PartitionOwner {
         self.progress.subscribe()
     }
 
-    pub(crate) fn step_down(&mut self) {
+    /// Marks this partition owner stepped down so no further writes or heartbeats proceed.
+    pub fn step_down(&mut self) {
         self.stepped_down = true;
         self.progress
             .send_modify(|progress| progress.stepped_down = true);

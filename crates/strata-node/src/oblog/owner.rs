@@ -132,6 +132,12 @@ impl OblogOwner {
         self.docs.get(key)
     }
 
+    /// Returns all currently materialized committed documents in key order.
+    #[must_use]
+    pub const fn documents(&self) -> &BTreeMap<Bytes, WarmDocument> {
+        &self.docs
+    }
+
     /// Returns all committed frames known to this owner in ascending position order.
     #[must_use]
     pub fn committed_frames(&self) -> &[CommittedOblogFrame] {
@@ -289,6 +295,62 @@ impl OblogOwner {
         let positions = frames.iter().map(|f| f.position).collect();
         self.acknowledge_committed(frames);
         Ok(positions)
+    }
+
+    /// Commits an idempotent `ProfileSeal` control frame (`R1`) through the unified uploader.
+    pub async fn commit_profile_seal<E: Env>(
+        &mut self,
+        env: &E,
+        from: crate::TierProfile,
+        to: crate::TierProfile,
+    ) -> Result<LogPosition, OblogError> {
+        self.require_active()?;
+        for frame in self.committed.iter().rev() {
+            if frame.kind == StleKind::ProfileSeal
+                && let Ok(crate::repl::LogRecord::ProfileSeal { from: f, to: t }) =
+                    crate::repl::LogRecord::decode(&frame.payload)
+                && f == from
+                && t == to
+            {
+                return Ok(frame.position);
+            }
+        }
+        let payload = crate::repl::LogRecord::ProfileSeal { from, to }.encode()?;
+        let pos = self.next_position;
+        let hlc_us = env.clock().wall().0;
+        let header = StleHeader {
+            version: STLE_VERSION_V1,
+            kind: StleKind::ProfileSeal,
+            flags: 0,
+            partition_id: self.partition_frame_id,
+            epoch: self.head.epoch,
+            position: pos,
+            hlc_us,
+            prev_epoch: self.prev_epoch,
+        };
+        let raw_stle = encode_stle(&header, &payload)?;
+        let receipt = match self.upload.queue(self.head.epoch, raw_stle.clone()).await {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                self.stepped_down = true;
+                return Err(map_upload_error(err));
+            }
+        };
+        if let Err(err) = receipt.wait().await {
+            self.stepped_down = true;
+            return Err(map_upload_error(err));
+        }
+        self.next_position = LogPosition(pos.0.saturating_add(1));
+        self.prev_epoch = self.head.epoch;
+        self.record_committed_frame(CommittedOblogFrame {
+            epoch: self.head.epoch,
+            position: pos,
+            kind: StleKind::ProfileSeal,
+            hlc_us,
+            payload,
+            raw_stle,
+        });
+        Ok(pos)
     }
 
     /// Records confirmed contiguous-prefix frames into committed history and notifies followers.

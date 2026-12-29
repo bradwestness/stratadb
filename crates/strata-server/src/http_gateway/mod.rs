@@ -12,6 +12,8 @@ mod metrics;
 mod rpc;
 mod rpc_admin;
 mod rpc_feed;
+mod rpc_ops;
+mod sse;
 mod wire;
 
 use std::net::SocketAddr;
@@ -28,13 +30,17 @@ use tokio_rustls::TlsAcceptor;
 use crate::grpc::auth::mtls_subject_from_der;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+use self::sse::{serve_sse_events, serve_subscribe_sse};
 use self::wire::{
-    HTTP_READ_TIMEOUT, HttpRequest, read_http_request, serve_sse_events, write_cors_preflight,
-    write_http_response,
+    HTTP_READ_TIMEOUT, HttpRequest, read_http_request, write_cors_preflight, write_http_response,
 };
 
 /// Maximum number of concurrent HTTP/HTTPS connections admitted by the gateway.
 const MAX_HTTP_CONNECTIONS: usize = 512;
+
+/// Dedicated concurrency sub-quota for long-lived SSE streams so probes (`/healthz`, `/readyz`,
+/// `/metrics`) and unary RPCs always retain headroom even under heavy SSE load.
+const MAX_SSE_CONNECTIONS: usize = 128;
 
 /// Maximum time allowed for a client TLS handshake before closing the socket.
 const HTTP_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,6 +143,7 @@ async fn run_accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn_limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let sse_limit = Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS));
     let mut connections: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -169,9 +176,10 @@ async fn run_accept_loop(
         let conn_ctx = Arc::clone(&ctx);
         let conn_rx = shutdown_rx.clone();
         let conn_tls = tls.clone();
+        let conn_sse = Arc::clone(&sse_limit);
         connections.spawn(async move {
             let _permit = permit;
-            let _ = accept_and_serve(stream, conn_tls, conn_ctx, conn_rx).await;
+            let _ = accept_and_serve(stream, conn_tls, conn_ctx, conn_sse, conn_rx).await;
         });
     }
 
@@ -232,6 +240,7 @@ async fn accept_and_serve(
     stream: tokio::net::TcpStream,
     tls: Option<TlsAcceptor>,
     ctx: Arc<ServerContext>,
+    sse_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     if let Some(acceptor) = tls {
@@ -252,9 +261,9 @@ async fn accept_and_serve(
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| mtls_subject_from_der(cert.as_ref()));
-        handle_connection(tls_stream, mtls_subject, ctx, shutdown_rx).await
+        handle_connection(tls_stream, mtls_subject, ctx, sse_limit, shutdown_rx).await
     } else {
-        handle_connection(stream, None, ctx, shutdown_rx).await
+        handle_connection(stream, None, ctx, sse_limit, shutdown_rx).await
     }
 }
 
@@ -277,6 +286,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     mtls_subject: Option<String>,
     ctx: Arc<ServerContext>,
+    sse_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
@@ -307,7 +317,17 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return write_cors_preflight(&mut stream, &mut shutdown_rx).await;
     }
     if req.method == "GET" && req.path.starts_with("/v1/events") {
-        return handle_sse_request(&mut stream, &ctx, auth, &mut shutdown_rx).await;
+        let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
+            return write_sse_limit_exceeded(&mut stream, &mut shutdown_rx).await;
+        };
+        return handle_sse_request(&mut stream, &ctx, &req, auth, &mut shutdown_rx).await;
+    }
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    if req.method == "POST" && path_only == "/strata.v1.StrataFeed/Subscribe" && req.wants_sse() {
+        let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
+            return write_sse_limit_exceeded(&mut stream, &mut shutdown_rx).await;
+        };
+        return serve_subscribe_sse(&mut stream, &ctx, auth, &req.body, &mut shutdown_rx).await;
     }
 
     let resp = tokio::select! {
@@ -318,9 +338,26 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     write_http_response(&mut stream, &resp, &mut shutdown_rx).await
 }
 
+async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let resp = HttpResponse::json(
+        503,
+        "Service Unavailable",
+        &serde_json::json!({
+            "code": "RESOURCE_EXHAUSTED",
+            "reason": "SSE_CONNECTION_LIMIT",
+            "message": "maximum concurrent SSE stream limit reached",
+        }),
+    );
+    write_http_response(stream, &resp, shutdown_rx).await
+}
+
 async fn handle_sse_request<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
+    req: &HttpRequest,
     auth: HttpAuth<'_>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -337,7 +374,7 @@ async fn handle_sse_request<S: AsyncWrite + Unpin>(
         let resp = codec::status_to_http(&status);
         return write_http_response(stream, &resp, shutdown_rx).await;
     }
-    serve_sse_events(stream, ctx, shutdown_rx).await
+    serve_sse_events(stream, ctx, req, auth, shutdown_rx).await
 }
 
 async fn route_request(

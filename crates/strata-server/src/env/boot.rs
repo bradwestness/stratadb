@@ -23,7 +23,15 @@ pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
         sec.validate()?;
     }
     let primary = ConfiguredObjectStore::from_config(&cfg.substrate.primary)?;
-    let primary = wrap_primary_with_kms(primary, cfg.network.security.as_deref())?;
+    let primary = wrap_store_with_kms(primary, cfg.network.security.as_deref())?;
+    let secondary = cfg
+        .substrate
+        .secondary
+        .as_ref()
+        .map(ConfiguredObjectStore::from_config)
+        .transpose()?
+        .map(|s| wrap_store_with_kms(s, cfg.network.security.as_deref()))
+        .transpose()?;
     let log = cfg
         .substrate
         .log
@@ -54,12 +62,13 @@ pub fn boot_node(cfg: &ServerConfig) -> Result<StrataNode<ServerEnv>> {
         .filter(|l| l.adapter != LogAdapterKind::Memory && !l.path.as_os_str().is_empty())
         .map(|l| l.path.clone());
     let env = ServerEnv::new(primary, log, transport)
+        .with_secondary(secondary)
         .with_log_partition(cfg.network.partition_id.clone())
         .with_journal_dir(journal_dir);
     Ok(StrataNode::start(cfg.node.clone(), env)?)
 }
 
-fn wrap_primary_with_kms(
+fn wrap_store_with_kms(
     primary: ConfiguredObjectStore,
     security: Option<&SecurityConfig>,
 ) -> Result<ConfiguredObjectStore> {

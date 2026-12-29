@@ -32,17 +32,22 @@ use crate::security::PreparedSecurity;
 mod base_adoption;
 mod catalog_runtime;
 mod compaction_runtime;
-mod expiry_runtime;
+pub(crate) mod discovery_runtime;
+pub(crate) mod dr_runtime;
+pub(crate) mod expiry_runtime;
 mod fold_runtime;
 mod gc_runtime;
 mod index_runtime;
 mod journal_reclaim;
 mod liveness_runtime;
-mod oblog_runtime;
-mod owner_startup;
+pub(crate) mod oblog_runtime;
+pub(crate) mod owner_startup;
 mod partition_startup;
+pub(crate) mod repl_runtime;
 mod replica_reads;
 use catalog_runtime::spawn_keyspace_purger_task;
+use discovery_runtime::spawn_discovery_task;
+use dr_runtime::spawn_dr_mirror_task;
 use index_runtime::spawn_index_and_advice_task;
 #[cfg(test)]
 pub(crate) use liveness_runtime::spawn_liveness_task_with_interval;
@@ -52,6 +57,7 @@ pub(crate) use owner_startup::{owner_recovery_unavailable, try_install_activated
 use partition_startup::StartupPartition;
 pub use partition_startup::capture_archived_recovery_prefix;
 pub(crate) use partition_startup::{ReclaimedStartupTarget, retry_reclaimed_proof};
+use repl_runtime::spawn_repl_membership_task;
 
 /// Maximum time [`RunningNode::shutdown`] waits for in-flight HTTP/2 streams (including
 /// flow-control-stalled clients) to drain after `GOAWAY` before aborting the server task.
@@ -64,10 +70,7 @@ pub struct RunningNode {
     http_tls: Option<tokio_rustls::TlsAcceptor>,
     ctx: Arc<ServerContext>,
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
-    liveness_task: Option<JoinHandle<()>>,
-    jwks_task: Option<JoinHandle<()>>,
-    keyspace_purger_task: Option<JoinHandle<()>>,
-    index_advice_task: Option<JoinHandle<()>>,
+    bg_tasks: Vec<JoinHandle<()>>,
     http_gateway: Option<HttpGatewayHandle>,
     partition_task: Option<JoinHandle<Result<()>>>,
     bootstrap_archive_task: Option<JoinHandle<Result<()>>>,
@@ -148,13 +151,17 @@ impl RunningNode {
             .await
             .context("publish initial node liveness")?;
         let ctx = Arc::new(ctx);
+        let shared_renewer = Arc::new(tokio::sync::Mutex::new(renewer));
+        ctx.attach_liveness_renewer(Arc::clone(&shared_renewer))
+            .await;
+        let _ = discovery_runtime::refresh_peers_once(&ctx).await;
         let started = Box::pin(security.start_services(listener, &ctx, &cfg.network)).await?;
-        let liveness_task =
-            spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
-        let keyspace_purger_task =
-            spawn_keyspace_purger_task(Arc::clone(&ctx), ctx.subscribe_shutdown());
-        let index_advice_task =
-            spawn_index_and_advice_task(Arc::clone(&ctx), ctx.subscribe_shutdown());
+        let bg_tasks = spawn_background_tasks(
+            &ctx,
+            shared_renewer,
+            started.jwks_task,
+            cfg.network.group_depth,
+        );
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let running = Self {
@@ -163,10 +170,7 @@ impl RunningNode {
             http_tls: started.http_tls,
             ctx,
             server_task: Some(started.server_task),
-            liveness_task: Some(liveness_task),
-            jwks_task: started.jwks_task,
-            keyspace_purger_task: Some(keyspace_purger_task),
-            index_advice_task: Some(index_advice_task),
+            bg_tasks,
             http_gateway: started.http_gateway,
             partition_task: None,
             bootstrap_archive_task,
@@ -297,16 +301,7 @@ impl RunningNode {
         if let Some(gateway) = self.http_gateway.take() {
             gateway.shutdown().await;
         }
-        if let Some(task) = self.jwks_task.take() {
-            let _ = task.await;
-        }
-        if let Some(task) = self.keyspace_purger_task.take() {
-            let _ = task.await;
-        }
-        if let Some(task) = self.index_advice_task.take() {
-            let _ = task.await;
-        }
-        if let Some(task) = self.liveness_task.take() {
+        for task in self.bg_tasks.drain(..) {
             let _ = task.await;
         }
         let partition_result = if let Some(task) = self.partition_task.take() {
@@ -365,16 +360,7 @@ impl Drop for RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
-        if let Some(task) = self.jwks_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.keyspace_purger_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.index_advice_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.liveness_task.take() {
+        for task in self.bg_tasks.drain(..) {
             task.abort();
         }
         if let Some(task) = self.partition_task.take() {
@@ -387,6 +373,36 @@ impl Drop for RunningNode {
             task.abort();
         }
     }
+}
+
+fn spawn_background_tasks(
+    ctx: &Arc<ServerContext>,
+    shared_renewer: Arc<tokio::sync::Mutex<strata_node::coord::LivenessRenewer>>,
+    jwks_task: Option<JoinHandle<()>>,
+    group_depth: Option<usize>,
+) -> Vec<JoinHandle<()>> {
+    let mut bg_tasks = vec![
+        spawn_liveness_task(
+            Arc::clone(&ctx.env),
+            shared_renewer,
+            ctx.subscribe_shutdown(),
+        ),
+        spawn_keyspace_purger_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+        spawn_index_and_advice_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+        spawn_discovery_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+    ];
+    if let Some(jwks) = jwks_task {
+        bg_tasks.push(jwks);
+    }
+    if let Some(dr) = spawn_dr_mirror_task(Arc::clone(ctx), ctx.subscribe_shutdown()) {
+        bg_tasks.push(dr);
+    }
+    if let Some(repl) =
+        spawn_repl_membership_task(Arc::clone(ctx), group_depth, ctx.subscribe_shutdown())
+    {
+        bg_tasks.push(repl);
+    }
+    bg_tasks
 }
 
 fn validate_network_identifiers(network: &NetworkConfig) -> Result<()> {
@@ -434,6 +450,8 @@ fn build_server_context(
         replica,
     );
     ctx.require_degraded_archive = network.require_degraded_archive;
+    ctx.enable_auto_membership = network.enable_auto_membership;
+    ctx.configured_group_depth = network.group_depth;
     ctx.shared_only_a5 = network.shared_only_a5;
     ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;
     ctx.cloud_journal_reclaim = network.cloud_journal_reclaim;

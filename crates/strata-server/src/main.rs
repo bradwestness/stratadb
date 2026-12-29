@@ -138,7 +138,11 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
                 allow_volatile_log: false,
                 default_profile: TierProfile::from(args.profile),
             },
-            substrate: SubstrateSection { primary, log: None },
+            substrate: SubstrateSection {
+                primary,
+                secondary: None,
+                log: None,
+            },
             network: NetworkConfig::default(),
         }
     };

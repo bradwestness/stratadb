@@ -75,9 +75,26 @@ pub(super) async fn snapshot_op(
         ));
     }
 
-    let (tx, rx) = mpsc::channel(SNAPSHOT_CHANNEL_CAPACITY);
     let initial_resume = (!req.resume_after.is_empty()).then_some(req.resume_after);
     let batch_size = req.batch_size as usize;
+    let maybe_stateless = if dynamic_part.is_none() {
+        tracked.ctx.stateless.read().await.clone()
+    } else {
+        None
+    };
+    if let Some(stateless) = maybe_stateless {
+        return super::oblog::queries::oblog_snapshot(
+            tracked,
+            stateless,
+            ns,
+            ks,
+            initial_resume,
+            batch_size,
+            token_expires_at_s,
+        )
+        .await;
+    }
+    let (tx, rx) = mpsc::channel(SNAPSHOT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         stream_snapshot_pages(
             tracked,

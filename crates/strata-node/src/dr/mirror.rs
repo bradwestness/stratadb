@@ -72,7 +72,7 @@ pub fn versioned_head_mirror_path(
 }
 
 /// Builds the secondary-store immutable snapshot path for a keyspace schema version
-/// (`gen-{g}/catalog/{ns}/{ks}/schema/v-{schema_version:020}-{state_version:020}.json`).
+/// (`gen-{g}/keyspaces/{ns}/{ks}/schema/v-{schema_version:020}-{state_version:020}.json`).
 pub fn versioned_schema_mirror_path(
     generation: u64,
     namespace: &str,
@@ -86,7 +86,7 @@ pub fn versioned_schema_mirror_path(
     validate_segment_id(namespace)?;
     validate_segment_id(keyspace)?;
     ObjectPath::parse(format!(
-        "gen-{generation}/catalog/{namespace}/{keyspace}/schema/v-{schema_version:020}-{state_version:020}.json"
+        "gen-{generation}/keyspaces/{namespace}/{keyspace}/schema/v-{schema_version:020}-{state_version:020}.json"
     ))
     .map_err(|e| DrError::InvalidPath(e.to_string()))
 }
@@ -195,6 +195,12 @@ impl DualUploadMirror {
                 payload: json_payload,
             },
         )
+    }
+
+    /// Returns `true` if `mirror_path` is currently queued and awaiting upload.
+    #[must_use]
+    pub fn is_pending(&self, mirror_path: &str) -> bool {
+        self.queue.contains_key(mirror_path)
     }
 
     /// Returns current queue depth and cumulative mirror counters.

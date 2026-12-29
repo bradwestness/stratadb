@@ -50,7 +50,11 @@ pub(super) async fn handle_get_many(
         keys: encoded_keys,
         filter_cel: req.filter_cel,
     };
-    let (result, epoch) = execute_get_many_locked(ctx, &domain_req, req.consistency).await?;
+    let (result, epoch) = if let Some(stateless) = ctx.stateless.read().await.clone() {
+        super::oblog::queries::oblog_get_many(ctx, &stateless, &domain_req, req.consistency).await?
+    } else {
+        execute_get_many_locked(ctx, &domain_req, req.consistency).await?
+    };
     build_get_many_response(result, epoch)
 }
 

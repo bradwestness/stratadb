@@ -5,6 +5,7 @@ pub mod admin_service;
 mod advice_collector;
 pub mod auth;
 mod backpressure;
+mod context_ops;
 pub mod convert;
 pub mod data_service;
 mod feed_proto;
@@ -31,7 +32,7 @@ use std::time::Duration;
 use strata_node::backpressure::{
     BackpressureConfig, BackpressureConfigError, BackpressureDecision,
 };
-use strata_node::oblog::{CoalescedNodeEpochChecker, OblogOwner};
+use strata_node::coord::LivenessRenewer;
 use strata_node::repl::ReplicaState;
 use strata_node::{
     TierProfile,
@@ -39,6 +40,10 @@ use strata_node::{
 };
 use strata_substrate::{Clock, Env, MonoTime};
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, watch};
+
+pub use self::data_service::oblog::idempotency::{
+    OblogCachedOutcome, OblogIdemRecord, OblogIdempotencyCache, StatelessRuntime,
+};
 
 pub use self::status::{
     ERROR_DOMAIN, handoff_status, map_catalog_error, map_coord_error, map_doc_error,
@@ -65,13 +70,6 @@ pub const MAX_ADMIN_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP/2 streams permitted per client or peer connection.
 pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 256;
 
-/// Mounted stateless `object`/`memory-object` partition owner and coalesced read-index checker.
-#[derive(Clone)]
-pub struct StatelessRuntime {
-    pub owner: Arc<Mutex<OblogOwner>>,
-    pub epoch_checker: Arc<CoalescedNodeEpochChecker>,
-}
-
 /// Shared state mounted into all gRPC services on a live `strata-node`.
 pub struct ServerContext {
     pub node_id: String,
@@ -87,6 +85,13 @@ pub struct ServerContext {
     pub(crate) partitions: partitions::PartitionRegistry,
     pub(crate) advice_collector: advice_collector::AdviceCollector,
     pub(crate) index_schemas: index_cache::KeyspaceSchemaCache,
+    pub(crate) liveness_renewer: RwLock<Option<Arc<Mutex<LivenessRenewer>>>>,
+    pub(crate) test_hooks: StdMutex<Option<test_control::TestHooksState>>,
+    pub(crate) dr_mirror: Mutex<crate::runtime::dr_runtime::DrMirrorState>,
+    pub(crate) peer_discovery: Mutex<crate::runtime::discovery_runtime::PeerDiscoveryState>,
+    pub(crate) owner_lifecycle: Mutex<()>,
+    pub(crate) enable_auto_membership: bool,
+    pub(crate) configured_group_depth: Option<usize>,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     pub(crate) auth_enabled: AtomicBool,
     read_rounds: data_service::ReadRounds,
@@ -145,6 +150,15 @@ impl ServerContext {
             partitions: partitions::PartitionRegistry::default(),
             advice_collector: advice_collector::AdviceCollector::default(),
             index_schemas: index_cache::KeyspaceSchemaCache::default(),
+            liveness_renewer: RwLock::new(None),
+            test_hooks: StdMutex::new(None),
+            dr_mirror: Mutex::new(crate::runtime::dr_runtime::DrMirrorState::default()),
+            peer_discovery: Mutex::new(
+                crate::runtime::discovery_runtime::PeerDiscoveryState::default(),
+            ),
+            owner_lifecycle: Mutex::new(()),
+            enable_auto_membership: false,
+            configured_group_depth: None,
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             auth_enabled: AtomicBool::new(false),
             read_rounds: data_service::ReadRounds::default(),

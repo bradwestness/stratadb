@@ -101,6 +101,20 @@ impl PartitionRegistry {
         out
     }
 
+    /// Returns all currently active mounted partitions across all dynamic keyspaces.
+    pub async fn list_all_active(&self) -> Vec<Arc<MountedPartition>> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for ids in guard.by_keyspace.values() {
+            for id in ids {
+                if let Some(part) = guard.by_id.get(id) {
+                    out.push(Arc::clone(part));
+                }
+            }
+        }
+        out
+    }
+
     /// Returns `true` if this registry hosts at least one active partition for `(ns, ks)`.
     pub async fn has_keyspace(&self, namespace: &str, keyspace: &str) -> bool {
         self.inner
@@ -337,18 +351,21 @@ impl PartitionRegistry {
             return Ok(None);
         };
         validate_existing_owner(&existing, namespace, keyspace)?;
+        let is_live_active = {
+            let guard = existing.store.lock().await;
+            guard.owner().head().state == PartitionState::Active && !guard.owner().is_stepped_down()
+        };
+        if !is_live_active {
+            return Ok(None);
+        }
         if ensure_active_entry {
-            let is_active =
-                existing.store.lock().await.owner().head().state == PartitionState::Active;
-            if is_active {
-                let mut guard = self.inner.write().await;
-                let entry = guard
-                    .by_keyspace
-                    .entry((namespace.to_owned(), keyspace.to_owned()))
-                    .or_default();
-                if !entry.iter().any(|id| id == pid) {
-                    entry.push(pid.to_owned());
-                }
+            let mut guard = self.inner.write().await;
+            let entry = guard
+                .by_keyspace
+                .entry((namespace.to_owned(), keyspace.to_owned()))
+                .or_default();
+            if !entry.iter().any(|id| id == pid) {
+                entry.push(pid.to_owned());
             }
         }
         Ok(Some(existing))

@@ -357,6 +357,7 @@ pub(crate) async fn start_mtls_two_node_cluster() -> (TempDir, RunningNode, Runn
                 adapter: FilesystemTag::Filesystem,
                 path: obj_dir.clone(),
             }),
+            secondary: None,
             log: Some(LogDeviceConfig {
                 adapter: LogAdapterKind::LocalFile,
                 path: jdir.to_path_buf(),

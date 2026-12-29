@@ -342,7 +342,7 @@ fn validate_idempotency_key(key: Option<&str>) -> Result<(), DocError> {
     Ok(())
 }
 
-pub(crate) fn validate_put_request(req: &PutRequest) -> Result<(), DocError> {
+pub fn validate_put_request(req: &PutRequest) -> Result<(), DocError> {
     validate_encoded_key(&req.key)?;
     if req.json.len() > MAX_DOCUMENT_BYTES {
         return Err(DocError::InvalidDocument(format!(
@@ -365,7 +365,7 @@ pub(crate) fn validate_put_request(req: &PutRequest) -> Result<(), DocError> {
     validate_idempotency_key(req.idempotency_key.as_deref())
 }
 
-pub(crate) fn validate_patch_request(req: &PatchRequest) -> Result<(), DocError> {
+pub fn validate_patch_request(req: &PatchRequest) -> Result<(), DocError> {
     validate_encoded_key(&req.key)?;
     if req.ops.is_empty() || req.ops.len() > MAX_PATCH_OPS {
         return Err(DocError::InvalidRequest(format!(
@@ -447,12 +447,12 @@ fn validate_patch_op(op: &PatchOp) -> Result<(), PatchError> {
     }
 }
 
-pub(crate) fn validate_delete_request(req: &DeleteRequest) -> Result<(), DocError> {
+pub fn validate_delete_request(req: &DeleteRequest) -> Result<(), DocError> {
     validate_encoded_key(&req.key)?;
     validate_idempotency_key(req.idempotency_key.as_deref())
 }
 
-pub(crate) fn validate_batch_request(
+pub fn validate_batch_request(
     req: &BatchRequest,
     group_depth: Option<usize>,
 ) -> Result<(), DocError> {

@@ -140,6 +140,11 @@ impl PartitionDocumentStore {
         self.config.default_ttl_s = default_ttl_s;
         self.config.max_group_bytes = max_group_bytes;
     }
+
+    /// Installs or clears the live automatic replication shrink/reconfig policy (`A4`).
+    pub fn set_reconfig_policy(&mut self, policy: Option<crate::repl::ReconfigPolicy>) {
+        self.config.reconfig_policy = policy;
+    }
 }
 
 impl ReplicaDocumentView {

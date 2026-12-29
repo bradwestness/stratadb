@@ -22,7 +22,7 @@ use super::feed_proto::{
 use super::partitions::MountedPartition;
 use super::{
     ServerContext, TrackedRpcContext, map_catalog_error, map_feed_error, not_owner_status,
-    unauthenticated_status, wait_for_shutdown,
+    position_expired_status, unauthenticated_status, wait_for_shutdown,
 };
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -59,6 +59,28 @@ pub(super) async fn run_subscribe_loop(
     tx: mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+    if cfg.partition_id == tracked.ctx.partition_id
+        && cfg.namespace == tracked.ctx.namespace
+        && cfg.keyspace == tracked.ctx.keyspace
+        && let Some(stateless) = tracked.ctx.stateless.read().await.clone()
+    {
+        super::data_service::oblog::feed::run_oblog_subscribe_loop(
+            &tracked.ctx,
+            &stateless,
+            super::data_service::oblog::feed::OblogSubscribeConfig {
+                namespace: &cfg.namespace,
+                keyspace: &cfg.keyspace,
+                partition_id: &cfg.partition_id,
+                start: cfg.start,
+                feed_images: cfg.feed_images,
+                token_expires_at_s: cfg.token_expires_at_s,
+            },
+            &mut shutdown_rx,
+            &tx,
+        )
+        .await;
+        return;
+    }
     let Some(mut st) = init_subscribe_state(&tracked.ctx, &cfg, &mut shutdown_rx, &tx).await else {
         return;
     };
@@ -191,9 +213,15 @@ async fn init_subscribe_state(
         }
     }
 
+    let last_pos = resolve_start_position(local_replica.as_deref(), cfg.start).await;
+    if let Err(status) = check_expire_before_hook(ctx, &cfg.partition_id, last_pos) {
+        let _ = tx.try_send(Err(status));
+        return None;
+    }
+
     let now_ns = ctx.env.clock().now().0;
     Some(SubscribeLoopState {
-        last_pos: resolve_start_position(local_replica.as_deref(), cfg.start).await,
+        last_pos,
         last_epoch: head.as_ref().map_or(Epoch(0), |h| h.epoch),
         last_emit_ns: now_ns,
         last_check_ns: now_ns,
@@ -203,6 +231,23 @@ async fn init_subscribe_state(
         local_replica,
         head,
     })
+}
+
+fn check_expire_before_hook(
+    ctx: &ServerContext,
+    partition_id: &str,
+    pos: LogPosition,
+) -> Result<(), Status> {
+    if let Some(hooks) = ctx.test_hooks()
+        && let Some(&min_pos) = hooks.snapshot().expire_before.get(partition_id)
+        && pos.0 < min_pos
+    {
+        return Err(position_expired_status(
+            min_pos,
+            format!("position {} expired before watermark {min_pos}", pos.0),
+        ));
+    }
+    Ok(())
 }
 
 async fn check_stream_liveness(
