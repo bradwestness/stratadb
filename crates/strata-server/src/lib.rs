@@ -6,6 +6,7 @@ mod archive_runtime;
 pub mod config;
 pub mod env;
 pub mod grpc;
+pub mod healthcheck;
 pub mod http_gateway;
 mod protected_takeover;
 pub mod runtime;

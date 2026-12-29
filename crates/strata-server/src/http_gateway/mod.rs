@@ -386,7 +386,9 @@ async fn route_request(
     match (req.method.as_str(), path_only) {
         ("GET", "/" | "/index.html") => HttpResponse::html(inspector::INSPECTOR_HTML),
         ("GET", "/healthz") => rpc::handle_healthz(ctx),
+        ("HEAD", "/healthz") => head_only(rpc::handle_healthz(ctx)),
         ("GET", "/readyz") => metrics::handle_readyz(ctx),
+        ("HEAD", "/readyz") => head_only(metrics::handle_readyz(ctx)),
         ("GET", "/metrics") => metrics::handle_metrics(ctx),
         ("POST", path) => rpc::dispatch_connect_json(ctx, path, auth, &req.body).await,
         _ => HttpResponse::json(
@@ -399,4 +401,9 @@ async fn route_request(
             }),
         ),
     }
+}
+
+fn head_only(mut resp: HttpResponse) -> HttpResponse {
+    resp.body.clear();
+    resp
 }

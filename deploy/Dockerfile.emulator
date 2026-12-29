@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+
+# Lightweight in-memory StrataDB emulator for local development, Testcontainers,
+# and .NET Aspire tests. Exposes:
+#   - 8080/tcp: Connect / HTTP-JSON gateway, SSE feed, Web Inspector UI, /readyz, /healthz, /metrics
+#   - 7000/tcp: gRPC (strata.v1.StrataData, strata.v1.StrataFeed, strata.v1.StrataAdmin)
+
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock README.md ./
+COPY crates ./crates
+COPY proto ./proto
+COPY scripts/code-quality ./scripts/code-quality
+RUN cargo build --release --locked --bin strata-node \
+    && mkdir -p /data \
+    && chown 65532:65532 /data
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+LABEL org.opencontainers.image.title="StrataDB Emulator" \
+      org.opencontainers.image.description="Lightweight in-memory StrataDB emulator for local development, Testcontainers, and .NET Aspire" \
+      org.opencontainers.image.source="https://github.com/bradwestness/stratadb" \
+      org.opencontainers.image.url="https://stratadb.westness.cc" \
+      org.opencontainers.image.licenses="MIT"
+
+COPY --from=builder /src/target/release/strata-node /usr/local/bin/strata-node
+COPY --from=builder --chown=65532:65532 /data /data
+
+ENV STRATA_IN_MEMORY=true \
+    STRATA_DATA_DIR=/data \
+    STRATA_NODE_ID=emulator-1 \
+    STRATA_ZONE=local \
+    STRATA_LISTEN_ADDR=0.0.0.0:7000 \
+    STRATA_HTTP_ADDR=0.0.0.0:8080 \
+    RUST_LOG=info
+
+EXPOSE 7000 8080
+USER nonroot:nonroot
+
+HEALTHCHECK --interval=2s --timeout=2s --start-period=1s --retries=15 \
+    CMD ["/usr/local/bin/strata-node", "healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/strata-node"]
+CMD ["dev"]

@@ -49,3 +49,12 @@ await foreach (var item in products.ScanAllAsync("electronics:*", new ScanOption
     Console.WriteLine(item.Value.Title);
 }
 ```
+
+## .NET Aspire & Testcontainers
+
+For local development and integration testing against the lightweight in-memory emulator container (`ghcr.io/bradwestness/stratadb-emulator`), use the companion Aspire packages:
+
+- **`StrataDb.Aspire.Hosting`** — `builder.AddStrataDb("strata")` + `.AddKeyspace("products")` (with `/readyz` health checks, Web Inspector link, and optional `.WithDataVolume()`).
+- **`StrataDb.Aspire`** — `builder.AddStrataDbClient("products")` (DI registration, keyed clients, and `IHealthCheck`).
+
+Or spin up the emulator directly in Testcontainers on port `8080` (HTTP/Connect + `/readyz`) and `7000` (gRPC).

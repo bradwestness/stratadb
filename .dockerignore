@@ -1,0 +1,13 @@
+# Keep container build context lean and fast
+.git/
+target/
+sdks/
+docs/
+site/
+spec/
+specs/
+assets/
+conformance/
+*.md
+!README.md
+.strata-local/

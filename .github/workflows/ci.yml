@@ -22,6 +22,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       emulators: ${{ steps.filter.outputs.emulators }}
+      emulator_image: ${{ steps.filter.outputs.emulator_image }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,6 +41,7 @@ jobs:
           fail_safe_all() {
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "emulators=true" >> "$GITHUB_OUTPUT"
+            echo "emulator_image=true" >> "$GITHUB_OUTPUT"
             exit 0
           }
 
@@ -60,6 +62,7 @@ jobs:
 
           RUST="false"
           EMULATORS="false"
+          EMULATOR_IMAGE="false"
           shopt -s nocasematch
           while IFS= read -r -d '' file; do
             case "$file" in
@@ -72,11 +75,17 @@ jobs:
                 EMULATORS="true"
                 ;;
             esac
+            case "$file" in
+              .dockerignore|deploy/Dockerfile.emulator|crates/strata-server/src/main.rs|crates/strata-server/src/healthcheck.rs|crates/strata-server/src/http_gateway/*)
+                EMULATOR_IMAGE="true"
+                ;;
+            esac
           done < "$changed"
 
-          echo "Detected: rust=${RUST} emulators=${EMULATORS}"
+          echo "Detected: rust=${RUST} emulators=${EMULATORS} emulator_image=${EMULATOR_IMAGE}"
           echo "rust=${RUST}" >> "$GITHUB_OUTPUT"
           echo "emulators=${EMULATORS}" >> "$GITHUB_OUTPUT"
+          echo "emulator_image=${EMULATOR_IMAGE}" >> "$GITHUB_OUTPUT"
 
   rust:
     runs-on: ubuntu-latest
@@ -130,3 +139,47 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Certify S3-compatible (VersityGW), Azure (Azurite), and GCS adapters (64 MiB OS1-OS11)
         run: ./scripts/certify-emulators.sh
+
+  emulator-image:
+    name: Build & smoke-test emulator container
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.emulator_image == 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Build stratadb-emulator image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.emulator
+          load: true
+          tags: stratadb-emulator:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test emulator endpoints, Put/Get, healthcheck & SIGTERM
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d -p 18080:8080 -p 17000:7000 stratadb-emulator:ci)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18080/readyz | grep -q '"ready":true'
+          curl -fsSI http://127.0.0.1:18080/readyz >/dev/null
+          docker exec "$cid" /usr/local/bin/strata-node healthcheck
+          curl -fsS -X POST http://127.0.0.1:18080/strata.v1.StrataData/Put \
+            -H 'Content-Type: application/json' \
+            -d '{"keyspace":{"namespace":"default","keyspace":"default"},"key":["smoke","1"],"json":{"ok":true}}' \
+            | grep -q '"version"'
+          curl -fsS -X POST http://127.0.0.1:18080/strata.v1.StrataData/Get \
+            -H 'Content-Type: application/json' \
+            -d '{"keyspace":{"namespace":"default","keyspace":"default"},"key":["smoke","1"]}' \
+            | grep -q '"ok":true'
+          docker stop -t 5 "$cid" >/dev/null
+          exit_code="$(docker inspect "$cid" --format '{{.State.ExitCode}}')"
+          echo "Emulator exit code after SIGTERM: ${exit_code}"
+          test "$exit_code" -eq 0

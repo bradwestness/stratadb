@@ -1,0 +1,9 @@
+namespace Aspire.Hosting;
+
+/// <summary>Default OCI image coordinates for the StrataDB emulator container.</summary>
+public static class StrataDbContainerImageDefaults
+{
+    public const string Registry = "ghcr.io";
+    public const string Image = "bradwestness/stratadb-emulator";
+    public const string Tag = "0.2.0";
+}

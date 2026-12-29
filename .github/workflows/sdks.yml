@@ -71,10 +71,11 @@ jobs:
           go vet ./...
           go test -v ./...
 
-      - name: Test C# (.NET) SDK
+      - name: Test C# (.NET) SDK & Aspire Integrations
         run: |
           dotnet build sdks/dotnet/src/StrataDb.ConformanceRunner/StrataDb.ConformanceRunner.csproj
           dotnet run --project sdks/dotnet/tests/StrataDb.Client.Tests/StrataDb.Client.Tests.csproj
+          dotnet run --project sdks/dotnet/tests/StrataDb.Aspire.Tests/StrataDb.Aspire.Tests.csproj
 
       - name: Test Java / Kotlin (JVM) SDK
         run: |
