@@ -33,16 +33,36 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Z3 solver
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq z3
+
+      - name: Install Terrane
+        env:
+          TERRANE_VERSION: "1.0.0"
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/bradwestness/terrane/main/install.sh | sh
+          echo "$HOME/.terrane/bin" >> "$GITHUB_PATH"
+          "$HOME/.terrane/bin/terrane" --version
+
       - name: Build Rust API Docs
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace --lib
 
+      - name: Verify & Build Slipform Site
+        run: |
+          terrane verify site/client --no-cache
+          terrane verify site --no-cache
+          mkdir -p site/dist/wasm .terrane
+          terrane build site/client -o site/dist/wasm/site.wasm
+          terrane build site --native -o .terrane/stratadb-site
+          ./.terrane/stratadb-site --src site --out site/dist
+
       - name: Assemble Site & API Docs
         run: |
           mkdir -p ./site-dist/assets ./site-dist/api
           cp -r ./target/doc/* ./site-dist/api/
-          cp -r ./site/* ./site-dist/
+          cp -r ./site/dist/* ./site-dist/
           if [ -d ./assets ]; then
             cp -r ./assets/* ./site-dist/assets/
           fi

@@ -1,0 +1,45 @@
+<section id="tiers" class="section" data-track-section="tiers">
+  <div class="container">
+    <div class="section-eyebrow">03 / Storage Tiers</div>
+    <h2>Composable Tier Profiles</h2>
+    <p class="section-lead">
+      Choose the latency, durability, and infrastructure footprint per keyspace&mdash;from completely stateless
+      containers over object storage to sub-3 ms two-zone NVMe replication.
+    </p>
+
+    <div class="grid">
+      <article class="card tier-card tier-object">
+        <div class="tier-head"><span class="tier-badge">object</span><span class="tier-meta">Stateless</span></div>
+        <h3>Stateless Object-Only</h3>
+        <p>Compute nodes hold no local disks at all. Every commit writes straight to your PaaS object store with conditional CAS fencing.</p>
+        <ul class="card-list">
+          <li>Zero local volumes or stateful node management</li>
+          <li>Tens-of-ms commit latency, RPO 0 durability</li>
+          <li>Ideal for serverless, bursty, or archive-heavy keyspaces</li>
+        </ul>
+      </article>
+
+      <article class="card tier-card tier-memory">
+        <div class="tier-head"><span class="tier-badge tier-badge-ochre">memory-object</span><span class="tier-meta">Cached Read Path</span></div>
+        <h3>Stateless + Warm Memory Cache</h3>
+        <p>Adds in-memory read caches, warm followers, and low-latency change-feed tailing while keeping compute nodes completely stateless.</p>
+        <ul class="card-list">
+          <li>Sub-millisecond cached point &amp; prefix reads</li>
+          <li>Fast cold starts and effortless autoscaling</li>
+          <li>Great fit for read-heavy catalogs, carts, and configs</li>
+        </ul>
+      </article>
+
+      <article class="card tier-card tier-full">
+        <div class="tier-head"><span class="tier-badge tier-badge-accent">full</span><span class="tier-meta">RF 2 &middot; 1&ndash;3 ms</span></div>
+        <h3>Two-Zone Replicated Log</h3>
+        <p>Replicates a fenced append-only log across two availability zones on NVMe or block volumes, batching segments to object storage in the background.</p>
+        <ul class="card-list">
+          <li>~1&ndash;3 ms commit latency with automatic group commit</li>
+          <li>Single-CAS shrink to RF 1 + upload-before-ack on zone loss</li>
+          <li>RPO 0 across both normal operation and degraded failover</li>
+        </ul>
+      </article>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,66 @@
+<section id="overview" class="hero" data-track-section="overview">
+  <div class="hero-backdrop" aria-hidden="true">
+    <svg class="topo-contours" viewBox="0 0 1440 460" preserveAspectRatio="xMidYMin slice">
+      <g stroke-width="1">
+        <path d="M-40 165 C220 110 430 220 720 155 C1010 90 1210 190 1480 130" />
+        <path d="M-40 210 C250 155 460 255 750 190 C1030 128 1225 225 1480 168" />
+        <path d="M-40 258 C275 202 485 292 780 230 C1050 172 1245 258 1480 208" />
+        <path d="M180 62 C360 28 530 98 730 56 C940 12 1120 82 1320 42" opacity="0.7" />
+        <path d="M90 108 C300 62 490 145 730 102 C970 58 1170 128 1410 82" opacity="0.85" />
+      </g>
+    </svg>
+
+    <svg class="ridge-layer ridge-far" data-parallax="0.10" viewBox="0 0 1440 260" preserveAspectRatio="none">
+      <path d="M0 260 L0 168 L175 104 L320 148 L510 66 L675 138 L855 48 L1035 132 L1235 82 L1440 142 L1440 260 Z" fill="var(--ridge-far)" />
+      <path d="M510 66 L466 102 L498 96 L518 110 L550 93 Z" fill="var(--ridge-snow)" />
+      <path d="M855 48 L804 94 L839 86 L863 103 L896 82 L918 90 Z" fill="var(--ridge-snow)" />
+    </svg>
+
+    <svg class="ridge-layer ridge-mid" data-parallax="0.18" viewBox="0 0 1440 200" preserveAspectRatio="none">
+      <path d="M0 200 L0 120 L210 78 L395 116 L605 64 L815 118 L1045 70 L1265 108 L1440 74 L1440 200 Z" fill="var(--ridge-mid)" />
+      <path d="M0 120 L210 78 L395 116 L605 64 L815 118 L1045 70 L1265 108 L1440 74" fill="none" stroke="var(--ridge-mid-edge)" stroke-width="1.5" />
+    </svg>
+
+    <svg class="ridge-layer ridge-near" data-parallax="0.24" viewBox="0 0 1440 140" preserveAspectRatio="none">
+      <path d="M0 140 L0 58 L260 34 L540 62 L840 28 L1150 56 L1440 36 L1440 140 Z" fill="var(--ridge-near)" />
+      <path d="M0 58 L260 34 L540 62 L840 28 L1150 56 L1440 36" fill="none" stroke="var(--ridge-near-edge)" stroke-width="1.5" />
+    </svg>
+  </div>
+
+  <div class="container hero-inner">
+    <div class="eyebrow-pill">
+      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/></svg>
+      <span>Rust 2024 &middot; Object-Store Document Engine</span>
+    </div>
+
+    <div class="hero-logo-wrap">
+      <img class="hero-logo" src="assets/logo.png" alt="StrataDB" width="76" height="76" />
+    </div>
+
+    <h1>Hierarchical-key document database on any object store</h1>
+    <p class="subtitle">
+      Horizontal writes, millisecond commits, <strong>RPO 0</strong> failover, and a Cosmos-style pull change feed
+      without Raft or a cluster controller. Single-writer partitions replicate a fenced log across availability zones,
+      while <strong>any PaaS object store</strong> serves as configuration master, cold tier, and durable archive.
+    </p>
+
+    <div class="install-bar">
+      <span class="install-prompt" aria-hidden="true">$</span>
+      <code id="hero-install-cmd">cargo run -p strata-server -- dev</code>
+      <button class="copy-btn" type="button" data-copy-target="hero-install-cmd" aria-label="Copy quickstart command">
+        <svg class="icon-copy" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+        <svg class="icon-check" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+        <span class="copy-label">Copy</span>
+      </button>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn btn-primary" href="api/">
+        <span>Browse Rust API Docs</span>
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+      </a>
+      <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb/wiki/deployment">Deployment Guide</a>
+      <a class="btn btn-secondary" href="https://github.com/bradwestness/stratadb">View on GitHub</a>
+    </div>
+  </div>
+</section>

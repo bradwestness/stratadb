@@ -1,0 +1,54 @@
+<section id="compare" class="section" data-track-section="compare">
+  <div class="container">
+    <div class="section-eyebrow">05 / Comparison</div>
+    <h2>How StrataDB Differs</h2>
+    <p class="section-lead">
+      Designed for workloads that want horizontal range-partitioned document storage, deep hierarchical keys,
+      and an unlimited pull change feed without vendor lock-in or Raft operational overhead.
+    </p>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Dimension</th>
+            <th scope="col">PostgreSQL</th>
+            <th scope="col">Cosmos DB / DynamoDB</th>
+            <th scope="col">CockroachDB / YugabyteDB</th>
+            <th scope="col" class="col-strata">StrataDB</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Horizontal write scale</th><td>Single primary writer</td><td>Yes</td><td>Yes</td>
+            <td class="col-strata">Yes (range-partitioned single-writer partitions)</td>
+          </tr>
+          <tr>
+            <th scope="row">Key model</th><td>Flat relational tables &amp; B-trees</td><td>Hashed partition key (+ 1 sort key / 3-level hash)</td><td>Relational SQL / range-sharded KV</td>
+            <td class="col-strata">Arbitrary-depth ordered tuple keys with skip-scan</td>
+          </tr>
+          <tr>
+            <th scope="row">Change feed</th><td>Replication slots (server state per consumer)</td><td>Pull cursors (Cosmos) / 24 h shard streams (DynamoDB)</td><td>Push to Kafka / sink per stream</td>
+            <td class="col-strata">Pull-model cursors directly over the commit log; zero per-consumer server state</td>
+          </tr>
+          <tr>
+            <th scope="row">Deletes in feed</th><td>Only full row with <code>REPLICA IDENTITY FULL</code></td><td>Optional / limited window</td><td>With <code>diff</code> option</td>
+            <td class="col-strata">Always includes previous document + tombstone</td>
+          </tr>
+          <tr>
+            <th scope="row">Partial updates</th><td>SQL <code>UPDATE</code></td><td>JSON Patch / UpdateExpression</td><td>SQL <code>UPDATE</code></td>
+            <td class="col-strata">Atomic JSON Patch with CEL preconditions in log order</td>
+          </tr>
+          <tr>
+            <th scope="row">Replication &amp; ops</th><td>Streaming / Patroni</td><td>Managed cloud-only</td><td>Raft consensus (3+ nodes)</td>
+            <td class="col-strata">Object-store-coordinated RF-2 log (no Raft/controller), or stateless <code>object</code> profile</td>
+          </tr>
+          <tr>
+            <th scope="row">Cloud portability</th><td>Self-host anywhere</td><td>Locked to Azure / AWS</td><td>Multi-cloud</td>
+            <td class="col-strata">Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>

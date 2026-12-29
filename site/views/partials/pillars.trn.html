@@ -1,0 +1,84 @@
+<section id="pillars" class="section" data-track-section="pillars">
+  <div class="container">
+    <div class="section-eyebrow">01 / Architecture</div>
+    <h2>Core Pillars</h2>
+    <p class="section-lead">
+      Every layer of StrataDB is engineered for predictable cloud operations: ordered hierarchical keys at the
+      surface, a unified commit log and change feed below, and deterministic simulation anchoring the entire stack.
+    </p>
+
+    <div class="grid">
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></span>
+          <span>Hierarchical Tuple Keys</span>
+        </h3>
+        <p>
+          Typed ordered tuples like <code>Department:Category:Brand:Model:Sku</code> range-partition naturally.
+          Prefix queries scan one contiguous range, hot prefixes split deeper automatically, and wildcard queries
+          use <strong>skip-scan</strong> instead of full table scans.
+        </p>
+      </article>
+
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+          <span>Pluggable PaaS Object Storage</span>
+        </h3>
+        <p>
+          Engine crates depend only on four minimal traits (<code>ObjectStore</code>, <code>LogDevice</code>,
+          <code>Transport</code>, <code>Clock</code>) certified by an executable conformance suite (<code>OS1</code>&ndash;<code>OS11</code>).
+          Run on AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, or local disk.
+        </p>
+      </article>
+
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg></span>
+          <span>Commit Log = Change Feed</span>
+        </h3>
+        <p>
+          Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead.
+          Partition splits remain transparent via log lineage, and every delete emits a tombstone with the
+          previous document.
+        </p>
+      </article>
+
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span>RPO 0 Failover, No Raft</span>
+        </h3>
+        <p>
+          Single-writer partitions replicate a fenced log across two zones. If a replica or zone fails, the surviving
+          owner shrinks to RF 1 with one conditional object-store CAS write and switches to upload-before-ack so
+          no acknowledged write is ever lost.
+        </p>
+      </article>
+
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg></span>
+          <span>Atomic JSON Patch &amp; TTL</span>
+        </h3>
+        <p>
+          Partial updates (<code>set</code>, <code>add</code>, <code>remove</code>, <code>increment</code>) with
+          optional CEL preconditions apply in log order without read-modify-write loops. Per-keyspace and per-write
+          TTLs hide expired docs immediately and sweep them into the change feed.
+        </p>
+      </article>
+
+      <article class="card">
+        <h3>
+          <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>
+          <span>Deterministic Simulation</span>
+        </h3>
+        <p>
+          Every engine crate is generic over <code>Env</code> with zero ambient clocks, OS randomness, or direct I/O.
+          <code>strata-sim</code> drives thousands of seeded crash, partition, torn-write, and outage schedules with
+          exact bit-for-bit replay.
+        </p>
+      </article>
+    </div>
+  </div>
+</section>

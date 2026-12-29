@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  @theme('theme', '#f8fafc', '#0b111b')
+  <title>@yield('title', 'StrataDB — Cloud-Agnostic Hierarchical-Key Document Database in Rust')</title>
+  @yield('head_meta')
+  <link rel="icon" href="@yield('prefix', '')assets/icon.png" type="image/png" />
+  @yield('head_icons')
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="@yield('prefix', '')tokens.css" />
+  <link rel="stylesheet" href="@yield('prefix', '')styles.css" />
+  <link rel="stylesheet" href="@yield('prefix', '')components.css" />
+  @yield('head_extra')
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="@yield('brand_href', '#overview')">
+        <img class="brand-mark" src="@yield('prefix', '')assets/icon.png" alt="StrataDB" width="28" height="28" />
+        <span>StrataDB</span>
+      </a>
+
+      <nav class="nav" aria-label="Primary">
+        @yield('nav_links')
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle light / dark theme">
+          <svg class="icon-sun" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="icon-moon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  @yield('before_main')
+
+  <main>
+    @yield('content')
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="brand-mark" src="@yield('prefix', '')assets/icon.png" alt="StrataDB" width="22" height="22" />
+        <span>@yield('footer_brand') &middot; Built with <a href="https://terrane.westness.cc/docs/Slipform.html">Slipform</a></span>
+      </div>
+      <div class="footer-links">
+        @yield('footer_links')
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="@yield('prefix', '')wasm/terrane.boot.mjs" data-wasm="@yield('prefix', '')wasm/site.wasm"></script>
+</body>
+</html>

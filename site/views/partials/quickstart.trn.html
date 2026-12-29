@@ -1,0 +1,42 @@
+<div class="strata-divider" aria-hidden="true">
+  <svg viewBox="0 0 1440 30" preserveAspectRatio="none">
+    <path d="M0 30 L0 18 L340 6 L720 20 L1110 8 L1440 16 L1440 30 Z" fill="var(--bg-alt)" />
+    <path d="M0 18 L340 6 L720 20 L1110 8 L1440 16" fill="none" stroke="var(--border)" stroke-width="1" />
+  </svg>
+</div>
+
+<section id="quickstart" class="section section-alt" data-track-section="quickstart">
+  <div class="container">
+    <div class="section-eyebrow">02 / Quickstart</div>
+    <h2>Zero-Config Local Dev to Any Cloud Bucket</h2>
+    <p class="section-lead">
+      No Docker Compose stack, no etcd quorum, and no cloud account required to get started. Certify any local
+      directory or PaaS bucket against <code>OS1</code>&ndash;<code>OS11</code> and boot directly from a single URL.
+    </p>
+
+    <div class="code-window">
+      <div class="code-header">
+        <span class="code-title">
+          <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+          <span>quickstart.sh</span>
+          <span class="code-meta">&middot; OS1&ndash;OS11 conformance</span>
+        </span>
+        <button class="copy-btn" type="button" data-copy-target="quickstart-code" aria-label="Copy quickstart shell commands">
+          <svg class="icon-copy" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg class="icon-check" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+          <span class="copy-label">Copy</span>
+        </button>
+      </div>
+      <pre class="code-block"><code id="quickstart-code"><span class="tok-cm"># 1. Start a zero-config local dev node (persists to .strata-local/store)</span>
+cargo run -p strata-server -- dev
+
+<span class="tok-cm"># 2. Certify any directory or cloud bucket against OS1–OS11 and generate strata.toml</span>
+cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
+cargo run -p strata-server -- start --config /tmp/strata.toml
+
+<span class="tok-cm"># 3. Or boot directly against S3, Cloudflare R2, GCS, or Azure Blob via STRATA_STORE_URL</span>
+<span class="tok-ty">STRATA_STORE_URL</span>=<span class="tok-str">"s3://my-bucket?region=us-west-2"</span> \
+  cargo run -p strata-server --features all-clouds -- start</code></pre>
+    </div>
+  </div>
+</section>

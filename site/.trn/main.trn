@@ -1,0 +1,120 @@
+; Pure-Terrane Slipform + Tarmac static site generator for `stratadb.westness.cc`.
+(module stratadb_site/main
+  (use std/core/cursor as cur)
+  (use std/alloc/str_buf as sb)
+  (use std/fs/file as fs)
+  (use std/text/str as tstr)
+  (use ext/browser/bridge as br)
+  (use stratadb_site/views/index as v_index)
+  (use stratadb_site/views/api_redirect as v_api)
+  (use stratadb_site/views/sitemap as v_sitemap)
+
+  (const JSON_LD_TAG bytes "<script type=\"application/ld+json\">\n  {\"@context\":\"https://schema.org\",\"@type\":\"SoftwareSourceCode\",\"name\":\"StrataDB\",\"url\":\"https://stratadb.westness.cc/\",\"image\":\"https://stratadb.westness.cc/og-image.png\",\"codeRepository\":\"https://github.com/bradwestness/stratadb\",\"programmingLanguage\":\"Rust\",\"license\":\"https://opensource.org/licenses/MIT\",\"description\":\"Cloud-agnostic, horizontally scaling hierarchical-key document database built on pluggable object storage whose per-partition commit log is also its change feed.\",\"author\":{\"@type\":\"Person\",\"name\":\"Brad Westness\",\"url\":\"https://brad.westness.cc/about/\"}}\n  </script>")
+
+  (fn join_path
+    (params (ref a bytes) (ref b bytes))
+    (eff alloc)
+    (ens (ge (len result) (len b)))
+    (ret bytes)
+    (body
+      (if (or (eq (len a) 0) (call cur::bytes_eq a "."))
+        (then (ret b)))
+      (let out (call sb::str_buf_new 128))
+      (do (call sb::str_buf_push_bytes out a))
+      (if (not (call tstr::ends_with a "/"))
+        (then (do (call sb::str_buf_push_u8 out 47))))
+      (do (call sb::str_buf_push_bytes out b))
+      (let res (call sb::str_buf_finish out))
+      (if (lt (len res) (len b)) (then (ret b)))
+      (ret res)))
+
+  (fn mkdir_parents
+    (params (ref path bytes))
+    (eff alloc fs)
+    (ret unit)
+    (body
+      (let n (len path))
+      (let_mut i 1)
+      (while (inv (and (ge i 1) (le i (add n 1)))) (decreases (sub (add n 1) i)) (lt i n)
+        (if (eq (load_u8 path i) 47)
+          (then (let _m (host fs.mkdir (subslice_bytes path 0 i)))))
+        (set i (add i 1)))
+      (ret unit)))
+
+  (fn parse_flag_val
+    (params (ref args bytes) (ref flag bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let pos (call tstr::index_of args flag))
+      (if (lt pos 0) (then (ret "")))
+      (let s0 (add pos (len flag)))
+      (let n (len args))
+      (let_mut s s0)
+      (while (inv (and (ge s 0) (le s n))) (decreases (sub n s))
+        (and (lt s n) (le (load_u8 args s) 32))
+        (set s (add s 1)))
+      (let_mut e s)
+      (while (inv (and (ge e s) (le e n))) (decreases (sub n e))
+        (and (lt e n) (gt (load_u8 args e) 32))
+        (set e (add e 1)))
+      (ret (subslice_bytes args s (sub e s)))))
+
+  (fn write_out
+    (params (ref out_dir bytes) (ref rel bytes) (ref data bytes))
+    (eff alloc fs)
+    (ret bool)
+    (body
+      (let dst (call join_path out_dir rel))
+      (do (call mkdir_parents dst))
+      (ret (call fs::write_bytes dst data))))
+
+  (fn copy_asset
+    (params (ref src_dir bytes) (ref out_dir bytes) (ref rel bytes))
+    (eff alloc fs)
+    (ret bool)
+    (body
+      (let src (call join_path src_dir rel))
+      (let dst (call join_path out_dir rel))
+      (do (call mkdir_parents dst))
+      (ret (call fs::copy_file src dst))))
+
+  (fn main
+    (params (ref args bytes))
+    (eff alloc io fs)
+    (ens (or (eq result 0) (eq result 1)))
+    (ret i64)
+    (body
+      (let src_arg (call parse_flag_val args "--src"))
+      (let src_dir (select (gt (len src_arg) 0) src_arg "."))
+      (let out_arg (call parse_flag_val args "--out"))
+      (let out_dir (select (gt (len out_arg) 0) out_arg "dist"))
+      (let_mut ok true)
+      (if (not (call write_out out_dir "index.html" (call v_index::render JSON_LD_TAG)))
+        (then (set ok false)))
+      (if (not (call write_out out_dir "api/index.html" (call v_api::render)))
+        (then (set ok false)))
+      (if (not (call write_out out_dir "sitemap.xml" (call v_sitemap::render)))
+        (then (set ok false)))
+      (if (not (call write_out out_dir "wasm/terrane.boot.mjs" (call br::boot_module_js)))
+        (then (set ok false)))
+      (if (not (call copy_asset src_dir out_dir "tokens.css")) (then (set ok false)))
+      (if (not (call copy_asset src_dir out_dir "styles.css")) (then (set ok false)))
+      (if (not (call copy_asset src_dir out_dir "components.css")) (then (set ok false)))
+      (if (not (call copy_asset src_dir out_dir "robots.txt")) (then (set ok false)))
+      (if (not (call copy_asset src_dir out_dir "og-image.png")) (then (set ok false)))
+      (let msg (call sb::str_buf_new 128))
+      (if ok
+        (then
+          (do (call sb::str_buf_push_bytes msg "Slipform site build ok -> "))
+          (do (call sb::str_buf_push_bytes msg out_dir))
+          (do (call sb::str_buf_push_u8 msg 10))
+          (do (host io.write_bytes (call sb::str_buf_finish msg)))
+          (ret 0))
+        (else
+          (do (call sb::str_buf_push_bytes msg "Slipform site build failed -> "))
+          (do (call sb::str_buf_push_bytes msg out_dir))
+          (do (call sb::str_buf_push_u8 msg 10))
+          (do (host io.write_bytes (call sb::str_buf_finish msg)))
+          (ret 1)))))
+)
