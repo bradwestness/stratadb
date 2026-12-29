@@ -1,0 +1,251 @@
+package io.stratadb.client;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * Multi-endpoint routing state, full-jitter retry backoff, TTL &amp; key validation,
+ * 10 s index schema cache, and local query advisor ({@code specs/client-behavior.md}).
+ */
+public final class StrataRouting {
+    public static final int MAX_IMMEDIATE_REDIRECTS = 3;
+    public static final long SCHEMA_CACHE_TTL_NANOS = Duration.ofSeconds(10).toNanos();
+
+    public record QueryRecommendation(String code, String severity, String message) {}
+
+    private record CachedSchema(Map<String, Object> spec, long fetchedAtNanos) {}
+
+    private final List<String> seeds;
+    private final Map<String, Integer> failures = new HashMap<>();
+    private final Map<String, String> owners = new HashMap<>();
+    private final Map<String, CachedSchema> schemas = new HashMap<>();
+    private int cursor = 0;
+
+    public StrataRouting(String primaryUrl, List<String> additionalEndpoints) {
+        List<String> all = new ArrayList<>();
+        all.add(normalizeUrl(primaryUrl));
+        if (additionalEndpoints != null) {
+            for (String ep : additionalEndpoints) {
+                String norm = normalizeUrl(ep);
+                if (!norm.isEmpty() && !all.contains(norm)) {
+                    all.add(norm);
+                }
+            }
+        }
+        this.seeds = List.copyOf(all);
+    }
+
+    public static String normalizeUrl(String raw) {
+        return raw == null ? "" : raw.trim().replaceAll("/+$", "");
+    }
+
+    public static boolean isHttpEndpoint(String raw) {
+        if (raw == null) return false;
+        String lower = raw.trim().toLowerCase();
+        return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+
+    /** Validates TTL is whole seconds >= 1 ({@code TT-05}). */
+    public static long validateTtl(Duration ttl) {
+        if (ttl == null || ttl.isNegative() || ttl.isZero() || ttl.getNano() != 0) {
+            throw new StrataException(
+                    "InvalidArgument",
+                    "TTL must be whole seconds >= 1 s (got " + ttl + ")",
+                    "INVALID_TTL",
+                    false,
+                    1,
+                    null);
+        }
+        return ttl.getSeconds();
+    }
+
+    public static void validateTtlSeconds(Long ttlSeconds) {
+        if (ttlSeconds != null && ttlSeconds < 1L) {
+            throw new StrataException(
+                    "InvalidArgument",
+                    "ttl_seconds must be >= 1",
+                    "INVALID_TTL",
+                    false,
+                    1,
+                    null);
+        }
+    }
+
+    /** Normalizes key components, converting UTC instants to {@code $ts} and rejecting naive {@link LocalDateTime} and {@code NaN}. */
+    public static List<Object> normalizeKeyComponents(List<Object> components) {
+        List<Object> out = new ArrayList<>(components.size());
+        for (Object part : components) {
+            if (part instanceof LocalDateTime) {
+                throw new StrataException(
+                        "InvalidArgument",
+                        "naive LocalDateTime is rejected in tuple keys; pass Instant or OffsetDateTime",
+                        "NAIVE_DATETIME",
+                        false,
+                        1,
+                        null);
+            } else if (part instanceof Instant inst) {
+                long micros = inst.getEpochSecond() * 1_000_000L + (inst.getNano() / 1_000L);
+                out.add(Map.of("$ts", micros));
+            } else if (part instanceof OffsetDateTime odt) {
+                Instant inst = odt.toInstant();
+                long micros = inst.getEpochSecond() * 1_000_000L + (inst.getNano() / 1_000L);
+                out.add(Map.of("$ts", micros));
+            } else if (part instanceof ZonedDateTime zdt) {
+                Instant inst = zdt.toInstant();
+                long micros = inst.getEpochSecond() * 1_000_000L + (inst.getNano() / 1_000L);
+                out.add(Map.of("$ts", micros));
+            } else if (part instanceof Double d && d.isNaN()) {
+                throw new StrataException("InvalidArgument", "NaN is rejected in tuple keys");
+            } else if (part instanceof Float f && f.isNaN()) {
+                throw new StrataException("InvalidArgument", "NaN is rejected in tuple keys");
+            } else {
+                out.add(part);
+            }
+        }
+        return out;
+    }
+
+    /** Full-jitter retry backoff ({@code 50..2000 ms}, or {@code retryAfterMs * [1.0, 1.2]}). */
+    public static int computeBackoffMs(int attempt, Integer retryAfterMs) {
+        if (retryAfterMs != null && retryAfterMs > 0) {
+            double jitter = 1.0 + ThreadLocalRandom.current().nextDouble() * 0.2;
+            return Math.max(1, (int) Math.round(retryAfterMs * jitter));
+        }
+        int shift = Math.min(Math.max(0, attempt - 1), 6);
+        int ceiling = Math.min(50 << shift, 2000);
+        return ThreadLocalRandom.current().nextInt(1, ceiling + 1);
+    }
+
+    /** Local query-metrics advisor ({@code QM-03}..{@code QM-04}). */
+    public static List<QueryRecommendation> analyzeQuery(
+            StrataKeyspace.QueryMetrics metrics, boolean hasFilter) {
+        if (metrics == null) {
+            return List.of();
+        }
+        List<QueryRecommendation> recs = new ArrayList<>();
+        long denom = Math.max(1L, metrics.docsReturned());
+        if (hasFilter && metrics.keysExamined() >= 100L && metrics.keysExamined() >= denom * 10L) {
+            recs.add(
+                    new QueryRecommendation(
+                            "LOW_SELECTIVITY_FILTER",
+                            "warn",
+                            "Filter examined "
+                                    + metrics.keysExamined()
+                                    + " keys for "
+                                    + metrics.docsReturned()
+                                    + " returned docs; consider a secondary index."));
+        }
+        if (metrics.seeks() > 16L) {
+            recs.add(
+                    new QueryRecommendation(
+                            "HIGH_SEEK_COUNT",
+                            "info",
+                            "Scan performed "
+                                    + metrics.seeks()
+                                    + " seeks; consider narrowing wildcard positions."));
+        }
+        return recs;
+    }
+
+    public synchronized String selectEndpoint(String ksKey) {
+        String owner = owners.get(ksKey);
+        if (owner != null && !owner.isEmpty()) {
+            return owner;
+        }
+        return seeds.get(cursor % seeds.size());
+    }
+
+    public synchronized void updateRoutes(String ksKey, Map<String, Object> routingResp) {
+        Object parts = routingResp.get("partitions");
+        if (!(parts instanceof List<?> list)) return;
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> m && m.get("owner_addr") instanceof String oa && isHttpEndpoint(oa)) {
+                owners.put(ksKey, normalizeUrl(oa));
+                return;
+            }
+        }
+    }
+
+    public synchronized void recordSuccess(String endpoint) {
+        failures.remove(endpoint);
+    }
+
+    public synchronized boolean recordFailure(String endpoint) {
+        int count = failures.getOrDefault(endpoint, 0) + 1;
+        failures.put(endpoint, count);
+        if (count >= 2 && seeds.size() > 1) {
+            failures.put(endpoint, 0);
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized String nextAlternateSeed(String current) {
+        if (seeds.size() <= 1) return current;
+        for (int i = 0; i < seeds.size(); i++) {
+            cursor = (cursor + 1) % seeds.size();
+            String cand = seeds.get(cursor);
+            if (!cand.equals(current)) return cand;
+        }
+        return current;
+    }
+
+    public synchronized Map<String, Object> getCachedSchema(String ksKey) {
+        CachedSchema entry = schemas.get(ksKey);
+        if (entry == null) return null;
+        if (System.nanoTime() - entry.fetchedAtNanos() > SCHEMA_CACHE_TTL_NANOS) {
+            schemas.remove(ksKey);
+            return null;
+        }
+        return entry.spec();
+    }
+
+    public synchronized void putCachedSchema(String ksKey, Map<String, Object> spec) {
+        schemas.put(ksKey, new CachedSchema(spec, System.nanoTime()));
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> parseJsonObjectStrict(String raw, int attempts) {
+        if (raw == null || raw.isBlank()) return Map.of();
+        try {
+            Object parsed = MiniJson.parse(raw);
+            if (!(parsed instanceof Map<?, ?>)) {
+                throw new StrataException("Deserialization", "expected JSON object response body", "INVALID_JSON", false, attempts, null);
+            }
+            return (Map<String, Object>) parsed;
+        } catch (StrataException se) {
+            throw se;
+        } catch (RuntimeException ex) {
+            throw new StrataException("Deserialization", "invalid JSON response body: " + ex.getMessage(), "INVALID_JSON", false, attempts, null);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> parseJsonObjectBestEffort(String raw) {
+        if (raw == null || raw.isBlank()) return Map.of();
+        try {
+            Object parsed = MiniJson.parse(raw);
+            if (parsed instanceof Map<?, ?>) return (Map<String, Object>) parsed;
+        } catch (RuntimeException ignored) {
+            // Preserve non-JSON proxy/gateway response body.
+        }
+        return Map.of("message", raw);
+    }
+
+    static void sleepOrThrow(int ms, int attempts, boolean outcomeUnknown) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new StrataException("Unavailable", "retry wait interrupted", "INTERRUPTED", outcomeUnknown, attempts, null);
+        }
+    }
+}

@@ -8,6 +8,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -17,22 +18,99 @@ public final class StrataClient implements AutoCloseable {
 
     public record CallResult(Map<String, Object> value, int attempts) {}
 
+    public record ClientOptions(
+            String baseUrl,
+            List<String> additionalEndpoints,
+            String zone,
+            String namespace,
+            String keyspace,
+            int maxRetries,
+            Duration operationTimeout,
+            Duration attemptTimeout,
+            Duration writeRetryWindow,
+            boolean validateOnStart,
+            List<String> preRegisteredKeyspaces,
+            String bearerToken,
+            TokenProvider tokenProvider,
+            Duration tokenRefreshAhead) {
+        public static ClientOptions of(String baseUrl) {
+            return new ClientOptions(
+                    baseUrl,
+                    List.of(),
+                    null,
+                    "default",
+                    "default",
+                    49,
+                    Duration.ofSeconds(30),
+                    Duration.ofSeconds(5),
+                    Duration.ofMinutes(4),
+                    false,
+                    List.of(),
+                    null,
+                    null,
+                    Duration.ofMinutes(5));
+        }
+    }
+
     private final String baseUrl;
+    private final String zone;
     private final String defaultNamespace;
     private final String defaultKeyspaceName;
     private final Map<String, Object> defaultKeyspace;
     private final int maxRetries;
+    private final Duration operationTimeout;
+    private final Duration attemptTimeout;
+    private final Duration writeRetryWindow;
+    private final boolean validateOnStart;
+    private final List<String> preRegisteredKeyspaces;
     private final TokenProvider.TokenCache tokens;
+    private final StrataRouting routing;
     private final HttpClient http;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
+    public StrataClient(ClientOptions opts) {
+        this.baseUrl = StrataRouting.normalizeUrl(opts.baseUrl());
+        this.zone = opts.zone();
+        this.defaultNamespace =
+                opts.namespace() == null || opts.namespace().isEmpty() ? "default" : opts.namespace();
+        this.defaultKeyspaceName =
+                opts.keyspace() == null || opts.keyspace().isEmpty() ? "default" : opts.keyspace();
+        Map<String, Object> ks = new LinkedHashMap<>();
+        ks.put("namespace", this.defaultNamespace);
+        ks.put("keyspace", this.defaultKeyspaceName);
+        this.defaultKeyspace = ks;
+        this.maxRetries = Math.max(0, opts.maxRetries());
+        this.operationTimeout =
+                opts.operationTimeout() != null && !opts.operationTimeout().isNegative() && !opts.operationTimeout().isZero()
+                        ? opts.operationTimeout()
+                        : Duration.ofSeconds(30);
+        this.attemptTimeout =
+                opts.attemptTimeout() != null && !opts.attemptTimeout().isNegative() && !opts.attemptTimeout().isZero()
+                        ? opts.attemptTimeout()
+                        : Duration.ofSeconds(5);
+        this.writeRetryWindow =
+                opts.writeRetryWindow() != null && !opts.writeRetryWindow().isNegative() && !opts.writeRetryWindow().isZero()
+                        ? opts.writeRetryWindow()
+                        : Duration.ofMinutes(4);
+        this.validateOnStart = opts.validateOnStart();
+        this.preRegisteredKeyspaces =
+                opts.preRegisteredKeyspaces() == null ? List.of() : List.copyOf(opts.preRegisteredKeyspaces());
+        this.tokens =
+                new TokenProvider.TokenCache(
+                        opts.bearerToken(),
+                        opts.tokenProvider(),
+                        opts.tokenRefreshAhead() != null ? opts.tokenRefreshAhead() : Duration.ofMinutes(5));
+        this.routing = new StrataRouting(this.baseUrl, opts.additionalEndpoints());
+        this.http =
+                HttpClient.newBuilder()
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .connectTimeout(this.attemptTimeout)
+                        .build();
+    }
+
     public StrataClient(
-            String baseUrl,
-            String namespace,
-            String keyspace,
-            int maxRetries,
-            String bearerToken) {
-        this(baseUrl, namespace, keyspace, maxRetries, bearerToken, null, Duration.ofSeconds(60));
+            String baseUrl, String namespace, String keyspace, int maxRetries, String bearerToken) {
+        this(baseUrl, namespace, keyspace, maxRetries, bearerToken, null, Duration.ofMinutes(5));
     }
 
     public StrataClient(
@@ -43,28 +121,59 @@ public final class StrataClient implements AutoCloseable {
             String bearerToken,
             TokenProvider tokenProvider,
             Duration tokenRefreshAhead) {
-        this.baseUrl = baseUrl.replaceAll("/+$", "");
-        this.defaultNamespace = namespace == null || namespace.isEmpty() ? "default" : namespace;
-        this.defaultKeyspaceName = keyspace == null || keyspace.isEmpty() ? "default" : keyspace;
-        Map<String, Object> ks = new LinkedHashMap<>();
-        ks.put("namespace", this.defaultNamespace);
-        ks.put("keyspace", this.defaultKeyspaceName);
-        this.defaultKeyspace = ks;
-        this.maxRetries = Math.max(0, maxRetries);
-        this.tokens = new TokenProvider.TokenCache(bearerToken, tokenProvider, tokenRefreshAhead);
-        this.http =
-                HttpClient.newBuilder()
-                        .version(HttpClient.Version.HTTP_1_1)
-                        .connectTimeout(Duration.ofSeconds(10))
-                        .build();
+        this(
+                new ClientOptions(
+                        baseUrl,
+                        List.of(),
+                        null,
+                        namespace,
+                        keyspace,
+                        maxRetries,
+                        Duration.ofSeconds(30),
+                        Duration.ofSeconds(5),
+                        Duration.ofMinutes(4),
+                        false,
+                        List.of(),
+                        bearerToken,
+                        tokenProvider,
+                        tokenRefreshAhead));
     }
 
-    /** Returns a typed keyspace handle using the built-in Java 21 {@code record} codec. */
+    public String zone() {
+        return zone;
+    }
+
+    public Duration operationTimeout() {
+        return operationTimeout;
+    }
+
+    public Duration attemptTimeout() {
+        return attemptTimeout;
+    }
+
+    public Duration writeRetryWindow() {
+        return writeRetryWindow;
+    }
+
+    public int maxRetries() {
+        return maxRetries;
+    }
+
+    /** Validates pre-registered keyspaces at startup when {@code validateOnStart} is enabled. */
+    public void start() {
+        if (!validateOnStart) return;
+        for (String raw : preRegisteredKeyspaces) {
+            int slash = raw.indexOf('/');
+            String ns = slash > 0 ? raw.substring(0, slash) : defaultNamespace;
+            String ks = slash > 0 ? raw.substring(slash + 1) : raw;
+            describeKeyspace(ns, ks);
+        }
+    }
+
     public <T extends Record> StrataKeyspace<T> keyspace(String keyspace, Class<T> recordClass) {
         return keyspace(keyspace, DocumentCodec.forRecord(recordClass));
     }
 
-    /** Returns a typed keyspace handle using a custom {@link DocumentCodec}. */
     public <T> StrataKeyspace<T> keyspace(String keyspace, DocumentCodec<T> codec) {
         String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
         return new StrataKeyspace<>(this, defaultNamespace, ks, codec);
@@ -75,10 +184,58 @@ public final class StrataClient implements AutoCloseable {
     }
 
     public CallResult getRouting() {
-        return postRpc("/strata.v1.StrataAdmin/GetRouting", withDefaults(Map.of(), false), false);
+        CallResult res =
+                postRpc("/strata.v1.StrataAdmin/GetRouting", withDefaults(Map.of(), false), false);
+        routing.updateRoutes(defaultNamespace + "/" + defaultKeyspaceName, res.value());
+        return res;
+    }
+
+    public CallResult describeKeyspace(String namespace, String keyspace) {
+        String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;
+        String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
+        return postRpc(
+                "/strata.v1.StrataAdmin/DescribeKeyspace",
+                Map.of("keyspace", Map.of("namespace", ns, "keyspace", ks)),
+                false);
+    }
+
+    /** Validates index queryability via 10 s cached {@code DescribeKeyspace} ({@code IX-01}..{@code IX-06}). */
+    @SuppressWarnings("unchecked")
+    public void checkIndexQueryable(
+            String namespace, String keyspace, String indexName, boolean allowPartial) {
+        String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;
+        String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
+        String cacheKey = ns + "/" + ks;
+        Map<String, Object> spec = routing.getCachedSchema(cacheKey);
+        if (spec == null) {
+            CallResult res = describeKeyspace(ns, ks);
+            Object rawSpec = res.value().get("spec");
+            if (!(rawSpec instanceof Map<?, ?> m)) {
+                throw new StrataException(
+                        "IndexNotQueryable", "index " + indexName + " missing", "MISSING", false, 1, null);
+            }
+            spec = (Map<String, Object>) m;
+            routing.putCachedSchema(cacheKey, spec);
+        }
+        if (spec.get("indexes") instanceof List<?> idxs) {
+            for (Object item : idxs) {
+                if (item instanceof Map<?, ?> idx && indexName.equals(idx.get("name"))) {
+                    int st = idx.get("state") instanceof Number n ? n.intValue() : 0;
+                    if (st == 2 || (st == 1 && allowPartial)) {
+                        return;
+                    }
+                    String label = st == 1 ? "BUILDING" : (st == 3 ? "DROPPING" : "UNKNOWN");
+                    throw new StrataException(
+                            "IndexNotQueryable", "index " + indexName + " is " + label, label, false, 1, null);
+                }
+            }
+        }
+        throw new StrataException(
+                "IndexNotQueryable", "index " + indexName + " not found", "MISSING", false, 1, null);
     }
 
     public CallResult put(Map<String, Object> args) {
+        validateRawTtl(args);
         byte[] encoded = MiniJson.stringify(args.get("json")).getBytes(StandardCharsets.UTF_8);
         if (encoded.length > MAX_CLIENT_DOC_BYTES) {
             throw new StrataException(
@@ -101,11 +258,16 @@ public final class StrataClient implements AutoCloseable {
     }
 
     public CallResult patch(Map<String, Object> args) {
+        validateRawTtl(args);
         return postRpc("/strata.v1.StrataData/Patch", withDefaults(args, true), true);
     }
 
     public CallResult delete(Map<String, Object> args) {
         return postRpc("/strata.v1.StrataData/Delete", withDefaults(args, true), true);
+    }
+
+    public CallResult batch(Map<String, Object> args) {
+        return postRpc("/strata.v1.StrataData/Batch", withDefaults(args, true), true);
     }
 
     public CallResult scan(Map<String, Object> args) {
@@ -116,10 +278,53 @@ public final class StrataClient implements AutoCloseable {
         return postRpc("/strata.v1.StrataData/Explain", withDefaults(args, false), false);
     }
 
+    public CallResult snapshot(Map<String, Object> args) {
+        return postRpc("/strata.v1.StrataData/Snapshot", withDefaults(args, false), false);
+    }
+
+    public CallResult ensureConsumer(
+            String consumerGroup, String principal, String namespace, String keyspace) {
+        String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;
+        String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
+        String p = principal == null || principal.isEmpty() ? "jvm-sdk" : principal;
+        return postRpc(
+                "/strata.v1.StrataAdmin/EnsureConsumer",
+                Map.of(
+                        "keyspace", Map.of("namespace", ns, "keyspace", ks),
+                        "consumer_group", consumerGroup,
+                        "principal", p),
+                false);
+    }
+
+    public CallResult subscribeBatch(Map<String, Object> args) {
+        return postRpc("/strata.v1.StrataFeed/Subscribe", withDefaults(args, false), false);
+    }
+
+    public CallResult checkpoint(Map<String, Object> args) {
+        return postRpc("/strata.v1.StrataFeed/Checkpoint", withDefaults(args, false), false);
+    }
+
+    public CallResult getCheckpoints(String consumerGroup, String namespace, String keyspace) {
+        String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;
+        String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
+        return postRpc(
+                "/strata.v1.StrataFeed/GetCheckpoints",
+                Map.of(
+                        "keyspace", Map.of("namespace", ns, "keyspace", ks),
+                        "consumer_group", consumerGroup),
+                false);
+    }
+
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
             http.close();
+        }
+    }
+
+    private static void validateRawTtl(Map<String, Object> args) {
+        if (args.get("ttl_seconds") instanceof Number n) {
+            StrataRouting.validateTtlSeconds(n.longValue());
         }
     }
 
@@ -135,24 +340,32 @@ public final class StrataClient implements AutoCloseable {
 
     private CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite) {
         String bodyText = MiniJson.stringify(payload);
+        String endpoint = routing.selectEndpoint(extractKsKey(payload));
+        int maxAttempts = maxRetries + 1;
+        long deadlineNanos =
+                isWrite && writeRetryWindow.compareTo(operationTimeout) < 0
+                        ? writeRetryWindow.toNanos()
+                        : operationTimeout.toNanos();
+        long started = System.nanoTime();
         int attempts = 0;
+        int immediateRedirects = 0;
         boolean authRefreshed = false;
         boolean ambiguousWrite = false;
         String pendingToken = null;
-        while (true) {
+        boolean hasPendingToken = false;
+        String lastErr = "operation timed out";
+
+        while ((attempts < maxAttempts || hasPendingToken)
+                && (System.nanoTime() - started) < deadlineNanos) {
             if (closed.get()) {
                 throw new StrataException(
-                        "Unavailable",
-                        "client is closed",
-                        "CLIENT_CLOSED",
-                        isWrite && ambiguousWrite,
-                        attempts,
-                        null);
+                        "Unavailable", "client is closed", "CLIENT_CLOSED", isWrite && ambiguousWrite, attempts, null);
             }
             attempts++;
-            String token = pendingToken != null ? pendingToken : tokens.getToken(false);
+            String token = hasPendingToken ? pendingToken : tokens.getToken(false);
+            hasPendingToken = false;
             pendingToken = null;
-            HttpRequest request = buildHttpRequest(path, bodyText, token, attempts);
+            HttpRequest request = buildHttpRequest(endpoint, path, bodyText, token, attempts);
             HttpResponse<String> resp;
             try {
                 resp = http.send(request, HttpResponse.BodyHandlers.ofString());
@@ -166,20 +379,19 @@ public final class StrataClient implements AutoCloseable {
                         attempts,
                         null);
             } catch (IOException ex) {
-                if (isWrite) {
-                    ambiguousWrite = true;
+                ambiguousWrite |= isWrite;
+                lastErr = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                if (routing.recordFailure(endpoint)) {
+                    endpoint = routing.nextAlternateSeed(endpoint);
                 }
-                if (attempts <= maxRetries && !closed.get()) {
-                    sleepOrThrow(10, attempts, isWrite && ambiguousWrite);
+                if (attempts < maxAttempts
+                        && !closed.get()
+                        && (System.nanoTime() - started) < deadlineNanos) {
+                    StrataRouting.sleepOrThrow(StrataRouting.computeBackoffMs(attempts, null), attempts, isWrite && ambiguousWrite);
                     continue;
                 }
                 throw new StrataException(
-                        "Unavailable",
-                        ex.getMessage() == null ? ex.toString() : ex.getMessage(),
-                        "CONNECTION_ERROR",
-                        isWrite && ambiguousWrite,
-                        attempts,
-                        null);
+                        "Timeout", lastErr, "TIMEOUT", isWrite && ambiguousWrite, attempts, null);
             }
 
             int status = resp.statusCode();
@@ -187,39 +399,62 @@ public final class StrataClient implements AutoCloseable {
             if (status == 401 && tokens.canRefresh() && !authRefreshed) {
                 authRefreshed = true;
                 pendingToken = tokens.refreshIfMatches(token);
+                hasPendingToken = true;
                 continue;
             }
             if (status == 200) {
-                Map<String, Object> parsed = parseJsonObjectStrict(raw, attempts);
+                routing.recordSuccess(endpoint);
+                Map<String, Object> parsed = StrataRouting.parseJsonObjectStrict(raw, attempts);
                 if ("UNSPECIFIED".equals(parsed.get("mode"))) {
                     throw new StrataException(
-                            "Internal",
-                            "server returned UNSPECIFIED enum value",
-                            "UNSPECIFIED_ENUM",
-                            false,
-                            attempts,
-                            null);
+                            "Internal", "server returned UNSPECIFIED enum value", "UNSPECIFIED_ENUM", false, attempts, null);
                 }
                 return new CallResult(parsed, attempts);
             }
-            Map<String, Object> parsed = parseJsonObjectBestEffort(raw);
+            Map<String, Object> parsed = StrataRouting.parseJsonObjectBestEffort(raw);
             StrataException err = StrataException.fromHttpStatus(status, parsed, attempts);
-            if ((status == 429 || status == 503) && attempts <= maxRetries && !closed.get()) {
-                int waitMs = err.retryAfterMs() == null ? 10 : err.retryAfterMs();
-                sleepOrThrow(Math.max(1, Math.min(waitMs, 200)), attempts, isWrite && ambiguousWrite);
+            if ("Moved".equals(err.kind()) || "NotOwner".equals(err.kind())) {
+                lastErr = err.getMessage();
+                if (StrataRouting.isHttpEndpoint(err.redirectEndpoint())) {
+                    endpoint = StrataRouting.normalizeUrl(err.redirectEndpoint());
+                }
+                if (immediateRedirects < StrataRouting.MAX_IMMEDIATE_REDIRECTS) {
+                    immediateRedirects++;
+                } else {
+                    StrataRouting.sleepOrThrow(StrataRouting.computeBackoffMs(attempts, err.retryAfterMs()), attempts, isWrite && ambiguousWrite);
+                }
+                continue;
+            }
+            if ((status == 429 || status == 503) && attempts < maxAttempts && !closed.get()) {
+                ambiguousWrite |= isWrite;
+                lastErr = err.getMessage();
+                if (routing.recordFailure(endpoint)) {
+                    endpoint = routing.nextAlternateSeed(endpoint);
+                }
+                StrataRouting.sleepOrThrow(StrataRouting.computeBackoffMs(attempts, err.retryAfterMs()), attempts, isWrite && ambiguousWrite);
                 continue;
             }
             throw err;
         }
+        throw new StrataException("Timeout", lastErr, "TIMEOUT", isWrite && ambiguousWrite, attempts, null);
+    }
+
+    private String extractKsKey(Map<String, Object> payload) {
+        if (payload.get("keyspace") instanceof Map<?, ?> m
+                && m.get("namespace") instanceof String ns
+                && m.get("keyspace") instanceof String ks) {
+            return ns + "/" + ks;
+        }
+        return defaultNamespace + "/" + defaultKeyspaceName;
     }
 
     private HttpRequest buildHttpRequest(
-            String path, String bodyText, String token, int attempts) {
+            String endpoint, String path, String bodyText, String token, int attempts) {
         try {
             HttpRequest.Builder builder =
                     HttpRequest.newBuilder()
-                            .uri(URI.create(baseUrl + path))
-                            .timeout(Duration.ofSeconds(10))
+                            .uri(URI.create(endpoint + path))
+                            .timeout(attemptTimeout)
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(bodyText));
             if (token != null) {
@@ -233,67 +468,6 @@ public final class StrataClient implements AutoCloseable {
                     ex.getMessage() == null ? ex.toString() : ex.getMessage(),
                     "INVALID_REQUEST",
                     false,
-                    attempts,
-                    null);
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parseJsonObjectStrict(String raw, int attempts) {
-        if (raw == null || raw.isBlank()) {
-            return Map.of();
-        }
-        Object parsed;
-        try {
-            parsed = MiniJson.parse(raw);
-        } catch (RuntimeException ex) {
-            throw new StrataException(
-                    "Deserialization",
-                    "invalid JSON response body: "
-                            + (ex.getMessage() == null ? ex.toString() : ex.getMessage()),
-                    "INVALID_JSON",
-                    false,
-                    attempts,
-                    null);
-        }
-        if (!(parsed instanceof Map<?, ?>)) {
-            throw new StrataException(
-                    "Deserialization",
-                    "expected JSON object response body",
-                    "INVALID_JSON",
-                    false,
-                    attempts,
-                    null);
-        }
-        return (Map<String, Object>) parsed;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parseJsonObjectBestEffort(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Map.of();
-        }
-        try {
-            Object parsed = MiniJson.parse(raw);
-            if (parsed instanceof Map<?, ?>) {
-                return (Map<String, Object>) parsed;
-            }
-        } catch (RuntimeException ignored) {
-            // Preserve non-JSON proxy/gateway response body for status classification.
-        }
-        return Map.of("message", raw);
-    }
-
-    private static void sleepOrThrow(int ms, int attempts, boolean outcomeUnknown) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            throw new StrataException(
-                    "Unavailable",
-                    "retry wait interrupted",
-                    "INTERRUPTED",
-                    outcomeUnknown,
                     attempts,
                     null);
         }

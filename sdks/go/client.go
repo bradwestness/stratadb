@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,14 +18,21 @@ const MaxClientDocBytes = 2 * 1024 * 1024
 
 // ClientConfig configures a Connect/HTTP-JSON StrataDB Go client.
 type ClientConfig struct {
-	BaseURL           string
-	Namespace         string
-	Keyspace          string
-	MaxRetries        int
-	Timeout           time.Duration
-	BearerToken       string
-	TokenProvider     TokenProvider
-	TokenRefreshAhead time.Duration
+	BaseURL                string
+	AdditionalEndpoints    []string
+	Zone                   string
+	Namespace              string
+	Keyspace               string
+	MaxRetries             int
+	Timeout                time.Duration
+	OperationTimeout       time.Duration
+	AttemptTimeout         time.Duration
+	WriteRetryWindow       time.Duration
+	ValidateOnStart        bool
+	PreRegisteredKeyspaces []string
+	BearerToken            string
+	TokenProvider          TokenProvider
+	TokenRefreshAhead      time.Duration
 }
 
 // CallResult wraps a decoded RPC response along with the SDK attempt count.
@@ -32,13 +41,21 @@ type CallResult struct {
 	Attempts int
 }
 
-// Client talks to strata-server over Connect/HTTP-JSON with retries and UUIDv7 idempotency.
+// Client talks to strata-server over Connect/HTTP-JSON with retries, redirects, and UUIDv7 idempotency.
 type Client struct {
-	baseURL         string
-	defaultKeyspace map[string]string
-	maxRetries      int
-	tokens          *tokenCache
-	httpClient      *http.Client
+	baseURL                string
+	zone                   string
+	defaultKeyspace        map[string]string
+	maxRetries             int
+	operationTimeout       time.Duration
+	attemptTimeout         time.Duration
+	writeRetryWindow       time.Duration
+	validateOnStart        bool
+	preRegisteredKeyspaces []string
+	tokens                 *tokenCache
+	routing                *routingState
+	httpClient             *http.Client
+	closed                 atomic.Bool
 }
 
 // NewClient constructs a StrataDB Client using Go's standard net/http transport.
@@ -53,35 +70,144 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	retries := cfg.MaxRetries
 	if retries <= 0 {
-		retries = 3
+		retries = 49
 	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
+	opTimeout := cfg.OperationTimeout
+	if opTimeout <= 0 {
+		if cfg.Timeout > 0 {
+			opTimeout = cfg.Timeout
+		} else {
+			opTimeout = 30 * time.Second
+		}
 	}
+	attemptTimeout := cfg.AttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = 5 * time.Second
+	}
+	writeWindow := cfg.WriteRetryWindow
+	if writeWindow <= 0 {
+		writeWindow = 4 * time.Minute
+	}
+	baseURL := normalizeEndpointURL(cfg.BaseURL)
 	return &Client{
-		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
-		defaultKeyspace: map[string]string{
-			"namespace": ns,
-			"keyspace":  ks,
-		},
-		maxRetries: retries,
-		tokens:     newTokenCache(cfg.BearerToken, cfg.TokenProvider, cfg.TokenRefreshAhead),
-		httpClient: &http.Client{Timeout: timeout},
+		baseURL:                baseURL,
+		zone:                   cfg.Zone,
+		defaultKeyspace:        map[string]string{"namespace": ns, "keyspace": ks},
+		maxRetries:             retries,
+		operationTimeout:       opTimeout,
+		attemptTimeout:         attemptTimeout,
+		writeRetryWindow:       writeWindow,
+		validateOnStart:        cfg.ValidateOnStart,
+		preRegisteredKeyspaces: append([]string(nil), cfg.PreRegisteredKeyspaces...),
+		tokens:                 newTokenCache(cfg.BearerToken, cfg.TokenProvider, cfg.TokenRefreshAhead),
+		routing:                newRoutingState(baseURL, cfg.AdditionalEndpoints),
+		httpClient:             &http.Client{},
 	}
+}
+
+// Close closes idle HTTP connections and prevents subsequent requests on this client.
+func (c *Client) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.httpClient.CloseIdleConnections()
+	}
+	return nil
+}
+
+// Start validates pre-registered keyspaces at startup when ValidateOnStart is enabled (`EX-06`).
+func (c *Client) Start(ctx context.Context) error {
+	if !c.validateOnStart {
+		return nil
+	}
+	for _, raw := range c.preRegisteredKeyspaces {
+		ns := c.defaultKeyspace["namespace"]
+		ks := raw
+		if idx := strings.IndexByte(raw, '/'); idx > 0 {
+			ns = raw[:idx]
+			ks = raw[idx+1:]
+		}
+		if _, err := c.DescribeKeyspace(ctx, ns, ks); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Client) Health(ctx context.Context) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataAdmin/Health", map[string]any{})
+	return c.postRPC(ctx, "/strata.v1.StrataAdmin/Health", map[string]any{}, false)
 }
 
 func (c *Client) GetRouting(ctx context.Context) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{
+	res, err := c.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{
 		"keyspace": c.defaultKeyspace,
-	})
+	}, false)
+	if err == nil {
+		ksKey := c.defaultKeyspace["namespace"] + "/" + c.defaultKeyspace["keyspace"]
+		c.routing.updateRoutes(ksKey, res.Value)
+	}
+	return res, err
+}
+
+func (c *Client) DescribeKeyspace(ctx context.Context, namespace, keyspace string) (CallResult, error) {
+	if namespace == "" {
+		namespace = c.defaultKeyspace["namespace"]
+	}
+	if keyspace == "" {
+		keyspace = c.defaultKeyspace["keyspace"]
+	}
+	return c.postRPC(ctx, "/strata.v1.StrataAdmin/DescribeKeyspace", map[string]any{
+		"keyspace": map[string]string{"namespace": namespace, "keyspace": keyspace},
+	}, false)
+}
+
+// CheckIndexQueryable validates an index is Active (or Building with allowPartial) using a 10 s cache.
+func (c *Client) CheckIndexQueryable(ctx context.Context, namespace, keyspace, indexName string, allowPartial bool) error {
+	if namespace == "" {
+		namespace = c.defaultKeyspace["namespace"]
+	}
+	if keyspace == "" {
+		keyspace = c.defaultKeyspace["keyspace"]
+	}
+	cacheKey := namespace + "/" + keyspace
+	spec, ok := c.routing.getCachedSchema(cacheKey)
+	if !ok {
+		res, err := c.DescribeKeyspace(ctx, namespace, keyspace)
+		if err != nil {
+			return err
+		}
+		rawSpec, ok := res.Value["spec"].(map[string]any)
+		if !ok {
+			return &StrataError{Kind: "IndexNotQueryable", Reason: "MISSING", Message: "index " + indexName + " missing", Attempts: 1}
+		}
+		spec = rawSpec
+		c.routing.putCachedSchema(cacheKey, spec)
+	}
+	indexes, _ := spec["indexes"].([]any)
+	for _, raw := range indexes {
+		idx, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := idx["name"].(string); name == indexName {
+			st := int(toUint64(idx["state"]))
+			if st == 2 || (st == 1 && allowPartial) {
+				return nil
+			}
+			label := "UNKNOWN"
+			if st == 1 {
+				label = "BUILDING"
+			} else if st == 3 {
+				label = "DROPPING"
+			}
+			return &StrataError{Kind: "IndexNotQueryable", Reason: label, Message: "index " + indexName + " is " + label, Attempts: 1}
+		}
+	}
+	return &StrataError{Kind: "IndexNotQueryable", Reason: "MISSING", Message: "index " + indexName + " not found", Attempts: 1}
 }
 
 func (c *Client) Put(ctx context.Context, args map[string]any) (CallResult, error) {
+	if err := validateRawTTL(args); err != nil {
+		return CallResult{}, err
+	}
 	rawDoc, err := json.Marshal(args["json"])
 	if err != nil {
 		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_JSON", Message: err.Error(), Attempts: 1}
@@ -94,31 +220,80 @@ func (c *Client) Put(ctx context.Context, args map[string]any) (CallResult, erro
 			Attempts: 1,
 		}
 	}
-	return c.postRPC(ctx, "/strata.v1.StrataData/Put", c.withDefaults(args, true))
+	return c.postRPC(ctx, "/strata.v1.StrataData/Put", c.withDefaults(args, true), true)
 }
 
 func (c *Client) Get(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/Get", c.withDefaults(args, false))
+	return c.postRPC(ctx, "/strata.v1.StrataData/Get", c.withDefaults(args, false), false)
 }
 
 func (c *Client) GetMany(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/GetMany", c.withDefaults(args, false))
+	return c.postRPC(ctx, "/strata.v1.StrataData/GetMany", c.withDefaults(args, false), false)
 }
 
 func (c *Client) Patch(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/Patch", c.withDefaults(args, true))
+	if err := validateRawTTL(args); err != nil {
+		return CallResult{}, err
+	}
+	return c.postRPC(ctx, "/strata.v1.StrataData/Patch", c.withDefaults(args, true), true)
 }
 
 func (c *Client) Delete(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/Delete", c.withDefaults(args, true))
+	return c.postRPC(ctx, "/strata.v1.StrataData/Delete", c.withDefaults(args, true), true)
+}
+
+func (c *Client) Batch(ctx context.Context, args map[string]any) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataData/Batch", c.withDefaults(args, true), true)
 }
 
 func (c *Client) Scan(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/Scan", c.withDefaults(args, false))
+	return c.postRPC(ctx, "/strata.v1.StrataData/Scan", c.withDefaults(args, false), false)
 }
 
 func (c *Client) Explain(ctx context.Context, args map[string]any) (CallResult, error) {
-	return c.postRPC(ctx, "/strata.v1.StrataData/Explain", c.withDefaults(args, false))
+	return c.postRPC(ctx, "/strata.v1.StrataData/Explain", c.withDefaults(args, false), false)
+}
+
+func (c *Client) Snapshot(ctx context.Context, args map[string]any) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataData/Snapshot", c.withDefaults(args, false), false)
+}
+
+func (c *Client) EnsureConsumer(ctx context.Context, consumerGroup, principal, namespace, keyspace string) (CallResult, error) {
+	if principal == "" {
+		principal = "go-sdk"
+	}
+	if namespace == "" {
+		namespace = c.defaultKeyspace["namespace"]
+	}
+	if keyspace == "" {
+		keyspace = c.defaultKeyspace["keyspace"]
+	}
+	return c.postRPC(ctx, "/strata.v1.StrataAdmin/EnsureConsumer", map[string]any{
+		"keyspace":       map[string]string{"namespace": namespace, "keyspace": keyspace},
+		"consumer_group": consumerGroup,
+		"principal":      principal,
+	}, false)
+}
+
+func (c *Client) SubscribeBatch(ctx context.Context, args map[string]any) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataFeed/Subscribe", c.withDefaults(args, false), false)
+}
+
+func (c *Client) Checkpoint(ctx context.Context, args map[string]any) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataFeed/Checkpoint", c.withDefaults(args, false), false)
+}
+
+func (c *Client) GetCheckpoints(ctx context.Context, consumerGroup, namespace, keyspace string) (CallResult, error) {
+	if namespace == "" {
+		namespace = c.defaultKeyspace["namespace"]
+	}
+	if keyspace == "" {
+		keyspace = c.defaultKeyspace["keyspace"]
+	}
+	return c.postRPC(ctx, "/strata.v1.StrataFeed/GetCheckpoints", map[string]any{
+		"keyspace":       map[string]string{"namespace": namespace, "keyspace": keyspace},
+		"consumer_group": consumerGroup,
+	}, false)
 }
 
 func (c *Client) withDefaults(args map[string]any, addIdempotency bool) map[string]any {
@@ -137,78 +312,178 @@ func (c *Client) withDefaults(args map[string]any, addIdempotency bool) map[stri
 	return out
 }
 
-func (c *Client) postRPC(ctx context.Context, path string, payload map[string]any) (CallResult, error) {
+func validateRawTTL(args map[string]any) error {
+	raw, exists := args["ttl_seconds"]
+	if !exists || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case uint64:
+		if v == 0 {
+			return &StrataError{Kind: "InvalidArgument", Reason: "INVALID_TTL", Message: "ttl_seconds must be >= 1", Attempts: 1}
+		}
+	case int:
+		if v < 1 {
+			return &StrataError{Kind: "InvalidArgument", Reason: "INVALID_TTL", Message: "ttl_seconds must be >= 1", Attempts: 1}
+		}
+	case int64:
+		if v < 1 {
+			return &StrataError{Kind: "InvalidArgument", Reason: "INVALID_TTL", Message: "ttl_seconds must be >= 1", Attempts: 1}
+		}
+	}
+	return nil
+}
+
+func (c *Client) postRPC(ctx context.Context, path string, payload map[string]any, isWrite bool) (CallResult, error) {
+	if c.closed.Load() {
+		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "CLIENT_CLOSED", Message: "StrataDB client has been closed", Attempts: 0}
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_JSON", Message: err.Error(), Attempts: 1}
 	}
+	endpoint := c.routing.selectEndpoint(c.extractKsKey(payload))
+	maxAttempts := c.maxRetries + 1
+	deadline := c.operationTimeout
+	if isWrite && c.writeRetryWindow < deadline {
+		deadline = c.writeRetryWindow
+	}
+	started := time.Now()
 	attempts := 0
+	immediateRedirects := 0
 	authRefreshed := false
-	for {
+	ambiguousWrite := false
+	var pendingFresh string
+	hasPendingFresh := false
+	lastErr := "operation timed out"
+
+	for (attempts < maxAttempts || hasPendingFresh) && time.Since(started) < deadline {
 		attempts++
-		token, err := c.tokens.getToken(ctx, false)
-		if err != nil {
-			return CallResult{}, err
+		var usedToken string
+		if hasPendingFresh {
+			usedToken = pendingFresh
+			pendingFresh = ""
+			hasPendingFresh = false
+		} else {
+			usedToken, err = c.tokens.getToken(ctx, false)
+			if err != nil {
+				return CallResult{}, err
+			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_URL", Message: err.Error(), Attempts: attempts}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout)
+		req, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint+path, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			cancel()
+			return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_URL", Message: reqErr.Error(), Attempts: attempts}
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		if usedToken != "" {
+			req.Header.Set("Authorization", "Bearer "+usedToken)
 		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			if attempts <= c.maxRetries {
-				time.Sleep(10 * time.Millisecond)
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			cancel()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return CallResult{}, ctx.Err()
+			}
+			ambiguousWrite = ambiguousWrite || isWrite
+			lastErr = doErr.Error()
+			if c.routing.recordFailure(endpoint) {
+				endpoint = c.routing.nextAlternateSeed(endpoint)
+			}
+			if attempts < maxAttempts && time.Since(started) < deadline {
+				if err := sleepCtx(ctx, computeBackoff(attempts, 0)); err != nil {
+					return CallResult{}, err
+				}
 				continue
 			}
-			return CallResult{}, &StrataError{
-				Kind:           "Unavailable",
-				Reason:         "CONNECTION_ERROR",
-				Message:        err.Error(),
-				OutcomeUnknown: true,
-				Attempts:       attempts,
-			}
+			return CallResult{}, &StrataError{Kind: "Timeout", Reason: "TIMEOUT", Message: lastErr, OutcomeUnknown: ambiguousWrite, Attempts: attempts}
 		}
 		raw, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		cancel()
 
-		parsed := map[string]any{}
-		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &parsed)
+		var parsed map[string]any
+		validJSON := len(bytes.TrimSpace(raw)) == 0
+		if validJSON {
+			parsed = map[string]any{}
+		} else {
+			validJSON = json.Unmarshal(raw, &parsed) == nil
 		}
+
 		if resp.StatusCode == http.StatusOK {
+			c.routing.recordSuccess(endpoint)
+			if !validJSON {
+				return CallResult{}, &StrataError{Kind: "Deserialization", Reason: "BAD_JSON", Message: "HTTP 200 response was not valid JSON", Attempts: attempts}
+			}
 			if mode, _ := parsed["mode"].(string); mode == "UNSPECIFIED" {
-				return CallResult{}, &StrataError{
-					Kind:     "Internal",
-					Reason:   "UNSPECIFIED_ENUM",
-					Message:  "server returned UNSPECIFIED enum value",
-					Attempts: attempts,
-				}
+				return CallResult{}, &StrataError{Kind: "Internal", Reason: "UNSPECIFIED_ENUM", Message: "server returned UNSPECIFIED enum value", Attempts: attempts}
 			}
 			return CallResult{Value: parsed, Attempts: attempts}, nil
 		}
+
 		if resp.StatusCode == http.StatusUnauthorized && c.tokens.canRefresh() && !authRefreshed {
 			authRefreshed = true
-			if _, refreshErr := c.tokens.getToken(ctx, true); refreshErr != nil {
+			fresh, refreshErr := c.tokens.refreshIfMatches(ctx, usedToken)
+			if refreshErr != nil {
 				return CallResult{}, refreshErr
+			}
+			pendingFresh = fresh
+			hasPendingFresh = true
+			continue
+		}
+
+		se := MapHTTPStatusToError(resp.StatusCode, parsed, attempts)
+		if se.Kind == "Moved" || se.Kind == "NotOwner" {
+			lastErr = se.Message
+			if se.RedirectEndpoint != "" && isHTTPEndpoint(se.RedirectEndpoint) {
+				endpoint = normalizeEndpointURL(se.RedirectEndpoint)
+			}
+			if immediateRedirects < MaxImmediateRedirects {
+				immediateRedirects++
+			} else if err := sleepCtx(ctx, computeBackoff(attempts, se.RetryAfterMs)); err != nil {
+				return CallResult{}, err
 			}
 			continue
 		}
-		se := MapHTTPStatusToError(resp.StatusCode, parsed, attempts)
-		if (resp.StatusCode == 429 || resp.StatusCode == 503) && attempts <= c.maxRetries {
-			waitMs := se.RetryAfterMs
-			if waitMs <= 0 {
-				waitMs = 10
+		if (resp.StatusCode == 429 || resp.StatusCode == 503) && attempts < maxAttempts {
+			ambiguousWrite = ambiguousWrite || isWrite
+			lastErr = se.Message
+			if c.routing.recordFailure(endpoint) {
+				endpoint = c.routing.nextAlternateSeed(endpoint)
 			}
-			if waitMs > 200 {
-				waitMs = 200
+			if err := sleepCtx(ctx, computeBackoff(attempts, se.RetryAfterMs)); err != nil {
+				return CallResult{}, err
 			}
-			time.Sleep(time.Duration(waitMs) * time.Millisecond)
 			continue
 		}
 		return CallResult{}, se
+	}
+	return CallResult{}, &StrataError{Kind: "Timeout", Reason: "TIMEOUT", Message: lastErr, OutcomeUnknown: ambiguousWrite, Attempts: attempts}
+}
+
+func (c *Client) extractKsKey(payload map[string]any) string {
+	switch ks := payload["keyspace"].(type) {
+	case map[string]string:
+		return ks["namespace"] + "/" + ks["keyspace"]
+	case map[string]any:
+		ns, _ := ks["namespace"].(string)
+		k, _ := ks["keyspace"].(string)
+		if ns != "" && k != "" {
+			return ns + "/" + k
+		}
+	}
+	return c.defaultKeyspace["namespace"] + "/" + c.defaultKeyspace["keyspace"]
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }

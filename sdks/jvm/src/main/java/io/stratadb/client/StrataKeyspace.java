@@ -13,7 +13,7 @@ public final class StrataKeyspace<T> {
             if (components == null || components.length == 0) {
                 throw new StrataException("InvalidArgument", "key must contain at least one component");
             }
-            return new StrataKey(List.of(components));
+            return new StrataKey(StrataRouting.normalizeKeyComponents(List.of(components)));
         }
     }
 
@@ -41,13 +41,24 @@ public final class StrataKeyspace<T> {
             String idempotencyKey,
             Long ttlSeconds,
             boolean neverExpire,
-            boolean returnPrevious) {
+            boolean returnPrevious,
+            String durability) {
+        public PutOptions(
+                DocVersion ifVersion,
+                boolean ifNotExists,
+                String idempotencyKey,
+                Long ttlSeconds,
+                boolean neverExpire,
+                boolean returnPrevious) {
+            this(ifVersion, ifNotExists, idempotencyKey, ttlSeconds, neverExpire, returnPrevious, null);
+        }
+
         public static PutOptions defaults() {
-            return new PutOptions(null, false, null, null, false, false);
+            return new PutOptions(null, false, null, null, false, false, null);
         }
 
         public static PutOptions ifNotExistsOnly() {
-            return new PutOptions(null, true, null, null, false, false);
+            return new PutOptions(null, true, null, null, false, false, null);
         }
     }
 
@@ -70,7 +81,9 @@ public final class StrataKeyspace<T> {
             List<StrataDocument<T>> documents,
             long filterErrors,
             QueryMetrics metrics,
-            int attempts) {}
+            int attempts,
+            String nextPageToken,
+            List<StrataRouting.QueryRecommendation> recommendations) {}
 
     public static final class PatchOp {
         private PatchOp() {}
@@ -113,11 +126,15 @@ public final class StrataKeyspace<T> {
     }
 
     private final StrataClient client;
+    private final String namespace;
+    private final String keyspace;
     private final Map<String, Object> keyspaceRef;
     private final DocumentCodec<T> codec;
 
     StrataKeyspace(StrataClient client, String namespace, String keyspace, DocumentCodec<T> codec) {
         this.client = client;
+        this.namespace = namespace;
+        this.keyspace = keyspace;
         this.keyspaceRef = Map.of("namespace", namespace, "keyspace", keyspace);
         this.codec = codec;
     }
@@ -128,8 +145,33 @@ public final class StrataKeyspace<T> {
         return Optional.ofNullable(parseOptionalDoc(res.value().get("document")));
     }
 
+    public List<Optional<StrataDocument<T>>> getMany(List<StrataKey> keys) {
+        List<Object> wireKeys = new ArrayList<>(keys.size());
+        for (StrataKey k : keys) {
+            wireKeys.add(k.components());
+        }
+        StrataClient.CallResult res =
+                client.getMany(Map.of("keyspace", keyspaceRef, "keys", wireKeys));
+        List<Optional<StrataDocument<T>>> out = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            out.add(Optional.empty());
+        }
+        if (res.value().get("items") instanceof List<?> items) {
+            for (int i = 0; i < items.size(); i++) {
+                if (items.get(i) instanceof Map<?, ?> m) {
+                    int idx = m.get("request_index") instanceof Number n ? n.intValue() : i;
+                    if (idx >= 0 && idx < out.size()) {
+                        out.set(idx, Optional.ofNullable(parseOptionalDoc(m.get("document"))));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
     public PutResult<T> put(StrataKey key, T document, PutOptions opts) {
         PutOptions o = opts == null ? PutOptions.defaults() : opts;
+        StrataRouting.validateTtlSeconds(o.ttlSeconds());
         Map<String, Object> req = new LinkedHashMap<>();
         req.put("keyspace", keyspaceRef);
         req.put("key", key.components());
@@ -140,6 +182,7 @@ public final class StrataKeyspace<T> {
         if (o.ttlSeconds() != null) req.put("ttl_seconds", o.ttlSeconds());
         if (o.neverExpire()) req.put("never_expire", true);
         if (o.returnPrevious()) req.put("return_previous", true);
+        if (o.durability() != null) req.put("durability", o.durability());
 
         StrataClient.CallResult res = client.put(req);
         return new PutResult<>(
@@ -176,7 +219,16 @@ public final class StrataKeyspace<T> {
                 res.attempts());
     }
 
+    public StrataClient.CallResult batch(List<Map<String, Object>> ops) {
+        return client.batch(Map.of("keyspace", keyspaceRef, "ops", ops));
+    }
+
     public ScanPage<T> scan(String pattern, String filterCel, int limit) {
+        return scan(pattern, filterCel, limit, null, false);
+    }
+
+    public ScanPage<T> scan(
+            String pattern, String filterCel, int limit, String pageToken, boolean includeMetrics) {
         List<KeyPatternParser.PatternElement> parsed = KeyPatternParser.parseKeyPattern(pattern);
         List<Object> segs = new ArrayList<>(parsed.size());
         for (KeyPatternParser.PatternElement el : parsed) {
@@ -186,9 +238,10 @@ public final class StrataKeyspace<T> {
         req.put("keyspace", keyspaceRef);
         req.put("pattern", segs);
         req.put("limit", limit > 0 ? limit : 100);
-        if (filterCel != null && !filterCel.isEmpty()) {
-            req.put("filter_cel", filterCel);
-        }
+        if (includeMetrics) req.put("include_metrics", true);
+        if (filterCel != null && !filterCel.isEmpty()) req.put("filter_cel", filterCel);
+        if (pageToken != null && !pageToken.isEmpty()) req.put("page_token", pageToken);
+
         StrataClient.CallResult res = client.scan(req);
         List<StrataDocument<T>> docs = new ArrayList<>();
         if (res.value().get("documents") instanceof List<?> arr) {
@@ -204,13 +257,76 @@ public final class StrataKeyspace<T> {
                             toLong(m.get("docs_returned")),
                             toLong(m.get("seeks")));
         }
-        return new ScanPage<>(docs, toLong(res.value().get("filter_errors")), metrics, res.attempts());
+        String nextTok =
+                res.value().get("next_page_token") instanceof String s && !s.isEmpty() ? s : null;
+        boolean hasFilter = filterCel != null && !filterCel.isEmpty();
+        return new ScanPage<>(
+                docs,
+                toLong(res.value().get("filter_errors")),
+                metrics,
+                res.attempts(),
+                nextTok,
+                StrataRouting.analyzeQuery(metrics, hasFilter));
+    }
+
+    /** Follows {@code next_page_token} across all pages of a scan. */
+    public List<StrataDocument<T>> scanAll(
+            String pattern, String filterCel, int pageLimit, boolean includeMetrics) {
+        List<StrataDocument<T>> all = new ArrayList<>();
+        String token = null;
+        while (true) {
+            ScanPage<T> page = scan(pattern, filterCel, pageLimit, token, includeMetrics);
+            all.addAll(page.documents());
+            if (page.nextPageToken() == null) break;
+            token = page.nextPageToken();
+        }
+        return all;
+    }
+
+    /** Executes an indexed scan with 10 s cached schema check and {@code sourceVersion} verify. */
+    @SuppressWarnings("unchecked")
+    public List<StrataDocument<T>> indexScan(
+            String indexName, String pattern, int limit, boolean allowPartial, boolean verifySourceVersion) {
+        client.checkIndexQueryable(namespace, keyspace, indexName, allowPartial);
+        DocumentCodec<Map<String, Object>> mapCodec =
+                new DocumentCodec<>() {
+                    @Override
+                    public Object toJson(Map<String, Object> v) {
+                        return v;
+                    }
+
+                    @Override
+                    public Map<String, Object> fromJson(Object raw) {
+                        return raw instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+                    }
+                };
+        StrataKeyspace<Map<String, Object>> idxKs =
+                new StrataKeyspace<>(client, namespace, keyspace + "." + indexName, mapCodec);
+        ScanPage<Map<String, Object>> page = idxKs.scan(pattern, null, limit);
+        if (page.documents().isEmpty()) return List.of();
+        List<StrataKey> keys = new ArrayList<>(page.documents().size());
+        List<Long> expVersions = new ArrayList<>(page.documents().size());
+        for (StrataDocument<Map<String, Object>> idxDoc : page.documents()) {
+            Object sk = idxDoc.value().get("sourceKey");
+            keys.add(sk instanceof List<?> l ? new StrataKey((List<Object>) l) : idxDoc.key());
+            expVersions.add(
+                    idxDoc.value().get("sourceVersion") instanceof Number n ? n.longValue() : null);
+        }
+        List<Optional<StrataDocument<T>>> fetched = getMany(keys);
+        List<StrataDocument<T>> out = new ArrayList<>();
+        for (int i = 0; i < fetched.size(); i++) {
+            Optional<StrataDocument<T>> opt = fetched.get(i);
+            if (opt.isEmpty()) continue;
+            StrataDocument<T> doc = opt.get();
+            Long exp = expVersions.get(i);
+            if (verifySourceVersion && exp != null && doc.version().position() < exp) continue;
+            out.add(doc);
+        }
+        return out;
     }
 
     private static Object patternElementToJson(KeyPatternParser.PatternElement el) {
-        if (el.any()) {
-            return "*";
-        }
+        if (el.any()) return "*";
         StrataKeyCodec.KeyElement elem = el.element();
         return switch (elem.type()) {
             case "string" -> elem.strValue();
@@ -231,8 +347,7 @@ public final class StrataKeyspace<T> {
     @SuppressWarnings("unchecked")
     private StrataDocument<T> parseDoc(Object raw) {
         if (!(raw instanceof Map<?, ?> rawMap)) {
-            throw new StrataException(
-                    "Deserialization", "expected JSON object for document entry");
+            throw new StrataException("Deserialization", "expected JSON object for document entry");
         }
         Map<String, Object> m = (Map<String, Object>) rawMap;
         List<Object> keyList = m.get("key") instanceof List<?> l ? (List<Object>) l : List.of();

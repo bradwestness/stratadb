@@ -13,7 +13,6 @@ public final class ChangeFeedProcessor {
 
     public record BatchOutcome(int processed, List<PoisonChange> deadLettered) {}
 
-    private final String consumerGroup;
     private final String policy;
     private final int maxAttempts;
     private final Consumer<PoisonChange> onPoison;
@@ -24,15 +23,19 @@ public final class ChangeFeedProcessor {
             String policy,
             int maxAttempts,
             Consumer<PoisonChange> onPoison) {
-        this.consumerGroup = consumerGroup;
         this.policy = policy == null ? "DeadLetter" : policy;
         this.maxAttempts = Math.max(1, maxAttempts);
         this.onPoison = onPoison;
     }
 
+    /** Canonical spec DLQ idempotency key ({@code dl:{partitionId}:{position}:{opIndex}}). */
+    public static String canonicalDeadLetterKey(String partitionId, long position, int opIndex) {
+        return "dl:" + partitionId + ":" + position + ":" + opIndex;
+    }
+
     public static String deadLetterIdempotencyKey(
             String consumerGroup, String partitionId, long position) {
-        return "dlq:" + consumerGroup + ":" + partitionId + ":" + position;
+        return canonicalDeadLetterKey(partitionId, position, 0);
     }
 
     public BatchOutcome processBatch(List<FeedRecord> records, Consumer<FeedRecord> handler) {
@@ -62,8 +65,7 @@ public final class ChangeFeedProcessor {
                                 rec,
                                 lastErr == null ? "unknown error" : lastErr.getMessage(),
                                 attempts,
-                                deadLetterIdempotencyKey(
-                                        consumerGroup, rec.partitionId(), rec.position()));
+                                canonicalDeadLetterKey(rec.partitionId(), rec.position(), 0));
                 if ("Stop".equals(policy)) {
                     throw new StrataException(
                             "PoisonStop", poison.reason(), "POISON_STOP", false, attempts, null);

@@ -2,7 +2,6 @@ package stratadb
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 )
@@ -17,8 +16,33 @@ type AccessToken struct {
 // the provider must bypass any local cache (e.g., after an HTTP 401 response).
 type TokenProvider func(ctx context.Context, forceRefresh bool) (AccessToken, error)
 
+// ValidateBearerToken enforces non-empty visible ASCII (`0x21..=0x7E`, no whitespace or CTLs).
+func ValidateBearerToken(token string) error {
+	if token == "" {
+		return &StrataError{
+			Kind:     "Unauthenticated",
+			Reason:   "EMPTY_TOKEN",
+			Message:  "bearer token must not be empty",
+			Attempts: 1,
+		}
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		if b < 0x21 || b > 0x7E {
+			return &StrataError{
+				Kind:     "Unauthenticated",
+				Reason:   "INVALID_TOKEN",
+				Message:  "bearer token contains invalid non-ASCII or whitespace characters",
+				Attempts: 1,
+			}
+		}
+	}
+	return nil
+}
+
 type tokenCache struct {
 	staticToken  string
+	staticErr    error
 	provider     TokenProvider
 	refreshAhead time.Duration
 	mu           sync.Mutex
@@ -28,10 +52,15 @@ type tokenCache struct {
 
 func newTokenCache(staticToken string, provider TokenProvider, refreshAhead time.Duration) *tokenCache {
 	if refreshAhead <= 0 {
-		refreshAhead = 60 * time.Second
+		refreshAhead = 5 * time.Minute
+	}
+	var staticErr error
+	if staticToken != "" {
+		staticErr = ValidateBearerToken(staticToken)
 	}
 	return &tokenCache{
 		staticToken:  staticToken,
+		staticErr:    staticErr,
 		provider:     provider,
 		refreshAhead: refreshAhead,
 	}
@@ -43,6 +72,9 @@ func (tc *tokenCache) canRefresh() bool {
 
 func (tc *tokenCache) getToken(ctx context.Context, forceRefresh bool) (string, error) {
 	if tc.provider == nil {
+		if tc.staticErr != nil {
+			return "", tc.staticErr
+		}
 		return tc.staticToken, nil
 	}
 	tc.mu.Lock()
@@ -51,6 +83,36 @@ func (tc *tokenCache) getToken(ctx context.Context, forceRefresh bool) (string, 
 	if !forceRefresh && tc.hasCached && !tc.isExpiring(tc.cached) {
 		return tc.cached.Token, nil
 	}
+	if forceRefresh {
+		tc.hasCached = false
+		tc.cached = AccessToken{}
+	}
+	return tc.fetchLocked(ctx, forceRefresh)
+}
+
+// refreshIfMatches coalesces concurrent 401 storms: if another goroutine already rotated away
+// from rejectedToken to a non-expired token, returns the rotated token without re-calling provider.
+func (tc *tokenCache) refreshIfMatches(ctx context.Context, rejectedToken string) (string, error) {
+	if tc.provider == nil {
+		if tc.staticErr != nil {
+			return "", tc.staticErr
+		}
+		return tc.staticToken, nil
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+
+	if tc.hasCached &&
+		tc.cached.Token != rejectedToken &&
+		(tc.cached.ExpiresAt.IsZero() || time.Now().Before(tc.cached.ExpiresAt)) {
+		return tc.cached.Token, nil
+	}
+	tc.hasCached = false
+	tc.cached = AccessToken{}
+	return tc.fetchLocked(ctx, true)
+}
+
+func (tc *tokenCache) fetchLocked(ctx context.Context, forceRefresh bool) (string, error) {
 	fresh, err := tc.provider(ctx, forceRefresh)
 	if err != nil {
 		return "", &StrataError{
@@ -60,13 +122,8 @@ func (tc *tokenCache) getToken(ctx context.Context, forceRefresh bool) (string, 
 			Attempts: 1,
 		}
 	}
-	if strings.TrimSpace(fresh.Token) == "" {
-		return "", &StrataError{
-			Kind:     "Unauthenticated",
-			Reason:   "EMPTY_TOKEN",
-			Message:  "token provider returned an empty token",
-			Attempts: 1,
-		}
+	if err := ValidateBearerToken(fresh.Token); err != nil {
+		return "", err
 	}
 	tc.cached = fresh
 	tc.hasCached = true
