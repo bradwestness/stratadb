@@ -14,6 +14,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageTags>stratadb;aspire;database;client;di;healthchecks</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
@@ -23,5 +24,6 @@
     <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="../../../../assets/icon.png" Pack="true" PackagePath="\" Link="icon.png" Visible="false" />
   </ItemGroup>
 </Project>
