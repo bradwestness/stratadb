@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Server P1 Multi-Partition Runtime, Live Split-Child Mounting & Physical Keyspace Purger (`stratadb-node`, `stratadb-server`)**:
+  - Added dynamic `PartitionRegistry` and per-partition `PartitionEnv` in `strata-server` (`crates/strata-server/src/grpc/partitions.rs`, `crates/strata-server/src/env/partition_env.rs`), enabling a running node to host multiple `(namespace, keyspace, partition_id)` partitions concurrently alongside its primary bootstrap partition with isolated `FormattedJournal` / in-memory logs.
+  - Wired live mounting and activation into `CreateKeyspace`, `ApplySchema`, `EnsureConsumer` (internal `{ks}.leases.{c}` and `{ks}.deadletter.{c}` keyspaces), `SplitPartition` (`left_child_id` and `right_child_id` with zero-copy inherited SST base overlay and zero restart), and startup catalog recovery (`mount_catalog_on_startup`, skipping sealed/dropped primary heads).
+  - Routed `StrataData` (`Get`, `Put`, `Patch`, `Delete`, `Batch`, `Scan`, `GetMany`, `Snapshot`) and `StrataFeed` (`Subscribe`, `Checkpoint`, `GetCheckpoints`) across dynamically mounted keyspaces and split children with keyspace-scoped soft-drop enforcement and `MOVED` redirects.
+  - Added crash-safe physical keyspace purger (`strata_node::catalog::purge_expired_dropped_keyspaces`) and background purger worker (`crates/strata-server/src/runtime/catalog_runtime.rs`) that physically deletes expired soft-dropped keyspaces (partition data, heads, consumers, routing, and `schema.json` last) and unmounts them from memory.
 - **Server P0 Security, RS256/ES256 JWKS, TLS/mTLS, KMS & HTTP Entrypoint Parity (`stratadb-node`, `stratadb-host`, `stratadb-server`)**:
   - Added deterministic `RS256` and `ES256` JWT signature verification and RFC 7517 JWKS parsing with strict algorithm-to-key binding (`crates/strata-node/src/security/jwks.rs`).
   - Wired `[network.security]` (`tls`, `peer_tls`, `auth`, `kms`) into `strata-node` startup and `RunningNode`, including a live HTTP JWKS fetcher with 24 h periodic refresh and coalesced, rate-limited unknown-`kid` refresh (`crates/strata-server/src/security/`).

@@ -26,6 +26,8 @@ use super::mutation_durability::{MutationArchive, OwnerStore};
 use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
+mod dynamic;
+mod dynamic_scan;
 mod get_many;
 mod mutation;
 mod oblog;
@@ -169,13 +171,16 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
+        let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
+        if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+            return dynamic::dynamic_get(&tracked.ctx, ns, ks, encoded_key, req.consistency).await;
+        }
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
             &tracked.ctx.keyspace,
         )?;
         routing_guard::ensure_active_keyspace_for_get(&tracked.ctx, req.consistency).await?;
-        let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
         check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
         if let Some(stateless) = tracked.ctx.stateless.read().await.clone() {
             let resp =
@@ -198,6 +203,18 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
+        if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+            let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+            let (domain_req, return_previous) = put_request_from_proto(req, true)?;
+            return dynamic::dynamic_put(
+                &tracked.ctx,
+                &ns_owned,
+                &ks_owned,
+                domain_req,
+                return_previous,
+            )
+            .await;
+        }
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -245,6 +262,11 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
+        if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+            let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+            let domain_req = patch_request_from_proto(req, true)?;
+            return dynamic::dynamic_patch(&tracked.ctx, &ns_owned, &ks_owned, domain_req).await;
+        }
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -288,6 +310,11 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
+        if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+            let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+            let domain_req = delete_request_from_proto(req, true)?;
+            return dynamic::dynamic_delete(&tracked.ctx, &ns_owned, &ks_owned, domain_req).await;
+        }
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -335,6 +362,18 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
+        if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+            let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+            let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
+            return dynamic::dynamic_batch(
+                &tracked.ctx,
+                &ns_owned,
+                &ks_owned,
+                domain_req,
+                &return_previous_flags,
+            )
+            .await;
+        }
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
             &tracked.ctx.namespace,
@@ -428,12 +467,16 @@ impl StrataData for StrataDataService {
             .ctx
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
-        ensure_active_keyspace(&tracked.ctx).await?;
+        routing_guard::ensure_active_keyspace_for(&tracked.ctx, ns, ks).await?;
+        let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
         snapshot::snapshot_op(
             tracked,
+            ns_owned,
+            ks_owned,
             req,
             verified.and_then(|v| v.effective_expires_at_s),
         )
+        .await
     }
 }
 

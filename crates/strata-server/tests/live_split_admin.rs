@@ -106,16 +106,31 @@ async fn live_admin_split_partition_publishes_routing_v2_and_returns_moved_on_pa
     assert_eq!(routing.routing_version, 2);
     assert_eq!(routing.partitions.iter().filter(|p| !p.sealed).count(), 2);
 
-    // Writing to the split parent now returns structured MOVED with v2 routing!
-    let err = data
-        .put(v1::PutRequest {
+    // Snapshot explicitly targeting the sealed parent returns structured MOVED with v2 routing.
+    assert_sealed_parent_snapshot_moved(&mut data).await;
+    // Live keyspace reads & writes seamlessly route to the newly mounted child partitions
+    // (`p0_left` and `p0_right`) with zero restart, preserving inherited docs.
+    assert_live_split_children_serve_reads_and_writes(&mut data).await;
+
+    node.shutdown().await.expect("shutdown");
+}
+
+async fn assert_sealed_parent_snapshot_moved(
+    data: &mut StrataDataClient<tonic::transport::Channel>,
+) {
+    let mut snap_stream = data
+        .snapshot(v1::SnapshotRequest {
             keyspace: Some(ks_ref("default", "default")),
-            key: Some(str_key(&["t1", "doc2"])),
-            json: Bytes::from_static(br#"{"new":true}"#),
-            ..v1::PutRequest::default()
+            partition_id: "p0".to_owned(),
+            ..v1::SnapshotRequest::default()
         })
         .await
-        .expect_err("split parent rejects writes with MOVED");
+        .expect("open snapshot stream")
+        .into_inner();
+    let err = snap_stream
+        .message()
+        .await
+        .expect_err("sealed parent snapshot rejects with MOVED");
     assert_eq!(err.code(), Code::FailedPrecondition);
     let detail = decode_error_detail(err.details()).expect("decode MOVED detail");
     assert_eq!(detail.info.as_ref().unwrap().reason, "MOVED");
@@ -123,6 +138,48 @@ async fn live_admin_split_partition_publishes_routing_v2_and_returns_moved_on_pa
         detail.detail,
         Some(v1::error_detail::Detail::Moved(m)) if m.routing_version == 2
     ));
+}
 
-    node.shutdown().await.expect("shutdown");
+async fn assert_live_split_children_serve_reads_and_writes(
+    data: &mut StrataDataClient<tonic::transport::Channel>,
+) {
+    for t in ["t1", "t2", "t3", "t4"] {
+        let got = data
+            .get(v1::GetRequest {
+                keyspace: Some(ks_ref("default", "default")),
+                key: Some(str_key(&[t, "doc1"])),
+                ..v1::GetRequest::default()
+            })
+            .await
+            .expect("get inherited doc after split")
+            .into_inner();
+        assert!(
+            got.document.is_some(),
+            "inherited doc {t}/doc1 should be readable after split"
+        );
+    }
+    for (tenant, side) in [("t1", "left"), ("t4", "right")] {
+        data.put(v1::PutRequest {
+            keyspace: Some(ks_ref("default", "default")),
+            key: Some(str_key(&[tenant, "doc2"])),
+            json: Bytes::from(format!(r#"{{"new":"{side}"}}"#)),
+            ..v1::PutRequest::default()
+        })
+        .await
+        .expect("put to child after split");
+    }
+    let scan = data
+        .scan(v1::ScanRequest {
+            keyspace: Some(ks_ref("default", "default")),
+            pattern: Some(v1::KeyPattern {
+                components: vec![v1::KeyComponentMatcher {
+                    matcher: Some(v1::key_component_matcher::Matcher::Any(true)),
+                }],
+            }),
+            ..v1::ScanRequest::default()
+        })
+        .await
+        .expect("scan across split children")
+        .into_inner();
+    assert_eq!(scan.documents.len(), 6);
 }

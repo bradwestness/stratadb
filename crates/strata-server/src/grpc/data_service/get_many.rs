@@ -29,6 +29,14 @@ pub(super) async fn handle_get_many(
     req: v1::GetManyRequest,
 ) -> Result<Response<GetManyStream>, Status> {
     validate_get_many_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (ns, ks) = {
+        let (ns, ks) = strata_proto::validate::validate_keyspace_ref(req.keyspace.as_ref())
+            .map_err(|e| map_proto_error(&e))?;
+        (ns.to_owned(), ks.to_owned())
+    };
+    if ctx.partitions.has_keyspace(&ns, &ks).await {
+        return super::dynamic::dynamic_get_many(ctx, &ns, &ks, req).await;
+    }
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
     ensure_active_keyspace(ctx).await?;
 

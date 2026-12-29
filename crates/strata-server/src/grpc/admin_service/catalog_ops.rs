@@ -276,7 +276,7 @@ pub(super) async fn create_keyspace_op(
     let initial_partition_id = if namespace == ctx.namespace && keyspace == ctx.keyspace {
         ctx.partition_id.clone()
     } else {
-        format!("{namespace}_{keyspace}_p0")
+        String::new()
     };
     let params = CreateKeyspaceParams {
         generation: DEFAULT_GENERATION,
@@ -302,6 +302,15 @@ pub(super) async fn create_keyspace_op(
     .await?
     .map_err(|e| map_catalog_error(&e))?;
     sync_local_schema_limits(ctx, namespace, keyspace, &created.schema).await;
+    if let Err(err) = ctx
+        .partitions
+        .mount_keyspace_partitions(ctx, &created.schema, &created.routing)
+        .await
+    {
+        return Err(Status::internal(format!(
+            "mount created keyspace {namespace}/{keyspace}: {err}"
+        )));
+    }
     Ok(v1::CreateKeyspaceResponse {
         spec: Some(schema_to_proto(&created.schema)),
         routing_version: created.routing.version.get(),

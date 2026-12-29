@@ -100,6 +100,9 @@ pub(super) async fn activate_starting_owner(
     if head.owner != ctx.node_id {
         return recover_starting_replica(ctx, replica, head.epoch).await;
     }
+    if head.state != strata_node::coord::PartitionState::Active {
+        return Ok(Startup::Ready);
+    }
     if head.shared_a5_since_epoch.is_some() {
         anyhow::ensure!(
             ctx.staged_a5

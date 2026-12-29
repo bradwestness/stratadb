@@ -1,8 +1,9 @@
-//! `StrataAdmin::SplitPartition` RPC handler backed by `strata_node::split`.
+//! `StrataAdmin::SplitPartition` RPC handler backed by `strata_node::split`, immediately
+//! mounting and activating the resulting child partitions live on the owning node.
 
 use std::num::NonZeroU64;
 
-use strata_node::catalog::load_keyspace_schema;
+use strata_node::catalog::{CatalogError, KeyspaceSchema, KeyspaceState, load_keyspace_schema};
 use strata_node::split::{SplitRequest, execute_metadata_only_split};
 use strata_proto::v1;
 use strata_proto::validate::{validate_keyspace_ref, validate_split_partition_request};
@@ -11,7 +12,8 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use crate::grpc::{
-    ServerContext, map_proto_error, map_split_error, not_owner_status, wait_for_shutdown,
+    ServerContext, map_catalog_error, map_proto_error, map_split_error, not_owner_status,
+    wait_for_shutdown,
 };
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -24,43 +26,11 @@ pub(super) async fn split_partition_op(
     validate_split_partition_request(&req).map_err(|e| map_proto_error(&e))?;
     let (namespace, keyspace) =
         validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
-    if namespace != ctx.namespace
-        || keyspace != ctx.keyspace
-        || req.partition_id != ctx.partition_id
-    {
-        return Err(Status::not_found(format!(
-            "partition {}/{}/{} is not hosted on this node",
-            namespace, keyspace, req.partition_id
-        )));
-    }
-    let Some(store_handle) = ctx.owner_store().await else {
-        return Err(not_owner_status(
-            String::new(),
-            Vec::new(),
-            format!(
-                "node {:?} does not own partition {:?}",
-                ctx.node_id, ctx.partition_id
-            ),
-        ));
-    };
 
-    let group_depth = tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => {
-            return Err(Status::unavailable("server shutting down"));
-        }
-        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, namespace, keyspace) => {
-            res.ok().and_then(|(s, _)| (s.group_depth > 0).then_some(s.group_depth as usize))
-        }
-    };
-
-    let mut guard = tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => {
-            return Err(Status::unavailable("server shutting down"));
-        }
-        guard = store_handle.lock() => guard,
-    };
+    let schema = load_active_split_schema(ctx, namespace, keyspace, shutdown_rx).await?;
+    let group_depth = schema
+        .as_ref()
+        .and_then(|s| (s.group_depth > 0).then_some(s.group_depth as usize));
 
     let split_req = SplitRequest {
         generation: DEFAULT_GENERATION,
@@ -73,15 +43,21 @@ pub(super) async fn split_partition_op(
         right_child_owner: None,
         crash_after: None,
     };
-    let outcome = tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => {
-            return Err(Status::unavailable("server shutting down"));
-        }
-        res = execute_metadata_only_split(ctx.env.as_ref(), &mut guard, split_req) => {
-            res.map_err(|e| map_split_error(&e))?
-        }
-    };
+
+    let outcome = execute_split_on_target(
+        ctx,
+        namespace,
+        keyspace,
+        &req.partition_id,
+        split_req,
+        shutdown_rx,
+    )
+    .await?;
+    ctx.partitions
+        .mount_split_children(ctx, namespace, keyspace, schema.as_ref(), &outcome)
+        .await
+        .map_err(|err| Status::internal(format!("mount split child partitions: {err}")))?;
+
     Ok(v1::SplitPartitionResponse {
         parent_partition_id: outcome.parent_partition_id,
         left_child_id: outcome.left_child_id,
@@ -90,4 +66,115 @@ pub(super) async fn split_partition_op(
         seal_position: outcome.seal_position.0,
         routing_version: outcome.routing_version.get(),
     })
+}
+
+async fn load_active_split_schema(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<KeyspaceSchema>, Status> {
+    let loaded = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, namespace, keyspace) => res,
+    };
+    match loaded {
+        Ok((schema, _)) => match schema.state {
+            KeyspaceState::Active => Ok(Some(schema)),
+            KeyspaceState::Dropped => Err(map_catalog_error(&CatalogError::KeyspaceDropped {
+                namespace: schema.namespace,
+                keyspace: schema.keyspace,
+                purge_after_ms: schema.purge_after_ms.unwrap_or(0),
+            })),
+            KeyspaceState::Purging => Err(map_catalog_error(&CatalogError::KeyspacePurging {
+                namespace: schema.namespace,
+                keyspace: schema.keyspace,
+                purge_after_ms: schema.purge_after_ms.unwrap_or(0),
+            })),
+        },
+        Err(CatalogError::KeyspaceNotFound { .. })
+            if namespace == ctx.namespace && keyspace == ctx.keyspace =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(map_catalog_error(&err)),
+    }
+}
+
+async fn execute_split_on_target(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    partition_id: &str,
+    split_req: SplitRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<strata_node::split::SplitOutcome, Status> {
+    if let Some(part) = ctx.partitions.find_by_id(partition_id).await {
+        if part.namespace != namespace || part.keyspace != keyspace {
+            return Err(Status::not_found(format!(
+                "partition {namespace}/{keyspace}/{partition_id} is not hosted on this node"
+            )));
+        }
+        let mut guard = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                return Err(Status::unavailable("server shutting down"));
+            }
+            guard = part.store.lock() => guard,
+        };
+        let mut force_cancel = ctx.subscribe_force_cancel();
+        let res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut force_cancel) => {
+                Err(Status::unavailable("server shutting down"))
+            }
+            res = execute_metadata_only_split(part.env.as_ref(), &mut guard, split_req) => {
+                res.map_err(|e| map_split_error(&e))
+            }
+        };
+        let stepped_down = guard.owner().is_stepped_down();
+        drop(guard);
+        if res.is_err() && stepped_down {
+            ctx.partitions
+                .deactivate_in_keyspace(namespace, keyspace, partition_id)
+                .await;
+        }
+        return res;
+    }
+
+    if namespace != ctx.namespace || keyspace != ctx.keyspace || partition_id != ctx.partition_id {
+        return Err(Status::not_found(format!(
+            "partition {namespace}/{keyspace}/{partition_id} is not hosted on this node"
+        )));
+    }
+    let Some(store_handle) = ctx.owner_store().await else {
+        return Err(not_owner_status(
+            String::new(),
+            Vec::new(),
+            format!(
+                "node {:?} does not own partition {:?}",
+                ctx.node_id, ctx.partition_id
+            ),
+        ));
+    };
+    let mut guard = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        guard = store_handle.lock() => guard,
+    };
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut force_cancel) => {
+            Err(Status::unavailable("server shutting down"))
+        }
+        res = execute_metadata_only_split(ctx.env.as_ref(), &mut guard, split_req) => {
+            res.map_err(|e| map_split_error(&e))
+        }
+    }
 }

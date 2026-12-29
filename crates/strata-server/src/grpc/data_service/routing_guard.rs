@@ -39,6 +39,15 @@ impl KeyspaceDropCache {
 /// Rejects data/feed operations against a soft-dropped keyspace with `NOT_FOUND`
 /// (`KEYSPACE_DROPPED` + `purge_after` metadata, `specs/proto.md` §5).
 pub(crate) async fn ensure_active_keyspace(ctx: &ServerContext) -> Result<(), Status> {
+    ensure_active_keyspace_for(ctx, &ctx.namespace, &ctx.keyspace).await
+}
+
+/// Rejects operations against soft-dropped `(namespace, keyspace)` with `NOT_FOUND`.
+pub(crate) async fn ensure_active_keyspace_for(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+) -> Result<(), Status> {
     let mut shutdown_rx = ctx.subscribe_shutdown();
     if *shutdown_rx.borrow() {
         return Err(Status::unavailable("server shutting down"));
@@ -51,13 +60,21 @@ pub(crate) async fn ensure_active_keyspace(ctx: &ServerContext) -> Result<(), St
         res = load_keyspace_schema(
             ctx.env.primary_store(),
             NonZeroU64::MIN,
-            &ctx.namespace,
-            &ctx.keyspace,
+            namespace,
+            keyspace,
         ) => res,
     };
+    let is_primary = namespace == ctx.namespace && keyspace == ctx.keyspace;
     match res {
         Ok((schema, _)) => {
-            update_cached_drop_state_from_schema(ctx, &schema);
+            let dropped =
+                (schema.state != KeyspaceState::Active).then(|| schema.purge_after_ms.unwrap_or(0));
+            if is_primary {
+                update_cached_drop_state_from_schema(ctx, &schema);
+            }
+            ctx.partitions
+                .set_keyspace_dropped(namespace, keyspace, dropped)
+                .await;
             if schema.state == KeyspaceState::Dropped {
                 return Err(map_catalog_error(&CatalogError::KeyspaceDropped {
                     namespace: schema.namespace,
@@ -65,11 +82,27 @@ pub(crate) async fn ensure_active_keyspace(ctx: &ServerContext) -> Result<(), St
                     purge_after_ms: schema.purge_after_ms.unwrap_or(0),
                 }));
             }
+            if schema.state == KeyspaceState::Purging {
+                return Err(map_catalog_error(&CatalogError::KeyspacePurging {
+                    namespace: schema.namespace,
+                    keyspace: schema.keyspace,
+                    purge_after_ms: schema.purge_after_ms.unwrap_or(0),
+                }));
+            }
             Ok(())
         }
-        Err(CatalogError::KeyspaceNotFound { .. }) => {
-            update_cached_drop_state(ctx, 0, None);
-            Ok(())
+        Err(err @ CatalogError::KeyspaceNotFound { .. }) => {
+            if is_primary {
+                update_cached_drop_state(ctx, 0, None);
+                ctx.partitions
+                    .set_keyspace_dropped(namespace, keyspace, None)
+                    .await;
+                return Ok(());
+            }
+            ctx.partitions
+                .set_keyspace_dropped(namespace, keyspace, None)
+                .await;
+            Err(map_catalog_error(&err))
         }
         Err(err) => Err(map_catalog_error(&err)),
     }
@@ -127,7 +160,7 @@ pub(super) async fn ensure_active_keyspace_for_get(
 
 pub(crate) fn update_cached_drop_state_from_schema(ctx: &ServerContext, schema: &KeyspaceSchema) {
     let dropped =
-        (schema.state == KeyspaceState::Dropped).then(|| schema.purge_after_ms.unwrap_or(0));
+        (schema.state != KeyspaceState::Active).then(|| schema.purge_after_ms.unwrap_or(0));
     update_cached_drop_state(ctx, schema.state_version.get(), dropped);
 }
 
@@ -208,12 +241,23 @@ pub(super) async fn check_owner_keys_in_range(
 /// Builds a structured `MOVED` status populated with the latest catalog routing table when
 /// available, or the partition's current head route as fallback.
 pub(super) async fn build_moved_status(ctx: &ServerContext, head: &PartitionHead) -> Status {
+    build_moved_status_for(ctx, &ctx.namespace, &ctx.keyspace, head).await
+}
+
+/// Builds a structured `MOVED` status populated with the latest catalog routing table for
+/// `(namespace, keyspace)`.
+pub(super) async fn build_moved_status_for(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    head: &PartitionHead,
+) -> Status {
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let store = ctx.env.primary_store();
     let loaded = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => None,
-        res = load_latest_routing(store, NonZeroU64::MIN, &ctx.namespace, &ctx.keyspace) => {
+        res = load_latest_routing(store, NonZeroU64::MIN, namespace, keyspace) => {
             res.ok().map(|(table, _)| table)
         }
     };

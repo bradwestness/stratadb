@@ -333,7 +333,6 @@ async fn provision_internal_keyspace<E: Env>(
     internal_ks: &str,
     key_levels: Vec<KeyLevelDef>,
 ) -> Result<(), CatalogError> {
-    let initial_pid = format!("p-{internal_ks}");
     let _ = create_keyspace_catalog(
         env,
         CreateKeyspaceParams {
@@ -348,7 +347,7 @@ async fn provision_internal_keyspace<E: Env>(
             feed_images: FeedImagePolicy::New,
             default_ttl_s: None,
             indexes: Vec::new(),
-            initial_partition_id: initial_pid,
+            initial_partition_id: String::new(),
             owner_node_id: params.owner_node_id.clone(),
             replica_node_ids: params.replica_node_ids.clone(),
             if_not_exists: true,

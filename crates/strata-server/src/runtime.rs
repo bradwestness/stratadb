@@ -8,42 +8,48 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use strata_node::TierProfile;
-use strata_node::coord::{
-    LivenessRenewer, NodeCapabilities, PartitionHead, reserve_boot_incarnation,
-};
+#[cfg(test)]
+use strata_node::coord::LivenessRenewer;
+use strata_node::coord::{PartitionHead, reserve_boot_incarnation};
 use strata_node::oblog::OblogConfig;
 use strata_proto::peer_codec::validate_identifier;
 use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
+#[cfg(test)]
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::archive_runtime;
 use crate::config::{NetworkConfig, ServerConfig};
 use crate::env::{ServerEnv, boot_node};
-use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::grpc::ServerContext;
+#[cfg(test)]
+use crate::grpc::wait_for_shutdown;
 use crate::http_gateway::HttpGatewayHandle;
 use crate::protected_takeover::TakeoverPolicy;
 use crate::security::PreparedSecurity;
 
 mod base_adoption;
+mod catalog_runtime;
 mod compaction_runtime;
 mod expiry_runtime;
 mod fold_runtime;
 mod gc_runtime;
 mod journal_reclaim;
+mod liveness_runtime;
 mod oblog_runtime;
 mod owner_startup;
 mod partition_startup;
 mod replica_reads;
+use catalog_runtime::spawn_keyspace_purger_task;
+#[cfg(test)]
+pub(crate) use liveness_runtime::spawn_liveness_task_with_interval;
+use liveness_runtime::{build_liveness_renewer, spawn_liveness_task};
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{owner_recovery_unavailable, try_install_activated_store};
 use partition_startup::StartupPartition;
 pub use partition_startup::capture_archived_recovery_prefix;
 pub(crate) use partition_startup::{ReclaimedStartupTarget, retry_reclaimed_proof};
-
-/// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
-const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Maximum time [`RunningNode::shutdown`] waits for in-flight HTTP/2 streams (including
 /// flow-control-stalled clients) to drain after `GOAWAY` before aborting the server task.
@@ -58,6 +64,7 @@ pub struct RunningNode {
     server_task: Option<JoinHandle<Result<(), tonic::transport::Error>>>,
     liveness_task: Option<JoinHandle<()>>,
     jwks_task: Option<JoinHandle<()>>,
+    keyspace_purger_task: Option<JoinHandle<()>>,
     http_gateway: Option<HttpGatewayHandle>,
     partition_task: Option<JoinHandle<Result<()>>>,
     bootstrap_archive_task: Option<JoinHandle<Result<()>>>,
@@ -141,6 +148,8 @@ impl RunningNode {
         let started = Box::pin(security.start_services(listener, &ctx, &cfg.network)).await?;
         let liveness_task =
             spawn_liveness_task(Arc::clone(&ctx.env), renewer, ctx.subscribe_shutdown());
+        let keyspace_purger_task =
+            spawn_keyspace_purger_task(Arc::clone(&ctx), ctx.subscribe_shutdown());
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let running = Self {
@@ -151,6 +160,7 @@ impl RunningNode {
             server_task: Some(started.server_task),
             liveness_task: Some(liveness_task),
             jwks_task: started.jwks_task,
+            keyspace_purger_task: Some(keyspace_purger_task),
             http_gateway: started.http_gateway,
             partition_task: None,
             bootstrap_archive_task,
@@ -189,29 +199,6 @@ impl RunningNode {
     }
 }
 
-fn build_liveness_renewer(
-    node_cfg: &strata_node::NodeConfig,
-    advertise_addr: &str,
-    incarnation: std::num::NonZeroU64,
-    partition_id: &str,
-    is_stateless: bool,
-) -> Result<LivenessRenewer> {
-    let mut renewer = LivenessRenewer::new(
-        &node_cfg.node_id,
-        &node_cfg.zone,
-        advertise_addr,
-        incarnation.get(),
-    )
-    .context("construct liveness renewer")?;
-    if is_stateless {
-        renewer
-            .set_capabilities(NodeCapabilities::stateless(0))
-            .context("set stateless node capabilities")?;
-        renewer.set_oblog_owned([partition_id.to_owned()]);
-    }
-    Ok(renewer)
-}
-
 impl RunningNode {
     async fn complete_startup(
         mut self,
@@ -227,6 +214,10 @@ impl RunningNode {
                 return Err(err);
             }
         };
+        if let Err(err) = Box::pin(self.ctx.partitions.mount_catalog_on_startup(&self.ctx)).await {
+            let _ = self.shutdown().await;
+            return Err(err);
+        }
         self.ctx.set_ready(startup.is_ready());
         self.partition_task = Some(spawn_partition_task(
             &self.ctx,
@@ -303,6 +294,9 @@ impl RunningNode {
         if let Some(task) = self.jwks_task.take() {
             let _ = task.await;
         }
+        if let Some(task) = self.keyspace_purger_task.take() {
+            let _ = task.await;
+        }
         if let Some(task) = self.liveness_task.take() {
             let _ = task.await;
         }
@@ -363,6 +357,9 @@ impl Drop for RunningNode {
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
         if let Some(task) = self.jwks_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.keyspace_purger_task.take() {
             task.abort();
         }
         if let Some(task) = self.liveness_task.take() {
@@ -451,44 +448,6 @@ fn spawn_grpc_server(
                 wait_for_shutdown(&mut shutdown_rx).await;
             })
             .await
-    })
-}
-
-fn spawn_liveness_task(
-    env: Arc<ServerEnv>,
-    renewer: LivenessRenewer,
-    shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    spawn_liveness_task_with_interval(env, renewer, shutdown_rx, LIVENESS_RENEW_INTERVAL)
-}
-
-pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
-    env: Arc<E>,
-    mut renewer: LivenessRenewer,
-    mut shutdown_rx: watch::Receiver<bool>,
-    interval: Duration,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown_rx) => break,
-                () = tokio::time::sleep(interval) => {}
-            }
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let renew_fut = renewer.renew(env.as_ref());
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown_rx) => break,
-                res = renew_fut => {
-                    if let Err(err) = res {
-                        tracing::warn!(error = %err, "periodic node liveness renewal failed");
-                    }
-                }
-            }
-        }
     })
 }
 

@@ -26,6 +26,8 @@ pub enum KeyspaceState {
     #[default]
     Active,
     Dropped,
+    /// Terminal state entered via CAS before physical deletion begins.
+    Purging,
 }
 
 /// Declared type of one hierarchical tuple key level (`specs/formats.md` §2.2).
@@ -284,6 +286,11 @@ fn validate_schema_transition(
     {
         return Err(CatalogError::InvalidSchema(
             "cannot change immutable keyspace identity fields".to_owned(),
+        ));
+    }
+    if previous.state == KeyspaceState::Purging && next.state != KeyspaceState::Purging {
+        return Err(CatalogError::InvalidSchema(
+            "cannot transition a purging keyspace back to active or dropped".to_owned(),
         ));
     }
     let version_advanced = next.schema_version >= previous.schema_version

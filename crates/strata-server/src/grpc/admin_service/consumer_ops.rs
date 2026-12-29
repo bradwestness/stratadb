@@ -50,6 +50,30 @@ pub(super) async fn ensure_consumer_op(
             res.map_err(|e| map_catalog_error(&e))?
         }
     };
+    for internal_ks in [&outcome.lease_keyspace, &outcome.deadletter_keyspace] {
+        let store = ctx.env.primary_store();
+        if let (Ok((schema, _)), Ok((routing, _))) = (
+            strata_node::catalog::load_keyspace_schema(
+                store,
+                DEFAULT_GENERATION,
+                namespace,
+                internal_ks,
+            )
+            .await,
+            strata_node::catalog::load_latest_routing(
+                store,
+                DEFAULT_GENERATION,
+                namespace,
+                internal_ks,
+            )
+            .await,
+        ) {
+            let _ = ctx
+                .partitions
+                .mount_keyspace_partitions(ctx, &schema, &routing)
+                .await;
+        }
+    }
     Ok(v1::EnsureConsumerResponse {
         consumer_group: outcome.record.consumer,
         lease_keyspace: outcome.lease_keyspace,

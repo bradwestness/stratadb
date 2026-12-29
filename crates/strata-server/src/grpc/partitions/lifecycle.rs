@@ -1,0 +1,315 @@
+//! Startup catalog mounting and physical keyspace purge + unmount reconciliation
+//! for [`PartitionRegistry`].
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use strata_node::catalog::{
+    CatalogError, KeyspaceSchema, KeyspaceState, PartitionRoutingEntry, PurgeReport, RoutingTable,
+    decode_hex, list_all_keyspace_schemas, load_keyspace_schema, load_latest_routing,
+    purge_expired_keyspace,
+};
+use strata_node::coord::{KeyRangeHex, PartitionHead, PartitionState, create_head, load_head};
+use strata_node::doc::DocStoreConfig;
+use strata_substrate::{Clock, Env, StoreError, VersionToken};
+
+use crate::grpc::ServerContext;
+
+use super::split_recovery::reconcile_pending_splits;
+use super::{
+    DEFAULT_GENERATION, MountedPartition, PartitionRegistry, open_and_activate_partition,
+    validate_existing_owner,
+};
+
+impl PartitionRegistry {
+    /// Mounts all active partitions for `(schema, routing)` owned by `ctx.node_id` atomically,
+    /// reconciling any unfinished split intents or sealed parents first.
+    pub async fn mount_keyspace_partitions(
+        &self,
+        ctx: &ServerContext,
+        schema: &KeyspaceSchema,
+        routing: &RoutingTable,
+    ) -> Result<()> {
+        if schema.state != KeyspaceState::Active {
+            self.set_keyspace_dropped(&schema.namespace, &schema.keyspace, schema.purge_after_ms)
+                .await;
+            return Ok(());
+        }
+        self.set_keyspace_dropped(&schema.namespace, &schema.keyspace, None)
+            .await;
+
+        let routing = reconcile_pending_splits(ctx, schema, routing.clone()).await?;
+        let doc_cfg = doc_config_from_schema(schema);
+        let _mount_guard = self.mount_lock.lock().await;
+        let prepared = self
+            .prepare_active_partitions(ctx, schema, &routing, &doc_cfg)
+            .await?;
+        self.register_prepared_partitions(&schema.namespace, &schema.keyspace, &prepared)
+            .await
+    }
+
+    async fn prepare_active_partitions(
+        &self,
+        ctx: &ServerContext,
+        schema: &KeyspaceSchema,
+        routing: &RoutingTable,
+        doc_cfg: &DocStoreConfig,
+    ) -> Result<Vec<Arc<MountedPartition>>> {
+        let mut prepared = Vec::new();
+        for part in &routing.partitions {
+            if part.sealed || part.owner != ctx.node_id {
+                continue;
+            }
+            if part.partition_id == ctx.partition_id
+                && schema.namespace == ctx.namespace
+                && schema.keyspace == ctx.keyspace
+            {
+                continue;
+            }
+            let (head, token) = ensure_or_load_dynamic_head(ctx, part).await?;
+            if head.state != PartitionState::Active || head.owner != ctx.node_id {
+                continue;
+            }
+            let mounted = match self.find_by_id(&head.partition_id).await {
+                Some(existing) => {
+                    validate_existing_owner(&existing, &schema.namespace, &schema.keyspace)?;
+                    existing
+                }
+                None => {
+                    open_and_activate_partition(
+                        ctx,
+                        &schema.namespace,
+                        &schema.keyspace,
+                        head,
+                        token,
+                        doc_cfg.clone(),
+                    )
+                    .await?
+                }
+            };
+            prepared.push(mounted);
+        }
+        Ok(prepared)
+    }
+
+    async fn register_prepared_partitions(
+        &self,
+        namespace: &str,
+        keyspace: &str,
+        prepared: &[Arc<MountedPartition>],
+    ) -> Result<()> {
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.write().await;
+        for part in prepared {
+            if let Some(existing) = guard.by_id.get(&part.partition_id) {
+                validate_existing_owner(existing, namespace, keyspace)?;
+            } else {
+                guard
+                    .by_id
+                    .insert(part.partition_id.clone(), Arc::clone(part));
+            }
+        }
+        let entry = guard
+            .by_keyspace
+            .entry((namespace.to_owned(), keyspace.to_owned()))
+            .or_default();
+        for part in prepared {
+            if !entry.contains(&part.partition_id) {
+                entry.push(part.partition_id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Discovers and mounts active catalog keyspaces and split children owned by `ctx.node_id` on
+    /// startup, propagating catalog/mount errors rather than exposing a half-mounted node.
+    pub async fn mount_catalog_on_startup(&self, ctx: &ServerContext) -> Result<()> {
+        let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), DEFAULT_GENERATION)
+            .await
+            .context("list catalog keyspace schemas on startup")?;
+        for schema in schemas {
+            if schema.state != KeyspaceState::Active {
+                self.set_keyspace_dropped(
+                    &schema.namespace,
+                    &schema.keyspace,
+                    schema.purge_after_ms,
+                )
+                .await;
+                continue;
+            }
+            let routing = match load_latest_routing(
+                ctx.env.primary_store(),
+                DEFAULT_GENERATION,
+                &schema.namespace,
+                &schema.keyspace,
+            )
+            .await
+            {
+                Ok((routing, _)) => routing,
+                Err(CatalogError::RoutingNotFound { .. }) => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "load routing for {}/{} on startup",
+                            schema.namespace, schema.keyspace
+                        )
+                    });
+                }
+            };
+            self.mount_keyspace_partitions(ctx, &schema, &routing)
+                .await
+                .with_context(|| {
+                    format!(
+                        "mount catalog keyspace {}/{} on startup",
+                        schema.namespace, schema.keyspace
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Physically purges any soft-dropped keyspaces past `purge_after_ms`, unmounting each
+    /// keyspace as soon as its purge completes and reconciling keyspaces purged by peer nodes.
+    pub async fn purge_expired_keyspaces(
+        &self,
+        ctx: &ServerContext,
+    ) -> Result<PurgeReport, CatalogError> {
+        let store = ctx.env.primary_store();
+        let now_ms = ctx.env.clock().wall().0 / 1_000;
+        let schemas = list_all_keyspace_schemas(store, DEFAULT_GENERATION).await?;
+
+        let mut report = PurgeReport::default();
+        let mut surviving = BTreeSet::new();
+        let mut first_err: Option<CatalogError> = None;
+
+        for schema in schemas {
+            let key = (schema.namespace.clone(), schema.keyspace.clone());
+            let eligible = schema.state == KeyspaceState::Purging
+                || (schema.state == KeyspaceState::Dropped
+                    && schema.purge_after_ms.is_some_and(|p| p <= now_ms));
+            if !eligible {
+                surviving.insert(key);
+                continue;
+            }
+            match purge_expired_keyspace(
+                ctx.env.as_ref(),
+                DEFAULT_GENERATION,
+                &schema.namespace,
+                &schema.keyspace,
+                now_ms,
+            )
+            .await
+            {
+                Ok(Some(deleted)) => {
+                    self.unmount_purged_keyspace(ctx, &schema.namespace, &schema.keyspace)
+                        .await;
+                    report.deleted_objects = report.deleted_objects.saturating_add(deleted);
+                    report.purged_keyspaces.push(key);
+                }
+                Ok(None) => {
+                    surviving.insert(key);
+                }
+                Err(err) => {
+                    surviving.insert(key);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        self.reconcile_peer_purged_keyspaces(ctx, &surviving).await;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(report)
+    }
+
+    async fn unmount_purged_keyspace(&self, ctx: &ServerContext, ns: &str, ks: &str) {
+        self.unmount_keyspace_with_env(Some(ctx.env.as_ref()), ns, ks)
+            .await;
+        if ns == ctx.namespace && ks == ctx.keyspace {
+            ctx.clear_owner_store().await;
+        }
+    }
+
+    async fn reconcile_peer_purged_keyspaces(
+        &self,
+        ctx: &ServerContext,
+        surviving: &BTreeSet<(String, String)>,
+    ) {
+        let store = ctx.env.primary_store();
+        for (ns, ks) in self.tracked_keyspaces().await {
+            if surviving.contains(&(ns.clone(), ks.clone())) {
+                continue;
+            }
+            if ns == ctx.namespace
+                && ks == ctx.keyspace
+                && !self.has_keyspace(&ns, &ks).await
+                && self.cached_drop_state(&ns, &ks).await.is_none()
+            {
+                continue;
+            }
+            if matches!(
+                load_keyspace_schema(store, DEFAULT_GENERATION, &ns, &ks).await,
+                Err(CatalogError::KeyspaceNotFound { .. })
+            ) {
+                self.unmount_purged_keyspace(ctx, &ns, &ks).await;
+            }
+        }
+    }
+}
+
+pub(super) fn doc_config_from_schema(schema: &KeyspaceSchema) -> DocStoreConfig {
+    DocStoreConfig {
+        group_depth: (schema.group_depth > 0).then_some(schema.group_depth as usize),
+        default_ttl_s: schema.default_ttl_s,
+        max_group_bytes: schema.max_group_bytes,
+        ..DocStoreConfig::default()
+    }
+}
+
+pub(super) fn decode_head_range(range: Option<&KeyRangeHex>) -> Result<(Bytes, Bytes)> {
+    match range {
+        Some(r) => Ok((
+            decode_hex(&r.min_key_hex).context("decode partition min_key_hex")?,
+            decode_hex(&r.max_key_hex).context("decode partition max_key_hex")?,
+        )),
+        None => Ok((Bytes::new(), Bytes::new())),
+    }
+}
+
+async fn ensure_or_load_dynamic_head(
+    ctx: &ServerContext,
+    part: &PartitionRoutingEntry,
+) -> Result<(PartitionHead, VersionToken)> {
+    let store = ctx.env.primary_store();
+    match load_head(store, &part.partition_id).await {
+        Ok(loaded) => Ok(loaded),
+        Err(strata_node::coord::CoordError::HeadNotFound(_)) => {
+            let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
+            let mut replicas: BTreeSet<String> = part.replicas.iter().cloned().collect();
+            replicas.insert(ctx.node_id.clone());
+            let mut head =
+                PartitionHead::initial(&part.partition_id, &ctx.node_id, replicas, now_ms)?;
+            head.range = Some(KeyRangeHex {
+                min_key_hex: part.min_key_hex.clone(),
+                max_key_hex: part.max_key_hex.clone(),
+            });
+            match create_head(store, &head).await {
+                Ok(tok) => Ok((head, tok)),
+                Err(strata_node::coord::CoordError::Store(StoreError::AlreadyExists(_))) => {
+                    load_head(store, &part.partition_id)
+                        .await
+                        .context("reload concurrent dynamic head")
+                }
+                Err(err) => Err(err).context("create dynamic partition head"),
+            }
+        }
+        Err(err) => Err(err).context("load dynamic partition head"),
+    }
+}
