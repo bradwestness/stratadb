@@ -1,16 +1,18 @@
-"""Strongly-typed generic Keyspace[T] with stdlib dataclass hydration and PatchOp builders."""
+"""Strongly-typed generic Keyspace[T] with stdlib dataclass hydration, Batch, IndexScan, and PatchOp builders."""
 
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass
+import datetime
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Generic, Iterator, Sequence, TypeVar
 
 from .errors import StrataError
 from .pattern import parse_key_pattern
+from .routing import QueryRecommendation, analyze_query, normalize_key_components, validate_ttl_seconds
 
 if TYPE_CHECKING:
-    from .client import StrataClient
+    from .client import CallResult, StrataClient
 
 T = TypeVar("T")
 
@@ -77,6 +79,8 @@ class ScanPage(Generic[T]):
     filter_errors: int
     metrics: QueryMetrics | None
     attempts: int
+    next_page_token: str | None = None
+    recommendations: list[QueryRecommendation] = field(default_factory=list)
 
     def __iter__(self) -> Iterator[StrataDocument[T]]:
         return iter(self.documents)
@@ -135,7 +139,7 @@ class Keyspace(Generic[T]):
         *,
         consistency: str | None = None,
     ) -> StrataDocument[T] | None:
-        args: dict[str, Any] = {"keyspace": self._keyspace_ref, "key": list(key)}
+        args: dict[str, Any] = {"keyspace": self._keyspace_ref, "key": normalize_key_components(key)}
         if consistency is not None:
             args["consistency"] = consistency
         res = self._client.get(args)
@@ -150,7 +154,7 @@ class Keyspace(Generic[T]):
     ) -> list[StrataDocument[T] | None]:
         args: dict[str, Any] = {
             "keyspace": self._keyspace_ref,
-            "keys": [list(k) for k in keys],
+            "keys": [normalize_key_components(k) for k in keys],
         }
         if filter_cel is not None:
             args["filter_cel"] = filter_cel
@@ -173,13 +177,14 @@ class Keyspace(Generic[T]):
         if_version: DocVersion | None = None,
         if_not_exists: bool = False,
         idempotency_key: str | None = None,
-        ttl_seconds: int | None = None,
+        ttl_seconds: int | float | datetime.timedelta | None = None,
         never_expire: bool = False,
         return_previous: bool = False,
+        durability: str | None = None,
     ) -> PutResult[T]:
         args: dict[str, Any] = {
             "keyspace": self._keyspace_ref,
-            "key": list(key),
+            "key": normalize_key_components(key),
             "json": self._serialize(document),
         }
         if if_version is not None:
@@ -189,11 +194,13 @@ class Keyspace(Generic[T]):
         if idempotency_key is not None:
             args["idempotency_key"] = idempotency_key
         if ttl_seconds is not None:
-            args["ttl_seconds"] = ttl_seconds
+            args["ttl_seconds"] = validate_ttl_seconds(ttl_seconds)
         if never_expire:
             args["never_expire"] = True
         if return_previous:
             args["return_previous"] = True
+        if durability is not None:
+            args["durability"] = durability
         res = self._client.put(args)
         return PutResult(
             version=DocVersion.from_dict(res.value.get("version")),
@@ -210,13 +217,14 @@ class Keyspace(Generic[T]):
         precondition_cel: str | None = None,
         if_version: DocVersion | None = None,
         idempotency_key: str | None = None,
-        ttl_seconds: int | None = None,
+        ttl_seconds: int | float | datetime.timedelta | None = None,
         never_expire: bool = False,
         return_document: bool = True,
+        durability: str | None = None,
     ) -> PatchResult[T]:
         args: dict[str, Any] = {
             "keyspace": self._keyspace_ref,
-            "key": list(key),
+            "key": normalize_key_components(key),
             "ops": list(ops),
             "return_document": return_document,
         }
@@ -227,9 +235,11 @@ class Keyspace(Generic[T]):
         if idempotency_key is not None:
             args["idempotency_key"] = idempotency_key
         if ttl_seconds is not None:
-            args["ttl_seconds"] = ttl_seconds
+            args["ttl_seconds"] = validate_ttl_seconds(ttl_seconds)
         if never_expire:
             args["never_expire"] = True
+        if durability is not None:
+            args["durability"] = durability
         res = self._client.patch(args)
         return PatchResult(
             version=DocVersion.from_dict(res.value.get("version")),
@@ -244,12 +254,15 @@ class Keyspace(Generic[T]):
         *,
         if_version: DocVersion | None = None,
         idempotency_key: str | None = None,
+        durability: str | None = None,
     ) -> DeleteResult[T]:
-        args: dict[str, Any] = {"keyspace": self._keyspace_ref, "key": list(key)}
+        args: dict[str, Any] = {"keyspace": self._keyspace_ref, "key": normalize_key_components(key)}
         if if_version is not None:
             args["if_version"] = if_version.to_dict()
         if idempotency_key is not None:
             args["idempotency_key"] = idempotency_key
+        if durability is not None:
+            args["durability"] = durability
         res = self._client.delete(args)
         ver_raw = res.value.get("version")
         return DeleteResult(
@@ -260,12 +273,36 @@ class Keyspace(Generic[T]):
             attempts=res.attempts,
         )
 
+    def batch(
+        self,
+        ops: Sequence[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+        durability: str | None = None,
+    ) -> CallResult:
+        """Executes an atomic multi-key batch write (`StrataData/Batch`)."""
+        wire_ops: list[dict[str, Any]] = []
+        for op in ops:
+            item = dict(op)
+            if "key" in item:
+                item["key"] = normalize_key_components(item["key"])
+            if item.get("op") == "put" and "json" in item:
+                item["json"] = self._serialize(item["json"])
+            wire_ops.append(item)
+        args: dict[str, Any] = {"keyspace": self._keyspace_ref, "ops": wire_ops}
+        if idempotency_key is not None:
+            args["idempotency_key"] = idempotency_key
+        if durability is not None:
+            args["durability"] = durability
+        return self._client.batch(args)
+
     def scan(
         self,
         pattern: str | Sequence[Any],
         *,
         filter_cel: str | None = None,
         limit: int = 100,
+        page_token: str | None = None,
         consistency: str | None = None,
         include_metrics: bool = False,
         index_hint: str | None = None,
@@ -287,6 +324,8 @@ class Keyspace(Generic[T]):
         }
         if filter_cel is not None:
             args["filter_cel"] = filter_cel
+        if page_token is not None:
+            args["page_token"] = page_token
         if consistency is not None:
             args["consistency"] = consistency
         if index_hint is not None:
@@ -303,12 +342,96 @@ class Keyspace(Generic[T]):
             if isinstance(m, dict)
             else None
         )
+        next_token = res.value.get("next_page_token")
+        recs = (
+            analyze_query(
+                metrics.keys_examined,
+                metrics.docs_returned,
+                metrics.seeks,
+                filter_cel is not None,
+            )
+            if metrics is not None
+            else []
+        )
         return ScanPage(
             documents=docs,
             filter_errors=int(res.value.get("filter_errors", 0)),
             metrics=metrics,
             attempts=res.attempts,
+            next_page_token=next_token if isinstance(next_token, str) and next_token else None,
+            recommendations=recs,
         )
+
+    def scan_all(
+        self,
+        pattern: str | Sequence[Any],
+        *,
+        filter_cel: str | None = None,
+        limit: int = 100,
+        consistency: str | None = None,
+        include_metrics: bool = False,
+        index_hint: str | None = None,
+        reverse: bool = False,
+    ) -> Iterator[StrataDocument[T]]:
+        """Lazily iterates across all pages of a scan following `next_page_token`."""
+        page_token: str | None = None
+        while True:
+            page = self.scan(
+                pattern,
+                filter_cel=filter_cel,
+                limit=limit,
+                page_token=page_token,
+                consistency=consistency,
+                include_metrics=include_metrics,
+                index_hint=index_hint,
+                reverse=reverse,
+            )
+            yield from page.documents
+            if not page.next_page_token:
+                break
+            page_token = page.next_page_token
+
+    def index_scan(
+        self,
+        index_name: str,
+        pattern: str | Sequence[Any],
+        *,
+        limit: int = 100,
+        allow_partial: bool = False,
+        verify_source_version: bool = True,
+        consistency: str | None = None,
+    ) -> list[StrataDocument[T]]:
+        """Executes an indexed scan with 10 s cached schema check and `sourceVersion` verify."""
+        self._client.check_index_queryable(
+            index_name,
+            allow_partial=allow_partial,
+            namespace=self._keyspace_ref["namespace"],
+            keyspace=self._keyspace_ref["keyspace"],
+        )
+        idx_ks: Keyspace[dict[str, Any]] = self._client.keyspace(
+            f"{self._keyspace_ref['keyspace']}.{index_name}",
+            namespace=self._keyspace_ref["namespace"],
+        )
+        page = idx_ks.scan(pattern, limit=limit, consistency=consistency)
+        if not page.documents:
+            return []
+        keys: list[list[Any]] = []
+        expected_versions: list[int | None] = []
+        for idx_doc in page.documents:
+            val = idx_doc.value if isinstance(idx_doc.value, dict) else {}
+            sk = val.get("sourceKey")
+            keys.append(list(sk) if isinstance(sk, list) else list(idx_doc.key))
+            sv = val.get("sourceVersion")
+            expected_versions.append(int(sv) if isinstance(sv, int) else None)
+        fetched = self.get_many(keys, consistency=consistency)
+        out: list[StrataDocument[T]] = []
+        for doc, exp_v in zip(fetched, expected_versions):
+            if doc is None:
+                continue
+            if verify_source_version and exp_v is not None and doc.version.position < exp_v:
+                continue
+            out.append(doc)
+        return out
 
     def _serialize(self, document: T) -> Any:
         if self._serializer is not None:

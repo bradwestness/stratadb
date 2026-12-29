@@ -1,65 +1,116 @@
 /** Connect / HTTP-JSON + SSE StrataDB client (`specs/client-behavior.md`). */
 
 import { TokenCache, type TokenProvider } from "./auth.ts";
-import { mapHttpStatusToError, StrataError } from "./errors.ts";
+import { StrataError } from "./errors.ts";
 import { generateUuidV7 } from "./keys.ts";
-import { type DocumentCodec, Keyspace } from "./typed.ts";
+import {
+  normalizeEndpointUrl,
+  RoutingState,
+  validateTtlSeconds,
+} from "./routing.ts";
+import {
+  type CallResult,
+  type KeyspaceRef,
+  RpcTransport,
+} from "./transport.ts";
+import type { DocumentCodec } from "./models.ts";
+import { Keyspace } from "./typed.ts";
+
+export type { CallResult, KeyspaceRef } from "./transport.ts";
 
 export const MAX_CLIENT_DOC_BYTES = 2 * 1024 * 1024;
 const UTF8_ENC = new TextEncoder();
-
-export interface KeyspaceRef {
-  readonly namespace: string;
-  readonly keyspace: string;
-}
 
 export interface DocVersion {
   readonly epoch: number;
   readonly position: number;
 }
 
+export type WriteDurability = "replicated" | "archived";
+
 export interface ClientConfig {
   readonly baseUrl: string;
+  readonly additionalEndpoints?: readonly string[];
+  readonly zone?: string;
   readonly namespace?: string;
   readonly keyspace?: string;
   readonly maxRetries?: number;
+  readonly operationTimeoutMs?: number;
+  readonly attemptTimeoutMs?: number;
+  readonly writeRetryWindowMs?: number;
+  readonly validateOnStart?: boolean;
+  readonly preRegisteredKeyspaces?: readonly string[];
   readonly bearerToken?: string;
   readonly tokenProvider?: TokenProvider;
   readonly tokenRefreshAheadMs?: number;
 }
 
-export interface CallResult<T> {
-  readonly value: T;
-  readonly attempts: number;
-}
-
 export class StrataClient {
   readonly baseUrl: string;
+  readonly zone?: string;
   readonly defaultKeyspace: KeyspaceRef;
   readonly maxRetries: number;
-  private readonly tokens: TokenCache;
+  readonly operationTimeoutMs: number;
+  readonly attemptTimeoutMs: number;
+  readonly writeRetryWindowMs: number;
+  private readonly validateOnStart: boolean;
+  private readonly preRegisteredKeyspaces: readonly string[];
+  private readonly routing: RoutingState;
+  private readonly transport: RpcTransport;
 
   constructor(config: ClientConfig) {
-    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = normalizeEndpointUrl(config.baseUrl);
+    this.zone = config.zone;
     this.defaultKeyspace = {
       namespace: config.namespace ?? "default",
       keyspace: config.keyspace ?? "default",
     };
-    this.maxRetries = config.maxRetries ?? 3;
-    this.tokens = new TokenCache({
+    this.maxRetries = Math.max(0, config.maxRetries ?? 49);
+    this.operationTimeoutMs = Math.max(1, config.operationTimeoutMs ?? 30_000);
+    this.attemptTimeoutMs = Math.max(1, config.attemptTimeoutMs ?? 5_000);
+    this.writeRetryWindowMs = Math.max(1, config.writeRetryWindowMs ?? 240_000);
+    this.validateOnStart = config.validateOnStart ?? false;
+    this.preRegisteredKeyspaces = config.preRegisteredKeyspaces ?? [];
+    const tokens = new TokenCache({
       bearerToken: config.bearerToken,
       tokenProvider: config.tokenProvider,
-      refreshAheadMs: config.tokenRefreshAheadMs,
+      refreshAheadMs: config.tokenRefreshAheadMs ?? 300_000,
     });
+    this.routing = new RoutingState(this.baseUrl, config.additionalEndpoints);
+    this.transport = new RpcTransport({
+      defaultKeyspace: this.defaultKeyspace,
+      maxRetries: this.maxRetries,
+      operationTimeoutMs: this.operationTimeoutMs,
+      attemptTimeoutMs: this.attemptTimeoutMs,
+      writeRetryWindowMs: this.writeRetryWindowMs,
+      tokens,
+      routing: this.routing,
+    });
+  }
+
+  /** Marks this client closed; subsequent calls fail fast with `CLIENT_CLOSED`. */
+  close(): void {
+    this.transport.close();
+  }
+
+  /** Validates pre-registered keyspaces at startup when `validateOnStart` is enabled (`EX-06`). */
+  async start(signal?: AbortSignal): Promise<void> {
+    if (!this.validateOnStart) {
+      return;
+    }
+    for (const raw of this.preRegisteredKeyspaces) {
+      const slash = raw.indexOf("/");
+      const ref: KeyspaceRef = slash > 0
+        ? { namespace: raw.slice(0, slash), keyspace: raw.slice(slash + 1) }
+        : { namespace: this.defaultKeyspace.namespace, keyspace: raw };
+      await this.describeKeyspace(ref, signal);
+    }
   }
 
   /** Returns a strongly-typed `Keyspace<T>` handle with optional custom codec. */
   keyspace<T>(
     keyspace?: string,
-    opts?: {
-      readonly namespace?: string;
-      readonly codec?: DocumentCodec<T>;
-    },
+    opts?: { readonly namespace?: string; readonly codec?: DocumentCodec<T> },
   ): Keyspace<T> {
     return new Keyspace<T>(
       this,
@@ -72,34 +123,111 @@ export class StrataClient {
   }
 
   health(signal?: AbortSignal): Promise<CallResult<Record<string, unknown>>> {
-    return this.postRpc("/strata.v1.StrataAdmin/Health", {}, signal);
-  }
-
-  getRouting(
-    keyspace: KeyspaceRef = this.defaultKeyspace,
-    signal?: AbortSignal,
-  ): Promise<CallResult<Record<string, unknown>>> {
-    return this.postRpc(
-      "/strata.v1.StrataAdmin/GetRouting",
-      { keyspace },
+    return this.transport.postRpc(
+      "/strata.v1.StrataAdmin/Health",
+      {},
+      false,
       signal,
     );
   }
 
-  put(
-    params: {
-      key: readonly unknown[];
-      json: unknown;
-      keyspace?: KeyspaceRef;
-      if_version?: DocVersion;
-      if_not_exists?: boolean;
-      idempotency_key?: string;
-      ttl_seconds?: number;
-      never_expire?: boolean;
-      return_previous?: boolean;
-      signal?: AbortSignal;
-    },
+  async getRouting(
+    keyspace: KeyspaceRef = this.defaultKeyspace,
+    signal?: AbortSignal,
   ): Promise<CallResult<Record<string, unknown>>> {
+    const res = await this.transport.postRpc(
+      "/strata.v1.StrataAdmin/GetRouting",
+      { keyspace },
+      false,
+      signal,
+    );
+    this.routing.updateRoutes(
+      `${keyspace.namespace}/${keyspace.keyspace}`,
+      res.value,
+    );
+    return res;
+  }
+
+  describeKeyspace(
+    keyspace: KeyspaceRef = this.defaultKeyspace,
+    signal?: AbortSignal,
+  ): Promise<CallResult<Record<string, unknown>>> {
+    return this.transport.postRpc(
+      "/strata.v1.StrataAdmin/DescribeKeyspace",
+      { keyspace },
+      false,
+      signal,
+    );
+  }
+
+  /** Checks index queryability via 10 s cached `DescribeKeyspace` (`IX-01`..`IX-06`). */
+  async checkIndexQueryable(
+    indexName: string,
+    opts?: {
+      readonly allowPartial?: boolean;
+      readonly keyspace?: KeyspaceRef;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<void> {
+    const ref = opts?.keyspace ?? this.defaultKeyspace;
+    const cacheKey = `${ref.namespace}/${ref.keyspace}`;
+    let spec = this.routing.getCachedSchema(cacheKey);
+    if (!spec) {
+      const res = await this.describeKeyspace(ref, opts?.signal);
+      const rawSpec = res.value.spec;
+      if (!rawSpec || typeof rawSpec !== "object") {
+        throw new StrataError(
+          "IndexNotQueryable",
+          `index ${indexName} missing`,
+          {
+            reason: "MISSING",
+          },
+        );
+      }
+      spec = rawSpec as Record<string, unknown>;
+      this.routing.putCachedSchema(cacheKey, spec);
+    }
+    const indexes = Array.isArray(spec.indexes) ? spec.indexes : [];
+    for (const idx of indexes) {
+      if (idx && typeof idx === "object") {
+        const obj = idx as Record<string, unknown>;
+        if (obj.name === indexName) {
+          const st = typeof obj.state === "number" ? obj.state : 0;
+          if (st === 2 || (st === 1 && opts?.allowPartial)) {
+            return;
+          }
+          const label = st === 1
+            ? "BUILDING"
+            : st === 3
+            ? "DROPPING"
+            : "UNKNOWN";
+          throw new StrataError(
+            "IndexNotQueryable",
+            `index ${indexName} is ${label}`,
+            { reason: label },
+          );
+        }
+      }
+    }
+    throw new StrataError("IndexNotQueryable", `index ${indexName} not found`, {
+      reason: "MISSING",
+    });
+  }
+
+  put(params: {
+    key: readonly unknown[];
+    json: unknown;
+    keyspace?: KeyspaceRef;
+    if_version?: DocVersion;
+    if_not_exists?: boolean;
+    idempotency_key?: string;
+    ttl_seconds?: number;
+    never_expire?: boolean;
+    return_previous?: boolean;
+    durability?: WriteDurability;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    validateTtlSeconds(params.ttl_seconds);
     const encodedLen = UTF8_ENC.encode(JSON.stringify(params.json)).length;
     if (encodedLen > MAX_CLIENT_DOC_BYTES) {
       return Promise.reject(
@@ -111,207 +239,232 @@ export class StrataClient {
       );
     }
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Put",
       {
         ...rest,
         keyspace: rest.keyspace ?? this.defaultKeyspace,
         idempotency_key: rest.idempotency_key ?? generateUuidV7(),
       },
+      true,
       signal,
     );
   }
 
-  get(
-    params: {
-      key: readonly unknown[];
-      keyspace?: KeyspaceRef;
-      consistency?: string;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  get(params: {
+    key: readonly unknown[];
+    keyspace?: KeyspaceRef;
+    consistency?: string;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Get",
       { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
       signal,
     );
   }
 
-  getMany(
-    params: {
-      keys: readonly (readonly unknown[])[];
-      keyspace?: KeyspaceRef;
-      filter_cel?: string;
-      consistency?: string;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  getMany(params: {
+    keys: readonly (readonly unknown[])[];
+    keyspace?: KeyspaceRef;
+    filter_cel?: string;
+    consistency?: string;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/GetMany",
       { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
       signal,
     );
   }
 
-  patch(
-    params: {
-      key: readonly unknown[];
-      ops: readonly Record<string, unknown>[];
-      keyspace?: KeyspaceRef;
-      precondition_cel?: string;
-      if_version?: DocVersion;
-      idempotency_key?: string;
-      ttl_seconds?: number;
-      never_expire?: boolean;
-      return_document?: boolean;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  patch(params: {
+    key: readonly unknown[];
+    ops: readonly Record<string, unknown>[];
+    keyspace?: KeyspaceRef;
+    precondition_cel?: string;
+    if_version?: DocVersion;
+    idempotency_key?: string;
+    ttl_seconds?: number;
+    never_expire?: boolean;
+    return_document?: boolean;
+    durability?: WriteDurability;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    validateTtlSeconds(params.ttl_seconds);
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Patch",
       {
         ...rest,
         keyspace: rest.keyspace ?? this.defaultKeyspace,
         idempotency_key: rest.idempotency_key ?? generateUuidV7(),
       },
+      true,
       signal,
     );
   }
 
-  delete(
-    params: {
-      key: readonly unknown[];
-      keyspace?: KeyspaceRef;
-      if_version?: DocVersion;
-      idempotency_key?: string;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  delete(params: {
+    key: readonly unknown[];
+    keyspace?: KeyspaceRef;
+    if_version?: DocVersion;
+    idempotency_key?: string;
+    durability?: WriteDurability;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Delete",
       {
         ...rest,
         keyspace: rest.keyspace ?? this.defaultKeyspace,
         idempotency_key: rest.idempotency_key ?? generateUuidV7(),
       },
+      true,
       signal,
     );
   }
 
-  scan(
-    params: {
-      pattern?: readonly unknown[];
-      keyspace?: KeyspaceRef;
-      filter_cel?: string;
-      limit?: number;
-      consistency?: string;
-      include_metrics?: boolean;
-      index_hint?: string;
-      reverse?: boolean;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  batch(params: {
+    ops: readonly Record<string, unknown>[];
+    keyspace?: KeyspaceRef;
+    idempotency_key?: string;
+    durability?: WriteDurability;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
+      "/strata.v1.StrataData/Batch",
+      {
+        ...rest,
+        keyspace: rest.keyspace ?? this.defaultKeyspace,
+        idempotency_key: rest.idempotency_key ?? generateUuidV7(),
+      },
+      true,
+      signal,
+    );
+  }
+
+  scan(params: {
+    pattern?: readonly unknown[];
+    keyspace?: KeyspaceRef;
+    filter_cel?: string;
+    limit?: number;
+    page_token?: string;
+    consistency?: string;
+    include_metrics?: boolean;
+    index_hint?: string;
+    reverse?: boolean;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Scan",
       { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
       signal,
     );
   }
 
-  explain(
-    params: {
-      pattern?: readonly unknown[];
-      keyspace?: KeyspaceRef;
-      filter_cel?: string;
-      reverse?: boolean;
-      signal?: AbortSignal;
-    },
-  ): Promise<CallResult<Record<string, unknown>>> {
+  explain(params: {
+    pattern?: readonly unknown[];
+    keyspace?: KeyspaceRef;
+    filter_cel?: string;
+    reverse?: boolean;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
-    return this.postRpc(
+    return this.transport.postRpc(
       "/strata.v1.StrataData/Explain",
       { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
       signal,
     );
   }
 
-  private async postRpc(
-    path: string,
-    payload: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<CallResult<Record<string, unknown>>> {
-    let attempts = 0;
-    let authRefreshed = false;
-    const bodyText = JSON.stringify(payload);
-
-    while (true) {
-      attempts++;
-      try {
-        const token = await this.tokens.getToken(false, signal);
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-        };
-        if (token) {
-          headers["Authorization"] = `Bearer ${token}`;
-        }
-        const resp = await fetch(`${this.baseUrl}${path}`, {
-          method: "POST",
-          headers,
-          body: bodyText,
-          signal,
-        });
-        const text = await resp.text();
-        const parsed = text.length > 0
-          ? (JSON.parse(text) as Record<string, unknown>)
-          : {};
-        if (resp.status === 200) {
-          if (parsed.mode === "UNSPECIFIED") {
-            throw new StrataError(
-              "Internal",
-              "server returned UNSPECIFIED enum value",
-              { reason: "UNSPECIFIED_ENUM", attempts },
-            );
-          }
-          return { value: parsed, attempts };
-        }
-        if (resp.status === 401 && this.tokens.canRefresh && !authRefreshed) {
-          authRefreshed = true;
-          await this.tokens.getToken(true, signal);
-          continue;
-        }
-        const err = mapHttpStatusToError(resp.status, parsed, attempts);
-        if (
-          (resp.status === 429 || resp.status === 503) &&
-          attempts <= this.maxRetries
-        ) {
-          const waitMs = Math.min(err.retryAfterMs ?? 10, 200);
-          await sleep(waitMs);
-          continue;
-        }
-        throw err;
-      } catch (err) {
-        if (err instanceof StrataError) {
-          throw err;
-        }
-        if (attempts <= this.maxRetries && !signal?.aborted) {
-          await sleep(10);
-          continue;
-        }
-        throw new StrataError(
-          "Unavailable",
-          err instanceof Error ? err.message : String(err),
-          { reason: "CONNECTION_ERROR", outcomeUnknown: true, attempts },
-        );
-      }
-    }
+  snapshot(params: {
+    keyspace?: KeyspaceRef;
+    pattern?: readonly unknown[];
+    batch_size?: number;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataData/Snapshot",
+      { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
+      signal,
+    );
   }
-}
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  ensureConsumer(params: {
+    consumer_group: string;
+    principal?: string;
+    keyspace?: KeyspaceRef;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataAdmin/EnsureConsumer",
+      {
+        ...rest,
+        principal: rest.principal ?? "ts-sdk",
+        keyspace: rest.keyspace ?? this.defaultKeyspace,
+      },
+      false,
+      signal,
+    );
+  }
+
+  subscribeBatch(params: {
+    consumer_group?: string;
+    keyspace?: KeyspaceRef;
+    from_beginning?: boolean;
+    from_checkpoint?: boolean;
+    max_items?: number;
+    cursors?: readonly Record<string, unknown>[];
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataFeed/Subscribe",
+      { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
+      signal,
+    );
+  }
+
+  checkpoint(params: {
+    consumer_group: string;
+    cursors: readonly Record<string, unknown>[];
+    keyspace?: KeyspaceRef;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataFeed/Checkpoint",
+      { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
+      signal,
+    );
+  }
+
+  getCheckpoints(params: {
+    consumer_group: string;
+    keyspace?: KeyspaceRef;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataFeed/GetCheckpoints",
+      { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      false,
+      signal,
+    );
+  }
 }

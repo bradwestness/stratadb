@@ -3,6 +3,7 @@ export {
   TokenCache,
   type TokenProvider,
   type TokenResult,
+  validateBearerToken,
 } from "./auth.ts";
 export {
   type CallResult,
@@ -11,12 +12,14 @@ export {
   type KeyspaceRef,
   MAX_CLIENT_DOC_BYTES,
   StrataClient,
+  type WriteDurability,
 } from "./client.ts";
 export { type EncryptedFieldEnvelope, FieldEncryptor } from "./crypto.ts";
 export {
   mapHttpStatusToError,
   StrataError,
   type StrataErrorKind,
+  type StrataErrorOptions,
 } from "./errors.ts";
 export {
   bytesToHex,
@@ -39,14 +42,31 @@ export {
   ChangeFeedProcessor,
   deadLetterIdempotencyKey,
   type FeedRecord,
+  LiveChangeFeedProcessor,
   type PoisonChange,
   type PoisonPolicy,
 } from "./processor.ts";
 export {
+  analyzeQuery,
+  computeBackoffMs,
+  isHttpEndpoint,
+  MAX_IMMEDIATE_REDIRECTS,
+  normalizeEndpointUrl,
+  type QueryMetricsSummary,
+  type QueryRecommendation,
+  RoutingState,
+  SCHEMA_CACHE_TTL_MS,
+  validateTtlSeconds,
+} from "./routing.ts";
+export { RpcTransport, type TransportConfig } from "./transport.ts";
+export {
+  type BatchWriteOp,
   type DeleteOptions,
   type DeleteResult,
   type DocumentCodec,
+  type IndexScanOptions,
   Keyspace,
+  normalizeKeyComponents,
   PatchOp,
   type PatchOpObject,
   type PatchOptions,
