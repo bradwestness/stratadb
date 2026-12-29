@@ -1,0 +1,397 @@
+; Pure-Terrane browser Wasm controller for `stratadb.westness.cc` (`stratadb_site_client/main`).
+(module stratadb_site_client/main
+  (use std/alloc/str_buf as sb)
+  (use ext/browser/js as js)
+  (use ext/browser/dom as dom)
+  (use ext/browser/ux as ux)
+  (use ext/browser/device as dev)
+
+  (fn bytes_eq
+    (params (ref a bytes) (ref b bytes))
+    (eff)
+    (ret bool)
+    (body
+      (let n (len a))
+      (if (ne n (len b)) (then (ret false)))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i n))) (decreases (sub n i)) (lt i n)
+        (if (ne (load_u8 a i) (load_u8 b i)) (then (ret false)))
+        (set i (add i 1)))
+      (ret true)))
+
+  (fn parse_speed_hundredths
+    (params (ref s bytes))
+    (eff)
+    (ens (and (ge result 0) (le result 100)))
+    (ret i64)
+    (body
+      (let n (len s))
+      (let_mut i 0)
+      (let_mut whole 0)
+      (let_mut d1 0)
+      (let_mut d2 0)
+      (let_mut frac_digits 0)
+      (let_mut seen_dot false)
+      (while (inv (and (ge i 0) (le i n) (ge whole 0) (le whole 10)
+                       (ge d1 0) (le d1 9) (ge d2 0) (le d2 9)
+                       (ge frac_digits 0) (le frac_digits 2)))
+        (decreases (sub n i)) (lt i n)
+        (let c (load_u8 s i))
+        (if (eq c 46)
+          (then (set seen_dot true))
+          (else
+            (if (and (ge c 48) (le c 57))
+              (then
+                (let d (sub c 48))
+                (if seen_dot
+                  (then
+                    (if (eq frac_digits 0)
+                      (then (set d1 d) (set frac_digits 1))
+                      (else
+                        (if (eq frac_digits 1)
+                          (then (set d2 d) (set frac_digits 2))))))
+                  (else
+                    (if (lt whole 10)
+                      (then
+                        (let nw (add (mul whole 10) d))
+                        (set whole (select (gt nw 10) 10 nw))))))))))
+        (set i (add i 1)))
+      (let total (add (add (mul whole 100) (mul d1 10)) d2))
+      (if (lt total 0) (then (ret 0)))
+      (if (gt total 100) (then (ret 100)))
+      (ret total)))
+
+  (fn format_pct1
+    (params (val permille i64))
+    (eff alloc)
+    (ens (ge (len result) 4))
+    (ret bytes)
+    (body
+      (let p (select (lt permille 0) 0 (select (gt permille 1000) 1000 permille)))
+      (let whole (div p 10))
+      (let frac (rem p 10))
+      (let b (call sb::str_buf_new 16))
+      (do (call sb::str_buf_push_i64 b whole))
+      (do (call sb::str_buf_push_u8 b 46))
+      (do (call sb::str_buf_push_u8 b (add 48 frac)))
+      (do (call sb::str_buf_push_u8 b 37))
+      (let out (call sb::str_buf_finish b))
+      (if (lt (len out) 4) (then (ret "0.0%")))
+      (ret out)))
+
+  (fn format_parallax_transform
+    (params (val scroll_y i64) (val speed_hundredths i64))
+    (eff alloc)
+    (ens (ge (len result) 20))
+    (ret bytes)
+    (body
+      (let sy (select (lt scroll_y 0) 0 (select (gt scroll_y 100000) 100000 scroll_y)))
+      (let sp (select (lt speed_hundredths 0) 0 (select (gt speed_hundredths 100) 100 speed_hundredths)))
+      (let raw_tenths (div (mul (mul sy sp) 16) 1000))
+      (let tenths (select (lt raw_tenths 0) 0 (select (gt raw_tenths 220) 220 raw_tenths)))
+      (let whole (div tenths 10))
+      (let frac (rem tenths 10))
+      (let b (call sb::str_buf_new 32))
+      (do (call sb::str_buf_push_bytes b "translate3d(0, "))
+      (do (call sb::str_buf_push_i64 b whole))
+      (do (call sb::str_buf_push_u8 b 46))
+      (do (call sb::str_buf_push_u8 b (add 48 frac)))
+      (do (call sb::str_buf_push_bytes b "px, 0)"))
+      (let out (call sb::str_buf_finish b))
+      (if (lt (len out) 20) (then (ret "translate3d(0, 0.0px, 0)")))
+      (ret out)))
+
+  (fn set_copy_label
+    (params (val btn i64) (ref text bytes))
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (let lbl (call js::call1_str btn "querySelector" ".copy-label"))
+      (if (gt lbl 0)
+        (then
+          (do (call js::set_str lbl "textContent" text))
+          (do (call js::drop lbl))))
+      (ret unit)))
+
+  (fn mark_btn_copied
+    (params (val kept i64))
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (let cl (call js::get kept "classList"))
+      (if (gt cl 0)
+        (then
+          (do (call js::drop (call js::call1_str cl "add" "is-copied")))
+          (do (call js::drop cl))))
+      (do (call set_copy_label kept "Copied"))
+      (let prev_tid (call js::get_i64 kept "_copyTimer"))
+      (if (gt prev_tid 0) (then (do (call ux::timeout_clear prev_tid))))
+      (let on_reset (lambda js::TextCallback
+                      (cap (kept i64))
+                      (params (ref _s bytes))
+                      (let cl2 (call js::get kept "classList"))
+                      (if (gt cl2 0)
+                        (then
+                          (do (call js::drop (call js::call1_str cl2 "remove" "is-copied")))
+                          (do (call js::drop cl2))))
+                      (do (call set_copy_label kept "Copy"))
+                      (do (call js::set_num kept "_copyTimer" 0))
+                      (ret unit)))
+      (let tid (call ux::timeout_set 1600 on_reset))
+      (do (call js::set_num kept "_copyTimer" tid))
+      (ret unit)))
+
+  (fn bind_copy_btn
+    (params (val btn i64))
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (if (le btn 0) (then (ret unit)))
+      (let kept (call js::retain btn))
+      (let on_click (lambda js::JsHandler
+                      (cap (kept i64))
+                      (params (val _e i64) (val _u i64))
+                      (let tid (call js::to_str_drop (call js::call1_str kept "getAttribute" "data-copy-target")))
+                      (if (eq (len tid) 0) (then (ret 0)))
+                      (let code_el (call js::call1_str js::JS_DOC "getElementById" tid))
+                      (if (le code_el 0) (then (ret 0)))
+                      (let txt (call js::get_str code_el "textContent"))
+                      (do (call js::drop code_el))
+                      (let on_cp (lambda dom::JsCallback
+                                   (cap (kept i64))
+                                   (params (ref st_s bytes))
+                                   (if (call bytes_eq st_s "ok")
+                                     (then (do (call mark_btn_copied kept))))
+                                   (ret "")))
+                      (let _c (call dev::clipboard_write txt on_cp))
+                      (ret 0)))
+      (do (call js::on_event btn "click" on_click))
+      (ret unit)))
+
+  (fn mount_copy_buttons
+    (params)
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (let list (call js::call1_str js::JS_DOC "querySelectorAll" "[data-copy-target]"))
+      (if (le list 0) (then (ret unit)))
+      (let cnt (call js::get_i64 list "length"))
+      (let lim (select (gt cnt 128) 128 (select (lt cnt 0) 0 cnt)))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i lim))) (decreases (sub lim i)) (lt i lim)
+        (let btn (call js::get_idx list i))
+        (do (call bind_copy_btn btn))
+        (do (call js::drop btn))
+        (set i (add i 1)))
+      (do (call js::drop list))
+      (ret unit)))
+
+  (fn set_active_stop
+    (params (val stops i64) (val stop_lim i64) (ref active_id bytes))
+    (eff alloc dom)
+    (req (and (ge stop_lim 0) (le stop_lim 64)))
+    (ret unit)
+    (body
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i stop_lim))) (decreases (sub stop_lim i)) (lt i stop_lim)
+        (let st (call js::get_idx stops i))
+        (if (gt st 0)
+          (then
+            (let sid (call js::to_str_drop (call js::call1_str st "getAttribute" "data-section")))
+            (let cl (call js::get st "classList"))
+            (if (gt cl 0)
+              (then
+                (if (call bytes_eq sid active_id)
+                  (then (do (call js::drop (call js::call1_str cl "add" "is-active"))))
+                  (else (do (call js::drop (call js::call1_str cl "remove" "is-active")))))
+                (do (call js::drop cl))))
+            (do (call js::drop st))))
+        (set i (add i 1)))
+      (ret unit)))
+
+  (fn update_elevation_spy
+    (params (val vh i64) (val permille i64))
+    (eff alloc dom)
+    (req (and (ge vh 1) (le vh 100000)))
+    (ret unit)
+    (body
+      (let secs (call js::call1_str js::JS_DOC "querySelectorAll" "[data-track-section]"))
+      (let stops (call js::call1_str js::JS_DOC "querySelectorAll" ".elevation-stop"))
+      (if (or (le secs 0) (le stops 0))
+        (then (do (call js::drop secs)) (do (call js::drop stops)) (ret unit)))
+      (let sc_raw (call js::get_i64 secs "length"))
+      (let st_raw (call js::get_i64 stops "length"))
+      (let sc (select (gt sc_raw 64) 64 (select (lt sc_raw 0) 0 sc_raw)))
+      (let stc (select (gt st_raw 64) 64 (select (lt st_raw 0) 0 st_raw)))
+      (if (and (gt sc 0) (gt stc 0))
+        (then
+          (let ref_line (div (mul vh 36) 100))
+          (let first_el (call js::get_idx secs 0))
+          (let_mut active_id "")
+          (if (gt first_el 0)
+            (then
+              (set active_id (call js::to_str_drop (call js::call1_str first_el "getAttribute" "data-track-section")))
+              (do (call js::drop first_el))))
+          (if (ge permille 960)
+            (then
+              (let last_el (call js::get_idx secs (sub sc 1)))
+              (if (gt last_el 0)
+                (then
+                  (let lid (call js::to_str_drop (call js::call1_str last_el "getAttribute" "data-track-section")))
+                  (if (gt (len lid) 0) (then (set active_id lid)))
+                  (do (call js::drop last_el)))))
+            (else
+              (let_mut i 0)
+              (while (inv (and (ge i 0) (le i sc))) (decreases (sub sc i)) (lt i sc)
+                (let el (call js::get_idx secs i))
+                (if (gt el 0)
+                  (then
+                    (let rect (call js::call0 el "getBoundingClientRect"))
+                    (let_mut top_v 999999)
+                    (if (gt rect 0)
+                      (then
+                        (set top_v (call js::get_i64 rect "top"))
+                        (do (call js::drop rect))))
+                    (if (le top_v ref_line)
+                      (then
+                        (let cid (call js::to_str_drop (call js::call1_str el "getAttribute" "data-track-section")))
+                        (if (gt (len cid) 0) (then (set active_id cid)))))
+                    (do (call js::drop el))))
+                (set i (add i 1)))))
+          (let prev_id (call js::get_str js::JS_STATE "lastActiveId"))
+          (if (not (call bytes_eq active_id prev_id))
+            (then
+              (do (call js::set_str js::JS_STATE "lastActiveId" active_id))
+              (do (call set_active_stop stops stc active_id))))))
+      (do (call js::drop secs))
+      (do (call js::drop stops))
+      (ret unit)))
+
+  (fn update_ridge_parallax
+    (params (val scroll_y i64) (val vh i64))
+    (eff alloc dom)
+    (req (and (ge scroll_y 0) (le scroll_y 1000000) (ge vh 1) (le vh 100000)))
+    (ret unit)
+    (body
+      (let reduced (call ux::match_media "(prefers-reduced-motion: reduce)"))
+      (let in_hero (lt (mul scroll_y 10) (mul vh 14)))
+      (if (and (not reduced) (not in_hero)) (then (ret unit)))
+      (let ridges (call js::call1_str js::JS_DOC "querySelectorAll" "[data-parallax]"))
+      (if (le ridges 0) (then (ret unit)))
+      (let rc_raw (call js::get_i64 ridges "length"))
+      (let rc (select (gt rc_raw 32) 32 (select (lt rc_raw 0) 0 rc_raw)))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i rc))) (decreases (sub rc i)) (lt i rc)
+        (let el (call js::get_idx ridges i))
+        (if (gt el 0)
+          (then
+            (let st (call js::get el "style"))
+            (if (gt st 0)
+              (then
+                (if reduced
+                  (then (do (call js::set_str st "transform" "")))
+                  (else
+                    (let sp_s (call js::to_str_drop (call js::call1_str el "getAttribute" "data-parallax")))
+                    (let sp (call parse_speed_hundredths sp_s))
+                    (let tf (call format_parallax_transform scroll_y sp))
+                    (do (call js::set_str st "transform" tf))))
+                (do (call js::drop st))))
+            (do (call js::drop el))))
+        (set i (add i 1)))
+      (do (call js::drop ridges))
+      (ret unit)))
+
+  (fn update_scroll
+    (params)
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (do (call js::set_bool js::JS_STATE "rafPending" false))
+      (let sy_raw (call js::get_i64 js::JS_WIN "scrollY"))
+      (let sy (select (lt sy_raw 0) 0 (select (gt sy_raw 1000000) 1000000 sy_raw)))
+      (let vh_raw (call js::get_i64 js::JS_WIN "innerHeight"))
+      (let vh (select (le vh_raw 0) 800 (select (gt vh_raw 100000) 100000 vh_raw)))
+      (let root (call js::get js::JS_DOC "documentElement"))
+      (let_mut sh_raw 0)
+      (if (gt root 0)
+        (then
+          (set sh_raw (call js::get_i64 root "scrollHeight"))
+          (do (call js::drop root))))
+      (let sh (select (lt sh_raw 0) 0 (select (gt sh_raw 2000000) 2000000 sh_raw)))
+      (let dh_raw (sub sh vh))
+      (let doc_h (select (lt dh_raw 1) 1 dh_raw))
+      (let pm_raw (div (mul sy 1000) doc_h))
+      (let permille (select (lt pm_raw 0) 0 (select (gt pm_raw 1000) 1000 pm_raw)))
+      (let bar (call js::call1_str js::JS_DOC "getElementById" "elevation-progress"))
+      (if (gt bar 0)
+        (then
+          (let st (call js::get bar "style"))
+          (if (gt st 0)
+            (then
+              (do (call js::set_str st "height" (call format_pct1 permille)))
+              (do (call js::drop st))))
+          (do (call js::drop bar))))
+      (do (call update_elevation_spy vh permille))
+      (do (call update_ridge_parallax sy vh))
+      (ret unit)))
+
+  (fn schedule_scroll
+    (params)
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (if (call js::get_bool js::JS_STATE "rafPending") (then (ret unit)))
+      (do (call js::set_bool js::JS_STATE "rafPending" true))
+      (let on_frame (lambda dom::FrameHandler
+                      (cap)
+                      (params (val _ts i64))
+                      (do (call update_scroll))
+                      (ret unit)))
+      (do (call dom::raf on_frame))
+      (ret unit)))
+
+  (fn add_passive_win_event
+    (params (ref ev bytes) (val cb js::JsHandler))
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (let ev_h (call js::str ev))
+      (let fn_h (call js::fn_wrap cb))
+      (let opts (call js::obj))
+      (do (call js::set_bool opts "passive" true))
+      (do (call js::drop (call js::call3 js::JS_WIN "addEventListener" ev_h fn_h opts)))
+      (do (call js::drop opts))
+      (do (call js::drop ev_h))
+      (ret unit)))
+
+  (fn mount_scroll_effects
+    (params)
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (let on_ev (lambda js::JsHandler
+                   (cap)
+                   (params (val _e i64) (val _u i64))
+                   (do (call schedule_scroll))
+                   (ret 0)))
+      (do (call add_passive_win_event "scroll" on_ev))
+      (do (call add_passive_win_event "resize" on_ev))
+      (let on_rm (lambda js::TextCallback
+                   (cap)
+                   (params (ref _v bytes))
+                   (do (call schedule_scroll))
+                   (ret unit)))
+      (let _mq (call ux::on_media_change "(prefers-reduced-motion: reduce)" on_rm))
+      (do (call update_scroll))
+      (ret unit)))
+
+  (fn mount
+    (params)
+    (eff alloc dom)
+    (ret unit)
+    (body
+      (do (call ux::mount_theme_toggle "#theme-toggle" "theme" true))
+      (do (call mount_copy_buttons))
+      (do (call mount_scroll_effects))
+      (ret unit)))
+)

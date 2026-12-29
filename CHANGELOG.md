@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Project Site Migrated to Terrane Slipform + Tarmac + Browser Wasm (`site/`, `.github/workflows/publish-docs.yml`)**:
+  - Converted `stratadb.westness.cc` (`site/`) into a Z3-verified Terrane Slipform + Tarmac static site Plate (`site/_plate.trn.v.md`, `site/views/`) with `@theme('theme', '#f8fafc', '#0b111b')` zero-FOUC theme bootstrap and decomposed section partials.
+  - Replaced `site/site.js` with a `13 KB` pure-Terrane browser WebAssembly controller (`site/client/`, `Only: alloc, dom`) loaded via `wasm/terrane.boot.mjs` powering the system-aware theme toggle, clipboard copy buttons, elevation rail scroll-spy, and reduced-motion-aware hero ridge parallax.
+  - Updated `.github/workflows/publish-docs.yml` to verify and build the Slipform site and browser Wasm with Terrane `v1.0.0` before publishing alongside the Rustdoc API reference.
+
 ### Added
 - **App/Schema Admin RPC Parity Across All 6 SDKs & End-to-End Catalog Examples (`stratadb-client`, `sdks/`, `examples/`)**:
   - Added full application-level schema, consumer lifecycle, and index-advice admin RPCs (`CreateKeyspace`, `ApplySchema`, `ListKeyspaces`, `DropKeyspace`, `UndropKeyspace`, `ListConsumers`, `DropConsumer`, `GetIndexAdvice`) across all 6 SDKs: Rust (`crates/strata-client/src/client/schema_admin.rs`), .NET (`StrataAdminExtensions.cs`), TypeScript (`StrataAdminClient` in `sdks/typescript/src/admin.ts`), Python (`sdks/python/stratadb/client.py`), Go (`sdks/go/admin.go`), and JVM (`StrataAdminClient.java`) with dedicated unit tests in every SDK.

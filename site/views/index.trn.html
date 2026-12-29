@@ -1,0 +1,79 @@
+<!-- @params json_ld: raw -->
+@extends('layouts/base.trn.html')
+@slot('title')StrataDB — Cloud-Agnostic Hierarchical-Key Document Database in Rust@endslot
+@slot('head_meta')
+  <meta name="description" content="A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed." />
+  <meta name="author" content="Brad Westness" />
+  <link rel="canonical" href="https://stratadb.westness.cc/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="StrataDB" />
+  <meta property="og:locale" content="en_US" />
+  <meta property="og:title" content="StrataDB — Cloud-Agnostic Hierarchical-Key Document Database" />
+  <meta property="og:description" content="Horizontally scaling hierarchical-key document database built on pluggable cloud object storage (S3, Azure Blob, GCS, R2, MinIO, local FS) — whose commit log is also its change feed." />
+  <meta property="og:url" content="https://stratadb.westness.cc/" />
+  <meta property="og:image" content="https://stratadb.westness.cc/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="StrataDB — Cloud-agnostic hierarchical-key document database built in Rust on pluggable object storage." />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="StrataDB — Cloud-Agnostic Hierarchical-Key Document Database" />
+  <meta name="twitter:description" content="Horizontally scaling hierarchical-key document database built on pluggable cloud object storage — whose commit log is also its change feed." />
+  <meta name="twitter:image" content="https://stratadb.westness.cc/og-image.png" />
+  <meta name="twitter:image:alt" content="StrataDB — Cloud-agnostic hierarchical-key document database built in Rust on pluggable object storage." />
+@endslot
+@slot('head_icons')
+  <link rel="apple-touch-icon" href="assets/logo.png" />
+@endslot
+@slot('head_extra')
+  @raw(json_ld)
+@endslot
+@slot('nav_links')
+  <a class="nav-section-link" href="#pillars">Architecture</a>
+  <a class="nav-section-link" href="#quickstart">Quickstart</a>
+  <a class="nav-section-link" href="#tiers">Tiers</a>
+  <a class="nav-section-link" href="#schema">Schema</a>
+  <a class="nav-section-link" href="#compare">Compare</a>
+  <span class="nav-sep" aria-hidden="true"></span>
+  <a href="api/">API Docs</a>
+  <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+  <a href="https://westness.cc/discord" title="Join #stratadb on the westness.cc Discord">Discord</a>
+  <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+@endslot
+@slot('before_main')
+  <aside class="elevation-rail" aria-label="Page sections">
+    <div class="elevation-track" aria-hidden="true">
+      <div id="elevation-progress" class="elevation-progress"></div>
+    </div>
+    <ul class="elevation-stops">
+      <li><a class="elevation-stop is-active" href="#overview" data-section="overview"><span class="elevation-label">00 / Overview</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#pillars" data-section="pillars"><span class="elevation-label">01 / Architecture</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#quickstart" data-section="quickstart"><span class="elevation-label">02 / Quickstart</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#tiers" data-section="tiers"><span class="elevation-label">03 / Tiers</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#schema" data-section="schema"><span class="elevation-label">04 / Schema</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#compare" data-section="compare"><span class="elevation-label">05 / Compare</span><span class="elevation-tick"></span></a></li>
+    </ul>
+  </aside>
+@endslot
+@slot('content')
+  @include('partials/hero.trn.html')
+  @include('partials/pillars.trn.html')
+  @include('partials/quickstart.trn.html')
+  @include('partials/tiers.trn.html')
+  @include('partials/schema.trn.html')
+  @include('partials/compare.trn.html')
+@endslot
+@slot('footer_brand')MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://westness.cc">Brad Westness</a>@endslot
+@slot('footer_links')
+  <a href="api/">API Docs</a>
+  <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+  <a href="https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md">Changelog</a>
+  <a href="https://westness.cc/discord" title="Join #stratadb on the westness.cc Discord">Discord (#stratadb)</a>
+  <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+  <a class="back-top" href="#overview" aria-label="Back to top">
+    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
+    <span>Top</span>
+  </a>
+@endslot
