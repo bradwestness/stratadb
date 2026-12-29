@@ -18,12 +18,35 @@ pub enum SourceExpr {
     DocPath(Vec<String>),
 }
 
+/// Prefix of the disjoint internal marker placed after `group_depth` in local index keys.
+pub const LOCAL_INDEX_MARKER_PREFIX: &str = "\x01idx:";
+
 /// Disjoint internal level marker placed immediately after the `group_depth` prefix in local
 /// index keys so local index entries share the source document's transaction group without
 /// colliding with user document keys.
 #[must_use]
 pub fn local_index_marker(index_name: &str) -> KeyElement {
-    KeyElement::String(format!("\x01idx:{index_name}"))
+    KeyElement::String(format!("{LOCAL_INDEX_MARKER_PREFIX}{index_name}"))
+}
+
+/// Returns `true` when `tuple` contains an internal local secondary index marker component.
+#[must_use]
+pub fn tuple_is_local_index_key(tuple: &KeyTuple) -> bool {
+    tuple.0.iter().any(|elem| {
+        matches!(
+            elem,
+            KeyElement::String(s) if s.starts_with(LOCAL_INDEX_MARKER_PREFIX)
+        )
+    })
+}
+
+/// Returns `true` when raw encoded tuple key `encoded_key` belongs to a local secondary index.
+#[must_use]
+pub fn is_local_index_key(encoded_key: &[u8]) -> bool {
+    encoded_key
+        .windows(LOCAL_INDEX_MARKER_PREFIX.len())
+        .any(|w| w == LOCAL_INDEX_MARKER_PREFIX.as_bytes())
+        && decode_tuple(encoded_key).is_ok_and(|t| tuple_is_local_index_key(&t))
 }
 
 /// Parses an index `source_expr` (`$key.<name>`, `key[<i>]`, or `$.path.to.field`).

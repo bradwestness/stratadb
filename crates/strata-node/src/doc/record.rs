@@ -15,7 +15,7 @@ use strata_keys::codec::MAX_ENCODED_KEY_BYTES;
 use super::error::DocError;
 use super::ttl::{DeleteReason, DocumentExpiry};
 use super::types::{
-    DocumentVersion, MAX_BATCH_OPS, MAX_DOC_LOG_RECORD_BYTES, MAX_DOCUMENT_BYTES,
+    DocumentVersion, MAX_DOC_LOG_RECORD_BYTES, MAX_DOC_LOG_RECORD_MUTATIONS, MAX_DOCUMENT_BYTES,
     MAX_IDEMPOTENCY_KEY_BYTES,
 };
 
@@ -142,9 +142,9 @@ impl DocLogRecord {
     /// Computes the exact binary encoded byte length of this [`DocLogRecord`] while validating
     /// field bounds, without allocating any serialization buffer.
     pub(crate) fn encoded_len(&self) -> Result<usize, DocError> {
-        if self.mutations.is_empty() || self.mutations.len() > MAX_BATCH_OPS {
+        if self.mutations.is_empty() || self.mutations.len() > MAX_DOC_LOG_RECORD_MUTATIONS {
             return Err(DocError::Codec(format!(
-                "doc log record mutation count {} out of bounds 1..={MAX_BATCH_OPS}",
+                "doc log record mutation count {} out of bounds 1..={MAX_DOC_LOG_RECORD_MUTATIONS}",
                 self.mutations.len()
             )));
         }
@@ -251,9 +251,9 @@ impl<'a> RecordHeader<'a> {
         let mut cursor = Cursor::new(bytes);
         let header = Self::decode(&mut cursor)?;
         let count = usize::from(cursor.read_u16()?);
-        if count == 0 || count > MAX_BATCH_OPS {
+        if count == 0 || count > MAX_DOC_LOG_RECORD_MUTATIONS {
             return Err(DocError::Codec(format!(
-                "doc log record mutation count {count} out of bounds 1..={MAX_BATCH_OPS}"
+                "doc log record mutation count {count} out of bounds 1..={MAX_DOC_LOG_RECORD_MUTATIONS}"
             )));
         }
         Ok((header, cursor, count))

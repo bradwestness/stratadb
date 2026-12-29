@@ -14,6 +14,11 @@ pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum operations in one atomic transaction-group [`BatchRequest`].
 pub const MAX_BATCH_OPS: usize = 256;
 
+/// Maximum mutations in one [`super::record::DocLogRecord`], accounting for up to
+/// `MAX_BATCH_OPS` user operations plus atomic local secondary index maintenance entries.
+pub const MAX_DOC_LOG_RECORD_MUTATIONS: usize =
+    MAX_BATCH_OPS * (1 + 2 * crate::catalog::MAX_INDEXES_PER_KEYSPACE);
+
 /// Maximum operations in one [`PatchRequest`].
 pub const MAX_PATCH_OPS: usize = 128;
 

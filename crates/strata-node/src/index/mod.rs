@@ -15,6 +15,7 @@ mod global_scan;
 #[cfg(test)]
 mod global_tests;
 mod local;
+mod local_ops;
 #[cfg(test)]
 mod tests;
 
@@ -27,17 +28,26 @@ use crate::doc::{DocError, DocumentVersion};
 use crate::feed::FeedError;
 
 pub use extract::{
-    SourceExpr, build_global_index_scan_pattern, build_local_index_scan_pattern, extract_index_key,
-    extract_source_key_from_index_key, local_index_marker, parse_source_expr,
+    LOCAL_INDEX_MARKER_PREFIX, SourceExpr, build_global_index_scan_pattern,
+    build_local_index_scan_pattern, extract_index_key, extract_source_key_from_index_key,
+    is_local_index_key, local_index_marker, parse_source_expr, tuple_is_local_index_key,
 };
 pub use global::{
     BackfillReport, IndexCheckpointDoc, apply_feed_change_to_global_index,
     backfill_global_index_from_snapshot, load_index_checkpoint, mark_index_entry_dead,
-    save_index_checkpoint,
+    mark_index_entry_dead_if_unchanged, save_index_checkpoint, upsert_index_entry_if_newer,
 };
-pub use global_scan::{GlobalIndexScanOptions, GlobalIndexScanResult, scan_global_index};
+pub use global_scan::{
+    CandidateVerification, GlobalIndexScanOptions, GlobalIndexScanResult, LiveCandidate,
+    collect_live_candidates, scan_global_index, verify_fetched_candidate_doc,
+};
 pub use local::{
-    LocalIndexScanOptions, delete_with_local_indexes, put_with_local_indexes, scan_local_index,
+    LocalIndexScanOptions, LocalIndexScanPage, delete_with_local_indexes, put_with_local_indexes,
+    scan_local_index, scan_local_index_page,
+};
+pub use local_ops::{
+    backfill_local_index, backfill_local_index_page, batch_with_local_indexes,
+    patch_with_local_indexes, purge_local_index_entries, purge_local_index_page,
 };
 
 /// Reported state when refusing an index scan (`specs/client-behavior.md` §4).

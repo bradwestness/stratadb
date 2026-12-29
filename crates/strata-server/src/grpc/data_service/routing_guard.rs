@@ -67,6 +67,7 @@ pub(crate) async fn ensure_active_keyspace_for(
     let is_primary = namespace == ctx.namespace && keyspace == ctx.keyspace;
     match res {
         Ok((schema, _)) => {
+            ctx.index_schemas.upsert(schema.clone());
             let dropped =
                 (schema.state != KeyspaceState::Active).then(|| schema.purge_after_ms.unwrap_or(0));
             if is_primary {
@@ -126,7 +127,10 @@ pub(crate) async fn refresh_keyspace_drop_cache(ctx: &ServerContext) {
         ) => res,
     };
     match res {
-        Ok((schema, _)) => update_cached_drop_state_from_schema(ctx, &schema),
+        Ok((schema, _)) => {
+            ctx.index_schemas.upsert(schema.clone());
+            update_cached_drop_state_from_schema(ctx, &schema);
+        }
         Err(CatalogError::KeyspaceNotFound { .. }) => update_cached_drop_state(ctx, 0, None),
         Err(_) => {}
     }

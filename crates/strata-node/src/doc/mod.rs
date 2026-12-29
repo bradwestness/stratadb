@@ -15,6 +15,7 @@ mod fold;
 pub mod get_many;
 mod group_cap;
 mod idempotency;
+mod indexed;
 mod json_lexer;
 mod json_pointer;
 pub mod json_scan;
@@ -31,7 +32,7 @@ mod state;
 pub mod store;
 pub mod ttl;
 pub mod types;
-mod validate;
+pub(crate) mod validate;
 
 pub use archive_journal::{ArchiveJournal, ArchiveJournalFrame};
 pub use archive_prefix::ArchivePrefix;

@@ -104,6 +104,10 @@ pub(super) struct StagedBatch {
 }
 
 impl StagedBatch {
+    pub(super) fn mutations_ref(&self) -> &[CommittedMutation] {
+        &self.mutations
+    }
+
     pub(super) fn into_mutations(
         self,
         updated_at_micros: i64,
@@ -296,7 +300,7 @@ fn check_if_version(
     Ok(())
 }
 
-fn doc_to_snapshot(doc: &StoredDocument) -> PreviousDocSnapshot {
+pub(super) fn doc_to_snapshot(doc: &StoredDocument) -> PreviousDocSnapshot {
     PreviousDocSnapshot {
         json: doc.json.clone(),
         version: doc.version,
@@ -311,6 +315,11 @@ pub(crate) fn validate_encoded_key(key: &[u8]) -> Result<(), DocError> {
             "encoded key length {} out of bounds 1..={MAX_ENCODED_KEY_BYTES}",
             key.len()
         )));
+    }
+    if crate::index::is_local_index_key(key) {
+        return Err(DocError::InvalidKeyBytes(
+            "reserved internal local index prefix is forbidden in client keys".to_owned(),
+        ));
     }
     Ok(())
 }

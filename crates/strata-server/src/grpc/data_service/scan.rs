@@ -25,17 +25,23 @@ pub(super) async fn handle_scan(
     ctx: &ServerContext,
     req: v1::ScanRequest,
 ) -> Result<Response<v1::ScanResponse>, Status> {
-    if req.index_hint.is_some() {
-        return Err(Status::unimplemented(
-            "secondary index_hint is not yet implemented",
-        ));
-    }
+    super::index_scan::validate_index_hint(&req)?;
     validate_scan_request(&req).map_err(|e| map_proto_error(&e))?;
     let (ns, ks) = {
         let (ns, ks) =
             validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
         (ns.to_owned(), ks.to_owned())
     };
+    if let Some(index_name) = req.index_hint.clone() {
+        return Box::pin(super::index_scan::handle_index_hint_scan(
+            ctx,
+            &ns,
+            &ks,
+            req,
+            &index_name,
+        ))
+        .await;
+    }
     if ctx.partitions.has_keyspace(&ns, &ks).await {
         return super::dynamic_scan::dynamic_scan(ctx, &ns, &ks, req).await;
     }
@@ -55,18 +61,27 @@ pub(super) async fn handle_scan(
     };
 
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    if req.consistency == v1::ReadConsistency::Eventual as i32
+    let page = if req.consistency == v1::ReadConsistency::Eventual as i32
         && let Some(page) = try_replica_eventual_scan(ctx, &domain_req, &mut shutdown_rx).await?
     {
-        return build_scan_response(page, req.include_metrics);
-    }
-    let page = run_owner_scan(
-        ctx,
-        &domain_req,
-        req.consistency == v1::ReadConsistency::Eventual as i32,
-        &mut shutdown_rx,
-    )
-    .await?;
+        page
+    } else {
+        run_owner_scan(
+            ctx,
+            &domain_req,
+            req.consistency == v1::ReadConsistency::Eventual as i32,
+            &mut shutdown_rx,
+        )
+        .await?
+    };
+    ctx.advice_collector.record_scan(
+        &ns,
+        &ks,
+        domain_req.filter_cel.as_deref(),
+        &domain_req.pattern.components,
+        page.metrics.keys_examined,
+        page.metrics.docs_returned,
+    );
     build_scan_response(page, req.include_metrics)
 }
 
@@ -162,7 +177,15 @@ pub(super) async fn handle_explain(
     req: v1::ExplainRequest,
 ) -> Result<v1::ExplainResponse, Status> {
     validate_explain_request(&req).map_err(|e| map_proto_error(&e))?;
-    let (ns, ks) = validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let (ns, ks) = {
+        let (ns, ks) =
+            validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+        (ns.to_owned(), ks.to_owned())
+    };
+    if let Some(index_name) = req.index_hint.clone() {
+        return super::index_scan::handle_index_hint_explain(ctx, &ns, &ks, &req, &index_name)
+            .await;
+    }
     let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
 
     let mut shutdown_rx = ctx.subscribe_shutdown();
@@ -172,14 +195,14 @@ pub(super) async fn handle_explain(
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_latest_routing(store, DEFAULT_GENERATION, ns, ks) => {
+        res = load_latest_routing(store, DEFAULT_GENERATION, &ns, &ks) => {
             res.ok().map(|(table, _)| table)
         }
     };
     if routing.is_none() && (ns != ctx.namespace || ks != ctx.keyspace) {
         return Err(Status::not_found(format!("keyspace {ns}/{ks} not found")));
     }
-    let total_levels = lookup_key_level_count(ctx, ns, ks).await;
+    let total_levels = lookup_key_level_count(ctx, &ns, &ks).await;
     let plan = explain_scan(
         &pattern,
         total_levels,

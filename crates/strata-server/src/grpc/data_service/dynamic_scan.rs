@@ -76,6 +76,14 @@ pub(super) async fn dynamic_scan(
             break;
         }
     }
+    ctx.advice_collector.record_scan(
+        ns,
+        ks,
+        req.filter_cel.as_deref(),
+        &pattern.components,
+        merged.metrics.keys_examined,
+        merged.metrics.docs_returned,
+    );
     build_scan_response(merged, req.include_metrics)
 }
 
@@ -103,7 +111,7 @@ async fn scan_single_partition(
     res.map_err(|e| map_doc_error(&e))
 }
 
-fn normalize_dynamic_scan_limit(raw: usize) -> Result<usize, Status> {
+pub(super) fn normalize_dynamic_scan_limit(raw: usize) -> Result<usize, Status> {
     if raw == 0 {
         return Ok(DEFAULT_SCAN_LIMIT);
     }
@@ -130,7 +138,11 @@ fn merge_scan_page(merged: &mut ScanPage, page: ScanPage) {
     }
 }
 
-fn partition_matches_cursor(part: &MountedPartition, cursor: Option<&[u8]>, reverse: bool) -> bool {
+pub(super) fn partition_matches_cursor(
+    part: &MountedPartition,
+    cursor: Option<&[u8]>,
+    reverse: bool,
+) -> bool {
     let Some(tok) = cursor else {
         return true;
     };
@@ -146,7 +158,7 @@ fn partition_matches_cursor(part: &MountedPartition, cursor: Option<&[u8]>, reve
     }
 }
 
-async fn ensure_scan_parts_complete(
+pub(super) async fn ensure_scan_parts_complete(
     ctx: &ServerContext,
     ns: &str,
     ks: &str,

@@ -4,12 +4,14 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use strata_substrate::{ObjectStore, VersionToken};
+use strata_keys::KeyspaceId;
+use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError, VersionToken};
 
 use super::error::CatalogError;
 use super::schema::{KeyLevelKind, KeyspaceSchema, load_keyspace_schema, update_keyspace_schema};
-use super::{MAX_KEY_LEVELS, validate_segment};
+use super::{MAX_KEY_LEVELS, parse_catalog_path, validate_segment};
 
 /// Maximum secondary indexes permitted per keyspace.
 pub const MAX_INDEXES_PER_KEYSPACE: usize = 32;
@@ -175,6 +177,8 @@ fn validate_local_index_prefix(
 
 /// Transitions an index's lifecycle state by bumping ONLY `state_version` (never `schema_version`,
 /// `specs/formats.md` §5) so concurrent `ApplySchema` checks are not disrupted.
+///
+/// Rejects transitions out of terminal [`IndexState::Dropping`].
 pub async fn transition_index_state(
     store: &impl ObjectStore,
     generation: NonZeroU64,
@@ -194,6 +198,11 @@ pub async fn transition_index_state(
     if idx.state == next_state {
         return Ok((current, token));
     }
+    if idx.state == IndexState::Dropping {
+        return Err(CatalogError::InvalidSchema(format!(
+            "cannot transition dropping index {index_name:?} to {next_state:?}"
+        )));
+    }
     idx.state = next_state;
     updated.state_version = current
         .state_version
@@ -203,3 +212,233 @@ pub async fn transition_index_state(
     let new_token = update_keyspace_schema(store, &token, &current, &updated).await?;
     Ok((updated, new_token))
 }
+
+/// Conditionally transitions an index from `expected_from` to `next_state`, bumping ONLY
+/// `state_version`.
+///
+/// Returns `Ok(None)` cleanly without modifying the schema if the index was removed or moved
+/// into a different state (for example, `Building -> Dropping` raced with backfill completion).
+#[allow(clippy::too_many_arguments)]
+pub async fn transition_index_state_from(
+    store: &impl ObjectStore,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    index_name: &str,
+    expected_from: IndexState,
+    next_state: IndexState,
+    now_ms: u64,
+) -> Result<Option<(KeyspaceSchema, VersionToken)>, CatalogError> {
+    let (current, token) = load_keyspace_schema(store, generation, namespace, keyspace).await?;
+    let mut updated = current.clone();
+    let Some(idx) = updated.indexes.iter_mut().find(|i| i.name == index_name) else {
+        return Ok(None);
+    };
+    if idx.state == next_state {
+        return Ok(Some((current, token)));
+    }
+    if idx.state != expected_from {
+        return Ok(None);
+    }
+    idx.state = next_state;
+    updated.state_version = current
+        .state_version
+        .checked_add(1)
+        .ok_or_else(|| CatalogError::InvalidSchema("state_version overflow".to_owned()))?;
+    updated.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    let new_token = update_keyspace_schema(store, &token, &current, &updated).await?;
+    Ok(Some((updated, new_token)))
+}
+
+/// Removes an index currently in [`IndexState::Dropping`] from `schema.indexes` after its
+/// backing data has been cleaned up, bumping ONLY `state_version` (never `schema_version`).
+pub async fn remove_dropping_index(
+    store: &impl ObjectStore,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    index_name: &str,
+    now_ms: u64,
+) -> Result<(KeyspaceSchema, VersionToken), CatalogError> {
+    let (current, token) = load_keyspace_schema(store, generation, namespace, keyspace).await?;
+    let Some(pos) = current
+        .indexes
+        .iter()
+        .position(|i| i.name == index_name && i.state == IndexState::Dropping)
+    else {
+        return Ok((current, token));
+    };
+    cleanup_index_progress_markers(store, generation, namespace, keyspace, index_name).await?;
+    let mut updated = current.clone();
+    updated.indexes.remove(pos);
+    updated.state_version = current
+        .state_version
+        .checked_add(1)
+        .ok_or_else(|| CatalogError::InvalidSchema("state_version overflow".to_owned()))?;
+    updated.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    let new_token = update_keyspace_schema(store, &token, &current, &updated).await?;
+    Ok((updated, new_token))
+}
+
+/// Lifecycle coordination phase tracked per partition in object storage for multi-partition
+/// index builds and drops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexProgressPhase {
+    Backfill,
+    Drop,
+}
+
+impl IndexProgressPhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backfill => "backfill",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IndexPartitionProgressMarker {
+    keyspace_id: KeyspaceId,
+    partition_id: String,
+    phase: IndexProgressPhase,
+}
+
+fn index_progress_path(
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    index_name: &str,
+    phase: IndexProgressPhase,
+    partition_id: &str,
+) -> Result<ObjectPath, CatalogError> {
+    parse_catalog_path(format!(
+        "gen-{}/keyspaces/{namespace}/{keyspace}/index-progress/{index_name}/{}/{partition_id}.json",
+        generation.get(),
+        phase.as_str()
+    ))
+}
+
+/// Records that `partition_id` has completed `phase` (`Backfill` or `Drop`) for `index_name`.
+pub async fn record_index_partition_progress(
+    store: &impl ObjectStore,
+    schema: &KeyspaceSchema,
+    index_name: &str,
+    phase: IndexProgressPhase,
+    partition_id: &str,
+) -> Result<(), CatalogError> {
+    let path = index_progress_path(
+        schema.generation,
+        &schema.namespace,
+        &schema.keyspace,
+        index_name,
+        phase,
+        partition_id,
+    )?;
+    let marker = IndexPartitionProgressMarker {
+        keyspace_id: schema.keyspace_id,
+        partition_id: partition_id.to_owned(),
+        phase,
+    };
+    let bytes = Bytes::from(serde_json::to_vec(&marker)?);
+    match store.put(&path, bytes.clone(), PutMode::Create).await {
+        Ok(_) => Ok(()),
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {
+            let existing = store.get(&path, None).await?;
+            if let Ok(prev) =
+                serde_json::from_slice::<IndexPartitionProgressMarker>(&existing.bytes)
+                && prev.keyspace_id == schema.keyspace_id
+                && prev.phase == phase
+            {
+                return Ok(());
+            }
+            match store
+                .put(&path, bytes, PutMode::Update(existing.token))
+                .await
+            {
+                Ok(_) | Err(StoreError::Precondition(_)) => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Returns `true` iff every partition ID in `required_partition_ids` has a valid completion
+/// marker for `(schema.keyspace_id, index_name, phase)`.
+pub async fn all_partitions_completed_index_phase(
+    store: &impl ObjectStore,
+    schema: &KeyspaceSchema,
+    index_name: &str,
+    phase: IndexProgressPhase,
+    required_partition_ids: &[String],
+) -> Result<bool, CatalogError> {
+    if required_partition_ids.is_empty() {
+        return Ok(false);
+    }
+    for pid in required_partition_ids {
+        let path = index_progress_path(
+            schema.generation,
+            &schema.namespace,
+            &schema.keyspace,
+            index_name,
+            phase,
+            pid,
+        )?;
+        match store.get(&path, None).await {
+            Ok(obj) => {
+                let Ok(marker) = serde_json::from_slice::<IndexPartitionProgressMarker>(&obj.bytes)
+                else {
+                    return Ok(false);
+                };
+                if marker.keyspace_id != schema.keyspace_id || marker.phase != phase {
+                    return Ok(false);
+                }
+            }
+            Err(StoreError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(true)
+}
+
+async fn cleanup_index_progress_markers(
+    store: &impl ObjectStore,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    index_name: &str,
+) -> Result<(), CatalogError> {
+    let prefix = parse_catalog_path(format!(
+        "gen-{}/keyspaces/{namespace}/{keyspace}/index-progress/{index_name}",
+        generation.get()
+    ))?;
+    let slash_prefix = format!("{}/", prefix.as_str());
+    let mut start_after: Option<ObjectPath> = None;
+    for _ in 0..64 {
+        let metas = store.list(Some(&prefix), start_after.as_ref()).await?;
+        if metas.is_empty() {
+            break;
+        }
+        for meta in &metas {
+            if !meta.path.as_str().starts_with(&slash_prefix) {
+                continue;
+            }
+            match store.delete(&meta.path).await {
+                Ok(()) | Err(StoreError::NotFound(_)) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let next = metas.last().map(|m| m.path.clone());
+        if next.as_ref() <= start_after.as_ref() {
+            break;
+        }
+        start_after = next;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "index_schema_tests.rs"]
+mod tests;

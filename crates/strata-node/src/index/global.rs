@@ -217,7 +217,31 @@ pub async fn mark_index_entry_dead<E: Env>(
     Ok(())
 }
 
-async fn upsert_index_entry_if_newer<E: Env>(
+/// Marks a confirmed-stale global index entry with `dead: true` ONLY if the currently stored
+/// index entry still has the exact same `source_version` as `entry`, preventing races against
+/// concurrent feed updates that refreshed the entry after the scan read it.
+pub async fn mark_index_entry_dead_if_unchanged<E: Env>(
+    index_store: &mut PartitionDocumentStore,
+    env: &E,
+    index_key: Bytes,
+    entry: IndexEntryDoc,
+) -> Result<bool, IndexError> {
+    let Some(current) = index_store.get(env, &index_key).await? else {
+        return Ok(false);
+    };
+    let Ok(parsed) = serde_json::from_slice::<IndexEntryDoc>(&current.json) else {
+        return Ok(false);
+    };
+    if parsed.dead || parsed.source_version() != entry.source_version() {
+        return Ok(false);
+    }
+    mark_index_entry_dead(index_store, env, index_key, entry).await?;
+    Ok(true)
+}
+
+/// Idempotently upserts one global index entry if no live entry with a newer `source_version`
+/// already exists at `index_key`.
+pub async fn upsert_index_entry_if_newer<E: Env>(
     index_store: &mut PartitionDocumentStore,
     env: &E,
     index_key: Bytes,

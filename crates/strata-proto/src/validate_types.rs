@@ -25,6 +25,9 @@ pub fn validate_keyspace_ref(ks: Option<&v1::KeyspaceRef>) -> Result<(&str, &str
     Ok((ns, ks.keyspace.as_str()))
 }
 
+/// Reserved internal prefix used for local secondary index keys inside a transaction group.
+const LOCAL_INDEX_MARKER_PREFIX: &str = "\x01idx:";
+
 /// Validates one [`v1::KeyValue`] component, returning its approximate payload size in bytes.
 pub fn validate_key_value(kv: &v1::KeyValue) -> Result<usize, ProtoError> {
     match kv.value.as_ref() {
@@ -32,6 +35,13 @@ pub fn validate_key_value(kv: &v1::KeyValue) -> Result<usize, ProtoError> {
             field: "key_value.value",
         }),
         Some(v1::key_value::Value::StringValue(s)) => {
+            if s.starts_with(LOCAL_INDEX_MARKER_PREFIX) {
+                return Err(ProtoError::InvalidField {
+                    field: "key_value.string_value",
+                    reason: "reserved internal local index prefix is forbidden in client keys"
+                        .to_owned(),
+                });
+            }
             if s.len() > MAX_KEY_BYTES {
                 return Err(ProtoError::PayloadTooLarge {
                     field: "key_value.string_value",

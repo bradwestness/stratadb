@@ -24,6 +24,7 @@ use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{ServerContext, map_doc_error, moved_status, wait_for_shutdown};
 
 use super::get_many::GetManyStream;
+use super::index_scan::map_index_error;
 use super::routing_guard::{build_moved_status_for, ensure_active_keyspace_for};
 use super::run_store_op_or_cancel;
 
@@ -168,9 +169,18 @@ pub(super) async fn dynamic_put(
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
-    let res = run_store_op_or_cancel(&mut force_cancel, store.put(part.env.as_ref(), req))
+    let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
+        run_store_op_or_cancel(
+            &mut force_cancel,
+            strata_node::index::put_with_local_indexes(&mut store, part.env.as_ref(), &schema, req),
+        )
         .await?
-        .map_err(|e| map_doc_error(&e))?;
+        .map_err(|e| map_index_error(&e))?
+    } else {
+        run_store_op_or_cancel(&mut force_cancel, store.put(part.env.as_ref(), req))
+            .await?
+            .map_err(|e| map_doc_error(&e))?
+    };
     drop(store);
     Ok(Response::new(put_result_to_proto(res, return_previous)?))
 }
@@ -186,9 +196,23 @@ pub(super) async fn dynamic_patch(
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
-    let res = run_store_op_or_cancel(&mut force_cancel, store.patch(part.env.as_ref(), req))
+    let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
+        run_store_op_or_cancel(
+            &mut force_cancel,
+            strata_node::index::patch_with_local_indexes(
+                &mut store,
+                part.env.as_ref(),
+                &schema,
+                req,
+            ),
+        )
         .await?
-        .map_err(|e| map_doc_error(&e))?;
+        .map_err(|e| map_index_error(&e))?
+    } else {
+        run_store_op_or_cancel(&mut force_cancel, store.patch(part.env.as_ref(), req))
+            .await?
+            .map_err(|e| map_doc_error(&e))?
+    };
     drop(store);
     Ok(Response::new(patch_result_to_proto(res)?))
 }
@@ -204,9 +228,23 @@ pub(super) async fn dynamic_delete(
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
-    let res = run_store_op_or_cancel(&mut force_cancel, store.delete(part.env.as_ref(), req))
+    let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
+        run_store_op_or_cancel(
+            &mut force_cancel,
+            strata_node::index::delete_with_local_indexes(
+                &mut store,
+                part.env.as_ref(),
+                &schema,
+                req,
+            ),
+        )
         .await?
-        .map_err(|e| map_doc_error(&e))?;
+        .map_err(|e| map_index_error(&e))?
+    } else {
+        run_store_op_or_cancel(&mut force_cancel, store.delete(part.env.as_ref(), req))
+            .await?
+            .map_err(|e| map_doc_error(&e))?
+    };
     drop(store);
     Ok(Response::new(delete_result_to_proto(res)?))
 }
@@ -224,9 +262,23 @@ pub(super) async fn dynamic_batch(
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
-    let res = run_store_op_or_cancel(&mut force_cancel, store.batch(part.env.as_ref(), req))
+    let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
+        run_store_op_or_cancel(
+            &mut force_cancel,
+            strata_node::index::batch_with_local_indexes(
+                &mut store,
+                part.env.as_ref(),
+                &schema,
+                req,
+            ),
+        )
         .await?
-        .map_err(|e| map_doc_error(&e))?;
+        .map_err(|e| map_index_error(&e))?
+    } else {
+        run_store_op_or_cancel(&mut force_cancel, store.batch(part.env.as_ref(), req))
+            .await?
+            .map_err(|e| map_doc_error(&e))?
+    };
     drop(store);
     Ok(Response::new(batch_result_to_proto(
         res,

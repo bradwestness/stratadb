@@ -182,12 +182,12 @@ impl CachedIdempotency {
         return_patch_docs: &[bool],
         deduplicated: bool,
     ) -> Result<BatchResult, DocError> {
-        if return_patch_docs.len() != self.outcomes.len() {
+        if return_patch_docs.len() > self.outcomes.len() {
             return Err(DocError::Codec(
                 "cached Batch idempotency entry length mismatch".to_owned(),
             ));
         }
-        let mut results = Vec::with_capacity(self.outcomes.len());
+        let mut results = Vec::with_capacity(return_patch_docs.len());
         for (outcome, &return_doc) in self.outcomes.iter().zip(return_patch_docs) {
             let item = match outcome {
                 CachedMutationOutcome::Put { key, previous } => BatchOpOutcome::Put(PutResult {

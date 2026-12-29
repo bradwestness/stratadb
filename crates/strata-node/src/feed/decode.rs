@@ -79,6 +79,9 @@ fn decode_doc_record(
         let Some((key, kind)) = map_mutation(mutation, version, include_old_on_upsert) else {
             continue;
         };
+        if crate::index::is_local_index_key(&key) {
+            continue;
+        }
         out.push(FeedChange {
             cursor,
             op_index,

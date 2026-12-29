@@ -40,6 +40,7 @@ impl PartitionRegistry {
         self.set_keyspace_dropped(&schema.namespace, &schema.keyspace, None)
             .await;
 
+        ctx.index_schemas.upsert(schema.clone());
         let routing = reconcile_pending_splits(ctx, schema, routing.clone()).await?;
         let doc_cfg = doc_config_from_schema(schema);
         let _mount_guard = self.mount_lock.lock().await;
@@ -132,6 +133,7 @@ impl PartitionRegistry {
             .await
             .context("list catalog keyspace schemas on startup")?;
         for schema in schemas {
+            ctx.index_schemas.upsert(schema.clone());
             if schema.state != KeyspaceState::Active {
                 self.set_keyspace_dropped(
                     &schema.namespace,
@@ -232,6 +234,7 @@ impl PartitionRegistry {
     async fn unmount_purged_keyspace(&self, ctx: &ServerContext, ns: &str, ks: &str) {
         self.unmount_keyspace_with_env(Some(ctx.env.as_ref()), ns, ks)
             .await;
+        ctx.index_schemas.remove(ns, ks);
         if ns == ctx.namespace && ks == ctx.keyspace {
             ctx.clear_owner_store().await;
         }
