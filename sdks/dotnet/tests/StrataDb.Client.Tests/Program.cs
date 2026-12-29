@@ -93,6 +93,8 @@ AssertEq(proc.PendingDeadLetters().Count, 0, "empty DLQ after replay");
 await VerifyTypedKeyspaceRoundTripAsync();
 await VerifyTokenProviderRefreshAsync();
 await ParityTests.RunAllAsync();
+await FeedProcessorTests.RunAllAsync();
+await AdminTests.RunAllAsync();
 
 Console.WriteLine("StrataDb.Client.Tests: ALL PASSED");
 

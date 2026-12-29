@@ -168,3 +168,107 @@ async fn verify_scan_routing_sse_and_errors(addr: std::net::SocketAddr) {
     assert_eq!(st, 501);
     assert_eq!(err_json["code"], "Unimplemented");
 }
+
+#[tokio::test]
+async fn live_http_gateway_rejects_malformed_if_version_and_honors_protojson_strings() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = dev_config("gw-ver".to_owned(), "local".to_owned(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    let node = RunningNode::start(cfg).await.expect("start node");
+    let gw = node.start_http_gateway("127.0.0.1:0").await.expect("gw");
+    let addr = gw.local_addr();
+    let ks = json!({"namespace": "default", "keyspace": "default"});
+
+    let (st, put_resp) = post_json(
+        addr,
+        "/strata.v1.StrataData/Put",
+        &json!({ "keyspace": ks, "key": ["occ", "k1"], "json": { "v": 1 } }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let epoch = put_resp["version"]["epoch"].as_u64().expect("epoch");
+    let pos = put_resp["version"]["position"].as_u64().expect("position");
+
+    // Malformed if_version payloads must fail with 400 InvalidArgument (never silently overwrite/delete).
+    for bad in [
+        json!({ "epoch": epoch }),
+        json!({ "epoch": "not-a-num", "position": "1" }),
+        json!({ "epoch": -1, "position": 1 }),
+        json!("bad-version"),
+    ] {
+        let (st, _) = post_json(
+            addr,
+            "/strata.v1.StrataData/Put",
+            &json!({ "keyspace": ks, "key": ["occ", "k1"], "json": { "v": 99 }, "if_version": bad }),
+        )
+        .await;
+        assert_eq!(st, 400, "Put must reject malformed if_version: {bad}");
+
+        let (st, _) = post_json(
+            addr,
+            "/strata.v1.StrataData/Patch",
+            &json!({
+                "keyspace": ks,
+                "key": ["occ", "k1"],
+                "ops": [{ "op": "set", "path": "/v", "value": 99 }],
+                "if_version": bad
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "Patch must reject malformed if_version: {bad}");
+
+        let (st, _) = post_json(
+            addr,
+            "/strata.v1.StrataData/Delete",
+            &json!({ "keyspace": ks, "key": ["occ", "k1"], "if_version": bad }),
+        )
+        .await;
+        assert_eq!(st, 400, "Delete must reject malformed if_version: {bad}");
+
+        let (st, _) = post_json(
+            addr,
+            "/strata.v1.StrataData/Batch",
+            &json!({
+                "keyspace": ks,
+                "ops": [{ "op": "delete", "key": ["occ", "k1"], "if_version": bad }]
+            }),
+        )
+        .await;
+        assert_eq!(st, 400, "Batch must reject malformed if_version: {bad}");
+    }
+
+    // ProtoJSON-stringified uint64 mismatch must enforce OCC (409 Conflict), not overwrite.
+    let stale_str = json!({ "epoch": epoch.to_string(), "position": (pos + 999).to_string() });
+    let (st, err) = post_json(
+        addr,
+        "/strata.v1.StrataData/Put",
+        &json!({ "keyspace": ks, "key": ["occ", "k1"], "json": { "v": 2 }, "if_version": stale_str }),
+    )
+    .await;
+    assert_eq!(
+        st, 409,
+        "stale ProtoJSON string if_version must conflict: {err}"
+    );
+
+    let (st, doc) = post_json(
+        addr,
+        "/strata.v1.StrataData/Get",
+        &json!({ "keyspace": ks, "key": ["occ", "k1"] }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(doc["document"]["json"]["v"], 1);
+
+    // Matching ProtoJSON-stringified if_version succeeds.
+    let match_str = json!({ "epoch": epoch.to_string(), "position": pos.to_string() });
+    let (st, _) = post_json(
+        addr,
+        "/strata.v1.StrataData/Put",
+        &json!({ "keyspace": ks, "key": ["occ", "k1"], "json": { "v": 2 }, "if_version": match_str }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    gw.shutdown().await;
+    node.shutdown().await.expect("shutdown");
+}

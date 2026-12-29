@@ -30,6 +30,7 @@ pub(crate) struct OblogSubscribeConfig<'a> {
     pub(crate) start: FeedStart,
     pub(crate) feed_images: FeedImagePolicy,
     pub(crate) token_expires_at_s: Option<u64>,
+    pub(crate) emit_batch_boundary_heartbeat: bool,
 }
 
 /// Streams committed frames from a stateless `OblogOwner` into a `StrataFeed::Subscribe` channel,
@@ -254,6 +255,7 @@ async fn emit_oblog_frame(
         position: frame.position,
     };
     let mut seq = 0_u32;
+    let mut emitted_any = false;
     for m in record.mutations {
         if is_token_expired(ctx, cfg.token_expires_at_s) {
             let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
@@ -273,6 +275,13 @@ async fn emit_oblog_frame(
         seq = seq.saturating_add(1);
         let proto = feed_item_to_proto(item);
         if !send_item_or_shutdown(tx, Ok(proto), shutdown_rx).await {
+            return false;
+        }
+        emitted_any = true;
+    }
+    if cfg.emit_batch_boundary_heartbeat && emitted_any {
+        let hb = feed_item_to_proto(FeedItem::Heartbeat(cursor));
+        if !send_item_or_shutdown(tx, Ok(hb), shutdown_rx).await {
             return false;
         }
     }

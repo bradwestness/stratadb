@@ -179,6 +179,18 @@ public final class StrataClient implements AutoCloseable {
         return new StrataKeyspace<>(this, defaultNamespace, ks, codec);
     }
 
+    public StrataAdminClient admin() {
+        return new StrataAdminClient(this);
+    }
+
+    String defaultNamespace() {
+        return defaultNamespace;
+    }
+
+    String defaultKeyspaceName() {
+        return defaultKeyspaceName;
+    }
+
     public CallResult health() {
         return postRpc("/strata.v1.StrataAdmin/Health", Map.of(), false);
     }
@@ -338,7 +350,7 @@ public final class StrataClient implements AutoCloseable {
         return out;
     }
 
-    private CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite) {
+    CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite) {
         String bodyText = MiniJson.stringify(payload);
         String endpoint = routing.selectEndpoint(extractKsKey(payload));
         int maxAttempts = maxRetries + 1;

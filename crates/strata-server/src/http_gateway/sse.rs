@@ -17,7 +17,10 @@ use crate::grpc::feed_service::StrataFeedService;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use super::codec::{parse_ks_ref, request_with_auth, status_to_http};
-use super::rpc_feed::{parse_subscribe_start, subscribe_item_to_json};
+use super::rpc_feed::{
+    explicit_subscribe_partition, parse_subscribe_start, resolve_partition_targets,
+    subscribe_item_to_json,
+};
 use super::wire::{HttpRequest, run_timed_write, write_http_response};
 use super::{HttpAuth, HttpResponse};
 
@@ -53,6 +56,18 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
         || query.contains_key("partition_id");
 
     if !continuous {
+        if let Err(status) = ctx
+            .authorize_http_header(
+                auth.auth_header,
+                auth.peer_cert,
+                &ctx.namespace,
+                Some(&ctx.keyspace),
+                strata_node::security::AccessLevel::Read,
+            )
+            .await
+        {
+            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+        }
         return write_one_shot_heartbeat_sse(stream, ctx, shutdown_rx).await;
     }
 
@@ -66,11 +81,35 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
         .filter(|s| !s.is_empty())
         .map_or(ctx.keyspace.as_str(), String::as_str)
         .to_owned();
-    let pid = query
-        .get("partition_id")
-        .filter(|s| !s.is_empty())
-        .map_or(ctx.partition_id.as_str(), String::as_str)
-        .to_owned();
+    if let Err(status) = ctx
+        .authorize_http_header(
+            auth.auth_header,
+            auth.peer_cert,
+            &ns,
+            Some(&ks),
+            strata_node::security::AccessLevel::Read,
+        )
+        .await
+    {
+        return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+    }
+    let ks_ref = v1::KeyspaceRef {
+        namespace: ns,
+        keyspace: ks,
+    };
+    let targets = match resolve_partition_targets(
+        ctx,
+        auth,
+        &ks_ref,
+        query.get("partition_id").map(String::as_str),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(status) => {
+            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+        }
+    };
     let start_from = if query
         .get("from_beginning")
         .is_some_and(|v| v == "true" || v == "1")
@@ -83,21 +122,22 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
         .get("max_events")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0);
-    let sub_req = v1::SubscribeRequest {
-        keyspace: Some(v1::KeyspaceRef {
-            namespace: ns,
-            keyspace: ks,
-        }),
-        consumer_group: query
-            .get("consumer_group")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "sse_events".to_owned()),
-        partition_id: pid,
-        start_from: Some(start_from),
-        max_batch_size: 100,
-    };
-    stream_feed_over_sse(stream, ctx, auth, sub_req, max_events, shutdown_rx).await
+    let consumer_group = query
+        .get("consumer_group")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "sse_events".to_owned());
+    let sub_reqs: Vec<v1::SubscribeRequest> = targets
+        .into_iter()
+        .map(|target| v1::SubscribeRequest {
+            keyspace: Some(ks_ref.clone()),
+            consumer_group: consumer_group.clone(),
+            partition_id: target.partition_id,
+            start_from: Some(start_from.clone()),
+            max_batch_size: 100,
+        })
+        .collect();
+    stream_feed_over_sse(stream, ctx, auth, sub_reqs, max_events, shutdown_rx).await
 }
 
 pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
@@ -118,39 +158,52 @@ pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
             return write_http_response(stream, &resp, shutdown_rx).await;
         }
     };
-    let partition_id = body
-        .get("partition_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ctx.partition_id)
-        .to_owned();
-    let start_from = match parse_subscribe_start(&body, &partition_id) {
-        Ok(s) => s,
+    let ks = parse_ks_ref(&body);
+    let targets = match resolve_partition_targets(
+        ctx,
+        auth,
+        &ks,
+        explicit_subscribe_partition(&body),
+    )
+    .await
+    {
+        Ok(t) => t,
         Err(status) => {
-            let resp = status_to_http(&status);
-            return write_http_response(stream, &resp, shutdown_rx).await;
+            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
         }
     };
     let max_events = body
         .get("max_items")
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
-    let req = v1::SubscribeRequest {
-        keyspace: Some(parse_ks_ref(&body)),
-        consumer_group: body
-            .get("consumer_group")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        partition_id,
-        start_from: Some(start_from),
-        max_batch_size: body
-            .get("max_batch_size")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(100),
-    };
-    stream_feed_over_sse(stream, ctx, auth, req, max_events, shutdown_rx).await
+    let consumer_group = body
+        .get("consumer_group")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let max_batch_size = body
+        .get("max_batch_size")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(100);
+    let mut reqs = Vec::with_capacity(targets.len());
+    for target in targets {
+        let start_from = match parse_subscribe_start(&body, &target.partition_id) {
+            Ok(s) => s,
+            Err(status) => {
+                let resp = status_to_http(&status);
+                return write_http_response(stream, &resp, shutdown_rx).await;
+            }
+        };
+        reqs.push(v1::SubscribeRequest {
+            keyspace: Some(ks.clone()),
+            consumer_group: consumer_group.clone(),
+            partition_id: target.partition_id,
+            start_from: Some(start_from),
+            max_batch_size,
+        });
+    }
+    stream_feed_over_sse(stream, ctx, auth, reqs, max_events, shutdown_rx).await
 }
 
 async fn write_one_shot_heartbeat_sse<S: AsyncWrite + Unpin>(
@@ -175,23 +228,28 @@ async fn stream_feed_over_sse<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
     auth: HttpAuth<'_>,
-    req: v1::SubscribeRequest,
+    reqs: Vec<v1::SubscribeRequest>,
     max_events: Option<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
-    let tonic_req = match request_with_auth(req, auth) {
-        Ok(r) => r,
-        Err(status) => {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+    let single_partition = reqs.len() == 1;
+    let mut feed_streams = Vec::with_capacity(reqs.len());
+    for req in reqs {
+        let tonic_req = match request_with_auth(req, auth) {
+            Ok(r) => r,
+            Err(status) => {
+                return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            }
+        };
+        match svc.subscribe(tonic_req).await {
+            Ok(resp) => feed_streams.push(resp.into_inner()),
+            Err(status) => {
+                return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            }
         }
-    };
-    let mut feed_stream = match svc.subscribe(tonic_req).await {
-        Ok(resp) => resp.into_inner(),
-        Err(status) => {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
-        }
-    };
+    }
+    let mut feed_stream = futures::stream::select_all(feed_streams);
 
     let header = sse_headers();
     let init_frame = format!("event: heartbeat\ndata: {}\n\n", heartbeat_payload(ctx));
@@ -212,7 +270,15 @@ async fn stream_feed_over_sse<S: AsyncWrite + Unpin>(
         else {
             break;
         };
-        if !write_sse_item_result(stream, item_res, &mut emitted, shutdown_rx).await {
+        if !write_sse_item_result(
+            stream,
+            item_res,
+            &mut emitted,
+            single_partition,
+            shutdown_rx,
+        )
+        .await
+        {
             break;
         }
     }
@@ -251,6 +317,7 @@ async fn write_sse_item_result<S: AsyncWrite + Unpin>(
     stream: &mut S,
     item_res: std::result::Result<v1::SubscribeItem, tonic::Status>,
     emitted: &mut u64,
+    single_partition: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     match item_res {
@@ -273,7 +340,7 @@ async fn write_sse_item_result<S: AsyncWrite + Unpin>(
             if event_name != "heartbeat" {
                 *emitted = emitted.saturating_add(1);
             }
-            wrote && !is_sealed
+            wrote && !(single_partition && is_sealed)
         }
         Err(status) => {
             let err_json = serde_json::json!({

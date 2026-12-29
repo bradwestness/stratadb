@@ -12,7 +12,9 @@ mod metrics;
 mod rpc;
 mod rpc_admin;
 mod rpc_feed;
+mod rpc_feed_collect;
 mod rpc_ops;
+mod rpc_snapshot;
 mod sse;
 mod wire;
 
@@ -320,7 +322,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
             return write_sse_limit_exceeded(&mut stream, &mut shutdown_rx).await;
         };
-        return handle_sse_request(&mut stream, &ctx, &req, auth, &mut shutdown_rx).await;
+        return serve_sse_events(&mut stream, &ctx, &req, auth, &mut shutdown_rx).await;
     }
     let path_only = req.path.split('?').next().unwrap_or(&req.path);
     if req.method == "POST" && path_only == "/strata.v1.StrataFeed/Subscribe" && req.wants_sse() {
@@ -352,29 +354,6 @@ async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(
         }),
     );
     write_http_response(stream, &resp, shutdown_rx).await
-}
-
-async fn handle_sse_request<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    ctx: &Arc<ServerContext>,
-    req: &HttpRequest,
-    auth: HttpAuth<'_>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    if let Err(status) = ctx
-        .authorize_http_header(
-            auth.auth_header,
-            auth.peer_cert,
-            &ctx.namespace,
-            Some(&ctx.keyspace),
-            strata_node::security::AccessLevel::Read,
-        )
-        .await
-    {
-        let resp = codec::status_to_http(&status);
-        return write_http_response(stream, &resp, shutdown_rx).await;
-    }
-    serve_sse_events(stream, ctx, req, auth, shutdown_rx).await
 }
 
 async fn route_request(

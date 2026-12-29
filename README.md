@@ -67,6 +67,7 @@ flowchart LR
 | `crates/strata-conformance` | Cross-language SDK conformance harness, fault-injecting proxy (`FaultProxy`), stdio JSON-lines runner protocol, and YAML scenario suite (`conformance/scenarios/`) |
 | `crates/strata-cli` | Engineering & operator CLI (`strata-cli check-substrate`, `strata-cli local up/status/down`, and NDJSON `strata-cli inspect`) |
 | `sdks/` | Multi-language SDKs (`typescript` via zero-Node Deno, `python`, `go`, `dotnet`, and `jvm`) sharing byte-identical `strata-keys` encoding and conformance runners |
+| `examples/` | End-to-end catalog & inventory-hold examples in Rust (`examples/rust-catalog`, MASH + HTMX + Pico CSS, zero-container embedded boot) and .NET Aspire (`examples/aspire-catalog`, emulator container + Testcontainers) |
 
 ## Quick start
 

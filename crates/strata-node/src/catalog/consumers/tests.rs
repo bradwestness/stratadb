@@ -232,3 +232,67 @@ async fn activity_throttling_drop_pending_and_idle_cleanup_sweep() {
         .unwrap();
     assert_eq!(swept, vec!["billing"]);
 }
+
+#[tokio::test]
+async fn list_and_sweep_ignore_nested_checkpoints_and_sibling_keyspaces() {
+    use crate::feed::{FeedCursor, save_consumer_checkpoints};
+    use strata_substrate::{Epoch, LogPosition};
+
+    let env = TestEnv::new();
+    let generation = NonZeroU64::MIN;
+    let make_params = |ks: &str, consumer: &str, principal: &str| EnsureConsumerParams {
+        generation,
+        namespace: "shop".into(),
+        keyspace: ks.into(),
+        consumer: consumer.into(),
+        principal: principal.into(),
+        owner_node_id: "node-1".into(),
+        replica_node_ids: vec!["node-1".into()],
+    };
+    ensure_consumer(&env, make_params("orders", "billing", "svc-a"))
+        .await
+        .unwrap();
+    ensure_consumer(&env, make_params("orders_archive", "audit", "svc-b"))
+        .await
+        .unwrap();
+
+    // Persist a checkpoint under gen-1/consumers/shop/orders/checkpoints/billing.json.
+    save_consumer_checkpoints(
+        env.primary_store(),
+        generation,
+        "shop",
+        "orders",
+        "billing",
+        &[FeedCursor {
+            partition_id: "p0".to_owned(),
+            epoch: Epoch(1),
+            position: LogPosition(42),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let listed = list_consumers(
+        env.primary_store(),
+        generation,
+        "shop",
+        "orders",
+        env.clock.wall().0 / 1_000,
+        DEFAULT_CONSUMER_GROUP_TTL_MS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].record.consumer, "billing");
+
+    let swept = sweep_idle_consumers(
+        &env,
+        generation,
+        "shop",
+        "orders",
+        DEFAULT_CONSUMER_GROUP_TTL_MS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(swept, Vec::<String>::new());
+}

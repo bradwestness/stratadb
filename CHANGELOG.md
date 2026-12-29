@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **App/Schema Admin RPC Parity Across All 6 SDKs & End-to-End Catalog Examples (`stratadb-client`, `sdks/`, `examples/`)**:
+  - Added full application-level schema, consumer lifecycle, and index-advice admin RPCs (`CreateKeyspace`, `ApplySchema`, `ListKeyspaces`, `DropKeyspace`, `UndropKeyspace`, `ListConsumers`, `DropConsumer`, `GetIndexAdvice`) across all 6 SDKs: Rust (`crates/strata-client/src/client/schema_admin.rs`), .NET (`StrataAdminExtensions.cs`), TypeScript (`StrataAdminClient` in `sdks/typescript/src/admin.ts`), Python (`sdks/python/stratadb/client.py`), Go (`sdks/go/admin.go`), and JVM (`StrataAdminClient.java`) with dedicated unit tests in every SDK.
+  - Added `examples/rust-catalog/` — a self-contained MASH-stack (Maud + Axum + HTMX + vendored Pico CSS + inline Lucide SVGs) storefront that auto-boots an embedded in-memory `strata-server` (or connects to `STRATA_ENDPOINT`), showcasing hierarchical `(department, category, brand, sku)` skip-scan + CEL filters, atomic `Patch` stock reservation preconditions, 30 s TTL holds, and a live `FeedSubscription` worker refunding stock from delete/expiry tombstones, verified end-to-end with `scraper` HTML assertions.
+  - Added `examples/aspire-catalog/` — a distributed .NET 10 + .NET Aspire application (`Catalog.AppHost`, `Catalog.Api`, `Catalog.FeedWorker`, `Catalog.Shared`, and `Catalog.Tests` with a reusable Testcontainers `StrataEmulatorContainer` fixture) wiring `StrataDb.Aspire.Hosting`, `StrataDb.Aspire`, `StrataDb.Client`, and `LiveChangeFeedProcessor`.
+  - Updated `StrataDb.Aspire.Hosting` to target `Aspire.Hosting` `13.6.5` (compatible with Aspire 13.x and 17.x without requiring the external Aspire CLI bundle during plain `dotnet build`).
+
+### Fixed
+- **HTTP Gateway Multi-Keyspace Partition Resolution (`stratadb-server`)**: Fixed `POST /strata.v1.StrataFeed/Subscribe`, `POST /strata.v1.StrataData/Snapshot`, `GET /v1/events`, and SSE `Subscribe` (`crates/strata-server/src/http_gateway/{rpc_feed.rs,rpc.rs,sse.rs}`) to resolve the active mounted partition for the requested `(namespace, keyspace)` when `partition_id` is omitted, instead of always falling back to the bootstrap partition `p0`.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

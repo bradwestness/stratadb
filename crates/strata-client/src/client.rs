@@ -9,6 +9,7 @@ mod pool;
 pub mod query;
 pub(crate) mod retry;
 mod scan_multi;
+mod schema_admin;
 mod snapshot;
 mod unary;
 

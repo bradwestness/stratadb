@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'sdks/**'
+      - 'examples/aspire-catalog/**'
       - 'conformance/**'
       - 'crates/strata-conformance/**'
       - 'crates/strata-client/**'
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - 'sdks/**'
+      - 'examples/aspire-catalog/**'
       - 'conformance/**'
       - 'crates/strata-conformance/**'
       - 'crates/strata-client/**'
@@ -71,11 +73,21 @@ jobs:
           go vet ./...
           go test -v ./...
 
-      - name: Test C# (.NET) SDK & Aspire Integrations
+      - name: Test C# (.NET) SDK, Aspire Integrations & Example
         run: |
           dotnet build sdks/dotnet/src/StrataDb.ConformanceRunner/StrataDb.ConformanceRunner.csproj
           dotnet run --project sdks/dotnet/tests/StrataDb.Client.Tests/StrataDb.Client.Tests.csproj
           dotnet run --project sdks/dotnet/tests/StrataDb.Aspire.Tests/StrataDb.Aspire.Tests.csproj
+          dotnet build examples/aspire-catalog/Catalog.AppHost/Catalog.AppHost.csproj
+          cargo build --bin strata-node
+          ./target/debug/strata-node dev --in-memory --listen-addr 127.0.0.1:17099 --http-addr 127.0.0.1:18099 &
+          strata_pid=$!
+          trap 'kill -TERM "$strata_pid" 2>/dev/null; wait "$strata_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18099/readyz >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          STRATA_TEST_URL=http://127.0.0.1:18099 dotnet run --project examples/aspire-catalog/Catalog.Tests/Catalog.Tests.csproj
 
       - name: Test Java / Kotlin (JVM) SDK
         run: |

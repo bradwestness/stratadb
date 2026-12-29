@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Weak;
 
-use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema};
+use strata_node::catalog::{FeedImagePolicy, load_keyspace_schema, load_latest_routing};
 use strata_node::feed::{
     FeedCursor, FeedStart, load_consumer_checkpoints, save_consumer_checkpoints,
 };
@@ -19,11 +19,15 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use super::admin_service::catalog_ops::routing_table_to_proto_partitions;
 use super::auth::extract_grpc_peer_info;
 use super::convert::ensure_hosted_keyspace;
 use super::feed_proto::{cursor_to_proto, ensure_partition_belongs_to_keyspace};
 use super::feed_stream::{StreamConfig, run_subscribe_loop};
-use super::{ServerContext, map_feed_error, map_proto_error, upgrade_active_ctx};
+use super::{
+    ServerContext, map_feed_error, map_proto_error, moved_status, upgrade_active_ctx,
+    wait_for_shutdown,
+};
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -39,25 +43,21 @@ impl StrataFeedService {
     pub const fn new(ctx: Weak<ServerContext>) -> Self {
         Self { ctx }
     }
-}
 
-type SubscribeStream =
-    Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send + 'static>>;
-
-fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
-    ks.map(|k| k.namespace.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE)
-}
-
-#[tonic::async_trait]
-impl StrataFeed for StrataFeedService {
-    type SubscribeStream = SubscribeStream;
-
-    async fn subscribe(
+    /// Opens a `Subscribe` stream that emits a closing `Heartbeat` after every complete
+    /// committed batch so HTTP-JSON pull subscribers never split a multi-op `LogPosition`.
+    pub(crate) async fn subscribe_with_boundaries(
         &self,
         request: Request<v1::SubscribeRequest>,
-    ) -> Result<Response<Self::SubscribeStream>, Status> {
+    ) -> Result<Response<SubscribeStream>, Status> {
+        self.subscribe_inner(request, true).await
+    }
+
+    async fn subscribe_inner(
+        &self,
+        request: Request<v1::SubscribeRequest>,
+        emit_batch_boundary_heartbeat: bool,
+    ) -> Result<Response<SubscribeStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
@@ -74,11 +74,7 @@ impl StrataFeed for StrataFeedService {
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         if !tracked.ctx.partitions.has_keyspace(ns, ks).await {
-            ensure_hosted_keyspace(
-                req.keyspace.as_ref(),
-                &tracked.ctx.namespace,
-                &tracked.ctx.keyspace,
-            )?;
+            ensure_hosted_keyspace_or_moved(&tracked.ctx, req.keyspace.as_ref(), ns, ks).await?;
         }
         ensure_partition_belongs_to_keyspace(&tracked.ctx, ns, ks, &req.partition_id).await?;
         super::data_service::routing_guard::ensure_active_keyspace_for(&tracked.ctx, ns, ks)
@@ -100,12 +96,34 @@ impl StrataFeed for StrataFeedService {
             max_batch_size: req.max_batch_size as usize,
             feed_images,
             token_expires_at_s: verified.and_then(|v| v.effective_expires_at_s),
+            emit_batch_boundary_heartbeat,
         };
         tokio::spawn(async move {
             run_subscribe_loop(tracked, cfg, tx).await;
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+pub(crate) type SubscribeStream =
+    Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send + 'static>>;
+
+fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
+    ks.map(|k| k.namespace.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE)
+}
+
+#[tonic::async_trait]
+impl StrataFeed for StrataFeedService {
+    type SubscribeStream = SubscribeStream;
+
+    async fn subscribe(
+        &self,
+        request: Request<v1::SubscribeRequest>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        self.subscribe_inner(request, false).await
     }
 
     async fn checkpoint(
@@ -233,6 +251,37 @@ async fn resolve_request_start(
         }
         _ => Err(Status::invalid_argument("invalid start_from selector")),
     }
+}
+
+async fn ensure_hosted_keyspace_or_moved(
+    ctx: &ServerContext,
+    req_ks: Option<&v1::KeyspaceRef>,
+    ns: &str,
+    ks: &str,
+) -> Result<(), Status> {
+    if ns == ctx.namespace && ks == ctx.keyspace {
+        return Ok(());
+    }
+    super::data_service::routing_guard::ensure_active_keyspace_for(ctx, ns, ks).await?;
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    let loaded = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = load_latest_routing(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+            res.ok().map(|(table, _)| table)
+        }
+    };
+    if let Some(table) = loaded {
+        let routes = routing_table_to_proto_partitions(ctx, &table).unwrap_or_default();
+        return Err(moved_status(
+            table.version.get(),
+            routes,
+            format!("keyspace {ns}/{ks} is not hosted on this node"),
+        ));
+    }
+    ensure_hosted_keyspace(req_ks, &ctx.namespace, &ctx.keyspace)
 }
 
 async fn resolve_feed_images(

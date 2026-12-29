@@ -34,6 +34,9 @@ public sealed class StrataClient : IDisposable
     /// <summary><see cref="JsonSerializerOptions"/> used by typed generic APIs.</summary>
     public JsonSerializerOptions SerializerOptions { get; }
 
+    internal string DefaultNamespace => _namespace;
+    internal string DefaultKeyspace => _keyspace;
+
     public StrataClient(StrataClientOptions options)
     {
         _namespace = options.DefaultNamespace;
@@ -276,7 +279,7 @@ public sealed class StrataClient : IDisposable
         return copy;
     }
 
-    private async Task<CallResult> PostRpcAsync(string path, JsonObject payload, bool isWrite, CancellationToken ct)
+    internal async Task<CallResult> PostRpcAsync(string path, JsonObject payload, bool isWrite, CancellationToken ct)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {

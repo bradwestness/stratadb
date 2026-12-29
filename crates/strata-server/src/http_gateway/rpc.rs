@@ -19,6 +19,7 @@ use super::codec::{
     request_with_auth, status_to_http, version_to_json,
 };
 use super::rpc_admin::dispatch_admin_or_feed;
+use super::rpc_snapshot::handle_snapshot;
 use super::{HttpAuth, HttpResponse};
 
 pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
@@ -158,7 +159,7 @@ async fn handle_put(
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
         json: parse_json_bytes(body.get("json"))?,
-        if_version: parse_version(body.get("if_version")),
+        if_version: parse_version(body.get("if_version"))?,
         if_not_exists: body
             .get("if_not_exists")
             .and_then(Value::as_bool)
@@ -210,7 +211,7 @@ async fn handle_patch(
             .get("precondition_cel")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        if_version: parse_version(body.get("if_version")),
+        if_version: parse_version(body.get("if_version"))?,
         idempotency_key: body
             .get("idempotency_key")
             .and_then(Value::as_str)
@@ -245,7 +246,7 @@ async fn handle_delete(
     let req = v1::DeleteRequest {
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
-        if_version: parse_version(body.get("if_version")),
+        if_version: parse_version(body.get("if_version"))?,
         idempotency_key: body
             .get("idempotency_key")
             .and_then(Value::as_str)
@@ -419,68 +420,5 @@ async fn handle_explain(
         "routing_version": resp.routing_version,
         "pruned_partition_ids": resp.pruned_partition_ids,
         "reverse": resp.reverse,
-    }))
-}
-
-async fn handle_snapshot(
-    ctx: &Arc<ServerContext>,
-    auth: HttpAuth<'_>,
-    body: &Value,
-) -> Result<Value, Status> {
-    let svc = StrataDataService::new(Arc::downgrade(ctx));
-    let partition_id = body
-        .get("partition_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ctx.partition_id)
-        .to_owned();
-    let resume_after = match body.get("resume_after").and_then(Value::as_str) {
-        Some(hex) if !hex.is_empty() => Bytes::from(decode_hex(hex)?),
-        _ => Bytes::new(),
-    };
-    let batch_size = body
-        .get("batch_size")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(100);
-    let max_batches = body
-        .get("max_batches")
-        .and_then(Value::as_u64)
-        .unwrap_or(64)
-        .clamp(1, 1024);
-    let req = v1::SnapshotRequest {
-        keyspace: Some(parse_ks_ref(body)),
-        partition_id,
-        resume_after,
-        batch_size,
-    };
-    let mut stream = svc
-        .snapshot(request_with_auth(req, auth)?)
-        .await?
-        .into_inner();
-    let mut documents = Vec::new();
-    let mut snapshot_position = None;
-    let mut next_resume = String::new();
-    let mut done = true;
-    for _ in 0..max_batches {
-        let Some(res) = stream.next().await else {
-            break;
-        };
-        let batch = res?;
-        snapshot_position = batch.snapshot_position.map(version_to_json);
-        for d in &batch.documents {
-            documents.push(doc_to_json(d));
-        }
-        next_resume = encode_hex(&batch.resume_after);
-        done = batch.done;
-        if done {
-            break;
-        }
-    }
-    Ok(json!({
-        "documents": documents,
-        "snapshot_position": snapshot_position,
-        "resume_after": (!next_resume.is_empty()).then_some(next_resume),
-        "done": done,
     }))
 }

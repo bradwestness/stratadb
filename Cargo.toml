@@ -14,6 +14,7 @@ members = [
     "crates/strata-conformance",
     "scripts/code-quality",
 ]
+exclude = ["examples/rust-catalog"]
 
 [workspace.package]
 version = "0.3.0"

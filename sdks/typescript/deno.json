@@ -13,10 +13,10 @@
     ]
   },
   "tasks": {
-    "check": "deno check src/mod.ts runner.ts tests/sdk_test.ts",
+    "check": "deno check src/mod.ts runner.ts tests",
     "lint": "deno lint src runner.ts tests",
     "fmt:check": "deno fmt --check src runner.ts tests",
-    "test": "deno test --allow-net --allow-env tests/sdk_test.ts"
+    "test": "deno test --allow-net --allow-env tests"
   },
   "compilerOptions": {
     "strict": true,

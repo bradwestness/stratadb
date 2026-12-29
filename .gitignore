@@ -1,4 +1,4 @@
-/target
+target/
 **/*.rs.bk
 *.swp
 .DS_Store
@@ -10,6 +10,7 @@ sdks/python/dist/
 *.egg-info/
 sdks/dotnet/**/bin/
 sdks/dotnet/**/obj/
+examples/**/bin/
+examples/**/obj/
 sdks/jvm/out/
-sdks/jvm/target/
 *.class

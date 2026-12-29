@@ -152,6 +152,45 @@ class LiveChangeFeedProcessor:
         from_beginning: bool = False,
         max_items: int = 100,
     ) -> BatchOutcome:
+        effective_max = max(1, max_items)
+        partitions = self._discover_active_partitions()
+        total_processed = 0
+        total_dead: list[PoisonChange] = []
+        for pid in partitions:
+            outcome = self._poll_partition(pid, handler, from_beginning=from_beginning, max_items=effective_max)
+            total_processed += outcome.processed
+            total_dead.extend(outcome.dead_lettered)
+        return BatchOutcome(processed=total_processed, dead_lettered=total_dead)
+
+    def _discover_active_partitions(self) -> list[str | None]:
+        try:
+            res = self._client.get_routing(namespace=self._namespace, keyspace=self._keyspace)
+        except StrataError as exc:
+            if exc.kind == "NotFound":
+                return [None]
+            raise
+        raw_parts = res.value.get("partitions")
+        if not isinstance(raw_parts, list):
+            return [None]
+        seen: set[str] = set()
+        ids: list[str | None] = []
+        for part in raw_parts:
+            if not isinstance(part, dict) or part.get("sealed") is True:
+                continue
+            pid = part.get("partition_id")
+            if isinstance(pid, str) and pid and pid not in seen:
+                seen.add(pid)
+                ids.append(pid)
+        return ids or [None]
+
+    def _poll_partition(
+        self,
+        partition_id: str | None,
+        handler: Callable[[FeedRecord], None],
+        *,
+        from_beginning: bool,
+        max_items: int,
+    ) -> BatchOutcome:
         ks_ref = {"namespace": self._namespace, "keyspace": self._keyspace}
         sub_req: dict[str, Any] = {
             "keyspace": ks_ref,
@@ -160,29 +199,18 @@ class LiveChangeFeedProcessor:
             "from_beginning": from_beginning,
             "from_checkpoint": not from_beginning,
         }
+        if partition_id:
+            sub_req["partition_id"] = partition_id
         sub_res = self._client.subscribe_batch(sub_req)
-        records: list[FeedRecord] = []
-        cursors: dict[str, tuple[int, int]] = {}
-        for item in sub_res.value.get("items") or []:
-            if not isinstance(item, dict) or item.get("type") != "change":
-                continue
-            cur = item.get("cursor") if isinstance(item.get("cursor"), dict) else {}
-            pid = str(cur.get("partition_id") or "")
-            epoch = int(cur.get("epoch", 1))
-            pos = int(cur.get("position", 0))
-            if pid:
-                cursors[pid] = (epoch, pos)
-            raw_key = item.get("key")
-            key = list(raw_key) if isinstance(raw_key, list) else ["<unknown>"]
-            records.append(FeedRecord(pid, pos, key, item.get("payload")))
+        records, safe_cursors = _parse_subscribe_response(sub_res.value, partition_id or "", max_items)
 
         outcome = self._inner.process_batch(records, handler)
         for poison in outcome.dead_lettered:
             self.persist_dead_letter(poison)
-        if cursors:
+        if safe_cursors:
             cur_arr = [
                 {"partition_id": pid, "epoch": epoch, "position": pos}
-                for pid, (epoch, pos) in cursors.items()
+                for pid, (epoch, pos) in safe_cursors.items()
             ]
             self._client.checkpoint(
                 {
@@ -209,3 +237,64 @@ class LiveChangeFeedProcessor:
                 "idempotency_key": poison.idempotency_key,
             }
         )
+
+
+def _normalize_epoch(epoch: int, position: int) -> int:
+    return 0 if position == 0 else max(1, epoch)
+
+
+def _parse_subscribe_response(
+    body: dict[str, Any],
+    fallback_pid: str,
+    max_items: int,
+) -> tuple[list[FeedRecord], dict[str, tuple[int, int]]]:
+    records: list[FeedRecord] = []
+    pending: dict[str, tuple[int, int]] = {}
+    inferred_safe: dict[str, tuple[int, int]] = {}
+    for item in body.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        cur = item.get("cursor") if isinstance(item.get("cursor"), dict) else {}
+        if item_type == "change":
+            pid = str(cur.get("partition_id") or fallback_pid)
+            epoch = int(cur.get("epoch", 1))
+            pos = int(cur.get("position", 0))
+            if pid:
+                prev = pending.get(pid)
+                if prev is not None and pos > prev[1]:
+                    inferred_safe[pid] = prev
+                pending[pid] = (_normalize_epoch(epoch, pos), pos)
+            raw_key = item.get("key")
+            key = list(raw_key) if isinstance(raw_key, list) else ["<unknown>"]
+            records.append(FeedRecord(pid, pos, key, item.get("payload")))
+        elif item_type == "heartbeat":
+            pid = str(cur.get("partition_id") or fallback_pid)
+            pos = int(cur.get("position", 0))
+            prev = pending.get(pid)
+            if prev is not None and pos >= prev[1]:
+                inferred_safe[pid] = prev
+                del pending[pid]
+        elif item_type == "sealed":
+            pid = str(item.get("partition_id") or "")
+            prev = pending.pop(pid, None)
+            if prev is not None:
+                inferred_safe[pid] = prev
+
+    explicit_safe = body.get("safe_cursors")
+    if isinstance(explicit_safe, list):
+        server_safe: dict[str, tuple[int, int]] = {}
+        for cur in explicit_safe:
+            if not isinstance(cur, dict):
+                continue
+            pid = str(cur.get("partition_id") or "")
+            if not pid:
+                continue
+            epoch = int(cur.get("epoch", 1))
+            pos = int(cur.get("position", 0))
+            server_safe[pid] = (_normalize_epoch(epoch, pos), pos)
+        return records, server_safe
+
+    if len(records) < max_items:
+        inferred_safe.update(pending)
+    return records, inferred_safe
