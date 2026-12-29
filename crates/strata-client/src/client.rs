@@ -3,8 +3,14 @@
 //! and local `QueryRecommendation` advice (`specs/client-behavior.md`).
 
 mod admin;
-mod query;
-mod retry;
+mod get_many;
+pub mod index;
+mod pool;
+pub mod query;
+pub(crate) mod retry;
+mod scan_multi;
+mod snapshot;
+mod unary;
 
 use std::sync::Arc;
 
@@ -22,13 +28,15 @@ use crate::typed::TypedKeyspace;
 use crate::types::{
     BatchMutation, BatchOutcome, DeleteOptions, DeleteOutcome, DocVersion, Document, KeyspaceRef,
     MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome, PutOptions, PutOutcome, ReadMode,
-    WriteDurability, generate_uuidv7,
+    WriteDurability, generate_uuidv7, validate_ttl_seconds,
 };
 use crate::wire::{
     batch_op_to_proto, consistency_to_proto, doc_from_proto, durability_to_proto, ks_to_proto,
     patch_op_to_proto, tuple_to_proto, version_from_proto, version_to_proto,
 };
 
+use self::index::IndexSchemaCache;
+use self::pool::ChannelPool;
 use self::retry::{RpcError, authorized_req};
 
 /// Result of a `Health` check.
@@ -63,26 +71,22 @@ pub struct ConsumerRegistration {
 #[derive(Clone)]
 pub struct StrataClient {
     pub(super) config: Arc<ClientConfig>,
-    pub(super) channel: Channel,
+    pub(crate) pool: Arc<ChannelPool>,
     pub(super) routing: Arc<RwLock<RoutingCache>>,
-    pub(super) tokens: Arc<TokenCache>,
+    pub(crate) tokens: Arc<TokenCache>,
+    pub(super) schema_cache: Arc<IndexSchemaCache>,
 }
 
 impl StrataClient {
-    /// Connects to `config.endpoint` and optionally validates pre-registered keyspaces
-    /// (`validate_on_start = true`).
+    /// Connects to `config.endpoint` (falling back through `additional_endpoints`) and optionally
+    /// validates pre-registered keyspaces (`validate_on_start = true`).
     pub async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
-        let channel = Channel::from_shared(config.endpoint.clone())
-            .map_err(|e| ClientError::InvalidRequest {
-                message: format!("invalid endpoint {:?}: {e}", config.endpoint),
-            })?
-            .connect_timeout(config.attempt_timeout)
-            .timeout(config.attempt_timeout)
-            .connect()
-            .await
-            .map_err(|e| ClientError::Internal {
-                message: format!("connect failed: {e}"),
-            })?;
+        let pool = ChannelPool::connect(
+            &config.endpoint,
+            &config.additional_endpoints,
+            config.attempt_timeout,
+        )
+        .await?;
         let tokens = Arc::new(TokenCache::new(
             config.bearer_token.clone(),
             config.token_provider.clone(),
@@ -90,9 +94,10 @@ impl StrataClient {
         ));
         let client = Self {
             config: Arc::new(config),
-            channel,
+            pool: Arc::new(pool),
             routing: Arc::new(RwLock::new(RoutingCache::default())),
             tokens,
+            schema_cache: Arc::new(IndexSchemaCache::default()),
         };
         if client.config.validate_on_start {
             for raw_ks in &client.config.pre_registered_keyspaces {
@@ -101,6 +106,10 @@ impl StrataClient {
             }
         }
         Ok(client)
+    }
+
+    pub(crate) async fn channel_for_endpoint(&self, addr: &str) -> Result<Channel, ClientError> {
+        self.pool.channel_for(addr).await
     }
 
     /// Returns a strongly-typed [`TypedKeyspace<T>`] handle for `name` (`"keyspace"` or `"namespace/keyspace"`).
@@ -133,17 +142,24 @@ impl StrataClient {
             key: Some(tuple_to_proto(key)?),
             consistency: consistency_to_proto(consistency),
         };
+        let encoded_hint = strata_keys::encode_tuple(key).ok();
         let (resp, _attempts) = self
-            .execute_with_retry(ks, false, |chan, token| {
-                let req = req_proto.clone();
-                async move {
-                    let mut data = StrataDataClient::new(chan);
-                    data.get(authorized_req(req, token.as_deref())?)
-                        .await
-                        .map(tonic::Response::into_inner)
-                        .map_err(RpcError::from)
-                }
-            })
+            .execute_with_retry_routed(
+                ks,
+                encoded_hint.as_deref(),
+                consistency,
+                false,
+                |chan, token| {
+                    let req = req_proto.clone();
+                    async move {
+                        let mut data = StrataDataClient::new(chan);
+                        data.get(authorized_req(req, token.as_deref())?)
+                            .await
+                            .map(tonic::Response::into_inner)
+                            .map_err(RpcError::from)
+                    }
+                },
+            )
             .await?;
         resp.document.map(doc_from_proto).transpose()
     }
@@ -157,6 +173,8 @@ impl StrataClient {
         options: PutOptions,
     ) -> Result<PutOutcome, ClientError> {
         validate_doc_size(json.len())?;
+        validate_ttl_seconds(options.ttl_seconds)?;
+        let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
         let req_proto = v1::PutRequest {
             keyspace: Some(ks_to_proto(ks)),
@@ -171,7 +189,7 @@ impl StrataClient {
             never_expire: options.never_expire,
         };
         let (resp, attempts) = self
-            .execute_with_retry(ks, true, |chan, token| {
+            .execute_with_retry_routed(ks, encoded_hint.as_deref(), None, true, |chan, token| {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
@@ -198,6 +216,8 @@ impl StrataClient {
         ops: &[PatchOp],
         options: PatchOptions,
     ) -> Result<PatchOutcome, ClientError> {
+        validate_ttl_seconds(options.ttl_seconds)?;
+        let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
         let req_proto = v1::PatchRequest {
             keyspace: Some(ks_to_proto(ks)),
@@ -212,7 +232,7 @@ impl StrataClient {
             never_expire: options.never_expire,
         };
         let (resp, attempts) = self
-            .execute_with_retry(ks, true, |chan, token| {
+            .execute_with_retry_routed(ks, encoded_hint.as_deref(), None, true, |chan, token| {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);

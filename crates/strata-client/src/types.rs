@@ -1,7 +1,7 @@
 //! Language-neutral SDK domain types, field naming policies, `KeyPattern::parse`,
 //! and RFC 9562 `UUIDv7` automatic idempotency key generation (`specs/client-behavior.md` §2–§4).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,28 @@ pub enum WriteDurability {
     Archived,
 }
 
+/// Validates a TTL [`Duration`] client-side (`TT-05`: sub-second and zero TTLs are rejected).
+pub fn validate_ttl_duration(ttl: Duration) -> Result<u64, ClientError> {
+    if ttl.is_zero() || ttl.as_secs() == 0 || ttl.subsec_nanos() != 0 {
+        return Err(ClientError::InvalidRequest {
+            message: format!(
+                "TTL must be whole seconds >= 1 s (sub-second TTL {ttl:?} is rejected)"
+            ),
+        });
+    }
+    Ok(ttl.as_secs())
+}
+
+/// Validates an optional `ttl_seconds` field client-side (`Some(0)` is rejected).
+pub fn validate_ttl_seconds(ttl_seconds: Option<u64>) -> Result<(), ClientError> {
+    if ttl_seconds == Some(0) {
+        return Err(ClientError::InvalidRequest {
+            message: "ttl_seconds must be >= 1".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Options for [`crate::StrataClient::put`].
 #[derive(Clone, Debug, Default)]
 pub struct PutOptions {
@@ -94,6 +116,14 @@ pub struct PutOptions {
     pub never_expire: bool,
     pub return_previous: bool,
     pub durability: Option<WriteDurability>,
+}
+
+impl PutOptions {
+    /// Sets whole-second TTL from a [`Duration`], rejecting sub-second durations client-side (`TT-05`).
+    pub fn with_ttl(mut self, ttl: Duration) -> Result<Self, ClientError> {
+        self.ttl_seconds = Some(validate_ttl_duration(ttl)?);
+        Ok(self)
+    }
 }
 
 /// Outcome of a committed `Put`.
@@ -127,6 +157,14 @@ pub struct PatchOptions {
     pub never_expire: bool,
     pub return_document: bool,
     pub durability: Option<WriteDurability>,
+}
+
+impl PatchOptions {
+    /// Sets whole-second TTL from a [`Duration`], rejecting sub-second durations client-side (`TT-05`).
+    pub fn with_ttl(mut self, ttl: Duration) -> Result<Self, ClientError> {
+        self.ttl_seconds = Some(validate_ttl_duration(ttl)?);
+        Ok(self)
+    }
 }
 
 /// Outcome of a committed `Patch`.

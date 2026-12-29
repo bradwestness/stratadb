@@ -7,20 +7,29 @@ pub mod client;
 pub mod crypto;
 pub mod embedded;
 pub mod error;
+pub mod feed;
 pub mod processor;
+pub mod processor_runner;
 pub mod routing;
 pub mod typed;
 pub mod types;
 mod wire;
 
 pub use auth::{AccessToken, FnTokenProvider, TokenCache, TokenFuture, TokenProvider};
+pub use client::index::{INDEX_SCHEMA_CACHE_TTL, IndexScanOptions};
+pub use client::query::MAX_GET_MANY_CONCURRENCY;
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
 pub use crypto::FieldEncryptor;
 pub use embedded::EmbeddedClient;
 pub use error::{ClientError, IndexQueryState};
+pub use feed::{
+    FeedChangeEvent, FeedItemEvent, FeedStartMode, FeedSubscription, OnPositionExpired,
+    SnapshotHandoffResult,
+};
 pub use processor::{
     ChangeFeedProcessor, FeedBatchRecord, PoisonChange, PoisonPolicy, ProcessorBatchOutcome,
 };
+pub use processor_runner::LiveFeedProcessor;
 pub use routing::{
     CachedRoutingTable, ClientConfig, MAX_IMMEDIATE_REDIRECTS, NODE_FAILURES_BEFORE_REFRESH,
     PartitionRouteEntry, RoutingCache, compute_backoff,
@@ -32,4 +41,5 @@ pub use types::{
     FieldNamingPolicy, KeyspaceRef, MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome,
     PutOptions, PutOutcome, QueryMetricsSummary, ReadMode, ScanOptions, ScanPage, WriteDurability,
     build_uuidv7, generate_uuidv7, parse_key_pattern_string, translate_field_name,
+    validate_ttl_duration, validate_ttl_seconds,
 };
