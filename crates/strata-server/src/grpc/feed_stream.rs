@@ -39,6 +39,7 @@ pub(super) struct StreamConfig {
     pub(super) max_batch_size: usize,
     pub(super) feed_images: FeedImagePolicy,
     pub(super) token_expires_at_s: Option<u64>,
+    pub(super) emit_batch_boundary_heartbeat: bool,
 }
 
 struct SubscribeLoopState {
@@ -74,6 +75,7 @@ pub(super) async fn run_subscribe_loop(
                 start: cfg.start,
                 feed_images: cfg.feed_images,
                 token_expires_at_s: cfg.token_expires_at_s,
+                emit_batch_boundary_heartbeat: cfg.emit_batch_boundary_heartbeat,
             },
             &mut shutdown_rx,
             &tx,
@@ -128,16 +130,8 @@ async fn step_subscribe_loop(
         st.last_epoch = batch.last_epoch;
     }
     if !batch.items.is_empty() {
-        if !emit_items(ctx, cfg.token_expires_at_s, shutdown_rx, tx, batch.items).await {
-            return false;
-        }
-        if batch.sealed {
-            return false;
-        }
-        let now_ns = ctx.env.clock().now().0;
-        st.last_emit_ns = now_ns;
-        maybe_record_activity(ctx, cfg, st, now_ns, shutdown_rx).await;
-        return true;
+        return deliver_non_empty_batch(ctx, cfg, st, batch.items, batch.sealed, shutdown_rx, tx)
+            .await;
     }
     if batch.sealed {
         return false;
@@ -150,6 +144,39 @@ async fn step_subscribe_loop(
         return false;
     }
     handle_idle_tick(ctx, cfg, st, shutdown_rx, tx).await
+}
+
+async fn deliver_non_empty_batch(
+    ctx: &ServerContext,
+    cfg: &StreamConfig,
+    st: &mut SubscribeLoopState,
+    items: Vec<FeedItem>,
+    sealed: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+) -> bool {
+    if !emit_items(ctx, cfg.token_expires_at_s, shutdown_rx, tx, items).await {
+        return false;
+    }
+    if sealed {
+        return false;
+    }
+    if cfg.emit_batch_boundary_heartbeat
+        && !emit_boundary_heartbeat(
+            tx,
+            &cfg.partition_id,
+            st.last_epoch,
+            st.last_pos,
+            shutdown_rx,
+        )
+        .await
+    {
+        return false;
+    }
+    let now_ns = ctx.env.clock().now().0;
+    st.last_emit_ns = now_ns;
+    maybe_record_activity(ctx, cfg, st, now_ns, shutdown_rx).await;
+    true
 }
 
 async fn init_subscribe_state(
@@ -419,6 +446,20 @@ async fn maybe_emit_heartbeat(
     if now_ns.saturating_sub(*last_emit_ns) < heartbeat_ns {
         return true;
     }
+    if !emit_boundary_heartbeat(tx, partition_id, last_epoch, last_pos, shutdown_rx).await {
+        return false;
+    }
+    *last_emit_ns = now_ns;
+    true
+}
+
+async fn emit_boundary_heartbeat(
+    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+    partition_id: &str,
+    last_epoch: Epoch,
+    last_pos: LogPosition,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
     let hb = v1::SubscribeItem {
         item: Some(v1::subscribe_item::Item::Heartbeat(v1::FeedCursor {
             partition_id: partition_id.to_owned(),
@@ -426,16 +467,11 @@ async fn maybe_emit_heartbeat(
             position: last_pos.0,
         })),
     };
-    let sent = tokio::select! {
+    tokio::select! {
         biased;
-        () = wait_for_shutdown(shutdown_rx) => return false,
+        () = wait_for_shutdown(shutdown_rx) => false,
         res = tx.send(Ok(hb)) => res.is_ok(),
-    };
-    if !sent {
-        return false;
     }
-    *last_emit_ns = now_ns;
-    true
 }
 
 async fn emit_items(

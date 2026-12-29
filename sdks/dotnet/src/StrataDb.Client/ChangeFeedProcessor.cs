@@ -66,27 +66,82 @@ public sealed class ChangeFeedProcessor
             }
             if (!succeeded)
             {
-                var poison = new PoisonChange(
-                    rec,
-                    lastErr?.Message ?? "unknown handler error",
-                    attempts,
-                    DeadLetterIdempotencyKey(_consumerGroup, rec.PartitionId, rec.Position));
-                if (_policy == "Stop")
-                {
-                    throw new StrataException("PoisonStop", poison.Reason, "POISON_STOP", false, poison.Attempts);
-                }
-                if (_policy == "Handler" && _onPoison is not null)
-                {
-                    _onPoison(poison);
-                }
-                else
-                {
-                    _deadLetters.Add(poison);
-                    newlyDead.Add(poison);
-                }
+                RecordPoison(rec, lastErr, attempts, newlyDead);
             }
         }
         return new BatchOutcome(processed, newlyDead);
+    }
+
+    public async Task<BatchOutcome> ProcessBatchAsync(
+        IReadOnlyList<FeedRecord> records,
+        Func<FeedRecord, CancellationToken, Task> handler,
+        CancellationToken ct = default)
+    {
+        var processed = 0;
+        var newlyDead = new List<PoisonChange>();
+
+        foreach (var rec in records)
+        {
+            ct.ThrowIfCancellationRequested();
+            Exception? lastErr = null;
+            var attempts = 0;
+            var succeeded = false;
+            for (var attempt = 1; attempt <= _maxAttempts; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                attempts = attempt;
+                try
+                {
+                    await handler(rec, ct);
+                    succeeded = true;
+                    processed++;
+                    break;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                    if (ex is StrataException { Kind: "Deserialization" })
+                    {
+                        break;
+                    }
+                }
+            }
+            if (!succeeded)
+            {
+                RecordPoison(rec, lastErr, attempts, newlyDead);
+            }
+        }
+        return new BatchOutcome(processed, newlyDead);
+    }
+
+    private void RecordPoison(
+        FeedRecord rec,
+        Exception? lastErr,
+        int attempts,
+        List<PoisonChange> newlyDead)
+    {
+        var poison = new PoisonChange(
+            rec,
+            lastErr?.Message ?? "unknown handler error",
+            attempts,
+            DeadLetterIdempotencyKey(_consumerGroup, rec.PartitionId, rec.Position));
+        if (_policy == "Stop")
+        {
+            throw new StrataException("PoisonStop", poison.Reason, "POISON_STOP", false, poison.Attempts);
+        }
+        if (_policy == "Handler" && _onPoison is not null)
+        {
+            _onPoison(poison);
+        }
+        else
+        {
+            _deadLetters.Add(poison);
+            newlyDead.Add(poison);
+        }
     }
 
     public int ReplayDeadLetters(Action<FeedRecord> handler)

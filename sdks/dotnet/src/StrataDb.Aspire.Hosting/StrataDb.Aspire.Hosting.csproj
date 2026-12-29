@@ -19,7 +19,7 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Aspire.Hosting" Version="17.0.2" />
+    <PackageReference Include="Aspire.Hosting" Version="13.6.5" />
     <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <None Include="README.md" Pack="true" PackagePath="\" />
     <None Include="../../../../assets/icon.png" Pack="true" PackagePath="\" Link="icon.png" Visible="false" />

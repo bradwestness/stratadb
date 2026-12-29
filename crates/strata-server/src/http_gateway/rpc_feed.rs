@@ -1,22 +1,158 @@
 //! Change-Feed (`StrataFeed`) Connect/HTTP-JSON RPC handlers (`Subscribe`, `Checkpoint`,
-//! `GetCheckpoints`) with full `Authorization` header forwarding.
+//! `GetCheckpoints`) and multi-partition target resolution with `Moved` redirects.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures::StreamExt;
+use bytes::Bytes;
 use serde_json::{Value, json};
+use strata_node::catalog::{RoutingTable, load_latest_routing};
+use strata_node::security::AccessLevel;
 use strata_proto::v1;
 use strata_proto::v1::strata_feed_server::StrataFeed;
+use strata_substrate::Env;
 use tonic::Status;
 
-use crate::grpc::ServerContext;
+use crate::grpc::admin_service::catalog_ops::routing_table_to_proto_partitions;
+use crate::grpc::data_service::routing_guard::ensure_active_keyspace_for;
 use crate::grpc::feed_service::StrataFeedService;
+use crate::grpc::{ServerContext, moved_status, wait_for_shutdown};
 
 use super::HttpAuth;
 use super::codec::{
     encode_hex, parse_ks_ref, request_with_auth, tuple_key_to_json, version_to_json,
 };
+use super::rpc_feed_collect::collect_subscribe_items;
+
+const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+/// One resolved local or explicitly requested partition target for HTTP `Snapshot`/`Subscribe`/`SSE`.
+pub(super) struct PartitionTarget {
+    pub(super) partition_id: String,
+    pub(super) max_key: Option<Bytes>,
+}
+
+/// Resolves target partitions for `(ks, explicit)`.
+///
+/// - When `explicit` is provided, targets that exact partition (downstream services validate ownership).
+/// - When `explicit` is omitted, enforces read auth first, returns all locally mounted active
+///   partitions sorted by `min_key`, and returns a structured `Moved` redirect whenever the
+///   keyspace is unmounted or spans remote partitions in catalog routing.
+pub(super) async fn resolve_partition_targets(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+    ks: &v1::KeyspaceRef,
+    explicit: Option<&str>,
+) -> Result<Vec<PartitionTarget>, Status> {
+    if let Some(pid) = explicit.filter(|s| !s.is_empty()) {
+        return Ok(vec![PartitionTarget {
+            partition_id: pid.to_owned(),
+            max_key: None,
+        }]);
+    }
+    ctx.authorize_http_header(
+        auth.auth_header,
+        auth.peer_cert,
+        &ks.namespace,
+        Some(&ks.keyspace),
+        AccessLevel::Read,
+    )
+    .await?;
+
+    let mounted = ctx
+        .partitions
+        .list_for_keyspace(&ks.namespace, &ks.keyspace)
+        .await;
+    let mut targets: Vec<PartitionTarget> = mounted
+        .into_iter()
+        .map(|p| PartitionTarget {
+            partition_id: p.partition_id.clone(),
+            max_key: Some(p.max_key.clone()),
+        })
+        .collect();
+    if targets.is_empty() && ks.namespace == ctx.namespace && ks.keyspace == ctx.keyspace {
+        targets.push(PartitionTarget {
+            partition_id: ctx.partition_id.clone(),
+            max_key: None,
+        });
+    }
+
+    if targets.is_empty() {
+        ensure_active_keyspace_for(ctx, &ks.namespace, &ks.keyspace).await?;
+        return Err(moved_or_not_found(ctx, ks).await?);
+    }
+
+    if let Some(table) = load_catalog_routing_if_present(ctx, ks).await? {
+        let local_ids: BTreeSet<&str> = targets.iter().map(|t| t.partition_id.as_str()).collect();
+        let missing_active = table
+            .partitions
+            .iter()
+            .any(|p| !p.sealed && !local_ids.contains(p.partition_id.as_str()));
+        if missing_active {
+            let routes = routing_table_to_proto_partitions(ctx, &table).unwrap_or_default();
+            return Err(moved_status(
+                table.version.get(),
+                routes,
+                format!(
+                    "keyspace {}/{} spans remote partitions; specify partition_id per route",
+                    ks.namespace, ks.keyspace
+                ),
+            ));
+        }
+    }
+
+    Ok(targets)
+}
+
+async fn load_catalog_routing_if_present(
+    ctx: &ServerContext,
+    ks: &v1::KeyspaceRef,
+) -> Result<Option<RoutingTable>, Status> {
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            Err(Status::unavailable("server shutting down"))
+        }
+        res = load_latest_routing(
+            ctx.env.primary_store(),
+            DEFAULT_GENERATION,
+            &ks.namespace,
+            &ks.keyspace,
+        ) => Ok(res.ok().map(|(table, _)| table)),
+    }
+}
+
+async fn moved_or_not_found(ctx: &ServerContext, ks: &v1::KeyspaceRef) -> Result<Status, Status> {
+    if let Some(table) = load_catalog_routing_if_present(ctx, ks).await? {
+        let routes = routing_table_to_proto_partitions(ctx, &table).unwrap_or_default();
+        return Ok(moved_status(
+            table.version.get(),
+            routes,
+            format!(
+                "keyspace {}/{} is not hosted on this node",
+                ks.namespace, ks.keyspace
+            ),
+        ));
+    }
+    Ok(Status::not_found(format!(
+        "keyspace {}/{} is not hosted on this node",
+        ks.namespace, ks.keyspace
+    )))
+}
+
+pub(super) fn explicit_subscribe_partition(body: &Value) -> Option<&str> {
+    body.get("partition_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            body.get("cursor")
+                .and_then(|c| c.get("partition_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
 
 pub(super) async fn handle_subscribe(
     ctx: &Arc<ServerContext>,
@@ -24,77 +160,72 @@ pub(super) async fn handle_subscribe(
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
-    let partition_id = body
-        .get("partition_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ctx.partition_id)
-        .to_owned();
-    let start_from = parse_subscribe_start(body, &partition_id)?;
-    let max_batch_size = body
-        .get("max_batch_size")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(100);
+    let ks = parse_ks_ref(body);
+    let targets =
+        resolve_partition_targets(ctx, auth, &ks, explicit_subscribe_partition(body)).await?;
     let max_items = body
         .get("max_items")
         .and_then(Value::as_u64)
-        .unwrap_or(u64::from(max_batch_size))
+        .unwrap_or_else(|| {
+            body.get("max_batch_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+        })
         .clamp(1, 1024);
+    let max_batch_size = body
+        .get("max_batch_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(max_items)
+        .clamp(1, 1024);
+    let max_batch_size_u32 = u32::try_from(max_batch_size).unwrap_or(1024);
     let wait_ms = body
         .get("wait_ms")
         .and_then(Value::as_u64)
         .unwrap_or(200)
         .clamp(10, 5_000);
-    let req = v1::SubscribeRequest {
-        keyspace: Some(parse_ks_ref(body)),
-        consumer_group: body
-            .get("consumer_group")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        partition_id,
-        start_from: Some(start_from),
-        max_batch_size,
-    };
-    let mut stream = svc
-        .subscribe(request_with_auth(req, auth)?)
-        .await?
-        .into_inner();
-    let items = collect_subscribe_items(&mut stream, max_items, wait_ms).await?;
-    Ok(json!({ "items": items }))
-}
+    let consumer_group = body
+        .get("consumer_group")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
 
-async fn collect_subscribe_items<S>(
-    stream: &mut S,
-    max_items: u64,
-    wait_ms: u64,
-) -> Result<Vec<Value>, Status>
-where
-    S: futures::Stream<Item = Result<v1::SubscribeItem, Status>> + Unpin,
-{
-    let mut items = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-    for _ in 0..max_items {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() && !items.is_empty() {
-            break;
-        }
-        let next =
-            tokio::time::timeout(remaining.max(Duration::from_millis(1)), stream.next()).await;
-        match next {
-            Ok(Some(Ok(item))) => {
-                let is_sealed = matches!(item.item, Some(v1::subscribe_item::Item::Sealed(_)));
-                items.push(subscribe_item_to_json(item));
-                if is_sealed {
-                    break;
-                }
-            }
-            Ok(Some(Err(status))) => return Err(status),
-            Ok(None) | Err(_) => break,
-        }
+    let mut streams = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let start_from = parse_subscribe_start(body, &target.partition_id)?;
+        let req = v1::SubscribeRequest {
+            keyspace: Some(ks.clone()),
+            consumer_group: consumer_group.clone(),
+            partition_id: target.partition_id.clone(),
+            start_from: Some(start_from),
+            max_batch_size: max_batch_size_u32,
+        };
+        let stream = svc
+            .subscribe_with_boundaries(request_with_auth(req, auth)?)
+            .await?
+            .into_inner();
+        streams.push(stream);
     }
-    Ok(items)
+
+    let single_partition = streams.len() == 1;
+    let mut merged = futures::stream::select_all(streams);
+    let max_items_usize = usize::try_from(max_items).unwrap_or(1024);
+    let collected =
+        collect_subscribe_items(&mut merged, max_items_usize, wait_ms, single_partition).await?;
+    let safe_cursors: Vec<Value> = collected
+        .safe_cursors
+        .into_iter()
+        .map(|(partition_id, (epoch, position))| {
+            json!({
+                "partition_id": partition_id,
+                "epoch": epoch,
+                "position": position,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "items": collected.items,
+        "safe_cursors": safe_cursors,
+    }))
 }
 
 pub(super) fn parse_subscribe_start(

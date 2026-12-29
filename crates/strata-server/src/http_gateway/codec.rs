@@ -118,12 +118,31 @@ fn object_to_key_val(obj: &Map<String, Value>) -> Result<v1::key_value::Value, S
     Err(Status::invalid_argument("unsupported object key component"))
 }
 
-pub(super) fn parse_version(val: Option<&Value>) -> Option<v1::DocumentVersion> {
-    let obj = val?.as_object()?;
-    Some(v1::DocumentVersion {
-        epoch: obj.get("epoch")?.as_u64()?,
-        position: obj.get("position")?.as_u64()?,
-    })
+fn parse_version_u64(val: Option<&Value>, field: &str) -> Result<u64, Status> {
+    match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| Status::invalid_argument(format!("if_version.{field} must be u64"))),
+        Some(Value::String(s)) => s
+            .parse::<u64>()
+            .map_err(|_| Status::invalid_argument(format!("if_version.{field} must be u64"))),
+        _ => Err(Status::invalid_argument(format!(
+            "if_version missing valid u64 '{field}'"
+        ))),
+    }
+}
+
+pub(super) fn parse_version(val: Option<&Value>) -> Result<Option<v1::DocumentVersion>, Status> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| Status::invalid_argument("if_version must be a JSON object"))?;
+    Ok(Some(v1::DocumentVersion {
+        epoch: parse_version_u64(obj.get("epoch"), "epoch")?,
+        position: parse_version_u64(obj.get("position"), "position")?,
+    }))
 }
 
 pub(super) fn parse_consistency(val: Option<&Value>) -> i32 {
@@ -227,62 +246,12 @@ pub(super) fn parse_batch_op(raw: &Value, ks: &v1::KeyspaceRef) -> Result<v1::Ba
         .and_then(Value::as_str)
         .ok_or_else(|| Status::invalid_argument("batch op missing 'op' field"))?;
     let op = match op_kind {
-        "put" => v1::batch_op::Op::Put(v1::PutRequest {
-            keyspace: Some(ks.clone()),
-            key: Some(parse_tuple_key(raw.get("key"))?),
-            json: parse_json_bytes(raw.get("json"))?,
-            if_version: parse_version(raw.get("if_version")),
-            if_not_exists: raw
-                .get("if_not_exists")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            idempotency_key: String::new(),
-            ttl_seconds: raw.get("ttl_seconds").and_then(Value::as_u64),
-            return_previous: raw
-                .get("return_previous")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            durability: 0,
-            never_expire: raw
-                .get("never_expire")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }),
-        "patch" => {
-            let ops_arr = raw
-                .get("ops")
-                .and_then(Value::as_array)
-                .ok_or_else(|| Status::invalid_argument("batch patch missing 'ops' array"))?;
-            let ops = ops_arr
-                .iter()
-                .map(parse_patch_op)
-                .collect::<Result<Vec<_>, _>>()?;
-            v1::batch_op::Op::Patch(v1::PatchRequest {
-                keyspace: Some(ks.clone()),
-                key: Some(parse_tuple_key(raw.get("key"))?),
-                ops,
-                precondition_cel: raw
-                    .get("precondition_cel")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                if_version: parse_version(raw.get("if_version")),
-                idempotency_key: String::new(),
-                ttl_seconds: raw.get("ttl_seconds").and_then(Value::as_u64),
-                return_document: raw
-                    .get("return_document")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                durability: 0,
-                never_expire: raw
-                    .get("never_expire")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
-        }
+        "put" => parse_batch_put(raw, ks)?,
+        "patch" => parse_batch_patch(raw, ks)?,
         "delete" => v1::batch_op::Op::Delete(v1::DeleteRequest {
             keyspace: Some(ks.clone()),
             key: Some(parse_tuple_key(raw.get("key"))?),
-            if_version: parse_version(raw.get("if_version")),
+            if_version: parse_version(raw.get("if_version"))?,
             idempotency_key: String::new(),
             durability: 0,
         }),
@@ -293,6 +262,62 @@ pub(super) fn parse_batch_op(raw: &Value, ks: &v1::KeyspaceRef) -> Result<v1::Ba
         }
     };
     Ok(v1::BatchOp { op: Some(op) })
+}
+
+fn parse_batch_put(raw: &Value, ks: &v1::KeyspaceRef) -> Result<v1::batch_op::Op, Status> {
+    Ok(v1::batch_op::Op::Put(v1::PutRequest {
+        keyspace: Some(ks.clone()),
+        key: Some(parse_tuple_key(raw.get("key"))?),
+        json: parse_json_bytes(raw.get("json"))?,
+        if_version: parse_version(raw.get("if_version"))?,
+        if_not_exists: raw
+            .get("if_not_exists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        idempotency_key: String::new(),
+        ttl_seconds: raw.get("ttl_seconds").and_then(Value::as_u64),
+        return_previous: raw
+            .get("return_previous")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        durability: 0,
+        never_expire: raw
+            .get("never_expire")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }))
+}
+
+fn parse_batch_patch(raw: &Value, ks: &v1::KeyspaceRef) -> Result<v1::batch_op::Op, Status> {
+    let ops_arr = raw
+        .get("ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Status::invalid_argument("batch patch missing 'ops' array"))?;
+    let ops = ops_arr
+        .iter()
+        .map(parse_patch_op)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v1::batch_op::Op::Patch(v1::PatchRequest {
+        keyspace: Some(ks.clone()),
+        key: Some(parse_tuple_key(raw.get("key"))?),
+        ops,
+        precondition_cel: raw
+            .get("precondition_cel")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        if_version: parse_version(raw.get("if_version"))?,
+        idempotency_key: String::new(),
+        ttl_seconds: raw.get("ttl_seconds").and_then(Value::as_u64),
+        return_document: raw
+            .get("return_document")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        durability: 0,
+        never_expire: raw
+            .get("never_expire")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }))
 }
 
 pub(super) fn doc_to_json(doc: &v1::Document) -> Value {

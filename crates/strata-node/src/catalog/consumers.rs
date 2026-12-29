@@ -88,7 +88,7 @@ pub async fn list_consumers<S: ObjectStore>(
     let metas = store.list(Some(&prefix), None).await?;
     let mut out = Vec::new();
     for meta in metas {
-        if meta.path.as_str().strip_suffix(".json").is_none() {
+        if !is_direct_child_with_suffix(&prefix, &meta.path, ".json") {
             continue;
         }
         let obj = match store.get(&meta.path, None).await {
@@ -219,11 +219,12 @@ pub async fn sweep_idle_consumers<E: Env>(
     let metas = store.list(Some(&prefix), None).await?;
     let mut dropped = Vec::new();
     for meta in metas {
-        if meta.path.as_str().ends_with(".dropped") {
+        if is_direct_child_with_suffix(&prefix, &meta.path, ".dropped") {
             prune_expired_drop_marker(store, &meta.path, now_ms).await?;
             continue;
         }
-        if consumer_group_ttl_ms == 0 || meta.path.as_str().strip_suffix(".json").is_none() {
+        if consumer_group_ttl_ms == 0 || !is_direct_child_with_suffix(&prefix, &meta.path, ".json")
+        {
             continue;
         }
         let obj = match store.get(&meta.path, None).await {
@@ -381,4 +382,14 @@ async fn delete_if_present<S: ObjectStore>(
         Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+fn is_direct_child_with_suffix(prefix: &ObjectPath, path: &ObjectPath, suffix: &str) -> bool {
+    let Some(rest) = path.as_str().strip_prefix(prefix.as_str()) else {
+        return false;
+    };
+    let Some(file_name) = rest.strip_prefix('/') else {
+        return false;
+    };
+    !file_name.contains('/') && file_name.ends_with(suffix)
 }

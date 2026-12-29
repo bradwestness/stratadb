@@ -255,6 +255,85 @@ class StrataClient:
             is_write=False,
         )
 
+    def create_keyspace(self, spec: dict[str, Any], *, if_not_exists: bool = True) -> CallResult:
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/CreateKeyspace",
+            {"spec": dict(spec), "if_not_exists": if_not_exists},
+            is_write=False,
+        )
+
+    def apply_schema(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("namespace", self.default_keyspace["namespace"])
+        return self._post_rpc("/strata.v1.StrataAdmin/ApplySchema", payload, is_write=False)
+
+    def list_keyspaces(self, *, namespace: str | None = None) -> CallResult:
+        ns = namespace or self.default_keyspace["namespace"]
+        return self._post_rpc("/strata.v1.StrataAdmin/ListKeyspaces", {"namespace": ns}, is_write=False)
+
+    def drop_keyspace(
+        self,
+        *,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+        grace_period_seconds: int | None = None,
+    ) -> CallResult:
+        payload: dict[str, Any] = {"keyspace": self._ks_ref(namespace, keyspace)}
+        if grace_period_seconds is not None:
+            payload["grace_period_seconds"] = grace_period_seconds
+        return self._post_rpc("/strata.v1.StrataAdmin/DropKeyspace", payload, is_write=False)
+
+    def undrop_keyspace(
+        self, *, namespace: str | None = None, keyspace: str | None = None
+    ) -> CallResult:
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/UndropKeyspace",
+            {"keyspace": self._ks_ref(namespace, keyspace)},
+            is_write=False,
+        )
+
+    def list_consumers(
+        self, *, namespace: str | None = None, keyspace: str | None = None
+    ) -> CallResult:
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/ListConsumers",
+            {"keyspace": self._ks_ref(namespace, keyspace)},
+            is_write=False,
+        )
+
+    def drop_consumer(
+        self,
+        consumer_group: str,
+        *,
+        force: bool = False,
+        namespace: str | None = None,
+        keyspace: str | None = None,
+    ) -> CallResult:
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/DropConsumer",
+            {
+                "keyspace": self._ks_ref(namespace, keyspace),
+                "consumer_group": consumer_group,
+                "force": force,
+            },
+            is_write=False,
+        )
+
+    def get_index_advice(
+        self, *, namespace: str | None = None, keyspace: str | None = None
+    ) -> CallResult:
+        return self._post_rpc(
+            "/strata.v1.StrataAdmin/GetIndexAdvice",
+            {"keyspace": self._ks_ref(namespace, keyspace)},
+            is_write=False,
+        )
+
+    def _ks_ref(self, namespace: str | None, keyspace: str | None) -> dict[str, str]:
+        return {
+            "namespace": namespace or self.default_keyspace["namespace"],
+            "keyspace": keyspace or self.default_keyspace["keyspace"],
+        }
+
     def subscribe_batch(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
         payload.setdefault("keyspace", self.default_keyspace)

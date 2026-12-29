@@ -160,6 +160,7 @@ public final class StrataSdkTest {
         verifyRecordCodecAndScanPatterns();
         // 7. Full specs/client-behavior.md parity checks.
         StrataParityTest.runAll();
+        StrataAdminTest.runAll();
 
         System.out.println("StrataSdkTest (JVM): ALL PASSED");
     }

@@ -182,44 +182,86 @@ export class LiveChangeFeedProcessor {
       readonly signal?: AbortSignal;
     },
   ): Promise<BatchOutcome> {
+    const maxItems = Math.max(1, opts?.maxItems ?? 100);
+    const partitions = await this.discoverActivePartitions(opts?.signal);
+    let totalProcessed = 0;
+    const totalDeadLettered: PoisonChange[] = [];
+
+    for (const partitionId of partitions) {
+      const outcome = await this.pollPartition(
+        partitionId,
+        handler,
+        opts?.fromBeginning ?? false,
+        maxItems,
+        opts?.signal,
+      );
+      totalProcessed += outcome.processed;
+      if (outcome.deadLettered.length > 0) {
+        totalDeadLettered.push(...outcome.deadLettered);
+      }
+    }
+    return { processed: totalProcessed, deadLettered: totalDeadLettered };
+  }
+
+  private async discoverActivePartitions(
+    signal?: AbortSignal,
+  ): Promise<readonly (string | undefined)[]> {
+    try {
+      const res = await this.client.getRouting(this.keyspace, signal);
+      const rawParts = Array.isArray(res.value.partitions)
+        ? res.value.partitions
+        : [];
+      const seen = new Set<string>();
+      const ids: string[] = [];
+      for (const raw of rawParts) {
+        if (!raw || typeof raw !== "object") continue;
+        const part = raw as Record<string, unknown>;
+        if (part.sealed === true) continue;
+        if (
+          typeof part.partition_id === "string" &&
+          part.partition_id.length > 0 && !seen.has(part.partition_id)
+        ) {
+          seen.add(part.partition_id);
+          ids.push(part.partition_id);
+        }
+      }
+      return ids.length > 0 ? ids : [undefined];
+    } catch (err) {
+      if (err instanceof StrataError && err.kind === "NotFound") {
+        return [undefined];
+      }
+      throw err;
+    }
+  }
+
+  private async pollPartition(
+    partitionId: string | undefined,
+    handler: (record: FeedRecord) => Promise<void> | void,
+    fromBeginning: boolean,
+    maxItems: number,
+    signal?: AbortSignal,
+  ): Promise<BatchOutcome> {
     const subRes = await this.client.subscribeBatch({
       keyspace: this.keyspace,
       consumer_group: this.consumerGroup,
-      from_beginning: opts?.fromBeginning ?? false,
-      from_checkpoint: !(opts?.fromBeginning ?? false),
-      max_items: opts?.maxItems ?? 100,
-      signal: opts?.signal,
+      ...(partitionId ? { partition_id: partitionId } : {}),
+      from_beginning: fromBeginning,
+      from_checkpoint: !fromBeginning,
+      max_items: maxItems,
+      signal,
     });
-    const records: FeedRecord[] = [];
-    const cursors = new Map<string, { epoch: number; position: number }>();
-    const items = Array.isArray(subRes.value.items) ? subRes.value.items : [];
-    for (const raw of items) {
-      if (!raw || typeof raw !== "object") continue;
-      const item = raw as Record<string, unknown>;
-      if (item.type !== "change") continue;
-      const cur = (item.cursor && typeof item.cursor === "object")
-        ? (item.cursor as Record<string, unknown>)
-        : {};
-      const pid = typeof cur.partition_id === "string" ? cur.partition_id : "";
-      const epoch = typeof cur.epoch === "number" ? cur.epoch : 1;
-      const pos = typeof cur.position === "number" ? cur.position : 0;
-      if (pid.length > 0) {
-        cursors.set(pid, { epoch, position: pos });
-      }
-      records.push({
-        partitionId: pid,
-        position: pos,
-        key: Array.isArray(item.key) ? item.key : ["<unknown>"],
-        payload: item.payload ?? null,
-      });
-    }
+    const { records, safeCursors } = parseSubscribeBatch(
+      subRes.value,
+      partitionId ?? "",
+      maxItems,
+    );
 
     const outcome = await this.inner.processBatch(records, handler);
     for (const poison of outcome.deadLettered) {
-      await this.persistDeadLetter(poison, opts?.signal);
+      await this.persistDeadLetter(poison, signal);
     }
-    if (cursors.size > 0) {
-      const curArr = Array.from(cursors.entries()).map(([pid, c]) => ({
+    if (safeCursors.size > 0) {
+      const curArr = Array.from(safeCursors.entries()).map(([pid, c]) => ({
         partition_id: pid,
         epoch: c.epoch,
         position: c.position,
@@ -228,7 +270,7 @@ export class LiveChangeFeedProcessor {
         keyspace: this.keyspace,
         consumer_group: this.consumerGroup,
         cursors: curArr,
-        signal: opts?.signal,
+        signal,
       });
     }
     return outcome;
@@ -254,4 +296,91 @@ export class LiveChangeFeedProcessor {
       signal,
     });
   }
+}
+
+function normalizeEpoch(epoch: number, position: number): number {
+  return position === 0 ? 0 : Math.max(1, epoch);
+}
+
+function parseSubscribeBatch(
+  body: Record<string, unknown>,
+  fallbackPid: string,
+  maxItems: number,
+): {
+  records: FeedRecord[];
+  safeCursors: Map<string, { epoch: number; position: number }>;
+} {
+  const records: FeedRecord[] = [];
+  const pending = new Map<string, { epoch: number; position: number }>();
+  const inferredSafe = new Map<string, { epoch: number; position: number }>();
+  const items = Array.isArray(body.items) ? body.items : [];
+
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const cur = (item.cursor && typeof item.cursor === "object")
+      ? (item.cursor as Record<string, unknown>)
+      : {};
+    if (item.type === "change") {
+      const pid =
+        typeof cur.partition_id === "string" && cur.partition_id.length > 0
+          ? cur.partition_id
+          : fallbackPid;
+      const epoch = typeof cur.epoch === "number" ? cur.epoch : 1;
+      const pos = typeof cur.position === "number" ? cur.position : 0;
+      if (pid.length > 0) {
+        const prev = pending.get(pid);
+        if (prev && pos > prev.position) {
+          inferredSafe.set(pid, prev);
+        }
+        pending.set(pid, { epoch: normalizeEpoch(epoch, pos), position: pos });
+      }
+      records.push({
+        partitionId: pid,
+        position: pos,
+        key: Array.isArray(item.key) ? item.key : ["<unknown>"],
+        payload: item.payload ?? null,
+      });
+    } else if (item.type === "heartbeat") {
+      const pid = typeof cur.partition_id === "string"
+        ? cur.partition_id
+        : fallbackPid;
+      const pos = typeof cur.position === "number" ? cur.position : 0;
+      const prev = pending.get(pid);
+      if (prev && pos >= prev.position) {
+        inferredSafe.set(pid, prev);
+        pending.delete(pid);
+      }
+    } else if (item.type === "sealed") {
+      const pid = typeof item.partition_id === "string"
+        ? item.partition_id
+        : "";
+      const prev = pending.get(pid);
+      if (prev) {
+        inferredSafe.set(pid, prev);
+        pending.delete(pid);
+      }
+    }
+  }
+
+  if (Array.isArray(body.safe_cursors)) {
+    const serverSafe = new Map<string, { epoch: number; position: number }>();
+    for (const raw of body.safe_cursors) {
+      if (!raw || typeof raw !== "object") continue;
+      const cur = raw as Record<string, unknown>;
+      const pid = typeof cur.partition_id === "string" ? cur.partition_id : "";
+      if (!pid) continue;
+      const epoch = typeof cur.epoch === "number" ? cur.epoch : 1;
+      const pos = typeof cur.position === "number" ? cur.position : 0;
+      serverSafe.set(pid, { epoch: normalizeEpoch(epoch, pos), position: pos });
+    }
+    return { records, safeCursors: serverSafe };
+  }
+
+  if (records.length < maxItems) {
+    for (const [pid, cur] of pending.entries()) {
+      inferredSafe.set(pid, cur);
+    }
+  }
+  return { records, safeCursors: inferredSafe };
 }

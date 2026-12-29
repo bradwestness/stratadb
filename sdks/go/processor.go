@@ -190,45 +190,98 @@ func (lp *LiveChangeFeedProcessor) PollAndProcess(
 	if maxItems <= 0 {
 		maxItems = 100
 	}
+	partitions, err := lp.discoverActivePartitions(ctx)
+	if err != nil {
+		return BatchOutcome{}, err
+	}
+	var combined BatchOutcome
+	for _, pid := range partitions {
+		out, pollErr := lp.pollPartition(ctx, pid, handler, fromBeginning, maxItems)
+		combined.Processed += out.Processed
+		combined.DeadLettered = append(combined.DeadLettered, out.DeadLettered...)
+		if pollErr != nil {
+			return combined, pollErr
+		}
+	}
+	return combined, nil
+}
+
+func (lp *LiveChangeFeedProcessor) discoverActivePartitions(ctx context.Context) ([]string, error) {
 	ksRef := map[string]string{"namespace": lp.namespace, "keyspace": lp.keyspace}
-	subRes, err := lp.client.SubscribeBatch(ctx, map[string]any{
+	res, err := lp.client.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{
+		"keyspace": ksRef,
+	}, false)
+	if err != nil {
+		var se *StrataError
+		if errors.As(err, &se) && se.Kind == "NotFound" {
+			return []string{""}, nil
+		}
+		return nil, err
+	}
+	lp.client.routing.updateRoutes(lp.namespace+"/"+lp.keyspace, res.Value)
+	rawParts, _ := res.Value["partitions"].([]any)
+	seen := map[string]struct{}{}
+	ids := make([]string, 0, len(rawParts))
+	for _, raw := range rawParts {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if sealed, _ := part["sealed"].(bool); sealed {
+			continue
+		}
+		pid, _ := part["partition_id"].(string)
+		if pid != "" {
+			if _, dup := seen[pid]; !dup {
+				seen[pid] = struct{}{}
+				ids = append(ids, pid)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return []string{""}, nil
+	}
+	return ids, nil
+}
+
+type feedCursorPos struct {
+	epoch uint64
+	pos   uint64
+}
+
+func normalizeFeedEpoch(epoch, pos uint64) uint64 {
+	if pos == 0 {
+		return 0
+	}
+	if epoch == 0 {
+		return 1
+	}
+	return epoch
+}
+
+func (lp *LiveChangeFeedProcessor) pollPartition(
+	ctx context.Context,
+	partitionID string,
+	handler func(FeedRecord) error,
+	fromBeginning bool,
+	maxItems int,
+) (BatchOutcome, error) {
+	ksRef := map[string]string{"namespace": lp.namespace, "keyspace": lp.keyspace}
+	subReq := map[string]any{
 		"keyspace":        ksRef,
 		"consumer_group":  lp.consumerGroup,
 		"from_beginning":  fromBeginning,
 		"from_checkpoint": !fromBeginning,
 		"max_items":       maxItems,
-	})
+	}
+	if partitionID != "" {
+		subReq["partition_id"] = partitionID
+	}
+	subRes, err := lp.client.SubscribeBatch(ctx, subReq)
 	if err != nil {
 		return BatchOutcome{}, err
 	}
-	items, _ := subRes.Value["items"].([]any)
-	records := make([]FeedRecord, 0, len(items))
-	type curPos struct {
-		epoch uint64
-		pos   uint64
-	}
-	cursors := map[string]curPos{}
-	for _, raw := range items {
-		m, ok := raw.(map[string]any)
-		if !ok || m["type"] != "change" {
-			continue
-		}
-		cur, _ := m["cursor"].(map[string]any)
-		pid, _ := cur["partition_id"].(string)
-		epoch := toUint64(cur["epoch"])
-		if epoch == 0 {
-			epoch = 1
-		}
-		pos := toUint64(cur["position"])
-		if pid != "" {
-			cursors[pid] = curPos{epoch: epoch, pos: pos}
-		}
-		key, _ := m["key"].([]any)
-		if key == nil {
-			key = []any{"<unknown>"}
-		}
-		records = append(records, FeedRecord{PartitionID: pid, Position: pos, Key: key, Payload: m["payload"]})
-	}
+	records, safeCursors := parseSubscribeResponse(subRes.Value, partitionID, maxItems)
 
 	outcome, err := lp.inner.ProcessBatch(records, handler)
 	if err != nil {
@@ -239,9 +292,9 @@ func (lp *LiveChangeFeedProcessor) PollAndProcess(
 			return outcome, dlErr
 		}
 	}
-	if len(cursors) > 0 {
-		curArr := make([]map[string]any, 0, len(cursors))
-		for pid, cp := range cursors {
+	if len(safeCursors) > 0 {
+		curArr := make([]map[string]any, 0, len(safeCursors))
+		for pid, cp := range safeCursors {
 			curArr = append(curArr, map[string]any{"partition_id": pid, "epoch": cp.epoch, "position": cp.pos})
 		}
 		if _, cpErr := lp.client.Checkpoint(ctx, map[string]any{
@@ -253,6 +306,83 @@ func (lp *LiveChangeFeedProcessor) PollAndProcess(
 		}
 	}
 	return outcome, nil
+}
+
+func parseSubscribeResponse(
+	body map[string]any,
+	fallbackPID string,
+	maxItems int,
+) ([]FeedRecord, map[string]feedCursorPos) {
+	items, _ := body["items"].([]any)
+	records := make([]FeedRecord, 0, len(items))
+	pending := map[string]feedCursorPos{}
+	inferredSafe := map[string]feedCursorPos{}
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cur, _ := m["cursor"].(map[string]any)
+		switch m["type"] {
+		case "change":
+			pid, _ := cur["partition_id"].(string)
+			if pid == "" {
+				pid = fallbackPID
+			}
+			pos := toUint64(cur["position"])
+			epoch := normalizeFeedEpoch(toUint64(cur["epoch"]), pos)
+			if pid != "" {
+				if prev, ok := pending[pid]; ok && pos > prev.pos {
+					inferredSafe[pid] = prev
+				}
+				pending[pid] = feedCursorPos{epoch: epoch, pos: pos}
+			}
+			key, _ := m["key"].([]any)
+			if key == nil {
+				key = []any{"<unknown>"}
+			}
+			records = append(records, FeedRecord{PartitionID: pid, Position: pos, Key: key, Payload: m["payload"]})
+		case "heartbeat":
+			pid, _ := cur["partition_id"].(string)
+			if pid == "" {
+				pid = fallbackPID
+			}
+			pos := toUint64(cur["position"])
+			if prev, ok := pending[pid]; ok && pos >= prev.pos {
+				inferredSafe[pid] = prev
+				delete(pending, pid)
+			}
+		case "sealed":
+			pid, _ := m["partition_id"].(string)
+			if prev, ok := pending[pid]; ok {
+				inferredSafe[pid] = prev
+				delete(pending, pid)
+			}
+		}
+	}
+	if explicitSafe, ok := body["safe_cursors"].([]any); ok {
+		serverSafe := make(map[string]feedCursorPos, len(explicitSafe))
+		for _, raw := range explicitSafe {
+			cur, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			pid, _ := cur["partition_id"].(string)
+			if pid == "" {
+				continue
+			}
+			pos := toUint64(cur["position"])
+			epoch := normalizeFeedEpoch(toUint64(cur["epoch"]), pos)
+			serverSafe[pid] = feedCursorPos{epoch: epoch, pos: pos}
+		}
+		return records, serverSafe
+	}
+	if len(records) < maxItems {
+		for pid, cp := range pending {
+			inferredSafe[pid] = cp
+		}
+	}
+	return records, inferredSafe
 }
 
 func (lp *LiveChangeFeedProcessor) PersistDeadLetter(ctx context.Context, poison PoisonChange) (CallResult, error) {

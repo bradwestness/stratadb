@@ -66,7 +66,7 @@ jobs:
           shopt -s nocasematch
           while IFS= read -r -d '' file; do
             case "$file" in
-              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|proto/*|scripts/*|.github/workflows/ci.yml|*.rs|*.py|*.sh|*.proto|*.html|*.css|*.js|*.mjs|*.cjs|*.jsx|*.ts|*.tsx|*.go|*.java|*.kt|*.cs)
+              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|examples/rust-catalog/*|proto/*|scripts/*|.github/workflows/ci.yml|*.rs|*.py|*.sh|*.proto|*.html|*.css|*.js|*.mjs|*.cjs|*.jsx|*.ts|*.tsx|*.go|*.java|*.kt|*.cs)
                 RUST="true"
                 ;;
             esac
@@ -128,6 +128,11 @@ jobs:
         run: cargo test --workspace
       - name: Run cloud adapter & GCS wire tests (--features all-clouds)
         run: cargo test -p stratadb-cloud -p stratadb-cli --features all-clouds
+      - name: Verify Rust MASH catalog example
+        run: |
+          cargo fmt --manifest-path examples/rust-catalog/Cargo.toml --check
+          cargo clippy --manifest-path examples/rust-catalog/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path examples/rust-catalog/Cargo.toml
 
   substrate-emulators:
     runs-on: ubuntu-latest
