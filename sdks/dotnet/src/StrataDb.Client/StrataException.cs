@@ -10,6 +10,10 @@ public sealed class StrataException : Exception
     public bool OutcomeUnknown { get; }
     public int Attempts { get; }
     public int? RetryAfterMs { get; }
+    public string? Namespace { get; }
+    public string? RequiredLevel { get; }
+    public string? RedirectEndpoint { get; }
+    public ulong? RoutingVersion { get; }
 
     public StrataException(
         string kind,
@@ -17,7 +21,11 @@ public sealed class StrataException : Exception
         string? reason = null,
         bool outcomeUnknown = false,
         int attempts = 1,
-        int? retryAfterMs = null)
+        int? retryAfterMs = null,
+        string? @namespace = null,
+        string? requiredLevel = null,
+        string? redirectEndpoint = null,
+        ulong? routingVersion = null)
         : base(message)
     {
         Kind = kind;
@@ -25,37 +33,36 @@ public sealed class StrataException : Exception
         OutcomeUnknown = outcomeUnknown;
         Attempts = attempts;
         RetryAfterMs = retryAfterMs;
+        Namespace = @namespace;
+        RequiredLevel = requiredLevel;
+        RedirectEndpoint = redirectEndpoint;
+        RoutingVersion = routingVersion;
     }
 
     public static StrataException FromHttpStatus(int status, JsonElement? body, int attempts)
     {
         var reason = TryGetString(body, "reason") ?? "";
         var message = TryGetString(body, "message") ?? $"HTTP {status}";
-        int? retryAfterMs = null;
-        if (body is { ValueKind: JsonValueKind.Object } obj &&
-            obj.TryGetProperty("metadata", out var meta) &&
-            meta.ValueKind == JsonValueKind.Object &&
-            meta.TryGetProperty("retry_after_ms", out var rawRetry))
-        {
-            if (rawRetry.ValueKind == JsonValueKind.String && int.TryParse(rawRetry.GetString(), out var parsed))
-            {
-                retryAfterMs = parsed;
-            }
-            else if (rawRetry.ValueKind == JsonValueKind.Number && rawRetry.TryGetInt32(out var num))
-            {
-                retryAfterMs = num;
-            }
-        }
+        var retryAfterMs = ExtractRetryAfterMs(body);
+        var ns = TryGetMetadataString(body, "namespace");
+        var requiredLevel = TryGetMetadataString(body, "required_level");
+        var (redirectEndpoint, routingVersion) = ExtractRedirect(body);
 
         var kind = (status, reason) switch
         {
             (409, "IDEMPOTENCY_CONFLICT") => "IdempotencyConflict",
+            (409, "CONDITION_FAILED") => "ConditionFailed",
             (409, _) => "VersionConflict",
+            (410, _) or (_, "POSITION_EXPIRED") => "PositionExpired",
+            (412, "MOVED") => "Moved",
+            (412, "NOT_OWNER") => "NotOwner",
             (412, "CONDITION_FAILED") => "ConditionFailed",
             (412, _) => "PatchFailed",
+            (404, "KEYSPACE_DROPPED") => "KeyspaceDropped",
             (404, "KEYSPACE_NOT_FOUND") => "KeyspaceNotFound",
-            (404, _) => "NotFound",
-            (400, _) => "InvalidArgument",
+            (404, _) => "DocumentNotFound",
+            (400, "LIMIT_EXCEEDED") => "LimitExceeded",
+            (400, _) => "InvalidRequest",
             (401, _) => "Unauthenticated",
             (403, _) => "PermissionDenied",
             (429, _) => "RateLimited",
@@ -63,7 +70,87 @@ public sealed class StrataException : Exception
             _ => "Internal",
         };
 
-        return new StrataException(kind, message, reason, false, attempts, retryAfterMs);
+        return new StrataException(
+            kind,
+            message,
+            reason,
+            outcomeUnknown: false,
+            attempts: attempts,
+            retryAfterMs: retryAfterMs,
+            @namespace: ns,
+            requiredLevel: requiredLevel,
+            redirectEndpoint: redirectEndpoint,
+            routingVersion: routingVersion);
+    }
+
+    private static int? ExtractRetryAfterMs(JsonElement? body)
+    {
+        if (body is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+        if (obj.TryGetProperty("retry_after_ms", out var top) && top.ValueKind == JsonValueKind.Number && top.TryGetInt32(out var topVal))
+        {
+            return topVal;
+        }
+        if (obj.TryGetProperty("metadata", out var meta) &&
+            meta.ValueKind == JsonValueKind.Object &&
+            meta.TryGetProperty("retry_after_ms", out var rawRetry))
+        {
+            if (rawRetry.ValueKind == JsonValueKind.String && int.TryParse(rawRetry.GetString(), out var parsed))
+            {
+                return parsed;
+            }
+            if (rawRetry.ValueKind == JsonValueKind.Number && rawRetry.TryGetInt32(out var num))
+            {
+                return num;
+            }
+        }
+        return null;
+    }
+
+    private static (string?, ulong?) ExtractRedirect(JsonElement? body)
+    {
+        if (body is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return (null, null);
+        }
+        if (obj.TryGetProperty("not_owner", out var no) && no.ValueKind == JsonValueKind.Object)
+        {
+            var owner = TryGetString(no, "owner_node");
+            if (!string.IsNullOrWhiteSpace(owner))
+            {
+                return (owner, null);
+            }
+        }
+        if (obj.TryGetProperty("moved", out var mv) && mv.ValueKind == JsonValueKind.Object)
+        {
+            ulong? rv = mv.TryGetProperty("routing_version", out var v) && v.TryGetUInt64(out var parsed) ? parsed : null;
+            if (mv.TryGetProperty("partitions", out var parts) && parts.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var p in parts.EnumerateArray())
+                {
+                    var addr = TryGetString(p, "owner_addr");
+                    if (!string.IsNullOrWhiteSpace(addr))
+                    {
+                        return (addr, rv);
+                    }
+                }
+            }
+            return (null, rv);
+        }
+        return (null, null);
+    }
+
+    private static string? TryGetMetadataString(JsonElement? body, string key)
+    {
+        if (body is { ValueKind: JsonValueKind.Object } obj &&
+            obj.TryGetProperty("metadata", out var meta) &&
+            meta.ValueKind == JsonValueKind.Object)
+        {
+            return TryGetString(meta, key);
+        }
+        return null;
     }
 
     private static string? TryGetString(JsonElement? body, string prop)

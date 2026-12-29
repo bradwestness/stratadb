@@ -27,8 +27,13 @@ public sealed class ChangeFeedProcessor
         _onPoison = onPoison;
     }
 
+    /// <summary>Canonical spec dead-letter idempotency key: <c>dl:{pid}:{position}:{opIndex}</c>.</summary>
+    public static string DeadLetterIdempotencyKey(string partitionId, ulong position, int opIndex = 0) =>
+        $"dl:{partitionId}:{position}:{opIndex}";
+
+    /// <summary>Legacy overload delegating to canonical <c>dl:{pid}:{position}:0</c>.</summary>
     public static string DeadLetterIdempotencyKey(string consumerGroup, string partitionId, ulong position) =>
-        $"dlq:{consumerGroup}:{partitionId}:{position}";
+        $"dl:{partitionId}:{position}:0";
 
     public BatchOutcome ProcessBatch(IReadOnlyList<FeedRecord> records, Action<FeedRecord> handler)
     {
