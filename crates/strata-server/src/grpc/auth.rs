@@ -1,14 +1,27 @@
-//! Live OIDC/JWT + namespace RBAC enforcement wired into `ServerContext` for both gRPC
-//! services and the Connect/HTTP-JSON gateway (`AC-01`..`AC-06`).
+//! Live OIDC/JWT + mTLS + peer-mTLS + namespace RBAC enforcement wired into `ServerContext`
+//! for both gRPC services and the Connect/HTTP-JSON gateway (`AC-01`..`AC-06`).
 
+mod context;
+mod peer_cert;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result};
 use strata_node::security::{
-    AccessLevel, AuthMode, CallerIdentity, JwtVerifier, NamespaceAccess, RbacPolicy, SecurityError,
+    AccessLevel, AuthMode, CallerIdentity, JwtVerifier, NamespaceAccess, OidcVerifierConfig,
+    RbacPolicy, SecurityError, VerificationKey, parse_jwks_json,
 };
-use strata_substrate::{Clock, Env};
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
-use super::{ServerContext, map_security_error, permission_denied_status, unauthenticated_status};
+use crate::config::SecurityConfig;
+use crate::security::jwks::JwksRefresher;
+
+use super::{map_security_error, unauthenticated_status};
+
+pub(crate) use peer_cert::VerifiedPeerCert;
+use peer_cert::{CertChainVerifier, load_cert_verifiers};
+pub use peer_cert::{GrpcPeerInfo, extract_grpc_peer_info, mtls_subject_from_der};
 
 /// Verified caller identity plus effective token expiration bound (for long-lived `Subscribe` streams).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,11 +32,24 @@ pub struct VerifiedCaller {
     pub effective_expires_at_s: Option<u64>,
 }
 
-/// Live server authentication & authorization state mounted inside [`ServerContext`].
+/// Separated untrusted header credentials and verified transport-level mTLS peer identity.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallerCredentials<'a> {
+    pub auth_header: Option<&'a str>,
+    pub peer_cert_subject: Option<&'a str>,
+    pub peer_cert_chain: Option<&'a [Vec<u8>]>,
+}
+
+/// Live server authentication & authorization state mounted inside [`super::ServerContext`].
 #[derive(Clone, Debug, Default)]
 pub struct ServerAuth {
     verifier: Option<JwtVerifier>,
+    static_keys: BTreeMap<String, VerificationKey>,
     policy: RbacPolicy,
+    mtls_subject_roles: BTreeMap<String, BTreeSet<String>>,
+    client_cert_verifier: Option<CertChainVerifier>,
+    peer_cert_verifier: Option<CertChainVerifier>,
+    jwks_refresher: Option<JwksRefresher>,
 }
 
 impl ServerAuth {
@@ -40,8 +66,70 @@ impl ServerAuth {
         policy.mode = AuthMode::Oidc;
         Self {
             verifier: Some(verifier),
+            static_keys: BTreeMap::new(),
             policy,
+            mtls_subject_roles: BTreeMap::new(),
+            client_cert_verifier: None,
+            peer_cert_verifier: None,
+            jwks_refresher: None,
         }
+    }
+
+    /// Creates a mutual-TLS authenticator enforcing client TLS certificates and `policy`.
+    #[must_use]
+    pub const fn mtls(mut policy: RbacPolicy) -> Self {
+        policy.mode = AuthMode::Mtls;
+        Self {
+            verifier: None,
+            static_keys: BTreeMap::new(),
+            policy,
+            mtls_subject_roles: BTreeMap::new(),
+            client_cert_verifier: None,
+            peer_cert_verifier: None,
+            jwks_refresher: None,
+        }
+    }
+
+    /// Attaches explicit role grants for verified mTLS client certificate subjects.
+    #[must_use]
+    pub fn with_mtls_subject_roles(
+        mut self,
+        mtls_subject_roles: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
+        self.mtls_subject_roles = mtls_subject_roles;
+        self
+    }
+
+    /// Attaches an HTTP [`JwksRefresher`] for rate-limited unknown-`kid` refresh.
+    #[must_use]
+    pub fn with_jwks_refresher(mut self, refresher: JwksRefresher) -> Self {
+        self.jwks_refresher = Some(refresher);
+        self
+    }
+
+    /// Constructs a live [`ServerAuth`] and optional background [`JwksRefresher`] from
+    /// `[network.security]`.
+    pub async fn from_security_config(
+        sec: &SecurityConfig,
+    ) -> Result<(Self, Option<JwksRefresher>)> {
+        sec.validate()?;
+        let (client_cert_verifier, peer_cert_verifier) = load_cert_verifiers(sec)?;
+        let policy = RbacPolicy {
+            mode: sec.auth.mode,
+            cluster_admin_role: sec.auth.cluster_admin_role.clone(),
+            namespaces: sec.auth.namespace_grants.clone(),
+        };
+        let (mut auth, refresher) = match sec.auth.mode {
+            AuthMode::Disabled => (Self::disabled(), None),
+            AuthMode::Mtls => (
+                Self::mtls(policy).with_mtls_subject_roles(sec.auth.mtls_subject_roles.clone()),
+                None,
+            ),
+            AuthMode::Oidc => build_oidc_auth(sec, policy).await?,
+        };
+        auth.client_cert_verifier = client_cert_verifier;
+        auth.peer_cert_verifier = peer_cert_verifier;
+        Ok((auth, refresher))
     }
 
     /// Returns the currently configured [`AuthMode`].
@@ -56,7 +144,28 @@ impl ServerAuth {
         !matches!(self.policy.mode, AuthMode::Disabled) || self.verifier.is_some()
     }
 
-    /// Verifies an optional `Authorization` header value against `policy` and `verifier`.
+    fn peer_cert_verifier(&self) -> Option<CertChainVerifier> {
+        self.peer_cert_verifier.clone()
+    }
+
+    fn jwks_refresher(&self) -> Option<JwksRefresher> {
+        self.jwks_refresher.clone()
+    }
+
+    /// Atomically replaces remote JWKS keys in the mounted [`JwtVerifier`], ignoring empty remote
+    /// keysets and always preserving configured `static_jwks_path` keys.
+    pub fn replace_keys(&mut self, remote_keys: BTreeMap<String, VerificationKey>) {
+        if remote_keys.is_empty() {
+            return;
+        }
+        let mut merged = self.static_keys.clone();
+        merged.extend(remote_keys);
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.replace_keys(merged);
+        }
+    }
+
+    /// Verifies an `Authorization` header against `policy` and `verifier` for `namespace`/`keyspace`.
     pub fn authorize_header(
         &mut self,
         auth_header: Option<&str>,
@@ -65,31 +174,71 @@ impl ServerAuth {
         required: AccessLevel,
         now_secs: u64,
     ) -> Result<Option<VerifiedCaller>, Status> {
+        let creds = CallerCredentials {
+            auth_header,
+            peer_cert_subject: None,
+            peer_cert_chain: None,
+        };
+        self.authorize_credentials(creds, namespace, keyspace, required, now_secs)
+    }
+
+    /// Verifies separated header and transport-mTLS credentials for `namespace` / `keyspace`.
+    pub fn authorize_credentials(
+        &mut self,
+        creds: CallerCredentials<'_>,
+        namespace: &str,
+        keyspace: Option<&str>,
+        required: AccessLevel,
+        now_secs: u64,
+    ) -> Result<Option<VerifiedCaller>, Status> {
+        self.authorize_credentials_inner(creds, namespace, keyspace, required, now_secs)
+            .map_err(|e| map_security_error(&e))
+    }
+
+    fn authorize_credentials_inner(
+        &mut self,
+        creds: CallerCredentials<'_>,
+        namespace: &str,
+        keyspace: Option<&str>,
+        required: AccessLevel,
+        now_secs: u64,
+    ) -> Result<Option<VerifiedCaller>, SecurityError> {
         if !self.is_enabled() {
             return Ok(None);
         }
-        let verified = self.verify_caller(auth_header, now_secs)?;
+        let verified = self.verify_caller_inner(creds, now_secs)?;
         let effective_level = effective_required_level(keyspace, required);
         self.policy
-            .authorize(Some(&verified.identity), namespace, effective_level)
-            .map_err(|e| map_security_error(&e))?;
+            .authorize(Some(&verified.identity), namespace, effective_level)?;
         Ok(Some(verified))
     }
 
     /// Verifies that the caller holds the cluster super-admin role (`Strata.Cluster.Admin`).
     pub fn authorize_cluster_admin(
         &mut self,
-        auth_header: Option<&str>,
+        creds: CallerCredentials<'_>,
         now_secs: u64,
     ) -> Result<Option<VerifiedCaller>, Status> {
+        self.authorize_cluster_admin_inner(creds, now_secs)
+            .map_err(|e| map_security_error(&e))
+    }
+
+    fn authorize_cluster_admin_inner(
+        &mut self,
+        creds: CallerCredentials<'_>,
+        now_secs: u64,
+    ) -> Result<Option<VerifiedCaller>, SecurityError> {
         if !self.is_enabled() {
             return Ok(None);
         }
-        let verified = self.verify_caller(auth_header, now_secs)?;
+        let verified = self.verify_caller_inner(creds, now_secs)?;
         if self.policy.is_cluster_admin(&verified.identity) {
             return Ok(Some(verified));
         }
-        Err(permission_denied_status("*", AccessLevel::Admin))
+        Err(SecurityError::PermissionDenied {
+            namespace: "*".to_owned(),
+            required: AccessLevel::Admin,
+        })
     }
 
     /// Verifies anti-self-lockout when updating namespace access grants (`AC-05`).
@@ -104,28 +253,102 @@ impl ServerAuth {
             .map_err(|e| map_security_error(&e))
     }
 
-    fn verify_caller(
+    fn verify_caller_inner(
         &mut self,
-        auth_header: Option<&str>,
+        creds: CallerCredentials<'_>,
         now_secs: u64,
-    ) -> Result<VerifiedCaller, Status> {
-        let Some(raw_header) = auth_header.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(unauthenticated_status("missing authorization header"));
+    ) -> Result<VerifiedCaller, SecurityError> {
+        if self.policy.mode == AuthMode::Mtls {
+            if let (Some(verifier), Some(chain)) =
+                (self.client_cert_verifier.as_ref(), creds.peer_cert_chain)
+            {
+                verifier.verify_chain(chain, now_secs)?;
+            }
+            return mtls_verified_caller(creds.peer_cert_subject, &self.mtls_subject_roles);
+        }
+        let Some(raw_header) = creds.auth_header.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(SecurityError::Unauthenticated(
+                "missing authorization header".to_owned(),
+            ));
         };
         let Some(verifier) = self.verifier.as_mut() else {
-            return Err(map_security_error(&SecurityError::Unauthenticated(
+            return Err(SecurityError::Unauthenticated(
                 "OIDC verifier is not configured".to_owned(),
-            )));
+            ));
         };
-        let (identity, exp) = verifier
-            .verify_bearer_with_expiry(raw_header, now_secs)
-            .map_err(|e| map_security_error(&e))?;
+        let (identity, exp) = verifier.verify_bearer_with_expiry(raw_header, now_secs)?;
         let effective_expires_at_s = Some(exp.saturating_add(verifier.clock_skew_secs()));
         Ok(VerifiedCaller {
             identity,
             effective_expires_at_s,
         })
     }
+}
+
+async fn build_oidc_auth(
+    sec: &SecurityConfig,
+    policy: RbacPolicy,
+) -> Result<(ServerAuth, Option<JwksRefresher>)> {
+    let issuer = sec.auth.issuer.clone().unwrap_or_default();
+    let audience = sec.auth.audience.clone().unwrap_or_default();
+    let mut oidc_cfg = OidcVerifierConfig::new(issuer, audience);
+    oidc_cfg.clock_skew_secs = sec.auth.clock_skew_secs;
+    let static_keys = if let Some(path) = &sec.auth.static_jwks_path {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read static JWKS {}", path.display()))?;
+        parse_jwks_json(&raw).context("parse static JWKS JSON")?
+    } else {
+        BTreeMap::new()
+    };
+    oidc_cfg.keys.extend(static_keys.clone());
+    let refresher = JwksRefresher::resolve_and_create(&sec.auth).await?;
+    if let Some(ref r) = refresher {
+        match r.fetch_keys().await {
+            Ok(keys) if !keys.is_empty() => oidc_cfg.keys.extend(keys),
+            Ok(_) if oidc_cfg.keys.is_empty() => {
+                anyhow::bail!("initial JWKS fetch returned no supported signing keys");
+            }
+            Ok(_) => {}
+            Err(err) if oidc_cfg.keys.is_empty() => {
+                return Err(err).context("initial JWKS fetch failed");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "initial remote JWKS fetch failed; using static keys");
+            }
+        }
+    }
+    let verifier = JwtVerifier::new(oidc_cfg).context("build JWT verifier")?;
+    let mut auth = ServerAuth::oidc(verifier, policy);
+    auth.static_keys = static_keys;
+    if let Some(ref r) = refresher {
+        auth = auth.with_jwks_refresher(r.clone());
+    }
+    Ok((auth, refresher))
+}
+
+fn mtls_verified_caller(
+    peer_cert_subject: Option<&str>,
+    subject_roles: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<VerifiedCaller, SecurityError> {
+    let Some(sub) = peer_cert_subject.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(SecurityError::Unauthenticated(
+            "missing verified mTLS client certificate".to_owned(),
+        ));
+    };
+    let mut roles = BTreeSet::new();
+    roles.insert(sub.to_owned());
+    if let Some(mapped) = subject_roles.get(sub) {
+        roles.extend(mapped.iter().cloned());
+    }
+    Ok(VerifiedCaller {
+        identity: CallerIdentity {
+            sub: sub.to_owned(),
+            client_id: Some("mtls".to_owned()),
+            roles,
+            scopes: BTreeSet::new(),
+        },
+        effective_expires_at_s: None,
+    })
 }
 
 /// Returns `true` for exact 3-segment consumer-group internal lease and dead-letter keyspaces
@@ -176,94 +399,6 @@ pub fn extract_authorization_header(metadata: &MetadataMap) -> Result<Option<&st
         .map_err(|_| unauthenticated_status("authorization header is not valid ASCII"))
 }
 
-impl ServerContext {
-    /// Replaces the live [`ServerAuth`] policy/verifier on this server context.
-    pub async fn set_auth(&self, auth: ServerAuth) {
-        *self.auth.lock().await = auth;
-    }
-
-    /// Returns the server's current wall-clock Unix timestamp in seconds.
-    #[must_use]
-    pub fn now_unix_secs(&self) -> u64 {
-        self.env.clock().wall().0 / 1_000_000
-    }
-
-    /// Authorizes a gRPC request's metadata for `required` access on `namespace` / `keyspace`.
-    pub async fn authorize_grpc(
-        &self,
-        metadata: &MetadataMap,
-        namespace: &str,
-        keyspace: Option<&str>,
-        required: AccessLevel,
-    ) -> Result<Option<VerifiedCaller>, Status> {
-        let auth_header = extract_authorization_header(metadata)?;
-        let now_secs = self.now_unix_secs();
-        let mut guard = self.auth.lock().await;
-        guard.authorize_header(auth_header, namespace, keyspace, required, now_secs)
-    }
-
-    /// Authorizes a gRPC request's metadata as a cluster super-admin (`Strata.Cluster.Admin`).
-    pub async fn authorize_grpc_cluster_admin(
-        &self,
-        metadata: &MetadataMap,
-    ) -> Result<Option<VerifiedCaller>, Status> {
-        let auth_header = extract_authorization_header(metadata)?;
-        let now_secs = self.now_unix_secs();
-        let mut guard = self.auth.lock().await;
-        guard.authorize_cluster_admin(auth_header, now_secs)
-    }
-
-    /// Authorizes an HTTP `Authorization` header (used by SSE `/v1/events` and health/gateway routes).
-    pub async fn authorize_http_header(
-        &self,
-        auth_header: Option<&str>,
-        namespace: &str,
-        keyspace: Option<&str>,
-        required: AccessLevel,
-    ) -> Result<Option<VerifiedCaller>, Status> {
-        let now_secs = self.now_unix_secs();
-        let mut guard = self.auth.lock().await;
-        guard.authorize_header(auth_header, namespace, keyspace, required, now_secs)
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use strata_node::security::OidcVerifierConfig;
-    use tonic::metadata::MetadataValue;
-
-    use super::*;
-
-    #[test]
-    fn oidc_constructor_forces_enabled_even_when_policy_mode_is_default() {
-        let mut cfg = OidcVerifierConfig::new("https://idp.test", "stratadb");
-        cfg.add_hs256_key("k1", b"secret-key-bytes-32-bytes-long!!".to_vec());
-        let verifier = JwtVerifier::new(cfg).expect("verifier");
-        let mut auth = ServerAuth::oidc(verifier, RbacPolicy::default());
-        assert!(auth.is_enabled());
-        assert_eq!(auth.mode(), AuthMode::Oidc);
-        let err = auth
-            .authorize_header(None, "default", None, AccessLevel::Read, 100)
-            .expect_err("must fail closed without token");
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[test]
-    fn duplicate_authorization_metadata_fails_closed() {
-        let mut meta = MetadataMap::new();
-        meta.append("authorization", MetadataValue::from_static("Bearer a"));
-        meta.append("authorization", MetadataValue::from_static("Bearer b"));
-        let err = extract_authorization_header(&meta).expect_err("duplicate header must fail");
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[test]
-    fn consumer_internal_keyspace_requires_exact_three_segments() {
-        assert!(is_consumer_internal_keyspace("orders.leases.cg1"));
-        assert!(is_consumer_internal_keyspace("orders.deadletter.cg_1"));
-        assert!(!is_consumer_internal_keyspace("orders.leases.cg1.index"));
-        assert!(!is_consumer_internal_keyspace(".leases.cg1"));
-        assert!(!is_consumer_internal_keyspace("orders.leases."));
-        assert!(!is_consumer_internal_keyspace("orders"));
-    }
-}
+#[path = "auth_tests.rs"]
+mod tests;

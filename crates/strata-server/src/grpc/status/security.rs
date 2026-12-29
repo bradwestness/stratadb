@@ -44,6 +44,9 @@ pub fn permission_denied_status(namespace: &str, required: AccessLevel) -> Statu
 pub fn map_security_error(err: &SecurityError) -> Status {
     match err {
         SecurityError::Unauthenticated(msg) => unauthenticated_status(msg.clone()),
+        SecurityError::UnknownKid(kid) => {
+            unauthenticated_status(format!("unknown JWT kid {kid:?}"))
+        }
         SecurityError::PermissionDenied {
             namespace,
             required,

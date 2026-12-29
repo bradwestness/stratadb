@@ -13,7 +13,15 @@ use strata_substrate::{Clock, Env};
 use tokio::sync::watch;
 use tonic::Status;
 
+use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_coord_error, map_doc_error, wait_for_shutdown};
+
+fn actor_from_caller(caller: Option<&VerifiedCaller>) -> AuditActor {
+    match caller {
+        Some(c) => AuditActor::new(c.identity.sub.clone(), c.identity.client_id.clone()),
+        None => AuditActor::local_operator(),
+    }
+}
 
 async fn run_or_shutdown<T>(
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -61,6 +69,7 @@ fn map_ops_error(err: &OpsError) -> Status {
 pub(super) async fn drain_node_op(
     ctx: &ServerContext,
     req: v1::DrainNodeRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::DrainNodeResponse, Status> {
     let target_node = if req.node_id.is_empty() {
@@ -83,7 +92,7 @@ pub(super) async fn drain_node_op(
         record_id: AuditRecord::deterministic_id(now_us, 10),
         generation: 1,
         timestamp_us: now_us,
-        actor: AuditActor::local_operator(),
+        actor: actor_from_caller(caller),
         action: AuditAction::DrainNode,
         target: target_node.clone(),
         reason: if req.reason.trim().is_empty() {
@@ -110,6 +119,7 @@ pub(super) async fn drain_node_op(
 pub(super) async fn scrub_op(
     ctx: &ServerContext,
     req: v1::ScrubRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::ScrubResponse, Status> {
     let partition_id = if req.partition_id.is_empty() {
@@ -126,7 +136,7 @@ pub(super) async fn scrub_op(
             ctx.env.as_ref(),
             generation,
             &partition_id,
-            AuditActor::local_operator(),
+            actor_from_caller(caller),
         ),
     )
     .await?
@@ -143,6 +153,7 @@ pub(super) async fn scrub_op(
 pub(super) async fn restore_to_point_op(
     ctx: &ServerContext,
     req: v1::RestoreToPointRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::RestoreToPointResponse, Status> {
     if req.reason.trim().is_empty() {
@@ -212,7 +223,7 @@ pub(super) async fn restore_to_point_op(
         record_id: AuditRecord::deterministic_id(now_us, 11),
         generation: 1,
         timestamp_us: now_us,
-        actor: AuditActor::local_operator(),
+        actor: actor_from_caller(caller),
         action: AuditAction::RestoreToPoint,
         target: source_pid,
         reason: req.reason,
@@ -235,6 +246,7 @@ pub(super) async fn restore_to_point_op(
 pub(super) async fn restore_cluster_op(
     ctx: &ServerContext,
     req: v1::RestoreClusterRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::RestoreClusterResponse, Status> {
     let generation = req.generation.unwrap_or(1);
@@ -247,7 +259,7 @@ pub(super) async fn restore_cluster_op(
             generation,
             now_us,
             req.dry_run,
-            AuditActor::local_operator(),
+            actor_from_caller(caller),
             &req.reason,
         ),
     )
@@ -264,6 +276,7 @@ pub(super) async fn restore_cluster_op(
 pub(super) async fn unsafe_recover_op(
     ctx: &ServerContext,
     req: v1::UnsafeRecoverRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::UnsafeRecoverResponse, Status> {
     let partition_id = if req.partition_id.is_empty() {
@@ -286,7 +299,7 @@ pub(super) async fn unsafe_recover_op(
             &partition_id,
             &new_owner,
             &req.reason,
-            AuditActor::local_operator(),
+            actor_from_caller(caller),
         ),
     )
     .await?

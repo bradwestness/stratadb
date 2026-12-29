@@ -7,17 +7,20 @@ use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
-use super::HttpResponse;
+use crate::grpc::auth::VerifiedPeerCert;
 
-pub(super) fn request_with_auth<T>(
-    inner: T,
-    auth_header: Option<&str>,
-) -> Result<Request<T>, Status> {
+use super::{HttpAuth, HttpResponse};
+
+pub(super) fn request_with_auth<T>(inner: T, auth: HttpAuth<'_>) -> Result<Request<T>, Status> {
     let mut req = Request::new(inner);
-    if let Some(raw) = auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = auth.auth_header.map(str::trim).filter(|s| !s.is_empty()) {
         let val = MetadataValue::try_from(raw)
             .map_err(|_| Status::unauthenticated("authorization header contains invalid ASCII"))?;
         req.metadata_mut().insert("authorization", val);
+    }
+    if let Some(subject) = auth.peer_cert {
+        req.extensions_mut()
+            .insert(VerifiedPeerCert(subject.to_owned()));
     }
     Ok(req)
 }

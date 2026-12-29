@@ -3,36 +3,60 @@
 //!
 //! Dispatches `POST /strata.v1.StrataData/<Method>` and `POST /strata.v1.StrataAdmin/<Method>`
 //! directly against [`ServerContext`]'s live gRPC service implementations with CORS headers,
-//! structured JSON error envelopes, `GET /healthz`, `GET /v1/events` (SSE), and `GET /`
-//! (web inspector UI).
+//! structured JSON error envelopes, `GET /healthz`, `GET /readyz`, `GET /metrics`,
+//! `GET /v1/events` (SSE), and `GET /` (web inspector UI).
 
 mod codec;
 mod inspector;
+mod metrics;
 mod rpc;
 mod rpc_admin;
 mod rpc_feed;
+mod wire;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
 
-use crate::grpc::ServerContext;
+use crate::grpc::auth::mtls_subject_from_der;
+use crate::grpc::{ServerContext, wait_for_shutdown};
 
-/// Maximum accepted HTTP request body size (`4 MiB`).
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+use self::wire::{
+    HTTP_READ_TIMEOUT, HttpRequest, read_http_request, serve_sse_events, write_cors_preflight,
+    write_http_response,
+};
 
-/// Maximum accepted HTTP request header section bytes (`32 KiB`).
-const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+/// Maximum number of concurrent HTTP/HTTPS connections admitted by the gateway.
+const MAX_HTTP_CONNECTIONS: usize = 512;
+
+/// Maximum time allowed for a client TLS handshake before closing the socket.
+const HTTP_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time [`HttpGatewayHandle::shutdown`] waits for in-flight HTTP connections to drain
+/// before aborting remaining tasks so `Arc<ServerContext>` and journal locks are always released.
+const HTTP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Backoff after a transient `listener.accept()` error so the gateway never exits permanently.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Separated HTTP `Authorization` header and verified TLS client-certificate subject.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct HttpAuth<'a> {
+    pub(super) auth_header: Option<&'a str>,
+    pub(super) peer_cert: Option<&'a str>,
+}
 
 /// Handle to a running HTTP/JSON + Connect + SSE gateway bound to a [`ServerContext`].
 pub struct HttpGatewayHandle {
     local_addr: SocketAddr,
+    tls_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -40,34 +64,38 @@ pub struct HttpGatewayHandle {
 impl HttpGatewayHandle {
     /// Binds and starts the HTTP/JSON + SSE gateway on `listen_addr` (e.g. `"127.0.0.1:0"`).
     pub async fn start(listen_addr: &str, ctx: Arc<ServerContext>) -> Result<Self> {
+        Self::start_with_tls(listen_addr, ctx, None).await
+    }
+
+    /// Binds and starts the HTTP/JSON + SSE gateway with optional TLS / mTLS (`TlsAcceptor`).
+    pub async fn start_with_tls(
+        listen_addr: &str,
+        ctx: Arc<ServerContext>,
+        tls: Option<TlsAcceptor>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(listen_addr)
             .await
             .with_context(|| format!("bind HTTP gateway on {listen_addr}"))?;
         let local_addr = listener.local_addr().context("query HTTP local_addr")?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        Ok(Self::start_bound_with_tls(listener, local_addr, ctx, tls))
+    }
 
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { break };
-                        let conn_ctx = Arc::clone(&ctx);
-                        let conn_rx = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_connection(stream, conn_ctx, conn_rx).await;
-                        });
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
+    /// Starts the gateway on an already-bound [`TcpListener`] (infallible once bound).
+    pub(crate) fn start_bound_with_tls(
+        listener: TcpListener,
+        local_addr: SocketAddr,
+        ctx: Arc<ServerContext>,
+        tls: Option<TlsAcceptor>,
+    ) -> Self {
+        let tls_enabled = tls.is_some();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(run_accept_loop(listener, ctx, tls, shutdown_rx));
+        Self {
             local_addr,
+            tls_enabled,
             shutdown_tx,
             task: Some(task),
-        })
+        }
     }
 
     /// Returns the bound local socket address.
@@ -76,13 +104,15 @@ impl HttpGatewayHandle {
         self.local_addr
     }
 
-    /// Returns the `http://<addr>` base URL for clients and browsers.
+    /// Returns the `http://<addr>` or `https://<addr>` base URL for clients and browsers.
     #[must_use]
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.local_addr)
+        let scheme = if self.tls_enabled { "https" } else { "http" };
+        format!("{scheme}://{}", self.local_addr)
     }
 
-    /// Stops accepting new connections and waits for the gateway task to exit.
+    /// Stops accepting new connections, drains/aborts active connection tasks within a strict
+    /// bound so all `Arc<ServerContext>` clones are released, and waits for the gateway task.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
@@ -91,11 +121,72 @@ impl HttpGatewayHandle {
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    auth_header: Option<String>,
-    body: Vec<u8>,
+impl Drop for HttpGatewayHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    ctx: Arc<ServerContext>,
+    tls: Option<TlsAcceptor>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let conn_limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let mut connections: JoinSet<()> = JoinSet::new();
+
+    loop {
+        while connections.try_join_next().is_some() {}
+        let permit = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+        let accepted = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = listener.accept() => res,
+        };
+        let (stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(permit);
+                tracing::warn!(error = %err, "HTTP gateway accept error; backing off");
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown_rx) => break,
+                    () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                }
+            }
+        };
+        let conn_ctx = Arc::clone(&ctx);
+        let conn_rx = shutdown_rx.clone();
+        let conn_tls = tls.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let _ = accept_and_serve(stream, conn_tls, conn_ctx, conn_rx).await;
+        });
+    }
+
+    drain_connection_tasks(&mut connections).await;
+}
+
+async fn drain_connection_tasks(connections: &mut JoinSet<()>) {
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(HTTP_SHUTDOWN_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
 }
 
 pub(super) struct HttpResponse {
@@ -137,67 +228,130 @@ impl HttpResponse {
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn accept_and_serve(
+    stream: tokio::net::TcpStream,
+    tls: Option<TlsAcceptor>,
+    ctx: Arc<ServerContext>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if let Some(acceptor) = tls {
+        let tls_stream = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+            res = tokio::time::timeout(HTTP_TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        let mtls_subject = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| mtls_subject_from_der(cert.as_ref()));
+        handle_connection(tls_stream, mtls_subject, ctx, shutdown_rx).await
+    } else {
+        handle_connection(stream, None, ctx, shutdown_rx).await
+    }
+}
+
+async fn read_request_with_shutdown<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<std::result::Result<HttpRequest, String>> {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => None,
+        res = tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(reader)) => match res {
+            Ok(Ok(Some(req))) => Some(Ok(req)),
+            Ok(Ok(None)) | Err(_) => None,
+            Ok(Err(msg)) => Some(Err(msg)),
+        }
+    }
+}
+
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    mtls_subject: Option<String>,
     ctx: Arc<ServerContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let req =
-        match tokio::time::timeout(Duration::from_secs(10), read_http_request(&mut reader)).await {
-            Ok(Ok(Some(req))) => req,
-            Ok(Ok(None)) | Err(_) => return Ok(()),
-            Ok(Err(msg)) => {
-                let mut stream = reader.into_inner();
-                let resp = HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({
-                        "code": "INVALID_ARGUMENT",
-                        "reason": "BAD_HTTP_REQUEST",
-                        "message": msg,
-                    }),
-                );
-                write_http_response(&mut stream, &resp).await?;
-                return Ok(());
-            }
-        };
+    let req = match read_request_with_shutdown(&mut reader, &mut shutdown_rx).await {
+        Some(Ok(req)) => req,
+        None => return Ok(()),
+        Some(Err(msg)) => {
+            let mut stream = reader.into_inner();
+            let resp = HttpResponse::json(
+                400,
+                "Bad Request",
+                &serde_json::json!({
+                    "code": "INVALID_ARGUMENT",
+                    "reason": "BAD_HTTP_REQUEST",
+                    "message": msg,
+                }),
+            );
+            return write_http_response(&mut stream, &resp, &mut shutdown_rx).await;
+        }
+    };
     let mut stream = reader.into_inner();
+    let auth = HttpAuth {
+        auth_header: req.auth_header.as_deref(),
+        peer_cert: mtls_subject.as_deref(),
+    };
 
     if req.method == "OPTIONS" {
-        write_cors_preflight(&mut stream).await?;
-        return Ok(());
+        return write_cors_preflight(&mut stream, &mut shutdown_rx).await;
     }
     if req.method == "GET" && req.path.starts_with("/v1/events") {
-        if let Err(status) = ctx
-            .authorize_http_header(
-                req.auth_header.as_deref(),
-                &ctx.namespace,
-                Some(&ctx.keyspace),
-                strata_node::security::AccessLevel::Read,
-            )
-            .await
-        {
-            let resp = codec::status_to_http(&status);
-            write_http_response(&mut stream, &resp).await?;
-            return Ok(());
-        }
-        serve_sse_events(&mut stream, &ctx, &mut shutdown_rx).await?;
-        return Ok(());
+        return handle_sse_request(&mut stream, &ctx, auth, &mut shutdown_rx).await;
     }
 
-    let resp = route_request(&ctx, &req).await;
-    write_http_response(&mut stream, &resp).await
+    let resp = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        resp = route_request(&ctx, &req, auth) => resp,
+    };
+    write_http_response(&mut stream, &resp, &mut shutdown_rx).await
 }
 
-async fn route_request(ctx: &Arc<ServerContext>, req: &HttpRequest) -> HttpResponse {
+async fn handle_sse_request<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    if let Err(status) = ctx
+        .authorize_http_header(
+            auth.auth_header,
+            auth.peer_cert,
+            &ctx.namespace,
+            Some(&ctx.keyspace),
+            strata_node::security::AccessLevel::Read,
+        )
+        .await
+    {
+        let resp = codec::status_to_http(&status);
+        return write_http_response(stream, &resp, shutdown_rx).await;
+    }
+    serve_sse_events(stream, ctx, shutdown_rx).await
+}
+
+async fn route_request(
+    ctx: &Arc<ServerContext>,
+    req: &HttpRequest,
+    auth: HttpAuth<'_>,
+) -> HttpResponse {
     let path_only = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path_only) {
         ("GET", "/" | "/index.html") => HttpResponse::html(inspector::INSPECTOR_HTML),
         ("GET", "/healthz") => rpc::handle_healthz(ctx),
-        ("POST", path) => {
-            rpc::dispatch_connect_json(ctx, path, req.auth_header.as_deref(), &req.body).await
-        }
+        ("GET", "/readyz") => metrics::handle_readyz(ctx),
+        ("GET", "/metrics") => metrics::handle_metrics(ctx),
+        ("POST", path) => rpc::dispatch_connect_json(ctx, path, auth, &req.body).await,
         _ => HttpResponse::json(
             404,
             "Not Found",
@@ -208,164 +362,4 @@ async fn route_request(ctx: &Arc<ServerContext>, req: &HttpRequest) -> HttpRespo
             }),
         ),
     }
-}
-
-async fn read_line_bounded(
-    reader: &mut BufReader<TcpStream>,
-    max_bytes: usize,
-) -> std::result::Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes.saturating_add(1)) as u64);
-    let n = limited
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|e| format!("failed to read HTTP header: {e}"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err("HTTP headers exceed limit".to_owned());
-    }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| "HTTP header is not valid UTF-8".to_owned())
-}
-
-fn apply_header_line(
-    line: &str,
-    content_length: &mut Option<usize>,
-    auth_header: &mut Option<String>,
-) -> std::result::Result<(), String> {
-    let Some((k, v)) = line.split_once(':') else {
-        return Ok(());
-    };
-    let key = k.trim();
-    let val = v.trim();
-    if key.eq_ignore_ascii_case("content-length") {
-        if content_length.is_some() {
-            return Err("duplicate Content-Length header".to_owned());
-        }
-        let parsed = val
-            .parse::<usize>()
-            .map_err(|_| "invalid Content-Length header".to_owned())?;
-        *content_length = Some(parsed);
-    } else if key.eq_ignore_ascii_case("authorization") {
-        if auth_header.is_some() {
-            return Err("multiple Authorization headers are not permitted".to_owned());
-        }
-        *auth_header = Some(val.to_owned());
-    }
-    Ok(())
-}
-
-async fn read_http_request(
-    reader: &mut BufReader<TcpStream>,
-) -> std::result::Result<Option<HttpRequest>, String> {
-    let Some(request_line) = read_line_bounded(reader, MAX_HTTP_HEADER_BYTES).await? else {
-        return Ok(None);
-    };
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("/").to_owned();
-
-    let mut content_length: Option<usize> = None;
-    let mut auth_header: Option<String> = None;
-    let mut remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(request_line.len());
-    loop {
-        let Some(line) = read_line_bounded(reader, remaining.max(1)).await? else {
-            break;
-        };
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        if line.len() > remaining {
-            return Err("HTTP headers exceed limit".to_owned());
-        }
-        remaining = remaining.saturating_sub(line.len());
-        apply_header_line(&line, &mut content_length, &mut auth_header)?;
-    }
-    let body_len = content_length.unwrap_or(0);
-    if body_len > MAX_HTTP_BODY_BYTES {
-        return Err(format!("HTTP body exceeds {MAX_HTTP_BODY_BYTES} bytes"));
-    }
-    let mut body = vec![0_u8; body_len];
-    if body_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| format!("incomplete HTTP body: {e}"))?;
-    }
-    Ok(Some(HttpRequest {
-        method,
-        path,
-        auth_header,
-        body,
-    }))
-}
-
-async fn write_cors_preflight(stream: &mut TcpStream) -> Result<()> {
-    let raw = concat!(
-        "HTTP/1.1 204 No Content\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Content-Type, Authorization, Connect-Protocol-Version, X-Grpc-Web\r\n",
-        "Content-Length: 0\r\n",
-        "Connection: close\r\n\r\n"
-    );
-    stream.write_all(raw.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Expose-Headers: Strata-Filter-Errors\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len()
-    );
-    for (k, v) in &resp.extra_headers {
-        header.push_str(k);
-        header.push_str(": ");
-        header.push_str(v);
-        header.push_str("\r\n");
-    }
-    header.push_str("Connection: close\r\n\r\n");
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&resp.body).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-async fn serve_sse_events(
-    stream: &mut TcpStream,
-    ctx: &Arc<ServerContext>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    let header = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Connection: close\r\n\r\n"
-    );
-    stream.write_all(header.as_bytes()).await?;
-    let payload = serde_json::json!({
-        "node_id": ctx.node_id,
-        "zone": ctx.zone,
-        "partition_id": ctx.partition_id,
-        "ready": ctx.is_ready(),
-    });
-    let frame = format!("event: heartbeat\ndata: {payload}\n\n");
-    stream.write_all(frame.as_bytes()).await?;
-    stream.flush().await?;
-
-    // Wait briefly for shutdown or close cleanly so SSE clients receive the initial event.
-    let _ = tokio::time::timeout(Duration::from_millis(50), shutdown_rx.changed()).await;
-    Ok(())
 }

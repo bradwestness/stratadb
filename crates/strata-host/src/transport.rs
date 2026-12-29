@@ -20,6 +20,7 @@ use crate::peer_bridge::{
     append_request_to_proto, append_response_from_proto, probe_request_to_proto,
     probe_response_from_proto, read_index_request_to_proto, read_index_response_from_proto,
 };
+use crate::transport_tls::PeerClientTlsConfig;
 
 /// Maximum accepted byte length for a peer endpoint URI string.
 const MAX_PEER_URI_BYTES: usize = 256;
@@ -39,6 +40,8 @@ pub struct TonicTransportConfig {
     pub http2_keep_alive_interval: Option<Duration>,
     /// Optional HTTP/2 keep-alive pong timeout.
     pub keep_alive_timeout: Option<Duration>,
+    /// Optional client TLS / mTLS configuration enabling `https://` peer connections.
+    pub tls: Option<PeerClientTlsConfig>,
 }
 
 impl Default for TonicTransportConfig {
@@ -50,6 +53,7 @@ impl Default for TonicTransportConfig {
             tcp_nodelay: true,
             http2_keep_alive_interval: Some(Duration::from_secs(10)),
             keep_alive_timeout: Some(Duration::from_secs(5)),
+            tls: None,
         }
     }
 }
@@ -102,7 +106,7 @@ impl TonicPeerTransport {
     pub fn set_peer_addr(&self, peer_id: String, addr: &str) -> Result<String, TransportError> {
         validate_identifier("peer_id", &peer_id)
             .map_err(|e| TransportError::Protocol(format!("invalid peer_id: {e}")))?;
-        let uri = normalize_peer_uri(addr)?;
+        let uri = normalize_peer_uri_with_tls(addr, self.config.tls.is_some())?;
         let mut guard = self
             .peers
             .write()
@@ -205,9 +209,14 @@ impl TonicPeerTransport {
     fn build_lazy_channel(&self, uri: &str) -> Result<Channel, TransportError> {
         let endpoint = Endpoint::from_shared(uri.to_owned())
             .map_err(|e| TransportError::Protocol(format!("invalid peer endpoint {uri:?}: {e}")))?;
-        if endpoint.uri().scheme_str() != Some("http") {
+        let expected_scheme = if self.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        if endpoint.uri().scheme_str() != Some(expected_scheme) {
             return Err(TransportError::Protocol(format!(
-                "https:// or non-http peer endpoint {uri:?} is not supported until TLS transport is configured"
+                "peer endpoint {uri:?} scheme does not match expected {expected_scheme}://"
             )));
         }
         let mut endpoint = endpoint
@@ -219,6 +228,9 @@ impl TonicPeerTransport {
         }
         if let Some(timeout) = self.config.keep_alive_timeout {
             endpoint = endpoint.keep_alive_timeout(timeout);
+        }
+        if let Some(tls) = &self.config.tls {
+            endpoint = tls.apply(endpoint)?;
         }
         Ok(endpoint.connect_lazy())
     }
@@ -307,6 +319,10 @@ impl Transport for TonicPeerTransport {
 /// Fails closed on `https://` endpoints until TLS transport is compiled and configured so peer
 /// replication traffic is never silently downgraded to unencrypted plaintext HTTP/2 (h2c).
 pub fn normalize_peer_uri(raw: &str) -> Result<String, TransportError> {
+    normalize_peer_uri_with_tls(raw, false)
+}
+
+fn validate_peer_uri_raw(raw: &str) -> Result<(), TransportError> {
     if raw.is_empty() {
         return Err(TransportError::Protocol(
             "peer endpoint address must not be empty".to_owned(),
@@ -322,27 +338,30 @@ pub fn normalize_peer_uri(raw: &str) -> Result<String, TransportError> {
             "peer endpoint must not contain whitespace or control characters".to_owned(),
         ));
     }
-    let normalized = if raw.starts_with("http://") {
+    Ok(())
+}
+
+/// Validates and normalizes a peer gRPC endpoint URI for plaintext (`http://`) or TLS (`https://`).
+pub fn normalize_peer_uri_with_tls(raw: &str, use_tls: bool) -> Result<String, TransportError> {
+    validate_peer_uri_raw(raw)?;
+    let scheme = if use_tls { "https" } else { "http" };
+    let normalized = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_owned()
-    } else if raw.starts_with("https://") {
-        return Err(TransportError::Protocol(format!(
-            "https:// peer endpoint {raw:?} is not supported until TLS transport is configured"
-        )));
     } else if raw.contains("://") {
         return Err(TransportError::Protocol(format!(
-            "unsupported peer URI scheme in {raw:?}; expected http://"
+            "unsupported peer URI scheme in {raw:?}; expected {scheme}://"
         )));
     } else {
-        format!("http://{raw}")
+        format!("{scheme}://{raw}")
     };
 
     let endpoint = Endpoint::from_shared(normalized.clone()).map_err(|e| {
         TransportError::Protocol(format!("invalid peer endpoint {normalized:?}: {e}"))
     })?;
     let uri = endpoint.uri();
-    if uri.scheme_str() != Some("http") {
+    if uri.scheme_str() != Some(scheme) {
         return Err(TransportError::Protocol(format!(
-            "peer endpoint {normalized:?} must use http:// until TLS transport is configured"
+            "peer endpoint {normalized:?} must use {scheme}://"
         )));
     }
     if uri.host().is_none() {

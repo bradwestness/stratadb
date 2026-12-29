@@ -180,7 +180,8 @@ mod tests {
     use tonic::Request;
 
     use crate::env::{ConfiguredObjectStore, ServerEnv};
-    use crate::grpc::{PeerReplicationService, ServerContext, StatelessRuntime};
+    use crate::grpc::peer_service::PeerReplicationService;
+    use crate::grpc::{ServerContext, StatelessRuntime};
 
     use super::*;
 

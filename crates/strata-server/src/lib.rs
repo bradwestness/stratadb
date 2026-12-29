@@ -11,6 +11,7 @@ mod protected_takeover;
 pub mod runtime;
 #[cfg(test)]
 mod runtime_tests;
+pub mod security;
 
 pub use config::{
     CliLogAdapter, CliTierProfile, HistoricalArchiveConfig, LogAdapterKind, LogDeviceConfig,

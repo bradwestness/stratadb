@@ -203,3 +203,125 @@ fn envelope_cipher_round_trips_rotates_keks_and_detects_tampering() {
         Err(SecurityError::UnknownKeyId(_))
     ));
 }
+
+#[test]
+fn local_static_kms_uses_distinct_per_dek_siv_masks_and_detects_tampering() {
+    use super::KeyManagementService;
+
+    let mut kms = LocalStaticKms::new();
+    kms.insert_key("kek-v1", [0x42_u8; 32]);
+
+    let dek_a = [0x11_u8; 32];
+    let dek_b = [0x22_u8; 32];
+    let wrapped_a = kms.wrap_dek("kek-v1", &dek_a).expect("wrap a");
+    let wrapped_b = kms.wrap_dek("kek-v1", &dek_b).expect("wrap b");
+
+    // Deterministic for identical inputs.
+    assert_eq!(wrapped_a, kms.wrap_dek("kek-v1", &dek_a).expect("wrap a2"));
+    assert_eq!(kms.unwrap_dek(&wrapped_a).expect("unwrap a"), dek_a);
+    assert_eq!(kms.unwrap_dek(&wrapped_b).expect("unwrap b"), dek_b);
+
+    // Distinct DEKs must NOT reuse the same XOR mask (no many-time pad):
+    // ciphertext_a XOR ciphertext_b must differ from dek_a XOR dek_b.
+    let ct_a = &wrapped_a.wrapped_key[16..48];
+    let ct_b = &wrapped_b.wrapped_key[16..48];
+    let ct_xor: Vec<u8> = ct_a.iter().zip(ct_b).map(|(x, y)| x ^ y).collect();
+    let dek_xor: Vec<u8> = dek_a.iter().zip(&dek_b).map(|(x, y)| x ^ y).collect();
+    assert_ne!(
+        ct_xor, dek_xor,
+        "distinct DEKs must not share a static XOR mask"
+    );
+
+    // Flipping any byte in SIV, ciphertext, or tag must fail unwrap.
+    for offset in [0_usize, 16, 48, wrapped_a.wrapped_key.len() - 1] {
+        let mut tampered = wrapped_a.clone();
+        tampered.wrapped_key[offset] ^= 0x80;
+        assert!(matches!(
+            kms.unwrap_dek(&tampered),
+            Err(SecurityError::Crypto(_))
+        ));
+    }
+}
+
+#[test]
+fn jwks_verifies_rs256_es256_and_rejects_algorithm_confusion() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+    // 1. RS256 JWKS verification + alg-confusion rejection.
+    let rs_jwks = r#"{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"rsa-1","n":"rLP9QvDuyhv1zb8YLbVPSbuW7wsmKHQ9KH_r0lMgJlsrpi8nUk3ezgpa4fT5VnY54C7oz06wtFRGiA7QhziNEL3xCIfViEjbbNvZEOHVJIBDhcu0tsC8gqeCWBbcCenP7zUav6wbw5QZsS0U3L9h7JzWnGRBruQs1GfKUQFY_uyPlBSq1B5BKKP7QQyVm0LOe9de1oq6R9uDlSmjbqt0f3nHIuaiG1ptqbDBs2pfEmukL0T4hr_C-JzH4MockAUlkM4lHMlMR8CvPElCHoJi9XUmhzr4jvxZSq8c2-MqJlbcR8_E-iBv8UB0CTJ3NLeeK_ZXpW_3Xuai4IszyJXe7w","e":"AQAB"}]}"#;
+    let rs_jwt = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS0xIiwidHlwIjoiSldUIn0.eyJzdWIiOiJyc2EtYWxpY2UiLCJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoic3RyYXRhZGIiLCJleHAiOjE3MDAwMDEwMDAsInJvbGVzIjpbIlN0cmF0YS5DbHVzdGVyLkFkbWluIl19.g0JJLnTVuQI8ZXYLg1TWu-WRZoOSazF68B4-xOJBMnKiAImpjd39yN20GIboQevTN2-CMEdPK4aOs_28YilVVd9Ayu12L-1kngOmzFjvLWsvJYMhXbjbScq43fYIA-epnJp_zhSqGowfN7i2Gi5Qg-H-DWKpCiTp4GfMwnIFRoiTx21wWgyEFJIsOcV7wnJApW9ySQ8Y7Qq_BcIFCg0YkpWNzbf2Zrejnicno2qrQWRyqh-ayTXAy4VpLcgs5JgS117Yx43VyOK1ox8JUeAxZ5KjQsCJT9TxSdfezjXwsob50TM_g0xDP8kKo3iFTWd9vSH3uSxdVROG4hAahsFRRg";
+
+    let mut cfg = OidcVerifierConfig::new("https://idp.test", "stratadb");
+    assert_eq!(cfg.add_jwks_json(rs_jwks).unwrap(), 1);
+    let mut verifier = JwtVerifier::new(cfg).unwrap();
+    let id = verifier
+        .verify_bearer(&format!("Bearer {rs_jwt}"), 1_700_000_500)
+        .expect("RS256 token verifies");
+    assert_eq!(id.sub, "rsa-alice");
+
+    // Alg-confusion: signing with HS256 referencing rsa-1 MUST be rejected.
+    let forged = sign_hs256_token(
+        "rsa-1",
+        b"arbitrary",
+        &JwtClaims {
+            sub: "mallory".to_owned(),
+            iss: "https://idp.test".to_owned(),
+            aud: AudienceClaim::Single("stratadb".to_owned()),
+            exp: 1_700_001_000,
+            ..JwtClaims::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verifier.verify_bearer(&format!("Bearer {forged}"), 1_700_000_500),
+        Err(SecurityError::Unauthenticated(_))
+    ));
+
+    // Unknown kid returns SecurityError::UnknownKid so server triggers rate-limited JWKS refresh.
+    let unknown = sign_hs256_token(
+        "missing-kid",
+        b"secret",
+        &JwtClaims {
+            sub: "bob".to_owned(),
+            iss: "https://idp.test".to_owned(),
+            aud: AudienceClaim::Single("stratadb".to_owned()),
+            exp: 1_700_001_000,
+            ..JwtClaims::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        verifier.verify_bearer(&format!("Bearer {unknown}"), 1_700_000_500),
+        Err(SecurityError::UnknownKid("missing-kid".to_owned()))
+    );
+
+    // 2. ES256 P-256 JWK verification.
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    assert_eq!(pub_bytes.len(), 65);
+    assert_eq!(pub_bytes[0], 0x04);
+    let x_b64 = super::b64url_encode(&pub_bytes[1..33]);
+    let y_b64 = super::b64url_encode(&pub_bytes[33..65]);
+    let ec_jwks = format!(
+        r#"{{"keys":[{{"kty":"EC","crv":"P-256","use":"sig","alg":"ES256","kid":"ec-1","x":"{x_b64}","y":"{y_b64}"}}]}}"#
+    );
+    let mut ec_cfg = OidcVerifierConfig::new("https://idp.test", "stratadb");
+    assert_eq!(ec_cfg.add_jwks_json(&ec_jwks).unwrap(), 1);
+    let mut ec_verifier = JwtVerifier::new(ec_cfg).unwrap();
+
+    let hdr = super::b64url_encode(br#"{"alg":"ES256","kid":"ec-1","typ":"JWT"}"#);
+    let pay = super::b64url_encode(
+        br#"{"sub":"ec-bob","iss":"https://idp.test","aud":"stratadb","exp":1700001000}"#,
+    );
+    let si = format!("{hdr}.{pay}");
+    let sig = kp.sign(&rng, si.as_bytes()).unwrap();
+    let ec_jwt = format!("{si}.{}", super::b64url_encode(sig.as_ref()));
+    let ec_id = ec_verifier
+        .verify_bearer(&format!("Bearer {ec_jwt}"), 1_700_000_500)
+        .expect("ES256 token verifies");
+    assert_eq!(ec_id.sub, "ec-bob");
+}

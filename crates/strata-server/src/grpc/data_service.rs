@@ -21,6 +21,7 @@ use super::convert::{
 };
 use crate::archive_runtime::durability::DEGRADED_WAIT_LIMIT;
 
+use super::auth::extract_grpc_peer_info;
 use super::mutation_durability::{MutationArchive, OwnerStore};
 use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
@@ -160,12 +161,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::GetRequest>,
     ) -> Result<Response<v1::GetResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_get_request(&req).map_err(|e| map_proto_error(&e))?;
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -188,12 +190,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::PutRequest>,
     ) -> Result<Response<v1::PutResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_put_request(&req).map_err(|e| map_proto_error(&e))?;
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -234,12 +237,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::PatchRequest>,
     ) -> Result<Response<v1::PatchResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_patch_request(&req).map_err(|e| map_proto_error(&e))?;
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -276,12 +280,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::DeleteRequest>,
     ) -> Result<Response<v1::DeleteResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_delete_request(&req).map_err(|e| map_proto_error(&e))?;
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -322,12 +327,13 @@ impl StrataData for StrataDataService {
         request: Request<v1::BatchRequest>,
     ) -> Result<Response<v1::BatchResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         validate_batch_request(&req).map_err(|e| map_proto_error(&e))?;
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Write)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
             .await?;
         ensure_hosted_keyspace(
             req.keyspace.as_ref(),
@@ -369,11 +375,12 @@ impl StrataData for StrataDataService {
         request: Request<v1::ScanRequest>,
     ) -> Result<Response<v1::ScanResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         scan::handle_scan(&tracked.ctx, req).await
     }
@@ -383,11 +390,12 @@ impl StrataData for StrataDataService {
         request: Request<v1::GetManyRequest>,
     ) -> Result<Response<Self::GetManyStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         get_many::handle_get_many(&tracked.ctx, req).await
     }
@@ -397,11 +405,12 @@ impl StrataData for StrataDataService {
         request: Request<v1::ExplainRequest>,
     ) -> Result<Response<v1::ExplainResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         let resp = scan::handle_explain(&tracked.ctx, req).await?;
         Ok(Response::new(resp))
@@ -412,11 +421,12 @@ impl StrataData for StrataDataService {
         request: Request<v1::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
         let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
         let verified = tracked
             .ctx
-            .authorize_grpc(&meta, ns, Some(ks), AccessLevel::Read)
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         ensure_active_keyspace(&tracked.ctx).await?;
         snapshot::snapshot_op(
