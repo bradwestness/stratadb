@@ -158,6 +158,8 @@ public final class StrataSdkTest {
         verifyAuthCoalescingAndHttpEdgeCases();
         // 6. DocumentCodec strict record validation & StrataKeyspace scan pattern encoding.
         verifyRecordCodecAndScanPatterns();
+        // 7. Full specs/client-behavior.md parity checks.
+        StrataParityTest.runAll();
 
         System.out.println("StrataSdkTest (JVM): ALL PASSED");
     }

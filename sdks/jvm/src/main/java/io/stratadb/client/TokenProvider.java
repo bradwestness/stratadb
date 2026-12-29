@@ -32,7 +32,7 @@ public interface TokenProvider {
             this.provider = provider;
             this.refreshAhead =
                     refreshAhead == null || refreshAhead.isNegative()
-                            ? Duration.ofSeconds(60)
+                            ? Duration.ofMinutes(5)
                             : refreshAhead;
         }
 
