@@ -17,7 +17,8 @@ use tonic::Status;
 
 use super::data_service::routing_guard::ensure_active_keyspace_for;
 use super::feed_proto::{
-    ensure_partition_belongs_to_keyspace, feed_item_to_proto, send_not_owner_hint,
+    emit_boundary_heartbeat, ensure_partition_belongs_to_keyspace, feed_item_to_proto,
+    send_not_owner_hint, send_subscribe_error, send_subscribe_or_shutdown,
 };
 use super::partitions::MountedPartition;
 use super::{
@@ -105,7 +106,12 @@ async fn step_subscribe_loop(
         return false;
     }
     if is_token_expired(ctx, cfg.token_expires_at_s) {
-        let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+        send_subscribe_error(
+            tx,
+            unauthenticated_status("bearer token expired"),
+            shutdown_rx,
+        )
+        .await;
         return false;
     }
     if !check_stream_liveness(ctx, cfg, st, shutdown_rx, tx).await {
@@ -119,7 +125,7 @@ async fn step_subscribe_loop(
     let batch = match batch_res {
         Ok(batch) => batch,
         Err(err) => {
-            let _ = tx.try_send(Err(map_feed_error(&err)));
+            send_subscribe_error(tx, map_feed_error(&err), shutdown_rx).await;
             return false;
         }
     };
@@ -140,7 +146,7 @@ async fn step_subscribe_loop(
         return true;
     }
     if st.local_replica.is_none() {
-        send_not_owner_hint(tx, st.head.as_ref());
+        send_not_owner_hint(tx, st.head.as_ref(), shutdown_rx).await;
         return false;
     }
     handle_idle_tick(ctx, cfg, st, shutdown_rx, tx).await
@@ -189,14 +195,16 @@ async fn init_subscribe_state(
     if let Some(ref part) = dynamic_part
         && (part.namespace != cfg.namespace || part.keyspace != cfg.keyspace)
     {
-        let _ = tx.try_send(Err(not_owner_status(
-            String::new(),
-            Vec::new(),
-            format!(
-                "partition {:?} does not belong to {}/{}",
-                cfg.partition_id, cfg.namespace, cfg.keyspace
-            ),
-        )));
+        let msg = format!(
+            "partition {:?} does not belong to {}/{}",
+            cfg.partition_id, cfg.namespace, cfg.keyspace
+        );
+        send_subscribe_error(
+            tx,
+            not_owner_status(String::new(), Vec::new(), msg),
+            shutdown_rx,
+        )
+        .await;
         return None;
     }
     let local_replica = if let Some(ref part) = dynamic_part {
@@ -221,7 +229,12 @@ async fn init_subscribe_state(
                 "partition {:?} is not hosted on this node",
                 cfg.partition_id
             );
-            let _ = tx.try_send(Err(not_owner_status(String::new(), Vec::new(), msg)));
+            send_subscribe_error(
+                tx,
+                not_owner_status(String::new(), Vec::new(), msg),
+                shutdown_rx,
+            )
+            .await;
             return None;
         }
         let verified = tokio::select! {
@@ -235,14 +248,14 @@ async fn init_subscribe_state(
             ) => res,
         };
         if let Err(status) = verified {
-            let _ = tx.try_send(Err(status));
+            send_subscribe_error(tx, status, shutdown_rx).await;
             return None;
         }
     }
 
     let last_pos = resolve_start_position(local_replica.as_deref(), cfg.start).await;
     if let Err(status) = check_expire_before_hook(ctx, &cfg.partition_id, last_pos) {
-        let _ = tx.try_send(Err(status));
+        send_subscribe_error(tx, status, shutdown_rx).await;
         return None;
     }
 
@@ -287,7 +300,12 @@ async fn check_stream_liveness(
     if let Some(ref part) = st.dynamic_part
         && !ctx.partitions.is_same_mount(&cfg.partition_id, part).await
     {
-        let _ = tx.try_send(Err(Status::not_found("keyspace unmounted or purged")));
+        send_subscribe_error(
+            tx,
+            Status::not_found("keyspace unmounted or purged"),
+            shutdown_rx,
+        )
+        .await;
         return false;
     }
     if let Some(purge_after_ms) = ctx
@@ -295,11 +313,12 @@ async fn check_stream_liveness(
         .cached_drop_state(&cfg.namespace, &cfg.keyspace)
         .await
     {
-        let _ = tx.try_send(Err(map_catalog_error(&CatalogError::KeyspaceDropped {
+        let err = map_catalog_error(&CatalogError::KeyspaceDropped {
             namespace: cfg.namespace.clone(),
             keyspace: cfg.keyspace.clone(),
             purge_after_ms,
-        })));
+        });
+        send_subscribe_error(tx, err, shutdown_rx).await;
         return false;
     }
     let now_ns = ctx.env.clock().now().0;
@@ -308,7 +327,7 @@ async fn check_stream_liveness(
     }
     st.last_check_ns = now_ns;
     if let Err(status) = ensure_active_keyspace_for(ctx, &cfg.namespace, &cfg.keyspace).await {
-        let _ = tx.try_send(Err(status));
+        send_subscribe_error(tx, status, shutdown_rx).await;
         return false;
     }
     let refreshed = tokio::select! {
@@ -453,27 +472,6 @@ async fn maybe_emit_heartbeat(
     true
 }
 
-async fn emit_boundary_heartbeat(
-    tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
-    partition_id: &str,
-    last_epoch: Epoch,
-    last_pos: LogPosition,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let hb = v1::SubscribeItem {
-        item: Some(v1::subscribe_item::Item::Heartbeat(v1::FeedCursor {
-            partition_id: partition_id.to_owned(),
-            epoch: last_epoch.0,
-            position: last_pos.0,
-        })),
-    };
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => false,
-        res = tx.send(Ok(hb)) => res.is_ok(),
-    }
-}
-
 async fn emit_items(
     ctx: &ServerContext,
     token_expires_at_s: Option<u64>,
@@ -483,15 +481,15 @@ async fn emit_items(
 ) -> bool {
     for item in items {
         if is_token_expired(ctx, token_expires_at_s) {
-            let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+            send_subscribe_error(
+                tx,
+                unauthenticated_status("bearer token expired"),
+                shutdown_rx,
+            )
+            .await;
             return false;
         }
-        let sent = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown_rx) => return false,
-            res = tx.send(Ok(feed_item_to_proto(item))) => res.is_ok(),
-        };
-        if !sent {
+        if !send_subscribe_or_shutdown(tx, Ok(feed_item_to_proto(item)), shutdown_rx).await {
             return false;
         }
     }

@@ -25,17 +25,19 @@ use super::mutation_durability::{MutationArchive, OwnerStore};
 use super::status::degraded_archive_unavailable;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown};
 
+mod aggregate;
 mod dynamic;
 mod dynamic_scan;
 mod get_many;
+mod history;
 mod index_scan;
 mod index_write;
 mod mutation;
 pub(super) mod oblog;
 mod reads;
 pub(crate) mod routing_guard;
-mod scan;
-mod snapshot;
+pub(super) mod scan;
+pub(super) mod snapshot;
 pub(super) use reads::ReadRounds;
 use routing_guard::{
     build_not_owner_status, check_get_keys_in_range, check_owner_keys_in_range,
@@ -172,6 +174,18 @@ impl StrataData for StrataDataService {
             .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
             .await?;
         let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
+        if let Some(as_of_micros) = req.as_of_micros {
+            return history::handle_get_as_of(
+                &tracked.ctx,
+                req.keyspace.as_ref(),
+                ns,
+                ks,
+                encoded_key,
+                as_of_micros,
+                req.consistency,
+            )
+            .await;
+        }
         if tracked.ctx.partitions.has_keyspace(ns, ks).await {
             return dynamic::dynamic_get(&tracked.ctx, ns, ks, encoded_key, req.consistency).await;
         }
@@ -404,6 +418,36 @@ impl StrataData for StrataDataService {
             verified.and_then(|v| v.effective_expires_at_s),
         )
         .await
+    }
+
+    async fn history(
+        &self,
+        request: Request<v1::HistoryRequest>,
+    ) -> Result<Response<v1::HistoryResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        history::handle_history(&tracked.ctx, req).await
+    }
+
+    async fn aggregate(
+        &self,
+        request: Request<v1::AggregateRequest>,
+    ) -> Result<Response<v1::AggregateResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
+        tracked
+            .ctx
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        aggregate::handle_aggregate(&tracked.ctx, req).await
     }
 }
 

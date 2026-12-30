@@ -106,6 +106,7 @@ async fn assert_document(
             keyspace: request.keyspace.clone(),
             key: request.key.clone(),
             consistency: ReadConsistency::Linearizable as i32,
+            as_of_micros: None,
         })
         .await
         .unwrap()

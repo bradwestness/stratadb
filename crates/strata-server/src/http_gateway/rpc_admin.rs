@@ -15,6 +15,7 @@ use super::HttpAuth;
 use super::codec::{parse_ks_ref, request_with_auth, route_to_json};
 use super::rpc_feed::{handle_checkpoint, handle_get_checkpoints, handle_subscribe};
 use super::rpc_ops::dispatch_admin_ops;
+use super::rpc_query_ext::handle_watch_batch;
 
 pub(super) async fn dispatch_admin_or_feed(
     ctx: &Arc<ServerContext>,
@@ -61,6 +62,7 @@ async fn dispatch_feed(
         "/strata.v1.StrataFeed/Subscribe" => handle_subscribe(ctx, auth, body).await,
         "/strata.v1.StrataFeed/Checkpoint" => handle_checkpoint(ctx, auth, body).await,
         "/strata.v1.StrataFeed/GetCheckpoints" => handle_get_checkpoints(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/Watch" => handle_watch_batch(ctx, auth, body).await,
         _ => Err(Status::unimplemented(format!("unknown RPC path {path}"))),
     }
 }

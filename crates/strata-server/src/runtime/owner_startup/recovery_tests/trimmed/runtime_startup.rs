@@ -399,6 +399,7 @@ async fn assert_reads_both_documents(
                 }],
             }),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         };
         let response = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

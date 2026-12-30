@@ -18,6 +18,7 @@ pub mod index;
 mod object_io;
 pub mod oblog;
 pub mod ops;
+pub mod query;
 pub mod repl;
 pub mod security;
 pub mod split;

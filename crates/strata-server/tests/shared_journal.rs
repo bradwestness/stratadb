@@ -90,6 +90,7 @@ async fn full_profile_serves_durable_data_from_the_shared_journal() {
                 keyspace: Some(keyspace()),
                 key: Some(key()),
                 consistency: v1::ReadConsistency::Linearizable as i32,
+                as_of_micros: None,
             })
             .await
             .unwrap()

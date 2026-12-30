@@ -98,6 +98,50 @@ message GetCheckpointsResponse {
   repeated FeedCursor cursors = 1;
 }
 
+// Transition kind emitted by live queries (StrataFeed.Watch).
+enum WatchTransition {
+  WATCH_TRANSITION_UNSPECIFIED = 0;
+  // Document newly matches the Watch pattern + CEL filter (or initial snapshot hit).
+  WATCH_TRANSITION_ENTERED = 1;
+  // Document already matched and was updated while continuing to match.
+  WATCH_TRANSITION_UPDATED = 2;
+  // Document stopped matching (deleted, expired, or updated so filter_cel became false).
+  WATCH_TRANSITION_LEFT = 3;
+}
+
+// Request to subscribe to a live query over a key pattern and optional CEL predicate.
+message WatchRequest {
+  KeyspaceRef keyspace = 1;
+  KeyPattern pattern = 2;
+  optional string filter_cel = 3;
+  string partition_id = 4;
+  // When true, emits matching documents from a consistent snapshot as ENTERED before tailing.
+  bool include_initial = 5;
+  uint32 max_batch_size = 6;
+}
+
+// One state-transition event emitted by StrataFeed.Watch.
+message WatchEvent {
+  WatchTransition transition = 1;
+  FeedCursor cursor = 2;
+  TupleKey key = 3;
+  bytes encoded_key = 4;
+  int64 committed_at_micros = 5;
+  optional bytes old_json = 6;
+  optional bytes new_json = 7;
+  optional DocumentVersion version = 8;
+}
+
+// One streamed item returned by StrataFeed.Watch.
+message WatchItem {
+  oneof item {
+    WatchEvent event = 1;
+    PartitionSealed sealed = 2;
+    FeedCursor heartbeat = 3;
+    bool initial_sync_complete = 4;
+  }
+}
+
 // Pull-model change-feed service backed directly by partition commit logs and archives (I8).
 service StrataFeed {
   // Streams committed mutations, heartbeats, and split-lineage Seal markers for a partition.
@@ -108,4 +152,7 @@ service StrataFeed {
 
   // Reads currently stored checkpoints for a consumer group.
   rpc GetCheckpoints(GetCheckpointsRequest) returns (GetCheckpointsResponse);
+
+  // Live query stream emitting ENTERED / UPDATED / LEFT transitions for a pattern + CEL filter.
+  rpc Watch(WatchRequest) returns (stream WatchItem);
 }

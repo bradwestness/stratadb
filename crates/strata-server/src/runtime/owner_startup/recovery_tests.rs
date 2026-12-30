@@ -214,6 +214,7 @@ async fn hot_eventual_get_completes_during_the_final_owner_authority_check() {
                 }],
             }),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })),
     )
     .await

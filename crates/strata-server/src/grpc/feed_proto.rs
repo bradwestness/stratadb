@@ -45,6 +45,7 @@ fn change_to_proto(change: FeedChange) -> v1::ChangeEvent {
             old_json,
             new_json,
             version,
+            ..
         } => v1::change_event::Kind::Upsert(v1::UpsertEvent {
             old_json,
             new_json,
@@ -110,17 +111,103 @@ pub(super) async fn ensure_partition_belongs_to_keyspace(
     ))
 }
 
-pub(super) fn send_not_owner_hint(
+pub(super) async fn send_subscribe_or_shutdown(
+    tx: &tokio::sync::mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+    item: Result<v1::SubscribeItem, Status>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = super::wait_for_shutdown(shutdown_rx) => false,
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
+pub(super) async fn send_subscribe_error(
+    tx: &tokio::sync::mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+    status: Status,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    let _ = send_subscribe_or_shutdown(tx, Err(status), shutdown_rx).await;
+}
+
+pub(super) async fn emit_boundary_heartbeat(
+    tx: &tokio::sync::mpsc::Sender<Result<v1::SubscribeItem, Status>>,
+    partition_id: &str,
+    last_epoch: strata_substrate::Epoch,
+    last_pos: strata_substrate::LogPosition,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let hb = v1::SubscribeItem {
+        item: Some(v1::subscribe_item::Item::Heartbeat(v1::FeedCursor {
+            partition_id: partition_id.to_owned(),
+            epoch: last_epoch.0,
+            position: last_pos.0,
+        })),
+    };
+    send_subscribe_or_shutdown(tx, Ok(hb), shutdown_rx).await
+}
+
+pub(super) async fn send_not_owner_hint(
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
     head: Option<&PartitionHead>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     let (owner, replicas) = match head {
         Some(h) => (h.owner.clone(), h.replicas.iter().cloned().collect()),
         None => (String::new(), Vec::new()),
     };
-    let _ = tx.try_send(Err(not_owner_status(
-        owner,
-        replicas,
-        "archived history exhausted; reconnect to partition owner/replica for live tailing",
-    )));
+    let _ = send_subscribe_or_shutdown(
+        tx,
+        Err(not_owner_status(
+            owner,
+            replicas,
+            "archived history exhausted; reconnect to partition owner/replica for live tailing",
+        )),
+        shutdown_rx,
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_subscribe_error_delivers_terminal_status_when_channel_is_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Fill the bounded channel to full capacity before sending a terminal error.
+        let hb = v1::SubscribeItem {
+            item: Some(v1::subscribe_item::Item::Heartbeat(v1::FeedCursor {
+                partition_id: "p0".to_owned(),
+                epoch: 1,
+                position: 1,
+            })),
+        };
+        tx.try_send(Ok(hb)).expect("fill channel");
+
+        let sender_task = tokio::spawn(async move {
+            send_subscribe_error(
+                &tx,
+                Status::out_of_range("position expired under backpressure"),
+                &mut shutdown_rx,
+            )
+            .await;
+        });
+
+        let first = rx.recv().await.expect("buffered item");
+        assert!(first.is_ok());
+
+        let second = rx
+            .recv()
+            .await
+            .expect("terminal error must not be dropped when channel was full");
+        assert_eq!(
+            second.expect_err("expected status").code(),
+            tonic::Code::OutOfRange
+        );
+        sender_task.await.expect("sender finished");
+    }
 }

@@ -30,6 +30,15 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Code, Request, Status};
 
+fn linear_get_req(ns: &str, ks: &str, parts: &[&str]) -> v1::GetRequest {
+    v1::GetRequest {
+        keyspace: Some(ks_ref(ns, ks)),
+        key: Some(str_key(parts)),
+        consistency: v1::ReadConsistency::Linearizable as i32,
+        as_of_micros: None,
+    }
+}
+
 fn ks_ref(namespace: &str, keyspace: &str) -> v1::KeyspaceRef {
     v1::KeyspaceRef {
         namespace: namespace.to_owned(),
@@ -157,11 +166,11 @@ async fn single_node_dev_crud_patch_batch_idempotency_and_restart() {
         .await
         .expect("reconnect data");
     let got = data2
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "default")),
-            key: Some(str_key(&["tenant-a", "order-2"])),
-            consistency: v1::ReadConsistency::Linearizable as i32,
-        })
+        .get(linear_get_req(
+            "default",
+            "default",
+            &["tenant-a", "order-2"],
+        ))
         .await
         .expect("get after restart")
         .into_inner()
@@ -388,11 +397,7 @@ async fn fail_closed_on_unknown_keyspace_and_unimplemented_modifiers() {
 
     // Unknown keyspace returns NotFound.
     let err = data
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "wrong")),
-            key: Some(str_key(&["k1"])),
-            consistency: v1::ReadConsistency::Linearizable as i32,
-        })
+        .get(linear_get_req("default", "wrong", &["k1"]))
         .await
         .expect_err("wrong keyspace");
     assert_eq!(err.code(), Code::NotFound);
@@ -475,11 +480,7 @@ async fn two_node_rf2_live_http2_replication_fetch_heartbeat_and_restart() {
         .await
         .expect("connect data2");
     let not_owner = data2
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "orders")),
-            key: Some(str_key(&["t1", "o1"])),
-            consistency: v1::ReadConsistency::Linearizable as i32,
-        })
+        .get(linear_get_req("default", "orders", &["t1", "o1"]))
         .await
         .expect_err("non-owner rejects Get");
     assert_eq!(not_owner.code(), Code::FailedPrecondition);
@@ -522,11 +523,7 @@ async fn two_node_rf2_live_http2_replication_fetch_heartbeat_and_restart() {
         .await
         .expect("reconnect node-1");
     let got = data1_again
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "orders")),
-            key: Some(str_key(&["t1", "o1"])),
-            consistency: v1::ReadConsistency::Linearizable as i32,
-        })
+        .get(linear_get_req("default", "orders", &["t1", "o1"]))
         .await
         .expect("linearizable get after restart")
         .into_inner()
@@ -1086,11 +1083,11 @@ async fn shutdown_aborts_queued_data_rpcs_without_executing_post_shutdown_writes
             .expect("connect get client");
         queued_handles.push(tokio::spawn(async move {
             client
-                .get(v1::GetRequest {
-                    keyspace: Some(ks_ref("default", "default")),
-                    key: Some(str_key(&["tenant-q", "queued-0"])),
-                    consistency: v1::ReadConsistency::Linearizable as i32,
-                })
+                .get(linear_get_req(
+                    "default",
+                    "default",
+                    &["tenant-q", "queued-0"],
+                ))
                 .await
                 .map(|_| ())
         }));
@@ -1143,11 +1140,11 @@ async fn shutdown_aborts_queued_data_rpcs_without_executing_post_shutdown_writes
         .expect("reconnect data");
     for i in 0..8_usize {
         let resp = data
-            .get(v1::GetRequest {
-                keyspace: Some(ks_ref("default", "default")),
-                key: Some(str_key(&["tenant-q", &format!("queued-{i}")])),
-                consistency: v1::ReadConsistency::Linearizable as i32,
-            })
+            .get(linear_get_req(
+                "default",
+                "default",
+                &["tenant-q", &format!("queued-{i}")],
+            ))
             .await
             .expect("get after restart")
             .into_inner();
@@ -1258,11 +1255,11 @@ async fn verify_stalled_get_cancels_on_shutdown(
     read_entered.as_mut().enable();
     let get_task = tokio::spawn(async move {
         data_client
-            .get(v1::GetRequest {
-                keyspace: Some(ks_ref("default", "orders")),
-                key: Some(str_key(&["tenant-s", "order-1"])),
-                consistency: v1::ReadConsistency::Linearizable as i32,
-            })
+            .get(linear_get_req(
+                "default",
+                "orders",
+                &["tenant-s", "order-1"],
+            ))
             .await
     });
 
@@ -1690,13 +1687,7 @@ async fn heartbeat_hlc_isolation_and_nonblocking_under_owner_lock() {
     }
 
     // Triggering any StrataData RPC acquires `owner_store` and flushes the deferred wall sample.
-    let _ = data
-        .get(v1::GetRequest {
-            keyspace: Some(ks_ref("default", "default")),
-            key: Some(str_key(&["k"])),
-            consistency: v1::ReadConsistency::Linearizable as i32,
-        })
-        .await;
+    let _ = data.get(linear_get_req("default", "default", &["k"])).await;
     assert_eq!(
         store_handle.lock().await.hlc().peer_max_wall_us(),
         Some(observed_wall)

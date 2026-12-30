@@ -71,6 +71,7 @@ async fn staged_a5_owner_restarts_twice_after_reclaiming_its_original_barrier() 
             keyspace: Some(keyspace),
             key: Some(key),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .unwrap()

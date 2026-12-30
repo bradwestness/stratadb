@@ -220,6 +220,7 @@ pub(crate) fn routing_from_proto(resp: v1::GetRoutingResponse) -> CachedRoutingT
     let partitions = resp
         .partitions
         .into_iter()
+        .filter(|p| !p.sealed)
         .map(|p| PartitionRouteEntry {
             partition_id: p.partition_id,
             min_key: p.start_key,

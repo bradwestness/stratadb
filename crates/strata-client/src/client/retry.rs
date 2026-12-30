@@ -41,6 +41,7 @@ struct RetryState {
 struct RetryTarget<'a> {
     ks: &'a KeyspaceRef,
     key_hint: Option<&'a [u8]>,
+    partition_hint: Option<&'a str>,
     read_mode: Option<ReadMode>,
     is_write: bool,
 }
@@ -80,6 +81,30 @@ impl StrataClient {
             .await
     }
 
+    /// Executes an RPC targeting a specific `partition_id` with routing lookup, `Moved`/`NotOwner`
+    /// redirects, seed failover, per-attempt timeout enforcement, and `UNAUTHENTICATED` refresh.
+    pub(super) async fn execute_with_retry_for_partition<T, F, Fut>(
+        &self,
+        ks: &KeyspaceRef,
+        partition_id: &str,
+        is_write: bool,
+        op: F,
+    ) -> Result<(T, u32), ClientError>
+    where
+        F: FnMut(Channel, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        let initial = self.resolve_partition_endpoint(ks, partition_id).await;
+        let target = RetryTarget {
+            ks,
+            key_hint: None,
+            partition_hint: Some(partition_id),
+            read_mode: None,
+            is_write,
+        };
+        self.execute_retry_loop(target, initial, op).await
+    }
+
     /// Executes an RPC starting at `initial_endpoint` with full redirect/retry/auth handling.
     pub(super) async fn execute_with_retry_targeted<T, F, Fut>(
         &self,
@@ -88,6 +113,26 @@ impl StrataClient {
         read_mode: Option<ReadMode>,
         is_write: bool,
         initial_endpoint: String,
+        op: F,
+    ) -> Result<(T, u32), ClientError>
+    where
+        F: FnMut(Channel, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        let target = RetryTarget {
+            ks,
+            key_hint,
+            partition_hint: None,
+            read_mode,
+            is_write,
+        };
+        self.execute_retry_loop(target, initial_endpoint, op).await
+    }
+
+    async fn execute_retry_loop<T, F, Fut>(
+        &self,
+        target: RetryTarget<'_>,
+        initial_endpoint: String,
         mut op: F,
     ) -> Result<(T, u32), ClientError>
     where
@@ -95,13 +140,7 @@ impl StrataClient {
         Fut: std::future::Future<Output = Result<T, RpcError>>,
     {
         let start = Instant::now();
-        let deadline = self.operation_deadline(is_write);
-        let target = RetryTarget {
-            ks,
-            key_hint,
-            read_mode,
-            is_write,
-        };
+        let deadline = self.operation_deadline(target.is_write);
         let mut state = RetryState {
             target_endpoint: initial_endpoint,
             ..RetryState::default()
@@ -147,7 +186,7 @@ impl StrataClient {
                         &target,
                         "attempt timed out".to_owned(),
                         None,
-                        is_write,
+                        target.is_write,
                         &mut state,
                         rem,
                     )
@@ -156,7 +195,7 @@ impl StrataClient {
             }
         }
         Err(ClientError::Timeout {
-            outcome_unknown: is_write && state.ambiguous_write,
+            outcome_unknown: target.is_write && state.ambiguous_write,
             last_error: state.last_error,
         })
     }
@@ -253,6 +292,14 @@ impl StrataClient {
         self.pool.primary_endpoint().to_owned()
     }
 
+    async fn select_target_endpoint(&self, target: &RetryTarget<'_>) -> String {
+        if let Some(pid) = target.partition_hint {
+            return self.resolve_partition_endpoint(target.ks, pid).await;
+        }
+        self.select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
+            .await
+    }
+
     async fn handle_attempt_status(
         &self,
         target: &RetryTarget<'_>,
@@ -296,9 +343,7 @@ impl StrataClient {
                 status.message().clone_into(&mut state.last_error);
                 self.apply_moved_routing(target.ks, routing_version, partitions)
                     .await;
-                state.target_endpoint = self
-                    .select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
-                    .await;
+                state.target_endpoint = self.select_target_endpoint(target).await;
                 self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
                     .await;
                 None
@@ -346,8 +391,7 @@ impl StrataClient {
         if let Some(hint) = replica_hints.into_iter().find(|s| !s.is_empty()) {
             return hint;
         }
-        self.select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
-            .await
+        self.select_target_endpoint(target).await
     }
 
     async fn handle_transport_failure(
@@ -368,10 +412,9 @@ impl StrataClient {
             .record_node_failure(&state.target_endpoint);
         if should_refresh {
             let _ = self.refresh_routing(target.ks, None).await;
-            let refreshed = self
-                .select_initial_endpoint(target.ks, target.key_hint, target.read_mode)
-                .await;
-            if refreshed != state.target_endpoint && target.key_hint.is_some() {
+            let refreshed = self.select_target_endpoint(target).await;
+            let has_route_hint = target.key_hint.is_some() || target.partition_hint.is_some();
+            if refreshed != state.target_endpoint && has_route_hint {
                 state.target_endpoint = refreshed;
             } else if let Some(alt) = self.pool.alternate_seed(&state.target_endpoint) {
                 state.target_endpoint = alt;

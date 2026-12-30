@@ -37,7 +37,7 @@ pub(super) fn resolve_oblog_schema_limits(ctx: &ServerContext) -> OblogSchemaLim
     }
 }
 
-pub(super) fn map_oblog_error(err: &OblogError) -> Status {
+pub(in crate::grpc) fn map_oblog_error(err: &OblogError) -> Status {
     match err {
         OblogError::Fenced | OblogError::HeadConflict(_) | OblogError::NotActivated(_) => {
             Status::unavailable(err.to_string())

@@ -43,7 +43,16 @@ pub(crate) async fn run_oblog_subscribe_loop(
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) {
     let mut last_catalog_check_ns = ctx.env.clock().now().0;
-    if !check_oblog_stream_active(ctx, stateless, &cfg, &mut last_catalog_check_ns, tx).await {
+    if !check_oblog_stream_active(
+        ctx,
+        stateless,
+        &cfg,
+        &mut last_catalog_check_ns,
+        shutdown_rx,
+        tx,
+    )
+    .await
+    {
         return;
     }
     let Some((initial_frames, mut live_rx, mut last_pos)) =
@@ -58,7 +67,16 @@ pub(crate) async fn run_oblog_subscribe_loop(
         if *shutdown_rx.borrow() || tx.is_closed() {
             return;
         }
-        if !check_oblog_stream_active(ctx, stateless, &cfg, &mut last_catalog_check_ns, tx).await {
+        if !check_oblog_stream_active(
+            ctx,
+            stateless,
+            &cfg,
+            &mut last_catalog_check_ns,
+            shutdown_rx,
+            tx,
+        )
+        .await
+        {
             return;
         }
         tokio::select! {
@@ -90,10 +108,16 @@ async fn check_oblog_stream_active(
     stateless: &StatelessRuntime,
     cfg: &OblogSubscribeConfig<'_>,
     last_catalog_check_ns: &mut u64,
+    shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) -> bool {
     if is_token_expired(ctx, cfg.token_expires_at_s) {
-        let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+        let _ = send_item_or_shutdown(
+            tx,
+            Err(unauthenticated_status("bearer token expired")),
+            shutdown_rx,
+        )
+        .await;
         return false;
     }
     if let Some(purge_after_ms) = ctx
@@ -101,22 +125,28 @@ async fn check_oblog_stream_active(
         .cached_drop_state(cfg.namespace, cfg.keyspace)
         .await
     {
-        let _ = tx.try_send(Err(map_catalog_error(&CatalogError::KeyspaceDropped {
+        let err = map_catalog_error(&CatalogError::KeyspaceDropped {
             namespace: cfg.namespace.to_owned(),
             keyspace: cfg.keyspace.to_owned(),
             purge_after_ms,
-        })));
+        });
+        let _ = send_item_or_shutdown(tx, Err(err), shutdown_rx).await;
         return false;
     }
     if stateless.owner.lock().await.is_stepped_down() {
-        let _ = tx.try_send(Err(Status::unavailable("oblog owner stepped down")));
+        let _ = send_item_or_shutdown(
+            tx,
+            Err(Status::unavailable("oblog owner stepped down")),
+            shutdown_rx,
+        )
+        .await;
         return false;
     }
     let now_ns = ctx.env.clock().now().0;
     if now_ns.saturating_sub(*last_catalog_check_ns) >= OBLOG_CATALOG_CHECK_INTERVAL_NS {
         *last_catalog_check_ns = now_ns;
         if let Err(status) = ensure_active_keyspace_for(ctx, cfg.namespace, cfg.keyspace).await {
-            let _ = tx.try_send(Err(status));
+            let _ = send_item_or_shutdown(tx, Err(status), shutdown_rx).await;
             return false;
         }
     }
@@ -216,10 +246,19 @@ async fn handle_oblog_broadcast(
             let catchup = {
                 let guard = stateless.owner.lock().await;
                 if guard.is_stepped_down() {
-                    let _ = tx.try_send(Err(Status::unavailable("oblog owner stepped down")));
-                    return false;
+                    None
+                } else {
+                    Some(guard.committed_frames_from(LogPosition(last_pos.0.saturating_add(1))))
                 }
-                guard.committed_frames_from(LogPosition(last_pos.0.saturating_add(1)))
+            };
+            let Some(catchup) = catchup else {
+                let _ = send_item_or_shutdown(
+                    tx,
+                    Err(Status::unavailable("oblog owner stepped down")),
+                    shutdown_rx,
+                )
+                .await;
+                return false;
             };
             emit_oblog_frame_slice(ctx, cfg, &catchup, last_pos, shutdown_rx, tx).await
         }
@@ -258,7 +297,12 @@ async fn emit_oblog_frame(
     let mut emitted_any = false;
     for m in record.mutations {
         if is_token_expired(ctx, cfg.token_expires_at_s) {
-            let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+            let _ = send_item_or_shutdown(
+                tx,
+                Err(unauthenticated_status("bearer token expired")),
+                shutdown_rx,
+            )
+            .await;
             return false;
         }
         let Some(item) = mutation_to_feed_item(
@@ -301,7 +345,7 @@ fn mutation_to_feed_item(
             key,
             new_json,
             previous,
-            ..
+            expiry,
         } => {
             let old_json = match feed_images {
                 FeedImagePolicy::NewAndOld => previous.map(|p| p.json),
@@ -316,6 +360,7 @@ fn mutation_to_feed_item(
                     new_json,
                     old_json,
                     version: ver,
+                    expiry,
                 },
             }))
         }
@@ -323,7 +368,7 @@ fn mutation_to_feed_item(
             key,
             new_json,
             previous,
-            ..
+            expiry,
         } => {
             let old_json = match feed_images {
                 FeedImagePolicy::NewAndOld => Some(previous.json),
@@ -338,6 +383,7 @@ fn mutation_to_feed_item(
                     new_json,
                     old_json,
                     version: ver,
+                    expiry,
                 },
             }))
         }

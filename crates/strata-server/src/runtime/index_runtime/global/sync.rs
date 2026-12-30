@@ -260,6 +260,7 @@ async fn apply_routed_feed_change(
             old_json,
             new_json,
             version,
+            ..
         } => (old_json.as_deref(), Some(new_json.as_ref()), *version),
         FeedChangeKind::Delete {
             old_json, version, ..

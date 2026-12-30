@@ -130,11 +130,32 @@ impl StrataData for MockClientServices {
         };
         Ok(Response::new(Box::pin(tokio_stream::iter(vec![Ok(batch)]))))
     }
+
+    async fn history(
+        &self,
+        _: Request<v1::HistoryRequest>,
+    ) -> Result<Response<v1::HistoryResponse>, Status> {
+        Ok(Response::new(v1::HistoryResponse::default()))
+    }
+    async fn aggregate(
+        &self,
+        _: Request<v1::AggregateRequest>,
+    ) -> Result<Response<v1::AggregateResponse>, Status> {
+        Ok(Response::new(v1::AggregateResponse::default()))
+    }
 }
 
 #[tonic::async_trait]
 impl StrataFeed for MockClientServices {
     type SubscribeStream = Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send>>;
+    type WatchStream = Pin<Box<dyn Stream<Item = Result<v1::WatchItem, Status>> + Send>>;
+
+    async fn watch(
+        &self,
+        _: Request<v1::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Ok(Response::new(Box::pin(tokio_stream::iter(Vec::new()))))
+    }
 
     async fn subscribe(
         &self,

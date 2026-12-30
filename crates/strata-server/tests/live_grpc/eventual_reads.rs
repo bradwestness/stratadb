@@ -28,6 +28,7 @@ async fn owner_eventual_miss_includes_the_locally_applied_position() {
             keyspace: Some(ks_ref("default", "default")),
             key: Some(str_key(&["missing"])),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .unwrap()
@@ -316,6 +317,7 @@ async fn stall_owner_read(
                 keyspace: Some(ks_ref("default", "orders")),
                 key: Some(key),
                 consistency: v1::ReadConsistency::Linearizable as i32,
+                as_of_micros: None,
             })
             .await;
     });
@@ -351,5 +353,6 @@ fn eventual_request(key: &v1::TupleKey) -> v1::GetRequest {
         keyspace: Some(ks_ref("default", "orders")),
         key: Some(key.clone()),
         consistency: v1::ReadConsistency::Eventual as i32,
+        as_of_micros: None,
     }
 }

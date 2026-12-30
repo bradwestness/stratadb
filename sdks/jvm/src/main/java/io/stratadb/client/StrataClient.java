@@ -294,6 +294,10 @@ public final class StrataClient implements AutoCloseable {
         return postRpc("/strata.v1.StrataData/Snapshot", withDefaults(args, false), false);
     }
 
+    public StrataQueryClient query() {
+        return new StrataQueryClient(this);
+    }
+
     public CallResult ensureConsumer(
             String consumerGroup, String principal, String namespace, String keyspace) {
         String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;

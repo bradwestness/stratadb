@@ -46,6 +46,12 @@ pub fn map_feed_error(err: &FeedError) -> Status {
         FeedError::Codec(_) | FeedError::Archive(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }
+        FeedError::ScanLimitExceeded { max_entries } => super::limit_exceeded_status(
+            "max_history_scan_entries",
+            *max_entries,
+            max_entries.saturating_add(1),
+            err.to_string(),
+        ),
     }
 }
 

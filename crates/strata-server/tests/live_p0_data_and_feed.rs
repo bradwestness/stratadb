@@ -232,6 +232,7 @@ async fn live_schema_default_ttl_max_group_bytes_and_soft_drop_enforced() {
             keyspace: Some(default_ks()),
             key: Some(str_key(&["g1", "k1"])),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .expect_err("eventual Get must be blocked on dropped keyspace");

@@ -26,7 +26,7 @@ use strata_substrate::{Epoch, LogPosition, StoreError};
 use thiserror::Error;
 
 use crate::coord::CoordError;
-use crate::doc::{DeleteReason, DocumentVersion};
+use crate::doc::{DeleteReason, DocumentExpiry, DocumentVersion};
 
 pub use balancer::{
     MonotonicLivenessTracker, OnPositionExpired, RebalanceAction, apply_position_expired_policy,
@@ -89,6 +89,7 @@ pub enum FeedChangeKind {
         old_json: Option<Bytes>,
         new_json: Bytes,
         version: DocumentVersion,
+        expiry: DocumentExpiry,
     },
     Delete {
         old_json: Bytes,
@@ -154,4 +155,6 @@ pub enum FeedError {
     Store(#[from] StoreError),
     #[error("archive read error: {0}")]
     Archive(String),
+    #[error("history scan exceeded maximum of {max_entries} log entries")]
+    ScanLimitExceeded { max_entries: u64 },
 }

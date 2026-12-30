@@ -442,6 +442,7 @@ async fn live_two_node_mtls_grpc_peer_replication_and_https_gateway() {
                 keyspace: Some(default_ks()),
                 key: Some(str_key(&["mtls", "k1"])),
                 consistency: v1::ReadConsistency::Eventual as i32,
+                as_of_micros: None,
             })
             .await
             && resp.into_inner().document.is_some()

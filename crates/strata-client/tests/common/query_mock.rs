@@ -357,11 +357,30 @@ impl StrataData for NodeBehavior {
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn history(
+        &self,
+        _: Request<v1::HistoryRequest>,
+    ) -> Result<Response<v1::HistoryResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn aggregate(
+        &self,
+        _: Request<v1::AggregateRequest>,
+    ) -> Result<Response<v1::AggregateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 #[tonic::async_trait]
 impl StrataFeed for NodeBehavior {
     type SubscribeStream = BoxStream<v1::SubscribeItem>;
+    type WatchStream = BoxStream<v1::WatchItem>;
+    async fn watch(
+        &self,
+        _: Request<v1::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn subscribe(
         &self,
         _: Request<v1::SubscribeRequest>,
