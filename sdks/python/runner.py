@@ -124,6 +124,98 @@ def main() -> None:
                     namespace=ks.get("namespace"), keyspace=ks.get("keyspace")
                 )
                 out = ok_resp(res.value, res.attempts)
+            elif op == "create_keyspace":
+                res = require_client().create_keyspace(
+                    args.get("spec") or {},
+                    if_not_exists=bool(args.get("if_not_exists", True)),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "list_keyspaces":
+                res = require_client().list_keyspaces(namespace=args.get("namespace"))
+                out = ok_resp(res.value, res.attempts)
+            elif op == "drop_keyspace":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().drop_keyspace(
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                    grace_period_seconds=args.get("grace_period_seconds"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "undrop_keyspace":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().undrop_keyspace(
+                    namespace=ks.get("namespace"), keyspace=ks.get("keyspace")
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "list_consumers":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().list_consumers(
+                    namespace=ks.get("namespace"), keyspace=ks.get("keyspace")
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "drop_consumer":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().drop_consumer(
+                    str(args.get("consumer_group", "")),
+                    force=bool(args.get("force", False)),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "get_index_advice":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().get_index_advice(
+                    namespace=ks.get("namespace"), keyspace=ks.get("keyspace")
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "get_as_of":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().query.get_as_of(
+                    args.get("key") or [],
+                    int(args.get("as_of_micros", 0)),
+                    consistency=args.get("consistency"),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "history":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().query.history(
+                    args.get("key") or [],
+                    as_of_micros=args.get("as_of_micros"),
+                    since_micros=args.get("since_micros"),
+                    limit=int(args.get("limit", 100)),
+                    reverse=bool(args.get("reverse", False)),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "aggregate":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().query.aggregate(
+                    args.get("pattern") or [],
+                    args.get("metrics") or [],
+                    group_by=args.get("group_by"),
+                    filter_cel=args.get("filter_cel"),
+                    consistency=args.get("consistency"),
+                    include_metrics=bool(args.get("include_metrics", False)),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
+            elif op == "watch":
+                ks = args.get("keyspace") if isinstance(args.get("keyspace"), dict) else {}
+                res = require_client().query.watch_batch(
+                    args.get("pattern") or [],
+                    filter_cel=args.get("filter_cel"),
+                    include_initial=bool(args.get("include_initial", False)),
+                    partition_id=args.get("partition_id"),
+                    max_items=int(args.get("max_items", 100)),
+                    wait_ms=int(args.get("wait_ms", 200)),
+                    namespace=ks.get("namespace"),
+                    keyspace=ks.get("keyspace"),
+                )
+                out = ok_resp(res.value, res.attempts)
             elif op == "put":
                 res = require_client().put(args)
                 out = ok_resp(res.value, res.attempts)

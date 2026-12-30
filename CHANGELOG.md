@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Expanded 6-Language Live SDK Conformance & Resilience Coverage (`crates/strata-conformance`, `sdks/`, `.github/workflows/sdks.yml`)**:
+  - Extended all 6 SDK conformance runners (Rust, TypeScript/Deno, Python, Go, C#/.NET, Java/Kotlin) with live `CreateKeyspace`, `ListKeyspaces`, `DropKeyspace`, `UndropKeyspace`, `ListConsumers`, `DropConsumer`, `GetIndexAdvice`, `Get(as_of_micros)`, `History`, `Aggregate`, and `Watch` RPCs.
+  - Added `crates/strata-conformance/tests/query_admin_stream_matrix.rs` verifying live schema/admin lifecycles, time-travel `History`/`Get(as_of)` reads, `Aggregate` pushdown, `Watch` transitions, and `FaultProxy`-injected TCP drop + `503` change-feed disconnect/reconnect cursor resume across all 6 languages.
+  - Enabled 6-language `auth_conformance_matrix` (OIDC/JWT + RBAC) and `query_admin_stream_matrix` plus Deno/Go coverage reporting in `.github/workflows/sdks.yml`.
+
 ## [0.4.0] - 2026-12-29
 
 ### Changed

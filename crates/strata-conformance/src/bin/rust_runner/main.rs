@@ -102,9 +102,11 @@ async fn handle_request(state: &mut RunnerState, req: RunnerRequest) -> RunnerRe
         "decode_key" => handle_decode_key(&req.args),
         "field_name" => handle_field_name(&req.args),
         "parse_pattern" => handle_parse_pattern(&req.args),
-        "health" | "get_routing" | "describe_keyspace" | "put" | "get" | "get_many" | "patch"
-        | "delete" | "batch" | "scan" | "explain" | "snapshot" | "ensure_consumer"
-        | "subscribe" | "checkpoint" | "get_checkpoints" => {
+        "health" | "get_routing" | "describe_keyspace" | "create_keyspace" | "list_keyspaces"
+        | "drop_keyspace" | "undrop_keyspace" | "list_consumers" | "drop_consumer"
+        | "get_index_advice" | "put" | "get" | "get_as_of" | "get_many" | "patch" | "delete"
+        | "batch" | "scan" | "explain" | "snapshot" | "history" | "aggregate" | "watch"
+        | "ensure_consumer" | "subscribe" | "checkpoint" | "get_checkpoints" => {
             handle_data_op(state, &req.op, &req.args).await
         }
         "close" => RunnerResponse::success(json!({"closed": true}), 1),
