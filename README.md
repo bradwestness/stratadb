@@ -100,6 +100,7 @@ cargo test --workspace
 - [docs/substrates.md](docs/substrates.md) — Pluggable PaaS object-store guide (AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, local FS) and `OS1`–`OS12` contract
 - [docs/simulation.md](docs/simulation.md) — Deterministic simulation architecture, fault model, and named invariants
 - [docs/querying.md](docs/querying.md) — Hierarchical key queries, skip-scan, CEL filters, patch, change feed, TTL, and schema as code
+- [docs/testing-and-benchmarking.md](docs/testing-and-benchmarking.md) — Load/soak benchmarking (`strata-bench`), 3-node RF=3 + S3 chaos harness, and emulator certification
 - [AGENTS.md](AGENTS.md) — Engineering invariants and verification commands
 
 ## License
