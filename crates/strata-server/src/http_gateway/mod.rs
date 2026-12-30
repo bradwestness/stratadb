@@ -229,7 +229,7 @@ impl HttpResponse {
         }
     }
 
-    pub(super) fn html(body: &'static str) -> Self {
+    pub(super) fn html(body: &str) -> Self {
         Self {
             status: 200,
             reason: "OK",
@@ -390,7 +390,10 @@ async fn route_request(
 ) -> HttpResponse {
     let path_only = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path_only) {
-        ("GET", "/" | "/index.html") => HttpResponse::html(inspector::INSPECTOR_HTML),
+        ("GET", "/" | "/index.html") => inspector::handle_console(ctx),
+        ("GET", "/assets/icon.png" | "/favicon.ico") => inspector::handle_icon(ctx),
+        ("GET", "/v1/console/catalog") => inspector::handle_catalog(ctx, auth).await,
+        ("GET", "/v1/console/cluster") => inspector::handle_cluster(ctx, auth),
         ("GET", "/healthz") => rpc::handle_healthz(ctx),
         ("HEAD", "/healthz") => head_only(rpc::handle_healthz(ctx)),
         ("GET", "/readyz") => metrics::handle_readyz(ctx),

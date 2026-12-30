@@ -137,6 +137,7 @@ impl RunningNode {
             env,
             replica,
             protected_streams,
+            cfg.substrate.log.as_ref(),
         );
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
@@ -439,6 +440,7 @@ fn build_server_context(
     env: ServerEnv,
     replica: Option<Arc<strata_node::repl::ReplicaState>>,
     protected_streams: Option<&crate::protected_takeover::ProtectedStreams>,
+    log_cfg: Option<&crate::config::LogDeviceConfig>,
 ) -> ServerContext {
     let mut ctx = ServerContext::new(
         node_cfg.node_id.clone(),
@@ -450,8 +452,15 @@ fn build_server_context(
         Arc::new(env),
         replica,
     );
+    if let Some(log) = log_cfg
+        && log.adapter != crate::config::LogAdapterKind::Memory
+        && !log.path.as_os_str().is_empty()
+    {
+        ctx.metrics.host_stats.set_disk_path(log.path.clone());
+    }
     ctx.require_degraded_archive = network.require_degraded_archive;
     ctx.enable_auto_membership = network.enable_auto_membership;
+    ctx.web_ui = network.web_ui;
     ctx.configured_group_depth = network.group_depth;
     ctx.shared_only_a5 = network.shared_only_a5;
     ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;

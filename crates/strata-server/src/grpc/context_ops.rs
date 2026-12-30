@@ -133,6 +133,13 @@ impl ServerContext {
         Ok(total_dropped)
     }
 
+    /// Physically purges any soft-dropped keyspaces past `purge_after_ms` and unmounts them.
+    pub async fn run_keyspace_purge_once(
+        &self,
+    ) -> Result<strata_node::catalog::PurgeReport, strata_node::catalog::CatalogError> {
+        self.partitions.purge_expired_keyspaces(self).await
+    }
+
     /// Captures non-blocking runtime gauges for the bootstrap partition and every dynamically
     /// mounted catalog/split partition without ever blocking on a data-plane store mutex.
     #[must_use]

@@ -89,9 +89,10 @@ pub struct ServerContext {
     pub(crate) liveness_renewer: RwLock<Option<Arc<Mutex<LivenessRenewer>>>>,
     pub(crate) test_hooks: StdMutex<Option<test_control::TestHooksState>>,
     pub(crate) dr_mirror: Mutex<crate::runtime::dr_runtime::DrMirrorState>,
-    pub(crate) peer_discovery: Mutex<crate::runtime::discovery_runtime::PeerDiscoveryState>,
+    pub(crate) peer_discovery: crate::runtime::discovery_runtime::PeerDiscoveryState,
     pub(crate) owner_lifecycle: Mutex<()>,
     pub(crate) enable_auto_membership: bool,
+    pub web_ui: crate::config::WebUiMode,
     pub(crate) configured_group_depth: Option<usize>,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     pub(crate) auth_enabled: AtomicBool,
@@ -155,11 +156,10 @@ impl ServerContext {
             liveness_renewer: RwLock::new(None),
             test_hooks: StdMutex::new(None),
             dr_mirror: Mutex::new(crate::runtime::dr_runtime::DrMirrorState::default()),
-            peer_discovery: Mutex::new(
-                crate::runtime::discovery_runtime::PeerDiscoveryState::default(),
-            ),
+            peer_discovery: crate::runtime::discovery_runtime::PeerDiscoveryState::default(),
             owner_lifecycle: Mutex::new(()),
             enable_auto_membership: false,
+            web_ui: crate::config::WebUiMode::Observability,
             configured_group_depth: None,
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             auth_enabled: AtomicBool::new(false),
@@ -474,13 +474,6 @@ impl ServerContext {
     #[must_use]
     pub fn backpressure_gauges(&self) -> (u64, u64) {
         self.backpressure.snapshot_gauges()
-    }
-
-    /// Physically purges any soft-dropped keyspaces past `purge_after_ms` and unmounts them.
-    pub async fn run_keyspace_purge_once(
-        &self,
-    ) -> Result<strata_node::catalog::PurgeReport, strata_node::catalog::CatalogError> {
-        self.partitions.purge_expired_keyspaces(self).await
     }
 
     /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).

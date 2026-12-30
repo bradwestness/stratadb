@@ -148,11 +148,32 @@ Keyspaces can migrate live between stateless and replicated profiles without dat
 - **Health & readiness (`/healthz`, `/readyz`, `StrataAdmin.Health`):** Report node state, `node_id`, `zone`, readiness, and draining status strictly from local memory — never blocking on external network calls.
 - **Structured logging (`stderr`):** Controlled via `RUST_LOG` and `--log-format text|json` (or `STRATA_LOG_FORMAT=json` for newline-delimited JSON logs in production log pipelines).
 - **Prometheus scrape endpoint (`GET /metrics`):** Lock-free Prometheus `0.0.4` exposition covering the bootstrap partition and every dynamically mounted catalog/split partition:
-  - **Node & capacity gauges:** `strata_node_ready`, `strata_node_draining`, `strata_auth_enabled`, `strata_in_flight_rpcs`, `strata_upload_lag_ms`, `strata_archive_upload_lag_seconds`, `strata_retained_journal_bytes`, `strata_dr_mirror_pending_items`.
+  - **Node, host & capacity gauges:** `strata_node_ready`, `strata_node_draining`, `strata_auth_enabled`, `strata_in_flight_rpcs`, `strata_cluster_live_nodes`, `strata_upload_lag_ms`, `strata_archive_upload_lag_seconds`, `strata_retained_journal_bytes`, `strata_dr_mirror_pending_items`, plus 2-second TTL-cached host/process gauges (`strata_process_uptime_seconds`, `strata_host_cpu_cores`, `strata_host_cpu_percent`, `strata_process_cpu_percent`, `strata_process_resident_memory_bytes`, `strata_host_memory_total_bytes`, `strata_host_memory_used_bytes`, `strata_host_disk_total_bytes`, `strata_host_disk_available_bytes` — refreshed lazily only on scrape with zero background polling threads and cgroup v2 memory awareness).
   - **Per-partition gauges:** `strata_memtable_bytes`, `strata_partition_degraded`, `strata_partition_epoch`, `strata_partition_replicas`, `strata_fold_lag_entries`.
   - **Latency histograms:** `strata_write_duration_seconds`, `strata_read_duration_seconds`, `strata_object_store_duration_seconds`.
   - **Reliability & security counters:** `strata_rpc_requests_total{method,status}`, `strata_auth_denied_total{reason}`, `strata_failover_takeovers_total{kind}`, `strata_membership_transitions_total{action}`, `strata_backpressure_events_total{decision}`, `strata_routing_moved_total`, `strata_no_quorum_total`, `strata_object_store_ops_total{op,status}`.
   - Ready-to-use alert rules and a Grafana dashboard aligned to these exact series live under `deploy/observability/prometheus-alerts.yml` and `deploy/observability/grafana-dashboard.json`.
 - **OpenTelemetry OTLP/HTTP export (traces, logs & metrics):** Enabled automatically when `OTEL_EXPORTER_OTLP_ENDPOINT` (or per-signal `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set; individual signals can be opted out with `OTEL_{TRACES,LOGS,METRICS}_EXPORTER=none`. Exports `strata_*` tracing spans (`POST /v1/traces`), trace-correlated structured log records (`POST /v1/logs`, automatically stamped with the active `traceId`/`spanId` and OTel severity), and periodic/shutdown metrics snapshots (`POST /v1/metrics`) in standard OTLP/HTTP JSON format with `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, and `OTEL_METRIC_EXPORT_INTERVAL` support (compatible with OpenTelemetry Collector, Datadog, Splunk, Grafana Alloy/Tempo/Loki/Mimir, Jaeger, Honeycomb, and the .NET Aspire Dashboard).
+
+### Built-in Observability Console & Document Explorer (`GET /`)
+
+When `network.http_listen_addr` (or `--http-addr`) is enabled, `strata-node` serves a zero-dependency Web Console at `GET /` with four access modes controlled by `[network.web_ui]`, `--web-ui`, or `STRATA_WEB_UI`:
+
+| Mode | Default for | Capabilities |
+|---|---|---|
+| `observability` | Production `strata-node start` | Read-only live telemetry portal (KPI cards, 2 s cached CPU/RAM/disk/uptime host & process meters, write/read latency histograms, RPC throughput, reliability counters, hosted partition health, `GetIndexAdvice`, and live **Cluster Nodes** sibling topology from zero-seed discovery) with configurable auto-refresh (`2s` / `5s` / `15s` / `Paused`, pausing automatically when the browser tab is hidden). Zero document browsing or write UI/scripts are served. |
+| `read-only` | Opt-in (`--web-ui read-only`) | Observability portal plus a read-only **Document Explorer** with a hierarchical `Namespace -> Keyspace -> Prefix` navigation tree, schema `key_levels` breadcrumbs, schema-aware CEL filter builder & quick-filter chips, `QueryMetrics`, and syntax-highlighted JSON inspection with one-click copy. No write controls are rendered. |
+| `full` | Local `strata-node dev` | Observability portal plus the read/write Document Explorer (`Scan` and `Put`). |
+| `disabled` | Opt-in (`--web-ui disabled`) | `GET /`, `GET /v1/console/catalog`, and `GET /v1/console/cluster` return `404 Not Found`. `/healthz`, `/readyz`, and `/metrics` remain active. |
+
+When OIDC/RBAC is enabled on the node, `GET /v1/console/catalog` filters returned namespaces and keyspaces by the caller's read permissions, `GET /v1/console/cluster` redacts sibling node `advertise_addr` values for unauthenticated callers, and the console header exposes an in-memory Bearer token drawer for authenticated inspection. Deep links support `?tab=explorer&ns=<namespace>&ks=<keyspace>&prefix=<a,b>` and `?theme=dark|light`.
+
+**Observability Portal:**
+
+![StrataDB Built-in Observability Portal](https://raw.githubusercontent.com/bradwestness/stratadb/main/assets/console-observability.png)
+
+**Read-Only Document Explorer (Namespace / Keyspace / Hierarchical Prefix Tree):**
+
+![StrataDB Read-Only Document Explorer](https://raw.githubusercontent.com/bradwestness/stratadb/main/assets/console-explorer.png)
 
 For low-level wire and protocol rules behind these procedures, see the repository specifications: [protocol.md](https://github.com/bradwestness/stratadb/blob/main/specs/protocol.md) and [formats.md](https://github.com/bradwestness/stratadb/blob/main/specs/formats.md).
