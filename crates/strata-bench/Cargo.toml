@@ -1,0 +1,37 @@
+[package]
+name = "strata-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Pure-Rust load generator, benchmark suite, soak runner, and chaos linearizability verifier for StrataDB"
+
+[[bin]]
+name = "strata-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-keys.workspace = true
+strata-node.workspace = true
+strata-proto.workspace = true
+strata-server.workspace = true
+stratadb-client.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

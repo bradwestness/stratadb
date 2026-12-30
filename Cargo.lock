@@ -2010,6 +2010,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "strata-bench"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "futures",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stratadb-client",
+ "stratadb-keys",
+ "stratadb-node",
+ "stratadb-proto",
+ "stratadb-server",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "strata-code-quality"
 version = "0.3.0"
 dependencies = [
