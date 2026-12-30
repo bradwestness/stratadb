@@ -39,8 +39,8 @@ does not equal `"."`.
 
 ### `main(args: string) -> int`
 
-Renders `index.html`, `api/index.html`, `sitemap.xml`, writes `wasm/terrane.boot.mjs`, and
-copies `tokens.css`, `styles.css`, `components.css`, `robots.txt`, and `og-image.png` into
-`--out <dir>` (default `dist`), returning `0` on success or `1` on error.
+Renders `index.html`, `videos/index.html`, `api/index.html`, `sitemap.xml`, writes
+`wasm/terrane.boot.mjs`, and copies `tokens.css`, `styles.css`, `components.css`, `robots.txt`,
+and `og-image.png` into `--out <dir>` (default `dist`), returning `0` on success or `1` on error.
 
 - Returns `result == 0 or result == 1`

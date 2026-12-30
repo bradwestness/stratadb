@@ -6,6 +6,7 @@
   (use std/text/str as tstr)
   (use ext/browser/bridge as br)
   (use stratadb_site/views/index as v_index)
+  (use stratadb_site/views/videos as v_videos)
   (use stratadb_site/views/api_redirect as v_api)
   (use stratadb_site/views/sitemap as v_sitemap)
 
@@ -91,6 +92,8 @@
       (let out_dir (select (gt (len out_arg) 0) out_arg "dist"))
       (let_mut ok true)
       (if (not (call write_out out_dir "index.html" (call v_index::render JSON_LD_TAG)))
+        (then (set ok false)))
+      (if (not (call write_out out_dir "videos/index.html" (call v_videos::render)))
         (then (set ok false)))
       (if (not (call write_out out_dir "api/index.html" (call v_api::render)))
         (then (set ok false)))
