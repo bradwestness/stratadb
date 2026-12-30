@@ -386,6 +386,7 @@ fn spawn_background_tasks(
             Arc::clone(&ctx.env),
             shared_renewer,
             ctx.subscribe_shutdown(),
+            Arc::clone(&ctx.metrics),
         ),
         spawn_keyspace_purger_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_index_and_advice_task(Arc::clone(ctx), ctx.subscribe_shutdown()),

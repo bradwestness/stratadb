@@ -145,11 +145,14 @@ Keyspaces can migrate live between stateless and replicated profiles without dat
 
 ## 8. Observability & Health Endpoints
 
-- **Health & readiness (`/healthz`, `/readyz`, `StrataAdmin.Health`):** Report node state, `node_epoch`, and hosted partition states strictly from local memory — never blocking on external network calls.
-- **Metrics & tracing:** OpenTelemetry (OTLP traces & metrics) plus Prometheus scrape endpoint (`/metrics`), paired with structured `tracing` JSON/text logs on `stderr`.
-- **Key alert signals:**
-  - **Per partition:** state (`Healthy`, `Degraded`, `Regrowing`, `Splitting`, `SwitchingProfile`, `Unavailable`), `rf` vs `target_rf`, time spent degraded (alert if > a few minutes outside an upgrade), commit latency, upload lag (live RPO exposure), fold lag, replica lag, group size vs cap.
-  - **Per node:** liveness renewal errors/latency, disk headroom, memtable utilization, clock offset from peers (`> 500 ms` HLC bound alert), object-store error rate/latency.
-  - **Per keyspace / consumer:** sampled query waste ratio, blocked profile changes (`> 10 min`), consumer lag vs retention window, `drop_pending` groups, dead-letter queue growth, `UNAUTHENTICATED` / `PERMISSION_DENIED` spikes.
+- **Health & readiness (`/healthz`, `/readyz`, `StrataAdmin.Health`):** Report node state, `node_id`, `zone`, readiness, and draining status strictly from local memory — never blocking on external network calls.
+- **Structured logging (`stderr`):** Controlled via `RUST_LOG` and `--log-format text|json` (or `STRATA_LOG_FORMAT=json` for newline-delimited JSON logs in production log pipelines).
+- **Prometheus scrape endpoint (`GET /metrics`):** Lock-free Prometheus `0.0.4` exposition covering the bootstrap partition and every dynamically mounted catalog/split partition:
+  - **Node & capacity gauges:** `strata_node_ready`, `strata_node_draining`, `strata_auth_enabled`, `strata_in_flight_rpcs`, `strata_upload_lag_ms`, `strata_archive_upload_lag_seconds`, `strata_retained_journal_bytes`, `strata_dr_mirror_pending_items`.
+  - **Per-partition gauges:** `strata_memtable_bytes`, `strata_partition_degraded`, `strata_partition_epoch`, `strata_partition_replicas`, `strata_fold_lag_entries`.
+  - **Latency histograms:** `strata_write_duration_seconds`, `strata_read_duration_seconds`, `strata_object_store_duration_seconds`.
+  - **Reliability & security counters:** `strata_rpc_requests_total{method,status}`, `strata_auth_denied_total{reason}`, `strata_failover_takeovers_total{kind}`, `strata_membership_transitions_total{action}`, `strata_backpressure_events_total{decision}`, `strata_routing_moved_total`, `strata_no_quorum_total`, `strata_object_store_ops_total{op,status}`.
+  - Ready-to-use alert rules and a Grafana dashboard aligned to these exact series live under `deploy/observability/prometheus-alerts.yml` and `deploy/observability/grafana-dashboard.json`.
+- **OpenTelemetry OTLP/HTTP export (traces & metrics):** Enabled automatically when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set. Exports `strata_*` tracing spans (`POST /v1/traces`) and periodic/shutdown metrics snapshots (`POST /v1/metrics`) in standard OTLP/HTTP JSON format with `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, and `OTEL_METRIC_EXPORT_INTERVAL` support (compatible with OpenTelemetry Collector, Grafana Alloy/Tempo/Mimir, Jaeger, and the .NET Aspire Dashboard).
 
 For low-level wire and protocol rules behind these procedures, see the repository specifications: [protocol.md](https://github.com/bradwestness/stratadb/blob/main/specs/protocol.md) and [formats.md](https://github.com/bradwestness/stratadb/blob/main/specs/formats.md).

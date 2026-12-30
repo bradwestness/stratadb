@@ -12,6 +12,7 @@ use tonic::{Request, Status};
 use crate::grpc::{
     ServerContext, map_security_error, permission_denied_status, unauthenticated_status,
 };
+use crate::observability::AuthDenyReason;
 
 use super::{
     CallerCredentials, GrpcPeerInfo, ServerAuth, VerifiedCaller, extract_authorization_header,
@@ -59,6 +60,7 @@ impl ServerContext {
         };
         if let Some(verifier) = peer_verifier {
             let Some(certs) = request.peer_certs() else {
+                self.metrics.record_auth_denied(AuthDenyReason::PeerMtls);
                 return Err(unauthenticated_status(
                     "PeerReplication requires a verified peer mTLS client certificate",
                 ));
@@ -66,7 +68,10 @@ impl ServerContext {
             let chain: Vec<Vec<u8>> = certs.iter().map(|c| c.as_ref().to_vec()).collect();
             verifier
                 .verify_chain(&chain, self.now_unix_secs())
-                .map_err(|e| map_security_error(&e))?;
+                .map_err(|e| {
+                    self.metrics.record_auth_denied(AuthDenyReason::PeerMtls);
+                    map_security_error(&e)
+                })?;
             return Ok(());
         }
         if auth_enabled {
@@ -112,14 +117,25 @@ impl ServerContext {
                 if let Some(ref r) = refresher {
                     let _ = r.refresh_on_unknown_kid(self).await;
                     let mut guard = self.auth.lock().await;
-                    return guard.authorize_cluster_admin(creds, self.now_unix_secs());
+                    let res = guard.authorize_cluster_admin(creds, self.now_unix_secs());
+                    if let Err(ref status) = res {
+                        record_auth_status_denial(self, status);
+                    }
+                    return res;
                 }
+                self.metrics.record_auth_denied(AuthDenyReason::UnknownKid);
                 Err(unauthenticated_status("unknown JWT kid"))
             }
             Err(SecurityError::PermissionDenied { .. }) => {
+                self.metrics
+                    .record_auth_denied(AuthDenyReason::PermissionDenied);
                 Err(permission_denied_status("*", AccessLevel::Admin))
             }
-            Err(err) => Err(map_security_error(&err)),
+            Err(err) => {
+                self.metrics
+                    .record_auth_denied(AuthDenyReason::Unauthenticated);
+                Err(map_security_error(&err))
+            }
         }
     }
 
@@ -161,17 +177,37 @@ impl ServerContext {
                 if let Some(ref r) = refresher {
                     let _ = r.refresh_on_unknown_kid(self).await;
                     let mut guard = self.auth.lock().await;
-                    return guard.authorize_credentials(
+                    let res = guard.authorize_credentials(
                         creds,
                         namespace,
                         keyspace,
                         required,
                         self.now_unix_secs(),
                     );
+                    if let Err(ref status) = res {
+                        record_auth_status_denial(self, status);
+                    }
+                    return res;
                 }
+                self.metrics.record_auth_denied(AuthDenyReason::UnknownKid);
                 Err(unauthenticated_status("unknown JWT kid"))
             }
-            Err(err) => Err(map_security_error(&err)),
+            Err(err) => {
+                let reason = match err {
+                    SecurityError::PermissionDenied { .. } => AuthDenyReason::PermissionDenied,
+                    _ => AuthDenyReason::Unauthenticated,
+                };
+                self.metrics.record_auth_denied(reason);
+                Err(map_security_error(&err))
+            }
         }
     }
+}
+
+fn record_auth_status_denial(ctx: &ServerContext, status: &Status) {
+    let reason = match status.code() {
+        tonic::Code::PermissionDenied => AuthDenyReason::PermissionDenied,
+        _ => AuthDenyReason::Unauthenticated,
+    };
+    ctx.metrics.record_auth_denied(reason);
 }

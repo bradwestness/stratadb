@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::time::MissedTickBehavior;
 
 use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::observability::FailoverKind;
 
 use super::TakeoverPolicy;
 
@@ -128,6 +129,7 @@ async fn recover_owner(
         recovery = next;
         if let Some(owner) = owner {
             if install_recovered_owner(ctx, owner, group_depth, active, &mut shutdown).await? {
+                ctx.metrics.record_failover(FailoverKind::ProtectedArchive);
                 return Ok(());
             }
             installation_pending = true;

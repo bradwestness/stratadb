@@ -13,6 +13,8 @@ use strata_node::repl::{ReconfigAction, ReconfigPolicy};
 use strata_substrate::{Clock, Env};
 use tokio::sync::Mutex;
 
+use crate::observability::PartitionMetricsSnapshot;
+use crate::observability::prometheus::sample_store_nonblocking;
 use crate::runtime::{discovery_runtime, dr_runtime, expiry_runtime, repl_runtime};
 
 use super::ServerContext;
@@ -129,5 +131,65 @@ impl ServerContext {
             total_dropped = total_dropped.saturating_add(dropped.len() as u64);
         }
         Ok(total_dropped)
+    }
+
+    /// Captures non-blocking runtime gauges for the bootstrap partition and every dynamically
+    /// mounted catalog/split partition without ever blocking on a data-plane store mutex.
+    #[must_use]
+    pub fn snapshot_partition_metrics_nonblocking(&self) -> Vec<PartitionMetricsSnapshot> {
+        let mut out = Vec::new();
+        let primary = self.sample_primary_partition_nonblocking();
+        out.push(primary);
+        for part in self.partitions.list_all_active_nonblocking() {
+            if part.partition_id == self.partition_id {
+                continue;
+            }
+            if let Some(snap) = sample_store_nonblocking(part.partition_id.clone(), &part.store) {
+                out.push(snap);
+            }
+        }
+        out
+    }
+
+    fn sample_primary_partition_nonblocking(&self) -> PartitionMetricsSnapshot {
+        if let Ok(slot) = self.store.try_read()
+            && let Some(store_arc) = slot.as_ref()
+            && let Some(snap) = sample_store_nonblocking(self.partition_id.clone(), store_arc)
+        {
+            self.record_memtable_bytes(snap.memtable_bytes);
+            self.metrics.update_primary_partition(
+                snap.degraded,
+                snap.epoch,
+                snap.replicas,
+                snap.fold_lag_entries,
+            );
+            return snap;
+        }
+        if let Ok(stateless) = self.stateless.try_read()
+            && let Some(rt) = stateless.as_ref()
+            && let Ok(owner) = rt.owner.try_lock()
+        {
+            let head = owner.head();
+            let replicas = u64::try_from(head.replicas.len()).unwrap_or(1);
+            self.metrics
+                .update_primary_partition(head.degraded, head.epoch.0, replicas, 0);
+            return PartitionMetricsSnapshot {
+                partition_id: self.partition_id.clone(),
+                degraded: head.degraded,
+                epoch: head.epoch.0,
+                replicas,
+                memtable_bytes: self.memtable_bytes_nonblocking(),
+                fold_lag_entries: 0,
+            };
+        }
+        let (degraded, epoch, replicas, fold_lag_entries) = self.metrics.primary_partition_cached();
+        PartitionMetricsSnapshot {
+            partition_id: self.partition_id.clone(),
+            degraded,
+            epoch,
+            replicas,
+            memtable_bytes: self.memtable_bytes_nonblocking(),
+            fold_lag_entries,
+        }
     }
 }

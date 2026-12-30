@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::grpc::{OblogIdempotencyCache, ServerContext, StatelessRuntime};
+use crate::observability::FailoverKind;
 
 /// Activates or takes over a stateless `object`/`memory-object` runtime on `ctx` during a live
 /// transition (`UnsafeRecover` or `R1` profile switch) using `ctx.env`'s boot incarnation.
@@ -95,6 +96,7 @@ pub(super) async fn start_stateless(
             )
             .await
             .context("take over existing stateless oblog partition")?;
+            ctx.metrics.record_failover(FailoverKind::Stateless);
             owner
         }
         Err(err) => return Err(err).context("load stateless partition head"),

@@ -146,6 +146,11 @@ impl DocumentState {
         self.overlay_bytes as u64
     }
 
+    pub(super) fn base_applied_position(&self) -> LogPosition {
+        self.base_prefix
+            .map_or(LogPosition(0), |prefix| prefix.applied_position)
+    }
+
     pub(super) fn note_unfolded_write(&mut self, now: MonoTime) {
         if self.oldest_unfolded_at.is_none() && (!self.live.is_empty() || !self.deleted.is_empty())
         {

@@ -4,23 +4,34 @@
 //! `STRATA_STORE_URL`, and full TOML configuration (`strata-node start --config`).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use strata_node::{NodeConfig, TierProfile};
 use strata_server::healthcheck::{default_readyz_url, probe_ready, wait_for_shutdown_signal};
+use strata_server::observability::{LogFormat, OtlpConfig, init_tracing};
 use strata_server::{
     CliLogAdapter, CliTierProfile, LogAdapterKind, LogDeviceConfig, NetworkConfig, RunningNode,
     ServerConfig, SubstrateSection, dev_config, parse_peer_arg, parse_store_url,
 };
 use strata_substrate::{Env, ObjectStore};
-use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(name = "strata-node", about = "StrataDB server node")]
 struct Cli {
+    /// Structured log format written to stderr (`text` or `json`).
+    #[arg(
+        long,
+        global = true,
+        env = "STRATA_LOG_FORMAT",
+        value_enum,
+        default_value = "text"
+    )]
+    log_format: LogFormat,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -220,11 +231,9 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+    let mut otlp = init_tracing(cli.log_format, OtlpConfig::from_env());
+
     let cfg = match cli.command {
         Command::Healthcheck(args) => {
             let url = args.url.unwrap_or_else(|| {
@@ -242,6 +251,9 @@ async fn main() -> Result<()> {
     };
 
     let running = RunningNode::start(cfg).await?;
+    if let Some(ref mut handle) = otlp {
+        handle.attach_metrics(Arc::clone(running.context()));
+    }
     tracing::info!(
         node_id = %running.context().node_id,
         zone = %running.context().zone,
@@ -263,6 +275,9 @@ async fn main() -> Result<()> {
     }
     tracing::info!("draining gRPC server");
     running.shutdown().await?;
+    if let Some(handle) = otlp {
+        handle.shutdown().await;
+    }
     Ok(())
 }
 

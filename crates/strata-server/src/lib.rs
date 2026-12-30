@@ -8,6 +8,7 @@ pub mod env;
 pub mod grpc;
 pub mod healthcheck;
 pub mod http_gateway;
+pub mod observability;
 mod protected_takeover;
 pub mod runtime;
 #[cfg(test)]
@@ -20,4 +21,5 @@ pub use config::{
     dev_config, parse_peer_arg, parse_store_url,
 };
 pub use env::{ConfiguredLogDevice, ConfiguredObjectStore, ServerEnv, boot_node};
+pub use observability::{LogFormat, OtlpConfig, OtlpHandle, ServerMetrics};
 pub use runtime::RunningNode;

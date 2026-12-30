@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::observability::{FailoverKind, MembershipAction};
 
 use super::discovery_runtime::poll_live_records;
 use super::owner_startup::{attach_bootstrap, try_install_activated_store};
@@ -93,6 +94,27 @@ pub(crate) async fn reconcile_membership_once(
         .owner_mut()
         .reconcile_membership(ctx.env.as_ref(), &ctx.zone, &live_peers, policy)
         .await?;
+    let head = guard.owner().head();
+    ctx.metrics.update_primary_partition(
+        head.degraded,
+        head.epoch.0,
+        u64::try_from(head.replicas.len()).unwrap_or(u64::MAX),
+        guard.unfolded_entries(),
+    );
+    match &action {
+        ReconfigAction::RemovedStaleLearner { .. } => {
+            ctx.metrics
+                .record_membership(MembershipAction::LearnerRemoved);
+        }
+        ReconfigAction::AddedLearner { .. } => {
+            ctx.metrics
+                .record_membership(MembershipAction::LearnerAdded);
+        }
+        ReconfigAction::PromotedToRf2 { .. } => {
+            ctx.metrics.record_membership(MembershipAction::RegrowRf2);
+        }
+        ReconfigAction::NoChange | ReconfigAction::LearnerCatchingUp(_) => {}
+    }
     Ok(action)
 }
 
@@ -165,6 +187,7 @@ async fn run_takeover_and_install(
             try_install_activated_store(ctx, owner, group_depth, ctx.bootstrap_archive.as_ref())
                 .await
                 .map_err(|(err, _)| err)?;
+            ctx.metrics.record_failover(FailoverKind::Standard);
             ctx.set_ready(true);
             Ok(true)
         }

@@ -18,8 +18,15 @@ pub(crate) struct TrackedRpcContext {
 }
 
 impl TrackedRpcContext {
-    pub(crate) const fn new(ctx: Arc<ServerContext>, guard: mpsc::Sender<()>) -> Self {
+    pub(crate) fn new(ctx: Arc<ServerContext>, guard: mpsc::Sender<()>) -> Self {
+        ctx.metrics.inc_in_flight_rpcs();
         Self { ctx, _guard: guard }
+    }
+}
+
+impl Drop for TrackedRpcContext {
+    fn drop(&mut self) {
+        self.ctx.metrics.dec_in_flight_rpcs();
     }
 }
 

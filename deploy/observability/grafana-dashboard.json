@@ -51,6 +51,27 @@
       "targets": [
         { "expr": "sum(rate(strata_auth_denied_total[5m])) by (reason)", "legendFormat": "{{reason}}" }
       ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "RPC Throughput & Errors / sec",
+      "gridPos": { "x": 0, "y": 14, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(rate(strata_rpc_requests_total{status=\"ok\"}[5m])) by (method)", "legendFormat": "{{method}} ok" },
+        { "expr": "sum(rate(strata_rpc_requests_total{status=\"error\"}[5m])) by (method)", "legendFormat": "{{method}} err" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Failover, Membership & Backpressure Events",
+      "gridPos": { "x": 12, "y": 14, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(increase(strata_failover_takeovers_total[15m])) by (kind)", "legendFormat": "failover {{kind}}" },
+        { "expr": "sum(increase(strata_membership_transitions_total[15m])) by (action)", "legendFormat": "membership {{action}}" },
+        { "expr": "sum(rate(strata_backpressure_events_total[5m])) by (decision)", "legendFormat": "backpressure {{decision}}" }
+      ]
     }
   ]
 }

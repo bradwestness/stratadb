@@ -45,3 +45,21 @@ groups:
         annotations:
           summary: "Elevated StrataDB authentication or RBAC denial rate"
           description: "More than 10 UNAUTHENTICATED/PERMISSION_DENIED responses per second over 5m."
+
+      - alert: StrataBackpressureRejecting
+        expr: sum(rate(strata_backpressure_events_total{decision="reject"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "StrataDB rejecting writes due to hard backpressure (I12)"
+          description: "Graduated admission control hit a hard threshold for > 2 minutes."
+
+      - alert: StrataObjectStoreErrorsHigh
+        expr: sum(rate(strata_object_store_ops_total{status="error"}[5m])) > 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elevated StrataDB object-store error rate"
+          description: "Primary or secondary object-store operations failing > 1/s over 5m."
