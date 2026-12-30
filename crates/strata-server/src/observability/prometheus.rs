@@ -19,6 +19,9 @@ pub fn render_prometheus(ctx: &ServerContext) -> String {
     render_rpc_metrics(&mut out, ctx);
     render_reliability_metrics(&mut out, ctx);
     render_object_store_metrics(&mut out, ctx);
+    let node_id = escape_prom_label(&ctx.node_id);
+    let host_snap = ctx.metrics.host_stats.snapshot();
+    super::host_stats::render_host_metrics(&mut out, &node_id, &host_snap);
     out
 }
 

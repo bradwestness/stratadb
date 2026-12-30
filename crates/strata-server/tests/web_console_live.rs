@@ -85,11 +85,39 @@ async fn web_ui_observability_omits_explorer_and_write_controls() {
     assert!(html.contains(r#"data-mode="observability""#));
     assert!(html.contains("StrataDB Inspector"));
     assert!(html.contains("Latency Distribution"));
+    assert!(html.contains(r#"id="resCpuVal""#));
+    assert!(html.contains(r#"id="resMemVal""#));
+    assert!(html.contains(r#"id="resDiskVal""#));
+    assert!(html.contains(r#"id="refreshSelect""#));
     assert!(!html.contains(r#"id="view-explorer""#));
     assert!(!html.contains(r#"id="navTree""#));
+    assert!(!html.contains(r#"id="celField""#));
     assert!(!html.contains(r#"id="putSaveBtn""#));
     assert!(!html.contains("/strata.v1.StrataData/Scan"));
     assert!(!html.contains("/strata.v1.StrataData/Put"));
+
+    // Verify /metrics exposes the cached host/process resource gauges.
+    let metrics = reqwest::Client::new()
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("strata_process_uptime_seconds{node_id=\"console-node\"}"));
+    assert!(metrics.contains("strata_host_cpu_cores{node_id=\"console-node\"}"));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(metrics.contains("strata_host_cpu_percent{node_id=\"console-node\"}"));
+        assert!(metrics.contains("strata_process_resident_memory_bytes{node_id=\"console-node\"}"));
+        assert!(metrics.contains("strata_host_memory_total_bytes{node_id=\"console-node\"}"));
+    }
+    #[cfg(unix)]
+    {
+        assert!(metrics.contains("strata_host_disk_total_bytes{node_id=\"console-node\"}"));
+        assert!(metrics.contains("strata_host_disk_available_bytes{node_id=\"console-node\"}"));
+    }
 
     node.shutdown().await.unwrap();
 }
@@ -122,6 +150,9 @@ async fn web_ui_read_only_serves_explorer_tree_without_write_controls() {
     assert!(html.contains(r#"id="view-explorer""#));
     assert!(html.contains(r#"id="navTree""#));
     assert!(html.contains(r#"id="crumbBar""#));
+    assert!(html.contains(r#"id="celField""#));
+    assert!(html.contains(r#"id="copyJsonBtn""#));
+    assert!(html.contains("highlightJson"));
     assert!(!html.contains(r#"id="putSaveBtn""#));
     assert!(!html.contains(r#"id="putKey""#));
     assert!(!html.contains(r#"id="putJson""#));

@@ -58,6 +58,7 @@
         selectedNs = btn.dataset.ns;
         selectedKs = btn.dataset.ks;
         prefixPath = [];
+        if (window.StrataCelBuilder) window.StrataCelBuilder.resetFields();
         syncPatternInput();
         renderTree();
         renderBreadcrumbs();
@@ -132,7 +133,11 @@
     }
     const ver = doc.version ? `epoch ${doc.version.epoch} · pos ${doc.version.position}` : '';
     docMeta.textContent = `${(doc.key || []).join(' : ')} ${ver ? '· ' + ver : ''}`;
-    jsonOut.textContent = JSON.stringify(doc.json, null, 2);
+    if (window.StrataCelBuilder) {
+      jsonOut.innerHTML = window.StrataCelBuilder.highlightJson(doc.json);
+    } else {
+      jsonOut.textContent = JSON.stringify(doc.json, null, 2);
+    }
     if (writable) {
       const kInput = document.getElementById('putKey');
       const jInput = document.getElementById('putJson');
@@ -179,6 +184,7 @@
         }
       }
       discoveredChildren.set(`${selectedNs}/${selectedKs}`, childSet);
+      if (window.StrataCelBuilder) window.StrataCelBuilder.observeDocs(lastDocs);
       renderTree();
 
       if (!lastDocs.length) {
@@ -207,6 +213,20 @@
   document.getElementById('expCel')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') runScan();
   });
+  document.getElementById('copyJsonBtn')?.addEventListener('click', async () => {
+    const doc = lastDocs[selectedDocIdx];
+    const btn = document.getElementById('copyJsonBtn');
+    if (!doc || !btn) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(doc.json, null, 2));
+      const orig = btn.innerHTML;
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.innerHTML = orig; }, 1200);
+    } catch (_) {}
+  });
+  if (window.StrataCelBuilder) {
+    window.StrataCelBuilder.init(runScan);
+  }
 
   if (writable) {
     document.getElementById('putSaveBtn')?.addEventListener('click', async () => {

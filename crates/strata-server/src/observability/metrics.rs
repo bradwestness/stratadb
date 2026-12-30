@@ -273,6 +273,7 @@ pub struct ServerMetrics {
     primary_degraded: AtomicU64,
     primary_epoch: AtomicU64,
     primary_replicas: AtomicU64,
+    pub host_stats: super::host_stats::HostStatsCollector,
 }
 
 impl Default for ServerMetrics {
@@ -298,6 +299,7 @@ impl Default for ServerMetrics {
             primary_degraded: AtomicU64::new(0),
             primary_epoch: AtomicU64::new(0),
             primary_replicas: AtomicU64::new(0),
+            host_stats: super::host_stats::HostStatsCollector::new(),
         }
     }
 }

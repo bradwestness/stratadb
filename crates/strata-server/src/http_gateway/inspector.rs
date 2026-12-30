@@ -24,6 +24,7 @@ use super::{HttpAuth, HttpResponse};
 
 const CONSOLE_CSS: &str = include_str!("inspector/console.css");
 const CONSOLE_JS: &str = include_str!("inspector/console.js");
+const EXPLORER_CEL_JS: &str = include_str!("inspector/console_explorer_cel.js");
 const EXPLORER_JS: &str = include_str!("inspector/console_explorer.js");
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -173,7 +174,7 @@ fn render_console_html(mode: WebUiMode) -> String {
         String::new()
     };
     let explorer_script = if show_explorer {
-        format!("<script>{EXPLORER_JS}</script>")
+        format!("<script>{EXPLORER_CEL_JS}</script>\n<script>{EXPLORER_JS}</script>")
     } else {
         String::new()
     };
@@ -213,7 +214,15 @@ const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
     <span id="nodeMeta" class="card-meta">connecting...</span>
     <span id="statusPill" class="pill"><span class="dot"></span>CONNECTING</span>
     <button id="authBtn" class="btn" style="display:none"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Auth</button>
-    <button id="autoBtn" class="btn active-toggle"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Live 2s</button>
+    <label id="refreshWrap" class="refresh-wrap live" title="Auto-refresh interval (pauses automatically when tab is hidden)">
+      <span class="live-dot"></span>
+      <select id="refreshSelect" class="refresh-select" aria-label="Auto-refresh interval">
+        <option value="2000" selected>Live 2s</option>
+        <option value="5000">Live 5s</option>
+        <option value="15000">Live 15s</option>
+        <option value="0">Paused</option>
+      </select>
+    </label>
     <button id="refreshBtn" class="btn" aria-label="Refresh"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>
     <button id="themeBtn" class="btn" aria-label="Toggle theme"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
   </div>
@@ -231,6 +240,29 @@ const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
       <div class="kpi"><div class="kpi-label"><span>Read p99</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div><div id="kpiRead" class="kpi-val">n/a</div><div id="kpiReadSub" class="kpi-sub">0 reads</div></div>
       <div class="kpi"><div class="kpi-label"><span>Archive Upload Lag</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg></div><div id="kpiLag" class="kpi-val">0 ms</div><div id="kpiLagSub" class="kpi-sub">fold lag 0 · DR queue 0</div></div>
       <div class="kpi"><div class="kpi-label"><span>Memtable &amp; Journal</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div><div id="kpiMem" class="kpi-val">0 B</div><div id="kpiMemSub" class="kpi-sub">journal 0 B</div></div>
+    </div>
+
+    <div class="resource-grid">
+      <div class="res-card">
+        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>CPU</span><span id="resCpuVal" class="res-val">n/a</span></div>
+        <div class="res-bar-track"><div id="resCpuBar" class="res-bar-fill" style="width:0%"></div></div>
+        <div id="resCpuSub" class="res-sub">proc n/a · 0 cores</div>
+      </div>
+      <div class="res-card">
+        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 19v-3"/><path d="M10 19v-3"/><path d="M14 19v-3"/><path d="M18 19v-3"/><path d="M8 11V9"/><path d="M16 11V9"/><path d="M12 11V9"/><path d="M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z"/></svg>Memory</span><span id="resMemVal" class="res-val">n/a</span></div>
+        <div class="res-bar-track"><div id="resMemBar" class="res-bar-fill" style="width:0%"></div></div>
+        <div id="resMemSub" class="res-sub">node RSS n/a</div>
+      </div>
+      <div class="res-card">
+        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>Data Volume</span><span id="resDiskVal" class="res-val">n/a</span></div>
+        <div class="res-bar-track"><div id="resDiskBar" class="res-bar-fill" style="width:0%"></div></div>
+        <div id="resDiskSub" class="res-sub">free n/a</div>
+      </div>
+      <div class="res-card">
+        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Process Uptime</span><span id="resUptimeVal" class="res-val">0s</span></div>
+        <div class="res-bar-track"><div class="res-bar-fill" style="width:100%;opacity:0.45"></div></div>
+        <div id="resUptimeSub" class="res-sub">2s cached /metrics sampler</div>
+      </div>
     </div>
 
     <div class="grid-wide">
@@ -299,15 +331,28 @@ const EXPLORER_VIEW_HTML: &str = r#"
         <div class="card">
           <div id="crumbBar" class="crumb-bar"></div>
           <div class="query-row">
-            <input id="expPattern" class="input" value="*" placeholder="tuple pattern (e.g. electronics, audio, *)" style="flex:1.2" />
-            <input id="expCel" class="input" value="" placeholder="optional CEL filter (e.g. doc.price >= 100)" style="flex:1.2" />
+            <input id="expPattern" class="input" value="*" placeholder="tuple pattern (e.g. electronics, audio, *)" style="flex:1.1" />
+            <input id="expCel" class="input" value="" placeholder="CEL filter (e.g. doc.price >= 100 && doc.in_stock == true)" style="flex:1.3" />
+            <button id="celClearBtn" class="btn" type="button" style="display:none">Clear</button>
             <button id="expScanBtn" class="btn primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Scan</button>
+          </div>
+          <div class="cel-builder">
+            <span class="cel-label">Filter</span>
+            <select id="celField" class="select-sm" aria-label="Document field"></select>
+            <select id="celOp" class="select-sm" aria-label="Filter operator"></select>
+            <input id="celVal" class="input-sm" list="celValHints" placeholder="value..." aria-label="Filter value" />
+            <datalist id="celValHints"></datalist>
+            <button id="celAddBtn" class="btn-sm" type="button"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>Add</button>
+            <div id="celChips" class="cel-chips"></div>
           </div>
           <div id="expMetrics" class="metrics-strip"></div>
           <div class="doc-split">
             <div id="expDocList" class="doc-list"><div class="empty-state">Select a keyspace or run a scan.</div></div>
             <div class="doc-inspector-pane">
-              <div class="doc-inspector-head"><span id="expDocMeta" class="card-meta">Select a document</span></div>
+              <div class="doc-inspector-head">
+                <span id="expDocMeta" class="card-meta">Select a document</span>
+                <button id="copyJsonBtn" class="btn-sm" type="button" aria-label="Copy JSON"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy</button>
+              </div>
               <pre id="expJson" class="json-view">{}</pre>
             </div>
           </div>

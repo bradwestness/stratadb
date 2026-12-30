@@ -2,8 +2,9 @@
   const root = document.documentElement;
   const mode = document.body.dataset.mode || 'observability';
   let bearerToken = '';
-  let autoRefresh = true;
+  let refreshIntervalMs = 2000;
   let timer = null;
+  let inFlightRefresh = false;
 
   const state = {
     catalog: [],
@@ -107,6 +108,61 @@
     return prevBound;
   }
 
+  function fmtUptime(secs) {
+    if (!Number.isFinite(secs) || secs < 0) return '0s';
+    const s = Math.floor(secs);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (d > 0) return `${d}d ${h}h`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${rem}s`;
+    return `${rem}s`;
+  }
+
+  function hasMetric(parsed, name) {
+    return Boolean(parsed.gauges[name] && parsed.gauges[name].length);
+  }
+
+  function setMeter(barId, pct) {
+    const bar = document.getElementById(barId);
+    if (!bar) return;
+    const clamped = Math.max(0, Math.min(100, pct));
+    bar.style.width = `${clamped.toFixed(1)}%`;
+    bar.className = `res-bar-fill${clamped >= 85 ? ' hot' : clamped >= 70 ? ' warn' : ''}`;
+  }
+
+  function renderHostResources(parsed) {
+    const cores = sumMetric(parsed, 'strata_host_cpu_cores');
+    const hasHostCpu = hasMetric(parsed, 'strata_host_cpu_percent');
+    const hasProcCpu = hasMetric(parsed, 'strata_process_cpu_percent');
+    const hostCpu = hasHostCpu ? sumMetric(parsed, 'strata_host_cpu_percent') : null;
+    const procCpu = hasProcCpu ? sumMetric(parsed, 'strata_process_cpu_percent') : null;
+    document.getElementById('resCpuVal').textContent = hostCpu !== null ? `${hostCpu.toFixed(1)}%` : 'n/a';
+    setMeter('resCpuBar', hostCpu !== null ? hostCpu : 0);
+    document.getElementById('resCpuSub').textContent = `proc ${procCpu !== null ? procCpu.toFixed(1) + '%' : 'n/a'} · ${cores || 1} cores`;
+
+    const memTotal = hasMetric(parsed, 'strata_host_memory_total_bytes') ? sumMetric(parsed, 'strata_host_memory_total_bytes') : 0;
+    const memUsed = hasMetric(parsed, 'strata_host_memory_used_bytes') ? sumMetric(parsed, 'strata_host_memory_used_bytes') : 0;
+    const procRss = hasMetric(parsed, 'strata_process_resident_memory_bytes') ? sumMetric(parsed, 'strata_process_resident_memory_bytes') : null;
+    const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : 0;
+    document.getElementById('resMemVal').textContent = memTotal > 0 ? `${fmtBytes(memUsed)} / ${fmtBytes(memTotal)}` : 'n/a';
+    setMeter('resMemBar', memPct);
+    document.getElementById('resMemSub').textContent = `node RSS ${procRss !== null ? fmtBytes(procRss) : 'n/a'}${memTotal > 0 ? ` · ${memPct.toFixed(0)}% used` : ''}`;
+
+    const diskTotal = hasMetric(parsed, 'strata_host_disk_total_bytes') ? sumMetric(parsed, 'strata_host_disk_total_bytes') : 0;
+    const diskAvail = hasMetric(parsed, 'strata_host_disk_available_bytes') ? sumMetric(parsed, 'strata_host_disk_available_bytes') : 0;
+    const diskUsed = Math.max(0, diskTotal - diskAvail);
+    const diskPct = diskTotal > 0 ? (diskUsed / diskTotal) * 100 : 0;
+    document.getElementById('resDiskVal').textContent = diskTotal > 0 ? `${diskPct.toFixed(0)}% used` : 'n/a';
+    setMeter('resDiskBar', diskPct);
+    document.getElementById('resDiskSub').textContent = diskTotal > 0 ? `${fmtBytes(diskAvail)} free / ${fmtBytes(diskTotal)}` : 'volume stats unavailable';
+
+    const uptime = sumMetric(parsed, 'strata_process_uptime_seconds');
+    document.getElementById('resUptimeVal').textContent = fmtUptime(uptime);
+  }
+
   function sumMetric(parsed, name, filter) {
     return (parsed.gauges[name] || []).reduce((acc, s) => {
       if (filter && !Object.entries(filter).every(([k, v]) => s.labels[k] === v)) return acc;
@@ -204,6 +260,8 @@
     document.getElementById('kpiMem').textContent = fmtBytes(totalMem);
     document.getElementById('kpiMemSub').textContent = `journal ${fmtBytes(journalBytes)}`;
 
+    renderHostResources(parsed);
+
     renderHistogram('writeHist', 'writeHistStats', wHist, 'write');
     renderHistogram('readHist', 'readHistStats', rHist, 'read');
 
@@ -292,6 +350,8 @@
   }
 
   async function refreshAll() {
+    if (inFlightRefresh) return;
+    inFlightRefresh = true;
     try {
       const [hRes, rRes, mRes] = await Promise.all([
         fetch('/healthz'),
@@ -306,6 +366,8 @@
       document.getElementById('lastUpdated').textContent = `updated ${new Date().toLocaleTimeString()}`;
     } catch (err) {
       document.getElementById('lastUpdated').textContent = `error: ${err.message}`;
+    } finally {
+      inFlightRefresh = false;
     }
   }
 
@@ -338,14 +400,26 @@
     localStorage.setItem('strata-console-theme', cur);
   });
 
-  // Auto-refresh & manual refresh
-  const autoBtn = document.getElementById('autoBtn');
+  // Auto-refresh selector (automatically pauses when tab is hidden)
+  const refreshSelect = document.getElementById('refreshSelect');
+  const refreshWrap = document.getElementById('refreshWrap');
   function syncTimer() {
     if (timer) clearInterval(timer);
-    timer = autoRefresh ? setInterval(refreshAll, 2000) : null;
-    autoBtn.classList.toggle('active-toggle', autoRefresh);
+    const active = refreshIntervalMs > 0 && document.visibilityState !== 'hidden';
+    timer = active ? setInterval(refreshAll, refreshIntervalMs) : null;
+    if (refreshWrap) refreshWrap.classList.toggle('live', active);
   }
-  autoBtn.addEventListener('click', () => { autoRefresh = !autoRefresh; syncTimer(); });
+  if (refreshSelect) {
+    refreshSelect.addEventListener('change', () => {
+      refreshIntervalMs = Number(refreshSelect.value) || 0;
+      syncTimer();
+      if (refreshIntervalMs > 0) refreshAll();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    syncTimer();
+    if (document.visibilityState === 'visible' && refreshIntervalMs > 0) refreshAll();
+  });
   document.getElementById('refreshBtn').addEventListener('click', refreshAll);
 
   // Optional in-memory bearer token drawer
