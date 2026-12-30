@@ -234,6 +234,7 @@ async fn takeover_retries_after_a_thread_spawn_failure_and_serves_grpc() {
             keyspace: request.keyspace,
             key: request.key,
             consistency: ReadConsistency::Linearizable as i32,
+            as_of_micros: None,
         })
         .await
         .unwrap()

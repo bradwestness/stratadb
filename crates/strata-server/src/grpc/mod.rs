@@ -20,6 +20,7 @@ mod router;
 mod rpc_guard;
 pub mod status;
 pub mod test_control;
+pub(crate) mod watch_service;
 
 pub use router::{build_grpc_router, build_grpc_router_with_tls};
 pub(crate) use rpc_guard::{TrackedRpcContext, upgrade_active_ctx, wait_for_shutdown};

@@ -1,4 +1,5 @@
 export { StrataAdminClient } from "./admin.ts";
+export { type AggregateSpec, StrataQueryClient } from "./query.ts";
 export {
   type AccessToken,
   TokenCache,

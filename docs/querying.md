@@ -150,3 +150,64 @@ while let Some(event) = stream.next().await? {
     stream.checkpoint(event.position).await?;
 }
 ```
+
+## Live Queries (`Watch`), Time-Travel (`History` / `as_of`), and Aggregate Pushdown
+
+### Live Queries (`StrataFeed::Watch`)
+
+`Watch` subscribes to membership transitions (`ENTERED`, `UPDATED`, `LEFT`) for any hierarchical `KeyPattern` plus optional `filter_cel`:
+- Setting `include_initial: true` streams all currently matching documents from a consistent linearizable snapshot cut as `ENTERED`, emits `initial_sync_complete: true`, and then tails live transitions strictly after the snapshot position with zero gaps or duplicates.
+- When a document's fields change so `filter_cel` flips from `false` to `true`, `Watch` emits `ENTERED`; updates that remain matching emit `UPDATED`; updates that stop matching (as well as explicit deletes and TTL expirations) emit `LEFT`.
+- Over HTTP, `POST /strata.v1.StrataFeed/Watch` returns a bounded JSON batch by default, or streams continuous Server-Sent Events (`event: watch`, `event: initial_sync_complete`, `event: heartbeat`) when `Accept: text/event-stream` is sent.
+
+```rust
+let mut watch = client
+    .watch(
+        &ks,
+        &KeyPattern::new().eq(KeyElement::str("electronics")).any(),
+        WatchOptions {
+            filter_cel: Some("doc.stock <= 5".into()),
+            partition_id: "p0".into(),
+            include_initial: true,
+            max_batch_size: 100,
+        },
+    )
+    .await?;
+
+while let Some(item) = watch.next_item().await? {
+    match item {
+        WatchItemEvent::Event(ev) => println!("{:?} {:?}", ev.transition, ev.key),
+        WatchItemEvent::InitialSyncComplete => println!("initial snapshot complete"),
+        _ => {}
+    }
+}
+```
+
+### Time-Travel Reads (`Get(as_of_micros)` and `History`)
+
+Every partition's commit log and archived object-store segments retain ordered historical versions and delete tombstones (including before-images):
+- `StrataData::History` returns chronologically ordered versions and tombstones for an exact key with optional `since_micros`, `as_of_micros`, `limit` (default 100, max 1000), and `reverse` ordering.
+- `StrataData::Get` accepts an optional `as_of_micros` UTC microsecond timestamp (`client.get_as_of(...)`) to resolve the exact document state at that point in time (returning `None` before creation or after deletion).
+
+### Server-Side Aggregate Pushdown (`StrataData::Aggregate`)
+
+`StrataData::Aggregate` computes `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG` on the server over a `KeyPattern` + optional `filter_cel`, with optional `GROUP BY` dimensions referencing tuple key levels (`"key[0]"`) or JSON document paths (`"/brand"` or `"doc.brand"`). Memory is strictly bounded (`MAX_AGGREGATE_GROUPS = 10_000` distinct buckets, max 8 `group_by` fields, max 16 metrics) and results are returned in deterministic lexicographic bucket order.
+
+```rust
+let agg = client
+    .aggregate(
+        &ks,
+        &KeyPattern::new().eq(KeyElement::str("electronics")).any(),
+        AggregateOptions {
+            filter_cel: Some("doc.stock > 0".into()),
+            group_by: vec!["key[0]".into(), "doc.brand".into()],
+            metrics: vec![
+                AggregateSpec { alias: "count".into(), op: AggregateOp::Count, field_path: String::new() },
+                AggregateSpec { alias: "avg_price".into(), op: AggregateOp::Avg, field_path: "/price".into() },
+            ],
+            consistency: Some(ReadMode::Linearizable),
+            include_metrics: true,
+        },
+    )
+    .await?;
+```

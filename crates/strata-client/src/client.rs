@@ -3,10 +3,13 @@
 //! and local `QueryRecommendation` advice (`specs/client-behavior.md`).
 
 mod admin;
+mod aggregate_merge;
+mod aggregate_multi;
 mod get_many;
 pub mod index;
 mod pool;
 pub mod query;
+pub mod query_ext;
 pub(crate) mod retry;
 mod scan_multi;
 mod schema_admin;
@@ -142,6 +145,7 @@ impl StrataClient {
             keyspace: Some(ks_to_proto(ks)),
             key: Some(tuple_to_proto(key)?),
             consistency: consistency_to_proto(consistency),
+            as_of_micros: None,
         };
         let encoded_hint = strata_keys::encode_tuple(key).ok();
         let (resp, _attempts) = self

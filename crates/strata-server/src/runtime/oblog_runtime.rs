@@ -251,6 +251,7 @@ mod tests {
                     keyspace: Some(ks()),
                     key: Some(key("item")),
                     consistency: consistency as i32,
+                    as_of_micros: None,
                 })
                 .await
                 .unwrap()
@@ -274,6 +275,7 @@ mod tests {
                 keyspace: Some(ks()),
                 key: Some(key("item")),
                 consistency: v1::ReadConsistency::Linearizable as i32,
+                as_of_micros: None,
             })
             .await
             .unwrap()

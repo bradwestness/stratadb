@@ -283,6 +283,7 @@ async fn poison_isolation_deadletter_idempotency_and_replay() {
                 epoch: Epoch(1),
                 position: LogPosition(12),
             },
+            expiry: crate::doc::DocumentExpiry::NEVER,
         },
     };
     let poison = build_poison_doc(&change, PoisonReason::Handler, "boom", 5, 1_700_000_000_000);

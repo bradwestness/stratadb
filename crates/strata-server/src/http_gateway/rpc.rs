@@ -19,6 +19,7 @@ use super::codec::{
     request_with_auth, status_to_http, version_to_json,
 };
 use super::rpc_admin::dispatch_admin_or_feed;
+use super::rpc_query_ext::{handle_aggregate, handle_history};
 use super::rpc_snapshot::handle_snapshot;
 use super::{HttpAuth, HttpResponse};
 
@@ -74,21 +75,32 @@ pub(super) async fn dispatch_connect_json(
         };
     }
 
-    let result = match path {
-        "/strata.v1.StrataData/Get" => handle_get(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Put" => handle_put(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Patch" => handle_patch(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Delete" => handle_delete(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Batch" => handle_batch(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Explain" => handle_explain(ctx, auth, &req_json).await,
-        "/strata.v1.StrataData/Snapshot" => handle_snapshot(ctx, auth, &req_json).await,
-        _ => dispatch_admin_or_feed(ctx, path, auth, &req_json).await,
-    };
+    let result = dispatch_non_scan_rpc(ctx, path, auth, &req_json).await;
 
     match result {
         Ok(val) => HttpResponse::json(200, "OK", &val),
         Err(status) => status_to_http(&status),
+    }
+}
+
+async fn dispatch_non_scan_rpc(
+    ctx: &Arc<ServerContext>,
+    path: &str,
+    auth: HttpAuth<'_>,
+    req_json: &Value,
+) -> Result<Value, Status> {
+    match path {
+        "/strata.v1.StrataData/Get" => handle_get(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/GetMany" => handle_get_many(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Put" => handle_put(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Patch" => handle_patch(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Delete" => handle_delete(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Batch" => handle_batch(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Explain" => handle_explain(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Snapshot" => handle_snapshot(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/History" => handle_history(ctx, auth, req_json).await,
+        "/strata.v1.StrataData/Aggregate" => handle_aggregate(ctx, auth, req_json).await,
+        _ => dispatch_admin_or_feed(ctx, path, auth, req_json).await,
     }
 }
 
@@ -102,6 +114,7 @@ async fn handle_get(
         keyspace: Some(parse_ks_ref(body)),
         key: Some(parse_tuple_key(body.get("key"))?),
         consistency: parse_consistency(body.get("consistency")),
+        as_of_micros: body.get("as_of_micros").and_then(Value::as_i64),
     };
     let resp = svc.get(request_with_auth(req, auth)?).await?.into_inner();
     Ok(json!({

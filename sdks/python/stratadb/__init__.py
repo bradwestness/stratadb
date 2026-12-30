@@ -11,6 +11,7 @@ from .keys import (
     generate_uuidv7,
 )
 from .pattern import parse_key_pattern, translate_field_name
+from .query import StrataQueryClient
 from .processor import (
     BatchOutcome,
     ChangeFeedProcessor,
@@ -67,6 +68,7 @@ __all__ = [
     "StrataClient",
     "StrataDocument",
     "StrataError",
+    "StrataQueryClient",
     "TokenCache",
     "TokenProvider",
     "analyze_query",

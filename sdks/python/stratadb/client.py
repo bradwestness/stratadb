@@ -11,6 +11,7 @@ from typing import Any, Callable, Sequence, TypeVar
 
 from .auth import TokenCache, TokenProvider
 from .errors import StrataError, map_http_status_to_error
+from .query import StrataQueryClient
 from .keys import generate_uuidv7
 from .routing import (
     MAX_IMMEDIATE_REDIRECTS,
@@ -73,6 +74,7 @@ class StrataClient:
         )
         self._routing = RoutingState(self.base_url, additional_endpoints)
         self._closed = False
+        self.query = StrataQueryClient(self)
 
     def __enter__(self) -> StrataClient:
         return self

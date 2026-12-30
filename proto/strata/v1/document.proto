@@ -9,6 +9,8 @@ message GetRequest {
   KeyspaceRef keyspace = 1;
   TupleKey key = 2;
   ReadConsistency consistency = 3;
+  // Optional point-in-time timestamp (UTC microseconds since Unix epoch) for time-travel reads.
+  optional int64 as_of_micros = 4;
 }
 
 // Point read response (document is absent when not found or expired).
@@ -271,9 +273,100 @@ message GetManyItem {
   DocumentVersion read_position = 4;
 }
 
+// Time-travel version history request for a single exact tuple key.
+message HistoryRequest {
+  KeyspaceRef keyspace = 1;
+  TupleKey key = 2;
+  // Optional inclusive upper timestamp bound (UTC microseconds).
+  optional int64 as_of_micros = 3;
+  // Optional inclusive lower timestamp bound (UTC microseconds).
+  optional int64 since_micros = 4;
+  // Maximum history entries to return (default 100, max 1000).
+  uint32 limit = 5;
+  // Return newest entries first when true (default false = oldest first).
+  bool reverse = 6;
+}
+
+// One historical committed version or delete tombstone for a document key.
+message HistoryEntry {
+  DocumentVersion version = 1;
+  int64 committed_at_micros = 2;
+  bool deleted = 3;
+  // Document JSON for upserts, or exact before-image JSON for deletes when available.
+  optional bytes json = 4;
+  optional int64 expires_at_micros = 5;
+  // 0 = upsert, 1 = explicit delete, 2 = expired, 3 = evicted.
+  uint32 delete_reason = 6;
+}
+
+// Ordered version history response for a document key.
+message HistoryResponse {
+  repeated HistoryEntry entries = 1;
+  uint64 read_position = 2;
+}
+
+// Supported server-side aggregate pushdown operations.
+enum AggregateOp {
+  AGGREGATE_OP_UNSPECIFIED = 0;
+  AGGREGATE_OP_COUNT = 1;
+  AGGREGATE_OP_SUM = 2;
+  AGGREGATE_OP_MIN = 3;
+  AGGREGATE_OP_MAX = 4;
+  AGGREGATE_OP_AVG = 5;
+}
+
+// Single metric definition inside an AggregateRequest.
+message AggregateSpec {
+  string alias = 1;
+  AggregateOp op = 2;
+  // Field path for SUM/MIN/MAX/AVG (RFC 6901 pointer like "/price_cents" or "doc.price_cents").
+  string field_path = 3;
+}
+
+// Server-side aggregate pushdown request over a hierarchical key pattern and optional CEL filter.
+message AggregateRequest {
+  KeyspaceRef keyspace = 1;
+  KeyPattern pattern = 2;
+  optional string filter_cel = 3;
+  // Optional group-by expressions ("key[0]", "/category", or "doc.brand"; max 8).
+  repeated string group_by = 4;
+  // Aggregate metrics to compute (1..=16).
+  repeated AggregateSpec metrics = 5;
+  ReadConsistency consistency = 6;
+  bool include_metrics = 7;
+  // Optional target partition for client-coordinated multi-partition scatter-merge.
+  optional string partition_id = 8;
+}
+
+// Scalar result for one aggregate metric inside a bucket.
+message AggregateValue {
+  oneof value {
+    int64 int_value = 1;
+    double float_value = 2;
+    bool is_null = 3;
+  }
+  // Number of valid observations contributing to this metric (used by AVG scatter-merge).
+  uint64 sample_count = 4;
+}
+
+// One grouped aggregate bucket (or single global bucket when group_by is empty).
+message AggregateBucket {
+  repeated string group_values = 1;
+  map<string, AggregateValue> values = 2;
+  uint64 matched_docs = 3;
+}
+
+// Result of a server-side Aggregate pushdown query.
+message AggregateResponse {
+  repeated AggregateBucket buckets = 1;
+  uint64 total_matched_docs = 2;
+  uint64 filter_errors = 3;
+  optional QueryMetrics metrics = 4;
+}
+
 // Client data-plane service for documents, guarded patches, atomic batches, scans, and snapshots.
 service StrataData {
-  // Reads one document by full tuple key.
+  // Reads one document by full tuple key (optionally at a historical as_of_micros timestamp).
   rpc Get(GetRequest) returns (GetResponse);
 
   // Batch-reads up to 100 keys on one partition with a single read-index check and optional CEL filter.
@@ -299,4 +392,10 @@ service StrataData {
 
   // Streams a consistent single-partition cut for gap-free Snapshot -> Subscribe handoff.
   rpc Snapshot(SnapshotRequest) returns (stream SnapshotBatch);
+
+  // Returns committed historical versions and delete tombstones for an exact key.
+  rpc History(HistoryRequest) returns (HistoryResponse);
+
+  // Executes bounded COUNT/SUM/MIN/MAX/AVG + GROUP BY aggregate pushdown over a key pattern.
+  rpc Aggregate(AggregateRequest) returns (AggregateResponse);
 }

@@ -341,6 +341,7 @@ async fn i8_multi_instance_lease_takeover_split_batch_restart_policy_and_poison_
                 epoch: strata_substrate::Epoch(2),
                 position: LogPosition(10),
             },
+            expiry: strata_node::doc::DocumentExpiry::NEVER,
         },
     };
     let poison = build_poison_doc(

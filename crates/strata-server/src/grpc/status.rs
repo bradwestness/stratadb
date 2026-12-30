@@ -26,6 +26,27 @@ pub use security::{map_security_error, permission_denied_status, unauthenticated
 /// Canonical error domain stamped in every `strata.v1.ErrorInfo`.
 pub const ERROR_DOMAIN: &str = "stratadb.io";
 
+/// Builds a canonical `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`) non-retryable status with
+/// structured [`v1::LimitExceeded`] detail so clients fail fast with `ClientError::LimitExceeded`.
+#[must_use]
+pub(crate) fn limit_exceeded_status(
+    limit: &str,
+    max: u64,
+    actual: u64,
+    message: impl Into<String>,
+) -> Status {
+    status_with_detail(
+        Code::InvalidArgument,
+        message,
+        "LIMIT_EXCEEDED",
+        Some(v1::error_detail::Detail::LimitExceeded(v1::LimitExceeded {
+            limit: limit.to_owned(),
+            max,
+            actual,
+        })),
+    )
+}
+
 pub(super) fn status_with_detail(
     code: Code,
     message: impl Into<String>,

@@ -478,20 +478,16 @@ fn fetch_log_chunk_validation() {
 
 #[test]
 fn unknown_enum_discriminants_rejected_across_data_and_admin_validators() {
-    // GetRequest.consistency
-    validate_get_request(&v1::GetRequest {
+    let get_with = |consistency| v1::GetRequest {
         keyspace: Some(keyspace()),
         key: Some(simple_key()),
-        consistency: v1::ReadConsistency::Linearizable as i32,
-    })
-    .expect("valid get");
+        consistency,
+        as_of_micros: None,
+    };
+    validate_get_request(&get_with(v1::ReadConsistency::Linearizable as i32)).expect("valid get");
     for bad in [99, -1] {
         assert!(matches!(
-            validate_get_request(&v1::GetRequest {
-                keyspace: Some(keyspace()),
-                key: Some(simple_key()),
-                consistency: bad,
-            }),
+            validate_get_request(&get_with(bad)),
             Err(ProtoError::InvalidField {
                 field: "consistency",
                 ..

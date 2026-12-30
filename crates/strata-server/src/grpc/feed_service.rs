@@ -53,6 +53,48 @@ impl StrataFeedService {
         self.subscribe_inner(request, true).await
     }
 
+    /// Opens a `Watch` stream that emits a closing `Heartbeat` after every complete
+    /// committed batch so HTTP-JSON pull callers can collect cleanly without splitting batches.
+    pub(crate) async fn watch_with_boundaries(
+        &self,
+        request: Request<v1::WatchRequest>,
+    ) -> Result<Response<super::watch_service::WatchStream>, Status> {
+        self.watch_inner(request, true).await
+    }
+
+    async fn watch_inner(
+        &self,
+        request: Request<v1::WatchRequest>,
+        emit_batch_boundary_heartbeat: bool,
+    ) -> Result<Response<super::watch_service::WatchStream>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let ns = request_namespace(req.keyspace.as_ref());
+        let ks = req
+            .keyspace
+            .as_ref()
+            .map(|k| k.keyspace.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tracked.ctx.keyspace.as_str());
+        let verified = tracked
+            .ctx
+            .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
+            .await?;
+        let principal = verified
+            .as_ref()
+            .map_or_else(|| "anonymous".to_owned(), |v| v.identity.sub.clone());
+        let token_expires_at_s = verified.and_then(|v| v.effective_expires_at_s);
+        super::watch_service::start_watch_stream(
+            tracked,
+            req,
+            principal,
+            token_expires_at_s,
+            emit_batch_boundary_heartbeat,
+        )
+        .await
+    }
+
     async fn subscribe_inner(
         &self,
         request: Request<v1::SubscribeRequest>,
@@ -109,7 +151,7 @@ impl StrataFeedService {
 pub(crate) type SubscribeStream =
     Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send + 'static>>;
 
-fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
+pub(super) fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
     ks.map(|k| k.namespace.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE)
@@ -118,12 +160,20 @@ fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
 #[tonic::async_trait]
 impl StrataFeed for StrataFeedService {
     type SubscribeStream = SubscribeStream;
+    type WatchStream = super::watch_service::WatchStream;
 
     async fn subscribe(
         &self,
         request: Request<v1::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         self.subscribe_inner(request, false).await
+    }
+
+    async fn watch(
+        &self,
+        request: Request<v1::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        self.watch_inner(request, false).await
     }
 
     async fn checkpoint(
@@ -253,7 +303,7 @@ async fn resolve_request_start(
     }
 }
 
-async fn ensure_hosted_keyspace_or_moved(
+pub(super) async fn ensure_hosted_keyspace_or_moved(
     ctx: &ServerContext,
     req_ks: Option<&v1::KeyspaceRef>,
     ns: &str,

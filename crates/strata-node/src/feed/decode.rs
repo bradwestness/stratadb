@@ -103,7 +103,7 @@ fn map_mutation(
             key,
             new_json,
             previous,
-            ..
+            expiry,
         } => {
             let old_json = include_old_on_upsert
                 .then(|| previous.as_ref().map(|p| p.json.clone()))
@@ -114,6 +114,7 @@ fn map_mutation(
                     old_json,
                     new_json: new_json.clone(),
                     version,
+                    expiry: *expiry,
                 },
             ))
         }
@@ -121,7 +122,7 @@ fn map_mutation(
             key,
             new_json,
             previous,
-            ..
+            expiry,
         } => {
             let old_json = include_old_on_upsert.then(|| previous.json.clone());
             Some((
@@ -130,6 +131,7 @@ fn map_mutation(
                     old_json,
                     new_json: new_json.clone(),
                     version,
+                    expiry: *expiry,
                 },
             ))
         }

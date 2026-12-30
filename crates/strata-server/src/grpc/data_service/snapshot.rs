@@ -111,7 +111,7 @@ pub(super) async fn snapshot_op(
     Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
 }
 
-async fn try_catalog_moved_status(
+pub(in crate::grpc) async fn try_catalog_moved_status(
     tracked: &TrackedRpcContext,
     ns: &str,
     ks: &str,
@@ -138,7 +138,7 @@ async fn try_catalog_moved_status(
     )))
 }
 
-async fn capture_cut(
+pub(in crate::grpc) async fn capture_cut(
     tracked: &TrackedRpcContext,
     dynamic_part: Option<&Arc<MountedPartition>>,
     shutdown_rx: &mut watch::Receiver<bool>,

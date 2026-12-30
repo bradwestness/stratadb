@@ -14,6 +14,7 @@ mod rpc_admin;
 mod rpc_feed;
 mod rpc_feed_collect;
 mod rpc_ops;
+mod rpc_query_ext;
 mod rpc_snapshot;
 mod sse;
 mod wire;
@@ -32,6 +33,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::grpc::auth::mtls_subject_from_der;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
+use self::rpc_query_ext::serve_watch_sse;
 use self::sse::{serve_sse_events, serve_subscribe_sse};
 use self::wire::{
     HTTP_READ_TIMEOUT, HttpRequest, read_http_request, write_cors_preflight, write_http_response,
@@ -318,18 +320,10 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     if req.method == "OPTIONS" {
         return write_cors_preflight(&mut stream, &mut shutdown_rx).await;
     }
-    if req.method == "GET" && req.path.starts_with("/v1/events") {
-        let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
-            return write_sse_limit_exceeded(&mut stream, &mut shutdown_rx).await;
-        };
-        return serve_sse_events(&mut stream, &ctx, &req, auth, &mut shutdown_rx).await;
-    }
-    let path_only = req.path.split('?').next().unwrap_or(&req.path);
-    if req.method == "POST" && path_only == "/strata.v1.StrataFeed/Subscribe" && req.wants_sse() {
-        let Ok(_sse_permit) = sse_limit.try_acquire_owned() else {
-            return write_sse_limit_exceeded(&mut stream, &mut shutdown_rx).await;
-        };
-        return serve_subscribe_sse(&mut stream, &ctx, auth, &req.body, &mut shutdown_rx).await;
+    if let Some(res) =
+        try_serve_sse_route(&mut stream, &ctx, &req, auth, &sse_limit, &mut shutdown_rx).await
+    {
+        return res;
     }
 
     let resp = tokio::select! {
@@ -338,6 +332,39 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         resp = route_request(&ctx, &req, auth) => resp,
     };
     write_http_response(&mut stream, &resp, &mut shutdown_rx).await
+}
+
+async fn try_serve_sse_route<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    ctx: &Arc<ServerContext>,
+    req: &HttpRequest,
+    auth: HttpAuth<'_>,
+    sse_limit: &Arc<Semaphore>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<Result<()>> {
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let route = if req.method == "GET" && req.path.starts_with("/v1/events") {
+        0
+    } else if req.method == "POST"
+        && path_only == "/strata.v1.StrataFeed/Subscribe"
+        && req.wants_sse()
+    {
+        1
+    } else if req.method == "POST" && path_only == "/strata.v1.StrataFeed/Watch" && req.wants_sse()
+    {
+        2
+    } else {
+        return None;
+    };
+    let Ok(_sse_permit) = Arc::clone(sse_limit).try_acquire_owned() else {
+        return Some(write_sse_limit_exceeded(stream, shutdown_rx).await);
+    };
+    let res = match route {
+        0 => serve_sse_events(stream, ctx, req, auth, shutdown_rx).await,
+        1 => serve_subscribe_sse(stream, ctx, auth, &req.body, shutdown_rx).await,
+        _ => serve_watch_sse(stream, ctx, auth, &req.body, shutdown_rx).await,
+    };
+    Some(res)
 }
 
 async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(

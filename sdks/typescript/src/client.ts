@@ -1,6 +1,7 @@
 /** Connect / HTTP-JSON + SSE StrataDB client (`specs/client-behavior.md`). */
 
 import { StrataAdminClient } from "./admin.ts";
+import { StrataQueryClient } from "./query.ts";
 import { TokenCache, type TokenProvider } from "./auth.ts";
 import { StrataError } from "./errors.ts";
 import { generateUuidV7 } from "./keys.ts";
@@ -55,6 +56,7 @@ export class StrataClient {
   readonly attemptTimeoutMs: number;
   readonly writeRetryWindowMs: number;
   readonly admin: StrataAdminClient;
+  readonly query: StrataQueryClient;
   private readonly validateOnStart: boolean;
   private readonly preRegisteredKeyspaces: readonly string[];
   private readonly routing: RoutingState;
@@ -89,6 +91,7 @@ export class StrataClient {
       routing: this.routing,
     });
     this.admin = new StrataAdminClient(this.transport, this.defaultKeyspace);
+    this.query = new StrataQueryClient(this.transport, this.defaultKeyspace);
   }
 
   /** Marks this client closed; subsequent calls fail fast with `CLIENT_CLOSED`. */

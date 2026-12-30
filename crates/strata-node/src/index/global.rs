@@ -158,6 +158,7 @@ pub async fn apply_feed_change_to_global_index<E: Env>(
             old_json,
             new_json,
             version,
+            ..
         } => (old_json.as_deref(), Some(new_json.as_ref()), *version),
         FeedChangeKind::Delete {
             old_json, version, ..

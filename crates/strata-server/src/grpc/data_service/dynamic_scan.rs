@@ -158,6 +158,16 @@ pub(super) fn partition_matches_cursor(
     }
 }
 
+pub(super) fn partition_overlaps_range(part: &MountedPartition, start: &[u8], end: &[u8]) -> bool {
+    if !end.is_empty() && start >= end {
+        return false;
+    }
+    let starts_before_end = end.is_empty() || part.min_key.as_ref() < end;
+    let ends_after_start =
+        start.is_empty() || part.max_key.is_empty() || part.max_key.as_ref() > start;
+    starts_before_end && ends_after_start
+}
+
 pub(super) async fn ensure_scan_parts_complete(
     ctx: &ServerContext,
     ns: &str,
@@ -165,12 +175,27 @@ pub(super) async fn ensure_scan_parts_complete(
     parts: &[Arc<MountedPartition>],
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Status> {
+    ensure_range_parts_complete(ctx, ns, ks, parts, &[], &[], shutdown_rx).await
+}
+
+pub(super) async fn ensure_range_parts_complete(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+    parts: &[Arc<MountedPartition>],
+    start: &[u8],
+    end: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), Status> {
+    if !end.is_empty() && start >= end {
+        return Ok(());
+    }
     if parts.is_empty() {
         return Err(moved_for_keyspace(
             ctx,
             ns,
             ks,
-            format!("no local partitions mounted for {ns}/{ks}"),
+            format!("no local partitions mounted for {ns}/{ks} covering requested range"),
         )
         .await);
     }
@@ -184,12 +209,13 @@ pub(super) async fn ensure_scan_parts_complete(
     match loaded {
         Ok((table, _)) => {
             let local_ids: BTreeSet<&str> = parts.iter().map(|p| p.partition_id.as_str()).collect();
-            let missing = table
-                .partitions
+            let expected = table
+                .overlapping_partitions(start, end)
+                .map_err(|e| map_catalog_error(&e))?;
+            let missing = expected
                 .iter()
-                .filter(|p| !p.sealed)
                 .any(|p| !local_ids.contains(p.partition_id.as_str()));
-            if missing || !covers_full_keyspace_range(parts) {
+            if missing || !covers_key_range(parts, start, end) {
                 return Err(moved_for_keyspace(
                     ctx,
                     ns,
@@ -201,14 +227,14 @@ pub(super) async fn ensure_scan_parts_complete(
             Ok(())
         }
         Err(CatalogError::RoutingNotFound { .. }) => {
-            if covers_full_keyspace_range(parts) {
+            if covers_key_range(parts, start, end) {
                 Ok(())
             } else {
                 Err(moved_for_keyspace(
                     ctx,
                     ns,
                     ks,
-                    format!("local partitions for {ns}/{ks} do not cover full key range"),
+                    format!("local partitions for {ns}/{ks} do not cover requested key range"),
                 )
                 .await)
             }
@@ -217,11 +243,22 @@ pub(super) async fn ensure_scan_parts_complete(
     }
 }
 
-fn covers_full_keyspace_range(parts: &[Arc<MountedPartition>]) -> bool {
+fn covers_key_range(parts: &[Arc<MountedPartition>], start: &[u8], end: &[u8]) -> bool {
+    if !end.is_empty() && start >= end {
+        return true;
+    }
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
         return false;
     };
-    if !first.min_key.is_empty() || !last.max_key.is_empty() {
+    if first.min_key.as_ref() > start {
+        return false;
+    }
+    let covers_end = if end.is_empty() {
+        last.max_key.is_empty()
+    } else {
+        last.max_key.is_empty() || last.max_key.as_ref() >= end
+    };
+    if !covers_end {
         return false;
     }
     parts

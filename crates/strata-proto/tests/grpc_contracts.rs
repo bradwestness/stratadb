@@ -168,11 +168,11 @@ fn file_descriptor_set_contains_peer_and_client_services() {
     for (svc, methods) in [
         (
             "strata.v1.StrataData",
-            "Get GetMany Put Patch Delete Batch Scan Explain Snapshot",
+            "Get GetMany Put Patch Delete Batch Scan Explain Snapshot History Aggregate",
         ),
         (
             "strata.v1.StrataFeed",
-            "Subscribe Checkpoint GetCheckpoints",
+            "Subscribe Checkpoint GetCheckpoints Watch",
         ),
         (
             "strata.v1.StrataAdmin",

@@ -319,6 +319,7 @@ async fn legacy_a5_owner_restarts_from_a_cut_covered_by_published_legacy_uploads
             keyspace: Some(keyspace),
             key: Some(key),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .unwrap()

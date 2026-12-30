@@ -87,7 +87,7 @@ pub(super) async fn handle_scan(
     build_scan_response(page, req.include_metrics)
 }
 
-async fn try_replica_eventual_scan(
+pub(super) async fn try_replica_eventual_scan(
     ctx: &ServerContext,
     domain_req: &ScanRequest,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -113,7 +113,7 @@ async fn try_replica_eventual_scan(
     Ok(Some(page))
 }
 
-async fn run_owner_scan(
+pub(super) async fn run_owner_scan(
     ctx: &ServerContext,
     domain_req: &ScanRequest,
     eventual: bool,
@@ -248,7 +248,7 @@ pub(super) async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &s
     }
 }
 
-pub(super) fn proto_pattern_to_domain(
+pub(crate) fn proto_pattern_to_domain(
     pattern: Option<&v1::KeyPattern>,
 ) -> Result<ScanPattern, Status> {
     let Some(proto_pat) = pattern else {

@@ -372,6 +372,7 @@ async fn keyspace_drop_cache_converges_across_nodes_and_apply_schema_drop() {
             keyspace: Some(default_ks()),
             key: Some(key.clone()),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .expect_err("ApplySchema drop must immediately block Eventual Get on n1");
@@ -404,6 +405,7 @@ async fn poll_eventual_get(
                 keyspace: Some(default_ks()),
                 key: Some(key.clone()),
                 consistency: v1::ReadConsistency::Eventual as i32,
+                as_of_micros: None,
             })
             .await;
         let matched = if expect_ok {
@@ -473,6 +475,7 @@ async fn restarted_node_loads_dropped_keyspace_state_for_eventual_get() {
             keyspace: Some(default_ks()),
             key: Some(str_key(&["k1"])),
             consistency: v1::ReadConsistency::Eventual as i32,
+            as_of_micros: None,
         })
         .await
         .expect_err("restarted node must block Eventual Get on already-dropped keyspace");

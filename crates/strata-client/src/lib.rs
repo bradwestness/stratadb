@@ -18,6 +18,11 @@ mod wire;
 pub use auth::{AccessToken, FnTokenProvider, TokenCache, TokenFuture, TokenProvider};
 pub use client::index::{INDEX_SCHEMA_CACHE_TTL, IndexScanOptions};
 pub use client::query::MAX_GET_MANY_CONCURRENCY;
+pub use client::query_ext::{
+    AggregateBucket, AggregateOp, AggregateOptions, AggregateResult, AggregateScalar,
+    AggregateSpec, HistoryEntry, HistoryOptions, HistoryPage, WatchChangeEvent, WatchItemEvent,
+    WatchOptions, WatchStream, WatchTransitionKind,
+};
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
 pub use crypto::FieldEncryptor;
 pub use embedded::EmbeddedClient;

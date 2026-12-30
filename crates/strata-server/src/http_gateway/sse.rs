@@ -358,7 +358,7 @@ async fn write_sse_item_result<S: AsyncWrite + Unpin>(
     }
 }
 
-const fn sse_headers() -> &'static str {
+pub(super) const fn sse_headers() -> &'static str {
     concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream\r\n",
@@ -368,7 +368,7 @@ const fn sse_headers() -> &'static str {
     )
 }
 
-fn heartbeat_payload(ctx: &ServerContext) -> Value {
+pub(super) fn heartbeat_payload(ctx: &ServerContext) -> Value {
     serde_json::json!({
         "node_id": ctx.node_id,
         "zone": ctx.zone,
