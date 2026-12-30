@@ -104,17 +104,31 @@ impl PartitionRegistry {
     /// Returns all currently active mounted partitions across all dynamic keyspaces.
     pub async fn list_all_active(&self) -> Vec<Arc<MountedPartition>> {
         let guard = self.inner.read().await;
-        let mut out = Vec::new();
-        for ids in guard.by_keyspace.values() {
-            for id in ids {
-                if let Some(part) = guard.by_id.get(id) {
-                    out.push(Arc::clone(part));
-                }
-            }
-        }
-        out
+        collect_active_partitions(&guard)
     }
 
+    /// Returns active mounted partitions without blocking when the registry lock is contended.
+    #[must_use]
+    pub fn list_all_active_nonblocking(&self) -> Vec<Arc<MountedPartition>> {
+        self.inner
+            .try_read()
+            .map_or_else(|_| Vec::new(), |guard| collect_active_partitions(&guard))
+    }
+}
+
+fn collect_active_partitions(guard: &RegistryInner) -> Vec<Arc<MountedPartition>> {
+    let mut out = Vec::new();
+    for ids in guard.by_keyspace.values() {
+        for id in ids {
+            if let Some(part) = guard.by_id.get(id) {
+                out.push(Arc::clone(part));
+            }
+        }
+    }
+    out
+}
+
+impl PartitionRegistry {
     /// Returns `true` if this registry hosts at least one active partition for `(ns, ks)`.
     pub async fn has_keyspace(&self, namespace: &str, keyspace: &str) -> bool {
         self.inner

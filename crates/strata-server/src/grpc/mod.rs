@@ -101,6 +101,7 @@ pub struct ServerContext {
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
     backpressure: backpressure::BackpressureState,
+    pub metrics: Arc<crate::observability::ServerMetrics>,
     pub(crate) require_degraded_archive: bool,
     pub(crate) staged_a5: Option<ProtectedStreams>,
     pub(crate) shared_only_a5: bool,
@@ -168,6 +169,7 @@ impl ServerContext {
             archive_source: RwLock::new(None),
             archive_durability: ArchiveDurability::default(),
             backpressure: backpressure::BackpressureState::default(),
+            metrics: Arc::new(crate::observability::ServerMetrics::default()),
             require_degraded_archive: false,
             staged_a5: None,
             shared_only_a5: false,
@@ -257,8 +259,15 @@ impl ServerContext {
         &self,
         store: &PartitionDocumentStore,
     ) -> BackpressureDecision {
-        self.backpressure
-            .evaluate_store(store, self.env.clock().now())
+        let decision = self
+            .backpressure
+            .evaluate_store(store, self.env.clock().now());
+        match decision {
+            BackpressureDecision::Allow => {}
+            BackpressureDecision::Throttle { .. } => self.metrics.record_backpressure_throttled(),
+            BackpressureDecision::Reject { .. } => self.metrics.record_backpressure_rejected(),
+        }
+        decision
     }
 
     /// Subscribes to the node's graceful shutdown signal.

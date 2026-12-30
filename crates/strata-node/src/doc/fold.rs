@@ -132,6 +132,13 @@ impl PartitionDocumentStore {
             attempt: Mutex::new(None),
         })
     }
+
+    /// Returns the number of committed applied log entries not yet folded into an SST base.
+    #[must_use]
+    pub fn unfolded_entries(&self) -> u64 {
+        let applied = self.applied_position().min(self.owner().commit_index()).0;
+        applied.saturating_sub(self.state.base_applied_position().0)
+    }
 }
 
 impl CommittedFold {

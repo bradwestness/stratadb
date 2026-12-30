@@ -3,7 +3,7 @@
 //! publishes `capabilities.draining` immediately without heartbeat sequence races.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use strata_node::coord::{LivenessRenewer, NodeCapabilities};
@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::env::ServerEnv;
 use crate::grpc::wait_for_shutdown;
+use crate::observability::{ObjectStoreOp, ServerMetrics};
 
 /// Default interval between periodic `cluster/nodes/{node_id}` liveness renewals.
 const LIVENESS_RENEW_INTERVAL: Duration = Duration::from_secs(3);
@@ -44,8 +45,15 @@ pub(super) fn spawn_liveness_task(
     env: Arc<ServerEnv>,
     renewer: Arc<Mutex<LivenessRenewer>>,
     shutdown_rx: watch::Receiver<bool>,
+    metrics: Arc<ServerMetrics>,
 ) -> JoinHandle<()> {
-    spawn_shared_liveness_task_with_interval(env, renewer, shutdown_rx, LIVENESS_RENEW_INTERVAL)
+    spawn_shared_liveness_task_with_interval(
+        env,
+        renewer,
+        shutdown_rx,
+        LIVENESS_RENEW_INTERVAL,
+        Some(metrics),
+    )
 }
 
 #[cfg(test)]
@@ -60,6 +68,7 @@ pub(crate) fn spawn_liveness_task_with_interval<E: Env + 'static>(
         Arc::new(Mutex::new(renewer)),
         shutdown_rx,
         interval,
+        None,
     )
 }
 
@@ -68,6 +77,7 @@ fn spawn_shared_liveness_task_with_interval<E: Env + 'static>(
     renewer: Arc<Mutex<LivenessRenewer>>,
     mut shutdown_rx: watch::Receiver<bool>,
     interval: Duration,
+    metrics: Option<Arc<ServerMetrics>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -79,6 +89,7 @@ fn spawn_shared_liveness_task_with_interval<E: Env + 'static>(
             if *shutdown_rx.borrow() {
                 break;
             }
+            let started = Instant::now();
             let renew_fut = async {
                 let mut guard = renewer.lock().await;
                 guard.renew(env.as_ref()).await
@@ -87,6 +98,9 @@ fn spawn_shared_liveness_task_with_interval<E: Env + 'static>(
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => break,
                 res = renew_fut => {
+                    if let Some(ref m) = metrics {
+                        m.record_object_store_op(ObjectStoreOp::Put, started.elapsed(), res.is_ok());
+                    }
                     if let Err(err) = res {
                         tracing::warn!(error = %err, "periodic node liveness renewal failed");
                     }

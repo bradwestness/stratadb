@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::grpc::{ServerContext, wait_for_shutdown};
+use crate::observability::ObjectStoreOp;
 
 const DR_MIRROR_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
@@ -88,7 +89,11 @@ pub(crate) async fn mirror_once(ctx: &ServerContext) -> Result<Option<MirrorFlus
         return Ok(None);
     };
     let primary = ctx.env.primary_store();
-    let paths = list_all_primary_paths(primary).await?;
+    let list_start = Instant::now();
+    let list_res = list_all_primary_paths(primary).await;
+    ctx.metrics
+        .record_object_store_op(ObjectStoreOp::List, list_start.elapsed(), list_res.is_ok());
+    let paths = list_res?;
     let (metadata_paths, immutable_paths) = partition_mirror_paths(paths);
 
     let mut state = ctx.dr_mirror.lock().await;
@@ -107,9 +112,21 @@ pub(crate) async fn mirror_once(ctx: &ServerContext) -> Result<Option<MirrorFlus
 
     // Priority 2: mirror unconfirmed immutable objects, resuming after the previous cursor if capped.
     enqueue_immutable_paths(&mut state, immutable_paths, &mut batch)?;
+    ctx.metrics
+        .set_dr_mirror_pending(state.mirror.stats().pending);
 
+    let flush_start = Instant::now();
     let report = state.mirror.flush_all(primary, secondary).await;
+    if report.uploaded > 0 || report.failed > 0 {
+        ctx.metrics.record_object_store_op(
+            ObjectStoreOp::Put,
+            flush_start.elapsed(),
+            report.failed == 0,
+        );
+    }
     confirm_flushed_items(&mut state, batch);
+    ctx.metrics
+        .set_dr_mirror_pending(state.mirror.stats().pending);
     Ok(Some(report))
 }
 

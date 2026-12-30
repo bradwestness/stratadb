@@ -303,6 +303,7 @@ async fn permanent_staged_startup_failure_stops_liveness() {
         Arc::clone(&ctx.env),
         Arc::new(tokio::sync::Mutex::new(renewer)),
         ctx.subscribe_shutdown(),
+        Arc::clone(&ctx.metrics),
     );
     let failed = spawn_partition_task(&ctx, Some(takeover), None, startup)
         .await
