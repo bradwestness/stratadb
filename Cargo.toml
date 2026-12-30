@@ -11,6 +11,7 @@ members = [
     "crates/strata-server",
     "crates/strata-client",
     "crates/strata-cli",
+    "crates/strata-bench",
     "crates/strata-conformance",
     "scripts/code-quality",
 ]
