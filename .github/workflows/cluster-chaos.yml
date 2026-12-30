@@ -5,6 +5,10 @@ on:
     inputs:
       mode:
         description: "Node execution mode (process or container)"
+        type: choice
+        options:
+          - process
+          - container
         required: false
         default: "process"
       bench_secs:
@@ -15,6 +19,10 @@ on:
         description: "Seconds per chaos verification phase"
         required: false
         default: "15"
+      scenarios:
+        description: "Scenarios to run (all or csv of rf3,stateless,rf2,protected-archive,net-partition)"
+        required: false
+        default: "all"
   schedule:
     - cron: "0 6 * * 0"
 
@@ -23,7 +31,7 @@ permissions:
 
 jobs:
   cluster-chaos:
-    name: 3-Node RF=3 + S3 Integration & Chaos
+    name: Multi-Node S3 Integration, Failover & Cold-Start Chaos
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -32,12 +40,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run 3-node RF=3 + VersityGW integration, benchmark, and chaos suite
+      - name: Run multi-node S3 integration, failover, cold-start, and chaos suite
         run: |
           ./scripts/run-cluster-integration.sh \
             --mode "${{ inputs.mode || 'process' }}" \
             --bench-secs "${{ inputs.bench_secs || '5' }}" \
             --chaos-secs "${{ inputs.chaos_secs || '15' }}" \
+            --scenarios "${{ inputs.scenarios || 'all' }}" \
             --reports-dir ./cluster-bench-reports
       - name: Upload benchmark & chaos JSON reports
         if: always()
