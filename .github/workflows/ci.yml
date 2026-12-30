@@ -16,11 +16,12 @@ concurrency:
 jobs:
   # Job-level path filtering (never workflow-level `paths:`) so GitHub branch
   # protection's required `rust` check reports Skipped (= pass) instead of
-  # hanging in Pending on docs-only PRs.
+  # hanging in Pending on docs-only or site-only PRs.
   changes:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      quality: ${{ steps.filter.outputs.quality }}
       emulators: ${{ steps.filter.outputs.emulators }}
       emulator_image: ${{ steps.filter.outputs.emulator_image }}
     steps:
@@ -40,6 +41,7 @@ jobs:
           set -euo pipefail
           fail_safe_all() {
             echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "quality=false" >> "$GITHUB_OUTPUT"
             echo "emulators=true" >> "$GITHUB_OUTPUT"
             echo "emulator_image=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -61,12 +63,28 @@ jobs:
           fi
 
           RUST="false"
+          QUALITY="false"
           EMULATORS="false"
           EMULATOR_IMAGE="false"
           shopt -s nocasematch
           while IFS= read -r -d '' file; do
             case "$file" in
-              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|examples/rust-catalog/*|proto/*|scripts/*|.github/workflows/ci.yml|*.rs|*.py|*.sh|*.proto|*.html|*.css|*.js|*.mjs|*.cjs|*.jsx|*.ts|*.tsx|*.go|*.java|*.kt|*.cs)
+              docs/*|assets/*|site/dist/*|*.md|LICENSE)
+                continue
+                ;;
+            esac
+            case "$file" in
+              site/*|sdks/*|examples/aspire-catalog/*)
+                case "$file" in
+                  *.html|*.css|*.js|*.mjs|*.cjs|*.jsx|*.ts|*.tsx|*.trn|*.py|*.go|*.java|*.kt|*.cs|*.sh)
+                    QUALITY="true"
+                    ;;
+                esac
+                continue
+                ;;
+            esac
+            case "$file" in
+              Cargo.toml|Cargo.lock|clippy.toml|rustfmt.toml|.cargo/*|crates/*|examples/rust-catalog/*|proto/*|scripts/*|.github/workflows/ci.yml|*.rs|*.proto|*.sh)
                 RUST="true"
                 ;;
             esac
@@ -82,10 +100,33 @@ jobs:
             esac
           done < "$changed"
 
-          echo "Detected: rust=${RUST} emulators=${EMULATORS} emulator_image=${EMULATOR_IMAGE}"
+          if [ "$RUST" = "true" ]; then
+            QUALITY="false"
+          fi
+
+          echo "Detected: rust=${RUST} quality=${QUALITY} emulators=${EMULATORS} emulator_image=${EMULATOR_IMAGE}"
           echo "rust=${RUST}" >> "$GITHUB_OUTPUT"
+          echo "quality=${QUALITY}" >> "$GITHUB_OUTPUT"
           echo "emulators=${EMULATORS}" >> "$GITHUB_OUTPUT"
           echo "emulator_image=${EMULATOR_IMAGE}" >> "$GITHUB_OUTPUT"
+
+  code-quality:
+    name: Source file size gate (non-Rust changes)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.quality == 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check source file sizes and cyclomatic complexity
+        env:
+          STRATA_QUALITY_BASE_REF: >-
+            ${{ github.event.pull_request.base.sha ||
+                (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || '' }}
+        run: ./scripts/check-code-quality.sh
 
   rust:
     runs-on: ubuntu-latest
