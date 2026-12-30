@@ -1,17 +1,17 @@
-//! Non-blocking pure-Rust OpenTelemetry OTLP/HTTP JSON trace & metrics exporter.
+//! Non-blocking pure-Rust OpenTelemetry OTLP/HTTP JSON trace, log, and metrics exporter.
 //!
 //! Configured via standard OpenTelemetry environment variables:
-//! - `OTEL_EXPORTER_OTLP_ENDPOINT` (base URL, appends `/v1/traces` and `/v1/metrics`)
-//! - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+//! - `OTEL_EXPORTER_OTLP_ENDPOINT` (base URL, appends `/v1/traces`, `/v1/logs`, and `/v1/metrics`)
+//! - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+//! - `OTEL_TRACES_EXPORTER=none` / `OTEL_LOGS_EXPORTER=none` / `OTEL_METRICS_EXPORTER=none`
 //! - `OTEL_EXPORTER_OTLP_HEADERS` (`k1=v1,k2=v2`)
 //! - `OTEL_SERVICE_NAME` (defaults to `strata-node`)
 //! - `OTEL_METRIC_EXPORT_INTERVAL` (milliseconds, default `15000`, clamped to `1000..=300000`)
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::field::{Field, Visit};
@@ -23,14 +23,16 @@ use uuid::Uuid;
 
 use crate::grpc::ServerContext;
 
-use super::otlp_payload::{
-    FinishedSpan, ResourceInfo, build_metrics_payload, build_traces_payload,
+use super::otlp_export::{
+    build_http_client, run_batched_exporter, run_metrics_exporter, unix_nanos_now,
 };
+use super::otlp_logs::{
+    EventFieldRecorder, LOG_CHANNEL_CAPACITY, LogRecordEvent, build_logs_payload,
+    severity_for_level,
+};
+use super::otlp_payload::{FinishedSpan, ResourceInfo, build_traces_payload};
 
 const SPAN_CHANNEL_CAPACITY: usize = 2048;
-const SPAN_BATCH_SIZE: usize = 128;
-const SPAN_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_METRIC_INTERVAL_MS: u64 = 15_000;
 const MIN_METRIC_INTERVAL_MS: u64 = 1_000;
 const MAX_METRIC_INTERVAL_MS: u64 = 300_000;
@@ -39,6 +41,7 @@ const MAX_METRIC_INTERVAL_MS: u64 = 300_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtlpConfig {
     pub traces_endpoint: Option<String>,
+    pub logs_endpoint: Option<String>,
     pub metrics_endpoint: Option<String>,
     pub headers: Vec<(String, String)>,
     pub service_name: String,
@@ -47,7 +50,7 @@ pub struct OtlpConfig {
 
 impl OtlpConfig {
     /// Reads standard `OTEL_EXPORTER_OTLP_*` environment variables. Returns `None` when
-    /// no trace or metric OTLP endpoint is configured.
+    /// no trace, log, or metric OTLP endpoint is configured.
     #[must_use]
     pub fn from_env() -> Option<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -59,15 +62,28 @@ impl OtlpConfig {
         let base = lookup("OTEL_EXPORTER_OTLP_ENDPOINT")
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty());
-        let traces_endpoint = lookup("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| base.as_ref().map(|b| format!("{b}/v1/traces")));
-        let metrics_endpoint = lookup("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| base.as_ref().map(|b| format!("{b}/v1/metrics")));
-        if traces_endpoint.is_none() && metrics_endpoint.is_none() {
+        let traces_endpoint = resolve_signal_endpoint(
+            &lookup,
+            "OTEL_TRACES_EXPORTER",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            base.as_deref(),
+            "/v1/traces",
+        );
+        let logs_endpoint = resolve_signal_endpoint(
+            &lookup,
+            "OTEL_LOGS_EXPORTER",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            base.as_deref(),
+            "/v1/logs",
+        );
+        let metrics_endpoint = resolve_signal_endpoint(
+            &lookup,
+            "OTEL_METRICS_EXPORTER",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            base.as_deref(),
+            "/v1/metrics",
+        );
+        if traces_endpoint.is_none() && logs_endpoint.is_none() && metrics_endpoint.is_none() {
             return None;
         }
         let service_name = lookup("OTEL_SERVICE_NAME")
@@ -82,12 +98,29 @@ impl OtlpConfig {
             .clamp(MIN_METRIC_INTERVAL_MS, MAX_METRIC_INTERVAL_MS);
         Some(Self {
             traces_endpoint,
+            logs_endpoint,
             metrics_endpoint,
             headers,
             service_name,
             metric_export_interval: Duration::from_millis(interval_ms),
         })
     }
+}
+
+fn resolve_signal_endpoint(
+    lookup: &impl Fn(&str) -> Option<String>,
+    exporter_var: &str,
+    signal_endpoint_var: &str,
+    base: Option<&str>,
+    suffix: &str,
+) -> Option<String> {
+    if lookup(exporter_var).is_some_and(|v| v.trim().eq_ignore_ascii_case("none")) {
+        return None;
+    }
+    lookup(signal_endpoint_var)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| base.map(|b| format!("{b}{suffix}")))
 }
 
 /// Parses `k1=v1,k2=v2` `OTEL_EXPORTER_OTLP_HEADERS` values.
@@ -103,9 +136,11 @@ pub fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `tracing_subscriber::Layer` capturing spans and sending finished spans into a bounded queue.
+/// `tracing_subscriber::Layer` capturing `strata_*` spans and trace-correlated log events
+/// into bounded non-blocking queues for OTLP/HTTP export.
 pub(crate) struct OtlpTraceLayer {
-    tx: mpsc::Sender<FinishedSpan>,
+    trace_tx: Option<mpsc::Sender<FinishedSpan>>,
+    log_tx: Option<mpsc::Sender<LogRecordEvent>>,
 }
 
 struct SpanTiming {
@@ -187,11 +222,48 @@ where
         }
     }
 
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        let Some(ref log_tx) = self.log_tx else {
+            return;
+        };
+        let meta = event.metadata();
+        if !meta.target().starts_with("strata_") {
+            return;
+        }
+        let mut recorder = EventFieldRecorder::default();
+        event.record(&mut recorder);
+        let (trace_id, span_id) = ctx
+            .lookup_current()
+            .and_then(|span| {
+                span.extensions()
+                    .get::<SpanTiming>()
+                    .map(|t| (Some(t.trace_id.clone()), Some(t.span_id.clone())))
+            })
+            .unwrap_or((None, None));
+        let (severity_number, severity_text) = severity_for_level(*meta.level());
+        let record = LogRecordEvent {
+            time_unix_nano: unix_nanos_now(),
+            severity_number,
+            severity_text,
+            body: recorder.message.unwrap_or_else(|| meta.name().to_owned()),
+            target: meta.target().to_owned(),
+            file: meta.file().map(str::to_owned),
+            line: meta.line(),
+            attributes: recorder.attributes,
+            trace_id,
+            span_id,
+        };
+        let _ = log_tx.try_send(record);
+    }
+
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(&id) else {
             return;
         };
         let Some(timing) = span.extensions_mut().remove::<SpanTiming>() else {
+            return;
+        };
+        let Some(ref trace_tx) = self.trace_tx else {
             return;
         };
         let meta = span.metadata();
@@ -206,7 +278,7 @@ where
             attributes: timing.attributes,
             is_error: timing.is_error,
         };
-        let _ = self.tx.try_send(finished);
+        let _ = trace_tx.try_send(finished);
     }
 }
 
@@ -215,39 +287,59 @@ pub struct OtlpHandle {
     config: OtlpConfig,
     shutdown_tx: watch::Sender<bool>,
     trace_task: Option<JoinHandle<()>>,
+    log_task: Option<JoinHandle<()>>,
     metric_task: Option<JoinHandle<()>>,
 }
 
 impl OtlpHandle {
-    /// Creates an [`OtlpTraceLayer`] and background trace exporter task for `config`.
+    /// Creates an [`OtlpTraceLayer`] and background trace/log exporter tasks for `config`.
     pub(crate) fn start_traces(config: OtlpConfig) -> (Option<OtlpTraceLayer>, Self) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (layer, trace_task) = match config.traces_endpoint.clone() {
+        let resource = ResourceInfo {
+            service_name: config.service_name.clone(),
+            node_id: None,
+            zone: None,
+        };
+        let (trace_tx, trace_task) = match config.traces_endpoint.clone() {
             Some(endpoint) => {
                 let (tx, rx) = mpsc::channel(SPAN_CHANNEL_CAPACITY);
                 let client = build_http_client(&config.headers);
-                let resource = ResourceInfo {
-                    service_name: config.service_name.clone(),
-                    node_id: None,
-                    zone: None,
-                };
-                let task = tokio::spawn(run_trace_exporter(
+                let res = resource.clone();
+                let task = tokio::spawn(run_batched_exporter(
                     client,
                     endpoint,
-                    resource,
                     rx,
-                    shutdown_rx,
+                    shutdown_rx.clone(),
+                    move |batch| build_traces_payload(&res, batch),
                 ));
-                (Some(OtlpTraceLayer { tx }), Some(task))
+                (Some(tx), Some(task))
             }
             None => (None, None),
         };
+        let (log_tx, log_task) = match config.logs_endpoint.clone() {
+            Some(endpoint) => {
+                let (tx, rx) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+                let client = build_http_client(&config.headers);
+                let task = tokio::spawn(run_batched_exporter(
+                    client,
+                    endpoint,
+                    rx,
+                    shutdown_rx,
+                    move |batch| build_logs_payload(&resource, batch),
+                ));
+                (Some(tx), Some(task))
+            }
+            None => (None, None),
+        };
+        let layer =
+            (trace_tx.is_some() || log_tx.is_some()).then_some(OtlpTraceLayer { trace_tx, log_tx });
         (
             layer,
             Self {
                 config,
                 shutdown_tx,
                 trace_task,
+                log_task,
                 metric_task: None,
             },
         )
@@ -282,127 +374,13 @@ impl OtlpHandle {
         if let Some(task) = self.metric_task.take() {
             let _ = task.await;
         }
+        if let Some(task) = self.log_task.take() {
+            let _ = task.await;
+        }
         if let Some(task) = self.trace_task.take() {
             let _ = task.await;
         }
     }
-}
-
-async fn run_trace_exporter(
-    client: reqwest::Client,
-    endpoint: String,
-    resource: ResourceInfo,
-    mut rx: mpsc::Receiver<FinishedSpan>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut batch = Vec::with_capacity(SPAN_BATCH_SIZE);
-    let mut tick = tokio::time::interval(SPAN_FLUSH_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    while let Ok(span) = rx.try_recv() {
-                        batch.push(span);
-                        if batch.len() >= SPAN_BATCH_SIZE {
-                            flush_spans(&client, &endpoint, &resource, &mut batch).await;
-                        }
-                    }
-                    flush_spans(&client, &endpoint, &resource, &mut batch).await;
-                    break;
-                }
-            }
-            maybe_span = rx.recv() => {
-                let Some(span) = maybe_span else {
-                    flush_spans(&client, &endpoint, &resource, &mut batch).await;
-                    break;
-                };
-                batch.push(span);
-                if batch.len() >= SPAN_BATCH_SIZE {
-                    flush_spans(&client, &endpoint, &resource, &mut batch).await;
-                }
-            }
-            _ = tick.tick() => {
-                flush_spans(&client, &endpoint, &resource, &mut batch).await;
-            }
-        }
-    }
-}
-
-async fn flush_spans(
-    client: &reqwest::Client,
-    endpoint: &str,
-    resource: &ResourceInfo,
-    batch: &mut Vec<FinishedSpan>,
-) {
-    if batch.is_empty() {
-        return;
-    }
-    let payload = build_traces_payload(resource, batch);
-    batch.clear();
-    post_otlp_json(client, endpoint, &payload).await;
-}
-
-async fn run_metrics_exporter(
-    client: reqwest::Client,
-    endpoint: String,
-    resource: ResourceInfo,
-    ctx: Arc<ServerContext>,
-    interval: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let start_ns = unix_nanos_now();
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume the immediate first tick so metrics start exporting after one interval.
-    let _ = tick.tick().await;
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    let payload = build_metrics_payload(&resource, &ctx, start_ns, unix_nanos_now());
-                    post_otlp_json(&client, &endpoint, &payload).await;
-                    break;
-                }
-            }
-            _ = tick.tick() => {
-                let payload = build_metrics_payload(&resource, &ctx, start_ns, unix_nanos_now());
-                post_otlp_json(&client, &endpoint, &payload).await;
-            }
-        }
-    }
-}
-
-async fn post_otlp_json(client: &reqwest::Client, endpoint: &str, payload: &serde_json::Value) {
-    let Ok(body) = serde_json::to_vec(payload) else {
-        return;
-    };
-    let _ = client
-        .post(endpoint)
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await;
-}
-
-fn build_http_client(headers: &[(String, String)]) -> reqwest::Client {
-    crate::security::ensure_crypto_provider();
-    let mut map = HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            map.insert(name, val);
-        }
-    }
-    reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .default_headers(map)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 fn new_trace_id() -> String {
@@ -415,10 +393,4 @@ fn new_span_id() -> String {
         .unwrap_or(1)
         .max(1);
     format!("{low:016x}")
-}
-
-fn unix_nanos_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }

@@ -32,7 +32,7 @@ pub(crate) struct ResourceInfo {
 }
 
 impl ResourceInfo {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut attrs = vec![
             kv_str("service.name", &self.service_name),
             kv_str("service.version", env!("CARGO_PKG_VERSION")),
@@ -352,7 +352,7 @@ fn append_counter_metrics(
     ));
 }
 
-fn kv_str(key: &str, val: &str) -> Value {
+pub(crate) fn kv_str(key: &str, val: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": val } })
 }
 

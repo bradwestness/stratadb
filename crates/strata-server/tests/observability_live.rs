@@ -269,6 +269,7 @@ async fn otlp_metrics_exporter_flushes_resource_metrics_json_on_shutdown() {
 
     let otlp_cfg = OtlpConfig {
         traces_endpoint: None,
+        logs_endpoint: None,
         metrics_endpoint: Some(format!("http://{addr}/v1/metrics")),
         headers: Vec::new(),
         service_name: "strata-otlp-test".to_owned(),

@@ -3,6 +3,8 @@
 
 pub mod metrics;
 pub mod otlp;
+mod otlp_export;
+pub mod otlp_logs;
 pub mod otlp_payload;
 pub mod prometheus;
 #[cfg(test)]
