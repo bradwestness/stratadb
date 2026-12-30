@@ -155,4 +155,25 @@ Keyspaces can migrate live between stateless and replicated profiles without dat
   - Ready-to-use alert rules and a Grafana dashboard aligned to these exact series live under `deploy/observability/prometheus-alerts.yml` and `deploy/observability/grafana-dashboard.json`.
 - **OpenTelemetry OTLP/HTTP export (traces, logs & metrics):** Enabled automatically when `OTEL_EXPORTER_OTLP_ENDPOINT` (or per-signal `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set; individual signals can be opted out with `OTEL_{TRACES,LOGS,METRICS}_EXPORTER=none`. Exports `strata_*` tracing spans (`POST /v1/traces`), trace-correlated structured log records (`POST /v1/logs`, automatically stamped with the active `traceId`/`spanId` and OTel severity), and periodic/shutdown metrics snapshots (`POST /v1/metrics`) in standard OTLP/HTTP JSON format with `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, and `OTEL_METRIC_EXPORT_INTERVAL` support (compatible with OpenTelemetry Collector, Datadog, Splunk, Grafana Alloy/Tempo/Loki/Mimir, Jaeger, Honeycomb, and the .NET Aspire Dashboard).
 
+### Built-in Observability Console & Document Explorer (`GET /`)
+
+When `network.http_listen_addr` (or `--http-addr`) is enabled, `strata-node` serves a zero-dependency Web Console at `GET /` with four access modes controlled by `[network.web_ui]`, `--web-ui`, or `STRATA_WEB_UI`:
+
+| Mode | Default for | Capabilities |
+|---|---|---|
+| `observability` | Production `strata-node start` | Read-only live telemetry portal (KPI cards, write/read latency histograms, RPC throughput, reliability counters, hosted partition health, and `GetIndexAdvice`). Zero document browsing or write UI/scripts are served. |
+| `read-only` | Opt-in (`--web-ui read-only`) | Observability portal plus a read-only **Document Explorer** with a hierarchical `Namespace -> Keyspace -> Prefix` navigation tree, schema `key_levels` breadcrumbs, CEL filtering, `QueryMetrics`, and JSON inspection. No write controls are rendered. |
+| `full` | Local `strata-node dev` | Observability portal plus the read/write Document Explorer (`Scan` and `Put`). |
+| `disabled` | Opt-in (`--web-ui disabled`) | `GET /` and `GET /v1/console/catalog` return `404 Not Found`. `/healthz`, `/readyz`, and `/metrics` remain active. |
+
+When OIDC/RBAC is enabled on the node, `GET /v1/console/catalog` filters returned namespaces and keyspaces by the caller's read permissions, and the console header exposes an in-memory Bearer token drawer for authenticated inspection. Deep links support `?tab=explorer&ns=<namespace>&ks=<keyspace>&prefix=<a,b>` and `?theme=dark|light`.
+
+**Observability Portal:**
+
+![StrataDB Built-in Observability Portal](https://raw.githubusercontent.com/bradwestness/stratadb/main/assets/console-observability.png)
+
+**Read-Only Document Explorer (Namespace / Keyspace / Hierarchical Prefix Tree):**
+
+![StrataDB Read-Only Document Explorer](https://raw.githubusercontent.com/bradwestness/stratadb/main/assets/console-explorer.png)
+
 For low-level wire and protocol rules behind these procedures, see the repository specifications: [protocol.md](https://github.com/bradwestness/stratadb/blob/main/specs/protocol.md) and [formats.md](https://github.com/bradwestness/stratadb/blob/main/specs/formats.md).

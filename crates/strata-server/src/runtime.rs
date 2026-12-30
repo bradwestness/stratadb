@@ -452,6 +452,7 @@ fn build_server_context(
     );
     ctx.require_degraded_archive = network.require_degraded_archive;
     ctx.enable_auto_membership = network.enable_auto_membership;
+    ctx.web_ui = network.web_ui;
     ctx.configured_group_depth = network.group_depth;
     ctx.shared_only_a5 = network.shared_only_a5;
     ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;

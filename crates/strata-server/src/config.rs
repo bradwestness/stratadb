@@ -81,6 +81,21 @@ impl From<CliLogAdapter> for LogAdapterKind {
     }
 }
 
+/// CLI-selectable built-in Web Console mode (`GET /`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebUiMode {
+    /// Read-only observability & operations portal (default in production `start`).
+    #[default]
+    Observability,
+    /// Observability portal plus read-only Document Explorer (browse/scan only, no writes).
+    ReadOnly,
+    /// Observability portal plus read/write Document Explorer (`Scan`/`Put`; default in `dev`).
+    Full,
+    /// Disable `GET /` completely (`404 Not Found`); `/healthz`, `/readyz`, and `/metrics` remain active.
+    Disabled,
+}
+
 /// Top-level TOML configuration file for `strata-node`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ServerConfig {
@@ -153,6 +168,9 @@ pub struct NetworkConfig {
     /// Enable live automatic replication shrink/regrow and standard RF=2/RF=3 failover watchdog.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enable_auto_membership: bool,
+    /// Built-in Web Console mode served at `GET /` (`observability`, `full`, or `disabled`).
+    #[serde(default)]
+    pub web_ui: WebUiMode,
 }
 
 /// Operator-verified protection for full-profile archives in one generation.
@@ -196,6 +214,7 @@ impl Default for NetworkConfig {
             protected_archive: None,
             security: None,
             enable_auto_membership: false,
+            web_ui: WebUiMode::Observability,
         }
     }
 }
@@ -440,6 +459,9 @@ pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: boo
             secondary: None,
             log,
         },
-        network: NetworkConfig::default(),
+        network: NetworkConfig {
+            web_ui: WebUiMode::Full,
+            ..NetworkConfig::default()
+        },
     }
 }
