@@ -1,0 +1,48 @@
+name: Cluster Integration & Chaos
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Node execution mode (process or container)"
+        required: false
+        default: "process"
+      bench_secs:
+        description: "Seconds per benchmark phase"
+        required: false
+        default: "5"
+      chaos_secs:
+        description: "Seconds per chaos verification phase"
+        required: false
+        default: "15"
+  schedule:
+    - cron: "0 6 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  cluster-chaos:
+    name: 3-Node RF=3 + S3 Integration & Chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run 3-node RF=3 + VersityGW integration, benchmark, and chaos suite
+        run: |
+          ./scripts/run-cluster-integration.sh \
+            --mode "${{ inputs.mode || 'process' }}" \
+            --bench-secs "${{ inputs.bench_secs || '5' }}" \
+            --chaos-secs "${{ inputs.chaos_secs || '15' }}" \
+            --reports-dir ./cluster-bench-reports
+      - name: Upload benchmark & chaos JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-chaos-reports
+          path: ./cluster-bench-reports
+          if-no-files-found: ignore
