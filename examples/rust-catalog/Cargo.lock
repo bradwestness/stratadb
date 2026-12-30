@@ -2032,7 +2032,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata-rust-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-cloud"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "rustix",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-keys"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "serde",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2158,6 +2158,7 @@ dependencies = [
  "rand",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2181,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-substrate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "rand",
@@ -2596,6 +2597,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2605,12 +2616,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]
