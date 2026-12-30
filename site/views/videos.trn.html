@@ -1,0 +1,130 @@
+@extends('layouts/base.trn.html')
+@slot('prefix')../@endslot
+@slot('brand_href')../@endslot
+@slot('title')StrataDB Videos &amp; Architecture Walkthroughs@endslot
+@slot('head_meta')
+  <meta name="description" content="Watch the StrataDB YouTube video playlist covering architecture, hierarchical tuple keys, skip-scan, unified change feeds, and live chaos verification." />
+  <meta name="author" content="Brad Westness" />
+  <link rel="canonical" href="https://stratadb.westness.cc/videos/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="StrataDB" />
+  <meta property="og:title" content="StrataDB Videos &amp; Architecture Walkthroughs" />
+  <meta property="og:description" content="Architecture deep dives, live demos, benchmarks, and SDK walkthroughs for StrataDB." />
+  <meta property="og:url" content="https://stratadb.westness.cc/videos/" />
+  <meta property="og:image" content="https://stratadb.westness.cc/og-image.png" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="StrataDB Videos &amp; Architecture Walkthroughs" />
+  <meta name="twitter:description" content="Architecture deep dives, live demos, benchmarks, and SDK walkthroughs for StrataDB." />
+  <meta name="twitter:image" content="https://stratadb.westness.cc/og-image.png" />
+@endslot
+@slot('head_icons')
+  <link rel="apple-touch-icon" href="../assets/logo.png" />
+@endslot
+@slot('nav_links')
+  <a href="../">Home</a>
+  <a href="./" aria-current="page">Videos</a>
+  <a href="../api/">API Docs</a>
+  <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+  <a href="https://westness.cc/discord" title="Join #stratadb on the westness.cc Discord">Discord</a>
+  <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+@endslot
+@slot('content')
+  <section class="section">
+    <div class="container">
+      <div class="section-eyebrow">Video Series</div>
+      <h2>StrataDB Video Playlist</h2>
+      <p class="section-lead">
+        Architecture deep dives, live demos, chaos verification runs, and SDK walkthroughs for StrataDB.
+        Play the full YouTube playlist right here or jump straight to any chapter below.
+      </p>
+
+      <div class="video-card">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/videoseries?list=PLfZPwzrOYSCE&amp;rel=0"
+            title="StrataDB YouTube Video Playlist"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="5" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>
+            <span>StrataDB: Cloud-Agnostic Document Database in Rust (Playlist)</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://www.youtube.com/playlist?list=PLfZPwzrOYSCE" rel="noopener">
+              <span>Open Playlist on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt">
+    <div class="container">
+      <div class="section-eyebrow">Featured Episode</div>
+      <h2>Architecture &amp; Design Overview</h2>
+      <p class="section-lead">
+        A 2:28 visual tour of StrataDB's two-layer peer and object-store architecture, ordered tuple keys with
+        skip-scan, unified commit-log change feed, deterministic simulation, and live 3-node RF=3 chaos testing.
+      </p>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/LihyfUEW2so?t=0" rel="noopener"><code>0:00</code> <span>Intro &amp; Overview</span></a></li>
+            <li><a href="https://youtu.be/LihyfUEW2so?t=3" rel="noopener"><code>0:03</code> <span>Object-Store Architecture &amp; Storage Tiers</span></a></li>
+            <li><a href="https://youtu.be/LihyfUEW2so?t=38" rel="noopener"><code>0:38</code> <span>Hierarchical Tuple Keys, Skip-Scan &amp; Atomic Patch</span></a></li>
+            <li><a href="https://youtu.be/LihyfUEW2so?t=67" rel="noopener"><code>1:07</code> <span>Unified Commit Log, Live Watch &amp; Time-Travel</span></a></li>
+            <li><a href="https://youtu.be/LihyfUEW2so?t=96" rel="noopener"><code>1:36</code> <span>Deterministic Simulation &amp; Live Chaos Proof</span></a></li>
+            <li><a href="https://youtu.be/LihyfUEW2so?t=126" rel="noopener"><code>2:06</code> <span>SDK Ecosystem, Emulator &amp; Quickstart</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Try It Locally</span>
+          </h3>
+          <p>
+            Follow along with any video using a single zero-config local node or the distroless Testcontainer and
+            .NET Aspire emulator image.
+          </p>
+          <ul class="card-list">
+            <li>Local node: <code>cargo run -p strata-server -- dev</code></li>
+            <li>Emulator OCI: <code>ghcr.io/bradwestness/stratadb-emulator</code></li>
+            <li>Official SDKs: Rust, .NET, TypeScript (JSR), Python, Go, and JVM</li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/LihyfUEW2so" rel="noopener">
+              <span>Watch Overview on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="../api/">
+              <span>Browse Rust API Docs</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+@endslot
+@slot('footer_brand')MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://westness.cc">Brad Westness</a>@endslot
+@slot('footer_links')
+  <a href="../">Home</a>
+  <a href="../api/">API Docs</a>
+  <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
+  <a href="https://github.com/bradwestness/stratadb">GitHub</a>
+@endslot

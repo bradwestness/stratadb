@@ -37,6 +37,7 @@
   <a class="nav-section-link" href="#schema">Schema</a>
   <a class="nav-section-link" href="#compare">Compare</a>
   <span class="nav-sep" aria-hidden="true"></span>
+  <a href="videos/">Videos</a>
   <a href="api/">API Docs</a>
   <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
   <a href="https://westness.cc/discord" title="Join #stratadb on the westness.cc Discord">Discord</a>
@@ -49,6 +50,7 @@
     </div>
     <ul class="elevation-stops">
       <li><a class="elevation-stop is-active" href="#overview" data-section="overview"><span class="elevation-label">00 / Overview</span><span class="elevation-tick"></span></a></li>
+      <li><a class="elevation-stop" href="#video" data-section="video"><span class="elevation-label">Video</span><span class="elevation-tick"></span></a></li>
       <li><a class="elevation-stop" href="#pillars" data-section="pillars"><span class="elevation-label">01 / Architecture</span><span class="elevation-tick"></span></a></li>
       <li><a class="elevation-stop" href="#quickstart" data-section="quickstart"><span class="elevation-label">02 / Quickstart</span><span class="elevation-tick"></span></a></li>
       <li><a class="elevation-stop" href="#tiers" data-section="tiers"><span class="elevation-label">03 / Tiers</span><span class="elevation-tick"></span></a></li>
@@ -59,6 +61,7 @@
 @endslot
 @slot('content')
   @include('partials/hero.trn.html')
+  @include('partials/video.trn.html')
   @include('partials/pillars.trn.html')
   @include('partials/quickstart.trn.html')
   @include('partials/tiers.trn.html')
@@ -67,6 +70,7 @@
 @endslot
 @slot('footer_brand')MIT Licensed &middot; Built in Rust 2024 &middot; by <a href="https://westness.cc">Brad Westness</a>@endslot
 @slot('footer_links')
+  <a href="videos/">Videos</a>
   <a href="api/">API Docs</a>
   <a href="https://github.com/bradwestness/stratadb/wiki">Wiki</a>
   <a href="https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md">Changelog</a>
