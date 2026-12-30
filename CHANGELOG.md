@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 ### Changed
 - **Project Site Migrated to Terrane Slipform + Tarmac + Browser Wasm (`site/`, `.github/workflows/publish-docs.yml`)**:
   - Converted `stratadb.westness.cc` (`site/`) into a Z3-verified Terrane Slipform + Tarmac static site Plate (`site/_plate.trn.v.md`, `site/views/`) with `@theme('theme', '#f8fafc', '#0b111b')` zero-FOUC theme bootstrap and decomposed section partials.

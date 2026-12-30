@@ -33,7 +33,7 @@ docker run --rm -p 8080:8080 -p 7000:7000 \
 
 ```csharp
 await using var emulator = new ContainerBuilder()
-    .WithImage("ghcr.io/bradwestness/stratadb-emulator:0.3.0")
+    .WithImage("ghcr.io/bradwestness/stratadb-emulator:0.4.0")
     .WithPortBinding(8080, assignRandomHostPort: true)
     .WithPortBinding(7000, assignRandomHostPort: true)
     .WithWaitStrategy(Wait.ForUnixContainer()

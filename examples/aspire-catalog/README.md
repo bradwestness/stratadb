@@ -38,11 +38,11 @@ curl http://localhost:<api-port>/alerts
 ## Run Tests with Testcontainers
 
 ```bash
-# Spins up ghcr.io/bradwestness/stratadb-emulator:0.3.0 automatically via Testcontainers
+# Spins up ghcr.io/bradwestness/stratadb-emulator:0.4.0 automatically via Testcontainers
 STRATA_TESTCONTAINERS=1 dotnet run --project examples/aspire-catalog/Catalog.Tests
 
 # Or point at an already-running local strata-node HTTP gateway
 STRATA_TEST_URL=http://127.0.0.1:8080 dotnet run --project examples/aspire-catalog/Catalog.Tests
 ```
 
-> **Note:** Inside this repository, the example projects use `<ProjectReference>` to `sdks/dotnet/src/` so CI verifies live changes. In a standalone repository, replace those with `<PackageReference Include="StrataDb.Aspire.Hosting" Version="0.3.0" />` and `<PackageReference Include="StrataDb.Aspire" Version="0.3.0" />`.
+> **Note:** Inside this repository, the example projects use `<ProjectReference>` to `sdks/dotnet/src/` so CI verifies live changes. In a standalone repository, replace those with `<PackageReference Include="StrataDb.Aspire.Hosting" Version="0.4.0" />` and `<PackageReference Include="StrataDb.Aspire" Version="0.4.0" />`.

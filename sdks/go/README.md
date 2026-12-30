@@ -5,7 +5,7 @@ Zero-dependency Go SDK for [StrataDB](https://stratadb.westness.cc) built exclus
 ## Install
 
 ```bash
-go get github.com/bradwestness/stratadb/sdks/go@v0.3.0
+go get github.com/bradwestness/stratadb/sdks/go@v0.4.0
 ```
 
 ## Features
