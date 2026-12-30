@@ -87,8 +87,13 @@ pub(crate) async fn handle_http_op(
     };
     let mut payload = args.clone();
     if let Some(obj) = payload.as_object_mut() {
-        obj.entry("keyspace")
-            .or_insert_with(|| json!({ "namespace": ks.namespace, "keyspace": ks.keyspace }));
+        if matches!(op, "list_keyspaces") {
+            obj.entry("namespace")
+                .or_insert_with(|| Value::String(ks.namespace.clone()));
+        } else if !matches!(op, "create_keyspace") {
+            obj.entry("keyspace")
+                .or_insert_with(|| json!({ "namespace": ks.namespace, "keyspace": ks.keyspace }));
+        }
         if matches!(op, "put" | "patch" | "delete" | "batch")
             && !obj.contains_key("idempotency_key")
         {
@@ -108,9 +113,17 @@ const OP_PATHS: &[(&str, &str)] = &[
         "describe_keyspace",
         "/strata.v1.StrataAdmin/DescribeKeyspace",
     ),
+    ("create_keyspace", "/strata.v1.StrataAdmin/CreateKeyspace"),
+    ("list_keyspaces", "/strata.v1.StrataAdmin/ListKeyspaces"),
+    ("drop_keyspace", "/strata.v1.StrataAdmin/DropKeyspace"),
+    ("undrop_keyspace", "/strata.v1.StrataAdmin/UndropKeyspace"),
     ("ensure_consumer", "/strata.v1.StrataAdmin/EnsureConsumer"),
+    ("list_consumers", "/strata.v1.StrataAdmin/ListConsumers"),
+    ("drop_consumer", "/strata.v1.StrataAdmin/DropConsumer"),
+    ("get_index_advice", "/strata.v1.StrataAdmin/GetIndexAdvice"),
     ("put", "/strata.v1.StrataData/Put"),
     ("get", "/strata.v1.StrataData/Get"),
+    ("get_as_of", "/strata.v1.StrataData/Get"),
     ("get_many", "/strata.v1.StrataData/GetMany"),
     ("patch", "/strata.v1.StrataData/Patch"),
     ("delete", "/strata.v1.StrataData/Delete"),
@@ -118,7 +131,10 @@ const OP_PATHS: &[(&str, &str)] = &[
     ("scan", "/strata.v1.StrataData/Scan"),
     ("explain", "/strata.v1.StrataData/Explain"),
     ("snapshot", "/strata.v1.StrataData/Snapshot"),
+    ("history", "/strata.v1.StrataData/History"),
+    ("aggregate", "/strata.v1.StrataData/Aggregate"),
     ("subscribe", "/strata.v1.StrataFeed/Subscribe"),
+    ("watch", "/strata.v1.StrataFeed/Watch"),
     ("checkpoint", "/strata.v1.StrataFeed/Checkpoint"),
     ("get_checkpoints", "/strata.v1.StrataFeed/GetCheckpoints"),
 ];

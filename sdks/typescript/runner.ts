@@ -169,6 +169,72 @@ async function handle(req: RunnerReq): Promise<string> {
         const res = await requireClient().describeKeyspace(ks);
         return okResp(res.value, res.attempts);
       }
+      case "create_keyspace": {
+        const res = await requireClient().admin.createKeyspace(
+          args as Parameters<StrataClient["admin"]["createKeyspace"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "list_keyspaces": {
+        const res = await requireClient().admin.listKeyspaces(
+          args as Parameters<StrataClient["admin"]["listKeyspaces"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "drop_keyspace": {
+        const res = await requireClient().admin.dropKeyspace(
+          args as Parameters<StrataClient["admin"]["dropKeyspace"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "undrop_keyspace": {
+        const res = await requireClient().admin.undropKeyspace(
+          args as Parameters<StrataClient["admin"]["undropKeyspace"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "list_consumers": {
+        const res = await requireClient().admin.listConsumers(
+          args as Parameters<StrataClient["admin"]["listConsumers"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "drop_consumer": {
+        const res = await requireClient().admin.dropConsumer(
+          args as Parameters<StrataClient["admin"]["dropConsumer"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "get_index_advice": {
+        const res = await requireClient().admin.getIndexAdvice(
+          args as Parameters<StrataClient["admin"]["getIndexAdvice"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "get_as_of": {
+        const res = await requireClient().query.getAsOf(
+          args as Parameters<StrataClient["query"]["getAsOf"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "history": {
+        const res = await requireClient().query.history(
+          args as Parameters<StrataClient["query"]["history"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "aggregate": {
+        const res = await requireClient().query.aggregate(
+          args as Parameters<StrataClient["query"]["aggregate"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
+      case "watch": {
+        const res = await requireClient().query.watchBatch(
+          args as Parameters<StrataClient["query"]["watchBatch"]>[0],
+        );
+        return okResp(res.value, res.attempts);
+      }
       case "put": {
         const res = await requireClient().put(
           args as Parameters<StrataClient["put"]>[0],

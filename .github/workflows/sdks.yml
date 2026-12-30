@@ -61,7 +61,9 @@ jobs:
           deno task fmt:check
           deno task lint
           deno task check
-          deno task test
+          rm -rf cov
+          deno test --allow-net --allow-env --coverage=cov tests/
+          deno coverage cov --exclude='tests/'
 
       - name: Test Python SDK
         working-directory: sdks/python
@@ -71,7 +73,7 @@ jobs:
         working-directory: sdks/go
         run: |
           go vet ./...
-          go test -v ./...
+          go test -v -cover ./...
 
       - name: Test C# (.NET) SDK, Aspire Integrations & Example
         run: |
@@ -96,4 +98,7 @@ jobs:
           java -cp /tmp/strata-jvm-out io.stratadb.client.StrataSdkTest
 
       - name: Run 6-language live conformance matrix
-        run: cargo test -p strata-conformance --test cross_language_matrix -- --nocapture
+        run: |
+          cargo test -p strata-conformance --test cross_language_matrix -- --nocapture
+          cargo test -p strata-conformance --test auth_conformance_matrix -- --nocapture
+          cargo test -p strata-conformance --test query_admin_stream_matrix -- --nocapture

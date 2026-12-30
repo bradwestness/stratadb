@@ -124,6 +124,80 @@ public final class ConformanceRunner {
                     case "health" -> client.health();
                     case "get_routing" -> client.getRouting();
                     case "describe_keyspace" -> client.describeKeyspace(ns, ks);
+                    case "create_keyspace" ->
+                            client.admin()
+                                    .createKeyspace(
+                                            asMap(args.get("spec")),
+                                            !Boolean.FALSE.equals(args.get("if_not_exists")));
+                    case "list_keyspaces" ->
+                            client.admin()
+                                    .listKeyspaces(
+                                            args.get("namespace") instanceof String s ? s : null);
+                    case "drop_keyspace" ->
+                            client.admin()
+                                    .dropKeyspace(
+                                            ns,
+                                            ks,
+                                            args.get("grace_period_seconds") instanceof Number n
+                                                    ? n.longValue()
+                                                    : null);
+                    case "undrop_keyspace" -> client.admin().undropKeyspace(ns, ks);
+                    case "list_consumers" -> client.admin().listConsumers(ns, ks);
+                    case "drop_consumer" ->
+                            client.admin()
+                                    .dropConsumer(
+                                            String.valueOf(args.getOrDefault("consumer_group", "")),
+                                            Boolean.TRUE.equals(args.get("force")),
+                                            ns,
+                                            ks);
+                    case "get_index_advice" -> client.admin().getIndexAdvice(ns, ks);
+                    case "get_as_of" ->
+                            client.query()
+                                    .getAsOf(
+                                            asList(args.get("key")),
+                                            parseLong(args.get("as_of_micros")),
+                                            args.get("consistency") instanceof String s ? s : null,
+                                            ns,
+                                            ks);
+                    case "history" ->
+                            client.query()
+                                    .history(
+                                            asList(args.get("key")),
+                                            args.get("as_of_micros") instanceof Number n
+                                                    ? n.longValue()
+                                                    : null,
+                                            args.get("since_micros") instanceof Number n
+                                                    ? n.longValue()
+                                                    : null,
+                                            args.get("limit") instanceof Number n ? n.intValue() : 100,
+                                            Boolean.TRUE.equals(args.get("reverse")),
+                                            ns,
+                                            ks);
+                    case "aggregate" ->
+                            client.query()
+                                    .aggregate(
+                                            asList(args.get("pattern")),
+                                            asListOfMaps(args.get("metrics")),
+                                            asStringList(args.get("group_by")),
+                                            args.get("filter_cel") instanceof String s ? s : null,
+                                            Boolean.TRUE.equals(args.get("include_metrics")),
+                                            ns,
+                                            ks);
+                    case "watch" ->
+                            client.query()
+                                    .watchBatch(
+                                            asList(args.get("pattern")),
+                                            args.get("filter_cel") instanceof String s ? s : null,
+                                            Boolean.TRUE.equals(args.get("include_initial")),
+                                            args.get("partition_id") instanceof String s ? s : null,
+                                            args.get("max_items") instanceof Number n
+                                                    ? n.intValue()
+                                                    : 100,
+                                            args.get("wait_ms") instanceof Number n
+                                                    ? n.intValue()
+                                                    : 200,
+                                            ns,
+                                            ks);
                     case "put" -> client.put(args);
                     case "get" -> client.get(args);
                     case "get_many" -> client.getMany(args);
@@ -190,6 +264,35 @@ public final class ConformanceRunner {
             return n.longValue();
         }
         return Long.parseLong(String.valueOf(val));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> asMap(Object raw) {
+        return raw instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> asList(Object raw) {
+        return raw instanceof List<?> l ? (List<Object>) l : List.of();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> asListOfMaps(Object raw) {
+        if (!(raw instanceof List<?> l)) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>(l.size());
+        for (Object item : l) {
+            if (item instanceof Map<?, ?> m) out.add((Map<String, Object>) m);
+        }
+        return out;
+    }
+
+    private static List<String> asStringList(Object raw) {
+        if (!(raw instanceof List<?> l)) return null;
+        List<String> out = new ArrayList<>(l.size());
+        for (Object item : l) {
+            out.add(String.valueOf(item));
+        }
+        return out;
     }
 
     private static String okJson(Object value, int attempts) {

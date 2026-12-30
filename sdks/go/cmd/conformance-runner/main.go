@@ -203,6 +203,44 @@ func dispatchRPC(ctx context.Context, c *stratadb.Client, op string, args map[st
 		return c.GetRouting(ctx)
 	case "describe_keyspace":
 		return c.DescribeKeyspace(ctx, ns, ks)
+	case "create_keyspace":
+		spec, _ := args["spec"].(map[string]any)
+		ifNotExists := true
+		if b, ok := args["if_not_exists"].(bool); ok {
+			ifNotExists = b
+		}
+		return c.CreateKeyspace(ctx, spec, ifNotExists)
+	case "list_keyspaces":
+		nsArg, _ := args["namespace"].(string)
+		return c.ListKeyspaces(ctx, nsArg)
+	case "drop_keyspace":
+		var grace *uint64
+		if f, ok := args["grace_period_seconds"].(float64); ok {
+			g := uint64(f)
+			grace = &g
+		}
+		return c.DropKeyspace(ctx, ns, ks, grace)
+	case "undrop_keyspace":
+		return c.UndropKeyspace(ctx, ns, ks)
+	case "list_consumers":
+		return c.ListConsumers(ctx, ns, ks)
+	case "drop_consumer":
+		cg, _ := args["consumer_group"].(string)
+		force, _ := args["force"].(bool)
+		return c.DropConsumer(ctx, cg, force, ns, ks)
+	case "get_index_advice":
+		return c.GetIndexAdvice(ctx, ns, ks)
+	case "get_as_of":
+		key, _ := args["key"].([]any)
+		asOf, _ := args["as_of_micros"].(float64)
+		cons, _ := args["consistency"].(string)
+		return c.GetAsOf(ctx, key, int64(asOf), cons, ns, ks)
+	case "history":
+		return c.History(ctx, args)
+	case "aggregate":
+		return c.Aggregate(ctx, args)
+	case "watch":
+		return c.WatchBatch(ctx, args)
 	case "put":
 		return c.Put(ctx, args)
 	case "get":
