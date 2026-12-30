@@ -2,32 +2,55 @@
 //! [`crate::env::ServerEnv`]'s peer transport directory synchronized dynamically.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use strata_node::coord::{DEFAULT_LIVENESS_EXPIRY, LivenessRecord};
 use strata_node::ops::{DiscoveredPeer, PeerDiscovery};
 use strata_substrate::{Clock, Env};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Persistent per-node zero-seed discovery state shared across periodic ticks and control-plane
-/// RPCs so monotonic `unchanged_since` liveness expiry persists across calls.
-pub(crate) struct PeerDiscoveryState {
+struct PeerDiscoveryInner {
     discovery: PeerDiscovery,
     applied_peers: BTreeSet<String>,
+}
+
+/// Persistent per-node zero-seed discovery state shared across periodic ticks and control-plane
+/// RPCs so monotonic `unchanged_since` liveness expiry persists across calls, plus a non-blocking
+/// cached snapshot for `/metrics` and `/v1/console/cluster`.
+pub(crate) struct PeerDiscoveryState {
+    inner: AsyncMutex<PeerDiscoveryInner>,
+    cached: StdMutex<Vec<DiscoveredPeer>>,
 }
 
 impl Default for PeerDiscoveryState {
     fn default() -> Self {
         Self {
-            discovery: PeerDiscovery::new(DEFAULT_LIVENESS_EXPIRY),
-            applied_peers: BTreeSet::new(),
+            inner: AsyncMutex::new(PeerDiscoveryInner {
+                discovery: PeerDiscovery::new(DEFAULT_LIVENESS_EXPIRY),
+                applied_peers: BTreeSet::new(),
+            }),
+            cached: StdMutex::new(Vec::new()),
+        }
+    }
+}
+
+impl PeerDiscoveryState {
+    /// Returns the most recently discovered cluster node list without blocking on object storage.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Vec<DiscoveredPeer> {
+        self.cached.lock().map_or_default(|guard| guard.clone())
+    }
+
+    fn update_snapshot(&self, peers: Vec<DiscoveredPeer>) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = peers;
         }
     }
 }
@@ -64,19 +87,22 @@ pub(super) fn spawn_discovery_task(
 /// Performs one synchronous zero-seed discovery pass using the persistent tracker, updating
 /// `ctx.env`'s peer endpoint directory for live non-cut peers and removing expired peers.
 pub(crate) async fn refresh_peers_once(ctx: &ServerContext) -> Result<usize> {
-    let mut state = ctx.peer_discovery.lock().await;
+    let mut state = ctx.peer_discovery.inner.lock().await;
     poll_and_apply(ctx, &mut state).await
 }
 
 /// Discovers all currently live peers from `cluster/nodes/*` (including `ctx.node_id` itself)
 /// using the persistent monotonic liveness tracker.
 pub(crate) async fn discover_live_peers(ctx: &ServerContext) -> Result<Vec<DiscoveredPeer>> {
-    let mut state = ctx.peer_discovery.lock().await;
+    let mut state = ctx.peer_discovery.inner.lock().await;
     let _ = state
         .discovery
         .refresh(ctx.env.primary_store(), ctx.env.clock())
         .await?;
-    Ok(state.discovery.live_peers(ctx.env.clock().now()))
+    let now = ctx.env.clock().now();
+    ctx.peer_discovery
+        .update_snapshot(state.discovery.snapshot(now));
+    Ok(state.discovery.live_peers(now))
 }
 
 /// Polls `cluster/nodes/*` into a `node_id -> LivenessRecord` map of currently live peers using
@@ -84,20 +110,25 @@ pub(crate) async fn discover_live_peers(ctx: &ServerContext) -> Result<Vec<Disco
 pub(crate) async fn poll_live_records(
     ctx: &ServerContext,
 ) -> Result<BTreeMap<String, LivenessRecord>> {
-    let mut state = ctx.peer_discovery.lock().await;
-    let _ = state
-        .discovery
-        .refresh(ctx.env.primary_store(), ctx.env.clock())
-        .await?;
-    Ok(state.discovery.live_records(ctx.env.clock().now()))
-}
-
-async fn poll_and_apply(ctx: &ServerContext, state: &mut PeerDiscoveryState) -> Result<usize> {
+    let mut state = ctx.peer_discovery.inner.lock().await;
     let _ = state
         .discovery
         .refresh(ctx.env.primary_store(), ctx.env.clock())
         .await?;
     let now = ctx.env.clock().now();
+    ctx.peer_discovery
+        .update_snapshot(state.discovery.snapshot(now));
+    Ok(state.discovery.live_records(now))
+}
+
+async fn poll_and_apply(ctx: &ServerContext, state: &mut PeerDiscoveryInner) -> Result<usize> {
+    let _ = state
+        .discovery
+        .refresh(ctx.env.primary_store(), ctx.env.clock())
+        .await?;
+    let now = ctx.env.clock().now();
+    let snapshot = state.discovery.snapshot(now);
+    ctx.peer_discovery.update_snapshot(snapshot.clone());
     let endpoints = state.discovery.live_endpoint_map(now);
     let mut next_applied = BTreeSet::new();
     let mut updated = 0usize;
@@ -114,7 +145,7 @@ async fn poll_and_apply(ctx: &ServerContext, state: &mut PeerDiscoveryState) -> 
             updated += 1;
         }
     }
-    for peer in state.discovery.snapshot(now) {
+    for peer in snapshot {
         if !peer.live && peer.node_id != ctx.node_id {
             let _ = ctx.env.remove_peer(&peer.node_id);
         }

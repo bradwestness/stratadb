@@ -349,19 +349,46 @@
       .join('');
   }
 
+  function renderCluster(data) {
+    const body = document.getElementById('clusterBody');
+    const summary = document.getElementById('clusterSummary');
+    if (!body || !summary) return;
+    const nodes = (data && data.nodes) || [];
+    const liveCount = nodes.filter((n) => n.live).length;
+    const zones = new Set(nodes.map((n) => n.zone).filter(Boolean)).size;
+    summary.textContent = nodes.length <= 1
+      ? `${liveCount} live · standalone`
+      : `${liveCount}/${nodes.length} live · ${zones} zone(s)`;
+    body.innerHTML = nodes
+      .map((n) => {
+        const selfTag = n.is_self ? ' <span class="pill glacier" style="padding:1px 6px;font-size:10.5px">THIS NODE</span>' : '';
+        const st = n.draining
+          ? '<span class="pill warn"><span class="dot"></span>DRAINING</span>'
+          : n.live
+            ? '<span class="pill ok"><span class="dot"></span>LIVE</span>'
+            : '<span class="pill err"><span class="dot"></span>EXPIRED</span>';
+        const profs = (n.profiles || []).length ? n.profiles.map((p) => `<span class="schema-pill">${esc(p)}</span>`).join(' ') : `<span class="schema-pill">${esc(n.log_device || 'local')}</span>`;
+        const addr = n.advertise_addr ? esc(n.advertise_addr) : '<span style="color:var(--muted)">redacted</span>';
+        return `<tr><td class="mono">${esc(n.node_id)}${selfTag}</td><td class="mono">${esc(n.zone)}</td><td>${st}</td><td>${profs}</td><td class="num">#${Number(n.incarnation) || 1} · hb ${Number(n.heartbeat_seq) || 0}</td><td class="mono">${addr}</td></tr>`;
+      })
+      .join('');
+  }
+
   async function refreshAll() {
     if (inFlightRefresh) return;
     inFlightRefresh = true;
     try {
-      const [hRes, rRes, mRes] = await Promise.all([
+      const [hRes, rRes, mRes, cRes] = await Promise.all([
         fetch('/healthz'),
         fetch('/readyz'),
         fetch('/metrics'),
+        fetch('/v1/console/cluster', { headers: window.StrataConsole.getAuthHeaders() }),
       ]);
       state.health = await hRes.json();
       state.ready = await rRes.json();
       state.metrics = parsePrometheus(await mRes.text());
       renderMetrics(state.metrics, state.health, state.ready);
+      if (cRes.ok) renderCluster(await cRes.json());
       await refreshCatalogAndAdvice();
       document.getElementById('lastUpdated').textContent = `updated ${new Date().toLocaleTimeString()}`;
     } catch (err) {

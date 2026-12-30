@@ -20,6 +20,23 @@ pub fn render_prometheus(ctx: &ServerContext) -> String {
     render_reliability_metrics(&mut out, ctx);
     render_object_store_metrics(&mut out, ctx);
     let node_id = escape_prom_label(&ctx.node_id);
+    let live_nodes = ctx
+        .peer_discovery
+        .snapshot()
+        .iter()
+        .filter(|p| p.live)
+        .count()
+        .max(usize::from(ctx.is_ready()));
+    write_header(
+        &mut out,
+        "strata_cluster_live_nodes",
+        "gauge",
+        "Number of currently live nodes discovered in the cluster.",
+    );
+    let _ = writeln!(
+        out,
+        "strata_cluster_live_nodes{{node_id=\"{node_id}\"}} {live_nodes}"
+    );
     let host_snap = ctx.metrics.host_stats.snapshot();
     super::host_stats::render_host_metrics(&mut out, &node_id, &host_snap);
     out

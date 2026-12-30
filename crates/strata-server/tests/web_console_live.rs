@@ -3,6 +3,7 @@
 //! and RBAC-filtered `GET /v1/console/catalog`.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use strata_node::security::{AuthMode, JwtVerifier, OidcVerifierConfig, RbacPolicy};
@@ -51,6 +52,13 @@ async fn web_ui_disabled_returns_404_while_health_and_metrics_stay_active() {
         .unwrap();
     assert_eq!(catalog.status().as_u16(), 404);
 
+    let cluster = client
+        .get(format!("{base}/v1/console/cluster"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cluster.status().as_u16(), 404);
+
     let metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
     assert_eq!(metrics.status().as_u16(), 200);
     let readyz = client.get(format!("{base}/readyz")).send().await.unwrap();
@@ -81,6 +89,19 @@ async fn web_ui_observability_omits_explorer_and_write_controls() {
             .is_some_and(|v| v.contains("frame-ancestors 'none'"))
     );
     let html = resp.text().await.unwrap();
+    let icon = reqwest::Client::new()
+        .get(format!("{base}/assets/icon.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(icon.status().as_u16(), 200);
+    assert_eq!(
+        icon.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(html.contains(r#"src="/assets/icon.png""#));
 
     assert!(html.contains(r#"data-mode="observability""#));
     assert!(html.contains("StrataDB Inspector"));
@@ -144,6 +165,19 @@ async fn web_ui_read_only_serves_explorer_tree_without_write_controls() {
             .is_some_and(|v| v.contains("frame-ancestors 'none'"))
     );
     let html = resp.text().await.unwrap();
+    let icon = reqwest::Client::new()
+        .get(format!("{base}/assets/icon.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(icon.status().as_u16(), 200);
+    assert_eq!(
+        icon.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(html.contains(r#"src="/assets/icon.png""#));
 
     assert!(html.contains(r#"data-mode="read-only""#));
     assert!(html.contains("Read-Only Explorer"));
@@ -182,6 +216,19 @@ async fn web_ui_full_serves_explorer_and_put_editor() {
             .is_some_and(|v| v.contains("frame-ancestors 'none'"))
     );
     let html = resp.text().await.unwrap();
+    let icon = reqwest::Client::new()
+        .get(format!("{base}/assets/icon.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(icon.status().as_u16(), 200);
+    assert_eq!(
+        icon.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(html.contains(r#"src="/assets/icon.png""#));
 
     assert!(html.contains(r#"data-mode="full""#));
     assert!(html.contains(r#"id="view-explorer""#));
@@ -290,4 +337,114 @@ async fn console_catalog_lists_multi_namespace_schemas_and_respects_rbac() {
     );
 
     node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn console_cluster_exposes_discovered_sibling_nodes_and_redacts_addresses_under_auth() {
+    strata_server::security::ensure_crypto_provider();
+    let shared_dir = TempDir::new().unwrap();
+    let store_dir = shared_dir.path().join("store");
+    let j1_dir = shared_dir.path().join("j1");
+    let j2_dir = shared_dir.path().join("j2");
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    let mut cfg1 = dev_config("node-1".to_owned(), "us-west-2a".to_owned(), &j1_dir, false);
+    cfg1.substrate.primary = strata_server::config::PrimaryStoreConfig::Filesystem(
+        strata_server::config::FilesystemConfig {
+            adapter: strata_server::config::FilesystemTag::Filesystem,
+            path: store_dir.clone(),
+        },
+    );
+    "127.0.0.1:0".clone_into(&mut cfg1.network.listen_addr);
+    cfg1.network.http_listen_addr = Some("127.0.0.1:0".to_owned());
+    cfg1.network.web_ui = WebUiMode::Observability;
+
+    let mut cfg2 = dev_config("node-2".to_owned(), "us-west-2b".to_owned(), &j2_dir, false);
+    cfg2.substrate.primary = strata_server::config::PrimaryStoreConfig::Filesystem(
+        strata_server::config::FilesystemConfig {
+            adapter: strata_server::config::FilesystemTag::Filesystem,
+            path: store_dir,
+        },
+    );
+    "127.0.0.1:0".clone_into(&mut cfg2.network.listen_addr);
+
+    let node1 = RunningNode::start(cfg1).await.unwrap();
+    let node2 = RunningNode::start(cfg2).await.unwrap();
+    let base1 = node1.http_base_url().unwrap();
+    let client = reqwest::Client::new();
+
+    // Poll until zero-seed discovery on node-1 observes sibling node-2 (1 s discovery interval).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cluster = loop {
+        let val = parse_json(
+            client
+                .get(format!("{base1}/v1/console/cluster"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let peers = val["nodes"].as_array().unwrap();
+        if peers.len() >= 2 && peers.iter().any(|n| n["node_id"] == "node-2") {
+            break val;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node-1 did not discover sibling node-2 in time: {val}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert_eq!(cluster["self_node_id"], "node-1");
+    let peers = cluster["nodes"].as_array().unwrap();
+    assert_eq!(peers[0]["node_id"], "node-1");
+    assert_eq!(peers[0]["is_self"], true);
+    let sibling = peers.iter().find(|n| n["node_id"] == "node-2").unwrap();
+    assert_eq!(sibling["is_self"], false);
+    assert_eq!(sibling["zone"], "us-west-2b");
+    assert_eq!(sibling["live"], true);
+    assert_ne!(sibling["advertise_addr"].as_str().unwrap(), "");
+
+    let metrics = client
+        .get(format!("{base1}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("strata_cluster_live_nodes{node_id=\"node-1\"} 2"));
+
+    // Enable OIDC auth: unauthenticated /v1/console/cluster redacts advertise_addr.
+    let verifier = JwtVerifier::new(OidcVerifierConfig {
+        issuer: "https://issuer.example".to_owned(),
+        audience: "stratadb".to_owned(),
+        clock_skew_secs: 30,
+        keys: BTreeMap::new(),
+    })
+    .unwrap();
+    node1
+        .context()
+        .set_auth(ServerAuth::oidc(
+            verifier,
+            RbacPolicy {
+                mode: AuthMode::Oidc,
+                ..RbacPolicy::default()
+            },
+        ))
+        .await;
+    let redacted = parse_json(
+        client
+            .get(format!("{base1}/v1/console/cluster"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    for n in redacted["nodes"].as_array().unwrap() {
+        assert_eq!(n["advertise_addr"], "");
+    }
+
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
 }

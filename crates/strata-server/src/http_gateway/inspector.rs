@@ -26,6 +26,7 @@ const CONSOLE_CSS: &str = include_str!("inspector/console.css");
 const CONSOLE_JS: &str = include_str!("inspector/console.js");
 const EXPLORER_CEL_JS: &str = include_str!("inspector/console_explorer_cel.js");
 const EXPLORER_JS: &str = include_str!("inspector/console_explorer.js");
+const BRAND_ICON_PNG: &[u8] = include_bytes!("inspector/icon.png");
 
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
@@ -50,6 +51,34 @@ pub(super) fn handle_console(ctx: &Arc<ServerContext>) -> HttpResponse {
         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'".to_owned(),
     ));
     resp
+}
+
+/// Serves the embedded StrataDB brand icon at `GET /assets/icon.png` and `GET /favicon.ico`.
+pub(super) fn handle_icon(ctx: &Arc<ServerContext>) -> HttpResponse {
+    if ctx.web_ui == WebUiMode::Disabled {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            &json!({
+                "code": "NOT_FOUND",
+                "reason": "WEB_UI_DISABLED",
+                "message": "built-in web console is disabled on this node"
+            }),
+        );
+    }
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "image/png",
+        extra_headers: vec![
+            (
+                "Cache-Control".to_owned(),
+                "public, max-age=86400".to_owned(),
+            ),
+            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ],
+        body: BRAND_ICON_PNG.to_vec(),
+    }
 }
 
 fn cached_console_html(mode: WebUiMode) -> &'static str {
@@ -150,6 +179,75 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
     HttpResponse::json(200, "OK", &json!({ "namespaces": namespaces }))
 }
 
+/// Serves `GET /v1/console/cluster` from the node's in-memory zero-seed peer discovery cache
+/// without issuing any extra object-store calls or inter-node RPCs.
+pub(super) fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> HttpResponse {
+    if ctx.web_ui == WebUiMode::Disabled {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            &json!({
+                "code": "NOT_FOUND",
+                "reason": "WEB_UI_DISABLED",
+                "message": "built-in web console is disabled on this node"
+            }),
+        );
+    }
+    let redact_addrs =
+        ctx.is_auth_enabled_fast() && auth.auth_header.is_none() && auth.peer_cert.is_none();
+    let mut peers = ctx.peer_discovery.snapshot();
+    peers.sort_by(|a, b| {
+        (b.node_id == ctx.node_id)
+            .cmp(&(a.node_id == ctx.node_id))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    let mut nodes: Vec<Value> = peers
+        .into_iter()
+        .map(|p| {
+            let is_self = p.node_id == ctx.node_id;
+            let profiles: Vec<String> = p
+                .capabilities
+                .profiles
+                .iter()
+                .map(|pr| format!("{pr:?}").to_ascii_lowercase())
+                .collect();
+            json!({
+                "node_id": p.node_id,
+                "is_self": is_self,
+                "zone": p.zone,
+                "advertise_addr": if redact_addrs { "" } else { p.advertise_addr.as_str() },
+                "live": p.live,
+                "draining": p.capabilities.draining,
+                "profiles": profiles,
+                "log_device": p.capabilities.log_device,
+                "incarnation": p.incarnation,
+                "heartbeat_seq": p.heartbeat_seq,
+                "owned_partitions": p.owned_partitions,
+            })
+        })
+        .collect();
+    if nodes.is_empty() {
+        nodes.push(json!({
+            "node_id": ctx.node_id,
+            "is_self": true,
+            "zone": ctx.zone,
+            "advertise_addr": if redact_addrs { "" } else { ctx.advertise_addr.as_str() },
+            "live": ctx.is_ready(),
+            "draining": ctx.is_draining(),
+            "profiles": [],
+            "log_device": "local",
+            "incarnation": 1,
+            "heartbeat_seq": 0,
+            "owned_partitions": 0,
+        }));
+    }
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({ "self_node_id": ctx.node_id, "nodes": nodes }),
+    )
+}
+
 fn render_console_html(mode: WebUiMode) -> String {
     let (mode_attr, mode_badge) = match mode {
         WebUiMode::Observability => ("observability", "Observability"),
@@ -195,13 +293,14 @@ const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>StrataDB Inspector &amp; Observability Console</title>
+<link rel="icon" href="/assets/icon.png" type="image/png" />
 <style>__CONSOLE_CSS__</style>
 </head>
 <body data-mode="__MODE_ATTR__">
 <header class="topbar">
   <div class="brand-group">
     <div class="brand">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>
+      <img class="brand-mark" src="/assets/icon.png" alt="StrataDB" width="28" height="28" />
       <span>StrataDB</span>
     </div>
     <span class="pill glacier">__MODE_BADGE__</span>
@@ -310,6 +409,14 @@ const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
         </div>
         <div id="adviceList"><div class="empty-state">Loading recommendations...</div></div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>Cluster Nodes</h2>
+        <span id="clusterSummary" class="card-meta">discovering...</span>
+      </div>
+      <table><thead><tr><th>Node</th><th>Zone</th><th>State</th><th>Profiles</th><th class="num">Incarnation / HB</th><th>Address</th></tr></thead><tbody id="clusterBody"></tbody></table>
     </div>
   </section>
   __EXPLORER_VIEW__
