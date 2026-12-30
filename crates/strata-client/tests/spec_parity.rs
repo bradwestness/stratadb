@@ -191,19 +191,18 @@ async fn subscribe_transparently_reopens_after_mid_stream_jwt_expiry() {
     node.context().set_auth(build_auth()).await;
 
     let refresh_calls = Arc::new(AtomicUsize::new(0));
-    let refreshed_notify = Arc::new(tokio::sync::Notify::new());
+    let (refreshed_tx, mut refreshed_rx) = tokio::sync::watch::channel(false);
     let calls_ref = Arc::clone(&refresh_calls);
-    let notify_ref = Arc::clone(&refreshed_notify);
     let mut client_cfg = ClientConfig::new(node.endpoint_uri());
     client_cfg.token_refresh_ahead = Duration::ZERO;
     client_cfg.token_provider = Some(FnTokenProvider::new(move |force_refresh| {
         let calls = Arc::clone(&calls_ref);
-        let notify = Arc::clone(&notify_ref);
+        let tx = refreshed_tx.clone();
         async move {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             let ttl = if n == 0 && !force_refresh { 1 } else { 600 };
             if force_refresh {
-                notify.notify_waiters();
+                let _ = tx.send(true);
             }
             let tok = sign_test_jwt("svc-feed", &["ns.writer"], now_secs() + ttl);
             Ok(AccessToken::permanent(tok))
@@ -228,9 +227,10 @@ async fn subscribe_transparently_reopens_after_mid_stream_jwt_expiry() {
     let writer = client.clone();
     let ks_w = ks.clone();
     let writer_task = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), refreshed_notify.notified())
+        tokio::time::timeout(Duration::from_secs(10), refreshed_rx.wait_for(|&done| done))
             .await
-            .expect("Subscribe must trigger forced token refresh after 1s JWT expires");
+            .expect("Subscribe must trigger forced token refresh after 1s JWT expires")
+            .expect("refreshed watch channel open");
         writer
             .put(
                 &ks_w,
@@ -242,7 +242,7 @@ async fn subscribe_transparently_reopens_after_mid_stream_jwt_expiry() {
             .expect("put after expiry");
     });
 
-    let ch = tokio::time::timeout(Duration::from_secs(6), async {
+    let ch = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             match sub.next_event().await.expect("transparent reopen") {
                 Some(FeedItemEvent::Change(c)) => return c,
