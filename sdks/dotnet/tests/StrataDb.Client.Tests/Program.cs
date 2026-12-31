@@ -105,6 +105,7 @@ await ParityTests.RunAllAsync();
 await FeedProcessorTests.RunAllAsync();
 await AdminTests.RunAllAsync();
 await QueryExtTests.RunAllAsync();
+await CompetingTests.RunAllAsync();
 
 Console.WriteLine("StrataDb.Client.Tests: ALL PASSED");
 

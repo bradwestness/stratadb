@@ -98,6 +98,7 @@ export class RoutingState {
   private readonly seeds: readonly string[];
   private readonly failures = new Map<string, number>();
   private readonly owners = new Map<string, string>();
+  private readonly partitionOwners = new Map<string, string>();
   private readonly schemaCache = new Map<string, CachedSchema>();
   private seedCursor = 0;
 
@@ -112,7 +113,13 @@ export class RoutingState {
     this.seeds = all;
   }
 
-  selectEndpoint(ksKey: string): string {
+  selectEndpoint(ksKey: string, partitionId?: string): string {
+    if (partitionId) {
+      const pOwner = this.partitionOwners.get(`${ksKey}#${partitionId}`);
+      if (pOwner) {
+        return pOwner;
+      }
+    }
     return this.owners.get(ksKey) ??
       this.seeds[this.seedCursor % this.seeds.length];
   }
@@ -121,12 +128,21 @@ export class RoutingState {
     const partitions = Array.isArray(routingResponse.partitions)
       ? routingResponse.partitions
       : [];
+    let setKsOwner = false;
     for (const part of partitions) {
       if (part && typeof part === "object") {
-        const owner = (part as Record<string, unknown>).owner_addr;
+        const rec = part as Record<string, unknown>;
+        const owner = rec.owner_addr;
+        const pid = rec.partition_id;
         if (typeof owner === "string" && isHttpEndpoint(owner)) {
-          this.owners.set(ksKey, normalizeEndpointUrl(owner));
-          return;
+          const norm = normalizeEndpointUrl(owner);
+          if (!setKsOwner) {
+            this.owners.set(ksKey, norm);
+            setKsOwner = true;
+          }
+          if (typeof pid === "string" && pid.length > 0) {
+            this.partitionOwners.set(`${ksKey}#${pid}`, norm);
+          }
         }
       }
     }

@@ -346,7 +346,9 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 	if err != nil {
 		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "BAD_JSON", Message: err.Error(), Attempts: 1}
 	}
-	endpoint := c.routing.selectEndpoint(c.extractKsKey(payload))
+	ksKey := c.extractKsKey(payload)
+	partitionID, _ := payload["partition_id"].(string)
+	endpoint := c.routing.selectEndpoint(ksKey, partitionID)
 	maxAttempts := c.maxRetries + 1
 	deadline := c.operationTimeout
 	if isWrite && c.writeRetryWindow < deadline {
@@ -413,7 +415,9 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 		if validJSON {
 			parsed = map[string]any{}
 		} else {
-			validJSON = json.Unmarshal(raw, &parsed) == nil
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			validJSON = dec.Decode(&parsed) == nil
 		}
 
 		if resp.StatusCode == http.StatusOK {
@@ -441,8 +445,16 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 		se := MapHTTPStatusToError(resp.StatusCode, parsed, attempts)
 		if se.Kind == "Moved" || se.Kind == "NotOwner" {
 			lastErr = se.Message
-			if se.RedirectEndpoint != "" && isHTTPEndpoint(se.RedirectEndpoint) {
-				endpoint = normalizeEndpointURL(se.RedirectEndpoint)
+			prevEP := endpoint
+			if cand := c.routing.resolveRedirect(ksKey, partitionID, parsed, se.RedirectEndpoint); cand != "" && cand != prevEP {
+				endpoint = cand
+			} else if path != "/strata.v1.StrataAdmin/GetRouting" {
+				if ksMap, ok := payload["keyspace"]; ok {
+					if r, rerr := c.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{"keyspace": ksMap}, false); rerr == nil {
+						c.routing.updateRoutes(ksKey, r.Value)
+						endpoint = c.routing.selectEndpoint(ksKey, partitionID)
+					}
+				}
 			}
 			if immediateRedirects < MaxImmediateRedirects {
 				immediateRedirects++
@@ -465,29 +477,4 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 		return CallResult{}, se
 	}
 	return CallResult{}, &StrataError{Kind: "Timeout", Reason: "TIMEOUT", Message: lastErr, OutcomeUnknown: ambiguousWrite, Attempts: attempts}
-}
-
-func (c *Client) extractKsKey(payload map[string]any) string {
-	switch ks := payload["keyspace"].(type) {
-	case map[string]string:
-		return ks["namespace"] + "/" + ks["keyspace"]
-	case map[string]any:
-		ns, _ := ks["namespace"].(string)
-		k, _ := ks["keyspace"].(string)
-		if ns != "" && k != "" {
-			return ns + "/" + k
-		}
-	}
-	return c.defaultKeyspace["namespace"] + "/" + c.defaultKeyspace["keyspace"]
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

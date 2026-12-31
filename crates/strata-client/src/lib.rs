@@ -4,11 +4,14 @@
 
 pub mod auth;
 pub mod client;
+pub mod competing;
 pub mod crypto;
 pub mod embedded;
 pub mod error;
 pub mod feed;
 pub mod processor;
+mod processor_dlq;
+pub mod processor_leases;
 pub mod processor_runner;
 pub mod routing;
 pub mod typed;
@@ -24,6 +27,10 @@ pub use client::query_ext::{
     WatchOptions, WatchStream, WatchTransitionKind,
 };
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
+pub use competing::{
+    CompetingBatchOutcome, CompetingConsumerConfig, CompetingFeedConsumer, ConsumeMode,
+    LeasedFeedEvent,
+};
 pub use crypto::{
     AesGcmFieldEncryptor, EncryptedFieldEnvelope, EncryptedFieldPayload, FieldEncryptor,
 };
@@ -36,6 +43,7 @@ pub use feed::{
 pub use processor::{
     ChangeFeedProcessor, FeedBatchRecord, PoisonChange, PoisonPolicy, ProcessorBatchOutcome,
 };
+pub use processor_leases::RebalanceReport;
 pub use processor_runner::LiveFeedProcessor;
 pub use routing::{
     CachedRoutingTable, ClientConfig, MAX_IMMEDIATE_REDIRECTS, NODE_FAILURES_BEFORE_REFRESH,

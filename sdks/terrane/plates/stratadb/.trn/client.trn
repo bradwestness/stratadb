@@ -202,4 +202,39 @@
     (ens (or (not (get c closed)) (not (get result ok))))
     (ret tr::StrataResult)
     (body (ret (call call_ks c "/strata.v1.StrataAdmin/GetIndexAdvice" args_json false))))
+
+  (fn strata_consume_pull
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumePull" args_json false))))
+
+  (fn strata_consume_ack
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumeAck" args_json false))))
+
+  (fn strata_consume_nack
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumeNack" args_json false))))
+
+  (fn strata_consume_extend_lease
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumeExtendLease" args_json false))))
+
+  (fn strata_consume_release
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumeRelease" args_json false))))
 )

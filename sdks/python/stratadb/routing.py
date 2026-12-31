@@ -144,11 +144,16 @@ class RoutingState:
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._owners: dict[str, str] = {}
+        self._partition_owners: dict[str, str] = {}
         self._schemas: dict[str, tuple[dict[str, Any], float]] = {}
         self._cursor = 0
 
-    def select_endpoint(self, ks_key: str) -> str:
+    def select_endpoint(self, ks_key: str, partition_id: str | None = None) -> str:
         with self._lock:
+            if partition_id:
+                p_owner = self._partition_owners.get(f"{ks_key}#{partition_id}")
+                if p_owner:
+                    return p_owner
             owner = self._owners.get(ks_key)
             if owner:
                 return owner
@@ -158,13 +163,19 @@ class RoutingState:
         parts = routing_response.get("partitions")
         if not isinstance(parts, list):
             return
-        for part in parts:
-            if isinstance(part, dict):
-                owner = part.get("owner_addr")
-                if isinstance(owner, str) and is_http_endpoint(owner):
-                    with self._lock:
-                        self._owners[ks_key] = normalize_endpoint_url(owner)
-                    return
+        set_ks = False
+        with self._lock:
+            for part in parts:
+                if isinstance(part, dict):
+                    owner = part.get("owner_addr")
+                    pid = part.get("partition_id")
+                    if isinstance(owner, str) and is_http_endpoint(owner):
+                        norm = normalize_endpoint_url(owner)
+                        if not set_ks:
+                            self._owners[ks_key] = norm
+                            set_ks = True
+                        if isinstance(pid, str) and pid:
+                            self._partition_owners[f"{ks_key}#{pid}"] = norm
 
     def record_success(self, endpoint: str) -> None:
         with self._lock:
@@ -189,6 +200,27 @@ class RoutingState:
                 if cand != current:
                     return cand
             return current
+
+    def resolve_redirect(
+        self,
+        ks_key: str,
+        partition_id: str | None,
+        parsed: dict[str, Any] | None,
+        fallback: str | None,
+    ) -> str | None:
+        if isinstance(parsed, dict) and isinstance(parsed.get("moved"), dict):
+            self.update_routes(ks_key, parsed["moved"])
+        if fallback and is_http_endpoint(fallback):
+            return normalize_endpoint_url(fallback)
+        not_owner = parsed.get("not_owner") if isinstance(parsed, dict) else None
+        if isinstance(not_owner, dict):
+            owner_node = not_owner.get("owner_node")
+            if isinstance(owner_node, str) and is_http_endpoint(owner_node):
+                return normalize_endpoint_url(owner_node)
+            for h in not_owner.get("replica_hints") or []:
+                if isinstance(h, str) and is_http_endpoint(h):
+                    return normalize_endpoint_url(h)
+        return self.select_endpoint(ks_key, partition_id)
 
     def get_cached_schema(self, ks_key: str) -> dict[str, Any] | None:
         with self._lock:

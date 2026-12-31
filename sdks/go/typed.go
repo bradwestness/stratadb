@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"strconv"
 	"time"
 )
 
@@ -451,8 +452,24 @@ func parseDocVersion(raw any) DocVersion {
 }
 
 func toUint64(raw any) uint64 {
-	if f, ok := raw.(float64); ok && f >= 0 {
-		return uint64(f)
+	switch v := raw.(type) {
+	case json.Number:
+		if n, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil && f >= 0 {
+			return uint64(f)
+		}
+	case float64:
+		if v >= 0 {
+			return uint64(v)
+		}
+	case int64:
+		if v >= 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
 	}
 	return 0
 }

@@ -1,5 +1,7 @@
 package io.stratadb.client;
 
+import java.net.URI;
+import java.net.http.HttpRequest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -26,6 +28,7 @@ public final class StrataRouting {
     private final List<String> seeds;
     private final Map<String, Integer> failures = new HashMap<>();
     private final Map<String, String> owners = new HashMap<>();
+    private final Map<String, String> partitionOwners = new HashMap<>();
     private final Map<String, CachedSchema> schemas = new HashMap<>();
     private int cursor = 0;
 
@@ -156,6 +159,16 @@ public final class StrataRouting {
     }
 
     public synchronized String selectEndpoint(String ksKey) {
+        return selectEndpoint(ksKey, null);
+    }
+
+    public synchronized String selectEndpoint(String ksKey, String partitionId) {
+        if (partitionId != null && !partitionId.isEmpty()) {
+            String pOwner = partitionOwners.get(ksKey + "#" + partitionId);
+            if (pOwner != null && !pOwner.isEmpty()) {
+                return pOwner;
+            }
+        }
         String owner = owners.get(ksKey);
         if (owner != null && !owner.isEmpty()) {
             return owner;
@@ -166,12 +179,43 @@ public final class StrataRouting {
     public synchronized void updateRoutes(String ksKey, Map<String, Object> routingResp) {
         Object parts = routingResp.get("partitions");
         if (!(parts instanceof List<?> list)) return;
+        boolean setKs = false;
         for (Object item : list) {
             if (item instanceof Map<?, ?> m && m.get("owner_addr") instanceof String oa && isHttpEndpoint(oa)) {
-                owners.put(ksKey, normalizeUrl(oa));
-                return;
+                String norm = normalizeUrl(oa);
+                if (!setKs) {
+                    owners.put(ksKey, norm);
+                    setKs = true;
+                }
+                if (m.get("partition_id") instanceof String pid && !pid.isEmpty()) {
+                    partitionOwners.put(ksKey + "#" + pid, norm);
+                }
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    public synchronized String resolveRedirect(
+            String ksKey, String partitionId, Map<String, Object> parsed, String fallback) {
+        if (parsed != null && parsed.get("moved") instanceof Map<?, ?> moved) {
+            updateRoutes(ksKey, (Map<String, Object>) moved);
+        }
+        if (isHttpEndpoint(fallback)) {
+            return normalizeUrl(fallback);
+        }
+        if (parsed != null && parsed.get("not_owner") instanceof Map<?, ?> no) {
+            if (no.get("owner_node") instanceof String on && isHttpEndpoint(on)) {
+                return normalizeUrl(on);
+            }
+            if (no.get("replica_hints") instanceof List<?> hints) {
+                for (Object h : hints) {
+                    if (h instanceof String hs && isHttpEndpoint(hs)) {
+                        return normalizeUrl(hs);
+                    }
+                }
+            }
+        }
+        return selectEndpoint(ksKey, partitionId);
     }
 
     public synchronized void recordSuccess(String endpoint) {
@@ -246,6 +290,36 @@ public final class StrataRouting {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new StrataException("Unavailable", "retry wait interrupted", "INTERRUPTED", outcomeUnknown, attempts, null);
+        }
+    }
+
+    static HttpRequest buildHttpRequest(
+            String endpoint,
+            String path,
+            String bodyText,
+            String token,
+            Duration attemptTimeout,
+            int attempts) {
+        try {
+            HttpRequest.Builder builder =
+                    HttpRequest.newBuilder()
+                            .uri(URI.create(endpoint + path))
+                            .timeout(attemptTimeout)
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(bodyText));
+            if (token != null) {
+                TokenProvider.TokenCache.validateToken(token);
+                builder.header("Authorization", "Bearer " + token);
+            }
+            return builder.build();
+        } catch (IllegalArgumentException ex) {
+            throw new StrataException(
+                    "InvalidArgument",
+                    ex.getMessage() == null ? ex.toString() : ex.getMessage(),
+                    "INVALID_REQUEST",
+                    false,
+                    attempts,
+                    null);
         }
     }
 }

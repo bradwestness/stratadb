@@ -1,4 +1,12 @@
 export { StrataAdminClient } from "./admin.ts";
+export {
+  type CompetingBatchOutcome,
+  type CompetingConsumerOptions,
+  CompetingFeedConsumer,
+  type ConsumeMode,
+  type ConsumePullResult,
+  type LeasedFeedRecord,
+} from "./competing.ts";
 export { type AggregateSpec, StrataQueryClient } from "./query.ts";
 export {
   type AccessToken,

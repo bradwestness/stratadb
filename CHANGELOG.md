@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **SDK `CompetingFeedConsumer` (all 7 languages) & live `{ks}.leases.{consumer}` coordination (`stratadb-client`, `sdks/*`):**
+  - Added high-level `CompetingFeedConsumer` (`KeySticky` default & `Unordered`) to Rust `stratadb-client` (over bidirectional gRPC `StrataFeed::Consume`) and all 6 non-Rust SDKs (TypeScript, Python, Go, .NET, JVM, Terrane over HTTP-JSON `StrataFeed/Consume*`) with automatic multi-partition discovery, `NotOwner`/`Moved`/JWT-expiry reconnect, split-sealed child partition following, credit flow control, and graceful `drain()`.
+  - Wired `strata_node::feed::{leases, balancer}` live into Rust `LiveFeedProcessor` (`LeaseCoordinator`) for strict partition-ordered `{ks}.leases.{consumer}` processing: idempotent initial lease seeding, monotonic 30 s lease/instance expiry without clock sync, deterministic 1-claim/1-steal rebalancing, atomic split-lineage `Batch`, crash-safe `delivery` persistence, `("control", "replay")` dead-letter replay trigger, `OnPositionExpired` lease `gaps` recording, and graceful `stop()` instant takeover; also fixed `replay_dead_letters_live` scan pattern on real servers.
+
 - **Brokerless competing-consumer RPC, HTTP Gateway & KEDA metrics (`strata-proto`, `strata-server`):**
   - Added bidirectional gRPC `StrataFeed::Consume` (`KEY_STICKY` default & `UNORDERED`, credit-based pull, `Ack`/`Nack`/`ExtendLease`/`Drain`, instant disconnect lease release, graceful scale-in attempt refund, per-session worker isolation, bounded batch/reason/registry limits, and durable DLQ flushing) plus HTTP-JSON `ConsumePull`/`ConsumeAck`/`ConsumeNack`/`ConsumeExtendLease`/`ConsumeRelease` endpoints.
   - Exported live KEDA-ready Prometheus & OTLP metrics (`strata_consumer_lag_entries`, `strata_consumer_in_flight`, `strata_consumer_dlq_total`) with lock-free dynamic lag calculation for scale-from-zero (`0 -> N`), wired `DrainNode` & graceful shutdown checkpoint flushing, and added idle dispatcher eviction.
