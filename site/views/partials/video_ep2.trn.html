@@ -1,0 +1,78 @@
+  <section id="tuple-keys-skip-scan" class="section">
+    <div class="container">
+      <div class="section-eyebrow">Episode 2 &middot; Data Modeling &amp; Transactions</div>
+      <h2>Hierarchical Tuple Keys, Skip-Scan &amp; Atomic Inventory Holds</h2>
+      <p class="section-lead">
+        Model <code>(department, category, brand, sku)</code> tuples directly in your primary key, run wildcard
+        skip-scans up to 18x faster with live <code>QueryMetrics</code>, act on PII-free <code>GetIndexAdvice</code>
+        recommendations, and build zero-oversell 30s TTL holds with idempotent change-feed stock refunds.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/ruWHLFx41B0?rel=0"
+            title="Hierarchical Tuple Keys, Skip-Scan &amp; Atomic Inventory Holds in StrataDB"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Tuple Keys, Skip-Scan &amp; Atomic Holds &middot; 2:58</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/ruWHLFx41B0" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=0" rel="noopener"><code>0:00</code> <span>Intro: Tuple Keys, Skip-Scan &amp; Atomic Holds</span></a></li>
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=2" rel="noopener"><code>0:02</code> <span>Hierarchical Tuple Keys &amp; Entity Group Co-Location</span></a></li>
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=36" rel="noopener"><code>0:36</code> <span>Wildcard Skip-Scan, CEL Filters &amp; Live QueryMetrics</span></a></li>
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=73" rel="noopener"><code>1:13</code> <span>PII-Free GetIndexAdvice &amp; Online Secondary Indexes</span></a></li>
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=109" rel="noopener"><code>1:49</code> <span>Atomic Patch Preconditions, TTL Holds &amp; Feed Refunds</span></a></li>
+            <li><a href="https://youtu.be/ruWHLFx41B0?t=151" rel="noopener"><code>2:31</code> <span>Run the Catalog Tests &amp; Next in the Series</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Live Benchmarks &amp; Tests</span>
+          </h3>
+          <p>
+            Every skip-scan benchmark, PII-free index advice test, and atomic TTL hold refund in this episode runs locally with zero external dependencies.
+          </p>
+          <ul class="card-list">
+            <li>Catalog suite: <code>cargo test --manifest-path examples/rust-catalog/Cargo.toml</code></li>
+            <li>Index &amp; advice tests: <code>cargo test -p stratadb-server --test live_p1_indexes_and_advice</code></li>
+            <li>Skip-scan speedup: <code>400 keys (3.84 ms)</code> down to <code>24 keys (0.21 ms)</code></li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/ruWHLFx41B0" rel="noopener">
+              <span>Watch Episode 2 on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="https://github.com/bradwestness/stratadb/tree/main/examples/rust-catalog" rel="noopener">
+              <span>Inspect rust-catalog Source</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>

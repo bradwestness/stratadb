@@ -10,7 +10,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Next - Operations, Performance & Multi-Tenant Demos
 
 - **Focused YouTube Demo Series (Next — Production Ops, Cost & Security):**
-  - *Production Observability Out of the Box*: Production-safe `--web-ui observability` portal (2 s cached CPU/RAM/disk meters, latency histograms, sibling Cluster Nodes), bundled `deploy/observability/` Prometheus alerts + Grafana dashboard, and correlated OTLP `/v1/traces`, `/v1/logs` (`traceId`/`spanId`), and `/v1/metrics` export (Datadog, Splunk, Grafana, Aspire).
   - *Scale-to-Zero vs. Full Tier*: Comparing `object`, `memory-object`, and `full` live with `strata-bench` (`oltp`, `query`, `stream`), stateless cold-start & `STFN` takeover, and object-store request cost trade-offs.
   - *Multi-Tenant Security & 6-Language Polyglot Interop*: Namespace OIDC/JWT RBAC with automatic token refresh, client-side AES-256-GCM `FieldEncryptor`, and live cross-language reads/writes across Rust, TypeScript, Python, Go, C#/.NET, and Java/Kotlin.
 
