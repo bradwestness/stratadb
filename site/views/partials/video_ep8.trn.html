@@ -1,0 +1,79 @@
+  <section id="deterministic-simulation-testing" class="section">
+    <div class="container">
+      <div class="section-eyebrow">Episode 8 (Series Finale) &middot; Deterministic Simulation Testing</div>
+      <h2>Under the Hood: <code>strata-sim</code></h2>
+      <p class="section-lead">
+        Go inside StrataDB's zero-I/O deterministic simulation engine (<code>strata-sim</code>): four certified
+        virtual seams (<code>SimObjectStore</code>, <code>SimLogDevice</code>, <code>SimTransport</code>,
+        <code>SimClock</code>), 10 named fault profiles, 27 continuously verified safety and liveness invariants, and
+        a live 254-test run finishing in 7.89 seconds with bit-exact FNV-1a seed replay.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/Z3_47TXf7tc?rel=0"
+            title="Under the Hood: Deterministic Simulation Testing in Rust (254 Fault Tests in 7.89s) | StrataDB"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Under the Hood: Deterministic Simulation Testing &middot; 3:02</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/Z3_47TXf7tc" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=0" rel="noopener"><code>0:00</code> <span>Intro: Under the Hood with strata-sim</span></a></li>
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=2" rel="noopener"><code>0:02</code> <span>Zero-I/O Substrate Isolation &amp; Four Virtual Seams</span></a></li>
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=51" rel="noopener"><code>0:51</code> <span>Ten Fault Profiles &amp; 15 Injectable Chaos Primitives</span></a></li>
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=89" rel="noopener"><code>1:29</code> <span>27 Named Invariants &amp; Self-Contained TOML Replay Artifacts</span></a></li>
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=131" rel="noopener"><code>2:11</code> <span>Live Run: 254 Deterministic Simulation Tests in 7.89s</span></a></li>
+            <li><a href="https://youtu.be/Z3_47TXf7tc?t=161" rel="noopener"><code>2:41</code> <span>Run strata-sim Locally &amp; Series Wrap-Up</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Run All 254 Sim Tests Locally</span>
+          </h3>
+          <p>
+            Execute all 28 deterministic simulation suites with zero containers, zero external I/O, and bit-exact FNV-1a trace replay.
+          </p>
+          <ul class="card-list">
+            <li>Run full suite: <code>cargo test -p strata-sim</code> (<code>28</code> suites, <code>254</code> passed in <code>7.89s</code>)</li>
+            <li>Invariants checked: <code>A1</code>&ndash;<code>A6</code>, <code>I1</code>&ndash;<code>I14</code>, <code>L1</code>&ndash;<code>L2</code>, <code>O1</code>&ndash;<code>O2</code>, <code>R1</code>, <code>S1</code>&ndash;<code>S2</code>, <code>T1</code>, <code>X1</code>, <code>H1</code></li>
+            <li>Failure output: self-contained TOML <code>FailureArtifact</code> with exact <code>seed</code> &amp; <code>trace_hash</code></li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/Z3_47TXf7tc" rel="noopener">
+              <span>Watch Finale on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="https://github.com/bradwestness/stratadb/blob/main/docs/simulation.md" rel="noopener">
+              <span>Read Simulation Docs</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
