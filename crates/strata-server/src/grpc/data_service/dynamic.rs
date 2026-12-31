@@ -132,7 +132,20 @@ pub(super) async fn dynamic_get(
     consistency: i32,
 ) -> Result<Response<v1::GetResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
-    let part = resolve_partition_for_keys(ctx, ns, ks, &[key.as_ref()]).await?;
+    let Some(part) = ctx.partitions.find_for_key(ns, ks, &key).await else {
+        if consistency == v1::ReadConsistency::Eventual as i32
+            && let Some(wf) = ctx.warm_followers.find_for_key(ns, ks, &key).await
+        {
+            return super::warm_follower_read::warm_get_from_mounted(ctx, &wf, key).await;
+        }
+        return Err(moved_for_keyspace(
+            ctx,
+            ns,
+            ks,
+            format!("no active local partition for {ns}/{ks} covers requested key"),
+        )
+        .await);
+    };
     if let Some(stateless) = part.as_stateless() {
         return Ok(Response::new(
             super::oblog::oblog_get(ctx, stateless, key, consistency).await?,
@@ -386,7 +399,25 @@ async fn fetch_dynamic_get_many_item(
     eventual: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(Option<v1::GetManyItem>, u64), Status> {
-    let part = resolve_partition_for_keys(ctx, ns, ks, &[key_bytes.as_ref()]).await?;
+    let Some(part) = ctx.partitions.find_for_key(ns, ks, &key_bytes).await else {
+        if eventual && let Some(wf) = ctx.warm_followers.find_for_key(ns, ks, &key_bytes).await {
+            return super::warm_follower_read::warm_get_many_item(
+                ctx,
+                &wf,
+                idx,
+                key_bytes,
+                filter_cel.as_deref(),
+            )
+            .await;
+        }
+        return Err(moved_for_keyspace(
+            ctx,
+            ns,
+            ks,
+            format!("no active local partition for {ns}/{ks} covers requested key"),
+        )
+        .await);
+    };
     let domain_req = strata_node::doc::GetManyRequest {
         keys: vec![key_bytes],
         filter_cel,

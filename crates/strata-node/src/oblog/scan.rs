@@ -32,11 +32,13 @@ impl OblogOwner {
             return Ok(BTreeMap::new());
         }
         let mut merged = BTreeMap::new();
+        let mut sst_applied = strata_substrate::LogPosition(0);
         if self.has_sst_base {
             let scope = self.manifest_scope()?;
             let snapshot = BaseSnapshot::load(env, scope)
                 .await
                 .map_err(crate::doc::FoldError::Objects)?;
+            sst_applied = snapshot.applied_position();
             let (sst_records, _) = snapshot
                 .scan_range_with_stats(start, end)
                 .await
@@ -47,7 +49,7 @@ impl OblogOwner {
                 }
             }
         }
-        apply_overlay_to_range(&self.overlay, start, end, &mut merged);
+        apply_overlay_to_range(&self.overlay, start, end, sst_applied, &mut merged);
         Ok(merged)
     }
 
@@ -59,64 +61,89 @@ impl OblogOwner {
         req: &ScanRequest,
         now_us: u64,
     ) -> Result<ScanPage, OblogError> {
-        let started_ns = env.clock().now().0;
-        let limit = normalize_scan_limit(req.limit)?;
-        let cel = compile_scan_cel(req.filter_cel.as_deref())?;
-        let compiled = req
-            .pattern
-            .plan(req.total_levels)
-            .map_err(|e| OblogError::Repl(crate::repl::ReplError::InvalidRequest(e.to_string())))?;
-
-        let (eff_start, eff_end) =
-            tighten_range_with_page_token(&compiled.start, compiled.end.as_deref(), req);
-        let mut metrics = ScanMetrics::default();
-        if !eff_end.is_empty() && eff_start.as_ref() >= eff_end.as_ref() {
-            metrics.execution_micros = env.clock().now().0.saturating_sub(started_ns) / 1_000;
-            return Ok(ScanPage {
-                documents: Vec::new(),
-                next_page_token: None,
-                metrics,
-                read_position: self.commit_index,
-            });
-        }
-        let merged = if self.has_sst_base {
-            let scope = self.manifest_scope()?;
-            let snapshot = BaseSnapshot::load(env, scope)
-                .await
-                .map_err(crate::doc::FoldError::Objects)?;
-            load_merged_candidates(
-                &snapshot,
-                &self.overlay,
-                &compiled,
-                req,
-                cel.as_ref(),
-                now_us,
-                limit,
-                &eff_start,
-                &eff_end,
-                &mut metrics,
-            )
-            .await?
+        let scope = if self.has_sst_base {
+            Some(self.manifest_scope()?)
         } else {
-            let mut m = BTreeMap::new();
-            apply_overlay_to_range(&self.overlay, &eff_start, &eff_end, &mut m);
-            m
+            None
         };
-
-        let (documents, has_more) =
-            collect_matching_page(&merged, req, cel.as_ref(), now_us, limit, &mut metrics);
-        let next_page_token = has_more
-            .then(|| documents.last().map(|d| d.key.clone()))
-            .flatten();
-        metrics.docs_returned = documents.len() as u64;
-        metrics.execution_micros = env.clock().now().0.saturating_sub(started_ns) / 1_000;
-        Ok(ScanPage {
-            documents,
-            next_page_token,
-            metrics,
-            read_position: self.commit_index,
-        })
+        scan_overlay_and_sst(env, scope, &self.overlay, self.commit_index, req, now_us).await
     }
+}
+
+/// Executes a pattern-pruned / skip-scan query over an explicit `(sst_scope, overlay)` snapshot
+/// without requiring callers to hold a lock across async SST I/O.
+pub async fn scan_overlay_and_sst<E: Env>(
+    env: &E,
+    sst_scope: Option<crate::sst::manifest::ManifestScope>,
+    overlay: &BTreeMap<Bytes, OblogOverlayEntry>,
+    read_position: strata_substrate::LogPosition,
+    req: &ScanRequest,
+    now_us: u64,
+) -> Result<ScanPage, OblogError> {
+    let started_ns = env.clock().now().0;
+    let limit = normalize_scan_limit(req.limit)?;
+    let cel = compile_scan_cel(req.filter_cel.as_deref())?;
+    let compiled = req
+        .pattern
+        .plan(req.total_levels)
+        .map_err(|e| OblogError::Repl(crate::repl::ReplError::InvalidRequest(e.to_string())))?;
+
+    let (eff_start, eff_end) =
+        tighten_range_with_page_token(&compiled.start, compiled.end.as_deref(), req);
+    let mut metrics = ScanMetrics::default();
+    if !eff_end.is_empty() && eff_start.as_ref() >= eff_end.as_ref() {
+        metrics.execution_micros = env.clock().now().0.saturating_sub(started_ns) / 1_000;
+        return Ok(ScanPage {
+            documents: Vec::new(),
+            next_page_token: None,
+            metrics,
+            read_position,
+        });
+    }
+    let (merged, effective_pos) = if let Some(scope) = sst_scope {
+        let snapshot = BaseSnapshot::load(env, scope)
+            .await
+            .map_err(crate::doc::FoldError::Objects)?;
+        let pos = read_position.max(snapshot.applied_position());
+        let m = load_merged_candidates(
+            &snapshot,
+            overlay,
+            &compiled,
+            req,
+            cel.as_ref(),
+            now_us,
+            limit,
+            &eff_start,
+            &eff_end,
+            &mut metrics,
+        )
+        .await?;
+        (m, pos)
+    } else {
+        let mut m = BTreeMap::new();
+        apply_overlay_to_range(
+            overlay,
+            &eff_start,
+            &eff_end,
+            strata_substrate::LogPosition(0),
+            &mut m,
+        );
+        (m, read_position)
+    };
+
+    let (documents, has_more) =
+        collect_matching_page(&merged, req, cel.as_ref(), now_us, limit, &mut metrics);
+    let next_page_token = has_more
+        .then(|| documents.last().map(|d| d.key.clone()))
+        .flatten();
+    metrics.docs_returned = documents.len() as u64;
+    metrics.execution_micros = env.clock().now().0.saturating_sub(started_ns) / 1_000;
+    Ok(ScanPage {
+        documents,
+        next_page_token,
+        metrics,
+        read_position: effective_pos,
+    })
 }
 
 fn normalize_scan_limit(limit: usize) -> Result<usize, OblogError> {
@@ -205,7 +232,13 @@ async fn range_scan_sst_and_overlay<S: strata_substrate::ObjectStore>(
             merged.insert(k, warm);
         }
     }
-    apply_overlay_to_range(overlay, start, end, &mut merged);
+    apply_overlay_to_range(
+        overlay,
+        start,
+        end,
+        snapshot.applied_position(),
+        &mut merged,
+    );
     Ok(merged)
 }
 
@@ -245,9 +278,13 @@ async fn skip_scan_sst_and_overlay<S: strata_substrate::ObjectStore>(
         if let Ok(tuple) = decode_tuple(&next_key) {
             if req.pattern.matches_tuple(&tuple) {
                 empty_seeks = 0;
-                if let Some(doc) =
-                    insert_merged_key(&next_key, sst_opt.as_ref(), ov_opt.as_ref(), &mut merged)
-                    && doc_passes_live_filter(&doc, &tuple, cel, now_us)
+                if let Some(doc) = insert_merged_key(
+                    &next_key,
+                    sst_opt.as_ref(),
+                    ov_opt.as_ref(),
+                    snapshot.applied_position(),
+                    &mut merged,
+                ) && doc_passes_live_filter(&doc, &tuple, cel, now_us)
                 {
                     matched_live += 1;
                     if matched_live >= stop_after {
@@ -314,14 +351,23 @@ fn pick_smaller_key(
     }
 }
 
+fn entry_position(entry: &OblogOverlayEntry) -> strata_substrate::LogPosition {
+    match entry {
+        OblogOverlayEntry::Put(doc) => doc.position,
+        OblogOverlayEntry::Delete { position, .. } => *position,
+    }
+}
+
 fn insert_merged_key(
     key: &Bytes,
     sst_opt: Option<&SstRecord>,
     ov_opt: Option<&(Bytes, &OblogOverlayEntry)>,
+    sst_applied: strata_substrate::LogPosition,
     out: &mut BTreeMap<Bytes, WarmDocument>,
 ) -> Option<WarmDocument> {
     if let Some((ok, entry)) = ov_opt
         && ok == key
+        && entry_position(entry) > sst_applied
     {
         if let OblogOverlayEntry::Put(doc) = entry {
             out.insert(key.clone(), doc.clone());
@@ -343,6 +389,7 @@ fn apply_overlay_to_range(
     overlay: &BTreeMap<Bytes, OblogOverlayEntry>,
     start: &[u8],
     end: &[u8],
+    sst_applied: strata_substrate::LogPosition,
     merged: &mut BTreeMap<Bytes, WarmDocument>,
 ) {
     if !end.is_empty() && start >= end {
@@ -354,6 +401,9 @@ fn apply_overlay_to_range(
         Bound::Included(Bytes::copy_from_slice(start))
     };
     for (k, entry) in overlay.range((start_bound, bound_end(end))) {
+        if entry_position(entry) <= sst_applied {
+            continue;
+        }
         match entry {
             OblogOverlayEntry::Put(doc) => {
                 merged.insert(k.clone(), doc.clone());

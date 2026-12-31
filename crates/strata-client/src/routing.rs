@@ -98,13 +98,17 @@ impl PartitionRouteEntry {
         client_zone: Option<&str>,
     ) -> Option<&str> {
         if read_mode == Some(ReadMode::Eventual) {
-            if let Some(zone) = client_zone
-                && let Some((addr, _)) = self
+            if let Some(zone) = client_zone.map(str::trim).filter(|z| !z.is_empty()) {
+                if let Some((addr, _)) = self
                     .replica_addrs
                     .iter()
                     .find(|(addr, z)| z == zone && !addr.is_empty())
-            {
-                return Some(addr.as_str());
+                {
+                    return Some(addr.as_str());
+                }
+                if self.owner_zone == zone && !self.owner_addr.is_empty() {
+                    return Some(self.owner_addr.as_str());
+                }
             }
             if let Some((addr, _)) = self.replica_addrs.iter().find(|(addr, _)| !addr.is_empty()) {
                 return Some(addr.as_str());

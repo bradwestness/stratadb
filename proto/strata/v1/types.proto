@@ -152,6 +152,9 @@ message PartitionRoute {
   repeated string replica_addrs = 7;
   bool sealed = 8;
   repeated string child_partition_ids = 9;
+  string owner_zone = 10;
+  // Zones corresponding positionally to replica_addrs (may be empty if unknown).
+  repeated string replica_zones = 11;
 }
 
 // Structured redirection detail returned when a client contacts a non-owner or stale route.

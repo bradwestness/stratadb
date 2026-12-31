@@ -275,6 +275,37 @@ class StrataPythonParityTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_zone_preferred_eventual_routing_and_owner_fallback(self) -> None:
+        from stratadb.routing import RoutingState
+
+        routing = RoutingState("http://127.0.0.1:9000", zone="az-b")
+        routing.update_routes(
+            "default/catalog",
+            {
+                "partitions": [
+                    {
+                        "partition_id": "p1",
+                        "owner_addr": "http://127.0.0.1:9001",
+                        "owner_zone": "az-a",
+                        "replica_addrs": ["http://127.0.0.1:9001", "http://127.0.0.1:9002"],
+                        "replica_zones": ["az-a", "az-b"],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(
+            routing.select_endpoint("default/catalog", eventual=True),
+            "http://127.0.0.1:9002",
+        )
+        self.assertEqual(
+            routing.select_endpoint("default/catalog", eventual=False),
+            "http://127.0.0.1:9001",
+        )
+        self.assertEqual(
+            routing.select_fallback_endpoint("default/catalog", None, "http://127.0.0.1:9002"),
+            "http://127.0.0.1:9001",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

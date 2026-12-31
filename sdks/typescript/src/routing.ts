@@ -93,16 +93,35 @@ export function analyzeQuery(
   return recs;
 }
 
-/** Tracks seed endpoints, per-node failure counts (2-failure failover), and 10 s index schema cache. */
+interface ReplicaEndpoint {
+  readonly addr: string;
+  readonly zone: string;
+}
+
+interface PartitionRouteCacheEntry {
+  readonly partitionId: string;
+  readonly ownerAddr: string;
+  readonly ownerZone: string;
+  readonly replicas: readonly ReplicaEndpoint[];
+}
+
+/** Tracks seed endpoints, per-node failure counts (2-failure failover), zone-aware routes, and 10 s index schema cache. */
 export class RoutingState {
   private readonly seeds: readonly string[];
+  private readonly clientZone?: string;
   private readonly failures = new Map<string, number>();
-  private readonly owners = new Map<string, string>();
-  private readonly partitionOwners = new Map<string, string>();
+  private readonly routes = new Map<
+    string,
+    readonly PartitionRouteCacheEntry[]
+  >();
   private readonly schemaCache = new Map<string, CachedSchema>();
   private seedCursor = 0;
 
-  constructor(primaryUrl: string, additionalEndpoints?: readonly string[]) {
+  constructor(
+    primaryUrl: string,
+    additionalEndpoints?: readonly string[],
+    zone?: string,
+  ) {
     const all: string[] = [normalizeEndpointUrl(primaryUrl)];
     for (const ep of additionalEndpoints ?? []) {
       const norm = normalizeEndpointUrl(ep);
@@ -111,40 +130,100 @@ export class RoutingState {
       }
     }
     this.seeds = all;
+    this.clientZone = zone && zone.trim().length > 0 ? zone.trim() : undefined;
   }
 
-  selectEndpoint(ksKey: string, partitionId?: string): string {
-    if (partitionId) {
-      const pOwner = this.partitionOwners.get(`${ksKey}#${partitionId}`);
-      if (pOwner) {
-        return pOwner;
+  selectEndpoint(
+    ksKey: string,
+    partitionId?: string,
+    eventual = false,
+  ): string {
+    const parts = this.routes.get(ksKey);
+    if (parts && parts.length > 0) {
+      const chosen = partitionId
+        ? (parts.find((p) => p.partitionId === partitionId) ?? parts[0])
+        : parts[0];
+      if (eventual) {
+        if (this.clientZone) {
+          const sameZoneReplica = chosen.replicas.find(
+            (r) => r.zone === this.clientZone && r.addr.length > 0,
+          );
+          if (sameZoneReplica) return sameZoneReplica.addr;
+          if (
+            chosen.ownerZone === this.clientZone && chosen.ownerAddr.length > 0
+          ) {
+            return chosen.ownerAddr;
+          }
+        }
+        const anyReplica = chosen.replicas.find((r) => r.addr.length > 0);
+        if (anyReplica) return anyReplica.addr;
+      }
+      if (chosen.ownerAddr.length > 0) {
+        return chosen.ownerAddr;
       }
     }
-    return this.owners.get(ksKey) ??
-      this.seeds[this.seedCursor % this.seeds.length];
+    return this.seeds[this.seedCursor % this.seeds.length];
+  }
+
+  selectFallbackEndpoint(
+    ksKey: string,
+    partitionId: string | undefined,
+    prevEndpoint: string,
+  ): string {
+    const owner = this.selectEndpoint(ksKey, partitionId, false);
+    if (owner !== prevEndpoint) {
+      return owner;
+    }
+    const parts = this.routes.get(ksKey);
+    if (parts) {
+      for (const p of parts) {
+        if (p.ownerAddr.length > 0 && p.ownerAddr !== prevEndpoint) {
+          return p.ownerAddr;
+        }
+      }
+    }
+    return this.nextAlternateSeed(prevEndpoint);
   }
 
   updateRoutes(ksKey: string, routingResponse: Record<string, unknown>): void {
     const partitions = Array.isArray(routingResponse.partitions)
       ? routingResponse.partitions
       : [];
-    let setKsOwner = false;
+    const parsed: PartitionRouteCacheEntry[] = [];
     for (const part of partitions) {
-      if (part && typeof part === "object") {
-        const rec = part as Record<string, unknown>;
-        const owner = rec.owner_addr;
-        const pid = rec.partition_id;
-        if (typeof owner === "string" && isHttpEndpoint(owner)) {
-          const norm = normalizeEndpointUrl(owner);
-          if (!setKsOwner) {
-            this.owners.set(ksKey, norm);
-            setKsOwner = true;
-          }
-          if (typeof pid === "string" && pid.length > 0) {
-            this.partitionOwners.set(`${ksKey}#${pid}`, norm);
-          }
+      if (!part || typeof part !== "object") continue;
+      const rec = part as Record<string, unknown>;
+      if (rec.sealed === true) continue;
+      const pid = typeof rec.partition_id === "string" ? rec.partition_id : "";
+      const ownerRaw = typeof rec.owner_addr === "string" ? rec.owner_addr : "";
+      const ownerAddr = isHttpEndpoint(ownerRaw)
+        ? normalizeEndpointUrl(ownerRaw)
+        : "";
+      const ownerZone = typeof rec.owner_zone === "string"
+        ? rec.owner_zone
+        : "";
+      const repAddrs = Array.isArray(rec.replica_addrs)
+        ? rec.replica_addrs
+        : [];
+      const repZones = Array.isArray(rec.replica_zones)
+        ? rec.replica_zones
+        : [];
+      const replicas: ReplicaEndpoint[] = [];
+      for (let i = 0; i < repAddrs.length; i++) {
+        const a = repAddrs[i];
+        if (typeof a === "string" && isHttpEndpoint(a)) {
+          const z = typeof repZones[i] === "string"
+            ? (repZones[i] as string)
+            : "";
+          replicas.push({ addr: normalizeEndpointUrl(a), zone: z });
         }
       }
+      if (ownerAddr.length > 0 || replicas.length > 0) {
+        parsed.push({ partitionId: pid, ownerAddr, ownerZone, replicas });
+      }
+    }
+    if (parsed.length > 0) {
+      this.routes.set(ksKey, parsed);
     }
   }
 

@@ -87,6 +87,7 @@ pub struct ServerContext {
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
     pub(crate) oblog_uploaders: crate::runtime::oblog_runtime::OblogUploaderPool,
     pub(crate) partitions: partitions::PartitionRegistry,
+    pub(crate) warm_followers: crate::runtime::warm_follower_runtime::WarmFollowerRegistry,
     pub(crate) dispatchers: consume_service::DispatcherRegistry,
     pub(crate) snapshot_pins: snapshot_pins::SnapshotPinRegistry,
     pub(crate) advice_collector: advice_collector::AdviceCollector,
@@ -108,7 +109,7 @@ pub struct ServerContext {
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
     pub(crate) archive_source: RwLock<Option<ArchiveSource>>,
     pub(crate) archive_durability: ArchiveDurability,
-    backpressure: backpressure::BackpressureState,
+    pub(crate) backpressure: backpressure::BackpressureState,
     pub metrics: Arc<crate::observability::ServerMetrics>,
     pub(crate) require_degraded_archive: bool,
     pub(crate) staged_a5: Option<ProtectedStreams>,
@@ -119,7 +120,7 @@ pub struct ServerContext {
     pub(crate) bootstrap_archive: Option<BootstrapArchive>,
     #[cfg(all(test, unix))]
     pub(crate) protected_install_unavailable: tokio::sync::Notify,
-    pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
+    pub(crate) pending_external_wall: StdMutex<Option<(u64, MonoTime)>>,
     pub(crate) keyspace_drop_cache: StdMutex<data_service::routing_guard::KeyspaceDropCache>,
     ready: AtomicBool,
     draining: AtomicBool,
@@ -159,6 +160,7 @@ impl ServerContext {
             stateless: Arc::new(RwLock::new(None)),
             oblog_uploaders: crate::runtime::oblog_runtime::OblogUploaderPool::default(),
             partitions: partitions::PartitionRegistry::default(),
+            warm_followers: crate::runtime::warm_follower_runtime::WarmFollowerRegistry::default(),
             dispatchers: consume_service::DispatcherRegistry::default(),
             snapshot_pins: snapshot_pins::SnapshotPinRegistry::default(),
             advice_collector: advice_collector::AdviceCollector::default(),
@@ -475,26 +477,6 @@ impl ServerContext {
             && let Ok(mut store) = owner_store.try_lock()
         {
             self.flush_pending_external_wall(&mut store);
-        }
-    }
-
-    /// Returns `(upload_lag_ms, retained_journal_bytes)` for metrics exposition.
-    #[must_use]
-    pub fn backpressure_gauges(&self) -> (u64, u64) {
-        self.backpressure.snapshot_gauges()
-    }
-
-    /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).
-    pub(crate) fn flush_pending_external_wall(&self, store: &mut PartitionDocumentStore) {
-        let sample = {
-            let mut pending = self
-                .pending_external_wall
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.take()
-        };
-        if let Some((wall_us, now)) = sample {
-            store.observe_external_wall_at(wall_us, now);
         }
     }
 }

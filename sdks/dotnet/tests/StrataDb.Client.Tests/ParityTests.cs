@@ -10,6 +10,7 @@ internal static class ParityTests
     {
         VerifySpecDefaultsAndValidation();
         await VerifyAuthCoalescingRedirectsBatchAndFeedAsync();
+        await VerifyZonePreferredEventualRoutingAsync();
     }
 
     private static void VerifySpecDefaultsAndValidation()
@@ -221,5 +222,85 @@ internal static class ParityTests
         using var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         l.Start();
         return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+
+    private static async Task VerifyZonePreferredEventualRoutingAsync()
+    {
+        var portOwner = GetFreePort();
+        var portWarm = GetFreePort();
+        var ownerUrl = $"http://127.0.0.1:{portOwner}";
+        var warmUrl = $"http://127.0.0.1:{portWarm}";
+        using var ownerListener = new HttpListener();
+        using var warmListener = new HttpListener();
+        ownerListener.Prefixes.Add(ownerUrl + "/");
+        warmListener.Prefixes.Add(warmUrl + "/");
+        ownerListener.Start();
+        warmListener.Start();
+        var warmHits = 0;
+        var ownerHits = 0;
+        using var cts = new CancellationTokenSource();
+
+        var t1 = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await ownerListener.GetContextAsync(); } catch { break; }
+                var path = ctx.Request.Url?.AbsolutePath ?? "";
+                var respJson = path.EndsWith("/GetRouting", StringComparison.Ordinal)
+                    ? $$"""{"routing_version":1,"partitions":[{"partition_id":"p1","owner_addr":"{{ownerUrl}}","owner_zone":"az-a","replica_addrs":["{{ownerUrl}}","{{warmUrl}}"],"replica_zones":["az-a","az-b"]}]}"""
+                    : """{"document":{"key":["k1"],"json":{"from":"owner"},"version":{"epoch":1,"position":1}}}""";
+                if (path.EndsWith("/Get", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref ownerHits);
+                }
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(respJson));
+                ctx.Response.Close();
+            }
+        });
+        var t2 = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await warmListener.GetContextAsync(); } catch { break; }
+                Interlocked.Increment(ref warmHits);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes("""{"document":{"key":["k1"],"json":{"from":"warm"},"version":{"epoch":1,"position":1}}}"""));
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            using var client = new StrataClient(new StrataClientOptions
+            {
+                BaseUrl = ownerUrl,
+                Zone = "az-b",
+            });
+            await client.GetRoutingAsync();
+            // EVENTUAL routes to same-zone az-b warm follower.
+            await client.GetAsync(new JsonObject { ["key"] = new JsonArray("k1"), ["consistency"] = "EVENTUAL" });
+            if (warmHits != 1)
+            {
+                throw new Exception($"expected EVENTUAL get to route to az-b warm follower, got warmHits={warmHits}");
+            }
+            // Non-string consistency must not throw InvalidOperationException (H5).
+            await client.GetAsync(new JsonObject { ["key"] = new JsonArray("k1"), ["consistency"] = 2 });
+            if (ownerHits != 1)
+            {
+                throw new Exception($"expected non-eventual get to route to owner, got ownerHits={ownerHits}");
+            }
+        }
+        finally
+        {
+            cts.Cancel();
+            ownerListener.Stop();
+            warmListener.Stop();
+            await Task.WhenAll(t1, t2);
+        }
     }
 }

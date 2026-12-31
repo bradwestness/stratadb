@@ -25,14 +25,23 @@ public final class StrataRouting {
 
     private record CachedSchema(Map<String, Object> spec, long fetchedAtNanos) {}
 
+    private record ReplicaEndpoint(String addr, String zone) {}
+
+    private record PartitionRouteEntry(
+            String partitionId, String ownerAddr, String ownerZone, List<ReplicaEndpoint> replicas) {}
+
     private final List<String> seeds;
+    private final String zone;
     private final Map<String, Integer> failures = new HashMap<>();
-    private final Map<String, String> owners = new HashMap<>();
-    private final Map<String, String> partitionOwners = new HashMap<>();
+    private final Map<String, List<PartitionRouteEntry>> routes = new HashMap<>();
     private final Map<String, CachedSchema> schemas = new HashMap<>();
     private int cursor = 0;
 
     public StrataRouting(String primaryUrl, List<String> additionalEndpoints) {
+        this(primaryUrl, additionalEndpoints, null);
+    }
+
+    public StrataRouting(String primaryUrl, List<String> additionalEndpoints, String zone) {
         List<String> all = new ArrayList<>();
         all.add(normalizeUrl(primaryUrl));
         if (additionalEndpoints != null) {
@@ -44,6 +53,7 @@ public final class StrataRouting {
             }
         }
         this.seeds = List.copyOf(all);
+        this.zone = zone != null && !zone.isBlank() ? zone.trim() : null;
     }
 
     public static String normalizeUrl(String raw) {
@@ -159,38 +169,92 @@ public final class StrataRouting {
     }
 
     public synchronized String selectEndpoint(String ksKey) {
-        return selectEndpoint(ksKey, null);
+        return selectEndpoint(ksKey, null, false);
     }
 
     public synchronized String selectEndpoint(String ksKey, String partitionId) {
-        if (partitionId != null && !partitionId.isEmpty()) {
-            String pOwner = partitionOwners.get(ksKey + "#" + partitionId);
-            if (pOwner != null && !pOwner.isEmpty()) {
-                return pOwner;
+        return selectEndpoint(ksKey, partitionId, false);
+    }
+
+    public synchronized String selectEndpoint(String ksKey, String partitionId, boolean eventual) {
+        List<PartitionRouteEntry> parts = routes.get(ksKey);
+        if (parts != null && !parts.isEmpty()) {
+            PartitionRouteEntry chosen = parts.get(0);
+            if (partitionId != null && !partitionId.isEmpty()) {
+                for (PartitionRouteEntry p : parts) {
+                    if (partitionId.equals(p.partitionId())) {
+                        chosen = p;
+                        break;
+                    }
+                }
+            }
+            if (eventual) {
+                if (zone != null) {
+                    for (ReplicaEndpoint rep : chosen.replicas()) {
+                        if (zone.equals(rep.zone()) && !rep.addr().isEmpty()) {
+                            return rep.addr();
+                        }
+                    }
+                    if (zone.equals(chosen.ownerZone()) && !chosen.ownerAddr().isEmpty()) {
+                        return chosen.ownerAddr();
+                    }
+                }
+                for (ReplicaEndpoint rep : chosen.replicas()) {
+                    if (!rep.addr().isEmpty()) {
+                        return rep.addr();
+                    }
+                }
+            }
+            if (!chosen.ownerAddr().isEmpty()) {
+                return chosen.ownerAddr();
             }
         }
-        String owner = owners.get(ksKey);
-        if (owner != null && !owner.isEmpty()) {
+        return seeds.get(cursor % seeds.size());
+    }
+
+    public synchronized String selectFallbackEndpoint(
+            String ksKey, String partitionId, String prevEndpoint) {
+        String owner = selectEndpoint(ksKey, partitionId, false);
+        if (!owner.equals(prevEndpoint)) {
             return owner;
         }
-        return seeds.get(cursor % seeds.size());
+        List<PartitionRouteEntry> parts = routes.get(ksKey);
+        if (parts != null) {
+            for (PartitionRouteEntry p : parts) {
+                if (!p.ownerAddr().isEmpty() && !p.ownerAddr().equals(prevEndpoint)) {
+                    return p.ownerAddr();
+                }
+            }
+        }
+        return nextAlternateSeed(prevEndpoint);
     }
 
     public synchronized void updateRoutes(String ksKey, Map<String, Object> routingResp) {
         Object parts = routingResp.get("partitions");
         if (!(parts instanceof List<?> list)) return;
-        boolean setKs = false;
+        List<PartitionRouteEntry> parsed = new ArrayList<>();
         for (Object item : list) {
-            if (item instanceof Map<?, ?> m && m.get("owner_addr") instanceof String oa && isHttpEndpoint(oa)) {
-                String norm = normalizeUrl(oa);
-                if (!setKs) {
-                    owners.put(ksKey, norm);
-                    setKs = true;
-                }
-                if (m.get("partition_id") instanceof String pid && !pid.isEmpty()) {
-                    partitionOwners.put(ksKey + "#" + pid, norm);
+            if (!(item instanceof Map<?, ?> m)) continue;
+            if (Boolean.TRUE.equals(m.get("sealed"))) continue;
+            String pid = m.get("partition_id") instanceof String s ? s : "";
+            String ownerRaw = m.get("owner_addr") instanceof String s ? s : "";
+            String ownerAddr = isHttpEndpoint(ownerRaw) ? normalizeUrl(ownerRaw) : "";
+            String ownerZone = m.get("owner_zone") instanceof String s ? s : "";
+            List<?> repAddrs = m.get("replica_addrs") instanceof List<?> l ? l : List.of();
+            List<?> repZones = m.get("replica_zones") instanceof List<?> l ? l : List.of();
+            List<ReplicaEndpoint> replicas = new ArrayList<>();
+            for (int i = 0; i < repAddrs.size(); i++) {
+                if (repAddrs.get(i) instanceof String ra && isHttpEndpoint(ra)) {
+                    String rz = i < repZones.size() && repZones.get(i) instanceof String s ? s : "";
+                    replicas.add(new ReplicaEndpoint(normalizeUrl(ra), rz));
                 }
             }
+            if (!ownerAddr.isEmpty() || !replicas.isEmpty()) {
+                parsed.add(new PartitionRouteEntry(pid, ownerAddr, ownerZone, List.copyOf(replicas)));
+            }
+        }
+        if (!parsed.isEmpty()) {
+            routes.put(ksKey, List.copyOf(parsed));
         }
     }
 

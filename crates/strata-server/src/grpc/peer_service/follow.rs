@@ -67,6 +67,18 @@ pub(super) async fn handle_follow(
         }
         let live_rx = owner.subscribe_committed();
         let catchup = owner.committed_frames_from(LogPosition(req.from_position));
+        let base_pos = owner.base_applied_position().0;
+        if req.from_position > 0
+            && req.from_position <= base_pos
+            && catchup
+                .first()
+                .is_none_or(|f| f.position.0 > req.from_position)
+        {
+            return Err(Status::out_of_range(format!(
+                "requested from_position {} is already folded into SST base {base_pos}; rebase from manifest",
+                req.from_position
+            )));
+        }
         (catchup, owner.commit_index(), live_rx)
     };
 

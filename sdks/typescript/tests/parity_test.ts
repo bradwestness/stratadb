@@ -319,3 +319,35 @@ Deno.test("concurrent 401 coalescing, non-JSON 401, short-TTL reuse, Batch, Scan
     await server.finished;
   }
 });
+
+Deno.test("zone-preferred EVENTUAL routing and owner fallback", async () => {
+  const { RoutingState } = await import("../src/routing.ts");
+  const routing = new RoutingState("http://127.0.0.1:9000", [], "az-b");
+  routing.updateRoutes("default/catalog", {
+    partitions: [{
+      partition_id: "p1",
+      owner_addr: "http://127.0.0.1:9001",
+      owner_zone: "az-a",
+      replica_addrs: ["http://127.0.0.1:9001", "http://127.0.0.1:9002"],
+      replica_zones: ["az-a", "az-b"],
+    }],
+  });
+  assert(
+    routing.selectEndpoint("default/catalog", undefined, true) ===
+      "http://127.0.0.1:9002",
+    "EVENTUAL prefers same-zone az-b warm follower",
+  );
+  assert(
+    routing.selectEndpoint("default/catalog", undefined, false) ===
+      "http://127.0.0.1:9001",
+    "linearizable/writes route to owner",
+  );
+  assert(
+    routing.selectFallbackEndpoint(
+      "default/catalog",
+      undefined,
+      "http://127.0.0.1:9002",
+    ) === "http://127.0.0.1:9001",
+    "fallback from bounced warm follower returns owner",
+  );
+});

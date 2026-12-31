@@ -128,17 +128,29 @@ type cachedSchema struct {
 	fetchedAt time.Time
 }
 
-type routingState struct {
-	mu              sync.Mutex
-	seeds           []string
-	failures        map[string]int
-	owners          map[string]string
-	partitionOwners map[string]string
-	schemas         map[string]cachedSchema
-	cursor          int
+type replicaEndpoint struct {
+	addr string
+	zone string
 }
 
-func newRoutingState(primary string, additional []string) *routingState {
+type partitionRouteEntry struct {
+	partitionID string
+	ownerAddr   string
+	ownerZone   string
+	replicas    []replicaEndpoint
+}
+
+type routingState struct {
+	mu       sync.Mutex
+	seeds    []string
+	zone     string
+	failures map[string]int
+	routes   map[string][]partitionRouteEntry
+	schemas  map[string]cachedSchema
+	cursor   int
+}
+
+func newRoutingState(primary string, additional []string, zone string) *routingState {
 	seeds := []string{normalizeEndpointURL(primary)}
 	seen := map[string]bool{seeds[0]: true}
 	for _, ep := range additional {
@@ -149,26 +161,65 @@ func newRoutingState(primary string, additional []string) *routingState {
 		}
 	}
 	return &routingState{
-		seeds:           seeds,
-		failures:        map[string]int{},
-		owners:          map[string]string{},
-		partitionOwners: map[string]string{},
-		schemas:         map[string]cachedSchema{},
+		seeds:    seeds,
+		zone:     strings.TrimSpace(zone),
+		failures: map[string]int{},
+		routes:   map[string][]partitionRouteEntry{},
+		schemas:  map[string]cachedSchema{},
 	}
 }
 
-func (r *routingState) selectEndpoint(ksKey, partitionID string) string {
+func (r *routingState) selectEndpoint(ksKey, partitionID string, eventual bool) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if partitionID != "" {
-		if owner, ok := r.partitionOwners[ksKey+"#"+partitionID]; ok && owner != "" {
-			return owner
+	if parts := r.routes[ksKey]; len(parts) > 0 {
+		chosen := parts[0]
+		if partitionID != "" {
+			for _, p := range parts {
+				if p.partitionID == partitionID {
+					chosen = p
+					break
+				}
+			}
+		}
+		if eventual {
+			if r.zone != "" {
+				for _, rep := range chosen.replicas {
+					if rep.zone == r.zone && rep.addr != "" {
+						return rep.addr
+					}
+				}
+				if chosen.ownerZone == r.zone && chosen.ownerAddr != "" {
+					return chosen.ownerAddr
+				}
+			}
+			for _, rep := range chosen.replicas {
+				if rep.addr != "" {
+					return rep.addr
+				}
+			}
+		}
+		if chosen.ownerAddr != "" {
+			return chosen.ownerAddr
 		}
 	}
-	if owner, ok := r.owners[ksKey]; ok && owner != "" {
+	return r.seeds[r.cursor%len(r.seeds)]
+}
+
+func (r *routingState) selectFallbackEndpoint(ksKey, partitionID, prevEndpoint string) string {
+	owner := r.selectEndpoint(ksKey, partitionID, false)
+	if owner != prevEndpoint {
 		return owner
 	}
-	return r.seeds[r.cursor%len(r.seeds)]
+	r.mu.Lock()
+	for _, p := range r.routes[ksKey] {
+		if p.ownerAddr != "" && p.ownerAddr != prevEndpoint {
+			r.mu.Unlock()
+			return p.ownerAddr
+		}
+	}
+	r.mu.Unlock()
+	return r.nextAlternateSeed(prevEndpoint)
 }
 
 func (r *routingState) updateRoutes(ksKey string, resp map[string]any) {
@@ -176,24 +227,47 @@ func (r *routingState) updateRoutes(ksKey string, resp map[string]any) {
 	if !ok {
 		return
 	}
-	setKs := false
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	var parsed []partitionRouteEntry
 	for _, p := range parts {
-		if m, ok := p.(map[string]any); ok {
-			owner, _ := m["owner_addr"].(string)
-			pid, _ := m["partition_id"].(string)
-			if isHTTPEndpoint(owner) {
-				norm := normalizeEndpointURL(owner)
-				if !setKs {
-					r.owners[ksKey] = norm
-					setKs = true
+		m, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		if sealed, _ := m["sealed"].(bool); sealed {
+			continue
+		}
+		pid, _ := m["partition_id"].(string)
+		ownerRaw, _ := m["owner_addr"].(string)
+		ownerAddr := ""
+		if isHTTPEndpoint(ownerRaw) {
+			ownerAddr = normalizeEndpointURL(ownerRaw)
+		}
+		ownerZone, _ := m["owner_zone"].(string)
+		repAddrs, _ := m["replica_addrs"].([]any)
+		repZones, _ := m["replica_zones"].([]any)
+		var replicas []replicaEndpoint
+		for i, ra := range repAddrs {
+			if s, ok := ra.(string); ok && isHTTPEndpoint(s) {
+				rz := ""
+				if i < len(repZones) {
+					rz, _ = repZones[i].(string)
 				}
-				if pid != "" {
-					r.partitionOwners[ksKey+"#"+pid] = norm
-				}
+				replicas = append(replicas, replicaEndpoint{addr: normalizeEndpointURL(s), zone: rz})
 			}
 		}
+		if ownerAddr != "" || len(replicas) > 0 {
+			parsed = append(parsed, partitionRouteEntry{
+				partitionID: pid,
+				ownerAddr:   ownerAddr,
+				ownerZone:   ownerZone,
+				replicas:    replicas,
+			})
+		}
+	}
+	if len(parsed) > 0 {
+		r.mu.Lock()
+		r.routes[ksKey] = parsed
+		r.mu.Unlock()
 	}
 }
 
@@ -216,7 +290,7 @@ func (r *routingState) resolveRedirect(ksKey, partitionID string, parsed map[str
 			}
 		}
 	}
-	return r.selectEndpoint(ksKey, partitionID)
+	return r.selectEndpoint(ksKey, partitionID, false)
 }
 
 func (r *routingState) recordSuccess(endpoint string) {

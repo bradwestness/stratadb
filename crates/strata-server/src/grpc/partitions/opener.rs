@@ -286,6 +286,10 @@ impl PartitionRegistry {
         if let Some(old) = replaced {
             old.step_down_and_stop().await;
         }
+        ctx.warm_followers
+            .stop_partition(&activated_head.partition_id)
+            .await;
+        crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
         Ok(Some(activated_head))
     }
 }

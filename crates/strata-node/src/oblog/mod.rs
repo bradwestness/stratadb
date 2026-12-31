@@ -33,6 +33,7 @@ pub use handoff::{
 pub use owner::OblogOwner;
 pub use owner_frames::PendingOblogCommit;
 pub use read_index::CoalescedNodeEpochChecker;
+pub use scan::scan_overlay_and_sst;
 pub use storage::OblogExpirySweepReport;
 pub use takeover::{OblogTakeoverOutcome, takeover_oblog_partition};
 

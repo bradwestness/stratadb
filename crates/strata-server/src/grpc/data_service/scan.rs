@@ -41,7 +41,9 @@ pub(super) async fn handle_scan(
         ))
         .await;
     }
-    if ctx.partitions.has_keyspace(&ns, &ks).await {
+    if ctx.partitions.has_keyspace(&ns, &ks).await
+        || ctx.warm_followers.has_keyspace(&ns, &ks).await
+    {
         return super::dynamic_scan::dynamic_scan(ctx, &ns, &ks, req).await;
     }
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;

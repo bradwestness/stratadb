@@ -1,5 +1,7 @@
 ; High-level StrataDB Data, Query, Feed, and Admin client (`stratadb/client`).
 (module stratadb/client
+  (use std/core/cursor as cur)
+  (use std/json/parser as jp)
   (use stratadb/transport as tr)
 
   (fn call_ks
@@ -237,4 +239,40 @@
     (ens (or (not (get c closed)) (not (get result ok))))
     (ret tr::StrataResult)
     (body (ret (call call_ks c "/strata.v1.StrataFeed/ConsumeRelease" args_json false))))
+
+  (fn strata_select_eventual_endpoint
+    (params (ref route_json bytes) (ref zone bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let n (len route_json))
+      (let addrs (call jp::get_raw_at route_json 0 n "replica_addrs" "[]"))
+      (let zones (call jp::get_raw_at route_json 0 n "replica_zones" "[]"))
+      (let an (len addrs))
+      (let zn (len zones))
+      (let cnt (call jp::array_len addrs 0 an))
+      (let zcnt (call jp::array_len zones 0 zn))
+      (let owner (call jp::get_string_at route_json 0 n "owner_addr" ""))
+      (let owner_zone (call jp::get_string_at route_json 0 n "owner_zone" ""))
+      (if (gt (len zone) 0)
+        (then
+          (if (gt cnt 0)
+            (then
+              (let_mut i 0)
+              (while (inv (and (ge i 0) (le i cnt))) (decreases (sub cnt i)) (lt i cnt)
+                (let a (call jp::array_string_at addrs 0 an i ""))
+                (let rz (select (lt i zcnt) (call jp::array_string_at zones 0 zn i "") ""))
+                (if (and (gt (len a) 0) (call cur::bytes_eq rz zone))
+                  (then (ret a)))
+                (set i (add i 1)))))
+          (if (and (gt (len owner) 0) (call cur::bytes_eq owner_zone zone))
+            (then (ret owner)))))
+      (if (gt cnt 0)
+        (then
+          (let_mut j 0)
+          (while (inv (and (ge j 0) (le j cnt))) (decreases (sub cnt j)) (lt j cnt)
+            (let cand (call jp::array_string_at addrs 0 an j ""))
+            (if (gt (len cand) 0) (then (ret cand)))
+            (set j (add j 1)))))
+      (ret owner)))
 )

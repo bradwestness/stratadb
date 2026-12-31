@@ -62,7 +62,14 @@ export class RpcTransport {
         payload.partition_id.length > 0
       ? payload.partition_id
       : undefined;
-    let endpoint = this.cfg.routing.selectEndpoint(ksKey, partitionId);
+    const isEventual = !isWrite &&
+      typeof payload.consistency === "string" &&
+      payload.consistency.toLowerCase() === "eventual";
+    let endpoint = this.cfg.routing.selectEndpoint(
+      ksKey,
+      partitionId,
+      isEventual,
+    );
     const maxAttempts = this.cfg.maxRetries + 1;
     const deadlineMs = isWrite
       ? Math.min(this.cfg.operationTimeoutMs, this.cfg.writeRetryWindowMs)
@@ -158,23 +165,37 @@ export class RpcTransport {
             parsed,
             err.redirectEndpoint,
           );
-          if (redirected) {
+          if (redirected && redirected !== prevEndpoint) {
             endpoint = redirected;
           } else {
             const fromCache = this.cfg.routing.selectEndpoint(
               ksKey,
               partitionId,
+              isEventual,
             );
             if (fromCache !== prevEndpoint) {
               endpoint = fromCache;
-            } else if (path !== "/strata.v1.StrataAdmin/GetRouting") {
-              await this.refreshRoutingBestEffort(
-                ksRef,
+            } else {
+              if (path !== "/strata.v1.StrataAdmin/GetRouting") {
+                await this.refreshRoutingBestEffort(
+                  ksRef,
+                  ksKey,
+                  usedToken,
+                  signal,
+                );
+              }
+              const refreshed = this.cfg.routing.selectEndpoint(
                 ksKey,
-                usedToken,
-                signal,
+                partitionId,
+                isEventual,
               );
-              endpoint = this.cfg.routing.selectEndpoint(ksKey, partitionId);
+              endpoint = refreshed !== prevEndpoint
+                ? refreshed
+                : this.cfg.routing.selectFallbackEndpoint(
+                  ksKey,
+                  partitionId,
+                  prevEndpoint,
+                );
             }
           }
           if (immediateRedirects < MAX_IMMEDIATE_REDIRECTS) {

@@ -206,7 +206,38 @@ impl TonicPeerTransport {
             .max_encoding_message_size(self.config.max_message_bytes))
     }
 
+    /// Builds a streaming [`PeerReplicationClient`] for `peer_id` inheriting peer TLS/mTLS,
+    /// scheme enforcement, `connect_timeout`, HTTP/2 keepalive, and `max_message_bytes` (`16 MiB`),
+    /// without a unary per-RPC request timeout so long-lived `Follow` streams stay open (`O2`).
+    pub fn streaming_peer_client(
+        &self,
+        peer_id: &str,
+    ) -> Result<PeerReplicationClient<Channel>, TransportError> {
+        let uri = {
+            let guard = self
+                .peers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(peer_id)
+                .map(|e| e.uri.clone())
+                .ok_or_else(|| TransportError::Unreachable(format!("unknown peer {peer_id:?}")))?
+        };
+        let channel = self.build_lazy_channel_with_timeout(&uri, false)?;
+        Ok(PeerReplicationClient::new(channel)
+            .max_decoding_message_size(self.config.max_message_bytes)
+            .max_encoding_message_size(self.config.max_message_bytes))
+    }
+
     fn build_lazy_channel(&self, uri: &str) -> Result<Channel, TransportError> {
+        self.build_lazy_channel_with_timeout(uri, true)
+    }
+
+    fn build_lazy_channel_with_timeout(
+        &self,
+        uri: &str,
+        with_request_timeout: bool,
+    ) -> Result<Channel, TransportError> {
         let endpoint = Endpoint::from_shared(uri.to_owned())
             .map_err(|e| TransportError::Protocol(format!("invalid peer endpoint {uri:?}: {e}")))?;
         let expected_scheme = if self.config.tls.is_some() {
@@ -221,8 +252,10 @@ impl TonicPeerTransport {
         }
         let mut endpoint = endpoint
             .connect_timeout(self.config.connect_timeout)
-            .timeout(self.config.request_timeout)
             .tcp_nodelay(self.config.tcp_nodelay);
+        if with_request_timeout {
+            endpoint = endpoint.timeout(self.config.request_timeout);
+        }
         if let Some(interval) = self.config.http2_keep_alive_interval {
             endpoint = endpoint.http2_keep_alive_interval(interval);
         }
@@ -400,80 +433,5 @@ fn map_tonic_status(peer_id: &str, status: &tonic::Status) -> TransportError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_valid_peer_uris_and_rejects_malformed_ones() {
-        assert_eq!(
-            normalize_peer_uri("127.0.0.1:7000").expect("ipv4"),
-            "http://127.0.0.1:7000"
-        );
-        assert_eq!(
-            normalize_peer_uri("[::1]:7000").expect("ipv6"),
-            "http://[::1]:7000"
-        );
-        assert_eq!(
-            normalize_peer_uri("http://node-2.internal:7443").expect("http"),
-            "http://node-2.internal:7443"
-        );
-
-        assert!(normalize_peer_uri("").is_err());
-        assert!(normalize_peer_uri("ftp://127.0.0.1:7000").is_err());
-        assert!(normalize_peer_uri("http://127.0.0.1:7000/extra").is_err());
-        assert!(normalize_peer_uri("http://user:pass@127.0.0.1:7000").is_err());
-        assert!(normalize_peer_uri("127.0.0.1:7000\n").is_err());
-    }
-
-    #[test]
-    fn rejects_https_peer_endpoints_fail_closed() {
-        for raw in [
-            "https://node-2.internal:7443",
-            "HTTPS://node-2.internal:7443",
-            "https://127.0.0.1:7000",
-        ] {
-            let err = normalize_peer_uri(raw).expect_err("https must be rejected fail-closed");
-            assert!(
-                matches!(err, TransportError::Protocol(_)),
-                "expected Protocol error for {raw:?}, got {err:?}"
-            );
-        }
-        let transport = TonicPeerTransport::new(TonicTransportConfig::default());
-        let err = transport
-            .set_peer_addr("node-2".to_owned(), "https://node-2.internal:7443")
-            .expect_err("set_peer_addr rejects https");
-        assert!(matches!(err, TransportError::Protocol(_)));
-        let err = TonicPeerTransport::with_peers(
-            TonicTransportConfig::default(),
-            [("node-2", "https://node-2.internal:7443")],
-        )
-        .expect_err("with_peers rejects https");
-        assert!(matches!(err, TransportError::Protocol(_)));
-        let err = transport
-            .build_lazy_channel("https://node-2.internal:7443")
-            .expect_err("build_lazy_channel rejects https defensively");
-        assert!(matches!(err, TransportError::Protocol(_)));
-    }
-
-    #[tokio::test]
-    async fn unknown_peer_returns_unreachable_and_unknown_method_returns_protocol_error() {
-        let transport = TonicPeerTransport::new(TonicTransportConfig::default());
-        let err = transport
-            .call("ghost", "unknown/method", Bytes::new())
-            .await
-            .expect_err("unknown method fails");
-        assert!(matches!(err, TransportError::Protocol(_)));
-
-        let req = ReadIndexRequest {
-            partition_id: "p0".to_owned(),
-            epoch: strata_substrate::Epoch(1),
-            read_index: strata_substrate::LogPosition(0),
-        };
-        let payload = encode_rpc(&req).expect("encode");
-        let err = transport
-            .call("ghost", METHOD_READ_INDEX, payload)
-            .await
-            .expect_err("unknown peer fails");
-        assert!(matches!(err, TransportError::Unreachable(_)));
-    }
-}
+#[path = "transport_tests.rs"]
+mod tests;

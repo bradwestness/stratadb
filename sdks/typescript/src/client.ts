@@ -80,7 +80,11 @@ export class StrataClient {
       tokenProvider: config.tokenProvider,
       refreshAheadMs: config.tokenRefreshAheadMs ?? 300_000,
     });
-    this.routing = new RoutingState(this.baseUrl, config.additionalEndpoints);
+    this.routing = new RoutingState(
+      this.baseUrl,
+      config.additionalEndpoints,
+      config.zone,
+    );
     this.transport = new RpcTransport({
       defaultKeyspace: this.defaultKeyspace,
       maxRetries: this.maxRetries,

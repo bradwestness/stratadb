@@ -9,7 +9,9 @@ public sealed record PartitionRoute(
     string StartKeyHex,
     string EndKeyHex,
     string OwnerAddr,
-    IReadOnlyList<string> ReplicaAddrs);
+    IReadOnlyList<string> ReplicaAddrs,
+    string OwnerZone = "",
+    IReadOnlyList<string>? ReplicaZones = null);
 
 /// <summary>
 /// Per-client routing table cache, consecutive node-failure tracker, full-jitter retry backoff,
@@ -23,12 +25,13 @@ internal sealed class StrataRoutingState
     public static readonly TimeSpan IndexSchemaCacheTtl = TimeSpan.FromSeconds(10);
 
     private readonly IReadOnlyList<string> _seeds;
+    private readonly string? _zone;
     private readonly ConcurrentDictionary<string, IReadOnlyList<PartitionRoute>> _routes = new();
     private readonly ConcurrentDictionary<string, int> _nodeFailures = new();
     private readonly ConcurrentDictionary<string, (DateTimeOffset FetchedAt, JsonElement Spec)> _schemaCache = new();
     private int _seedIndex;
 
-    public StrataRoutingState(string primaryUrl, IReadOnlyList<string> additional)
+    public StrataRoutingState(string primaryUrl, IReadOnlyList<string> additional, string? zone = null)
     {
         var list = new List<string> { NormalizeUrl(primaryUrl) };
         foreach (var ep in additional)
@@ -40,6 +43,7 @@ internal sealed class StrataRoutingState
             }
         }
         _seeds = list;
+        _zone = string.IsNullOrWhiteSpace(zone) ? null : zone.Trim();
     }
 
     public string PrimaryEndpoint => _seeds[0];
@@ -71,24 +75,51 @@ internal sealed class StrataRoutingState
         var parsed = new List<PartitionRoute>();
         foreach (var p in parts.EnumerateArray())
         {
+            if (p.TryGetProperty("sealed", out var sealedEl) && sealedEl.ValueKind == JsonValueKind.True)
+            {
+                continue;
+            }
             var pid = p.TryGetProperty("partition_id", out var idEl) ? idEl.GetString() ?? "" : "";
             var startHex = p.TryGetProperty("start_key", out var skEl) ? skEl.GetString() ?? "" : "";
             var endHex = p.TryGetProperty("end_key", out var ekEl) ? ekEl.GetString() ?? "" : "";
             var owner = p.TryGetProperty("owner_addr", out var owEl) ? owEl.GetString() ?? "" : "";
-            var replicas = new List<string>();
+            var ownerZone = p.TryGetProperty("owner_zone", out var ozEl) ? ozEl.GetString() ?? "" : "";
+            var rawReplicas = new List<string>();
             if (p.TryGetProperty("replica_addrs", out var repEl) && repEl.ValueKind == JsonValueKind.Array)
             {
                 foreach (var r in repEl.EnumerateArray())
                 {
-                    if (r.GetString() is { Length: > 0 } addr)
-                    {
-                        replicas.Add(NormalizeUrl(addr));
-                    }
+                    rawReplicas.Add(r.ValueKind == JsonValueKind.String ? r.GetString() ?? "" : "");
                 }
             }
-            parsed.Add(new PartitionRoute(pid, startHex, endHex, NormalizeUrl(owner), replicas));
+            var rawZones = new List<string>();
+            if (p.TryGetProperty("replica_zones", out var rzEl) && rzEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var z in rzEl.EnumerateArray())
+                {
+                    rawZones.Add(z.ValueKind == JsonValueKind.String ? z.GetString() ?? "" : "");
+                }
+            }
+            var replicas = new List<string>();
+            var replicaZones = new List<string>();
+            for (var i = 0; i < rawReplicas.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(rawReplicas[i]) && IsHttpEndpoint(rawReplicas[i]))
+                {
+                    replicas.Add(NormalizeUrl(rawReplicas[i]));
+                    replicaZones.Add(i < rawZones.Count ? rawZones[i] : "");
+                }
+            }
+            var ownerAddr = IsHttpEndpoint(owner) ? NormalizeUrl(owner) : "";
+            if (!string.IsNullOrEmpty(ownerAddr) || replicas.Count > 0)
+            {
+                parsed.Add(new PartitionRoute(pid, startHex, endHex, ownerAddr, replicas, ownerZone, replicaZones));
+            }
         }
-        _routes[ksKey] = parsed;
+        if (parsed.Count > 0)
+        {
+            _routes[ksKey] = parsed;
+        }
     }
 
     public string SelectEndpoint(string ksKey, ReadConsistency? consistency, string? partitionId = null)
@@ -98,9 +129,27 @@ internal sealed class StrataRoutingState
             var chosen = !string.IsNullOrEmpty(partitionId)
                 ? parts.FirstOrDefault(p => string.Equals(p.PartitionId, partitionId, StringComparison.Ordinal)) ?? parts[0]
                 : parts[0];
-            if (consistency == ReadConsistency.Eventual && chosen.ReplicaAddrs.Count > 0)
+            if (consistency == ReadConsistency.Eventual)
             {
-                return chosen.ReplicaAddrs[0];
+                if (!string.IsNullOrEmpty(_zone))
+                {
+                    for (var i = 0; i < chosen.ReplicaAddrs.Count; i++)
+                    {
+                        var rZone = chosen.ReplicaZones is not null && i < chosen.ReplicaZones.Count ? chosen.ReplicaZones[i] : "";
+                        if (string.Equals(rZone, _zone, StringComparison.Ordinal) && !string.IsNullOrEmpty(chosen.ReplicaAddrs[i]))
+                        {
+                            return chosen.ReplicaAddrs[i];
+                        }
+                    }
+                    if (string.Equals(chosen.OwnerZone, _zone, StringComparison.Ordinal) && !string.IsNullOrEmpty(chosen.OwnerAddr))
+                    {
+                        return chosen.OwnerAddr;
+                    }
+                }
+                if (chosen.ReplicaAddrs.Count > 0)
+                {
+                    return chosen.ReplicaAddrs[0];
+                }
             }
             if (!string.IsNullOrEmpty(chosen.OwnerAddr))
             {
@@ -108,6 +157,27 @@ internal sealed class StrataRoutingState
             }
         }
         return _seeds[0];
+    }
+
+    public string SelectFallbackEndpoint(string ksKey, string? partitionId, string prevEndpoint)
+    {
+        var owner = SelectEndpoint(ksKey, null, partitionId);
+        if (!string.Equals(owner, prevEndpoint, StringComparison.OrdinalIgnoreCase))
+        {
+            return owner;
+        }
+        if (_routes.TryGetValue(ksKey, out var parts))
+        {
+            foreach (var p in parts)
+            {
+                if (!string.IsNullOrEmpty(p.OwnerAddr)
+                    && !string.Equals(p.OwnerAddr, prevEndpoint, StringComparison.OrdinalIgnoreCase))
+                {
+                    return p.OwnerAddr;
+                }
+            }
+        }
+        return NextAlternateSeed(prevEndpoint);
     }
 
     public string? ResolveRedirect(string ksKey, string? partitionId, JsonElement? parsed, string? fallback)

@@ -131,51 +131,100 @@ def analyze_query(
     return recs
 
 
-class RoutingState:
-    """Thread-safe seed failover (2 consecutive failures), owner hints, and 10 s schema cache."""
+@dataclass(frozen=True)
+class PartitionRouteEntry:
+    partition_id: str
+    owner_addr: str
+    owner_zone: str
+    replicas: tuple[tuple[str, str], ...]
 
-    def __init__(self, primary_url: str, additional_endpoints: Sequence[str] | None = None) -> None:
+
+class RoutingState:
+    """Thread-safe seed failover (2 consecutive failures), zone-aware routes, and 10 s schema cache."""
+
+    def __init__(
+        self,
+        primary_url: str,
+        additional_endpoints: Sequence[str] | None = None,
+        zone: str | None = None,
+    ) -> None:
         seeds = [normalize_endpoint_url(primary_url)]
         for ep in additional_endpoints or ():
             norm = normalize_endpoint_url(ep)
             if norm and norm not in seeds:
                 seeds.append(norm)
         self._seeds = seeds
+        self._zone = zone.strip() if isinstance(zone, str) and zone.strip() else None
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
-        self._owners: dict[str, str] = {}
-        self._partition_owners: dict[str, str] = {}
+        self._routes: dict[str, list[PartitionRouteEntry]] = {}
         self._schemas: dict[str, tuple[dict[str, Any], float]] = {}
         self._cursor = 0
 
-    def select_endpoint(self, ks_key: str, partition_id: str | None = None) -> str:
+    def select_endpoint(
+        self,
+        ks_key: str,
+        partition_id: str | None = None,
+        *,
+        eventual: bool = False,
+    ) -> str:
         with self._lock:
-            if partition_id:
-                p_owner = self._partition_owners.get(f"{ks_key}#{partition_id}")
-                if p_owner:
-                    return p_owner
-            owner = self._owners.get(ks_key)
-            if owner:
-                return owner
+            parts = self._routes.get(ks_key)
+            if parts:
+                chosen = next((p for p in parts if partition_id and p.partition_id == partition_id), parts[0])
+                if eventual:
+                    if self._zone:
+                        for addr, rzone in chosen.replicas:
+                            if rzone == self._zone and addr:
+                                return addr
+                        if chosen.owner_zone == self._zone and chosen.owner_addr:
+                            return chosen.owner_addr
+                    for addr, _ in chosen.replicas:
+                        if addr:
+                            return addr
+                if chosen.owner_addr:
+                    return chosen.owner_addr
             return self._seeds[self._cursor % len(self._seeds)]
+
+    def select_fallback_endpoint(
+        self,
+        ks_key: str,
+        partition_id: str | None,
+        prev_endpoint: str,
+    ) -> str:
+        owner = self.select_endpoint(ks_key, partition_id, eventual=False)
+        if owner != prev_endpoint:
+            return owner
+        with self._lock:
+            for part in self._routes.get(ks_key, ()):
+                if part.owner_addr and part.owner_addr != prev_endpoint:
+                    return part.owner_addr
+        return self.next_alternate_seed(prev_endpoint)
 
     def update_routes(self, ks_key: str, routing_response: dict[str, Any]) -> None:
         parts = routing_response.get("partitions")
         if not isinstance(parts, list):
             return
-        set_ks = False
-        with self._lock:
-            for part in parts:
-                if isinstance(part, dict):
-                    owner = part.get("owner_addr")
-                    pid = part.get("partition_id")
-                    if isinstance(owner, str) and is_http_endpoint(owner):
-                        norm = normalize_endpoint_url(owner)
-                        if not set_ks:
-                            self._owners[ks_key] = norm
-                            set_ks = True
-                        if isinstance(pid, str) and pid:
-                            self._partition_owners[f"{ks_key}#{pid}"] = norm
+        parsed: list[PartitionRouteEntry] = []
+        for part in parts:
+            if not isinstance(part, dict) or part.get("sealed") is True:
+                continue
+            pid = part.get("partition_id") if isinstance(part.get("partition_id"), str) else ""
+            owner_raw = part.get("owner_addr") if isinstance(part.get("owner_addr"), str) else ""
+            owner_addr = normalize_endpoint_url(owner_raw) if is_http_endpoint(owner_raw) else ""
+            owner_zone = part.get("owner_zone") if isinstance(part.get("owner_zone"), str) else ""
+            rep_addrs = part.get("replica_addrs") if isinstance(part.get("replica_addrs"), list) else []
+            rep_zones = part.get("replica_zones") if isinstance(part.get("replica_zones"), list) else []
+            replicas: list[tuple[str, str]] = []
+            for idx, raw_addr in enumerate(rep_addrs):
+                if isinstance(raw_addr, str) and is_http_endpoint(raw_addr):
+                    rzone = rep_zones[idx] if idx < len(rep_zones) and isinstance(rep_zones[idx], str) else ""
+                    replicas.append((normalize_endpoint_url(raw_addr), rzone))
+            if owner_addr or replicas:
+                parsed.append(PartitionRouteEntry(pid, owner_addr, owner_zone, tuple(replicas)))
+        if parsed:
+            with self._lock:
+                self._routes[ks_key] = parsed
 
     def record_success(self, endpoint: str) -> None:
         with self._lock:

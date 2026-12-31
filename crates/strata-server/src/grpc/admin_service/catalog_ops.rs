@@ -1,15 +1,18 @@
 //! Keyspace catalog and versioned routing operations for `StrataAdminService`.
 
+mod routes;
+
+pub(super) use self::routes::single_head_route;
+pub(crate) use self::routes::{resolve_node_addr, routing_table_to_proto_partitions};
+
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use bytes::Bytes;
 use strata_node::TierProfile;
 use strata_node::catalog::{
     CatalogError, CreateKeyspaceParams, FeedImagePolicy, IndexDef, IndexKeyLevelDef, IndexScope,
-    IndexState, KeyLevelDef, KeyLevelKind, KeyspaceSchema, PartitionRoutingEntry, RoutingTable,
-    create_keyspace_catalog, decode_hex, list_keyspaces, load_keyspace_schema, load_latest_routing,
-    load_routing_version,
+    IndexState, KeyLevelDef, KeyLevelKind, KeyspaceSchema, RoutingTable, create_keyspace_catalog,
+    list_keyspaces, load_keyspace_schema, load_latest_routing, load_routing_version,
 };
 use strata_node::coord::RetentionClass;
 use strata_proto::v1;
@@ -22,52 +25,6 @@ use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_sh
 
 const MIN_VERSION_WAIT_CAP: Duration = Duration::from_secs(2);
 const MIN_VERSION_POLL_STEP: Duration = Duration::from_millis(25);
-
-pub(crate) fn resolve_node_addr(ctx: &ServerContext, node_id: &str) -> String {
-    if node_id == ctx.node_id {
-        return ctx.advertise_addr.clone();
-    }
-    ctx.env
-        .transport()
-        .peer_addr(node_id)
-        .unwrap_or_else(|| node_id.to_owned())
-}
-
-pub(crate) fn routing_entry_to_proto(
-    ctx: &ServerContext,
-    entry: &PartitionRoutingEntry,
-) -> Result<v1::PartitionRoute, Status> {
-    let start_key = decode_hex(&entry.min_key_hex).map_err(|e| map_catalog_error(&e))?;
-    let end_key = decode_hex(&entry.max_key_hex).map_err(|e| map_catalog_error(&e))?;
-    let owner_addr = resolve_node_addr(ctx, &entry.owner);
-    let replica_addrs = entry
-        .replicas
-        .iter()
-        .map(|id| resolve_node_addr(ctx, id))
-        .collect();
-    Ok(v1::PartitionRoute {
-        partition_id: entry.partition_id.clone(),
-        start_key,
-        end_key,
-        epoch: entry.epoch.0,
-        owner_node_id: entry.owner.clone(),
-        owner_addr,
-        replica_addrs,
-        sealed: entry.sealed,
-        child_partition_ids: entry.child_partition_ids.clone(),
-    })
-}
-
-pub(crate) fn routing_table_to_proto_partitions(
-    ctx: &ServerContext,
-    table: &RoutingTable,
-) -> Result<Vec<v1::PartitionRoute>, Status> {
-    table
-        .partitions
-        .iter()
-        .map(|entry| routing_entry_to_proto(ctx, entry))
-        .collect()
-}
 
 pub(super) fn schema_to_proto(schema: &KeyspaceSchema) -> v1::KeyspaceSpec {
     let tier_profile = match schema.tier_profile {
@@ -456,37 +413,5 @@ async fn poll_routing_min_version(
             return Ok(Some(table));
         }
         run_or_shutdown(shutdown_rx, ctx.env.clock().sleep(MIN_VERSION_POLL_STEP)).await?;
-    }
-}
-
-pub(super) fn single_head_route(
-    ctx: &ServerContext,
-    head: &strata_node::coord::PartitionHead,
-) -> v1::PartitionRoute {
-    let (start_key, end_key) = head.range.as_ref().map_or_else(
-        || (Bytes::new(), Bytes::new()),
-        |r| {
-            (
-                decode_hex(&r.min_key_hex).unwrap_or_default(),
-                decode_hex(&r.max_key_hex).unwrap_or_default(),
-            )
-        },
-    );
-    let owner_addr = resolve_node_addr(ctx, &head.owner);
-    let replica_addrs = head
-        .replicas
-        .iter()
-        .map(|id| resolve_node_addr(ctx, id))
-        .collect();
-    v1::PartitionRoute {
-        partition_id: head.partition_id.clone(),
-        start_key,
-        end_key,
-        epoch: head.epoch.0,
-        owner_node_id: head.owner.clone(),
-        owner_addr,
-        replica_addrs,
-        sealed: head.state == strata_node::coord::PartitionState::Split,
-        child_partition_ids: Vec::new(),
     }
 }
