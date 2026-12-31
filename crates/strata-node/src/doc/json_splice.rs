@@ -6,6 +6,7 @@
 use bytes::Bytes;
 
 use super::error::PatchError;
+use super::json_increment::apply_increment;
 use super::json_scan::{
     MAX_JSON_DEPTH, PathLocation, Span, TargetKind, locate_path, parse_json_pointer,
     validate_json_bytes, validate_json_bytes_with_depth,
@@ -85,7 +86,7 @@ fn validate_patch_value(value: &Bytes, target_depth: usize) -> Result<Span, Patc
     Ok(span)
 }
 
-fn extend_earlier_removes(kind: TargetKind, removals: &mut Vec<Span>) {
+pub(super) fn extend_earlier_removes(kind: TargetKind, removals: &mut Vec<Span>) {
     if let TargetKind::ObjectMember {
         earlier_remove_spans,
         ..
@@ -287,90 +288,6 @@ fn apply_replace(doc: &[u8], path: &str, value: &Bytes) -> Result<Bytes, PatchEr
     }
 }
 
-fn apply_increment(doc: &[u8], path: &str, delta: IncrementDelta) -> Result<Bytes, PatchError> {
-    let segs = parse_json_pointer(path)?;
-    let (value_span, shadowed_removes) = match locate_path(doc, &segs)? {
-        PathLocation::Found {
-            value_span,
-            kind,
-            mut shadowed_removes,
-        } => {
-            extend_earlier_removes(kind, &mut shadowed_removes);
-            (value_span, shadowed_removes)
-        }
-        PathLocation::MissingInObject { .. } | PathLocation::ArrayAppend { .. } => {
-            return Err(PatchError::PathNotFound(path.to_owned()));
-        }
-    };
-    let raw = &doc[value_span.start..value_span.end];
-    let raw_str = std::str::from_utf8(raw)
-        .map_err(|e| PatchError::InvalidJson(format!("invalid UTF-8 number: {e}")))?;
-
-    let is_int_literal = !raw_str.contains(['.', 'e', 'E'])
-        && raw_str
-            .as_bytes()
-            .first()
-            .is_some_and(|b| *b == b'-' || b.is_ascii_digit());
-
-    let formatted = match (delta, is_int_literal) {
-        (IncrementDelta::Int(d), true) => {
-            let cur = raw_str.parse::<i64>().map_err(|_| {
-                PatchError::TypeMismatch(format!("integer out of i64 range at {path:?}"))
-            })?;
-            let sum = cur.checked_add(d).ok_or_else(|| {
-                PatchError::TypeMismatch(format!(
-                    "integer overflow incrementing {cur} by {d} at {path:?}"
-                ))
-            })?;
-            sum.to_string()
-        }
-        (IncrementDelta::Int(d), false) => increment_as_float(raw_str, i64_to_f64(d), path)?,
-        (IncrementDelta::Float(d), _) => {
-            if !d.is_finite() {
-                return Err(PatchError::TypeMismatch(
-                    "increment float delta must be finite".to_owned(),
-                ));
-            }
-            increment_as_float(raw_str, d, path)?
-        }
-    };
-
-    splice_with_removals(
-        doc,
-        &shadowed_removes,
-        Some((value_span, formatted.as_bytes())),
-    )
-}
-
-#[allow(clippy::cast_precision_loss)]
-const fn i64_to_f64(val: i64) -> f64 {
-    val as f64
-}
-
-fn increment_as_float(raw_str: &str, delta: f64, path: &str) -> Result<String, PatchError> {
-    if !raw_str
-        .as_bytes()
-        .first()
-        .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
-    {
-        return Err(PatchError::TypeMismatch(format!(
-            "cannot increment non-numeric value at {path:?}"
-        )));
-    }
-    let cur = raw_str
-        .parse::<f64>()
-        .map_err(|_| PatchError::TypeMismatch(format!("cannot parse numeric value at {path:?}")))?;
-    let sum = cur + delta;
-    if !sum.is_finite() {
-        return Err(PatchError::TypeMismatch(format!(
-            "floating-point overflow incrementing value at {path:?}"
-        )));
-    }
-    let normalized = if sum == 0.0 { 0.0 } else { sum };
-    serde_json::to_string(&normalized)
-        .map_err(|e| PatchError::TypeMismatch(format!("format incremented number: {e}")))
-}
-
 fn apply_move(doc: &Bytes, from_path: &str, to_path: &str) -> Result<Bytes, PatchError> {
     let from_segs = parse_json_pointer(from_path)?;
     let to_segs = parse_json_pointer(to_path)?;
@@ -414,7 +331,7 @@ fn apply_move(doc: &Bytes, from_path: &str, to_path: &str) -> Result<Bytes, Patc
     apply_add_parsed(&removed, to_path, &to_segs, &extracted)
 }
 
-fn build_nested_object_entry(
+pub(super) fn build_nested_object_entry(
     needs_leading_comma: bool,
     segments: &[String],
     val_slice: &[u8],
@@ -437,7 +354,7 @@ fn build_nested_object_entry(
     Ok(out)
 }
 
-fn splice_with_removals(
+pub(super) fn splice_with_removals(
     doc: &[u8],
     removals: &[Span],
     edit: Option<(Span, &[u8])>,

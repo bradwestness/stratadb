@@ -249,7 +249,7 @@ async fn local_index_maintained_atomically_on_put_patch_delete_batch_and_isolate
     )
     .await
     .expect_err("failed precondition");
-    assert_eq!(fail.code(), Code::FailedPrecondition);
+    assert_eq!(fail.code(), Code::Aborted);
 
     patch_status(&mut data, &["t1", "o1"], br#""paid""#, None)
         .await

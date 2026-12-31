@@ -66,10 +66,10 @@ func MapHTTPStatusToError(status int, body map[string]any, attempts int) *Strata
 		kind = "NotOwner"
 	case status == 409 && reason == "IDEMPOTENCY_CONFLICT":
 		kind = "IdempotencyConflict"
+	case (status == 409 || status == 412) && reason == "CONDITION_FAILED":
+		kind = "ConditionFailed"
 	case status == 409:
 		kind = "VersionConflict"
-	case status == 412 && reason == "CONDITION_FAILED":
-		kind = "ConditionFailed"
 	case status == 412:
 		kind = "PatchFailed"
 	case status == 404 && reason == "KEYSPACE_DROPPED":

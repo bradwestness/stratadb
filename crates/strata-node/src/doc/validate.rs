@@ -194,8 +194,9 @@ pub(super) async fn stage_batch_mutations(
         req.idempotency_key.as_deref().map_or(0, str::len),
     )?;
 
-    for op in &req.ops {
+    for (idx, op) in req.ops.iter().enumerate() {
         let key = op.key();
+        let op_index = u32::try_from(idx).unwrap_or(u32::MAX);
         let current = match overlay.get(key) {
             Some(staged) => staged.clone(),
             None => {
@@ -205,14 +206,24 @@ pub(super) async fn stage_batch_mutations(
             }
         };
         let current = current.as_ref();
-        let (mutation, op_expiry) = match op {
-            BatchMutation::Put(r) => (evaluate_put(r, current)?, r.expiry),
-            BatchMutation::Patch(r) => (
-                evaluate_patch_with_limit(r, current, Some(running_encoded_len))?,
-                r.expiry,
-            ),
-            BatchMutation::Delete(r) => (evaluate_delete(r, current)?, None),
+        let eval_res = match op {
+            BatchMutation::Put(r) => evaluate_put(r, current).map(|m| (m, r.expiry)),
+            BatchMutation::Patch(r) => {
+                evaluate_patch_with_limit(r, current, Some(running_encoded_len))
+                    .map(|m| (m, r.expiry))
+            }
+            BatchMutation::Delete(r) => evaluate_delete(r, current).map(|m| (m, None)),
         };
+        let (mutation, op_expiry) = eval_res.map_err(|err| match err {
+            DocError::VersionMismatch { .. }
+            | DocError::ConditionFailed(_)
+            | DocError::Patch(_) => DocError::BatchOp {
+                op_index,
+                key: Bytes::copy_from_slice(key),
+                source: Box::new(err),
+            },
+            other => other,
+        })?;
         let mutation_len = mutation_encoded_len(&mutation)?;
         running_encoded_len = check_batch_encoded_len(running_encoded_len, mutation_len)?;
         match &mutation {

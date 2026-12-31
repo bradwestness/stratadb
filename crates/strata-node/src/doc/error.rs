@@ -78,6 +78,13 @@ pub enum DocError {
     ReplicaSuffixUnavailable,
     #[error("patch error: {0}")]
     Patch(#[from] PatchError),
+    #[error("batch op {op_index} failed: {source}")]
+    BatchOp {
+        op_index: u32,
+        key: Bytes,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("replication error: {0}")]
     Repl(#[from] ReplError),
     #[error("document log codec error: {0}")]
@@ -88,4 +95,15 @@ pub enum DocError {
     ReclaimedReplay(#[from] super::ReclaimedReplayError),
     #[error("document base store: {0}")]
     BaseStore(#[from] crate::sst::SstStoreError),
+}
+
+impl DocError {
+    /// Unwraps [`DocError::BatchOp`] wrappers to return the underlying per-operation error.
+    #[must_use]
+    pub fn unwrap_batch_op(&self) -> &Self {
+        match self {
+            Self::BatchOp { source, .. } => source.unwrap_batch_op(),
+            other => other,
+        }
+    }
 }

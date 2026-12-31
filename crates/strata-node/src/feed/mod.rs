@@ -105,6 +105,7 @@ pub struct FeedChange {
     pub op_index: u32,
     pub key: Bytes,
     pub committed_at_micros: i64,
+    pub previous_expiry: DocumentExpiry,
     pub kind: FeedChangeKind,
 }
 

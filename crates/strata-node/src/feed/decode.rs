@@ -3,7 +3,7 @@
 use strata_substrate::LogEntry;
 
 use crate::catalog::FeedImagePolicy;
-use crate::doc::{CommittedMutation, DocLogRecord, DocumentVersion};
+use crate::doc::{CommittedMutation, DocLogRecord, DocumentExpiry, DocumentVersion};
 use crate::repl::LogRecord;
 
 use super::{FeedChange, FeedChangeKind, FeedCursor, FeedError, LineageEvent};
@@ -76,7 +76,9 @@ fn decode_doc_record(
             epoch: entry.epoch,
             position: entry.position,
         };
-        let Some((key, kind)) = map_mutation(mutation, version, include_old_on_upsert) else {
+        let Some((key, kind, previous_expiry)) =
+            map_mutation(mutation, version, include_old_on_upsert)
+        else {
             continue;
         };
         if crate::index::is_local_index_key(&key) {
@@ -87,6 +89,7 @@ fn decode_doc_record(
             op_index,
             key,
             committed_at_micros: doc_rec.updated_at_micros,
+            previous_expiry,
             kind,
         });
     }
@@ -97,7 +100,7 @@ fn map_mutation(
     mutation: &CommittedMutation,
     version: DocumentVersion,
     include_old_on_upsert: bool,
-) -> Option<(bytes::Bytes, FeedChangeKind)> {
+) -> Option<(bytes::Bytes, FeedChangeKind, DocumentExpiry)> {
     match mutation {
         CommittedMutation::Put {
             key,
@@ -108,6 +111,9 @@ fn map_mutation(
             let old_json = include_old_on_upsert
                 .then(|| previous.as_ref().map(|p| p.json.clone()))
                 .flatten();
+            let previous_expiry = previous
+                .as_ref()
+                .map_or(DocumentExpiry::NEVER, |p| p.expiry);
             Some((
                 key.clone(),
                 FeedChangeKind::Upsert {
@@ -116,6 +122,7 @@ fn map_mutation(
                     version,
                     expiry: *expiry,
                 },
+                previous_expiry,
             ))
         }
         CommittedMutation::Patch {
@@ -133,6 +140,7 @@ fn map_mutation(
                     version,
                     expiry: *expiry,
                 },
+                previous.expiry,
             ))
         }
         CommittedMutation::Delete {
@@ -146,6 +154,7 @@ fn map_mutation(
                 version,
                 reason: *reason,
             },
+            previous.expiry,
         )),
         CommittedMutation::NoopDelete { .. } => None,
     }

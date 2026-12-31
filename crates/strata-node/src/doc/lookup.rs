@@ -254,13 +254,14 @@ impl PartitionDocumentStore {
     }
 }
 
-const fn is_state_dependent_error(err: &DocError) -> bool {
-    matches!(
-        err,
+fn is_state_dependent_error(err: &DocError) -> bool {
+    match err {
         DocError::NotFound
-            | DocError::VersionMismatch { .. }
-            | DocError::ConditionFailed(_)
-            | DocError::Patch(_)
-            | DocError::InvalidRequest(_)
-    )
+        | DocError::VersionMismatch { .. }
+        | DocError::ConditionFailed(_)
+        | DocError::Patch(_)
+        | DocError::InvalidRequest(_) => true,
+        DocError::BatchOp { source, .. } => is_state_dependent_error(source),
+        _ => false,
+    }
 }

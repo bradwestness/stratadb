@@ -130,10 +130,10 @@ public final class StrataException extends RuntimeException {
             kind = "NotOwner";
         } else if (status == 409 && "IDEMPOTENCY_CONFLICT".equals(reason)) {
             kind = "IdempotencyConflict";
+        } else if ((status == 409 || status == 412) && "CONDITION_FAILED".equals(reason)) {
+            kind = "ConditionFailed";
         } else if (status == 409) {
             kind = "VersionConflict";
-        } else if (status == 412 && "CONDITION_FAILED".equals(reason)) {
-            kind = "ConditionFailed";
         } else if (status == 412) {
             kind = "PatchFailed";
         } else if (status == 404 && "KEYSPACE_DROPPED".equals(reason)) {

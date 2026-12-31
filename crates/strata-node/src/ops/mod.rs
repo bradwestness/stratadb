@@ -8,6 +8,9 @@ pub mod admin;
 mod admin_tests;
 pub mod audit;
 pub mod discovery;
+pub mod pitr;
+#[cfg(test)]
+mod pitr_tests;
 pub mod placement;
 pub mod restore;
 #[cfg(test)]
@@ -36,7 +39,8 @@ pub use placement::{
     plan_regrow_candidate, should_auto_split,
 };
 pub use restore::{
-    RestoreClusterReport, RestorePointReport, restore_cluster_from_secondary, restore_to_point,
+    RestoreClusterReport, RestorePointReport, restore_changes_to_point,
+    restore_cluster_from_secondary, restore_to_point,
 };
 
 /// Errors raised by decentralized cluster operations, placement planning, and admin actions.

@@ -244,28 +244,35 @@ pub(super) async fn maybe_pause_commit(ctx: &ServerContext, idem_key: Option<&st
     }
 }
 
-pub(super) fn check_put_preconditions(
+pub(super) fn check_put_preconditions_doc(
     req: &PutRequest,
     existing: Option<&WarmDocument>,
-) -> Result<(), Status> {
+) -> Result<(), DocError> {
     if req.if_not_exists
         && let Some(prev) = existing
     {
-        return Err(map_doc_error(&DocError::VersionMismatch {
+        return Err(DocError::VersionMismatch {
             expected: None,
             actual: Some(DocumentVersion {
                 epoch: prev.epoch,
                 position: prev.position,
             }),
-        }));
+        });
     }
-    check_expected_version(req.if_version, existing)
+    check_expected_version_doc(req.if_version, existing)
 }
 
-pub(super) fn check_expected_version(
-    expected: Option<DocumentVersion>,
+pub(super) fn check_put_preconditions(
+    req: &PutRequest,
     existing: Option<&WarmDocument>,
 ) -> Result<(), Status> {
+    check_put_preconditions_doc(req, existing).map_err(|e| map_doc_error(&e))
+}
+
+pub(super) fn check_expected_version_doc(
+    expected: Option<DocumentVersion>,
+    existing: Option<&WarmDocument>,
+) -> Result<(), DocError> {
     let Some(exp) = expected else {
         return Ok(());
     };
@@ -274,12 +281,38 @@ pub(super) fn check_expected_version(
         position: d.position,
     });
     if actual != Some(exp) {
-        return Err(map_doc_error(&DocError::VersionMismatch {
+        return Err(DocError::VersionMismatch {
             expected: Some(exp),
             actual,
-        }));
+        });
     }
     Ok(())
+}
+
+pub(super) fn check_expected_version(
+    expected: Option<DocumentVersion>,
+    existing: Option<&WarmDocument>,
+) -> Result<(), Status> {
+    check_expected_version_doc(expected, existing).map_err(|e| map_doc_error(&e))
+}
+
+pub(super) fn evaluate_patch_precondition_doc(
+    key: &[u8],
+    json: &[u8],
+    precondition_cel: Option<&str>,
+) -> Result<(), DocError> {
+    let Some(expr) = precondition_cel else {
+        return Ok(());
+    };
+    let prog = CelProgram::compile(expr)
+        .map_err(|e| DocError::InvalidRequest(format!("invalid precondition_cel: {e}")))?;
+    let tuple = decode_tuple(key).map_err(|e| DocError::InvalidRequest(e.to_string()))?;
+    match prog.eval_bool(json, &tuple) {
+        CelMatch::Matched => Ok(()),
+        CelMatch::NotMatched | CelMatch::RuntimeError => Err(DocError::ConditionFailed(format!(
+            "precondition_cel {expr:?} evaluated to false"
+        ))),
+    }
 }
 
 pub(super) fn evaluate_patch_precondition(
@@ -287,16 +320,5 @@ pub(super) fn evaluate_patch_precondition(
     json: &[u8],
     precondition_cel: Option<&str>,
 ) -> Result<(), Status> {
-    let Some(expr) = precondition_cel else {
-        return Ok(());
-    };
-    let prog = CelProgram::compile(expr)
-        .map_err(|e| Status::invalid_argument(format!("invalid precondition_cel: {e}")))?;
-    let tuple = decode_tuple(key).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    match prog.eval_bool(json, &tuple) {
-        CelMatch::Matched => Ok(()),
-        CelMatch::NotMatched | CelMatch::RuntimeError => Err(map_doc_error(
-            &DocError::ConditionFailed(format!("precondition_cel {expr:?} evaluated to false")),
-        )),
-    }
+    evaluate_patch_precondition_doc(key, json, precondition_cel).map_err(|e| map_doc_error(&e))
 }
