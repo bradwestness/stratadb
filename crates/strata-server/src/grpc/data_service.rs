@@ -23,6 +23,7 @@ use super::mutation_durability::OwnerStore;
 use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx};
 
 mod aggregate;
+mod delete_range;
 mod dynamic;
 mod dynamic_get_many;
 mod dynamic_scan;
@@ -41,7 +42,10 @@ mod telemetry;
 mod warm_follower_read;
 use crate::observability::RpcMethod;
 pub(super) use reads::ReadRounds;
-use routing_guard::{check_get_keys_in_range, check_owner_keys_in_range, ensure_active_keyspace};
+use routing_guard::{
+    authorize_read, authorize_write, check_get_keys_in_range, check_owner_keys_in_range,
+    ensure_active_keyspace,
+};
 
 /// `strata.v1.StrataData` tonic service adapter.
 pub struct StrataDataService {
@@ -59,31 +63,6 @@ impl StrataDataService {
 #[cfg(test)]
 pub(super) use mutation::{lock_mutation_store, run_mutation_op};
 use mutation::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
-
-async fn authorize_read(
-    ctx: &ServerContext,
-    meta: &tonic::metadata::MetadataMap,
-    peer: &super::auth::GrpcPeerInfo,
-    ns: &str,
-    ks: &str,
-) -> Result<(), Status> {
-    ctx.authorize_grpc(meta, peer, ns, Some(ks), AccessLevel::Read)
-        .await?;
-    Ok(())
-}
-
-async fn authorize_write(
-    ctx: &ServerContext,
-    meta: &tonic::metadata::MetadataMap,
-    peer: &super::auth::GrpcPeerInfo,
-    ns: &str,
-    ks: &str,
-) -> Result<(), Status> {
-    ctx.authorize_grpc(meta, peer, ns, Some(ks), AccessLevel::Write)
-        .await?;
-    routing_guard::ensure_writable_keyspace(ns, ks)?;
-    replica_ops::ensure_not_read_replica(ctx)
-}
 
 async fn has_dynamic_read_ks(ctx: &ServerContext, ns: &str, ks: &str) -> bool {
     ctx.partitions.has_keyspace(ns, ks).await
@@ -308,6 +287,27 @@ impl StrataData for StrataDataService {
                 let domain_req = delete_request_from_proto(req, true)?;
                 check_owner_keys_in_range(&tracked.ctx, &[&domain_req.key]).await?;
                 index_write::execute_primary_delete(&tracked.ctx, durability, domain_req).await
+            }),
+        )
+        .await
+    }
+
+    async fn delete_range(
+        &self,
+        request: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let ctx = Arc::clone(&tracked.ctx);
+        telemetry::observe_write(
+            &ctx,
+            RpcMethod::Delete,
+            Box::pin(async move {
+                let peer = extract_grpc_peer_info(&request);
+                let (meta, _, req) = request.into_parts();
+                let (ns, ks) = strata_proto::validate::validate_keyspace_ref(req.keyspace.as_ref())
+                    .map_err(|e| crate::grpc::map_proto_error(&e))?;
+                authorize_write(&tracked.ctx, &meta, &peer, ns, ks).await?;
+                delete_range::handle_delete_range(&tracked.ctx, ns, ks, &req).await
             }),
         )
         .await

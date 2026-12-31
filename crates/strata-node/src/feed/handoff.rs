@@ -55,6 +55,12 @@ impl SnapshotHandoffBuilder {
         });
     }
 
+    /// Discards all recorded snapshot segments for `partition_id` (used when a partition
+    /// splits mid-snapshot so its covering children are snapshotted cleanly from scratch).
+    pub fn remove_partition(&mut self, partition_id: &str) {
+        self.partitions.remove(partition_id);
+    }
+
     /// Consumes recorded segments and produces a [`CursorSet`] whose starting position for
     /// each partition is `min(segment.snapshot_position)`.
     ///

@@ -126,7 +126,7 @@ impl PartitionDocumentStore {
         Ok(report)
     }
 
-    async fn build_atomic_delete_groups(
+    pub(super) async fn build_atomic_delete_groups(
         &self,
         verified: Vec<StoredDocument>,
         schema: Option<&KeyspaceSchema>,
@@ -228,18 +228,9 @@ impl PartitionDocumentStore {
     }
 }
 
-/// Packs document deletions into chunks fitting within `MAX_BATCH_OPS` and `MAX_DOC_LOG_RECORD_BYTES`.
-pub(super) fn pack_delete_chunks(
-    docs: Vec<StoredDocument>,
-    reason: DeleteReason,
-) -> Result<Vec<Vec<CommittedMutation>>, DocError> {
-    let groups = docs.into_iter().map(|d| vec![d]).collect();
-    pack_delete_group_chunks(groups, reason)
-}
-
 /// Packs indivisible atomic delete groups `(user_doc + its local index entries)` into chunks
 /// fitting within `MAX_BATCH_OPS` and `MAX_DOC_LOG_RECORD_BYTES` (`I11`).
-fn pack_delete_group_chunks(
+pub(super) fn pack_delete_group_chunks(
     groups: Vec<Vec<StoredDocument>>,
     reason: DeleteReason,
 ) -> Result<Vec<Vec<CommittedMutation>>, DocError> {

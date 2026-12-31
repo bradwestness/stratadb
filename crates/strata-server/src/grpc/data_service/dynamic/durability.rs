@@ -21,7 +21,7 @@ use crate::grpc::status::degraded_archive_unavailable;
 
 use super::lock_dynamic_store_or_shutdown;
 
-pub(super) struct DynamicArchiveAdmission<'a> {
+pub(in crate::grpc::data_service) struct DynamicArchiveAdmission<'a> {
     requested: bool,
     degraded: bool,
     permit: Option<SemaphorePermit<'a>>,
@@ -29,7 +29,19 @@ pub(super) struct DynamicArchiveAdmission<'a> {
 }
 
 impl DynamicArchiveAdmission<'_> {
-    pub(super) fn observe_post_write(
+    pub(in crate::grpc::data_service) fn admit_chunk(
+        ctx: &ServerContext,
+        part: &MountedPartition,
+        owner: &PartitionOwner,
+    ) -> bool {
+        if !ctx.require_degraded_archive || !owner.head().degraded {
+            return true;
+        }
+        part.full_archive_durability()
+            .is_some_and(|d| d.accepts_degraded_writes())
+    }
+
+    pub(in crate::grpc::data_service) fn observe_post_write(
         &mut self,
         ctx: &ServerContext,
         part: &MountedPartition,
@@ -62,7 +74,7 @@ pub(super) fn record_dynamic_a5_progress(
 
 /// Locks a dynamic `Full` partition's document store, evaluates backpressure, and enforces
 /// pre-commit archive admission BEFORE appending any mutation (`C1`).
-pub(super) async fn lock_and_admit_dynamic_full<'a>(
+pub(in crate::grpc::data_service) async fn lock_and_admit_dynamic_full<'a>(
     ctx: &ServerContext,
     part: &'a MountedPartition,
     durability: v1::Durability,
@@ -125,7 +137,7 @@ fn admit_dynamic_full_write<'a>(
     })
 }
 
-pub(super) async fn confirm_dynamic_full_durability(
+pub(in crate::grpc::data_service) async fn confirm_dynamic_full_durability(
     ctx: &ServerContext,
     part: &MountedPartition,
     mut admission: DynamicArchiveAdmission<'_>,

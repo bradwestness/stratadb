@@ -58,7 +58,17 @@ pub(super) fn spawn_repl_membership_task(
                 continue;
             }
             let tick = async {
-                let _ = reconcile_membership_once(&ctx, &policy).await?;
+                let paused = strata_node::ops::is_automation_paused(
+                    ctx.env.primary_store(),
+                    ctx.generation().get(),
+                )
+                .await
+                .unwrap_or(false);
+                if paused {
+                    sync_degraded_owned_liveness(&ctx).await;
+                } else {
+                    let _ = reconcile_membership_once(&ctx, &policy).await?;
+                }
                 let _ =
                     try_standard_failover_once(&ctx, &mut tracker, &mut storm_guard, group_depth)
                         .await?;

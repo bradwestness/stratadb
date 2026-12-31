@@ -25,6 +25,7 @@ impl ServerContext {
         let enabled = auth.is_enabled();
         *self.auth.lock().await = auth;
         self.auth_enabled.store(enabled, Ordering::Release);
+        crate::grpc::admin_service::access_ops::load_persisted_namespace_accesses(self).await;
     }
 
     /// Replaces the active remote JWKS verification keys on the mounted

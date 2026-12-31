@@ -153,6 +153,18 @@ impl StrataAdmin for SnapshotMockNode {
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn set_upgrade_gate(
+        &self,
+        _: Request<v1::SetUpgradeGateRequest>,
+    ) -> Result<Response<v1::SetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn get_upgrade_gate(
+        &self,
+        _: Request<v1::GetUpgradeGateRequest>,
+    ) -> Result<Response<v1::GetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_dr_status(
         &self,
         _: Request<v1::GetDrStatusRequest>,
@@ -178,6 +190,12 @@ impl StrataData for SnapshotMockNode {
     type GetManyStream = BoxStream<v1::GetManyItem>;
     type SnapshotStream = BoxStream<v1::SnapshotBatch>;
 
+    async fn delete_range(
+        &self,
+        _: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn snapshot(
         &self,
         req: Request<v1::SnapshotRequest>,

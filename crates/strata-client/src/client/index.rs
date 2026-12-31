@@ -1,11 +1,11 @@
 //! Secondary index pre-checks (10 s cached `DescribeKeyspace`) and full
-//! `Index(name).Scan(...)` source-fetch + `sourceVersion` verification pipeline
+//! `Index(name).Scan(...)` source-fetch + `(sourceEpoch, sourcePosition)` verification pipeline
 //! (`specs/client-behavior.md` §4, `IX-01`..`IX-06`).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use strata_keys::{KeyElement, KeyPattern};
+use strata_keys::{KeyElement, KeyPattern, is_keyspace_internal_key};
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
 use tokio::sync::RwLock;
@@ -25,11 +25,12 @@ pub const INDEX_SCHEMA_CACHE_TTL: Duration = Duration::from_secs(10);
 pub struct IndexScanOptions {
     /// When `true`, allows querying a `Building` index (never allows `Dropping`/`Missing`/`Unknown`).
     pub allow_partial: bool,
-    /// When `true` (default), verifies fetched source documents match `sourceVersion` in the index entry.
+    /// When `true` (default), verifies fetched source documents match `(sourceEpoch, sourcePosition)`
+    /// (or legacy `sourceVersion`) in the index entry.
     pub verify: bool,
     /// Optional CEL filter pushed down to the source `GetMany` fetch.
     pub filter_cel: Option<String>,
-    /// Maximum number of matching source documents to return.
+    /// Maximum number of matching source documents to return (`0` = unlimited).
     pub limit: u32,
     /// Optional read consistency mode.
     pub consistency: Option<ReadMode>,
@@ -86,6 +87,17 @@ impl StrataClient {
         index_name: &str,
         allow_partial: bool,
     ) -> Result<(), ClientError> {
+        self.resolve_queryable_index(ks, index_name, allow_partial)
+            .await
+            .map(|_| ())
+    }
+
+    async fn resolve_queryable_index(
+        &self,
+        ks: &KeyspaceRef,
+        index_name: &str,
+        allow_partial: bool,
+    ) -> Result<v1::IndexSpec, ClientError> {
         let spec = if let Some(cached) = self.schema_cache.get_fresh(ks).await {
             cached
         } else {
@@ -108,15 +120,16 @@ impl StrataClient {
             self.schema_cache.put(ks.clone(), desc.spec.clone()).await;
             desc.spec
         };
-        validate_index_spec(spec.as_ref(), index_name, allow_partial)
+        validate_and_get_index_spec(spec.as_ref(), index_name, allow_partial)
     }
 
     /// Executes an indexed scan (`Index(name).Scan(...)` per `specs/client-behavior.md` §4):
     /// 1. Validates index state against the 10 s cached keyspace schema (failing closed).
-    /// 2. Scans `{ks}.{index_name}` in index key order.
-    /// 3. Fetches source documents via `GetMany` (carrying `options.filter_cel`).
-    /// 4. When `options.verify` is `true`, skips/drops stale entries whose `version.position`
-    ///    disagrees with the index entry's `sourceVersion`.
+    /// 2. For `Local` indexes, scans `ks` with `index_hint: Some(index_name)`.
+    /// 3. For `Global` indexes, paginates across all partitions of `{ks}.index.{index_name}`,
+    ///    skips internal checkpoint keys and `dead: true` markers, fetches source documents via
+    ///    `GetMany` (carrying `options.filter_cel`), and verifies `(sourceEpoch, sourcePosition)`
+    ///    when `options.verify` is `true`.
     pub async fn index_scan(
         &self,
         ks: &KeyspaceRef,
@@ -124,62 +137,153 @@ impl StrataClient {
         pattern: &KeyPattern,
         options: IndexScanOptions,
     ) -> Result<Vec<Document>, ClientError> {
-        self.check_index_queryable_cached(ks, index_name, options.allow_partial)
+        let idx_spec = self
+            .resolve_queryable_index(ks, index_name, options.allow_partial)
             .await?;
-        let index_ks = KeyspaceRef::new(&ks.namespace, format!("{}.{index_name}", ks.keyspace));
-        let page = self
-            .scan(
-                &index_ks,
-                pattern,
-                ScanOptions {
-                    limit: options.limit,
-                    consistency: options.consistency,
-                    ..ScanOptions::default()
-                },
-            )
-            .await?;
+        if v1::IndexScope::try_from(idx_spec.scope).ok() == Some(v1::IndexScope::Local) {
+            return self
+                .scan_all_partitions(
+                    ks,
+                    pattern,
+                    ScanOptions {
+                        limit: options.limit,
+                        filter_cel: options.filter_cel,
+                        consistency: options.consistency,
+                        index_hint: Some(index_name.to_owned()),
+                        ..ScanOptions::default()
+                    },
+                )
+                .await;
+        }
+        let index_ks =
+            KeyspaceRef::new(&ks.namespace, format!("{}.index.{index_name}", ks.keyspace));
+        let target_limit = (options.limit > 0).then_some(options.limit as usize);
+        let page_size = if options.limit == 0 {
+            100
+        } else {
+            options.limit.clamp(1, 100)
+        };
+        let mut page_token = bytes::Bytes::new();
+        let mut out = Vec::new();
 
-        let mut source_keys = Vec::with_capacity(page.documents.len());
-        let mut expected_versions: Vec<Option<u64>> = Vec::with_capacity(page.documents.len());
-        for idx_doc in &page.documents {
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&idx_doc.json).unwrap_or(serde_json::Value::Null);
-            let Some(src_key) = extract_source_key(&parsed, &idx_doc.key) else {
-                continue;
-            };
-            source_keys.push(src_key);
-            expected_versions.push(
-                parsed
-                    .get("sourceVersion")
-                    .and_then(serde_json::Value::as_u64),
-            );
-        }
-        if source_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let fetched = self
-            .get_many(ks, &source_keys, options.filter_cel, options.consistency)
-            .await?;
-        let mut out = Vec::with_capacity(fetched.len());
-        for (doc_opt, expected_ver) in fetched.into_iter().zip(expected_versions) {
-            let Some(doc) = doc_opt else { continue };
-            if options.verify
-                && let Some(src_v) = expected_ver
-                && doc.version.position != src_v
-            {
-                continue;
+        loop {
+            let page = self
+                .scan_all_partitions_with_metrics(
+                    &index_ks,
+                    pattern,
+                    ScanOptions {
+                        limit: page_size,
+                        page_token: page_token.clone(),
+                        consistency: options.consistency,
+                        ..ScanOptions::default()
+                    },
+                )
+                .await?;
+            let (source_keys, expected_versions) = collect_index_candidates(&page.documents);
+            if !source_keys.is_empty() {
+                let fetched = self
+                    .get_many(
+                        ks,
+                        &source_keys,
+                        options.filter_cel.clone(),
+                        options.consistency,
+                    )
+                    .await?;
+                append_verified_docs(
+                    fetched,
+                    expected_versions,
+                    options.verify,
+                    target_limit,
+                    &mut out,
+                );
             }
-            out.push(doc);
+            if target_limit.is_some_and(|lim| out.len() >= lim)
+                || page.next_page_token.is_empty()
+                || page.next_page_token == page_token
+            {
+                break;
+            }
+            page_token = page.next_page_token;
         }
         Ok(out)
     }
 }
 
-pub(crate) fn validate_index_spec(
+type ExpectedSourceVersion = (Option<u64>, u64);
+
+fn collect_index_candidates(
+    docs: &[Document],
+) -> (Vec<Vec<KeyElement>>, Vec<Option<ExpectedSourceVersion>>) {
+    let mut source_keys = Vec::with_capacity(docs.len());
+    let mut expected_versions = Vec::with_capacity(docs.len());
+    for idx_doc in docs {
+        if is_keyspace_internal_key(&idx_doc.encoded_key) {
+            continue;
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&idx_doc.json).unwrap_or(serde_json::Value::Null);
+        if parsed.get("dead").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(src_key) = extract_source_key(&parsed, &idx_doc.key) else {
+            continue;
+        };
+        source_keys.push(src_key);
+        expected_versions.push(extract_expected_version(&parsed));
+    }
+    (source_keys, expected_versions)
+}
+
+fn append_verified_docs(
+    fetched: Vec<Option<Document>>,
+    expected_versions: Vec<Option<ExpectedSourceVersion>>,
+    verify: bool,
+    target_limit: Option<usize>,
+    out: &mut Vec<Document>,
+) {
+    for (doc_opt, expected_ver) in fetched.into_iter().zip(expected_versions) {
+        let Some(doc) = doc_opt else { continue };
+        if verify
+            && let Some((exp_epoch, exp_pos)) = expected_ver
+            && (doc.version.position != exp_pos
+                || exp_epoch.is_some_and(|ep| doc.version.epoch != ep))
+        {
+            continue;
+        }
+        out.push(doc);
+        if target_limit.is_some_and(|lim| out.len() >= lim) {
+            break;
+        }
+    }
+}
+
+fn extract_expected_version(index_body: &serde_json::Value) -> Option<ExpectedSourceVersion> {
+    if let Some(pos) = index_body
+        .get("sourcePosition")
+        .and_then(serde_json::Value::as_u64)
+    {
+        let epoch = index_body
+            .get("sourceEpoch")
+            .and_then(serde_json::Value::as_u64);
+        return Some((epoch, pos));
+    }
+    if let Some(pos) = index_body
+        .get("sourceVersion")
+        .and_then(serde_json::Value::as_u64)
+    {
+        return Some((None, pos));
+    }
+    let sv = index_body.get("source_version")?;
+    let pos = sv.get("position").and_then(serde_json::Value::as_u64)?;
+    let epoch = sv.get("epoch").and_then(serde_json::Value::as_u64);
+    Some((epoch, pos))
+}
+
+fn validate_and_get_index_spec(
     spec: Option<&v1::KeyspaceSpec>,
     index_name: &str,
     allow_partial: bool,
-) -> Result<(), ClientError> {
+) -> Result<v1::IndexSpec, ClientError> {
     let Some(spec) = spec else {
         return Err(ClientError::IndexNotQueryable {
             index: index_name.to_owned(),
@@ -193,8 +297,8 @@ pub(crate) fn validate_index_spec(
         });
     };
     match v1::IndexState::try_from(idx.state).ok() {
-        Some(v1::IndexState::Active) => Ok(()),
-        Some(v1::IndexState::Building) if allow_partial => Ok(()),
+        Some(v1::IndexState::Active) => Ok(idx.clone()),
+        Some(v1::IndexState::Building) if allow_partial => Ok(idx.clone()),
         Some(v1::IndexState::Building) => Err(ClientError::IndexNotQueryable {
             index: index_name.to_owned(),
             state: IndexQueryState::Building,
@@ -214,28 +318,91 @@ fn extract_source_key(
     index_body: &serde_json::Value,
     fallback_key: &[KeyElement],
 ) -> Option<Vec<KeyElement>> {
+    if let Some(hex) = index_body
+        .get("source_key_hex")
+        .or_else(|| index_body.get("sourceKeyHex"))
+        .and_then(serde_json::Value::as_str)
+        && let Some(raw) = decode_hex_bytes(hex)
+        && let Ok(decoded) = strata_keys::decode_tuple(&raw)
+        && !decoded.0.is_empty()
+    {
+        return Some(decoded.0);
+    }
+    if let Some(KeyElement::Bytes(raw)) = fallback_key.last()
+        && let Ok(decoded) = strata_keys::decode_tuple(raw)
+        && !decoded.0.is_empty()
+    {
+        return Some(decoded.0);
+    }
     if let Some(arr) = index_body
         .get("sourceKey")
         .and_then(serde_json::Value::as_array)
     {
-        let mut key = Vec::with_capacity(arr.len());
-        for item in arr {
-            match item {
-                serde_json::Value::String(s) => key.push(KeyElement::String(s.clone())),
-                serde_json::Value::Bool(b) => key.push(KeyElement::Bool(*b)),
-                serde_json::Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        key.push(KeyElement::Int64(i));
-                    } else if let Some(f) = n.as_f64() {
-                        key.push(KeyElement::Float64(f));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let key: Vec<KeyElement> = arr
+            .iter()
+            .map(json_item_to_key_element)
+            .collect::<Option<Vec<_>>>()?;
         if !key.is_empty() {
             return Some(key);
         }
     }
-    (!fallback_key.is_empty()).then(|| fallback_key.to_vec())
+    None
+}
+
+fn json_item_to_key_element(item: &serde_json::Value) -> Option<KeyElement> {
+    match item {
+        serde_json::Value::String(s) => Some(KeyElement::String(s.clone())),
+        serde_json::Value::Bool(b) => Some(KeyElement::Bool(*b)),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(KeyElement::Int64)
+            .or_else(|| n.as_u64().map(KeyElement::Uint64))
+            .or_else(|| n.as_f64().map(KeyElement::Float64)),
+        serde_json::Value::Object(obj) => json_obj_to_key_element(obj),
+        _ => None,
+    }
+}
+
+fn json_obj_to_key_element(obj: &serde_json::Map<String, serde_json::Value>) -> Option<KeyElement> {
+    if let Some(hex) = obj.get("$bytes").and_then(serde_json::Value::as_str) {
+        return decode_hex_bytes(hex).map(|b| KeyElement::Bytes(bytes::Bytes::from(b)));
+    }
+    if let Some(u) = obj.get("$uuid").and_then(serde_json::Value::as_str) {
+        return uuid::Uuid::parse_str(u).ok().map(KeyElement::Uuid);
+    }
+    if let Some(ts) = obj.get("$ts").and_then(serde_json::Value::as_i64) {
+        return Some(KeyElement::Timestamp(ts));
+    }
+    if let Some(u) = obj.get("$u64").and_then(serde_json::Value::as_u64) {
+        return Some(KeyElement::Uint64(u));
+    }
+    None
+}
+
+fn decode_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw)
+        .as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for pair in chunks {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

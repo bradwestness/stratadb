@@ -14,8 +14,10 @@ use strata_proto::validate::{
 use tokio::sync::watch;
 use tonic::Status;
 
+use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
+use super::access_ops::{apply_namespace_access, plan_namespace_access_change};
 use super::catalog_ops::{
     feed_images_from_proto, index_def_from_proto, key_level_kind_from_proto,
     tier_profile_from_proto,
@@ -38,6 +40,7 @@ async fn run_or_shutdown<T>(
 pub(super) async fn apply_schema_op(
     ctx: &ServerContext,
     req: v1::ApplySchemaRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::ApplySchemaResponse, Status> {
     validate_apply_schema_request(&req).map_err(|e| map_proto_error(&e))?;
@@ -45,29 +48,13 @@ pub(super) async fn apply_schema_op(
         .map_err(|e| map_proto_error(&e))?
         .to_owned();
 
-    let mut desired = Vec::with_capacity(req.keyspaces.len());
-    for spec in req.keyspaces {
-        desired.push(proto_spec_to_desired(spec)?);
-    }
-
-    let expected_schema_versions: BTreeMap<String, u64> =
-        req.expected_schema_versions.into_iter().collect();
-    let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
-    let reload_ns = namespace.clone();
-    let (owner_node_id, replica_node_ids, keyspace_placements) =
-        plan_schema_placements(ctx, &desired).await?;
-    let params = ApplySchemaParams {
-        generation: ctx.generation(),
-        namespace: namespace.clone(),
-        keyspaces: desired.clone(),
-        drop_keyspaces: req.drop_keyspaces,
-        expected_schema_versions,
-        drop_grace_ms,
-        dry_run: req.dry_run,
-        owner_node_id,
-        replica_node_ids,
-        keyspace_placements,
+    let planned_access = match req.access.as_ref() {
+        Some(spec) => Some(plan_namespace_access_change(ctx, &namespace, caller, spec).await?),
+        None => None,
     };
+
+    let (desired, params) = build_apply_schema_params(ctx, &namespace, req).await?;
+    let is_dry_run = params.dry_run;
 
     // 1. Validate schema changes (expected_schema_versions, immutable fields, REJECT items)
     //    via dry-run BEFORE executing any irreversible tier-profile switch (`R1`).
@@ -79,7 +66,11 @@ pub(super) async fn apply_schema_op(
         .await?
         .map_err(|e| map_catalog_error(&e))?;
     if dry_report.rejected {
-        return Ok(apply_report_to_proto(dry_report));
+        return Ok(apply_report_to_proto(
+            dry_report,
+            planned_access.as_ref(),
+            false,
+        ));
     }
 
     // 2. Pre-validate all profile-switch prerequisites across every changing keyspace/partition.
@@ -90,23 +81,86 @@ pub(super) async fn apply_schema_op(
         shutdown_rx,
     )
     .await?;
-    if req.dry_run {
-        return Ok(apply_report_to_proto(dry_report));
+    if is_dry_run {
+        return Ok(apply_report_to_proto(
+            dry_report,
+            planned_access.as_ref(),
+            false,
+        ));
     }
 
-    // 3. Execute pre-validated profile switches, then commit the catalog schema updates.
-    super::profile_switch::execute_planned_profile_switches(ctx, &switch_plans, shutdown_rx)
-        .await?;
+    commit_schema_and_access(
+        ctx,
+        &namespace,
+        params,
+        &switch_plans,
+        planned_access.as_ref(),
+        shutdown_rx,
+    )
+    .await
+}
 
+async fn commit_schema_and_access(
+    ctx: &ServerContext,
+    namespace: &str,
+    params: ApplySchemaParams,
+    switch_plans: &[super::profile_switch::PlannedPartitionSwitch],
+    planned_access: Option<&(strata_node::security::NamespaceAccess, v1::SchemaChange)>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::ApplySchemaResponse, Status> {
+    super::profile_switch::execute_planned_profile_switches(ctx, switch_plans, shutdown_rx).await?;
     let report = run_or_shutdown(shutdown_rx, apply_schema(ctx.env.as_ref(), params))
         .await?
         .map_err(|e| map_catalog_error(&e))?;
-
-    if report.applied {
-        hot_reload_hosted_schema_limits(ctx, &reload_ns).await;
+    if report.rejected {
+        return Ok(apply_report_to_proto(report, planned_access, false));
     }
+    if report.applied {
+        hot_reload_hosted_schema_limits(ctx, namespace).await;
+    }
+    let mut access_applied = false;
+    if let Some((access, change)) = planned_access {
+        run_or_shutdown(
+            shutdown_rx,
+            apply_namespace_access(ctx, namespace, access.clone()),
+        )
+        .await??;
+        access_applied = change.action != "UNCHANGED";
+    }
+    Ok(apply_report_to_proto(
+        report,
+        planned_access,
+        access_applied,
+    ))
+}
 
-    Ok(apply_report_to_proto(report))
+async fn build_apply_schema_params(
+    ctx: &ServerContext,
+    namespace: &str,
+    req: v1::ApplySchemaRequest,
+) -> Result<(Vec<DesiredKeyspaceSpec>, ApplySchemaParams), Status> {
+    let mut desired = Vec::with_capacity(req.keyspaces.len());
+    for spec in req.keyspaces {
+        desired.push(proto_spec_to_desired(spec)?);
+    }
+    let expected_schema_versions: BTreeMap<String, u64> =
+        req.expected_schema_versions.into_iter().collect();
+    let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
+    let (owner_node_id, replica_node_ids, keyspace_placements) =
+        plan_schema_placements(ctx, &desired).await?;
+    let params = ApplySchemaParams {
+        generation: ctx.generation(),
+        namespace: namespace.to_owned(),
+        keyspaces: desired.clone(),
+        drop_keyspaces: req.drop_keyspaces,
+        expected_schema_versions,
+        drop_grace_ms,
+        dry_run: req.dry_run,
+        owner_node_id,
+        replica_node_ids,
+        keyspace_placements,
+    };
+    Ok((desired, params))
 }
 
 type SchemaPlacementPlan = (String, Vec<String>, BTreeMap<String, (String, Vec<String>)>);
@@ -131,8 +185,10 @@ async fn plan_schema_placements(
 
 fn apply_report_to_proto(
     report: strata_node::catalog::ApplySchemaReport,
+    planned_access: Option<&(strata_node::security::NamespaceAccess, v1::SchemaChange)>,
+    access_applied: bool,
 ) -> v1::ApplySchemaResponse {
-    let changes = report
+    let mut changes: Vec<v1::SchemaChange> = report
         .changes
         .into_iter()
         .map(|c| v1::SchemaChange {
@@ -141,8 +197,11 @@ fn apply_report_to_proto(
             detail: c.detail,
         })
         .collect();
+    if let Some((_, access_change)) = planned_access {
+        changes.push(access_change.clone());
+    }
     v1::ApplySchemaResponse {
-        applied: report.applied,
+        applied: report.applied || access_applied,
         changes,
     }
 }

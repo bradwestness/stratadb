@@ -275,6 +275,7 @@ impl ServerContext {
                     replicas: u64::try_from(head.replicas.len()).unwrap_or(1),
                     memtable_bytes: owner.overlay_bytes() as u64,
                     fold_lag_entries: owner.overlay_len() as u64,
+                    clock_skew_clamps: 0,
                 });
             }
         }
@@ -293,6 +294,8 @@ impl ServerContext {
                 snap.replicas,
                 snap.fold_lag_entries,
             );
+            self.metrics
+                .set_primary_clock_skew_clamps(snap.clock_skew_clamps);
             return snap;
         }
         if let Ok(stateless) = self.stateless.try_read()
@@ -317,6 +320,7 @@ impl ServerContext {
                 replicas,
                 memtable_bytes: overlay_bytes,
                 fold_lag_entries: overlay_len,
+                clock_skew_clamps: 0,
             };
         }
         let (degraded, epoch, replicas, fold_lag_entries) = self.metrics.primary_partition_cached();
@@ -327,6 +331,7 @@ impl ServerContext {
             replicas,
             memtable_bytes: self.memtable_bytes_nonblocking(),
             fold_lag_entries,
+            clock_skew_clamps: self.metrics.primary_clock_skew_clamps(),
         }
     }
 

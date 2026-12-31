@@ -163,6 +163,12 @@ impl StrataData for MultiNodeAggMock {
     ) -> Result<Response<v1::DeleteResponse>, Status> {
         Err(Status::unimplemented("delete"))
     }
+    async fn delete_range(
+        &self,
+        _: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
+        Err(Status::unimplemented("delete_range"))
+    }
     async fn batch(
         &self,
         _: Request<v1::BatchRequest>,

@@ -7,6 +7,8 @@
 //! `GET /v1/events` (SSE), and `GET /` (web inspector UI).
 
 mod codec;
+mod codec_parse;
+mod error_codec;
 mod inspector;
 mod metrics;
 mod rpc;
@@ -16,6 +18,7 @@ mod rpc_feed;
 mod rpc_feed_collect;
 mod rpc_ops;
 mod rpc_query_ext;
+mod rpc_range;
 mod rpc_snapshot;
 mod sse;
 mod wire;

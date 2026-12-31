@@ -13,6 +13,7 @@ pub mod query_ext;
 pub(crate) mod retry;
 mod scan_multi;
 mod schema_admin;
+pub mod schema_types;
 mod snapshot;
 mod unary;
 
@@ -107,9 +108,22 @@ impl StrataClient {
             for raw_ks in &client.config.pre_registered_keyspaces {
                 let ks = KeyspaceRef::resolve(raw_ks, &client.config.default_namespace);
                 client.describe_keyspace_exists(&ks).await?;
+                let _ = client.refresh_routing(&ks, None).await;
+            }
+            if client.config.pre_registered_keyspaces.is_empty() {
+                let default_ks = KeyspaceRef::new(&client.config.default_namespace, "default");
+                let _ = client.refresh_routing(&default_ks, None).await;
             }
         }
         Ok(client)
+    }
+
+    /// Returns the currently cached routing table for `ks`, if warmed.
+    pub async fn cached_routing(
+        &self,
+        ks: &KeyspaceRef,
+    ) -> Option<crate::routing::CachedRoutingTable> {
+        self.routing.read().await.get(ks).cloned()
     }
 
     pub(crate) async fn channel_for_endpoint(&self, addr: &str) -> Result<Channel, ClientError> {
@@ -263,6 +277,7 @@ impl StrataClient {
         key: &[KeyElement],
         options: DeleteOptions,
     ) -> Result<DeleteOutcome, ClientError> {
+        let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
         let req_proto = v1::DeleteRequest {
             keyspace: Some(ks_to_proto(ks)),
@@ -272,7 +287,7 @@ impl StrataClient {
             durability: durability_to_proto(options.durability),
         };
         let (resp, attempts) = self
-            .execute_with_retry(ks, true, |chan, token| {
+            .execute_with_retry_routed(ks, encoded_hint.as_deref(), None, true, |chan, token| {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
@@ -295,6 +310,64 @@ impl StrataClient {
         })
     }
 
+    /// Bounded half-open range deletion `[start_key, end_key)` routed by `start_key` (`I14`).
+    pub async fn delete_range(
+        &self,
+        ks: &KeyspaceRef,
+        start_key: Option<&[KeyElement]>,
+        end_key: Option<&[KeyElement]>,
+        max_deletes: u32,
+        durability: Option<WriteDurability>,
+    ) -> Result<schema_types::DeleteRangeOutcome, ClientError> {
+        let encoded_hint = match start_key {
+            Some(k) => strata_keys::encode_tuple(k).map_err(|e| ClientError::InvalidRequest {
+                message: format!("encode delete_range start_key: {e}"),
+            })?,
+            None => Bytes::new(),
+        };
+        let req_proto = v1::DeleteRangeRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            start_key: start_key.map(tuple_to_proto).transpose()?,
+            end_key: end_key.map(tuple_to_proto).transpose()?,
+            max_deletes,
+            durability: durability_to_proto(durability),
+        };
+        let (resp, attempts) = self
+            .execute_non_idempotent_write(ks, Some(encoded_hint.as_ref()), |chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut data = StrataDataClient::new(chan);
+                    data.delete_range(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        let next_start_key_tuple = (!resp.next_start_key.is_empty())
+            .then(|| {
+                strata_keys::decode_tuple(&resp.next_start_key)
+                    .ok()
+                    .map(|t| t.0)
+            })
+            .flatten();
+        Ok(schema_types::DeleteRangeOutcome {
+            deleted_count: resp.deleted_count,
+            has_more: resp.has_more,
+            next_start_key: resp.next_start_key,
+            next_start_key_tuple,
+            committed_versions: resp
+                .committed_versions
+                .into_iter()
+                .map(|v| DocVersion {
+                    epoch: v.epoch,
+                    position: v.position,
+                })
+                .collect(),
+            attempts,
+        })
+    }
+
     /// Executes an atomic transaction-group `Batch`.
     pub async fn batch(
         &self,
@@ -303,6 +376,9 @@ impl StrataClient {
         idempotency_key: Option<String>,
         durability: Option<WriteDurability>,
     ) -> Result<BatchOutcome, ClientError> {
+        let encoded_hint = mutations
+            .first()
+            .and_then(|m| strata_keys::encode_tuple(batch_mutation_key(m)).ok());
         let mut ops = Vec::with_capacity(mutations.len());
         for m in mutations {
             if let BatchMutation::Put { json, .. } = m {
@@ -317,7 +393,7 @@ impl StrataClient {
             durability: durability_to_proto(durability),
         };
         let (resp, attempts) = self
-            .execute_with_retry(ks, true, |chan, token| {
+            .execute_with_retry_routed(ks, encoded_hint.as_deref(), None, true, |chan, token| {
                 let req = req_proto.clone();
                 async move {
                     let mut data = StrataDataClient::new(chan);
@@ -334,6 +410,14 @@ impl StrataClient {
             result_count: resp.results.len(),
             attempts,
         })
+    }
+}
+
+fn batch_mutation_key(m: &BatchMutation) -> &[KeyElement] {
+    match m {
+        BatchMutation::Put { key, .. }
+        | BatchMutation::Patch { key, .. }
+        | BatchMutation::Delete { key, .. } => key,
     }
 }
 

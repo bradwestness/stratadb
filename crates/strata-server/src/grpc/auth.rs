@@ -253,6 +253,17 @@ impl ServerAuth {
             .map_err(|e| map_security_error(&e))
     }
 
+    /// Returns the currently configured RBAC grant set for `namespace`, if any.
+    #[must_use]
+    pub fn namespace_access(&self, namespace: &str) -> Option<&NamespaceAccess> {
+        self.policy.namespaces.get(namespace)
+    }
+
+    /// Dynamically installs or replaces the RBAC grant set for `namespace` (from `ApplySchema`).
+    pub fn set_namespace_access(&mut self, namespace: &str, access: NamespaceAccess) {
+        self.policy.namespaces.insert(namespace.to_owned(), access);
+    }
+
     fn verify_caller_inner(
         &mut self,
         creds: CallerCredentials<'_>,

@@ -215,7 +215,7 @@ async fn subscribe_transparently_reopens_after_mid_stream_jwt_expiry() {
         .subscribe(
             &ks,
             "cg_ac06",
-            FeedStartMode::Now,
+            FeedStartMode::Beginning,
             OnPositionExpired::Stop,
             16,
         )

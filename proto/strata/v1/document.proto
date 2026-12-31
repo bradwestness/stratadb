@@ -150,6 +150,29 @@ message DeleteResponse {
   Durability achieved_durability = 5;
 }
 
+// Bounded half-open range deletion request over encoded tuple keys [start_key, end_key).
+message DeleteRangeRequest {
+  KeyspaceRef keyspace = 1;
+  // Optional inclusive start key (absent = partition start).
+  optional TupleKey start_key = 2;
+  // Optional exclusive end key (absent = partition end).
+  optional TupleKey end_key = 3;
+  // Maximum live documents to delete in this call (default 256, max 4096).
+  uint32 max_deletes = 4;
+  // Defaults to REPLICATED.
+  Durability durability = 5;
+}
+
+// Result of one bounded DeleteRange execution.
+message DeleteRangeResponse {
+  uint64 deleted_count = 1;
+  bool has_more = 2;
+  // Order-preserving encoded key cursor for resuming when has_more is true.
+  bytes next_start_key = 3;
+  repeated DocumentVersion committed_versions = 4;
+  Durability achieved_durability = 5;
+}
+
 // One mutation inside an atomic transaction-group BatchRequest.
 message BatchOp {
   oneof op {
@@ -380,6 +403,9 @@ service StrataData {
 
   // Deletes a document and returns its previous image when present (I14).
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Bounded half-open range deletion [start_key, end_key) with before-images (I14).
+  rpc DeleteRange(DeleteRangeRequest) returns (DeleteRangeResponse);
 
   // Atomically executes multiple mutations within one transaction group.
   rpc Batch(BatchRequest) returns (BatchResponse);

@@ -164,6 +164,18 @@ impl StrataAdmin for ReplayMockNode {
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn set_upgrade_gate(
+        &self,
+        _: Request<v1::SetUpgradeGateRequest>,
+    ) -> Result<Response<v1::SetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn get_upgrade_gate(
+        &self,
+        _: Request<v1::GetUpgradeGateRequest>,
+    ) -> Result<Response<v1::GetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_dr_status(
         &self,
         _: Request<v1::GetDrStatusRequest>,
@@ -219,6 +231,12 @@ impl StrataData for ReplayMockNode {
         }))
     }
 
+    async fn delete_range(
+        &self,
+        _: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn put(&self, _: Request<v1::PutRequest>) -> Result<Response<v1::PutResponse>, Status> {
         Ok(Response::new(v1::PutResponse::default()))
     }
@@ -408,19 +426,15 @@ async fn live_processor_stop_resets_subscription_and_replay_paginates_all_pages(
         (vec![make_dlq_doc(10)], Bytes::from_static(b"page-2")),
         (vec![make_dlq_doc(11)], Bytes::new()),
     ];
-
     let mut cfg = ClientConfig::new(uri);
     cfg.validate_on_start = false;
     let client = StrataClient::connect(cfg).await.expect("connect");
     let ks = KeyspaceRef::new("default", "default");
-
     let mut proc = LiveFeedProcessor::new(client.clone(), ks.clone(), "cg_stop", "inst-1")
         .with_policy(PoisonPolicy::Stop)
         .with_max_handler_attempts(1);
     proc.start("svc").await.expect("ensure consumer");
-
-    // First poll succeeds on pos 1, hits PoisonStop on pos 2 -> checkpoints ONLY pos 1 (not pos 2!)
-    // and clears subscription so the next poll re-subscribes.
+    // First poll hits PoisonStop on pos 2 -> checkpoints ONLY pos 1 and resets subscription.
     let err = proc
         .poll_and_process(
             FeedStartMode::Beginning,

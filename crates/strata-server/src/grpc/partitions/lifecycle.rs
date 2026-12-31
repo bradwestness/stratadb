@@ -270,6 +270,7 @@ impl PartitionRegistry {
     /// Discovers and mounts active catalog keyspaces and split children owned by `ctx.node_id` on
     /// startup, propagating catalog/mount errors rather than exposing a half-mounted node.
     pub async fn mount_catalog_on_startup(&self, ctx: &ServerContext) -> Result<()> {
+        crate::grpc::admin_service::access_ops::load_persisted_namespace_accesses(ctx).await;
         let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation())
             .await
             .context("list catalog keyspace schemas on startup")?;

@@ -36,6 +36,8 @@ pub(super) async fn dispatch_admin_ops(
         "/strata.v1.StrataAdmin/RestoreToPoint" => handle_restore_to_point(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/RestoreCluster" => handle_restore_cluster(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/UnsafeRecover" => handle_unsafe_recover(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/SetUpgradeGate" => handle_set_upgrade_gate(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/GetUpgradeGate" => handle_get_upgrade_gate(ctx, auth).await,
         "/strata.v1.StrataAdmin/GetDrStatus" => handle_get_dr_status(ctx, auth).await,
         "/strata.v1.StrataAdmin/FreezeRegion" => handle_freeze_region(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/PromoteRegion" => handle_promote_region(ctx, auth, body).await,
@@ -76,6 +78,22 @@ async fn handle_apply_schema(
         .filter(|s| !s.is_empty())
         .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE)
         .to_owned();
+    let access = body
+        .get("access")
+        .filter(|v| !v.is_null())
+        .map(|a| {
+            if !a.is_object() {
+                return Err(Status::invalid_argument(
+                    "field \"access\" must be an object",
+                ));
+            }
+            Ok::<_, Status>(v1::NamespaceAccessSpec {
+                read: parse_string_list(a.get("read"), "access.read")?,
+                write: parse_string_list(a.get("write"), "access.write")?,
+                admin: parse_string_list(a.get("admin"), "access.admin")?,
+            })
+        })
+        .transpose()?;
     let req = v1::ApplySchemaRequest {
         namespace,
         keyspaces: parse_keyspace_specs_list(body.get("keyspaces"))?,
@@ -85,6 +103,7 @@ async fn handle_apply_schema(
         )?,
         drop_grace_seconds: opt_u64_field(body, "drop_grace_seconds")?,
         dry_run: opt_bool_field(body, "dry_run")?.unwrap_or(false),
+        access,
     };
     let resp = svc
         .apply_schema(request_with_auth(req, auth)?)
@@ -239,6 +258,50 @@ async fn handle_unsafe_recover(
         "new_epoch": resp.new_epoch,
         "new_owner": resp.new_owner,
         "audit_record_path": resp.audit_record_path,
+    }))
+}
+
+async fn handle_set_upgrade_gate(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+    body: &Value,
+) -> Result<Value, Status> {
+    let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let req = v1::SetUpgradeGateRequest {
+        paused: opt_bool_field(body, "paused")?.unwrap_or(false),
+        target_version: opt_str_field(body, "target_version")?
+            .unwrap_or_default()
+            .to_owned(),
+        reason: str_field(body, "reason")?,
+    };
+    let resp = svc
+        .set_upgrade_gate(request_with_auth(req, auth)?)
+        .await?
+        .into_inner();
+    Ok(json!({
+        "paused": resp.paused,
+        "target_version": resp.target_version,
+        "updated_at_us": resp.updated_at_us,
+        "reason": resp.reason,
+        "audit_record_path": resp.audit_record_path,
+    }))
+}
+
+async fn handle_get_upgrade_gate(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+) -> Result<Value, Status> {
+    let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let resp = svc
+        .get_upgrade_gate(request_with_auth(v1::GetUpgradeGateRequest {}, auth)?)
+        .await?
+        .into_inner();
+    Ok(json!({
+        "configured": resp.configured,
+        "paused": resp.paused,
+        "target_version": resp.target_version,
+        "updated_at_us": resp.updated_at_us,
+        "reason": resp.reason,
     }))
 }
 

@@ -5,9 +5,13 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use strata_substrate::Env;
 
+use crate::catalog::KeyspaceSchema;
+use crate::index::is_local_index_key;
+use crate::repl::PartitionOwner;
+
 use super::error::DocError;
-use super::expiry_sweeper::pack_delete_chunks;
-use super::record::{DocLogRecord, DocRecordKind};
+use super::expiry_sweeper::pack_delete_group_chunks;
+use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
 use super::store::PartitionDocumentStore;
 use super::ttl::DeleteReason;
 use super::types::{DocumentVersion, StoredDocument};
@@ -55,6 +59,25 @@ impl PartitionDocumentStore {
         env: &E,
         req: &DeleteRangeRequest,
     ) -> Result<DeleteRangeResult, DocError> {
+        self.delete_range_with_schema(env, req, None, |_| true)
+            .await
+    }
+
+    /// Deletes up to `req.max_deletes` live documents in `[start_key, end_key)`, atomically
+    /// deleting each document's local secondary index entries when `schema` is provided (`I11`),
+    /// confirming linearizable authority on empty ranges (`I5`), and checking `admit` before
+    /// every committed chunk (`A5`).
+    pub async fn delete_range_with_schema<E, F>(
+        &mut self,
+        env: &E,
+        req: &DeleteRangeRequest,
+        schema: Option<&KeyspaceSchema>,
+        mut admit: F,
+    ) -> Result<DeleteRangeResult, DocError>
+    where
+        E: Env,
+        F: FnMut(&PartitionOwner) -> bool,
+    {
         validate_delete_range(req)?;
         self.prepare_mutation(env).await?;
         let now_us = self.effective_expiry_now_us(env);
@@ -63,6 +86,7 @@ impl PartitionDocumentStore {
             .collect_live_range(&req.start_key, &req.end_key, now_us)
             .await?;
         if merged.is_empty() {
+            self.confirm_read_authority(env).await?;
             return Ok(DeleteRangeResult::default());
         }
 
@@ -78,12 +102,18 @@ impl PartitionDocumentStore {
         }
         let has_more = next_start_key.is_some();
         let deleted_previous = to_delete.clone();
-        let chunks = pack_delete_chunks(to_delete, DeleteReason::Write)?;
+        let groups = self.build_atomic_delete_groups(to_delete, schema).await?;
+        let chunks = pack_delete_group_chunks(groups, DeleteReason::Write)?;
         let mut committed_versions = Vec::with_capacity(chunks.len());
         let mut deleted_count = 0usize;
         for mutations in chunks {
-            let count = mutations.len();
-            let kind = if count == 1 {
+            let user_deleted = mutations
+                .iter()
+                .filter(
+                    |m| !matches!(m, CommittedMutation::Delete { key, .. } if is_local_index_key(key)),
+                )
+                .count();
+            let kind = if mutations.len() == 1 {
                 DocRecordKind::Delete
             } else {
                 DocRecordKind::Batch
@@ -95,8 +125,10 @@ impl PartitionDocumentStore {
                 idempotency_key: None,
                 mutations,
             };
-            let committed = self.commit_and_apply_record(env, record, |_| true).await?;
-            deleted_count += count;
+            let committed = self
+                .commit_and_apply_record(env, record, &mut admit)
+                .await?;
+            deleted_count += user_deleted;
             committed_versions.push(committed.version);
         }
 
@@ -118,7 +150,7 @@ impl PartitionDocumentStore {
         let base_rows = self.state.scan_base_range(start, end).await?;
         let mut live = BTreeMap::new();
         for (key, record) in base_rows {
-            if self.state.tombstones().contains_key(&key) {
+            if self.state.tombstones().contains_key(&key) || is_local_index_key(&key) {
                 continue;
             }
             if let Some(json) = record.value {
@@ -135,7 +167,10 @@ impl PartitionDocumentStore {
             }
         }
         for (key, doc) in self.state.live_documents() {
-            if key.as_ref() < start || (!end.is_empty() && key.as_ref() >= end) {
+            if key.as_ref() < start
+                || (!end.is_empty() && key.as_ref() >= end)
+                || is_local_index_key(key)
+            {
                 continue;
             }
             if doc.is_expired(now_us) {
