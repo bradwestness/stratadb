@@ -7,7 +7,7 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 - Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
 - Active-passive automated DR failover orchestration and cross-region read replicas.
 
-## Next - Connectors, Lakehouse Export & Multi-Tenant Demos
+## Next - Connectors & Zero-Egress Lakehouse Export
 
 - **Connector Ecosystem (Phase 1 — Third-Party Ecosystem Plugins):**
   - **Redpanda Connect (Benthos) Go plugin** (`stratadb` input & output built on `sdks/go`, unlocking 200+ destinations including Kafka, NATS, SQS, ClickHouse, Snowflake, Elasticsearch, and HTTP webhooks).
@@ -15,8 +15,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
   - **Python ELT connector** (`dlt` / Airbyte source built on `sdks/python`).
 - **Connector Ecosystem (Phase 2 — Zero-Egress Lakehouse Export):**
   - Pure-Rust **Parquet / Apache Iceberg exporter** writing analytics tables from StrataDB change feeds & snapshots directly into the same S3/GCS/Azure object-store bucket (zero cloud egress, instant DuckDB / Trino / Spark queries).
-- **Focused YouTube Demo Series (Next — Security & Polyglot):**
-  - *Multi-Tenant Security & 6-Language Polyglot Interop*: Namespace OIDC/JWT RBAC with automatic token refresh, client-side AES-256-GCM `FieldEncryptor`, and live cross-language reads/writes across Rust, TypeScript, Python, Go, C#/.NET, and Java/Kotlin.
 
 ## Later - Self-Hosted Connector Runtime & Deep-Dive Systems Demos
 
