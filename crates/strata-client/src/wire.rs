@@ -221,17 +221,25 @@ pub(crate) fn routing_from_proto(resp: v1::GetRoutingResponse) -> CachedRoutingT
         .partitions
         .into_iter()
         .filter(|p| !p.sealed)
-        .map(|p| PartitionRouteEntry {
-            partition_id: p.partition_id,
-            min_key: p.start_key,
-            max_key: p.end_key,
-            owner_addr: p.owner_addr,
-            owner_zone: String::new(),
-            replica_addrs: p
+        .map(|p| {
+            let replica_zones = p.replica_zones;
+            let replica_addrs = p
                 .replica_addrs
                 .into_iter()
-                .map(|a| (a, String::new()))
-                .collect(),
+                .enumerate()
+                .map(|(i, a)| {
+                    let z = replica_zones.get(i).cloned().unwrap_or_default();
+                    (a, z)
+                })
+                .collect();
+            PartitionRouteEntry {
+                partition_id: p.partition_id,
+                min_key: p.start_key,
+                max_key: p.end_key,
+                owner_addr: p.owner_addr,
+                owner_zone: p.owner_zone,
+                replica_addrs,
+            }
         })
         .collect();
     CachedRoutingTable {

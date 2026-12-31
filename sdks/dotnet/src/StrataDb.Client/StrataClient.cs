@@ -48,7 +48,7 @@ public sealed class StrataClient : IDisposable
         _validateOnStart = options.ValidateOnStart;
         _preRegisteredKeyspaces = options.PreRegisteredKeyspaces;
         _tokens = new TokenCache(options.BearerToken, options.TokenProvider, options.TokenRefreshAhead);
-        _routing = new StrataRoutingState(options.BaseUrl, options.AdditionalEndpoints);
+        _routing = new StrataRoutingState(options.BaseUrl, options.AdditionalEndpoints, options.Zone);
         SerializerOptions = options.SerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web);
         _http = new HttpClient { Timeout = options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(30) };
     }
@@ -287,8 +287,11 @@ public sealed class StrataClient : IDisposable
         }
         var bodyText = payload.ToJsonString();
         var ksKey = ExtractKsKey(payload);
-        var partitionId = payload["partition_id"]?.GetValue<string>();
-        var endpoint = _routing.SelectEndpoint(ksKey, null, partitionId);
+        var partitionId = TryGetStringProperty(payload, "partition_id");
+        ReadConsistency? consistency = !isWrite && string.Equals(TryGetStringProperty(payload, "consistency"), "eventual", StringComparison.OrdinalIgnoreCase)
+            ? ReadConsistency.Eventual
+            : null;
+        var endpoint = _routing.SelectEndpoint(ksKey, consistency, partitionId);
         var deadline = isWrite ? (_operationTimeout < _writeRetryWindow ? _operationTimeout : _writeRetryWindow) : _operationTimeout;
         var sw = Stopwatch.StartNew();
         var attempts = 0;
@@ -358,20 +361,26 @@ public sealed class StrataClient : IDisposable
                     {
                         endpoint = cand;
                     }
-                    else if (!string.Equals(path, "/strata.v1.StrataAdmin/GetRouting", StringComparison.Ordinal))
+                    else
                     {
-                        try
+                        if (!string.Equals(path, "/strata.v1.StrataAdmin/GetRouting", StringComparison.Ordinal))
                         {
-                            var ksObj = payload["keyspace"] as JsonObject;
-                            var ns = ksObj?["namespace"]?.GetValue<string>() ?? DefaultNamespace;
-                            var ks = ksObj?["keyspace"]?.GetValue<string>() ?? DefaultKeyspace;
-                            await GetRoutingAsync(ns, ks, ct);
-                            endpoint = _routing.SelectEndpoint(ksKey, null, partitionId);
+                            try
+                            {
+                                var ksObj = payload["keyspace"] as JsonObject;
+                                var ns = TryGetStringProperty(ksObj, "namespace") ?? DefaultNamespace;
+                                var ks = TryGetStringProperty(ksObj, "keyspace") ?? DefaultKeyspace;
+                                await GetRoutingAsync(ns, ks, ct);
+                            }
+                            catch
+                            {
+                                // Best-effort refresh; retry loop backs off.
+                            }
                         }
-                        catch
-                        {
-                            // Best-effort refresh; retry loop backs off.
-                        }
+                        var refreshed = _routing.SelectEndpoint(ksKey, consistency, partitionId);
+                        endpoint = !string.Equals(refreshed, prevEp, StringComparison.OrdinalIgnoreCase)
+                            ? refreshed
+                            : _routing.SelectFallbackEndpoint(ksKey, partitionId, prevEp);
                     }
                     if (immediateRedirects < StrataRoutingState.MaxImmediateRedirects)
                     {
@@ -424,12 +433,15 @@ public sealed class StrataClient : IDisposable
         throw new StrataException("Timeout", lastError, "TIMEOUT", outcomeUnknown: ambiguousWrite, attempts: attempts);
     }
 
+    private static string? TryGetStringProperty(JsonObject? obj, string name) =>
+        obj is not null && obj[name] is JsonValue val && val.TryGetValue<string>(out var s) ? s : null;
+
     private string ExtractKsKey(JsonObject payload)
     {
         if (payload["keyspace"] is JsonObject ksObj)
         {
-            var ns = ksObj["namespace"]?.GetValue<string>() ?? _namespace;
-            var ks = ksObj["keyspace"]?.GetValue<string>() ?? _keyspace;
+            var ns = TryGetStringProperty(ksObj, "namespace") ?? _namespace;
+            var ks = TryGetStringProperty(ksObj, "keyspace") ?? _keyspace;
             return $"{ns}/{ks}";
         }
         return $"{_namespace}/{_keyspace}";

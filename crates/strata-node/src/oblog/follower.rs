@@ -13,7 +13,7 @@ use strata_substrate::{Env, Epoch, LogPosition};
 
 use crate::archive::ArchivePartition;
 use crate::coord::{LivenessRecord, PartitionHead};
-use crate::doc::{DocLogRecord, DocumentExpiry};
+use crate::doc::{DocLogRecord, DocumentExpiry, ScanPage, ScanRequest};
 use crate::repl::{StleKind, decode_stle};
 use crate::sst::{BaseSnapshot, manifest::ManifestScope};
 
@@ -128,6 +128,40 @@ impl OblogFollower {
         LogPosition(self.applied_position.0.saturating_add(1))
     }
 
+    /// Returns the number of unfolded entries currently held in this follower's overlay.
+    #[must_use]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay.len()
+    }
+
+    /// Snapshots this follower's unfolded overlay and applied position so callers can execute
+    /// cold SST I/O without holding the follower mutex across async object-store reads.
+    #[must_use]
+    pub fn scan_snapshot(&self) -> (BTreeMap<Bytes, OblogOverlayEntry>, LogPosition) {
+        (self.overlay.clone(), self.applied_position)
+    }
+
+    /// Executes an unlocked `EVENTUAL` point lookup against `overlay` + `read_cache` first,
+    /// returning `Some(Some(doc))` on hit, `Some(None)` on live overlay tombstone, or `None`
+    /// when a cold SST lookup is needed.
+    pub fn try_get_local_cached(&mut self, key: &[u8]) -> Option<Option<WarmDocument>> {
+        if let Some(entry) = self.overlay.get(key) {
+            return Some(match entry {
+                OblogOverlayEntry::Put(doc) => Some(doc.clone()),
+                OblogOverlayEntry::Delete { .. } => None,
+            });
+        }
+        self.read_cache.get(key).map(|doc| Some(doc.clone()))
+    }
+
+    /// Inserts a cold SST document into the bounded LRU cache only if `key` has no newer
+    /// overlay entry at or above `doc.position`.
+    pub fn cache_cold_sst_doc(&mut self, key: Bytes, doc: WarmDocument) {
+        if !self.overlay.contains_key(&key) {
+            self.read_cache.insert(key, doc);
+        }
+    }
+
     /// Serves a sub-millisecond in-memory `EVENTUAL` read directly from overlay or warm cache (`O2`).
     #[must_use]
     pub fn get_eventual(&self, key: &[u8]) -> Option<&WarmDocument> {
@@ -181,13 +215,41 @@ impl OblogFollower {
         Ok(Some(warm))
     }
 
+    /// Executes a pattern-pruned / skip-scan `EVENTUAL` query over this warm follower's
+    /// unfolded overlay merged with its folded SST base (`O2`).
+    pub async fn scan_eventual_merged<E: Env>(
+        &self,
+        env: &E,
+        generation: NonZeroU64,
+        req: &ScanRequest,
+        now_us: u64,
+    ) -> Result<ScanPage, OblogError> {
+        let scope = ManifestScope::new(generation, &self.partition_id)
+            .map_err(crate::doc::FoldError::Manifest)?;
+        super::scan::scan_overlay_and_sst(
+            env,
+            Some(scope),
+            &self.overlay,
+            self.applied_position,
+            req,
+            now_us,
+        )
+        .await
+    }
+
     /// Advances the known folded SST base position and prunes overlay entries & tombstones now
-    /// durably covered by SSTs, keeping follower memory bounded.
+    /// durably covered by SSTs, keeping follower memory bounded and preventing stale overlay
+    /// entries from resurrecting deletes or overwriting newer SST versions.
     pub fn advance_base(&mut self, sst_applied_position: LogPosition) {
         if sst_applied_position <= self.base_applied_position {
             return;
         }
         self.base_applied_position = sst_applied_position;
+        if sst_applied_position > self.applied_position {
+            self.applied_position = sst_applied_position;
+            self.commit_index = self.commit_index.max(sst_applied_position);
+            self.committed.clear();
+        }
         self.overlay.retain(|_, entry| match entry {
             OblogOverlayEntry::Put(doc) => doc.position > sst_applied_position,
             OblogOverlayEntry::Delete { position, .. } => *position > sst_applied_position,
@@ -266,6 +328,7 @@ impl OblogFollower {
         }
 
         if frame.header.kind == StleKind::Write
+            && frame.header.position > self.base_applied_position
             && let Ok(doc_rec) = DocLogRecord::decode(&frame.payload)
         {
             self.apply_doc_record(frame.header.epoch, frame.header.position, &doc_rec);
@@ -352,7 +415,8 @@ impl OblogFollower {
 /// Computes deterministic takeover priority for a stateless `object`/`memory-object` partition
 /// (`specs/protocol.md` §6):
 /// 1. Live warm `head.followers` strictly in head order (for fast failover with warm cache).
-/// 2. Remaining live capable nodes in deterministic lexicographical order (excluding `head.owner`).
+/// 2. Live pods actively warm-following this partition via `LivenessRecord.warm_following` (`O2`).
+/// 3. Remaining live capable nodes in deterministic lexicographical order (excluding `head.owner`).
 #[must_use]
 pub fn select_oblog_takeover_order(
     head: &PartitionHead,
@@ -366,6 +430,14 @@ pub fn select_oblog_takeover_order(
             && seen.insert(follower.clone())
         {
             ordered.push(follower.clone());
+        }
+    }
+    for (node_id, rec) in live_peers {
+        if node_id != &head.owner
+            && rec.warm_following.iter().any(|p| p == &head.partition_id)
+            && seen.insert(node_id.clone())
+        {
+            ordered.push(node_id.clone());
         }
     }
     for node_id in live_peers.keys() {

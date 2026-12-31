@@ -183,3 +183,10 @@ Calls `/strata.v1.StrataFeed/ConsumeExtendLease`.
 Calls `/strata.v1.StrataFeed/ConsumeRelease` for graceful KEDA scale-in lease handoff.
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_select_eventual_endpoint(route_json: bytes, zone: bytes) -> bytes`
+Selects the preferred endpoint URL for an `EVENTUAL` read from a serialized `PartitionRoute` JSON
+object (`owner_addr`, `owner_zone`, `replica_addrs`, `replica_zones`): prefers a replica whose
+`replica_zones[i] == zone`, then `owner_addr` if `owner_zone == zone`, then `replica_addrs[0]`,
+then `owner_addr`.
+- Unchecked: `pure JSON route selector verified by SDK tests`

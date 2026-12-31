@@ -246,3 +246,27 @@ func TestCoalesced401ShortTTLBatchScanIndexAndLiveFeed(t *testing.T) {
 		t.Fatal("expected closed client to reject calls")
 	}
 }
+
+func TestZonePreferredEventualRoutingAndFallback(t *testing.T) {
+	r := newRoutingState("http://127.0.0.1:9000", nil, "az-b")
+	r.updateRoutes("default/catalog", map[string]any{
+		"partitions": []any{
+			map[string]any{
+				"partition_id":  "p1",
+				"owner_addr":    "http://127.0.0.1:9001",
+				"owner_zone":    "az-a",
+				"replica_addrs": []any{"http://127.0.0.1:9001", "http://127.0.0.1:9002"},
+				"replica_zones": []any{"az-a", "az-b"},
+			},
+		},
+	})
+	if got := r.selectEndpoint("default/catalog", "", true); got != "http://127.0.0.1:9002" {
+		t.Fatalf("expected az-b warm follower, got %q", got)
+	}
+	if got := r.selectEndpoint("default/catalog", "", false); got != "http://127.0.0.1:9001" {
+		t.Fatalf("expected owner for linearizable read, got %q", got)
+	}
+	if got := r.selectFallbackEndpoint("default/catalog", "", "http://127.0.0.1:9002"); got != "http://127.0.0.1:9001" {
+		t.Fatalf("expected owner fallback, got %q", got)
+	}
+}

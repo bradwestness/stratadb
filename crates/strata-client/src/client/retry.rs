@@ -300,6 +300,24 @@ impl StrataClient {
             .await
     }
 
+    async fn select_owner_fallback(&self, target: &RetryTarget<'_>, current: String) -> String {
+        if let Some(pid) = target.partition_hint {
+            return self.resolve_partition_endpoint(target.ks, pid).await;
+        }
+        if let Some(key) = target.key_hint
+            && let Some(owner) = self
+                .routing
+                .read()
+                .await
+                .get(target.ks)
+                .and_then(|t| t.select_endpoint(key, None, self.config.zone.as_deref()))
+                .map(str::to_owned)
+        {
+            return owner;
+        }
+        current
+    }
+
     async fn handle_attempt_status(
         &self,
         target: &RetryTarget<'_>,
@@ -340,10 +358,17 @@ impl StrataClient {
                 routing_version,
                 partitions,
             } => {
+                let prev_ep = state.target_endpoint.clone();
                 status.message().clone_into(&mut state.last_error);
                 self.apply_moved_routing(target.ks, routing_version, partitions)
                     .await;
-                state.target_endpoint = self.select_target_endpoint(target).await;
+                let next_ep = self.select_target_endpoint(target).await;
+                state.target_endpoint =
+                    if target.read_mode == Some(ReadMode::Eventual) && next_ep == prev_ep {
+                        self.select_owner_fallback(target, next_ep).await
+                    } else {
+                        next_ep
+                    };
                 self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
                     .await;
                 None
@@ -352,11 +377,18 @@ impl StrataClient {
                 owner_node,
                 replica_hints,
             } => {
+                let prev_ep = state.target_endpoint.clone();
                 status.message().clone_into(&mut state.last_error);
                 let _ = self.refresh_routing(target.ks, None).await;
-                state.target_endpoint = self
+                let next_ep = self
                     .pick_not_owner_endpoint(target, owner_node, replica_hints)
                     .await;
+                state.target_endpoint =
+                    if target.read_mode == Some(ReadMode::Eventual) && next_ep == prev_ep {
+                        self.select_owner_fallback(target, next_ep).await
+                    } else {
+                        next_ep
+                    };
                 self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
                     .await;
                 None

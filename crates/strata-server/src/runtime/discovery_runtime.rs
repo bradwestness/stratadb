@@ -27,6 +27,7 @@ struct PeerDiscoveryInner {
 pub(crate) struct PeerDiscoveryState {
     inner: AsyncMutex<PeerDiscoveryInner>,
     cached: StdMutex<Vec<DiscoveredPeer>>,
+    cached_records: StdMutex<BTreeMap<String, LivenessRecord>>,
 }
 
 impl Default for PeerDiscoveryState {
@@ -37,6 +38,7 @@ impl Default for PeerDiscoveryState {
                 applied_peers: BTreeSet::new(),
             }),
             cached: StdMutex::new(Vec::new()),
+            cached_records: StdMutex::new(BTreeMap::new()),
         }
     }
 }
@@ -48,9 +50,51 @@ impl PeerDiscoveryState {
         self.cached.lock().map_or_default(|guard| guard.clone())
     }
 
-    fn update_snapshot(&self, peers: Vec<DiscoveredPeer>) {
+    /// Resolves the last observed availability zone for `node_id` without blocking.
+    #[must_use]
+    pub(crate) fn node_zone(&self, node_id: &str) -> Option<String> {
+        if let Ok(guard) = self.cached.lock()
+            && let Some(peer) = guard.iter().find(|p| p.node_id == node_id)
+        {
+            return Some(peer.zone.clone());
+        }
+        None
+    }
+
+    /// Returns live, non-draining warm followers `(node_id, advertise_addr, zone)` advertising
+    /// `partition_id` in their `LivenessRecord.warm_following` list.
+    #[must_use]
+    pub(crate) fn warm_followers_for(&self, partition_id: &str) -> Vec<(String, String, String)> {
+        let Ok(guard) = self.cached_records.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|rec| {
+                !rec.capabilities.draining
+                    && !rec.advertise_addr.is_empty()
+                    && rec.warm_following.iter().any(|p| p == partition_id)
+            })
+            .map(|rec| {
+                (
+                    rec.node_id.clone(),
+                    rec.advertise_addr.clone(),
+                    rec.zone.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn update_snapshot(
+        &self,
+        peers: Vec<DiscoveredPeer>,
+        records: BTreeMap<String, LivenessRecord>,
+    ) {
         if let Ok(mut guard) = self.cached.lock() {
             *guard = peers;
+        }
+        if let Ok(mut guard) = self.cached_records.lock() {
+            *guard = records;
         }
     }
 }
@@ -101,8 +145,10 @@ pub(crate) async fn discover_live_peers(ctx: &ServerContext) -> Result<Vec<Disco
         .refresh(ctx.env.primary_store(), ctx.env.clock())
         .await?;
     let now = ctx.env.clock().now();
-    ctx.peer_discovery
-        .update_snapshot(state.discovery.snapshot(now));
+    ctx.peer_discovery.update_snapshot(
+        state.discovery.snapshot(now),
+        state.discovery.live_records(now),
+    );
     Ok(state.discovery.live_peers(now))
 }
 
@@ -117,9 +163,10 @@ pub(crate) async fn poll_live_records(
         .refresh(ctx.env.primary_store(), ctx.env.clock())
         .await?;
     let now = ctx.env.clock().now();
+    let records = state.discovery.live_records(now);
     ctx.peer_discovery
-        .update_snapshot(state.discovery.snapshot(now));
-    Ok(state.discovery.live_records(now))
+        .update_snapshot(state.discovery.snapshot(now), records.clone());
+    Ok(records)
 }
 
 async fn poll_and_apply(ctx: &ServerContext, state: &mut PeerDiscoveryInner) -> Result<usize> {
@@ -129,7 +176,9 @@ async fn poll_and_apply(ctx: &ServerContext, state: &mut PeerDiscoveryInner) -> 
         .await?;
     let now = ctx.env.clock().now();
     let snapshot = state.discovery.snapshot(now);
-    ctx.peer_discovery.update_snapshot(snapshot.clone());
+    let records = state.discovery.live_records(now);
+    ctx.peer_discovery
+        .update_snapshot(snapshot.clone(), records);
     let endpoints = state.discovery.live_endpoint_map(now);
     let mut next_applied = BTreeSet::new();
     let mut updated = 0usize;

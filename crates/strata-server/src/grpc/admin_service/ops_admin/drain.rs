@@ -96,6 +96,8 @@ async fn drain_dispatchers_and_handoff(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<String>, Status> {
     ctx.dispatchers.notify_all().await;
+    ctx.warm_followers.stop_all().await;
+    crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
     run_or_shutdown(shutdown_rx, ctx.dispatchers.flush_all(ctx)).await??;
     let result = Box::pin(run_or_shutdown(shutdown_rx, handoff_owned_partitions(ctx))).await;
     let _ = ctx.dispatchers.flush_all(ctx).await;

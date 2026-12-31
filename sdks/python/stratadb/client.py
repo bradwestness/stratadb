@@ -72,7 +72,7 @@ class StrataClient:
             token_provider=token_provider,
             refresh_ahead_seconds=token_refresh_ahead_seconds,
         )
-        self._routing = RoutingState(self.base_url, additional_endpoints)
+        self._routing = RoutingState(self.base_url, additional_endpoints, zone=self.zone)
         self._closed = False
         self.query = StrataQueryClient(self)
 
@@ -370,7 +370,8 @@ class StrataClient:
         ks_obj = payload.get("keyspace") if isinstance(payload.get("keyspace"), dict) else self.default_keyspace
         ks_key = f"{ks_obj.get('namespace', 'default')}/{ks_obj.get('keyspace', 'default')}"
         partition_id = payload.get("partition_id") if isinstance(payload.get("partition_id"), str) else None
-        endpoint = self._routing.select_endpoint(ks_key, partition_id)
+        eventual = (not is_write) and str(payload.get("consistency", "")).lower() == "eventual"
+        endpoint = self._routing.select_endpoint(ks_key, partition_id, eventual=eventual)
         max_attempts = self.max_retries + 1
         deadline = (
             min(self.operation_timeout_seconds, self.write_retry_window_seconds)
@@ -437,12 +438,18 @@ class StrataClient:
                     cand = self._routing.resolve_redirect(ks_key, partition_id, parsed, err.redirect_endpoint)
                     if cand and cand != prev_ep:
                         endpoint = cand
-                    elif path != "/strata.v1.StrataAdmin/GetRouting":
-                        try:
-                            self.get_routing(namespace=ks_obj.get("namespace"), keyspace=ks_obj.get("keyspace"))
-                            endpoint = self._routing.select_endpoint(ks_key, partition_id)
-                        except Exception:
-                            pass
+                    else:
+                        if path != "/strata.v1.StrataAdmin/GetRouting":
+                            try:
+                                self.get_routing(namespace=ks_obj.get("namespace"), keyspace=ks_obj.get("keyspace"))
+                            except Exception:
+                                pass
+                        refreshed = self._routing.select_endpoint(ks_key, partition_id, eventual=eventual)
+                        endpoint = (
+                            refreshed
+                            if refreshed != prev_ep
+                            else self._routing.select_fallback_endpoint(ks_key, partition_id, prev_ep)
+                        )
                     if immediate_redirects < MAX_IMMEDIATE_REDIRECTS:
                         immediate_redirects += 1
                     else:

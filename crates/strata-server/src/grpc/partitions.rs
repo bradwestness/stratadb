@@ -285,6 +285,7 @@ impl PartitionRegistry {
         else {
             return Ok(None);
         };
+        let pid_for_warm = pid.clone();
         let replaced = {
             let mut guard = self.inner.write().await;
             let old = if let Some(existing) = guard.by_id.get(&pid) {
@@ -306,6 +307,8 @@ impl PartitionRegistry {
         if let Some(old) = replaced {
             old.step_down_and_stop().await;
         }
+        ctx.warm_followers.stop_partition(&pid_for_warm).await;
+        crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
         if mounted.is_stateless() {
             sync_oblog_owned_liveness(ctx).await;
         }
@@ -336,6 +339,10 @@ impl PartitionRegistry {
         }
         self.commit_split_children(namespace, keyspace, &outcome.parent_partition_id, &prepared)
             .await?;
+        for part in &prepared {
+            ctx.warm_followers.stop_partition(&part.partition_id).await;
+        }
+        crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
         sync_oblog_owned_liveness(ctx).await;
         Ok(())
     }

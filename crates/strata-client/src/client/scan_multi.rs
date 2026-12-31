@@ -173,8 +173,9 @@ impl StrataClient {
         options: ScanOptions,
     ) -> Result<PartitionScanPage, ClientError> {
         let filter_for_log = options.filter_cel.clone();
+        let consistency = options.consistency;
         let endpoint = part
-            .preferred_endpoint(options.consistency, self.config.zone.as_deref())
+            .preferred_endpoint(consistency, self.config.zone.as_deref())
             .map_or_else(|| self.pool.primary_endpoint().to_owned(), str::to_owned);
         let req_proto = build_scan_request(ks, pattern, options)?;
         let start = Instant::now();
@@ -233,6 +234,7 @@ impl StrataClient {
                         self.handle_scan_page_status(
                             ks,
                             &part.partition_id,
+                            consistency,
                             &status,
                             token.as_deref(),
                             &mut state,
@@ -257,10 +259,12 @@ impl StrataClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_scan_page_status(
         &self,
         ks: &KeyspaceRef,
         partition_id: &str,
+        consistency: Option<crate::types::ReadMode>,
         status: &tonic::Status,
         used_token: Option<&str>,
         state: &mut PageAttemptState,
@@ -282,19 +286,41 @@ impl StrataClient {
                 routing_version,
                 partitions,
             } => {
+                let prev_ep = state.endpoint.clone();
                 self.apply_moved_routing(ks, routing_version, partitions)
                     .await;
+                if consistency == Some(crate::types::ReadMode::Eventual)
+                    && let Some(owner_ep) = self.lookup_partition_endpoint(ks, partition_id).await
+                    && owner_ep != prev_ep
+                {
+                    state.endpoint = owner_ep;
+                    delay_redirect_or_backoff(
+                        state.attempts,
+                        &mut state.immediate_redirects,
+                        remaining,
+                    )
+                    .await;
+                    return Ok(StatusAction::Retry);
+                }
                 Ok(StatusAction::Split)
             }
             WireFailure::NotOwner {
                 owner_node,
                 replica_hints,
             } => {
+                let prev_ep = state.endpoint.clone();
                 status.message().clone_into(&mut state.last_error);
                 let _ = self.refresh_routing(ks, None).await;
-                state.endpoint = self
+                let mut next_ep = self
                     .resolve_scan_not_owner(ks, partition_id, owner_node, replica_hints)
                     .await;
+                if consistency == Some(crate::types::ReadMode::Eventual)
+                    && next_ep == prev_ep
+                    && let Some(owner_ep) = self.lookup_partition_endpoint(ks, partition_id).await
+                {
+                    next_ep = owner_ep;
+                }
+                state.endpoint = next_ep;
                 delay_redirect_or_backoff(
                     state.attempts,
                     &mut state.immediate_redirects,

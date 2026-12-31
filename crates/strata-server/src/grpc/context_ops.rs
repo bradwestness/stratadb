@@ -329,4 +329,42 @@ impl ServerContext {
             fold_lag_entries,
         }
     }
+
+    /// Returns `(upload_lag_ms, retained_journal_bytes)` for metrics exposition.
+    #[must_use]
+    pub fn backpressure_gauges(&self) -> (u64, u64) {
+        self.backpressure.snapshot_gauges()
+    }
+
+    /// Flushes any deferred external wall-clock sample into `store`'s bounded HLC (`H1`).
+    pub(crate) fn flush_pending_external_wall(
+        &self,
+        store: &mut strata_node::doc::PartitionDocumentStore,
+    ) {
+        let sample = {
+            let mut pending = self
+                .pending_external_wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.take()
+        };
+        if let Some((wall_us, now)) = sample {
+            store.observe_external_wall_at(wall_us, now);
+        }
+    }
+
+    /// Reconciles remote `memory-object` warm follower `PeerReplication::Follow` streams once.
+    pub async fn reconcile_warm_followers_once(self: &Arc<Self>) -> anyhow::Result<usize> {
+        crate::runtime::warm_follower_runtime::reconcile_warm_followers_once(self).await
+    }
+
+    /// Returns the number of remote partitions currently mounted as warm followers on this pod.
+    pub async fn warm_follower_count(&self) -> usize {
+        self.warm_followers.mounted_count().await
+    }
+
+    /// Returns the number of remote warm followers with an active connected `Follow` stream.
+    pub async fn ready_warm_follower_count(&self) -> usize {
+        self.warm_followers.ready_partition_ids().await.len()
+    }
 }

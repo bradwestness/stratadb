@@ -20,6 +20,9 @@ use super::metadata::{
     MAX_OWNED_LIST_LEN, NodeCapabilities, cap_owned_partition_list, monotonic_timestamp_ms,
 };
 
+/// Maximum warm-followed partition IDs advertised in a single `LivenessRecord`.
+pub const MAX_WARM_FOLLOWING_LEN: usize = 64;
+
 /// Default owner liveness expiry window observed by peers (`docs/design.md`: 15 s).
 pub const DEFAULT_LIVENESS_EXPIRY: Duration = Duration::from_secs(15);
 
@@ -151,6 +154,9 @@ pub struct LivenessRecord {
     pub oblog_owned: Vec<String>,
     #[serde(default)]
     pub oblog_owned_truncated: bool,
+    /// Remote `memory-object` partitions this node currently warm-follows via `Follow` (`O2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_following: Vec<String>,
 }
 
 impl LivenessRecord {
@@ -201,7 +207,17 @@ impl LivenessRecord {
                 "oblog_owned exceeds bound {MAX_OWNED_LIST_LEN}"
             )));
         }
-        for pid in self.degraded_owned.iter().chain(&self.oblog_owned) {
+        if self.warm_following.len() > MAX_WARM_FOLLOWING_LEN {
+            return Err(CoordError::Codec(format!(
+                "warm_following exceeds bound {MAX_WARM_FOLLOWING_LEN}"
+            )));
+        }
+        for pid in self
+            .degraded_owned
+            .iter()
+            .chain(&self.oblog_owned)
+            .chain(&self.warm_following)
+        {
             validate_segment_id(pid)?;
         }
         Ok(())
@@ -222,6 +238,7 @@ pub struct LivenessRenewer {
     degraded_owned_truncated: bool,
     oblog_owned: Vec<String>,
     oblog_owned_truncated: bool,
+    warm_following: Vec<String>,
     last_token: Option<VersionToken>,
     retired_through: u64,
 }
@@ -252,6 +269,7 @@ impl LivenessRenewer {
             degraded_owned_truncated: false,
             oblog_owned: Vec::new(),
             oblog_owned_truncated: false,
+            warm_following: Vec::new(),
             last_token: None,
             retired_through: 0,
         })
@@ -287,6 +305,21 @@ impl LivenessRenewer {
         let (list, truncated) = cap_owned_partition_list(ids);
         self.oblog_owned = list;
         self.oblog_owned_truncated = truncated;
+    }
+
+    /// Updates the capped list of remote `memory-object` partitions warm-followed by this node.
+    ///
+    /// Returns `true` if the advertised list changed.
+    pub fn set_warm_following(&mut self, ids: impl IntoIterator<Item = String>) -> bool {
+        let mut sorted: Vec<String> = ids.into_iter().collect();
+        sorted.sort();
+        sorted.dedup();
+        sorted.truncate(MAX_WARM_FOLLOWING_LEN);
+        if self.warm_following == sorted {
+            return false;
+        }
+        self.warm_following = sorted;
+        true
     }
 
     /// Returns the last confirmed [`VersionToken`] of this node's liveness record.
@@ -337,6 +370,7 @@ impl LivenessRenewer {
                 degraded_owned_truncated: self.degraded_owned_truncated,
                 oblog_owned: self.oblog_owned.clone(),
                 oblog_owned_truncated: self.oblog_owned_truncated,
+                warm_following: self.warm_following.clone(),
             };
             let mut state = LivenessState::Heartbeat(Box::new(Heartbeat {
                 record,

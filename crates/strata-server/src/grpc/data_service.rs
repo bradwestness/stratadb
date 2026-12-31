@@ -37,6 +37,7 @@ pub(crate) mod routing_guard;
 pub(super) mod scan;
 pub(super) mod snapshot;
 mod telemetry;
+mod warm_follower_read;
 use crate::observability::RpcMethod;
 pub(super) use reads::ReadRounds;
 use routing_guard::{check_get_keys_in_range, check_owner_keys_in_range, ensure_active_keyspace};
@@ -57,6 +58,10 @@ impl StrataDataService {
 #[cfg(test)]
 pub(super) use mutation::{lock_mutation_store, run_mutation_op};
 use mutation::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
+
+fn ensure_primary_hosted(ctx: &ServerContext, ks: Option<&v1::KeyspaceRef>) -> Result<(), Status> {
+    ensure_hosted_keyspace(ks, &ctx.namespace, &ctx.keyspace)
+}
 
 async fn execute_local_get(
     ctx: &Arc<ServerContext>,
@@ -126,7 +131,9 @@ impl StrataData for StrataDataService {
                     )
                     .await;
                 }
-                if tracked.ctx.partitions.has_keyspace(ns, ks).await {
+                if tracked.ctx.partitions.has_keyspace(ns, ks).await
+                    || tracked.ctx.warm_followers.has_keyspace(ns, ks).await
+                {
                     return dynamic::dynamic_get(
                         &tracked.ctx,
                         ns,
@@ -136,11 +143,7 @@ impl StrataData for StrataDataService {
                     )
                     .await;
                 }
-                ensure_hosted_keyspace(
-                    req.keyspace.as_ref(),
-                    &tracked.ctx.namespace,
-                    &tracked.ctx.keyspace,
-                )?;
+                ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
                 routing_guard::ensure_active_keyspace_for_get(&tracked.ctx, req.consistency)
                     .await?;
                 check_get_keys_in_range(&tracked.ctx, &encoded_key, req.consistency).await?;
@@ -188,11 +191,8 @@ impl StrataData for StrataDataService {
                     )
                     .await;
                 }
-                ensure_hosted_keyspace(
-                    req.keyspace.as_ref(),
-                    &tracked.ctx.namespace,
-                    &tracked.ctx.keyspace,
-                )?;
+                warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
+                ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
                 ensure_active_keyspace(&tracked.ctx).await?;
                 let durability = req.durability();
                 let (domain_req, return_previous) = put_request_from_proto(req, true)?;
@@ -235,11 +235,8 @@ impl StrataData for StrataDataService {
                     return dynamic::dynamic_patch(&tracked.ctx, &ns_owned, &ks_owned, domain_req)
                         .await;
                 }
-                ensure_hosted_keyspace(
-                    req.keyspace.as_ref(),
-                    &tracked.ctx.namespace,
-                    &tracked.ctx.keyspace,
-                )?;
+                warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
+                ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
                 ensure_active_keyspace(&tracked.ctx).await?;
                 let durability = req.durability();
                 let domain_req = patch_request_from_proto(req, true)?;
@@ -276,11 +273,8 @@ impl StrataData for StrataDataService {
                     return dynamic::dynamic_delete(&tracked.ctx, &ns_owned, &ks_owned, domain_req)
                         .await;
                 }
-                ensure_hosted_keyspace(
-                    req.keyspace.as_ref(),
-                    &tracked.ctx.namespace,
-                    &tracked.ctx.keyspace,
-                )?;
+                warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
+                ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
                 ensure_active_keyspace(&tracked.ctx).await?;
                 let durability = req.durability();
                 let domain_req = delete_request_from_proto(req, true)?;
@@ -323,11 +317,8 @@ impl StrataData for StrataDataService {
                     )
                     .await;
                 }
-                ensure_hosted_keyspace(
-                    req.keyspace.as_ref(),
-                    &tracked.ctx.namespace,
-                    &tracked.ctx.keyspace,
-                )?;
+                warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
+                ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
                 ensure_active_keyspace(&tracked.ctx).await?;
                 let durability = req.durability();
                 let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;

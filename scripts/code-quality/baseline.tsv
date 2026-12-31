@@ -1,7 +1,7 @@
 # Existing exceptions. Lower or remove entries as the code improves.
 # Metric, repository-relative source path, qualified function (if any), ceiling.
 lines	crates/strata-host/tests/formatted_journal.rs		1003
-lines	crates/strata-node/tests/coord_regression.rs		2026
+lines	crates/strata-node/tests/coord_regression.rs		2020
 lines	crates/strata-node/tests/replica_log_regression.rs		561
 lines	crates/strata-proto/tests/boundary_regressions.rs		805
 lines	crates/strata-proto/tests/grpc_contracts.rs		601

@@ -51,9 +51,14 @@ pub(crate) fn spawn_elasticity_task(
     })
 }
 
-async fn run_elasticity_tick(ctx: &ServerContext, split_policy: &AutoSplitPolicy) {
+async fn run_elasticity_tick(ctx: &Arc<ServerContext>, split_policy: &AutoSplitPolicy) {
     if !ctx.is_ready() {
         return;
+    }
+    if let Err(err) =
+        crate::runtime::warm_follower_runtime::reconcile_warm_followers_once(ctx).await
+    {
+        tracing::warn!(error = %err, "elasticity warm follower reconcile tick failed");
     }
     if is_automation_paused(ctx.env.primary_store(), ctx.generation().get())
         .await

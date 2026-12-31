@@ -365,7 +365,9 @@ pub(super) fn route_to_json(p: &v1::PartitionRoute) -> Value {
         "epoch": p.epoch,
         "owner_node_id": p.owner_node_id,
         "owner_addr": p.owner_addr,
+        "owner_zone": p.owner_zone,
         "replica_addrs": p.replica_addrs,
+        "replica_zones": p.replica_zones,
         "sealed": p.sealed,
         "child_partition_ids": p.child_partition_ids,
     })

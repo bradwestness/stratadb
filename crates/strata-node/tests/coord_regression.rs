@@ -323,28 +323,22 @@ fn liveness_tracker_observe_ignores_regressed_incarnation_and_seq() {
         degraded_owned_truncated: false,
         oblog_owned: Vec::new(),
         oblog_owned_truncated: false,
+        warm_following: Vec::new(),
     };
     tracker.observe(
         newer.clone(),
         VersionToken::new("t2"),
         MonoTime(5_000_000_000),
     );
-
     // Regressed zombie record (incarnation=1, heartbeat_seq=99) at t=14s must be ignored.
     let zombie = LivenessRecord {
-        node_id: "n1".to_owned(),
-        zone: "az-a".to_owned(),
         advertise_addr: "10.0.0.1:7000".to_owned(),
         incarnation: 1,
         heartbeat_seq: 99,
         write_nonce: 101,
         wall_us: 2_000,
         renewed_at_ms: 2,
-        capabilities: NodeCapabilities::default(),
-        degraded_owned: Vec::new(),
-        degraded_owned_truncated: false,
-        oblog_owned: Vec::new(),
-        oblog_owned_truncated: false,
+        ..newer.clone()
     };
     tracker.observe(zombie, VersionToken::new("t1"), MonoTime(14_000_000_000));
 

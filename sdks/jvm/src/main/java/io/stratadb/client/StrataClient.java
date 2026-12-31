@@ -100,7 +100,7 @@ public final class StrataClient implements AutoCloseable {
                         opts.bearerToken(),
                         opts.tokenProvider(),
                         opts.tokenRefreshAhead() != null ? opts.tokenRefreshAhead() : Duration.ofMinutes(5));
-        this.routing = new StrataRouting(this.baseUrl, opts.additionalEndpoints());
+        this.routing = new StrataRouting(this.baseUrl, opts.additionalEndpoints(), opts.zone());
         this.http =
                 HttpClient.newBuilder()
                         .version(HttpClient.Version.HTTP_1_1)
@@ -362,7 +362,11 @@ public final class StrataClient implements AutoCloseable {
         String bodyText = MiniJson.stringify(payload);
         String ksKey = extractKsKey(payload);
         String partitionId = payload.get("partition_id") instanceof String s && !s.isEmpty() ? s : null;
-        String endpoint = routing.selectEndpoint(ksKey, partitionId);
+        boolean eventual =
+                !isWrite
+                        && payload.get("consistency") instanceof String cs
+                        && "eventual".equalsIgnoreCase(cs);
+        String endpoint = routing.selectEndpoint(ksKey, partitionId, eventual);
         int maxAttempts = maxRetries + 1;
         long deadlineNanos =
                 isWrite && writeRetryWindow.compareTo(operationTimeout) < 0
@@ -441,12 +445,17 @@ public final class StrataClient implements AutoCloseable {
                 String cand = routing.resolveRedirect(ksKey, partitionId, parsed, err.redirectEndpoint());
                 if (StrataRouting.isHttpEndpoint(cand) && !cand.equals(prevEp)) {
                     endpoint = cand;
-                } else if (!"/strata.v1.StrataAdmin/GetRouting".equals(path) && payload.get("keyspace") instanceof Map<?, ?> ksMap) {
-                    try {
-                        CallResult r = postRpc("/strata.v1.StrataAdmin/GetRouting", Map.of("keyspace", ksMap), false);
-                        routing.updateRoutes(ksKey, r.value());
-                        endpoint = routing.selectEndpoint(ksKey, partitionId);
-                    } catch (RuntimeException ignored) {}
+                } else {
+                    if (!"/strata.v1.StrataAdmin/GetRouting".equals(path) && payload.get("keyspace") instanceof Map<?, ?> ksMap) {
+                        try {
+                            CallResult r = postRpc("/strata.v1.StrataAdmin/GetRouting", Map.of("keyspace", ksMap), false);
+                            routing.updateRoutes(ksKey, r.value());
+                        } catch (RuntimeException ignored) {}
+                    }
+                    String refreshed = routing.selectEndpoint(ksKey, partitionId, eventual);
+                    endpoint = !refreshed.equals(prevEp)
+                            ? refreshed
+                            : routing.selectFallbackEndpoint(ksKey, partitionId, prevEp);
                 }
                 if (immediateRedirects < StrataRouting.MAX_IMMEDIATE_REDIRECTS) {
                     immediateRedirects++;

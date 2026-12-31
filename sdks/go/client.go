@@ -100,7 +100,7 @@ func NewClient(cfg ClientConfig) *Client {
 		validateOnStart:        cfg.ValidateOnStart,
 		preRegisteredKeyspaces: append([]string(nil), cfg.PreRegisteredKeyspaces...),
 		tokens:                 newTokenCache(cfg.BearerToken, cfg.TokenProvider, cfg.TokenRefreshAhead),
-		routing:                newRoutingState(baseURL, cfg.AdditionalEndpoints),
+		routing:                newRoutingState(baseURL, cfg.AdditionalEndpoints, cfg.Zone),
 		httpClient:             &http.Client{},
 	}
 }
@@ -348,7 +348,9 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 	}
 	ksKey := c.extractKsKey(payload)
 	partitionID, _ := payload["partition_id"].(string)
-	endpoint := c.routing.selectEndpoint(ksKey, partitionID)
+	consistencyStr, _ := payload["consistency"].(string)
+	eventual := !isWrite && strings.EqualFold(consistencyStr, "eventual")
+	endpoint := c.routing.selectEndpoint(ksKey, partitionID, eventual)
 	maxAttempts := c.maxRetries + 1
 	deadline := c.operationTimeout
 	if isWrite && c.writeRetryWindow < deadline {
@@ -448,12 +450,19 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 			prevEP := endpoint
 			if cand := c.routing.resolveRedirect(ksKey, partitionID, parsed, se.RedirectEndpoint); cand != "" && cand != prevEP {
 				endpoint = cand
-			} else if path != "/strata.v1.StrataAdmin/GetRouting" {
-				if ksMap, ok := payload["keyspace"]; ok {
-					if r, rerr := c.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{"keyspace": ksMap}, false); rerr == nil {
-						c.routing.updateRoutes(ksKey, r.Value)
-						endpoint = c.routing.selectEndpoint(ksKey, partitionID)
+			} else {
+				if path != "/strata.v1.StrataAdmin/GetRouting" {
+					if ksMap, ok := payload["keyspace"]; ok {
+						if r, rerr := c.postRPC(ctx, "/strata.v1.StrataAdmin/GetRouting", map[string]any{"keyspace": ksMap}, false); rerr == nil {
+							c.routing.updateRoutes(ksKey, r.Value)
+						}
 					}
+				}
+				refreshed := c.routing.selectEndpoint(ksKey, partitionID, eventual)
+				if refreshed != prevEP {
+					endpoint = refreshed
+				} else {
+					endpoint = c.routing.selectFallbackEndpoint(ksKey, partitionID, prevEP)
 				}
 			}
 			if immediateRedirects < MaxImmediateRedirects {

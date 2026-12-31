@@ -38,6 +38,7 @@ async fn heartbeat(store: &MemoryObjectStore, incarnation: u64, heartbeat_seq: u
         degraded_owned_truncated: false,
         oblog_owned: Vec::new(),
         oblog_owned_truncated: false,
+        warm_following: Vec::new(),
     };
     let mode = match store.head(&path).await {
         Ok(meta) => PutMode::Update(meta.token),

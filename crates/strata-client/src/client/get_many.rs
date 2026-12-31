@@ -78,7 +78,7 @@ impl StrataClient {
         }
         let items = encode_key_items(keys)?;
         let initial = self
-            .partition_and_chunk_items(ks, items, consistency, 0, 0, false, None)
+            .partition_and_chunk_items(ks, items, consistency, 0, 0, false, None, None)
             .await;
         let mut pending: VecDeque<BatchTask> = initial.into();
         let mut out = vec![None; keys.len()];
@@ -132,6 +132,7 @@ impl StrataClient {
         immediate_redirects: u32,
         auth_refreshed: bool,
         fallback_override: Option<String>,
+        avoid_eventual_ep: Option<&str>,
     ) -> Vec<BatchTask> {
         let routing_guard = self.routing.read().await;
         let table = routing_guard.get(ks);
@@ -144,9 +145,16 @@ impl StrataClient {
                 .map_or_else(
                     || (None, default_ep.clone()),
                     |part| {
-                        let ep = part
+                        let mut ep = part
                             .preferred_endpoint(consistency, self.config.zone.as_deref())
                             .map_or_else(|| default_ep.clone(), str::to_owned);
+                        if consistency == Some(ReadMode::Eventual)
+                            && avoid_eventual_ep == Some(ep.as_str())
+                            && let Some(owner_ep) =
+                                part.preferred_endpoint(None, self.config.zone.as_deref())
+                        {
+                            owner_ep.clone_into(&mut ep);
+                        }
                         (Some(part.partition_id.clone()), ep)
                     },
                 );
@@ -351,6 +359,7 @@ impl StrataClient {
                 tokio::time::sleep(delay).await;
             }
         }
+        let prev_ep = task.endpoint.clone();
         let sub_tasks = self
             .partition_and_chunk_items(
                 ks,
@@ -360,6 +369,7 @@ impl StrataClient {
                 task.immediate_redirects,
                 task.auth_refreshed,
                 fallback_hint,
+                Some(&prev_ep),
             )
             .await;
         BatchOutcome::ReScatter(sub_tasks)
@@ -396,6 +406,7 @@ impl StrataClient {
                     task.immediate_redirects,
                     task.auth_refreshed,
                     alt,
+                    None,
                 )
                 .await;
             return BatchOutcome::ReScatter(sub_tasks);

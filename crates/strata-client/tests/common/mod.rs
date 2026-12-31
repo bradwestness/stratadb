@@ -148,7 +148,9 @@ pub fn route(pid: &str, start: &str, end: &str, owner: &str) -> v1::PartitionRou
         epoch: 1,
         owner_node_id: String::new(),
         owner_addr: owner.to_owned(),
+        owner_zone: String::new(),
         replica_addrs: Vec::new(),
+        replica_zones: Vec::new(),
         sealed: false,
         child_partition_ids: Vec::new(),
     }

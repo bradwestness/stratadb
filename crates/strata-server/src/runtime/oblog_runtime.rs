@@ -149,6 +149,8 @@ pub(super) async fn start_stateless(
     let eff_profile = owner.head().tier_profile;
     let rt = build_stateless_runtime(ctx, owner, eff_profile, incarnation)?;
     *ctx.stateless.write().await = Some(rt);
+    ctx.warm_followers.stop_partition(&ctx.partition_id).await;
+    crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
     ctx.set_ready(true);
     Ok(())
 }

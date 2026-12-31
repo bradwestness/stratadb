@@ -47,6 +47,7 @@ pub(crate) mod repl_runtime;
 mod replica_reads;
 pub(crate) mod replica_runtime;
 mod startup_helpers;
+pub(crate) mod warm_follower_runtime;
 pub(crate) mod witness_runtime;
 use liveness_runtime::build_liveness_renewer;
 #[cfg(test)]
@@ -388,6 +389,7 @@ impl RunningNode {
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
         let _ = self.ctx.dispatchers.flush_all(&self.ctx).await;
+        self.ctx.warm_followers.stop_all().await;
         *self.ctx.stateless.write().await = None;
         self.ctx.partitions.unmount_all_on_shutdown().await;
         self.ctx.oblog_uploaders.shutdown_all().await;
@@ -407,6 +409,7 @@ impl Drop for RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
+        self.ctx.warm_followers.abort_all_sync();
         self.ctx.oblog_uploaders.abort_all_sync();
         for task in self.bg_tasks.drain(..) {
             task.abort();

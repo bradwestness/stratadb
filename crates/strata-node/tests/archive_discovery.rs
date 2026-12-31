@@ -39,6 +39,7 @@ fn heartbeat() -> LivenessRecord {
         degraded_owned_truncated: false,
         oblog_owned: Vec::new(),
         oblog_owned_truncated: false,
+        warm_following: Vec::new(),
     }
 }
 

@@ -37,7 +37,9 @@ pub(super) async fn handle_get_many(
             .map_err(|e| map_proto_error(&e))?;
         (ns.to_owned(), ks.to_owned())
     };
-    if ctx.partitions.has_keyspace(&ns, &ks).await {
+    if ctx.partitions.has_keyspace(&ns, &ks).await
+        || ctx.warm_followers.has_keyspace(&ns, &ks).await
+    {
         return super::dynamic::dynamic_get_many(ctx, &ns, &ks, req).await;
     }
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;

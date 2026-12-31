@@ -12,11 +12,55 @@ use tonic::{Response, Status};
 
 use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{ServerContext, map_catalog_error, map_doc_error, wait_for_shutdown};
+use crate::runtime::warm_follower_runtime::MountedWarmFollower;
 
 use super::dynamic::{lock_dynamic_store_or_shutdown, moved_for_keyspace};
 use super::routing_guard::ensure_active_keyspace_for;
 use super::run_store_op_or_cancel;
 use super::scan::{build_scan_response, lookup_key_level_count, proto_pattern_to_domain};
+
+enum ScanTarget {
+    Owned(Arc<MountedPartition>),
+    Warm(Arc<MountedWarmFollower>),
+}
+
+impl ScanTarget {
+    fn partition_id(&self) -> &str {
+        match self {
+            Self::Owned(p) => &p.partition_id,
+            Self::Warm(w) => &w.partition_id,
+        }
+    }
+
+    fn min_key(&self) -> &[u8] {
+        match self {
+            Self::Owned(p) => p.min_key.as_ref(),
+            Self::Warm(w) => w.min_key.as_ref(),
+        }
+    }
+
+    fn max_key(&self) -> &[u8] {
+        match self {
+            Self::Owned(p) => p.max_key.as_ref(),
+            Self::Warm(w) => w.max_key.as_ref(),
+        }
+    }
+
+    fn as_span(&self) -> RangeSpan<'_> {
+        RangeSpan {
+            partition_id: self.partition_id(),
+            min_key: self.min_key(),
+            max_key: self.max_key(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RangeSpan<'a> {
+    partition_id: &'a str,
+    min_key: &'a [u8],
+    max_key: &'a [u8],
+}
 
 pub(super) async fn dynamic_scan(
     ctx: &ServerContext,
@@ -29,19 +73,20 @@ pub(super) async fn dynamic_scan(
     let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
     let total_levels = lookup_key_level_count(ctx, ns, ks).await;
     let mut shutdown_rx = ctx.subscribe_shutdown();
+    let eventual = req.consistency == v1::ReadConsistency::Eventual as i32;
 
-    let mut parts = ctx.partitions.list_for_keyspace(ns, ks).await;
-    ensure_scan_parts_complete(ctx, ns, ks, &parts, &mut shutdown_rx).await?;
+    let mut targets = collect_scan_targets(ctx, ns, ks, eventual).await;
+    let spans: Vec<RangeSpan<'_>> = targets.iter().map(ScanTarget::as_span).collect();
+    ensure_spans_complete(ctx, ns, ks, &spans, &[], &[], &mut shutdown_rx).await?;
     if req.reverse {
-        parts.reverse();
+        targets.reverse();
     }
     let cursor = (!req.page_token.is_empty()).then_some(req.page_token);
-    let eligible: Vec<Arc<MountedPartition>> = parts
+    let eligible: Vec<ScanTarget> = targets
         .into_iter()
-        .filter(|part| partition_matches_cursor(part, cursor.as_deref(), req.reverse))
+        .filter(|t| span_matches_cursor(t.min_key(), t.max_key(), cursor.as_deref(), req.reverse))
         .collect();
 
-    let eventual = req.consistency == v1::ReadConsistency::Eventual as i32;
     let mut merged = ScanPage {
         documents: Vec::new(),
         next_page_token: None,
@@ -49,7 +94,7 @@ pub(super) async fn dynamic_scan(
         read_position: strata_substrate::LogPosition(0),
     };
     let mut remaining = limit;
-    for (idx, part) in eligible.iter().enumerate() {
+    for (idx, target) in eligible.iter().enumerate() {
         let domain_req = ScanRequest {
             pattern: pattern.clone(),
             total_levels,
@@ -59,8 +104,14 @@ pub(super) async fn dynamic_scan(
             include_metrics: req.include_metrics,
             filter_cel: req.filter_cel.clone(),
         };
-        let page =
-            scan_single_partition(ctx, part, &domain_req, eventual, &mut shutdown_rx).await?;
+        let page = match target {
+            ScanTarget::Owned(part) => {
+                scan_single_partition(ctx, part, &domain_req, eventual, &mut shutdown_rx).await?
+            }
+            ScanTarget::Warm(wf) => {
+                super::warm_follower_read::warm_scan_single_partition(ctx, wf, &domain_req).await?
+            }
+        };
         merge_scan_page(&mut merged, page);
         if merged.next_page_token.is_some() {
             break;
@@ -82,6 +133,26 @@ pub(super) async fn dynamic_scan(
         merged.metrics.docs_returned,
     );
     build_scan_response(merged, req.include_metrics)
+}
+
+async fn collect_scan_targets(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+    eventual: bool,
+) -> Vec<ScanTarget> {
+    let owned = ctx.partitions.list_for_keyspace(ns, ks).await;
+    let owned_ids: BTreeSet<String> = owned.iter().map(|p| p.partition_id.clone()).collect();
+    let mut targets: Vec<ScanTarget> = owned.into_iter().map(ScanTarget::Owned).collect();
+    if eventual {
+        for wf in ctx.warm_followers.list_for_keyspace(ns, ks).await {
+            if !owned_ids.contains(&wf.partition_id) {
+                targets.push(ScanTarget::Warm(wf));
+            }
+        }
+        targets.sort_by(|a, b| a.min_key().cmp(b.min_key()));
+    }
+    targets
 }
 
 async fn scan_single_partition(
@@ -147,18 +218,32 @@ pub(super) fn partition_matches_cursor(
     cursor: Option<&[u8]>,
     reverse: bool,
 ) -> bool {
+    span_matches_cursor(
+        part.min_key.as_ref(),
+        part.max_key.as_ref(),
+        cursor,
+        reverse,
+    )
+}
+
+fn span_matches_cursor(
+    min_key: &[u8],
+    max_key: &[u8],
+    cursor: Option<&[u8]>,
+    reverse: bool,
+) -> bool {
     let Some(tok) = cursor else {
         return true;
     };
     if reverse {
-        part.min_key.as_ref() < tok
-    } else if part.max_key.is_empty() {
+        min_key < tok
+    } else if max_key.is_empty() {
         true
     } else {
         let mut next_key = Vec::with_capacity(tok.len() + 1);
         next_key.extend_from_slice(tok);
         next_key.push(0x00);
-        next_key.as_slice() < part.max_key.as_ref()
+        next_key.as_slice() < max_key
     }
 }
 
@@ -191,10 +276,30 @@ pub(super) async fn ensure_range_parts_complete(
     end: &[u8],
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Status> {
+    let spans: Vec<RangeSpan<'_>> = parts
+        .iter()
+        .map(|p| RangeSpan {
+            partition_id: &p.partition_id,
+            min_key: p.min_key.as_ref(),
+            max_key: p.max_key.as_ref(),
+        })
+        .collect();
+    ensure_spans_complete(ctx, ns, ks, &spans, start, end, shutdown_rx).await
+}
+
+async fn ensure_spans_complete(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+    spans: &[RangeSpan<'_>],
+    start: &[u8],
+    end: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), Status> {
     if !end.is_empty() && start >= end {
         return Ok(());
     }
-    if parts.is_empty() {
+    if spans.is_empty() {
         return Err(moved_for_keyspace(
             ctx,
             ns,
@@ -212,14 +317,14 @@ pub(super) async fn ensure_range_parts_complete(
     };
     match loaded {
         Ok((table, _)) => {
-            let local_ids: BTreeSet<&str> = parts.iter().map(|p| p.partition_id.as_str()).collect();
+            let local_ids: BTreeSet<&str> = spans.iter().map(|p| p.partition_id).collect();
             let expected = table
                 .overlapping_partitions(start, end)
                 .map_err(|e| map_catalog_error(&e))?;
             let missing = expected
                 .iter()
                 .any(|p| !local_ids.contains(p.partition_id.as_str()));
-            if missing || !covers_key_range(parts, start, end) {
+            if missing || !covers_span_range(spans, start, end) {
                 return Err(moved_for_keyspace(
                     ctx,
                     ns,
@@ -231,7 +336,7 @@ pub(super) async fn ensure_range_parts_complete(
             Ok(())
         }
         Err(CatalogError::RoutingNotFound { .. }) => {
-            if covers_key_range(parts, start, end) {
+            if covers_span_range(spans, start, end) {
                 Ok(())
             } else {
                 Err(moved_for_keyspace(
@@ -247,25 +352,25 @@ pub(super) async fn ensure_range_parts_complete(
     }
 }
 
-fn covers_key_range(parts: &[Arc<MountedPartition>], start: &[u8], end: &[u8]) -> bool {
+fn covers_span_range(spans: &[RangeSpan<'_>], start: &[u8], end: &[u8]) -> bool {
     if !end.is_empty() && start >= end {
         return true;
     }
-    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
         return false;
     };
-    if first.min_key.as_ref() > start {
+    if first.min_key > start {
         return false;
     }
     let covers_end = if end.is_empty() {
         last.max_key.is_empty()
     } else {
-        last.max_key.is_empty() || last.max_key.as_ref() >= end
+        last.max_key.is_empty() || last.max_key >= end
     };
     if !covers_end {
         return false;
     }
-    parts
+    spans
         .windows(2)
         .all(|pair| !pair[0].max_key.is_empty() && pair[0].max_key == pair[1].min_key)
 }
