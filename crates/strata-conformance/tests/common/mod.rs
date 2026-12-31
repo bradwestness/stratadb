@@ -38,6 +38,24 @@ fn find_dotnet() -> Option<PathBuf> {
     })
 }
 
+fn find_terrane() -> Option<PathBuf> {
+    if command_available("terrane", "--version") {
+        return Some(PathBuf::from("terrane"));
+    }
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".terrane/bin/terrane"));
+    }
+    candidates.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin/terrane"));
+    candidates.into_iter().find(|p| {
+        p.exists()
+            && Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+    })
+}
+
 pub fn prepare_runners(root: &Path, scratch: &Path, rust_bin: &str) -> Vec<PreparedRunner> {
     let mut list = vec![PreparedRunner {
         name: "rust".to_owned(),
@@ -73,6 +91,9 @@ pub fn prepare_runners(root: &Path, scratch: &Path, rust_bin: &str) -> Vec<Prepa
         list.push(r);
     }
     if let Some(r) = prepare_jvm_runner(root, scratch) {
+        list.push(r);
+    }
+    if let Some(r) = prepare_terrane_runner(root, scratch) {
         list.push(r);
     }
     list
@@ -151,6 +172,30 @@ fn prepare_jvm_runner(root: &Path, scratch: &Path) -> Option<PreparedRunner> {
             classes_dir.to_string_lossy().into_owned(),
             "io.stratadb.client.ConformanceRunner".to_owned(),
         ],
+        cwd: None,
+    })
+}
+
+fn prepare_terrane_runner(root: &Path, scratch: &Path) -> Option<PreparedRunner> {
+    let terrane = find_terrane()?;
+    let out_bin = scratch.join("terrane-conformance-runner");
+    let status = Command::new(&terrane)
+        .args([
+            "build",
+            "plates/conformance_runner",
+            "--native",
+            "--no-verify",
+            "-o",
+        ])
+        .arg(&out_bin)
+        .current_dir(root.join("sdks/terrane"))
+        .status()
+        .ok()?;
+    assert!(status.success(), "terrane build conformance_runner failed");
+    Some(PreparedRunner {
+        name: "terrane".to_owned(),
+        program: out_bin,
+        args: vec![],
         cwd: None,
     })
 }

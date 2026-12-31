@@ -55,6 +55,15 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Install Z3 & Terrane
+        env:
+          TERRANE_VERSION: "1.1.0"
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq z3
+          curl -fsSL https://raw.githubusercontent.com/bradwestness/terrane/main/install.sh | sh
+          echo "$HOME/.terrane/bin" >> "$GITHUB_PATH"
+          "$HOME/.terrane/bin/terrane" --version
+
       - name: Test TypeScript (Deno) SDK
         working-directory: sdks/typescript
         run: |
@@ -97,7 +106,15 @@ jobs:
           javac -d /tmp/strata-jvm-out sdks/jvm/src/main/java/io/stratadb/client/*.java sdks/jvm/src/test/java/io/stratadb/client/*.java
           java -cp /tmp/strata-jvm-out io.stratadb.client.StrataSdkTest
 
-      - name: Run 6-language live conformance matrix
+      - name: Verify & Test Terrane SDK Plate
+        working-directory: sdks/terrane
+        run: |
+          terrane verify plates
+          terrane lint plates
+          terrane test plates
+          terrane plate inspect stratadb --plates-dir plates
+
+      - name: Run 7-language live conformance matrix
         run: |
           cargo test -p strata-conformance --test cross_language_matrix -- --nocapture
           cargo test -p strata-conformance --test auth_conformance_matrix -- --nocapture

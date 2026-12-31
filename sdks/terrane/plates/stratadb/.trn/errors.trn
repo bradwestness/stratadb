@@ -1,0 +1,146 @@
+; Canonical StrataDB HTTP status/reason error taxonomy (`stratadb/errors`).
+(module stratadb/errors
+  (use std/core/cursor as cur)
+  (use std/core/parse as prs)
+  (use std/alloc/str_buf as sb)
+  (use std/json/parser as jp)
+
+  (struct StrataError
+    (field kind bytes)
+    (field reason bytes)
+    (field message bytes)
+    (field outcome_unknown bool)
+    (field attempts i64)
+    (field retry_after_ms i64)
+    (field redirect_endpoint bytes))
+
+  (fn extract_i64_field
+    (params (ref body bytes) (val s i64) (val e i64) (ref key bytes))
+    (eff alloc)
+    (req (and (ge s 0) (le s e) (le e (len body))))
+    (ret i64)
+    (body
+      (let span (alloc 2))
+      (if (ne (call jp::object_find_span body s e key span) 1) (then (ret -1)))
+      (let vs (load span 0))
+      (let ve (load span 1))
+      (if (or (lt vs 0) (gt vs ve) (gt ve (len body))) (then (ret -1)))
+      (let k (call jp::value_kind body vs ve))
+      (if (eq k 3) (then (ret (call jp::parse_i64_span body vs ve -1))))
+      (if (eq k 4)
+        (then
+          (let txt (call jp::unescape_string body vs ve))
+          (let end_p (call prs::parse_i64_end txt 0))
+          (if (and (gt end_p 0) (eq end_p (len txt)))
+            (then (ret (call prs::parse_i64_at txt 0 -1))))))
+      (ret -1)))
+
+  (fn extract_redirect
+    (params (ref body bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let n (len body))
+      (if (eq n 0) (then (ret "")))
+      (let span (alloc 2))
+      (if (eq (call jp::object_find_span body 0 n "moved" span) 1)
+        (then
+          (let s (load span 0))
+          (let e (load span 1))
+          (if (and (ge s 0) (le s e) (le e n))
+            (then
+              (let addr (call jp::get_string_at body s e "owner_addr" ""))
+              (if (gt (len addr) 0) (then (ret addr)))))))
+      (if (eq (call jp::object_find_span body 0 n "not_owner" span) 1)
+        (then
+          (let s (load span 0))
+          (let e (load span 1))
+          (if (and (ge s 0) (le s e) (le e n))
+            (then
+              (let addr (call jp::get_string_at body s e "owner_addr" ""))
+              (if (gt (len addr) 0) (then (ret addr)))))))
+      (if (eq (call jp::object_find_span body 0 n "metadata" span) 1)
+        (then
+          (let s (load span 0))
+          (let e (load span 1))
+          (if (and (ge s 0) (le s e) (le e n))
+            (then (ret (call jp::get_string_at body s e "owner_addr" ""))))))
+      (ret "")))
+
+  (fn extract_retry_after
+    (params (ref body bytes))
+    (eff alloc)
+    (ret i64)
+    (body
+      (let n (len body))
+      (if (eq n 0) (then (ret -1)))
+      (let direct (call extract_i64_field body 0 n "retry_after_ms"))
+      (if (ge direct 0) (then (ret direct)))
+      (let span (alloc 2))
+      (if (eq (call jp::object_find_span body 0 n "metadata" span) 1)
+        (then
+          (let s (load span 0))
+          (let e (load span 1))
+          (if (and (ge s 0) (le s e) (le e n))
+            (then (ret (call extract_i64_field body s e "retry_after_ms"))))))
+      (ret -1)))
+
+  (fn classify_kind
+    (params (val status i64) (ref reason bytes) (val has_moved bool) (val has_not_owner bool))
+    (eff)
+    (ret bytes)
+    (body
+      (if (or (eq status 410) (call cur::bytes_eq reason "POSITION_EXPIRED")) (then (ret "PositionExpired")))
+      (if (or (call cur::bytes_eq reason "MOVED") has_moved) (then (ret "Moved")))
+      (if (or (call cur::bytes_eq reason "NOT_OWNER") has_not_owner) (then (ret "NotOwner")))
+      (if (and (eq status 409) (call cur::bytes_eq reason "IDEMPOTENCY_CONFLICT")) (then (ret "IdempotencyConflict")))
+      (if (eq status 409) (then (ret "VersionConflict")))
+      (if (and (eq status 412) (call cur::bytes_eq reason "CONDITION_FAILED")) (then (ret "ConditionFailed")))
+      (if (eq status 412) (then (ret "PatchFailed")))
+      (if (and (eq status 404) (call cur::bytes_eq reason "KEYSPACE_DROPPED")) (then (ret "KeyspaceDropped")))
+      (if (and (eq status 404) (call cur::bytes_eq reason "KEYSPACE_NOT_FOUND")) (then (ret "KeyspaceNotFound")))
+      (if (eq status 404) (then (ret "NotFound")))
+      (if (and (eq status 400) (call cur::bytes_eq reason "LIMIT_EXCEEDED")) (then (ret "LimitExceeded")))
+      (if (eq status 400) (then (ret "InvalidArgument")))
+      (if (eq status 401) (then (ret "Unauthenticated")))
+      (if (eq status 403) (then (ret "PermissionDenied")))
+      (if (eq status 429) (then (ret "RateLimited")))
+      (if (eq status 503) (then (ret "Unavailable")))
+      (ret "Internal")))
+
+  (fn default_status_msg
+    (params (val status i64))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let b (call sb::str_buf_new 16))
+      (do (call sb::str_buf_push_bytes b "HTTP "))
+      (do (call sb::str_buf_push_i64 b status))
+      (ret (call sb::str_buf_finish b))))
+
+  (fn map_http_error
+    (params (val status i64) (ref body bytes) (val attempts i64))
+    (eff alloc)
+    (ens (eq (get result attempts) attempts))
+    (ret StrataError)
+    (body
+      (let valid (and (gt (len body) 0) (call jp::validate body)))
+      (let reason (select valid (call jp::get_string_or body "reason" "") ""))
+      (let msg0 (select valid (call jp::get_string_or body "message" "") ""))
+      (let msg (select (gt (len msg0) 0) msg0 (call default_status_msg status)))
+      (let has_moved (and valid (call jp::has_key body "moved")))
+      (let has_no (and valid (call jp::has_key body "not_owner")))
+      (let kind (call classify_kind status reason has_moved has_no))
+      (let retry_ms (select valid (call extract_retry_after body) -1))
+      (let redir (select valid (call extract_redirect body) ""))
+      (let final_reason (select (gt (len reason) 0) reason kind))
+      (ret (new StrataError kind final_reason msg false attempts retry_ms redir))))
+
+  (fn map_http_error_kind
+    (params (val status i64) (ref body bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let e (call map_http_error status body 1))
+      (ret (get e kind))))
+)

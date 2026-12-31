@@ -41,7 +41,7 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 
 ```mermaid
 flowchart LR
-    Apps["Applications<br/>(Rust, TypeScript, Go, Python, C#, JVM SDKs & CLI)"] -->|gRPC / Connect| Cluster
+    Apps["Applications<br/>(Rust, TypeScript, Go, Python, C#, JVM, Terrane SDKs & CLI)"] -->|gRPC / Connect| Cluster
     subgraph Cluster["StrataDB Cluster (Equal Nodes, No Controller)"]
         direction TB
         L1["L1 Memory<br/>group commit, pending view, memtable"] --> L2["L2 Durable Log<br/>RF-2 local NVMe / block volume<br/>(or object-store log in stateless profiles)"]
@@ -66,7 +66,7 @@ flowchart LR
 | `crates/strata-client` | First-class async Rust SDK (`StrataClient`), `ChangeFeedProcessor`, `FieldEncryptor`, and embedded in-process `object`-profile mode (`EmbeddedClient`) |
 | `crates/strata-conformance` | Cross-language SDK conformance harness, fault-injecting proxy (`FaultProxy`), stdio JSON-lines runner protocol, and YAML scenario suite (`conformance/scenarios/`) |
 | `crates/strata-cli` | Engineering & operator CLI (`strata-cli check-substrate`, `strata-cli local up/status/down`, and NDJSON `strata-cli inspect`) |
-| `sdks/` | Multi-language SDKs (`typescript` via zero-Node Deno, `python`, `go`, `dotnet`, and `jvm`) sharing byte-identical `strata-keys` encoding and conformance runners |
+| `sdks/` | Multi-language SDKs (`typescript` via zero-Node Deno, `python`, `go`, `dotnet`, `jvm`, and pure-Terrane Z3-verified `terrane` Plate) sharing byte-identical `strata-keys` encoding and live 7-language conformance runners |
 | `examples/` | End-to-end catalog & inventory-hold examples in Rust (`examples/rust-catalog`, MASH + HTMX + Pico CSS, zero-container embedded boot) and .NET Aspire (`examples/aspire-catalog`, emulator container + Testcontainers) |
 
 ## Quick start

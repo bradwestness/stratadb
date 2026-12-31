@@ -1,0 +1,205 @@
+; High-level StrataDB Data, Query, Feed, and Admin client (`stratadb/client`).
+(module stratadb/client
+  (use stratadb/transport as tr)
+
+  (fn call_ks
+    (params (mut c tr::StrataClient) (ref path bytes) (ref args_json bytes) (val is_write bool))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let body (call tr::strata_enrich_payload args_json (get c namespace) (get c keyspace) true is_write false false))
+      (ret (call tr::strata_post_rpc c path body is_write))))
+
+  (fn strata_health
+    (params (mut c tr::StrataClient))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/Health" "{}" false))))
+
+  (fn strata_get_routing
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/GetRouting" args_json false))))
+
+  (fn strata_describe_keyspace
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/DescribeKeyspace" args_json false))))
+
+  (fn strata_put
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let lim (call tr::strata_check_put_limits args_json))
+      (if (not (get lim ok)) (then (ret lim)))
+      (ret (call call_ks c "/strata.v1.StrataData/Put" args_json true))))
+
+  (fn strata_get
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Get" args_json false))))
+
+  (fn strata_get_many
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/GetMany" args_json false))))
+
+  (fn strata_patch
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let lim (call tr::strata_check_put_limits args_json))
+      (if (not (get lim ok)) (then (ret lim)))
+      (ret (call call_ks c "/strata.v1.StrataData/Patch" args_json true))))
+
+  (fn strata_delete
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Delete" args_json true))))
+
+  (fn strata_batch
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Batch" args_json true))))
+
+  (fn strata_scan
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Scan" args_json false))))
+
+  (fn strata_explain
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Explain" args_json false))))
+
+  (fn strata_snapshot
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Snapshot" args_json false))))
+
+  (fn strata_history
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/History" args_json false))))
+
+  (fn strata_aggregate
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataData/Aggregate" args_json false))))
+
+  (fn strata_watch
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/Watch" args_json false))))
+
+  (fn strata_ensure_consumer
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let body (call tr::strata_enrich_payload args_json (get c namespace) (get c keyspace) true false false true))
+      (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/EnsureConsumer" body false))))
+
+  (fn strata_subscribe
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/Subscribe" args_json false))))
+
+  (fn strata_checkpoint
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/Checkpoint" args_json false))))
+
+  (fn strata_get_checkpoints
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataFeed/GetCheckpoints" args_json false))))
+
+  (fn strata_create_keyspace
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/CreateKeyspace" args_json false))))
+
+  (fn strata_list_keyspaces
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let body (call tr::strata_enrich_payload args_json (get c namespace) (get c keyspace) false false true false))
+      (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/ListKeyspaces" body false))))
+
+  (fn strata_drop_keyspace
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/DropKeyspace" args_json false))))
+
+  (fn strata_undrop_keyspace
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/UndropKeyspace" args_json false))))
+
+  (fn strata_list_consumers
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/ListConsumers" args_json false))))
+
+  (fn strata_drop_consumer
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/DropConsumer" args_json false))))
+
+  (fn strata_get_index_advice
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call call_ks c "/strata.v1.StrataAdmin/GetIndexAdvice" args_json false))))
+)
