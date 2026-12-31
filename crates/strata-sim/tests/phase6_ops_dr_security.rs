@@ -355,7 +355,7 @@ async fn rf3_zero_seed_discovery_drain_upgrade_gate_scrub_and_unsafe_recover() {
             replicas: rf3.replicas.clone(),
             live_bytes: 1024,
             sst_count: 1,
-            last_split_at_ms: 0,
+            ..PartitionLoad::default()
         }],
         2,
     )

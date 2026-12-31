@@ -14,6 +14,12 @@ pub const DEFAULT_AUTO_SPLIT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Default auto-split SST file count threshold before splitting a hot partition.
 pub const DEFAULT_AUTO_SPLIT_MAX_SSTS: usize = 32;
 
+/// Default sustained write-QPS threshold before splitting a write-hot partition.
+pub const DEFAULT_AUTO_SPLIT_MAX_WRITE_QPS: u64 = 2_000;
+
+/// Default sustained duration (`30 s`) a partition must stay above `max_write_qps` before splitting.
+pub const DEFAULT_AUTO_SPLIT_HOT_DURATION_MS: u64 = 30_000;
+
 /// Default minimum cooldown between consecutive splits of the same lineage (`5 min`).
 pub const DEFAULT_AUTO_SPLIT_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
 
@@ -46,13 +52,15 @@ pub struct PlacementDecision {
 }
 
 /// Observed load metrics for one active partition fed into rebalancing and auto-split planners.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionLoad {
     pub partition_id: String,
     pub owner: String,
     pub replicas: BTreeSet<String>,
     pub live_bytes: u64,
     pub sst_count: usize,
+    pub write_qps: u64,
+    pub sustained_hot_ms: u64,
     pub last_split_at_ms: u64,
 }
 
@@ -78,6 +86,10 @@ pub struct RebalancePlan {
 pub struct AutoSplitPolicy {
     pub max_partition_bytes: u64,
     pub max_sst_count: usize,
+    /// Sustained write QPS threshold (`0` disables QPS-based auto-split).
+    pub max_write_qps: u64,
+    /// Minimum duration in milliseconds the partition must sustain `>= max_write_qps`.
+    pub min_hot_duration_ms: u64,
     pub cooldown_ms: u64,
 }
 
@@ -86,6 +98,8 @@ impl Default for AutoSplitPolicy {
         Self {
             max_partition_bytes: DEFAULT_AUTO_SPLIT_MAX_BYTES,
             max_sst_count: DEFAULT_AUTO_SPLIT_MAX_SSTS,
+            max_write_qps: DEFAULT_AUTO_SPLIT_MAX_WRITE_QPS,
+            min_hot_duration_ms: DEFAULT_AUTO_SPLIT_HOT_DURATION_MS,
             cooldown_ms: DEFAULT_AUTO_SPLIT_COOLDOWN_MS,
         }
     }
@@ -96,6 +110,7 @@ impl Default for AutoSplitPolicy {
 pub enum AutoSplitTrigger {
     SizeThreshold,
     SstFanout,
+    WriteQps,
 }
 
 /// Computes an initial zone-diverse placement supporting RF 1, RF 2, and RF 3 three-zone mode.
@@ -217,6 +232,19 @@ pub fn plan_rebalance(
     partitions: &[PartitionLoad],
     min_imbalance_delta: usize,
 ) -> Option<RebalancePlan> {
+    plan_rebalance_with_replica_constraint(peers, partitions, min_imbalance_delta, false)
+}
+
+/// Like [`plan_rebalance`], but when `require_existing_replica` is `true` (used for `Full`
+/// profile pools) only proposes moves whose target node is already an active replica in
+/// `part.replicas`, preventing starvation when the cluster-wide idlest node is not a replica.
+#[must_use]
+pub fn plan_rebalance_with_replica_constraint(
+    peers: &[DiscoveredPeer],
+    partitions: &[PartitionLoad],
+    min_imbalance_delta: usize,
+    require_existing_replica: bool,
+) -> Option<RebalancePlan> {
     let peer_map: BTreeMap<&str, &DiscoveredPeer> =
         peers.iter().map(|p| (p.node_id.as_str(), p)).collect();
 
@@ -242,6 +270,9 @@ pub fn plan_rebalance(
 
     // Priority 2: smooth load imbalance across healthy non-draining nodes.
     let delta = min_imbalance_delta.max(2);
+    if require_existing_replica {
+        return plan_replica_constrained_imbalance(&counts, partitions, delta);
+    }
     let (busiest, max_load) = counts
         .iter()
         .max_by(|(a_id, a_n), (b_id, b_n)| a_n.cmp(b_n).then_with(|| b_id.cmp(a_id)))?;
@@ -267,6 +298,49 @@ pub fn plan_rebalance(
         partition_id: candidate.partition_id.clone(),
         from_owner: (*busiest).to_owned(),
         to_owner: (*idlest).to_owned(),
+        reason: RebalanceReason::LoadImbalance,
+    })
+}
+
+fn plan_replica_constrained_imbalance(
+    counts: &BTreeMap<&str, usize>,
+    partitions: &[PartitionLoad],
+    delta: usize,
+) -> Option<RebalancePlan> {
+    let mut best: Option<(usize, &str, &str, &str)> = None;
+    for part in partitions {
+        let Some(&from_count) = counts.get(part.owner.as_str()) else {
+            continue;
+        };
+        for rep in &part.replicas {
+            if rep == &part.owner {
+                continue;
+            }
+            let Some(&to_count) = counts.get(rep.as_str()) else {
+                continue;
+            };
+            let gap = from_count.saturating_sub(to_count);
+            if gap < delta {
+                continue;
+            }
+            let candidate = (
+                gap,
+                part.partition_id.as_str(),
+                part.owner.as_str(),
+                rep.as_str(),
+            );
+            let is_better = best.is_none_or(|b| {
+                candidate.0 > b.0 || (candidate.0 == b.0 && (candidate.1, candidate.3) < (b.1, b.3))
+            });
+            if is_better {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.map(|(_, pid, from_owner, to_owner)| RebalancePlan {
+        partition_id: pid.to_owned(),
+        from_owner: from_owner.to_owned(),
+        to_owner: to_owner.to_owned(),
         reason: RebalanceReason::LoadImbalance,
     })
 }
@@ -329,6 +403,12 @@ pub const fn should_auto_split(
     }
     if load.sst_count >= policy.max_sst_count {
         return Some(AutoSplitTrigger::SstFanout);
+    }
+    if policy.max_write_qps > 0
+        && load.write_qps >= policy.max_write_qps
+        && load.sustained_hot_ms >= policy.min_hot_duration_ms
+    {
+        return Some(AutoSplitTrigger::WriteQps);
     }
     None
 }

@@ -73,6 +73,7 @@ async fn reconcile_one_partition_split(
             return Ok(false);
         };
         let plan = build_roll_forward_plan(
+            ctx,
             schema,
             head,
             &meta.split_key_hex,
@@ -80,7 +81,8 @@ async fn reconcile_one_partition_split(
             &meta.right_child_id,
             meta.seal_position,
             meta.routing_version,
-        )?;
+        )
+        .await?;
         let _ = roll_forward_split(ctx.env.as_ref(), &plan)
             .await
             .with_context(|| format!("roll forward split parent {}", head.partition_id))?;
@@ -106,6 +108,7 @@ async fn reconcile_one_partition_split(
         .target_routing_version
         .max(routing.version.saturating_add(1));
     let plan = build_roll_forward_plan(
+        ctx,
         schema,
         head,
         &intent.split_key_hex,
@@ -113,7 +116,8 @@ async fn reconcile_one_partition_split(
         &intent.right_child_id,
         seal_position,
         target_ver,
-    )?;
+    )
+    .await?;
     let _ = roll_forward_split(ctx.env.as_ref(), &plan)
         .await
         .with_context(|| format!("roll forward sealed split parent {}", head.partition_id))?;
@@ -184,7 +188,9 @@ async fn sync_primary_split_head(ctx: &ServerContext, is_primary: bool) {
     }
 }
 
-fn build_roll_forward_plan(
+#[allow(clippy::too_many_arguments)]
+async fn build_roll_forward_plan(
+    ctx: &ServerContext,
     schema: &KeyspaceSchema,
     head: &PartitionHead,
     split_key_hex: &str,
@@ -198,6 +204,10 @@ fn build_roll_forward_plan(
         min_key_hex: String::new(),
         max_key_hex: String::new(),
     });
+    let right_child_owner = match load_head(ctx.env.primary_store(), right_child_id).await {
+        Ok((right_head, _)) => right_head.owner,
+        Err(_) => head.owner.clone(),
+    };
     Ok(RollForwardPlan {
         generation: schema.generation,
         namespace: schema.namespace.clone(),
@@ -207,7 +217,7 @@ fn build_roll_forward_plan(
         parent_range,
         parent_replicas: head.replicas.clone(),
         parent_owner: head.owner.clone(),
-        right_child_owner: head.owner.clone(),
+        right_child_owner,
         tier_profile: head.tier_profile,
         split_key,
         left_child_id: left_child_id.to_owned(),

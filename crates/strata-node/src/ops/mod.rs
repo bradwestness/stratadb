@@ -35,9 +35,10 @@ pub use discovery::{DiscoveredPeer, PeerDiscovery};
 pub use pitr::restore_changes_to_oblog_point;
 pub use placement::{
     AutoSplitPolicy, AutoSplitTrigger, DEFAULT_AUTO_SPLIT_COOLDOWN_MS,
-    DEFAULT_AUTO_SPLIT_MAX_BYTES, DEFAULT_AUTO_SPLIT_MAX_SSTS, PartitionLoad, PlacementDecision,
-    PlacementPolicy, RebalancePlan, RebalanceReason, plan_initial_placement, plan_rebalance,
-    plan_regrow_candidate, should_auto_split,
+    DEFAULT_AUTO_SPLIT_HOT_DURATION_MS, DEFAULT_AUTO_SPLIT_MAX_BYTES, DEFAULT_AUTO_SPLIT_MAX_SSTS,
+    DEFAULT_AUTO_SPLIT_MAX_WRITE_QPS, PartitionLoad, PlacementDecision, PlacementPolicy,
+    RebalancePlan, RebalanceReason, plan_initial_placement, plan_rebalance,
+    plan_rebalance_with_replica_constraint, plan_regrow_candidate, should_auto_split,
 };
 pub use restore::{
     RestoreClusterReport, RestorePointReport, restore_changes_to_point,

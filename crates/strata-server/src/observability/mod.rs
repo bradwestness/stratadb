@@ -9,6 +9,7 @@ pub mod otlp;
 mod otlp_export;
 pub mod otlp_logs;
 pub mod otlp_payload;
+pub(crate) mod partition_load;
 pub mod prometheus;
 #[cfg(test)]
 mod tests;

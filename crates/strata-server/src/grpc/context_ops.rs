@@ -140,6 +140,35 @@ impl ServerContext {
         crate::runtime::oblog_runtime::fold_all_stateless_once(self, force).await
     }
 
+    /// Evaluates locally owned catalog partitions against `policy` and auto-splits hot
+    /// partitions, assigning right children to least-loaded live peers.
+    pub async fn run_auto_split_once(
+        &self,
+        policy: &strata_node::ops::AutoSplitPolicy,
+    ) -> Result<Vec<String>> {
+        crate::runtime::elasticity_runtime::run_auto_split_once(self, policy).await
+    }
+
+    /// Adopts any catalog partitions assigned to this node that are not yet mounted locally.
+    pub async fn adopt_assigned_partitions_once(&self) -> Result<usize> {
+        crate::runtime::elasticity_runtime::adopt_assigned_partitions_once(self).await
+    }
+
+    /// Runs one decentralized rebalance pass (`plan_rebalance`) handing off imbalanced partitions
+    /// currently owned by this node to the idlest live peer.
+    pub async fn run_rebalance_once(
+        &self,
+        min_imbalance_delta: usize,
+    ) -> Result<Option<strata_node::ops::RebalancePlan>> {
+        crate::runtime::elasticity_runtime::run_rebalance_once(self, min_imbalance_delta).await
+    }
+
+    /// Runs one stateless failover watchdog pass taking over orphaned dead-pod partitions where
+    /// this node is highest-priority according to `select_oblog_takeover_order`.
+    pub async fn run_stateless_failover_once(&self) -> Result<Vec<String>> {
+        crate::runtime::elasticity_runtime::run_stateless_failover_once(self).await
+    }
+
     /// Runs idle consumer cleanup across all active catalog keyspaces using the default
     /// `DEFAULT_CONSUMER_GROUP_TTL_MS`, unmounting internal lease/dead-letter keyspaces for
     /// dropped groups and returning the total number of dropped consumer groups.

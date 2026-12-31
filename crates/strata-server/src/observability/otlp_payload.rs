@@ -160,6 +160,7 @@ pub(crate) fn build_metrics_payload(
         now_ns,
     );
     super::consumer_metrics::append_consumer_otlp_metrics(&mut metrics, ctx, start_ns, now_ns);
+    super::partition_load::append_host_elasticity_otlp(&mut metrics, ctx, now_ns);
 
     json!({
         "resourceMetrics": [{

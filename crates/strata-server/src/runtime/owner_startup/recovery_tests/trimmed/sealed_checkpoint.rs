@@ -327,7 +327,7 @@ async fn delayed_planner_observation_requires_the_current_head_at_handoff() {
 #[tokio::test]
 async fn sealed_capture_rejects_a_stale_head_at_trim_after_delayed_readback() {
     for read_number in [1, 2] {
-        check_takeover_during_head_readback(read_number).await;
+        Box::pin(check_takeover_during_head_readback(read_number)).await;
     }
 }
 
