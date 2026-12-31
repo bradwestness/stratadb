@@ -11,6 +11,7 @@ mod inspector;
 mod metrics;
 mod rpc;
 mod rpc_admin;
+mod rpc_consume;
 mod rpc_feed;
 mod rpc_feed_collect;
 mod rpc_ops;

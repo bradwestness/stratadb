@@ -159,6 +159,7 @@ pub(super) fn request_namespace(ks: Option<&v1::KeyspaceRef>) -> &str {
 impl StrataFeed for StrataFeedService {
     type SubscribeStream = SubscribeStream;
     type WatchStream = super::watch_service::WatchStream;
+    type ConsumeStream = super::consume_service::ConsumeStream;
 
     async fn subscribe(
         &self,
@@ -172,6 +173,14 @@ impl StrataFeed for StrataFeedService {
         request: Request<v1::WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         self.watch_inner(request, false).await
+    }
+
+    async fn consume(
+        &self,
+        request: Request<tonic::Streaming<v1::ConsumeClientMsg>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        super::consume_service::handle_consume_stream(tracked, request).await
     }
 
     async fn checkpoint(
@@ -301,7 +310,7 @@ async fn resolve_request_start(
     }
 }
 
-pub(super) async fn ensure_hosted_keyspace_or_moved(
+pub(crate) async fn ensure_hosted_keyspace_or_moved(
     ctx: &ServerContext,
     req_ks: Option<&v1::KeyspaceRef>,
     ns: &str,

@@ -149,6 +149,14 @@ impl StrataData for MockClientServices {
 impl StrataFeed for MockClientServices {
     type SubscribeStream = Pin<Box<dyn Stream<Item = Result<v1::SubscribeItem, Status>> + Send>>;
     type WatchStream = Pin<Box<dyn Stream<Item = Result<v1::WatchItem, Status>> + Send>>;
+    type ConsumeStream = Pin<Box<dyn Stream<Item = Result<v1::ConsumeServerMsg, Status>> + Send>>;
+
+    async fn consume(
+        &self,
+        _: Request<tonic::Streaming<v1::ConsumeClientMsg>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        Ok(Response::new(Box::pin(tokio_stream::iter(Vec::new()))))
+    }
 
     async fn watch(
         &self,

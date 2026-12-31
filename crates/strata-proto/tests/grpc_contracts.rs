@@ -172,7 +172,7 @@ fn file_descriptor_set_contains_peer_and_client_services() {
         ),
         (
             "strata.v1.StrataFeed",
-            "Subscribe Checkpoint GetCheckpoints Watch",
+            "Subscribe Checkpoint GetCheckpoints Watch Consume",
         ),
         (
             "strata.v1.StrataAdmin",

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **Brokerless competing-consumer RPC, HTTP Gateway & KEDA metrics (`strata-proto`, `strata-server`):**
+  - Added bidirectional gRPC `StrataFeed::Consume` (`KEY_STICKY` default & `UNORDERED`, credit-based pull, `Ack`/`Nack`/`ExtendLease`/`Drain`, instant disconnect lease release, graceful scale-in attempt refund, per-session worker isolation, bounded batch/reason/registry limits, and durable DLQ flushing) plus HTTP-JSON `ConsumePull`/`ConsumeAck`/`ConsumeNack`/`ConsumeExtendLease`/`ConsumeRelease` endpoints.
+  - Exported live KEDA-ready Prometheus & OTLP metrics (`strata_consumer_lag_entries`, `strata_consumer_in_flight`, `strata_consumer_dlq_total`) with lock-free dynamic lag calculation for scale-from-zero (`0 -> N`), wired `DrainNode` & graceful shutdown checkpoint flushing, and added idle dispatcher eviction.
+
 - **Brokerless competing-consumer dispatcher engine (`strata-node`):**
   - Added deterministic `CompetingDispatcher` (`DispatchMode::KeySticky` and `DispatchMode::Unordered`), bounded out-of-order `AckTracker` bitmap with multi-op `Batch` support, CAS object-store state persistence (`gen-{g}/consumers/{ns}/{ks}/dispatch/{consumer}/{pid}.json`), visibility-timeout reclamation, graceful scale-in attempt refund, poison DLQ isolation (`PendingDeadLetter` -> `confirm_dead_lettered`), split-lineage draining, and KEDA-ready lag metrics (`DispatchMetricsSnapshot`), verified by deterministic `strata-sim` fault-injection tests.
 

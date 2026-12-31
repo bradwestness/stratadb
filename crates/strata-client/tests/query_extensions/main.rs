@@ -309,6 +309,14 @@ impl StrataData for RedirectQueryMock {
 impl StrataFeed for RedirectQueryMock {
     type SubscribeStream = BoxStream<v1::SubscribeItem>;
     type WatchStream = BoxStream<v1::WatchItem>;
+    type ConsumeStream = BoxStream<v1::ConsumeServerMsg>;
+
+    async fn consume(
+        &self,
+        _: Request<tonic::Streaming<v1::ConsumeClientMsg>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        Err(Status::unimplemented("consume"))
+    }
 
     async fn subscribe(
         &self,

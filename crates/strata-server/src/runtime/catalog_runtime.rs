@@ -61,7 +61,19 @@ pub(super) fn spawn_consumer_cleanup_task(
             if *shutdown_rx.borrow() {
                 break;
             }
-            let sweep_fut = ctx.run_consumer_cleanup_once();
+            let sweep_fut = async {
+                let evicted = ctx
+                    .dispatchers
+                    .evict_idle(
+                        &ctx,
+                        crate::grpc::consume_service::DEFAULT_DISPATCHER_IDLE_TIMEOUT,
+                    )
+                    .await;
+                if evicted > 0 {
+                    tracing::debug!(evicted, "evicted idle competing-consumer dispatchers");
+                }
+                ctx.run_consumer_cleanup_once().await
+            };
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => break,

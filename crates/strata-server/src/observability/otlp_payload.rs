@@ -159,6 +159,7 @@ pub(crate) fn build_metrics_payload(
         start_ns,
         now_ns,
     );
+    super::consumer_metrics::append_consumer_otlp_metrics(&mut metrics, ctx, start_ns, now_ns);
 
     json!({
         "resourceMetrics": [{

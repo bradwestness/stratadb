@@ -332,6 +332,34 @@ impl CompetingDispatcher {
         self.leases.extend_lease(worker_id, delivery_ids, now)
     }
 
+    /// Returns the active dispatcher configuration.
+    #[must_use]
+    pub const fn config(&self) -> &DispatcherConfig {
+        &self.config
+    }
+    /// Returns the remaining in-memory window slots available for log ingestion.
+    #[must_use]
+    pub fn remaining_window_capacity(&self) -> usize {
+        self.config.window_size.saturating_sub(self.leases.len())
+    }
+    /// Releases specific in-flight deliveries owned by `worker_id` (e.g. rollback on persist error).
+    pub fn release_deliveries(
+        &mut self,
+        worker_id: &str,
+        delivery_ids: &[u64],
+        count_as_failure: bool,
+    ) -> usize {
+        let released = self.leases.release_deliveries(
+            worker_id,
+            delivery_ids,
+            count_as_failure,
+            &mut self.delivery_counts,
+        );
+        if released > 0 && !count_as_failure {
+            self.dirty = true;
+        }
+        released
+    }
     /// Releases all in-flight leases held by `worker_id` immediately (disconnect or graceful drain).
     pub fn release_worker(&mut self, worker_id: &str, count_as_failure: bool) -> usize {
         let released =
@@ -374,34 +402,13 @@ impl CompetingDispatcher {
     /// Builds the serializable [`ConsumerWindowState`] snapshot for object-store persistence.
     #[must_use]
     pub fn snapshot_state(&self) -> ConsumerWindowState {
-        let floor = self.ack_tracker.acked_floor();
-        let delivery_counts = self
-            .delivery_counts
-            .iter()
-            .filter(|(id, _)| id.position > floor && !self.ack_tracker.is_acked(**id))
-            .map(|(id, &attempts)| DeliveryCountEntry {
-                position: id.position,
-                op_index: id.op_index,
-                attempts,
-            })
-            .collect();
-        ConsumerWindowState {
-            partition_id: self.scope.partition_id.clone(),
-            acked_floor: floor,
-            acked_bitmap: self.ack_tracker.acked_bitmap().to_vec(),
-            partial_acked_ops: self.ack_tracker.partial_acked_ops().clone(),
-            delivery_counts,
-            dlq_total: self.dlq_total,
-            sealed_at: self.lineage.as_ref().map(|l| l.seal_position.0),
-            split_key: self
-                .lineage
-                .as_ref()
-                .map_or_default(|l| l.split_key.to_vec()),
-            child_partition_ids: self
-                .lineage
-                .as_ref()
-                .map_or_default(|l| l.child_partition_ids.clone()),
-        }
+        ConsumerWindowState::from_parts(
+            &self.scope.partition_id,
+            &self.ack_tracker,
+            &self.delivery_counts,
+            self.dlq_total,
+            self.lineage.as_ref(),
+        )
     }
 
     /// Persists dirty window state via CAS to object storage, reconciling any concurrent CAS

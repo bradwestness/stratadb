@@ -391,6 +391,7 @@ impl RunningNode {
         // `FormattedJournal` lock release remain strictly bounded.
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
+        let _ = self.ctx.dispatchers.flush_all(&self.ctx).await;
         // Drained mutations can advance the commit index after the periodic sender stops.
         replica_reads::flush_final_commit(&self.ctx).await;
         bootstrap_result?;
