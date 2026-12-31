@@ -1,0 +1,79 @@
+  <section id="security-polyglot-interop" class="section section-alt">
+    <div class="container">
+      <div class="section-eyebrow">Episode 7 &middot; Security &amp; Polyglot SDKs</div>
+      <h2>Multi-Tenant Security &amp; 6-Language Interop</h2>
+      <p class="section-lead">
+        See how StrataDB enforces fail-closed namespace <code>OIDC/JWT RBAC</code> (<code>AC-01</code>&ndash;<code>AC-05</code>)
+        with single-flight token refresh, seals sensitive fields client-side with <code>AES-256-GCM</code>
+        <code>FieldEncryptor</code>, and passes live 6-language conformance across Rust, TypeScript, Python, Go,
+        C#/.NET, and Java/Kotlin.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/RMiGQgrfBp0?rel=0"
+            title="Multi-Tenant OIDC Security, Client-Side AES-256-GCM &amp; 6-Language Interop in StrataDB"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Multi-Tenant Security &amp; 6-Language Interop &middot; 2:57</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/RMiGQgrfBp0" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=0" rel="noopener"><code>0:00</code> <span>Intro: Multi-Tenant Security &amp; 6-Language Interop</span></a></li>
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=2" rel="noopener"><code>0:02</code> <span>Namespace OIDC/JWT RBAC &amp; Automatic Token Refresh</span></a></li>
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=46" rel="noopener"><code>0:46</code> <span>Client-Side AES-256-GCM Field Encryption (FieldEncryptor)</span></a></li>
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=85" rel="noopener"><code>1:25</code> <span>Live 6-Language Conformance &amp; Cross-SDK Interop</span></a></li>
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=117" rel="noopener"><code>1:57</code> <span>Zero-Bloat Native SDKs Across Six Ecosystems</span></a></li>
+            <li><a href="https://youtu.be/RMiGQgrfBp0?t=155" rel="noopener"><code>2:35</code> <span>Run Conformance Locally &amp; Series Finale Preview</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Run All 6 SDKs Locally</span>
+          </h3>
+          <p>
+            Verify OIDC auth, byte-identical tuple keys, cross-language CRUD, and Watch stream resume against a live node.
+          </p>
+          <ul class="card-list">
+            <li>Auth matrix: <code>cargo test -p strata-conformance --test auth_conformance_matrix</code> (<code>4.78s</code>)</li>
+            <li>Cross-SDK CRUD: <code>cargo test -p strata-conformance --test cross_language_matrix</code> (<code>3.86s</code>)</li>
+            <li>Query &amp; Watch resume: <code>cargo test -p strata-conformance --test query_admin_stream_matrix</code> (<code>6.46s</code>)</li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/RMiGQgrfBp0" rel="noopener">
+              <span>Watch Episode 7 on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="../#sdks">
+              <span>Explore All 6 SDKs</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
