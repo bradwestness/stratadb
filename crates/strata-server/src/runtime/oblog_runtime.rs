@@ -42,7 +42,12 @@ pub(super) async fn start_stateless(
     incarnation: NonZeroU64,
     config: OblogConfig,
 ) -> Result<JoinHandle<Result<()>>> {
-    let generation = NonZeroU64::MIN;
+    let existing_head = load_head(ctx.env.primary_store(), &ctx.partition_id).await;
+    let generation = match &existing_head {
+        Ok((head, _)) => NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation),
+        Err(CoordError::HeadNotFound(_)) => ctx.dr_config.generation,
+        Err(err) => return Err(anyhow::anyhow!("{err}")).context("load stateless partition head"),
+    };
     let (handle, uploader) = config
         .spawn_uploader(
             Arc::clone(&ctx.env),
@@ -55,10 +60,10 @@ pub(super) async fn start_stateless(
     let uploader_task =
         tokio::spawn(async move { uploader.run().await.map_err(anyhow::Error::from) });
 
-    let owner = match load_head(ctx.env.primary_store(), &ctx.partition_id).await {
+    let owner = match existing_head {
         Err(CoordError::HeadNotFound(_)) => {
             let nonce = ctx.env.with_rng(RngCore::next_u64);
-            let head = PartitionHead::initial_stateless(
+            let mut head = PartitionHead::initial_stateless(
                 ctx.partition_id.clone(),
                 ctx.node_id.clone(),
                 incarnation,
@@ -68,6 +73,7 @@ pub(super) async fn start_stateless(
                 nonce,
             )
             .context("construct initial stateless partition head")?;
+            head.generation = generation.get();
             let token = create_head(ctx.env.primary_store(), &head)
                 .await
                 .context("create initial stateless partition head")?;

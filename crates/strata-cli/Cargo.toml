@@ -33,9 +33,11 @@ stratadb-client.workspace = true
 strata-cloud.workspace = true
 strata-host = { workspace = true, default-features = false }
 strata-keys.workspace = true
+strata-proto.workspace = true
 strata-substrate.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tonic.workspace = true
 url.workspace = true
 uuid.workspace = true
 

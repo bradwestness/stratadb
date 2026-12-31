@@ -178,7 +178,7 @@ fn file_descriptor_set_contains_peer_and_client_services() {
             "strata.v1.StrataAdmin",
             "GetRouting CreateKeyspace DescribeKeyspace ListKeyspaces ApplySchema DropKeyspace \
              UndropKeyspace GetIndexAdvice SplitPartition EnsureConsumer ListConsumers \
-             DropConsumer DrainNode Scrub RestoreToPoint RestoreCluster UnsafeRecover Health",
+             DropConsumer DrainNode Scrub RestoreToPoint RestoreCluster UnsafeRecover Health GetDrStatus FreezeRegion PromoteRegion",
         ),
     ] {
         let expected: Vec<String> = methods.split_whitespace().map(str::to_owned).collect();

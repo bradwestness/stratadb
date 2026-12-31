@@ -24,12 +24,30 @@ use super::get_many::{GetManyStream, build_get_many_response};
 use super::scan::{build_scan_response, proto_pattern_to_domain};
 
 /// Rejects write RPCs (`Put`, `Patch`, `Delete`, `Batch`) and mutating admin RPCs when running
-/// as a read-only cross-region replica.
+/// as a read-only cross-region replica or when the active region has been frozen for DR switchover.
 pub(crate) fn ensure_not_read_replica(ctx: &ServerContext) -> Result<(), Status> {
     if ctx.is_read_replica() {
         return Err(read_only_replica_status(ctx));
     }
+    if ctx.metrics.dr.is_frozen() {
+        return Err(region_frozen_status(ctx));
+    }
     Ok(())
+}
+
+/// Builds a canonical `FAILED_PRECONDITION` (`REGION_FROZEN`) status when the active region has
+/// been fenced for planned DR switchover or demotion.
+#[must_use]
+pub(crate) fn region_frozen_status(ctx: &ServerContext) -> Status {
+    let mut metadata = HashMap::new();
+    let msg = match ctx.dr_config.active_region_endpoint.as_deref() {
+        Some(ep) => {
+            metadata.insert("active_region_endpoint".to_owned(), ep.to_owned());
+            format!("REGION_FROZEN: region is frozen for DR switchover; route writes to {ep}")
+        }
+        None => "REGION_FROZEN: region is frozen for DR switchover; writes are rejected".to_owned(),
+    };
+    status_with_metadata(Code::FailedPrecondition, msg, "REGION_FROZEN", metadata)
 }
 
 /// Builds a canonical `FAILED_PRECONDITION` (`READ_ONLY_REPLICA`) status carrying the

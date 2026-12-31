@@ -163,6 +163,24 @@ impl StrataAdmin for ProcessorMockNode {
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn get_dr_status(
+        &self,
+        _: Request<v1::GetDrStatusRequest>,
+    ) -> Result<Response<v1::GetDrStatusResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn freeze_region(
+        &self,
+        _: Request<v1::FreezeRegionRequest>,
+    ) -> Result<Response<v1::FreezeRegionResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn promote_region(
+        &self,
+        _: Request<v1::PromoteRegionRequest>,
+    ) -> Result<Response<v1::PromoteRegionResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 }
 
 #[tonic::async_trait]

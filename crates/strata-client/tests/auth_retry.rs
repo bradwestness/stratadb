@@ -43,149 +43,66 @@ impl MockAuthState {
     }
 }
 
-#[tonic::async_trait]
-impl StrataAdmin for MockAuthState {
-    async fn get_routing(
-        &self,
-        req: Request<v1::GetRoutingRequest>,
-    ) -> Result<Response<v1::GetRoutingResponse>, Status> {
-        self.check_auth(&req)?;
-        Ok(Response::new(v1::GetRoutingResponse {
-            routing_version: 7,
-            ..v1::GetRoutingResponse::default()
-        }))
-    }
-
-    async fn describe_keyspace(
-        &self,
-        req: Request<v1::DescribeKeyspaceRequest>,
-    ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
-        self.check_auth(&req)?;
-        Ok(Response::new(v1::DescribeKeyspaceResponse {
-            spec: Some(v1::KeyspaceSpec {
-                indexes: vec![v1::IndexSpec {
-                    name: "idx_status".to_owned(),
-                    state: v1::IndexState::Active as i32,
-                    ..v1::IndexSpec::default()
-                }],
-                ..v1::KeyspaceSpec::default()
-            }),
-            ..v1::DescribeKeyspaceResponse::default()
-        }))
-    }
-
-    async fn ensure_consumer(
-        &self,
-        req: Request<v1::EnsureConsumerRequest>,
-    ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
-        self.check_auth(&req)?;
-        Ok(Response::new(v1::EnsureConsumerResponse {
-            consumer_group: "cg-1".to_owned(),
-            lease_keyspace: "leases".to_owned(),
-            deadletter_keyspace: "dlq".to_owned(),
-            created: true,
-            recreated: false,
-        }))
-    }
-
-    async fn health(
-        &self,
-        req: Request<v1::HealthRequest>,
-    ) -> Result<Response<v1::HealthResponse>, Status> {
-        self.check_auth(&req)?;
-        Ok(Response::new(v1::HealthResponse {
-            node_id: "auth-mock".to_owned(),
-            zone: "z1".to_owned(),
-            ready: true,
-            version: "test".to_owned(),
-        }))
-    }
-
-    async fn create_keyspace(
-        &self,
-        _: Request<v1::CreateKeyspaceRequest>,
-    ) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn list_keyspaces(
-        &self,
-        _: Request<v1::ListKeyspacesRequest>,
-    ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn apply_schema(
-        &self,
-        _: Request<v1::ApplySchemaRequest>,
-    ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn drop_keyspace(
-        &self,
-        _: Request<v1::DropKeyspaceRequest>,
-    ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn undrop_keyspace(
-        &self,
-        _: Request<v1::UndropKeyspaceRequest>,
-    ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn get_index_advice(
-        &self,
-        _: Request<v1::GetIndexAdviceRequest>,
-    ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn split_partition(
-        &self,
-        _: Request<v1::SplitPartitionRequest>,
-    ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn list_consumers(
-        &self,
-        _: Request<v1::ListConsumersRequest>,
-    ) -> Result<Response<v1::ListConsumersResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn drop_consumer(
-        &self,
-        _: Request<v1::DropConsumerRequest>,
-    ) -> Result<Response<v1::DropConsumerResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn drain_node(
-        &self,
-        _: Request<v1::DrainNodeRequest>,
-    ) -> Result<Response<v1::DrainNodeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn scrub(
-        &self,
-        _: Request<v1::ScrubRequest>,
-    ) -> Result<Response<v1::ScrubResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn restore_to_point(
-        &self,
-        _: Request<v1::RestoreToPointRequest>,
-    ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn restore_cluster(
-        &self,
-        _: Request<v1::RestoreClusterRequest>,
-    ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-    async fn unsafe_recover(
-        &self,
-        _: Request<v1::UnsafeRecoverRequest>,
-    ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
+macro_rules! impl_mock_auth_admin {
+    ($($name:ident($req:ty) -> $resp:ty),* $(,)?) => {
+        #[tonic::async_trait]
+        impl StrataAdmin for MockAuthState {
+            async fn get_routing(&self, req: Request<v1::GetRoutingRequest>) -> Result<Response<v1::GetRoutingResponse>, Status> {
+                self.check_auth(&req)?;
+                Ok(Response::new(v1::GetRoutingResponse { routing_version: 7, ..v1::GetRoutingResponse::default() }))
+            }
+            async fn describe_keyspace(&self, req: Request<v1::DescribeKeyspaceRequest>) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
+                self.check_auth(&req)?;
+                Ok(Response::new(v1::DescribeKeyspaceResponse {
+                    spec: Some(v1::KeyspaceSpec {
+                        indexes: vec![v1::IndexSpec { name: "idx_status".to_owned(), state: v1::IndexState::Active as i32, ..v1::IndexSpec::default() }],
+                        ..v1::KeyspaceSpec::default()
+                    }),
+                    ..v1::DescribeKeyspaceResponse::default()
+                }))
+            }
+            async fn ensure_consumer(&self, req: Request<v1::EnsureConsumerRequest>) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
+                self.check_auth(&req)?;
+                Ok(Response::new(v1::EnsureConsumerResponse {
+                    consumer_group: "cg-1".to_owned(),
+                    lease_keyspace: "leases".to_owned(),
+                    deadletter_keyspace: "dlq".to_owned(),
+                    created: true,
+                    recreated: false,
+                }))
+            }
+            async fn health(&self, req: Request<v1::HealthRequest>) -> Result<Response<v1::HealthResponse>, Status> {
+                self.check_auth(&req)?;
+                Ok(Response::new(v1::HealthResponse { node_id: "auth-mock".to_owned(), zone: "z1".to_owned(), ready: true, version: "test".to_owned() }))
+            }
+            $(
+                async fn $name(&self, _: Request<$req>) -> Result<Response<$resp>, Status> {
+                    Err(Status::unimplemented("unused"))
+                }
+            )*
+        }
+    };
 }
+
+impl_mock_auth_admin!(
+    create_keyspace(v1::CreateKeyspaceRequest) -> v1::CreateKeyspaceResponse,
+    list_keyspaces(v1::ListKeyspacesRequest) -> v1::ListKeyspacesResponse,
+    apply_schema(v1::ApplySchemaRequest) -> v1::ApplySchemaResponse,
+    drop_keyspace(v1::DropKeyspaceRequest) -> v1::DropKeyspaceResponse,
+    undrop_keyspace(v1::UndropKeyspaceRequest) -> v1::UndropKeyspaceResponse,
+    get_index_advice(v1::GetIndexAdviceRequest) -> v1::GetIndexAdviceResponse,
+    split_partition(v1::SplitPartitionRequest) -> v1::SplitPartitionResponse,
+    list_consumers(v1::ListConsumersRequest) -> v1::ListConsumersResponse,
+    drop_consumer(v1::DropConsumerRequest) -> v1::DropConsumerResponse,
+    drain_node(v1::DrainNodeRequest) -> v1::DrainNodeResponse,
+    scrub(v1::ScrubRequest) -> v1::ScrubResponse,
+    restore_to_point(v1::RestoreToPointRequest) -> v1::RestoreToPointResponse,
+    restore_cluster(v1::RestoreClusterRequest) -> v1::RestoreClusterResponse,
+    unsafe_recover(v1::UnsafeRecoverRequest) -> v1::UnsafeRecoverResponse,
+    get_dr_status(v1::GetDrStatusRequest) -> v1::GetDrStatusResponse,
+    freeze_region(v1::FreezeRegionRequest) -> v1::FreezeRegionResponse,
+    promote_region(v1::PromoteRegionRequest) -> v1::PromoteRegionResponse,
+);
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 

@@ -3,24 +3,22 @@
 
 use std::sync::Weak;
 
-use strata_node::coord::{PartitionHead, load_head};
 use strata_node::security::AccessLevel;
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_server::StrataAdmin;
 use strata_proto::validate::validate_keyspace_ref;
-use strata_substrate::{Env, ObjectStore, VersionToken};
-use tokio::sync::watch;
+use strata_substrate::Env;
 use tonic::{Request, Response, Status};
 
-use super::auth::{GrpcPeerInfo, extract_grpc_peer_info};
+use super::auth::extract_grpc_peer_info;
 use super::data_service::replica_ops::ensure_not_read_replica;
-use super::{
-    ServerContext, map_coord_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown,
-};
+use super::{ServerContext, map_proto_error, upgrade_active_ctx};
 
 mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
+pub(crate) mod dr_ops;
+mod helpers;
 mod ops_admin;
 mod profile_switch;
 mod schema_ops;
@@ -31,6 +29,8 @@ use catalog_ops::{
     single_head_route,
 };
 use consumer_ops::{drop_consumer_op, ensure_consumer_op, list_consumers_op};
+use dr_ops::{freeze_region_op, get_dr_status_op, promote_region_op};
+use helpers::{auth_ks, auth_ns, load_head_or_shutdown};
 use ops_admin::{
     drain_node_op, restore_cluster_op, restore_to_point_op, scrub_op, unsafe_recover_op,
 };
@@ -48,65 +48,6 @@ impl StrataAdminService {
     pub const fn new(ctx: Weak<ServerContext>) -> Self {
         Self { ctx }
     }
-}
-
-async fn auth_ks(
-    ctx: &ServerContext,
-    meta: &tonic::metadata::MetadataMap,
-    peer: &GrpcPeerInfo,
-    ks: Option<&v1::KeyspaceRef>,
-    level: AccessLevel,
-) -> Result<(), Status> {
-    let ns = ks
-        .map(|k| k.namespace.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
-    ctx.authorize_grpc(meta, peer, ns, None, level).await?;
-    if level != AccessLevel::Read {
-        ensure_not_read_replica(ctx)?;
-    }
-    Ok(())
-}
-
-async fn auth_ns(
-    ctx: &ServerContext,
-    meta: &tonic::metadata::MetadataMap,
-    peer: &GrpcPeerInfo,
-    namespace: &str,
-    level: AccessLevel,
-) -> Result<(), Status> {
-    let ns = if namespace.is_empty() {
-        strata_proto::validate::DEFAULT_NAMESPACE
-    } else {
-        namespace
-    };
-    ctx.authorize_grpc(meta, peer, ns, None, level).await?;
-    if level != AccessLevel::Read {
-        ensure_not_read_replica(ctx)?;
-    }
-    Ok(())
-}
-
-async fn load_head_or_shutdown<S: ObjectStore>(
-    store: &S,
-    partition_id: &str,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(PartitionHead, VersionToken), Status> {
-    if *shutdown_rx.borrow() {
-        return Err(Status::unavailable("server shutting down"));
-    }
-    let head_fut = load_head(store, partition_id);
-    let result = tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => {
-            return Err(Status::unavailable("server shutting down"));
-        }
-        res = head_fut => res.map_err(|e| map_coord_error(&e))?,
-    };
-    if *shutdown_rx.borrow() {
-        return Err(Status::unavailable("server shutting down"));
-    }
-    Ok(result)
 }
 
 #[tonic::async_trait]
@@ -481,6 +422,50 @@ impl StrataAdmin for StrataAdminService {
             ready: tracked.ctx.is_ready() && !tracked.ctx.is_draining(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
+    }
+
+    async fn get_dr_status(
+        &self,
+        request: Request<v1::GetDrStatusRequest>,
+    ) -> Result<Response<v1::GetDrStatusResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, _) = request.into_parts();
+        auth_ns(&tracked.ctx, &meta, &peer, "", AccessLevel::Read).await?;
+        let resp = get_dr_status_op(&tracked.ctx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn freeze_region(
+        &self,
+        request: Request<v1::FreezeRegionRequest>,
+    ) -> Result<Response<v1::FreezeRegionResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = freeze_region_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn promote_region(
+        &self,
+        request: Request<v1::PromoteRegionRequest>,
+    ) -> Result<Response<v1::PromoteRegionResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = promote_region_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 }
 

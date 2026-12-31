@@ -58,6 +58,9 @@ pub enum AuditAction {
     UpgradeGateChanged,
     ProfileSwitch,
     ApplySchema,
+    FreezeRegion,
+    PromoteRegion,
+    Switchover,
 }
 
 /// Immutable JSON audit record stored at `gen-{g}/audit/{YYYYMMDD}/{record_id}.json`.
