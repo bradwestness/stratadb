@@ -6,6 +6,7 @@ members = [
     "crates/strata-proto",
     "crates/strata-host",
     "crates/strata-cloud",
+    "crates/strata-kms",
     "crates/strata-node",
     "crates/strata-sim",
     "crates/strata-server",
@@ -65,6 +66,7 @@ strata-keys = { package = "stratadb-keys", version = "0.4.0", path = "crates/str
 strata-proto = { package = "stratadb-proto", version = "0.4.0", path = "crates/strata-proto" }
 strata-host = { package = "stratadb-host", version = "0.4.0", path = "crates/strata-host" }
 strata-cloud = { package = "stratadb-cloud", version = "0.4.0", path = "crates/strata-cloud" }
+strata-kms = { package = "stratadb-kms", version = "0.4.0", path = "crates/strata-kms" }
 strata-node = { package = "stratadb-node", version = "0.4.0", path = "crates/strata-node" }
 strata-server = { package = "stratadb-server", version = "0.4.0", path = "crates/strata-server" }
 stratadb-client = { version = "0.4.0", path = "crates/strata-client" }

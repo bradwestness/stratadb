@@ -3,6 +3,7 @@
 //! (`docs/security.md`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,34 @@ pub trait KeyManagementService: Send + Sync {
 
     /// Unwraps `wrapped` back into its 256-bit plaintext DEK.
     fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<[u8; DEK_LEN], SecurityError>;
+}
+
+impl KeyManagementService for Arc<dyn KeyManagementService> {
+    fn wrap_dek(
+        &self,
+        key_id: &str,
+        plaintext_dek: &[u8; DEK_LEN],
+    ) -> Result<WrappedDek, SecurityError> {
+        self.as_ref().wrap_dek(key_id, plaintext_dek)
+    }
+
+    fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<[u8; DEK_LEN], SecurityError> {
+        self.as_ref().unwrap_dek(wrapped)
+    }
+}
+
+impl<K: KeyManagementService> KeyManagementService for Arc<K> {
+    fn wrap_dek(
+        &self,
+        key_id: &str,
+        plaintext_dek: &[u8; DEK_LEN],
+    ) -> Result<WrappedDek, SecurityError> {
+        self.as_ref().wrap_dek(key_id, plaintext_dek)
+    }
+
+    fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<[u8; DEK_LEN], SecurityError> {
+        self.as_ref().unwrap_dek(wrapped)
+    }
 }
 
 /// Deterministic local/testing KMS holding named 256-bit Key Encryption Keys (supports rotation).

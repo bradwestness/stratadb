@@ -222,7 +222,7 @@ async fn live_kms_envelope_encryption_encrypts_all_objects_on_disk() {
             enabled: true,
             key_id: Some("kek-prod-1".to_owned()),
             local_key_hex: Some("11".repeat(32)),
-            local_key_path: None,
+            ..KmsConfig::default()
         },
         ..SecurityConfig::default()
     }));

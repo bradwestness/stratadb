@@ -1,0 +1,41 @@
+[package]
+name = "stratadb-kms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Cloud KMS provider adapters (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing StrataDB KeyManagementService"
+keywords = ["database", "stratadb", "kms", "encryption", "vault"]
+categories = ["database", "cryptography"]
+
+[lib]
+name = "strata_kms"
+
+[features]
+default = ["all-providers"]
+aws = []
+gcp = []
+azure = []
+vault = []
+all-providers = ["aws", "gcp", "azure", "vault"]
+
+[dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strata-node.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+stratadb-client.workspace = true
+
+[lints]
+workspace = true

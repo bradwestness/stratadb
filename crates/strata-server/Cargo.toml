@@ -41,6 +41,7 @@ serde_json.workspace = true
 strata-cloud.workspace = true
 strata-host.workspace = true
 strata-keys.workspace = true
+strata-kms.workspace = true
 strata-node.workspace = true
 strata-proto.workspace = true
 strata-substrate.workspace = true

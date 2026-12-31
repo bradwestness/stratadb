@@ -8,7 +8,7 @@ use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use strata_cloud::CloudObjectStore;
 use strata_host::FilesystemObjectStore;
-use strata_node::security::{DEK_LEN, EnvelopeCipher, LocalStaticKms, NONCE_LEN};
+use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService, NONCE_LEN};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
     ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Object, ObjectMeta,
@@ -211,59 +211,84 @@ impl ObjectStore for PlainObjectStore {
 }
 
 /// Object-store decorator encrypting every written object with a fresh per-object 256-bit DEK
-/// wrapped by [`LocalStaticKms`] and authenticated with the object path as AAD.
+/// wrapped by any [`KeyManagementService`] (local static or cloud KMS) and authenticated with
+/// the object path as AAD.
 pub struct EncryptedObjectStore {
     inner: PlainObjectStore,
-    cipher: Arc<EnvelopeCipher<LocalStaticKms>>,
+    cipher: Arc<EnvelopeCipher<Arc<dyn KeyManagementService>>>,
     key_id: String,
-    rng: SystemRandom,
+    rng: Arc<SystemRandom>,
 }
 
 impl EncryptedObjectStore {
     /// Wraps `inner` with KMS envelope encryption using `key_id` and `kms`.
     #[must_use]
-    pub fn new(inner: PlainObjectStore, key_id: String, kms: LocalStaticKms) -> Self {
+    pub fn new<K: KeyManagementService + 'static>(
+        inner: PlainObjectStore,
+        key_id: String,
+        kms: K,
+    ) -> Self {
+        Self::from_arc(inner, key_id, Arc::new(kms))
+    }
+
+    /// Wraps `inner` with a dynamically dispatched [`KeyManagementService`] provider.
+    #[must_use]
+    pub fn from_arc(
+        inner: PlainObjectStore,
+        key_id: String,
+        kms: Arc<dyn KeyManagementService>,
+    ) -> Self {
         Self {
             inner,
             cipher: Arc::new(EnvelopeCipher::new(kms)),
             key_id,
-            rng: SystemRandom::new(),
+            rng: Arc::new(SystemRandom::new()),
         }
     }
 
-    fn encrypt_body(&self, path: &ObjectPath, plaintext: &[u8]) -> Result<Bytes, StoreError> {
-        let mut dek = [0_u8; DEK_LEN];
-        let mut nonce = [0_u8; NONCE_LEN];
-        self.rng
-            .fill(&mut dek)
-            .map_err(|_| StoreError::Unavailable("CSPRNG failed generating DEK".to_owned()))?;
-        self.rng
-            .fill(&mut nonce)
-            .map_err(|_| StoreError::Unavailable("CSPRNG failed generating nonce".to_owned()))?;
-        self.cipher
-            .encrypt(
-                &self.key_id,
-                &dek,
-                &nonce,
-                path.as_str().as_bytes(),
-                plaintext,
-            )
-            .map_err(|e| StoreError::Invalid(format!("KMS envelope encrypt failed: {e}")))
+    async fn encrypt_body(&self, path: &ObjectPath, plaintext: Bytes) -> Result<Bytes, StoreError> {
+        let cipher = Arc::clone(&self.cipher);
+        let rng = Arc::clone(&self.rng);
+        let key_id = self.key_id.clone();
+        let aad = path.as_str().as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut dek = [0_u8; DEK_LEN];
+            let mut nonce = [0_u8; NONCE_LEN];
+            rng.fill(&mut dek)
+                .map_err(|_| StoreError::Unavailable("CSPRNG failed generating DEK".to_owned()))?;
+            rng.fill(&mut nonce).map_err(|_| {
+                StoreError::Unavailable("CSPRNG failed generating nonce".to_owned())
+            })?;
+            cipher
+                .encrypt(&key_id, &dek, &nonce, &aad, &plaintext)
+                .map_err(|e| StoreError::Invalid(format!("KMS envelope encrypt failed: {e}")))
+        })
+        .await
+        .map_err(|e| StoreError::Unavailable(format!("KMS encrypt task failed: {e}")))?
     }
 
-    fn decrypt_object(
+    async fn decrypt_object(
         &self,
         path: &ObjectPath,
         mut obj: Object,
         requested_range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
-        let (_key_id, plain) = self
-            .cipher
-            .decrypt(path.as_str().as_bytes(), &obj.bytes)
-            .map_err(|e| StoreError::Corrupt {
-                path: path.clone(),
-                reason: format!("KMS envelope decrypt failed: {e}"),
-            })?;
+        let cipher = Arc::clone(&self.cipher);
+        let aad = path.as_str().as_bytes().to_vec();
+        let path_clone = path.clone();
+        let ciphertext = obj.bytes;
+        let plain = tokio::task::spawn_blocking(move || {
+            let (_key_id, plain) =
+                cipher
+                    .decrypt(&aad, &ciphertext)
+                    .map_err(|e| StoreError::Corrupt {
+                        path: path_clone,
+                        reason: format!("KMS envelope decrypt failed: {e}"),
+                    })?;
+            Ok::<Bytes, StoreError>(plain)
+        })
+        .await
+        .map_err(|e| StoreError::Unavailable(format!("KMS decrypt task failed: {e}")))??;
         obj.bytes = apply_byte_range(path, plain, requested_range)?;
         Ok(obj)
     }
@@ -298,7 +323,7 @@ impl ObjectStore for EncryptedObjectStore {
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
         let obj = self.inner.get(path, None).await?;
-        self.decrypt_object(path, obj, range)
+        self.decrypt_object(path, obj, range).await
     }
 
     async fn get_for_readback(
@@ -307,7 +332,7 @@ impl ObjectStore for EncryptedObjectStore {
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
         let obj = self.inner.get_for_readback(path, None).await?;
-        self.decrypt_object(path, obj, range)
+        self.decrypt_object(path, obj, range).await
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
@@ -320,7 +345,7 @@ impl ObjectStore for EncryptedObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        let encrypted = self.encrypt_body(path, &body)?;
+        let encrypted = self.encrypt_body(path, body).await?;
         self.inner.put(path, encrypted, mode).await
     }
 
@@ -331,7 +356,10 @@ impl ObjectStore for EncryptedObjectStore {
         mode: PutMode,
         admission: A,
     ) -> Result<Stored, A::Error> {
-        let encrypted = self.encrypt_body(path, &body).map_err(A::Error::from)?;
+        let encrypted = self
+            .encrypt_body(path, body)
+            .await
+            .map_err(A::Error::from)?;
         self.inner
             .put_admitted(path, encrypted, mode, admission)
             .await
@@ -343,7 +371,7 @@ impl ObjectStore for EncryptedObjectStore {
         body: Bytes,
         mode: PutMode,
     ) -> Result<Stored, StoreError> {
-        let encrypted = self.encrypt_body(path, &body)?;
+        let encrypted = self.encrypt_body(path, body).await?;
         self.inner.put_background(path, encrypted, mode).await
     }
 
@@ -354,7 +382,10 @@ impl ObjectStore for EncryptedObjectStore {
         mode: PutMode,
         admission: A,
     ) -> Result<Stored, A::Error> {
-        let encrypted = self.encrypt_body(path, &body).map_err(A::Error::from)?;
+        let encrypted = self
+            .encrypt_body(path, body)
+            .await
+            .map_err(A::Error::from)?;
         self.inner
             .put_admitted_background(path, encrypted, mode, admission)
             .await
@@ -430,65 +461,4 @@ impl ObjectStore for EncryptedObjectStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_store() -> EncryptedObjectStore {
-        let mut kms = LocalStaticKms::new();
-        kms.insert_key("kek-1", [0x5A_u8; DEK_LEN]);
-        EncryptedObjectStore::new(
-            PlainObjectStore::Memory(MemoryObjectStore::default()),
-            "kek-1".to_owned(),
-            kms,
-        )
-    }
-
-    #[tokio::test]
-    async fn rejects_unencrypted_plaintext_and_magic_bit_flip_as_corrupt() {
-        let enc = make_store();
-        let p_plain = ObjectPath::parse("gen-1/partitions/p0/head.json").unwrap();
-        enc.inner
-            .put(
-                &p_plain,
-                Bytes::from_static(b"{\"forged\":true}"),
-                PutMode::Create,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            enc.get(&p_plain, None).await,
-            Err(StoreError::Corrupt { .. })
-        ));
-        assert!(matches!(
-            enc.get_for_readback(&p_plain, Some(ByteRange { start: 0, end: 4 }))
-                .await,
-            Err(StoreError::Corrupt { .. })
-        ));
-
-        let p_enc = ObjectPath::parse("gen-1/partitions/p0/data.bin").unwrap();
-        let stored = enc
-            .put(
-                &p_enc,
-                Bytes::from_static(b"hello encrypted"),
-                PutMode::Create,
-            )
-            .await
-            .unwrap();
-        let slice = enc
-            .get(&p_enc, Some(ByteRange { start: 6, end: 15 }))
-            .await
-            .unwrap();
-        assert_eq!(slice.bytes.as_ref(), b"encrypted");
-
-        let mut raw = enc.inner.get(&p_enc, None).await.unwrap().bytes.to_vec();
-        raw[0] ^= 0x01;
-        enc.inner
-            .put(&p_enc, Bytes::from(raw), PutMode::Update(stored.token))
-            .await
-            .unwrap();
-        assert!(matches!(
-            enc.get(&p_enc, None).await,
-            Err(StoreError::Corrupt { .. })
-        ));
-    }
-}
+mod tests;

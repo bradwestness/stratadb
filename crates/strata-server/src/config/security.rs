@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use strata_node::security::{
-    AuthMode, DEFAULT_CLOCK_SKEW_SECS, DEFAULT_CLUSTER_ADMIN_ROLE, DEK_LEN, LocalStaticKms,
-    NamespaceAccess,
+    AuthMode, DEFAULT_CLOCK_SKEW_SECS, DEFAULT_CLUSTER_ADMIN_ROLE, NamespaceAccess,
 };
+
+pub use super::kms::{DEFAULT_KMS_CACHE_TTL_SECS, KmsConfig, KmsProviderKind};
 
 /// Default periodic JWKS refresh interval (24 hours).
 pub const DEFAULT_JWKS_REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -131,91 +132,6 @@ impl AuthConfig {
             }
         }
     }
-}
-
-/// Optional KMS envelope encryption configuration (`[network.security.kms]`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct KmsConfig {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub enabled: bool,
-    /// Active Key Encryption Key identifier stamped into object envelopes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    /// Optional 64-character hex-encoded 256-bit local KEK (for self-hosted / dev KMS).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_key_hex: Option<String>,
-    /// Optional path to a file containing either 32 raw bytes or a 64-char hex 256-bit KEK.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_key_path: Option<PathBuf>,
-}
-
-impl KmsConfig {
-    /// Validates KMS configuration and ensures key material is specified when enabled.
-    pub fn validate(&self) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-        if self.key_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            bail!("security.kms.key_id must be non-empty when security.kms.enabled = true");
-        }
-        if self.local_key_hex.is_none() && self.local_key_path.is_none() {
-            bail!(
-                "security.kms requires local_key_hex or local_key_path when security.kms.enabled = true"
-            );
-        }
-        if let Some(hex) = &self.local_key_hex {
-            let _ = decode_kek_hex(hex)?;
-        }
-        Ok(())
-    }
-
-    /// Loads the configured [`LocalStaticKms`] and active `key_id` when KMS is enabled.
-    pub fn load_local_kms(&self) -> Result<Option<(String, LocalStaticKms)>> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        self.validate()?;
-        let key_id = self.key_id.clone().unwrap_or_default();
-        let kek = if let Some(path) = &self.local_key_path {
-            let raw = std::fs::read(path)
-                .with_context(|| format!("read KMS key file {}", path.display()))?;
-            if raw.len() == DEK_LEN {
-                let mut buf = [0_u8; DEK_LEN];
-                buf.copy_from_slice(&raw);
-                buf
-            } else {
-                let text = String::from_utf8(raw)
-                    .context("KMS key file must be 32 raw bytes or 64-char UTF-8 hex")?;
-                decode_kek_hex(&text)?
-            }
-        } else if let Some(hex) = &self.local_key_hex {
-            decode_kek_hex(hex)?
-        } else {
-            bail!("missing KMS key material");
-        };
-        let mut kms = LocalStaticKms::new();
-        kms.insert_key(key_id.clone(), kek);
-        Ok(Some((key_id, kms)))
-    }
-}
-
-fn decode_kek_hex(raw: &str) -> Result<[u8; DEK_LEN]> {
-    let trimmed = raw.trim();
-    if trimmed.len() != DEK_LEN * 2 {
-        bail!(
-            "security.kms key must be exactly {} hex characters (got {})",
-            DEK_LEN * 2,
-            trimmed.len()
-        );
-    }
-    let mut out = [0_u8; DEK_LEN];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let pair = &trimmed[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16)
-            .with_context(|| format!("invalid hex byte in KMS key at offset {}", i * 2))?;
-    }
-    Ok(out)
 }
 
 /// Combined TLS, peer mTLS, OIDC/RBAC, and KMS security configuration section.

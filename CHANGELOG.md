@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Cloud KMS Provider Adapters (`stratadb-kms`, `stratadb-node`, `stratadb-server`, `docs`)**:
+  - Added pure-Rust `stratadb-kms` (`strata_kms`) crate implementing `strata_node::security::KeyManagementService` for **AWS KMS** (`TrentService.Encrypt`/`Decrypt` with pure-Rust AWS SigV4 signing), **Google Cloud KMS** REST v1 (`:encrypt`/`:decrypt`), **Azure Key Vault** REST API (`wrapkey`/`unwrapkey`, `RSA-OAEP-256` & `A256KW`, base64url), and **`HashiCorp` Vault Transit** (`/v1/{mount}/encrypt|decrypt`, `X-Vault-Token` + `X-Vault-Namespace`), plus a TTL/capacity-bounded `CachingKms` decorator, redacted `KmsSecret`, HTTPS-by-default endpoint enforcement, and a dedicated non-blocking HTTP worker.
+  - Added blanket `KeyManagementService` impls for `Arc<K>` and `Arc<dyn KeyManagementService>` in `strata-node::security`, upgraded `EncryptedObjectStore` to support any `KeyManagementService` with `spawn_blocking` offload, and wired `[network.security.kms]` (`provider = "local" | "aws" | "gcp" | "azure" | "vault"`) into `strata-server`.
+  - Added offline loopback HTTP mock integration tests for all four cloud providers (`crates/strata-kms/tests/providers_mock.rs`) and live `RunningNode` Vault Transit encryption & restart recovery verification (`crates/strata-server/tests/live_cloud_kms.rs`).
 - **`STLE_FLAG_ZSTD` Frame Compression & HTTP-JSON DR Admin Parity (`stratadb-node`, `stratadb-server`)**:
   - Implemented bounded `zstd` payload compression and decompression for `STLE_FLAG_ZSTD` frames in `strata-node::repl::stle` (for both v1 and v3/`STLE_FLAG_STAGED_A5` frames) with single-frame trailing-byte rejection, `WindowLogMax(22)` cap, and `MAX_LOG_RECORD_BYTES` zip-bomb defense.
   - Wired `StrataAdmin/GetDrStatus`, `StrataAdmin/FreezeRegion`, and `StrataAdmin/PromoteRegion` into the Connect/HTTP-JSON gateway (`http_gateway/rpc_ops.rs`) for full HTTP-JSON parity with gRPC.
