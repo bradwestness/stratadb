@@ -14,6 +14,7 @@ use crate::grpc::ServerContext;
 use super::catalog_runtime::{spawn_consumer_cleanup_task, spawn_keyspace_purger_task};
 use super::discovery_runtime::spawn_discovery_task;
 use super::dr_runtime::spawn_dr_mirror_task;
+use super::dynamic_full_runtime::spawn_dynamic_full_task;
 use super::elasticity_runtime::spawn_elasticity_task;
 use super::expiry_runtime::spawn_stateless_expiry_task;
 use super::index_runtime::spawn_index_and_advice_task;
@@ -57,6 +58,9 @@ pub(super) fn spawn_background_tasks(
         spawn_repl_membership_task(Arc::clone(ctx), group_depth, ctx.subscribe_shutdown())
     {
         bg_tasks.push(repl);
+    }
+    if let Some(dyn_full) = spawn_dynamic_full_task(Arc::clone(ctx), ctx.subscribe_shutdown()) {
+        bg_tasks.push(dyn_full);
     }
     bg_tasks
 }

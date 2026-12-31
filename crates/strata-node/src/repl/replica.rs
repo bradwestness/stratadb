@@ -16,7 +16,7 @@ use crate::coord::error::validate_segment_id;
 use super::error::ReplError;
 use super::replica_log::{
     JournalResync, ReplicaInner, ensure_promised_epoch, handle_heartbeat_inner,
-    read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
+    read_all_slice_inner, read_committed_slice_inner, resync_from_log_inner, sync_meta_inner,
 };
 use super::replica_replay::{RecoveredReplicaLog, confirmed_anchor};
 use super::rpc::{
@@ -339,7 +339,7 @@ impl ReplicaState {
         handle_heartbeat_inner(log, &mut guard, epoch, commit_point).await
     }
 
-    /// Atomically reads a bounded slice of committed entries for `FetchLog`.
+    /// Atomically reads a bounded slice of committed entries for `FetchLog(FETCH_MODE_COMMITTED)`.
     pub async fn read_committed_slice<L: LogDevice>(
         &self,
         log: &L,
@@ -352,6 +352,30 @@ impl ReplicaState {
         self.check_partition_id(partition_id)?;
         let mut guard = self.inner.lock().await;
         read_committed_slice_inner(
+            log,
+            &mut guard,
+            min_epoch,
+            from_position,
+            max_entries,
+            max_wire_bytes,
+        )
+        .await
+    }
+
+    /// Atomically reads a bounded slice of all local durable entries (including uncommitted tail)
+    /// for RF=3 recovery (`FetchLog(FETCH_MODE_ALL)`).
+    pub async fn read_all_slice<L: LogDevice>(
+        &self,
+        log: &L,
+        partition_id: &str,
+        min_epoch: Epoch,
+        from_position: LogPosition,
+        max_entries: usize,
+        max_wire_bytes: usize,
+    ) -> Result<CommittedLogSlice, ReplError> {
+        self.check_partition_id(partition_id)?;
+        let mut guard = self.inner.lock().await;
+        read_all_slice_inner(
             log,
             &mut guard,
             min_epoch,

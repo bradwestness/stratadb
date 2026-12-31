@@ -1,7 +1,9 @@
 //! Live `strata.peer.v1.PeerReplication` gRPC service backed by [`ReplicaState`]
 //! and the node's local [`strata_substrate::LogDevice`].
 
+mod fetch;
 mod follow;
+mod head_changed;
 
 use std::pin::Pin;
 use std::sync::Weak;
@@ -11,12 +13,12 @@ use strata_host::peer_bridge::{
     append_request_from_proto, append_response_to_proto, probe_request_from_proto,
     probe_response_to_proto, read_index_request_from_proto, read_index_response_to_proto,
 };
-use strata_node::repl::{HeartbeatOutcome, MAX_RPC_ENTRIES_WIRE_BYTES, ReplicaState};
+use strata_node::repl::{HeartbeatOutcome, ReplicaState};
 use strata_proto::peer::v1;
 use strata_proto::peer::v1::peer_replication_server::PeerReplication;
 use strata_proto::peer_codec::{
-    log_entry_to_proto, log_point_from_proto, validate_fetch_log_chunk, validate_fetch_log_request,
-    validate_head_changed_request, validate_heartbeat_request, validate_heartbeat_response,
+    log_point_from_proto, validate_fetch_log_request, validate_head_changed_request,
+    validate_heartbeat_request, validate_heartbeat_response, validate_identifier,
 };
 use strata_substrate::{Clock, Env, Epoch, LogPosition};
 use tokio::sync::{mpsc, watch};
@@ -25,6 +27,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::env::ConfiguredLogDevice;
+use crate::grpc::partitions::PeerReplicaHandle;
+
+use self::fetch::{build_fetch_chunk, read_fetch_slice, stream_remaining_fetch_chunks};
 
 use super::{
     ServerContext, TrackedRpcContext, map_proto_error, map_repl_error, upgrade_active_ctx,
@@ -46,15 +51,21 @@ impl PeerReplicationService {
     }
 }
 
-fn replica_and_log(ctx: &ServerContext) -> Result<(&ReplicaState, &ConfiguredLogDevice), Status> {
-    let replica = ctx.replica.as_deref().ok_or_else(|| {
-        Status::failed_precondition("node has no local partition replica configured")
-    })?;
-    let log = ctx
-        .env
-        .log_device()
-        .ok_or_else(|| Status::failed_precondition("node has no local log device configured"))?;
-    Ok((replica, log))
+async fn resolve_replica_handle(
+    ctx: &ServerContext,
+    partition_id: &str,
+    not_found_on_missing: bool,
+) -> Result<PeerReplicaHandle, Status> {
+    ctx.partitions
+        .resolve_peer_replica(ctx, partition_id)
+        .await
+        .map_err(|status| {
+            if !not_found_on_missing && status.code() == tonic::Code::NotFound {
+                Status::invalid_argument(status.message())
+            } else {
+                status
+            }
+        })
 }
 
 #[tonic::async_trait]
@@ -71,9 +82,11 @@ impl PeerReplication for PeerReplicationService {
     ) -> Result<Response<v1::AppendResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         tracked.ctx.authorize_peer_grpc(&request).await?;
-        let (replica, log) = replica_and_log(&tracked.ctx)?;
         let proto_req = request.into_inner();
-        let resp = handle_single_append(replica, log, proto_req).await?;
+        validate_identifier("partition_id", &proto_req.partition_id)
+            .map_err(|e| map_proto_error(&e))?;
+        let handle = resolve_replica_handle(&tracked.ctx, &proto_req.partition_id, false).await?;
+        let resp = handle_single_append(handle.replica(), handle.log(), proto_req).await?;
         Ok(Response::new(resp))
     }
 
@@ -81,10 +94,14 @@ impl PeerReplication for PeerReplicationService {
         &self,
         request: Request<Streaming<v1::AppendRequest>>,
     ) -> Result<Response<Self::AppendStreamStream>, Status> {
-        // Validate peer auth, replica/log availability, and shutdown state up front before spawning.
+        // Validate peer auth, log availability, and shutdown state up front before spawning.
         let tracked = upgrade_active_ctx(&self.ctx)?;
         tracked.ctx.authorize_peer_grpc(&request).await?;
-        let _ = replica_and_log(&tracked.ctx)?;
+        if tracked.ctx.env.log_device().is_none() {
+            return Err(Status::failed_precondition(
+                "node has no local log device configured",
+            ));
+        }
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
@@ -105,11 +122,12 @@ impl PeerReplication for PeerReplicationService {
     ) -> Result<Response<v1::ProbeResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         tracked.ctx.authorize_peer_grpc(&request).await?;
-        let (replica, log) = replica_and_log(&tracked.ctx)?;
         let domain_req =
             probe_request_from_proto(request.into_inner()).map_err(|e| map_proto_error(&e))?;
-        let domain_resp = replica
-            .handle_probe(log, &domain_req)
+        let handle = resolve_replica_handle(&tracked.ctx, &domain_req.partition_id, false).await?;
+        let domain_resp = handle
+            .replica()
+            .handle_probe(handle.log(), &domain_req)
             .await
             .map_err(|e| map_repl_error(&e))?;
         let proto_resp = probe_response_to_proto(&domain_resp)
@@ -123,11 +141,12 @@ impl PeerReplication for PeerReplicationService {
     ) -> Result<Response<v1::ReadIndexResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         tracked.ctx.authorize_peer_grpc(&request).await?;
-        let (replica, log) = replica_and_log(&tracked.ctx)?;
         let domain_req =
             read_index_request_from_proto(request.into_inner()).map_err(|e| map_proto_error(&e))?;
-        let domain_resp = replica
-            .handle_read_index(log, &domain_req)
+        let handle = resolve_replica_handle(&tracked.ctx, &domain_req.partition_id, false).await?;
+        let domain_resp = handle
+            .replica()
+            .handle_read_index(handle.log(), &domain_req)
             .await
             .map_err(|e| map_repl_error(&e))?;
         let proto_resp = read_index_response_to_proto(&domain_resp)
@@ -147,40 +166,27 @@ impl PeerReplication for PeerReplicationService {
         }
         let req = request.into_inner();
         validate_fetch_log_request(&req).map_err(|e| map_proto_error(&e))?;
-        if req.mode == v1::FetchMode::All as i32 {
-            return Err(Status::unimplemented(
-                "FETCH_MODE_ALL is reserved for recovery; use FETCH_MODE_COMMITTED",
-            ));
-        }
+        let fetch_all = req.mode == v1::FetchMode::All as i32;
         let max_total = usize::try_from(req.max_entries).unwrap_or(usize::MAX);
-        let first_chunk = {
-            let (replica, log) = replica_and_log(&tracked.ctx)?;
-            if req.partition_id != replica.partition_id() {
-                return Err(Status::not_found(format!(
-                    "partition {:?} is not hosted on this replica (hosted: {:?})",
-                    req.partition_id,
-                    replica.partition_id()
-                )));
-            }
-            let first_slice = replica
-                .read_committed_slice(
-                    log,
-                    &req.partition_id,
-                    Epoch(req.min_epoch),
-                    LogPosition(req.from_position),
-                    max_total,
-                    MAX_RPC_ENTRIES_WIRE_BYTES,
-                )
-                .await
-                .map_err(|e| map_repl_error(&e))?;
-            build_fetch_chunk(&first_slice)?
-        };
+        let handle = resolve_replica_handle(&tracked.ctx, &req.partition_id, true).await?;
+        let first_slice = read_fetch_slice(
+            &handle,
+            &req.partition_id,
+            Epoch(req.min_epoch),
+            LogPosition(req.from_position),
+            max_total,
+            fetch_all,
+        )
+        .await?;
+        let first_chunk = build_fetch_chunk(&first_slice)?;
         let (tx, rx) = mpsc::channel(FETCH_STREAM_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
             stream_remaining_fetch_chunks(
                 tracked,
+                handle,
                 req,
+                fetch_all,
                 first_chunk,
                 max_total,
                 tx,
@@ -198,13 +204,19 @@ impl PeerReplication for PeerReplicationService {
     ) -> Result<Response<v1::HeartbeatResponse>, Status> {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         tracked.ctx.authorize_peer_grpc(&request).await?;
-        let (replica, log) = replica_and_log(&tracked.ctx)?;
         let req = request.into_inner();
         validate_heartbeat_request(&req).map_err(|e| map_proto_error(&e))?;
+        let handle = resolve_replica_handle(&tracked.ctx, &req.partition_id, false).await?;
         let commit_point = log_point_from_proto(req.commit_point, "commit_point")
             .map_err(|e| map_proto_error(&e))?;
-        let outcome = replica
-            .handle_heartbeat(log, &req.partition_id, Epoch(req.epoch), commit_point)
+        let outcome = handle
+            .replica()
+            .handle_heartbeat(
+                handle.log(),
+                &req.partition_id,
+                Epoch(req.epoch),
+                commit_point,
+            )
             .await
             .map_err(|e| map_repl_error(&e))?;
         if matches!(outcome, HeartbeatOutcome::Ack { .. }) && req.wall_clock_us > 0 {
@@ -244,6 +256,7 @@ impl PeerReplication for PeerReplicationService {
         tracked.ctx.authorize_peer_grpc(&request).await?;
         let req = request.into_inner();
         validate_head_changed_request(&req).map_err(|e| map_proto_error(&e))?;
+        head_changed::react_to_head_changed(&tracked.ctx, &req).await;
         Ok(Response::new(v1::HeadChangedResponse {}))
     }
 
@@ -263,14 +276,6 @@ async fn run_append_stream(
     tx: mpsc::Sender<Result<v1::AppendResponse, Status>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let (Some(replica), Some(log)) = (tracked.ctx.replica.as_deref(), tracked.ctx.env.log_device())
-    else {
-        let _ = tx.try_send(Err(Status::failed_precondition(
-            "node has no local replica or log device",
-        )));
-        return;
-    };
-
     loop {
         if *shutdown_rx.borrow() {
             let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
@@ -292,7 +297,19 @@ async fn run_append_stream(
             break;
         };
         let outcome = match item {
-            Ok(proto_req) => handle_single_append(replica, log, proto_req).await,
+            Ok(proto_req) => {
+                if let Err(err) = validate_identifier("partition_id", &proto_req.partition_id) {
+                    Err(map_proto_error(&err))
+                } else {
+                    match resolve_replica_handle(&tracked.ctx, &proto_req.partition_id, false).await
+                    {
+                        Ok(handle) => {
+                            handle_single_append(handle.replica(), handle.log(), proto_req).await
+                        }
+                        Err(status) => Err(status),
+                    }
+                }
+            }
             Err(status) => Err(status),
         };
         let is_err = outcome.is_err();
@@ -343,93 +360,4 @@ async fn handle_single_append(
         .map_err(|e| map_repl_error(&e))?;
     append_response_to_proto(&domain_resp)
         .map_err(|e| Status::internal(format!("encode append response: {e}")))
-}
-
-fn build_fetch_chunk(
-    slice: &strata_node::repl::CommittedLogSlice,
-) -> Result<v1::FetchLogChunk, Status> {
-    let entries = slice
-        .entries
-        .iter()
-        .map(log_entry_to_proto)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Status::internal(format!("encode fetch_log entry: {e}")))?;
-    let chunk = v1::FetchLogChunk {
-        epoch: slice.promised_epoch.0,
-        commit_index: slice.commit_index.0,
-        entries,
-        reached_tip: slice.reached_tip,
-    };
-    validate_fetch_log_chunk(&chunk)
-        .map_err(|e| Status::internal(format!("invalid fetch_log chunk: {e}")))?;
-    Ok(chunk)
-}
-
-async fn stream_remaining_fetch_chunks(
-    tracked: TrackedRpcContext,
-    req: v1::FetchLogRequest,
-    first_chunk: v1::FetchLogChunk,
-    max_total: usize,
-    tx: mpsc::Sender<Result<v1::FetchLogChunk, Status>>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) {
-    let mut sent_count = first_chunk.entries.len();
-    let mut next_pos = first_chunk
-        .entries
-        .last()
-        .map_or(req.from_position, |e| e.position.saturating_add(1));
-    let mut done = first_chunk.reached_tip || sent_count >= max_total;
-    if !send_or_shutdown(&tx, shutdown_rx, Ok(first_chunk)).await || done {
-        return;
-    }
-
-    let (Some(replica), Some(log)) = (tracked.ctx.replica.as_deref(), tracked.ctx.env.log_device())
-    else {
-        return;
-    };
-    while !done {
-        if tx.is_closed() {
-            return;
-        }
-        if *shutdown_rx.borrow() {
-            let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
-            return;
-        }
-        let remaining = max_total.saturating_sub(sent_count);
-        if remaining == 0 {
-            break;
-        }
-        let slice = match replica
-            .read_committed_slice(
-                log,
-                &req.partition_id,
-                Epoch(req.min_epoch),
-                LogPosition(next_pos),
-                remaining,
-                MAX_RPC_ENTRIES_WIRE_BYTES,
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = send_or_shutdown(&tx, shutdown_rx, Err(map_repl_error(&e))).await;
-                return;
-            }
-        };
-        let chunk = match build_fetch_chunk(&slice) {
-            Ok(c) => c,
-            Err(status) => {
-                let _ = send_or_shutdown(&tx, shutdown_rx, Err(status)).await;
-                return;
-            }
-        };
-        sent_count = sent_count.saturating_add(chunk.entries.len());
-        if let Some(last) = chunk.entries.last() {
-            next_pos = last.position.saturating_add(1);
-        }
-        done = chunk.reached_tip || sent_count >= max_total || chunk.entries.is_empty();
-        if !send_or_shutdown(&tx, shutdown_rx, Ok(chunk)).await {
-            return;
-        }
-    }
 }

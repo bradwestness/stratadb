@@ -137,6 +137,13 @@ impl Default for ArchiveDurability {
     }
 }
 
+/// Borrowed local partition handles for [`ArchiveDurability::wait_for_partition`].
+pub(crate) struct PartitionArchiveTarget<'a> {
+    pub(crate) partition_id: &'a str,
+    pub(crate) replica: &'a strata_node::repl::ReplicaState,
+    pub(crate) log: &'a crate::env::ConfiguredLogDevice,
+}
+
 impl ArchiveDurability {
     /// The legacy uploader has installed its resume plan and durably passed this cut.
     pub(crate) fn permits_reclamation(&self, cut: LogPosition) -> bool {
@@ -242,6 +249,83 @@ impl ArchiveDurability {
             result.map_err(|_| degraded_archive_unavailable())
         } else {
             result
+        }
+    }
+
+    pub(crate) async fn wait_for_partition(
+        &self,
+        ctx: &ServerContext,
+        target: PartitionArchiveTarget<'_>,
+        version: DocumentVersion,
+        started: Instant,
+        degraded: bool,
+    ) -> Result<(), Status> {
+        let result = confirm_within(
+            ctx,
+            started,
+            degraded,
+            self.wait_for_partition_coverage(
+                ctx,
+                target.partition_id,
+                target.replica,
+                target.log,
+                version,
+            ),
+        )
+        .await;
+        if degraded {
+            result.map_err(|_| degraded_archive_unavailable())
+        } else {
+            result
+        }
+    }
+
+    async fn wait_for_partition_coverage(
+        &self,
+        ctx: &ServerContext,
+        partition_id: &str,
+        replica: &strata_node::repl::ReplicaState,
+        log: &crate::env::ConfiguredLogDevice,
+        version: DocumentVersion,
+    ) -> Result<(), Status> {
+        let mut coverage = self.coverage.subscribe();
+        loop {
+            let (slot, should_wait) = {
+                let state = coverage.borrow_and_update();
+                (
+                    state.slot(version.position),
+                    state.should_wait(version.position),
+                )
+            };
+            if let Some(slot) = slot {
+                let _permit = self
+                    .rechecks
+                    .acquire()
+                    .await
+                    .map_err(|_| Status::unavailable("archive verification stopped"))?;
+                return if slot
+                    .verify_for_partition(ctx, partition_id, replica, log, version)
+                    .await
+                    .unwrap_or(false)
+                {
+                    Ok(())
+                } else {
+                    Err(Status::unavailable(
+                        "mutation committed but current archive coverage could not be verified",
+                    ))
+                };
+            }
+            if !should_wait {
+                let reason = if self.coverage.borrow().stopped {
+                    "partition archive uploader stopped after mutation committed"
+                } else {
+                    "mutation committed but its archive receipt is no longer retained"
+                };
+                return Err(Status::unavailable(reason));
+            }
+            coverage.changed().await.map_err(|_| {
+                Status::unavailable("partition archive uploader stopped after mutation committed")
+            })?;
         }
     }
 

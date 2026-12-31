@@ -23,10 +23,10 @@ use crate::env::{ConfiguredObjectStore, ServerEnv};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 mod bootstrap;
-mod catalogs;
+pub(crate) mod catalogs;
 pub(crate) mod durability;
 mod resume;
-mod slot;
+pub(crate) mod slot;
 #[cfg(test)]
 mod tests;
 

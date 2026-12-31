@@ -8,31 +8,35 @@
 mod lifecycle;
 mod mounted;
 mod opener;
+mod replicas;
 mod split_recovery;
+mod transitions;
 
-pub use mounted::{MountedBackend, MountedPartition};
+pub use mounted::MountedPartition;
+pub use replicas::PassiveFullReplica;
+pub(crate) use replicas::PeerReplicaHandle;
+pub(crate) use transitions::resolve_catalog_keyspace_for_partition;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
-use strata_node::catalog::KeyspaceSchema;
-use strata_node::coord::{PartitionHead, PartitionState, load_head};
+use anyhow::{Result, ensure};
+use strata_node::coord::PartitionHead;
 use strata_node::doc::DocStoreConfig;
-use strata_node::split::SplitOutcome;
-use strata_substrate::{Env, VersionToken};
+use strata_substrate::VersionToken;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::env::ServerEnv;
 use crate::grpc::ServerContext;
 use crate::runtime::oblog_runtime::sync_oblog_owned_liveness;
 
-use self::opener::{open_and_activate_partition, resolve_split_doc_config};
+use self::opener::open_and_activate_partition;
 
 #[derive(Default)]
 struct RegistryInner {
     by_id: BTreeMap<String, Arc<MountedPartition>>,
     by_keyspace: BTreeMap<(String, String), Vec<String>>,
+    passive_replicas: BTreeMap<String, Arc<PassiveFullReplica>>,
     /// Per-keyspace soft-drop cache (`(ns, ks) -> Some(purge_after_ms)` when dropped).
     dropped_keyspaces: BTreeMap<(String, String), Option<u64>>,
 }
@@ -166,6 +170,7 @@ impl PartitionRegistry {
         let parts: Vec<Arc<MountedPartition>> = {
             let mut guard = self.inner.write().await;
             guard.by_keyspace.clear();
+            guard.passive_replicas.clear();
             std::mem::take(&mut guard.by_id).into_values().collect()
         };
         for part in parts {
@@ -179,23 +184,36 @@ impl PartitionRegistry {
         namespace: &str,
         keyspace: &str,
     ) {
-        let removed_parts: Vec<Arc<MountedPartition>> = {
+        let (removed_parts, removed_passive_ids): (Vec<Arc<MountedPartition>>, Vec<String>) = {
             let mut guard = self.inner.write().await;
             let key = (namespace.to_owned(), keyspace.to_owned());
             guard.by_keyspace.remove(&key);
             guard.dropped_keyspaces.remove(&key);
+            let passive_ids: Vec<String> = guard
+                .passive_replicas
+                .iter()
+                .filter(|(_, p)| {
+                    p.namespace.as_deref() == Some(namespace)
+                        && p.keyspace.as_deref() == Some(keyspace)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &passive_ids {
+                guard.passive_replicas.remove(id);
+            }
             let matching_ids: Vec<String> = guard
                 .by_id
                 .iter()
                 .filter(|(_, p)| p.namespace == namespace && p.keyspace == keyspace)
                 .map(|(id, _)| id.clone())
                 .collect();
-            matching_ids
+            let parts = matching_ids
                 .into_iter()
                 .filter_map(|id| guard.by_id.remove(&id))
-                .collect()
+                .collect();
+            (parts, passive_ids)
         };
-        let mut full_ids = Vec::new();
+        let mut full_ids = removed_passive_ids;
         for part in &removed_parts {
             part.step_down_and_stop().await;
             if !part.is_stateless() {
@@ -280,14 +298,24 @@ impl PartitionRegistry {
         {
             return Ok(Some(existing));
         }
-        let Some(mounted) =
-            open_and_activate_partition(ctx, namespace, keyspace, head, token, doc_cfg).await?
+        let existing_passive = self.find_passive_by_id(&pid).await;
+        let Some(mounted) = open_and_activate_partition(
+            ctx,
+            namespace,
+            keyspace,
+            head,
+            token,
+            doc_cfg,
+            existing_passive,
+        )
+        .await?
         else {
             return Ok(None);
         };
         let pid_for_warm = pid.clone();
         let replaced = {
             let mut guard = self.inner.write().await;
+            guard.passive_replicas.remove(&pid);
             let old = if let Some(existing) = guard.by_id.get(&pid) {
                 validate_existing_owner(existing, namespace, keyspace)?;
                 guard.by_id.insert(pid.clone(), Arc::clone(&mounted))
@@ -313,104 +341,6 @@ impl PartitionRegistry {
             sync_oblog_owned_liveness(ctx).await;
         }
         Ok(Some(mounted))
-    }
-
-    /// Immediately mounts and activates both child partitions produced by `SplitPartition`
-    /// (`left_child_id` and `right_child_id`) when owned by `ctx.node_id`, swapping the parent
-    /// out and inserting both children atomically under a single registry write lock.
-    pub async fn mount_split_children(
-        &self,
-        ctx: &ServerContext,
-        namespace: &str,
-        keyspace: &str,
-        schema: Option<&KeyspaceSchema>,
-        outcome: &SplitOutcome,
-    ) -> Result<()> {
-        let doc_cfg = resolve_split_doc_config(ctx, namespace, keyspace, schema).await?;
-        let _mount_guard = self.mount_lock.lock().await;
-        let mut prepared = Vec::with_capacity(2);
-        for child_id in [&outcome.left_child_id, &outcome.right_child_id] {
-            if let Some(part) = self
-                .prepare_split_child(ctx, namespace, keyspace, child_id, &doc_cfg)
-                .await?
-            {
-                prepared.push(part);
-            }
-        }
-        self.commit_split_children(namespace, keyspace, &outcome.parent_partition_id, &prepared)
-            .await?;
-        for part in &prepared {
-            ctx.warm_followers.stop_partition(&part.partition_id).await;
-        }
-        crate::runtime::warm_follower_runtime::sync_warm_following_liveness_now(ctx).await;
-        sync_oblog_owned_liveness(ctx).await;
-        Ok(())
-    }
-
-    async fn prepare_split_child(
-        &self,
-        ctx: &ServerContext,
-        namespace: &str,
-        keyspace: &str,
-        child_id: &str,
-        doc_cfg: &DocStoreConfig,
-    ) -> Result<Option<Arc<MountedPartition>>> {
-        let (head, token) = load_head(ctx.env.primary_store(), child_id)
-            .await
-            .with_context(|| format!("load split child head {child_id}"))?;
-        if head.state != PartitionState::Active || head.owner != ctx.node_id {
-            return Ok(None);
-        }
-        if let Some(existing) = self.find_by_id(child_id).await
-            && !existing.is_stepped_down().await
-        {
-            validate_existing_owner(&existing, namespace, keyspace)?;
-            return Ok(Some(existing));
-        }
-        open_and_activate_partition(ctx, namespace, keyspace, head, token, doc_cfg.clone()).await
-    }
-
-    async fn commit_split_children(
-        &self,
-        namespace: &str,
-        keyspace: &str,
-        parent_partition_id: &str,
-        prepared: &[Arc<MountedPartition>],
-    ) -> Result<()> {
-        let mut replaced_old = Vec::new();
-        {
-            let mut guard = self.inner.write().await;
-            for part in prepared {
-                if let Some(existing) = guard.by_id.get(&part.partition_id) {
-                    validate_existing_owner(existing, namespace, keyspace)?;
-                    if !Arc::ptr_eq(existing, part)
-                        && let Some(old) = guard
-                            .by_id
-                            .insert(part.partition_id.clone(), Arc::clone(part))
-                    {
-                        replaced_old.push(old);
-                    }
-                } else {
-                    guard
-                        .by_id
-                        .insert(part.partition_id.clone(), Arc::clone(part));
-                }
-            }
-            let entry = guard
-                .by_keyspace
-                .entry((namespace.to_owned(), keyspace.to_owned()))
-                .or_default();
-            entry.retain(|id| id != parent_partition_id);
-            for part in prepared {
-                if !entry.contains(&part.partition_id) {
-                    entry.push(part.partition_id.clone());
-                }
-            }
-        }
-        for old in replaced_old {
-            old.step_down_and_stop().await;
-        }
-        Ok(())
     }
 
     async fn reuse_existing_mount(
@@ -448,6 +378,11 @@ impl PartitionRegistry {
         }
         for part in guard.by_id.values() {
             out.insert((part.namespace.clone(), part.keyspace.clone()));
+        }
+        for passive in guard.passive_replicas.values() {
+            if let (Some(ns), Some(ks)) = (&passive.namespace, &passive.keyspace) {
+                out.insert((ns.clone(), ks.clone()));
+            }
         }
         for key in guard.dropped_keyspaces.keys() {
             out.insert(key.clone());

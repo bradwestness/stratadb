@@ -32,13 +32,15 @@ pub(super) async fn maybe_redirect_warm_write(
     ns: &str,
     ks: &str,
 ) -> Result<(), Status> {
-    if ctx.warm_followers.has_keyspace(ns, ks).await {
+    if ctx.warm_followers.has_keyspace(ns, ks).await
+        || ctx.partitions.has_passive_keyspace(ns, ks).await
+    {
         return Err(moved_for_keyspace(
             ctx,
             ns,
             ks,
             format!(
-                "keyspace {ns}/{ks} is warm-followed read-only on this node; route writes to owner"
+                "keyspace {ns}/{ks} is read-only replica/follower on this node; route writes to owner"
             ),
         )
         .await);
@@ -82,18 +84,11 @@ pub(super) async fn warm_get_many_item(
     wf: &MountedWarmFollower,
     idx: usize,
     key: Bytes,
-    filter_cel: Option<&str>,
+    cel: Option<&CelProgram>,
 ) -> Result<(Option<v1::GetManyItem>, u64), Status> {
     if is_local_index_key(&key) {
         return Err(Status::invalid_argument(LOCAL_INDEX_KEY_ERR));
     }
-    let cel = match filter_cel {
-        Some(src) if !src.trim().is_empty() => Some(
-            CelProgram::compile(src)
-                .map_err(|e| Status::invalid_argument(format!("invalid filter_cel: {e}")))?,
-        ),
-        _ => None,
-    };
     let now_us = ctx.env.clock().wall().0;
     let (doc, epoch, read_pos) = fetch_warm_doc_unlocked(ctx, wf, &key).await?;
 
@@ -111,7 +106,7 @@ pub(super) async fn warm_get_many_item(
                 updated_at_micros: warm.updated_at_micros,
                 expiry: warm.expiry,
             };
-            if let Some(ref prog) = cel {
+            if let Some(prog) = cel {
                 let decoded_key = decode_tuple(&stored.key).unwrap_or_default();
                 match prog.eval_bool(&stored.json, &decoded_key) {
                     CelMatch::Matched => Some(stored),

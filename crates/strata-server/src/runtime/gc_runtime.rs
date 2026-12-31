@@ -45,16 +45,23 @@ async fn sweep_once(
     ctx: &ServerContext,
     collector: &mut Option<(NonZeroU64, GarbageCollector)>,
 ) -> Result<()> {
-    let Some(owner) = ctx.owner_store().await else {
-        return Ok(());
-    };
-    let (generation, base_version) = {
+    let (generation, base_version) = if let Some(owner) = ctx.owner_store().await {
         let documents = owner.lock().await;
         let head = documents.owner().head();
         let Some(generation) = NonZeroU64::new(head.generation) else {
             return Ok(());
         };
         (generation, documents.base_manifest_version())
+    } else if ctx
+        .partitions
+        .list_all_active()
+        .await
+        .iter()
+        .any(|p| p.as_full().is_some())
+    {
+        (ctx.generation(), 0)
+    } else {
+        return Ok(());
     };
     let gc = match collector {
         Some((gen_id, gc)) if *gen_id == generation => gc,
@@ -117,6 +124,18 @@ pub(crate) async fn collect_local_pins(
             &part.partition_id,
             base_version,
             env.log_device(),
+        )?;
+    }
+    for passive in ctx.partitions.list_all_passive().await {
+        if passive.partition_id == ctx.partition_id {
+            continue;
+        }
+        pin_partition_roots(
+            &mut pins,
+            generation,
+            &passive.partition_id,
+            0,
+            passive.env.log_device(),
         )?;
     }
     pins.manifests.extend(

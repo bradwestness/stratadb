@@ -236,7 +236,8 @@ impl ServerContext {
     }
     /// Records the latest observed archive upload lag for write backpressure evaluation.
     pub fn record_upload_lag(&self, lag: Duration) {
-        self.backpressure.record_upload_lag(lag);
+        self.backpressure
+            .record_partition_upload_lag(&self.partition_id, lag);
     }
     /// Records the latest observed retained local journal disk usage for write backpressure.
     pub fn record_retained_journal_bytes(&self, bytes: u64) {

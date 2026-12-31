@@ -246,3 +246,79 @@ fn read_range(
     }
     Ok(entries)
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use strata_substrate::memory::MemoryLogDevice;
+    use strata_substrate::{Epoch, LogEntry, LogPoint, LogPosition};
+
+    use crate::repl::{AppendRequest, LogRecord, ProbeRequest, ReplicaState};
+
+    #[tokio::test]
+    async fn read_all_slice_returns_uncommitted_entries_beyond_commit_index() {
+        let log = MemoryLogDevice::new();
+        let replica = ReplicaState::open("p0", &log).await.unwrap();
+        let _ = replica
+            .handle_probe(
+                &log,
+                &ProbeRequest {
+                    partition_id: "p0".into(),
+                    epoch: Epoch(1),
+                    entries_after: LogPosition(0),
+                    max_entries: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let entries = vec![
+            LogEntry {
+                position: LogPosition(1),
+                epoch: Epoch(1),
+                payload: LogRecord::Barrier { epoch: Epoch(1) }.encode().unwrap(),
+            },
+            LogEntry {
+                position: LogPosition(2),
+                epoch: Epoch(1),
+                payload: LogRecord::Data {
+                    payload: Bytes::from_static(b"e2"),
+                }
+                .encode()
+                .unwrap(),
+            },
+        ];
+        // Append 2 entries with leader_commit at position 1 so position 2 is uncommitted.
+        let _ = replica
+            .handle_append(
+                &log,
+                &AppendRequest {
+                    partition_id: "p0".into(),
+                    epoch: Epoch(1),
+                    prev: LogPoint {
+                        position: LogPosition(0),
+                        epoch: Epoch(0),
+                    },
+                    entries,
+                    leader_commit: LogPosition(1),
+                    catchup_target: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let committed = replica
+            .read_committed_slice(&log, "p0", Epoch(1), LogPosition(1), 10, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(committed.entries.len(), 1);
+        assert_eq!(committed.entries[0].position, LogPosition(1));
+
+        let all = replica
+            .read_all_slice(&log, "p0", Epoch(1), LogPosition(1), 10, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(all.entries.len(), 2);
+        assert_eq!(all.entries[1].position, LogPosition(2));
+        assert!(all.reached_tip);
+    }
+}

@@ -229,11 +229,8 @@ pub(super) async fn create_keyspace_op(
         .into_iter()
         .map(index_def_from_proto)
         .collect::<Result<Vec<_>, Status>>()?;
-    let initial_partition_id = if namespace == ctx.namespace && keyspace == ctx.keyspace {
-        ctx.partition_id.clone()
-    } else {
-        String::new()
-    };
+    let (initial_partition_id, owner_node_id, replica_node_ids) =
+        resolve_create_placement(ctx, namespace, keyspace, tier_profile).await?;
     let params = CreateKeyspaceParams {
         generation: ctx.generation(),
         namespace: namespace.to_owned(),
@@ -247,8 +244,8 @@ pub(super) async fn create_keyspace_op(
         default_ttl_s,
         indexes,
         initial_partition_id,
-        owner_node_id: ctx.node_id.clone(),
-        replica_node_ids: vec![ctx.node_id.clone()],
+        owner_node_id,
+        replica_node_ids,
         if_not_exists: req.if_not_exists,
     };
     let created = run_or_shutdown(
@@ -268,11 +265,30 @@ pub(super) async fn create_keyspace_op(
             "mount created keyspace {namespace}/{keyspace}: {err}"
         )));
     }
+    super::placement::notify_routing_head_changed(ctx, &created.routing).await;
     Ok(v1::CreateKeyspaceResponse {
         spec: Some(schema_to_proto(&created.schema)),
         routing_version: created.routing.version.get(),
         created: created.created,
     })
+}
+
+async fn resolve_create_placement(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    tier_profile: TierProfile,
+) -> Result<(String, String, Vec<String>), Status> {
+    if namespace == ctx.namespace && keyspace == ctx.keyspace {
+        return Ok((
+            ctx.partition_id.clone(),
+            ctx.node_id.clone(),
+            vec![ctx.node_id.clone()],
+        ));
+    }
+    let (owner, replicas) =
+        super::placement::plan_dynamic_keyspace_placement(ctx, tier_profile, false).await?;
+    Ok((String::new(), owner, replicas))
 }
 
 async fn sync_local_schema_limits(

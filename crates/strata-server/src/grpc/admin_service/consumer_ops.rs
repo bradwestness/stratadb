@@ -29,14 +29,24 @@ pub(super) async fn ensure_consumer_op(
     } else {
         req.principal
     };
+    let consumer_profile = strata_node::catalog::load_keyspace_schema(
+        ctx.env.primary_store(),
+        generation,
+        namespace,
+        keyspace,
+    )
+    .await
+    .map_or(strata_node::TierProfile::Full, |(s, _)| s.tier_profile);
+    let (owner_node_id, replica_node_ids) =
+        super::placement::plan_dynamic_keyspace_placement(ctx, consumer_profile, true).await?;
     let params = EnsureConsumerParams {
         generation,
         namespace: namespace.to_owned(),
         keyspace: keyspace.to_owned(),
         consumer: req.consumer_group,
         principal,
-        owner_node_id: ctx.node_id.clone(),
-        replica_node_ids: vec![ctx.node_id.clone()],
+        owner_node_id,
+        replica_node_ids,
     };
     let outcome = tokio::select! {
         biased;
@@ -59,6 +69,7 @@ pub(super) async fn ensure_consumer_op(
                 .partitions
                 .mount_keyspace_partitions(ctx, &schema, &routing)
                 .await;
+            super::placement::notify_routing_head_changed(ctx, &routing).await;
         }
     }
     Ok(v1::EnsureConsumerResponse {

@@ -367,4 +367,29 @@ impl ServerContext {
     pub async fn ready_warm_follower_count(&self) -> usize {
         self.warm_followers.ready_partition_ids().await.len()
     }
+
+    /// Runs one SST fold/compaction pass across all dynamically mounted `Full` partitions.
+    pub async fn run_dynamic_full_maintenance_once(&self, force_fold: bool) -> Result<usize> {
+        crate::runtime::dynamic_full_runtime::run_dynamic_full_maintenance_once(self, force_fold)
+            .await
+    }
+
+    /// Runs one commit-heartbeat broadcast + passive replica read-view sync pass for dynamic `Full` partitions.
+    pub async fn sync_dynamic_replicas_once(&self, refresh_sst_base: bool) {
+        crate::runtime::dynamic_full_runtime::sync_dynamic_replicas_once(self, refresh_sst_base)
+            .await;
+    }
+
+    /// Publishes the node's live degraded RF-1 partition list to `LivenessRenewer::set_degraded_owned`.
+    pub async fn sync_degraded_owned_liveness(&self) {
+        crate::runtime::repl_runtime::sync_degraded_owned_liveness(self).await;
+    }
+
+    /// Scans all cluster partitions owned by expired peers via [`strata_node::coord::ArchiveTakeoverScan`].
+    pub async fn scan_cluster_archive_takeover_candidates(
+        &self,
+        tracker: &mut LivenessTracker,
+    ) -> Result<Vec<strata_node::coord::PartitionHead>> {
+        crate::runtime::repl_runtime::scan_cluster_archive_takeover_candidates(self, tracker).await
+    }
 }

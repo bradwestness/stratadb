@@ -229,6 +229,22 @@ impl TonicPeerTransport {
             .max_encoding_message_size(self.config.max_message_bytes))
     }
 
+    /// Sends a best-effort `PeerReplication::HeadChanged` hint to `peer_id`.
+    pub async fn head_changed(
+        &self,
+        peer_id: &str,
+        request: strata_proto::peer::v1::HeadChangedRequest,
+    ) -> Result<strata_proto::peer::v1::HeadChangedResponse, TransportError> {
+        let mut client = self.client_for(peer_id)?;
+        let mut tonic_req = tonic::Request::new(request);
+        tonic_req.set_timeout(self.config.request_timeout);
+        tokio::time::timeout(self.config.request_timeout, client.head_changed(tonic_req))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(|status| map_tonic_status(peer_id, &status))
+            .map(tonic::Response::into_inner)
+    }
+
     fn build_lazy_channel(&self, uri: &str) -> Result<Channel, TransportError> {
         self.build_lazy_channel_with_timeout(uri, true)
     }

@@ -96,6 +96,7 @@ fn base_params(keyspaces: Vec<DesiredKeyspaceSpec>, dry_run: bool) -> ApplySchem
         dry_run,
         owner_node_id: "n1".into(),
         replica_node_ids: vec!["n1".into()],
+        keyspace_placements: BTreeMap::new(),
     }
 }
 

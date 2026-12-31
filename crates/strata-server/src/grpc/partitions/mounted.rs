@@ -5,18 +5,21 @@ use std::sync::Arc;
 use bytes::Bytes;
 use strata_node::coord::PartitionState;
 use strata_node::doc::PartitionDocumentStore;
-use strata_node::repl::ReplicaState;
-use tokio::sync::Mutex;
+use strata_node::repl::{ReplicaState, owner::OwnerProgress};
+use tokio::sync::{Mutex, watch};
 
+use crate::archive_runtime::durability::ArchiveDurability;
 use crate::env::PartitionEnv;
 use crate::grpc::StatelessRuntime;
 
 /// Backend hosted by one dynamically mounted partition (`Full` replicated log or stateless `oblog`).
-pub enum MountedBackend {
+pub(crate) enum MountedBackend {
     Full {
         env: Arc<PartitionEnv>,
         replica: Arc<ReplicaState>,
         store: Arc<Mutex<PartitionDocumentStore>>,
+        archive_durability: Arc<ArchiveDurability>,
+        owner_progress: watch::Receiver<OwnerProgress>,
     },
     Stateless {
         runtime: StatelessRuntime,
@@ -30,7 +33,7 @@ pub struct MountedPartition {
     pub partition_id: String,
     pub min_key: Bytes,
     pub max_key: Bytes,
-    pub backend: MountedBackend,
+    pub(crate) backend: MountedBackend,
 }
 
 /// Borrowed `(env, replica, store)` triple for a mounted `Full` partition.
@@ -56,7 +59,28 @@ impl MountedPartition {
                 env,
                 replica,
                 store,
+                ..
             } => Some((env, replica, store)),
+            MountedBackend::Stateless { .. } => None,
+        }
+    }
+
+    /// Returns the per-partition [`ArchiveDurability`] tracker for a mounted `Full` partition.
+    #[must_use]
+    pub(crate) fn full_archive_durability(&self) -> Option<&Arc<ArchiveDurability>> {
+        match &self.backend {
+            MountedBackend::Full {
+                archive_durability, ..
+            } => Some(archive_durability),
+            MountedBackend::Stateless { .. } => None,
+        }
+    }
+
+    /// Returns the lock-free [`OwnerProgress`] receiver for a mounted `Full` partition (`H1`).
+    #[must_use]
+    pub(crate) fn full_owner_progress(&self) -> Option<&watch::Receiver<OwnerProgress>> {
+        match &self.backend {
+            MountedBackend::Full { owner_progress, .. } => Some(owner_progress),
             MountedBackend::Stateless { .. } => None,
         }
     }

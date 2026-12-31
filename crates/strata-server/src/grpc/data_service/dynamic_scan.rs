@@ -10,7 +10,7 @@ use strata_substrate::Env;
 use tokio::sync::watch;
 use tonic::{Response, Status};
 
-use crate::grpc::partitions::MountedPartition;
+use crate::grpc::partitions::{MountedPartition, PassiveFullReplica};
 use crate::grpc::{ServerContext, map_catalog_error, map_doc_error, wait_for_shutdown};
 use crate::runtime::warm_follower_runtime::MountedWarmFollower;
 
@@ -21,6 +21,7 @@ use super::scan::{build_scan_response, lookup_key_level_count, proto_pattern_to_
 
 enum ScanTarget {
     Owned(Arc<MountedPartition>),
+    Passive(Arc<PassiveFullReplica>),
     Warm(Arc<MountedWarmFollower>),
 }
 
@@ -28,6 +29,7 @@ impl ScanTarget {
     fn partition_id(&self) -> &str {
         match self {
             Self::Owned(p) => &p.partition_id,
+            Self::Passive(p) => &p.partition_id,
             Self::Warm(w) => &w.partition_id,
         }
     }
@@ -35,6 +37,7 @@ impl ScanTarget {
     fn min_key(&self) -> &[u8] {
         match self {
             Self::Owned(p) => p.min_key.as_ref(),
+            Self::Passive(p) => p.min_key.as_ref(),
             Self::Warm(w) => w.min_key.as_ref(),
         }
     }
@@ -42,6 +45,7 @@ impl ScanTarget {
     fn max_key(&self) -> &[u8] {
         match self {
             Self::Owned(p) => p.max_key.as_ref(),
+            Self::Passive(p) => p.max_key.as_ref(),
             Self::Warm(w) => w.max_key.as_ref(),
         }
     }
@@ -108,6 +112,9 @@ pub(super) async fn dynamic_scan(
             ScanTarget::Owned(part) => {
                 scan_single_partition(ctx, part, &domain_req, eventual, &mut shutdown_rx).await?
             }
+            ScanTarget::Passive(passive) => {
+                scan_passive_partition(ctx, passive, &domain_req, &mut shutdown_rx).await?
+            }
             ScanTarget::Warm(wf) => {
                 super::warm_follower_read::warm_scan_single_partition(ctx, wf, &domain_req).await?
             }
@@ -142,17 +149,44 @@ async fn collect_scan_targets(
     eventual: bool,
 ) -> Vec<ScanTarget> {
     let owned = ctx.partitions.list_for_keyspace(ns, ks).await;
-    let owned_ids: BTreeSet<String> = owned.iter().map(|p| p.partition_id.clone()).collect();
+    let mut covered_ids: BTreeSet<String> = owned.iter().map(|p| p.partition_id.clone()).collect();
     let mut targets: Vec<ScanTarget> = owned.into_iter().map(ScanTarget::Owned).collect();
     if eventual {
+        for passive in ctx.partitions.list_passive_for_keyspace(ns, ks).await {
+            if covered_ids.insert(passive.partition_id.clone()) {
+                targets.push(ScanTarget::Passive(passive));
+            }
+        }
         for wf in ctx.warm_followers.list_for_keyspace(ns, ks).await {
-            if !owned_ids.contains(&wf.partition_id) {
+            if covered_ids.insert(wf.partition_id.clone()) {
                 targets.push(ScanTarget::Warm(wf));
             }
         }
         targets.sort_by(|a, b| a.min_key().cmp(b.min_key()));
     }
     targets
+}
+
+async fn scan_passive_partition(
+    ctx: &ServerContext,
+    passive: &PassiveFullReplica,
+    domain_req: &ScanRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<ScanPage, Status> {
+    let log = passive
+        .env
+        .log_device()
+        .ok_or_else(|| Status::unavailable("passive replica log unavailable"))?;
+    let now_us = strata_substrate::Clock::wall(ctx.env.clock()).0;
+    run_store_op_or_cancel(
+        shutdown_rx,
+        passive
+            .view
+            .scan_eventual(passive.env.as_ref(), log, domain_req, now_us),
+    )
+    .await?
+    .map_err(|e| map_doc_error(&e))?
+    .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))
 }
 
 async fn scan_single_partition(

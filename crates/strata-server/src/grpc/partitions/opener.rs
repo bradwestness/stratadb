@@ -26,6 +26,7 @@ use crate::runtime::oblog_runtime::{
 
 use super::lifecycle::{decode_head_range, doc_config_from_schema};
 use super::mounted::{MountedBackend, MountedPartition};
+use super::replicas::PassiveFullReplica;
 use super::{PartitionRegistry, validate_existing_owner};
 
 enum OpenAttempt {
@@ -34,6 +35,7 @@ enum OpenAttempt {
     NotOwnedLocally,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open_and_activate_partition(
     ctx: &ServerContext,
     namespace: &str,
@@ -41,6 +43,7 @@ pub(super) async fn open_and_activate_partition(
     mut head: PartitionHead,
     mut token: VersionToken,
     doc_cfg: DocStoreConfig,
+    existing_passive: Option<Arc<PassiveFullReplica>>,
 ) -> Result<Option<Arc<MountedPartition>>> {
     let pid = head.partition_id.clone();
     for _ in 0..2 {
@@ -65,6 +68,7 @@ pub(super) async fn open_and_activate_partition(
                 min_key,
                 max_key,
                 doc_cfg.clone(),
+                existing_passive.as_ref(),
             )
             .await?
         };
@@ -127,19 +131,25 @@ async fn open_full_attempt(
     min_key: Bytes,
     max_key: Bytes,
     doc_cfg: DocStoreConfig,
+    existing_passive: Option<&Arc<PassiveFullReplica>>,
 ) -> Result<OpenAttempt> {
     let pid = head.partition_id.clone();
-    let log = ctx
-        .env
-        .open_dynamic_partition_log(&pid)
-        .with_context(|| format!("open log for dynamic partition {pid}"))?;
-    let part_env = Arc::new(PartitionEnv::new(Arc::clone(&ctx.env), pid.clone(), log));
-    let log_ref = part_env.log_device().context("dynamic partition log")?;
-    let replica = Arc::new(
-        ReplicaState::open(&pid, log_ref)
-            .await
-            .with_context(|| format!("open replica state for {pid}"))?,
-    );
+    let (part_env, replica) = if let Some(passive) = existing_passive {
+        (Arc::clone(&passive.env), Arc::clone(&passive.replica))
+    } else {
+        let log = ctx
+            .env
+            .open_dynamic_partition_log(&pid)
+            .with_context(|| format!("open log for dynamic partition {pid}"))?;
+        let env = Arc::new(PartitionEnv::new(Arc::clone(&ctx.env), pid.clone(), log));
+        let log_ref = env.log_device().context("dynamic partition log")?;
+        let replica = Arc::new(
+            ReplicaState::open(&pid, log_ref)
+                .await
+                .with_context(|| format!("open replica state for {pid}"))?,
+        );
+        (env, replica)
+    };
     if roll_forward_full_profile_seal_if_needed(ctx, part_env.as_ref(), &replica, &head)
         .await?
         .is_some()
@@ -162,6 +172,13 @@ async fn open_full_attempt(
             .await
             .map_err(|(err, _)| err)
             .with_context(|| format!("open document store for {pid}"))?;
+    let owner_progress = store.owner().watch_progress();
+    let archive_durability =
+        Arc::new(crate::archive_runtime::durability::ArchiveDurability::default());
+    if ctx.require_degraded_archive {
+        archive_durability
+            .record_recovered_a5(store.owner().head(), store.last_mutation_position());
+    }
 
     Ok(OpenAttempt::Mounted(Arc::new(MountedPartition {
         namespace: namespace.to_owned(),
@@ -173,6 +190,8 @@ async fn open_full_attempt(
             env: part_env,
             replica,
             store: Arc::new(Mutex::new(store)),
+            archive_durability,
+            owner_progress,
         },
     })))
 }
@@ -251,6 +270,7 @@ impl PartitionRegistry {
             OpenStatelessOutcome::ProfileRolledForward(_) => {
                 let (reloaded, fresh_tok) = load_head(ctx.env.primary_store(), &pid).await?;
                 let doc_cfg = doc_config_from_schema(schema);
+                let existing_passive = self.find_passive_by_id(&pid).await;
                 let Some(part) = open_and_activate_partition(
                     ctx,
                     &schema.namespace,
@@ -258,6 +278,7 @@ impl PartitionRegistry {
                     reloaded,
                     fresh_tok,
                     doc_cfg,
+                    existing_passive,
                 )
                 .await?
                 else {
@@ -270,6 +291,7 @@ impl PartitionRegistry {
         let (part, activated_head) = mounted;
         let replaced = {
             let mut guard = self.inner.write().await;
+            guard.passive_replicas.remove(&pid);
             if let Some(existing) = guard.by_id.get(&pid) {
                 validate_existing_owner(existing, &schema.namespace, &schema.keyspace)?;
             }

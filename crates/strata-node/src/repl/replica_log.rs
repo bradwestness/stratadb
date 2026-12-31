@@ -374,6 +374,47 @@ pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
     max_entries: usize,
     max_wire_bytes: usize,
 ) -> Result<CommittedLogSlice, ReplError> {
+    read_slice_inner(
+        log,
+        guard,
+        min_epoch,
+        from_position,
+        max_entries,
+        max_wire_bytes,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn read_all_slice_inner<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+    min_epoch: Epoch,
+    from_position: LogPosition,
+    max_entries: usize,
+    max_wire_bytes: usize,
+) -> Result<CommittedLogSlice, ReplError> {
+    read_slice_inner(
+        log,
+        guard,
+        min_epoch,
+        from_position,
+        max_entries,
+        max_wire_bytes,
+        false,
+    )
+    .await
+}
+
+async fn read_slice_inner<L: LogDevice>(
+    log: &L,
+    guard: &mut ReplicaInner,
+    min_epoch: Epoch,
+    from_position: LogPosition,
+    max_entries: usize,
+    max_wire_bytes: usize,
+    committed_only: bool,
+) -> Result<CommittedLogSlice, ReplError> {
     if from_position.0 == 0 || max_entries == 0 {
         return Err(ReplError::InvalidRequest(
             "fetch_log requires from_position >= 1 and max_entries >= 1".to_owned(),
@@ -391,7 +432,23 @@ pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
         });
     }
     let commit_index = guard.commit_index;
-    if from_position > commit_index {
+    let tip = if committed_only {
+        commit_index
+    } else {
+        guard
+            .entries
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or_else(|| {
+                guard
+                    .replay_base
+                    .as_ref()
+                    .map_or(LogPosition(0), |b| b.point.position)
+            })
+            .max(commit_index)
+    };
+    if from_position > tip {
         return Ok(CommittedLogSlice {
             promised_epoch,
             commit_index,
@@ -401,7 +458,7 @@ pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
     }
     let entries = guard.collect_bounded_range(
         from_position,
-        Some(commit_index),
+        committed_only.then_some(commit_index),
         max_entries.min(MAX_ENTRIES_PER_RPC),
         max_wire_bytes,
     )?;
@@ -410,7 +467,7 @@ pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
         .is_none_or(|first| first.position != from_position)
     {
         return Err(ReplError::InvalidRequest(format!(
-            "committed entries at position {} are no longer available locally",
+            "log entries at position {} are no longer available locally",
             from_position.0
         )));
     }
@@ -418,13 +475,13 @@ pub(crate) async fn read_committed_slice_inner<L: LogDevice>(
     for entry in &entries {
         if expected != Some(entry.position.0) {
             return Err(ReplError::Codec(format!(
-                "non-contiguous committed log entries starting at position {} (unexpected pos {})",
+                "non-contiguous log entries starting at position {} (unexpected pos {})",
                 from_position.0, entry.position.0
             )));
         }
         expected = entry.position.0.checked_add(1);
     }
-    let reached_tip = entries.last().is_some_and(|e| e.position >= commit_index);
+    let reached_tip = entries.last().is_some_and(|e| e.position >= tip);
     Ok(CommittedLogSlice {
         promised_epoch,
         commit_index,

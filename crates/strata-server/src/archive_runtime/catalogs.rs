@@ -31,6 +31,25 @@ pub(super) async fn run(
     resume_after: LogPosition,
 ) {
     let mut shutdown = ctx.subscribe_shutdown();
+    run_for_partition(
+        ctx,
+        &ctx.partition_id,
+        config,
+        landed,
+        resume_after,
+        wait_for_shutdown(&mut shutdown),
+    )
+    .await;
+}
+
+pub(crate) async fn run_for_partition(
+    ctx: &ServerContext,
+    partition_id: &str,
+    config: &UploaderConfig,
+    landed: watch::Receiver<LandedPrefix>,
+    resume_after: LogPosition,
+    stop: impl Future<Output = ()>,
+) {
     let primary = ctx.env.primary_store();
     // The advisory filesystem handle changes GETs, including collision
     // readback, while catalog PUTs still use the normal durable write path.
@@ -39,13 +58,13 @@ pub(super) async fn run(
         .follow(
             advisory.as_ref().unwrap_or(primary),
             ctx.env.clock(),
-            &ctx.partition_id,
+            partition_id,
             landed,
-            wait_for_shutdown(&mut shutdown),
+            stop,
         )
         .await;
     if let Err(err) = result {
-        tracing::warn!(%err, partition = %ctx.partition_id, "archive catalog publication stopped");
+        tracing::warn!(%err, partition = %partition_id, "archive catalog publication stopped");
     }
 }
 

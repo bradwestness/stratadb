@@ -15,10 +15,10 @@ use crate::grpc::ServerContext;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct SlotStream {
-    pub(super) generation: u64,
-    pub(super) retention_class: RetentionClass,
-    pub(super) incarnation: ArchiveIncarnation,
+pub(crate) struct SlotStream {
+    pub(crate) generation: u64,
+    pub(crate) retention_class: RetentionClass,
+    pub(crate) incarnation: ArchiveIncarnation,
 }
 
 #[derive(Clone)]
@@ -35,8 +35,6 @@ impl VerifiedSlot {
         ctx: &ServerContext,
         version: DocumentVersion,
     ) -> Result<bool> {
-        let store = ctx.env.primary_store();
-        let advisory = super::advisory_filesystem_store(store);
         let replica = ctx
             .replica
             .as_ref()
@@ -45,9 +43,23 @@ impl VerifiedSlot {
             .env
             .log_device()
             .context("archive owner has no journal")?;
+        self.verify_for_partition(ctx, &ctx.partition_id, replica, log, version)
+            .await
+    }
+
+    pub(super) async fn verify_for_partition(
+        &self,
+        ctx: &ServerContext,
+        partition_id: &str,
+        replica: &ReplicaState,
+        log: &impl LogDevice,
+        version: DocumentVersion,
+    ) -> Result<bool> {
+        let store = ctx.env.primary_store();
+        let advisory = super::advisory_filesystem_store(store);
         self.verify_in(
             advisory.as_ref().unwrap_or(store),
-            &ctx.partition_id,
+            partition_id,
             replica,
             log,
             version,

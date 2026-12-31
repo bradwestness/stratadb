@@ -1,6 +1,12 @@
 //! Live replication membership reconciliation (auto-shrink + auto-regrow) and standard
 //! RF=2/RF=3 stalled-owner failover watchdog (`A4`, `L1`, `L2`).
 
+mod dynamic_full;
+
+pub(crate) use dynamic_full::{
+    scan_cluster_archive_takeover_candidates, sync_degraded_owned_liveness,
+};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,17 +58,10 @@ pub(super) fn spawn_repl_membership_task(
                 continue;
             }
             let tick = async {
-                if ctx.owner_store().await.is_some() {
-                    let _ = reconcile_membership_once(&ctx, &policy).await?;
-                } else {
-                    let _ = try_standard_failover_once(
-                        &ctx,
-                        &mut tracker,
-                        &mut storm_guard,
-                        group_depth,
-                    )
-                    .await?;
-                }
+                let _ = reconcile_membership_once(&ctx, &policy).await?;
+                let _ =
+                    try_standard_failover_once(&ctx, &mut tracker, &mut storm_guard, group_depth)
+                        .await?;
                 Ok::<(), anyhow::Error>(())
             };
             tokio::select! {
@@ -79,56 +78,84 @@ pub(super) fn spawn_repl_membership_task(
 }
 
 /// Runs one deterministic membership-reconciliation pass (auto-shrink policy attachment +
-/// learner selection / catch-up / promotion) on the primary partition owner.
+/// learner selection / catch-up / promotion) across the primary partition and all dynamically
+/// mounted `Full` partitions, and syncs `LivenessRenewer::set_degraded_owned`.
 pub(crate) async fn reconcile_membership_once(
     ctx: &ServerContext,
     policy: &ReconfigPolicy,
 ) -> Result<ReconfigAction> {
-    let Some(store_arc) = ctx.owner_store().await else {
-        return Ok(ReconfigAction::NoChange);
-    };
     let live_peers = poll_live_records(ctx).await?;
-    let mut guard = store_arc.lock().await;
-    guard.set_reconfig_policy(Some(policy.clone()));
-    let action = guard
-        .owner_mut()
-        .reconcile_membership(ctx.env.as_ref(), &ctx.zone, &live_peers, policy)
-        .await?;
-    let head = guard.owner().head();
-    ctx.metrics.update_primary_partition(
-        head.degraded,
-        head.epoch.0,
-        u64::try_from(head.replicas.len()).unwrap_or(u64::MAX),
-        guard.unfolded_entries(),
-    );
-    match &action {
-        ReconfigAction::RemovedStaleLearner { .. } => {
-            ctx.metrics
-                .record_membership(MembershipAction::LearnerRemoved);
+    let mut primary_action = ReconfigAction::NoChange;
+    if let Some(store_arc) = ctx.owner_store().await {
+        let mut guard = store_arc.lock().await;
+        guard.set_reconfig_policy(Some(policy.clone()));
+        let action = guard
+            .owner_mut()
+            .reconcile_membership(ctx.env.as_ref(), &ctx.zone, &live_peers, policy)
+            .await?;
+        let head = guard.owner().head();
+        ctx.metrics.update_primary_partition(
+            head.degraded,
+            head.epoch.0,
+            u64::try_from(head.replicas.len()).unwrap_or(u64::MAX),
+            guard.unfolded_entries(),
+        );
+        match &action {
+            ReconfigAction::RemovedStaleLearner { .. } => {
+                ctx.metrics
+                    .record_membership(MembershipAction::LearnerRemoved);
+            }
+            ReconfigAction::AddedLearner { .. } => {
+                ctx.metrics
+                    .record_membership(MembershipAction::LearnerAdded);
+            }
+            ReconfigAction::PromotedToRf2 { .. } => {
+                ctx.metrics.record_membership(MembershipAction::RegrowRf2);
+            }
+            ReconfigAction::NoChange | ReconfigAction::LearnerCatchingUp(_) => {}
         }
-        ReconfigAction::AddedLearner { .. } => {
-            ctx.metrics
-                .record_membership(MembershipAction::LearnerAdded);
-        }
-        ReconfigAction::PromotedToRf2 { .. } => {
-            ctx.metrics.record_membership(MembershipAction::RegrowRf2);
-        }
-        ReconfigAction::NoChange | ReconfigAction::LearnerCatchingUp(_) => {}
+        primary_action = action;
     }
-    Ok(action)
+    let dyn_action =
+        dynamic_full::reconcile_dynamic_full_memberships(ctx, &live_peers, policy).await?;
+    sync_degraded_owned_liveness(ctx).await;
+    Ok(if matches!(primary_action, ReconfigAction::NoChange) {
+        dyn_action
+    } else {
+        primary_action
+    })
 }
 
-/// Runs one standard RF=2/RF=3 failover or graceful-handoff activation check on a non-owner
-/// replica (`recover_and_activate` / `takeover_and_activate`).
+/// Runs one standard RF=2/RF=3 failover or graceful-handoff activation check across the primary
+/// replica and all mounted passive dynamic `Full` replicas.
 ///
-/// Returns `Ok(true)` if this node activated or took over ownership of `ctx.partition_id`.
+/// Returns `Ok(true)` if this node activated or took over ownership of at least one partition.
 pub(crate) async fn try_standard_failover_once(
     ctx: &ServerContext,
     tracker: &mut LivenessTracker,
     storm_guard: &mut StormGuard,
     group_depth: Option<usize>,
 ) -> Result<bool> {
-    if ctx.is_draining() || ctx.staged_a5.is_some() || ctx.owner_store().await.is_some() {
+    if ctx.is_draining() {
+        return Ok(false);
+    }
+    let _ = tracker
+        .poll_all(ctx.env.primary_store(), ctx.env.clock())
+        .await?;
+    let primary_took_over =
+        try_primary_standard_failover(ctx, tracker, storm_guard, group_depth).await?;
+    let dynamic_took_over =
+        dynamic_full::try_dynamic_full_failovers(ctx, tracker, storm_guard).await?;
+    Ok(primary_took_over || dynamic_took_over)
+}
+
+async fn try_primary_standard_failover(
+    ctx: &ServerContext,
+    tracker: &mut LivenessTracker,
+    storm_guard: &mut StormGuard,
+    group_depth: Option<usize>,
+) -> Result<bool> {
+    if ctx.staged_a5.is_some() || ctx.owner_store().await.is_some() {
         return Ok(false);
     }
     let Some(replica) = ctx.replica.clone() else {
@@ -138,10 +165,9 @@ pub(crate) async fn try_standard_failover_once(
     if ctx.is_draining() || ctx.owner_store().await.is_some() {
         return Ok(false);
     }
-    let _ = tracker
-        .poll_all(ctx.env.primary_store(), ctx.env.clock())
-        .await?;
-    let (head, token) = load_head(ctx.env.primary_store(), &ctx.partition_id).await?;
+    let Ok((head, token)) = load_head(ctx.env.primary_store(), &ctx.partition_id).await else {
+        return Ok(false);
+    };
     if !is_failover_eligible(ctx, &head) {
         return Ok(false);
     }

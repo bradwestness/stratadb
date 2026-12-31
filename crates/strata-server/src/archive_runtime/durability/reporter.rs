@@ -86,6 +86,20 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
+    pub(crate) fn start_dynamic(&self, after: LogPoint, uploader: UploadAdmission) {
+        self.start(resume::ResumePlan::from_verified_base(after), uploader);
+    }
+
+    pub(crate) fn land_dynamic(
+        &self,
+        stream: &Arc<SlotStream>,
+        sequence: NonZeroU64,
+        after: LogPoint,
+        through: LogPosition,
+    ) {
+        self.land(stream, sequence, after, through);
+    }
+
     pub(super) fn new(live: watch::Sender<Coverage>) -> Self {
         Self { live, staged: None }
     }
@@ -117,6 +131,7 @@ impl Reporter {
         uploader: UploadAdmission,
     ) {
         self.update(|state| {
+            state.stopped = false;
             state.caught_up(resumed.point().position);
             state.resumed = Some(resumed);
             state.uploader = Some(uploader);
@@ -158,5 +173,63 @@ impl Reporter {
 impl Drop for Reporter {
     fn drop(&mut self) {
         self.update(|state| state.stopped = true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use strata_host::{TonicPeerTransport, TonicTransportConfig};
+    use strata_node::archive::{SegmentUploader, UploaderConfig};
+    use strata_node::coord::RetentionClass;
+    use strata_substrate::memory::MemoryObjectStore;
+    use strata_substrate::{Epoch, LogPoint, LogPosition};
+
+    use crate::env::{ConfiguredObjectStore, ServerEnv};
+
+    use super::super::ArchiveDurability;
+
+    #[test]
+    fn c2_reporter_start_clears_stopped_after_prior_worker_drop() {
+        let tracker = ArchiveDurability::default();
+        let env = Arc::new(ServerEnv::new(
+            ConfiguredObjectStore::Memory(MemoryObjectStore::default()),
+            None,
+            TonicPeerTransport::new(TonicTransportConfig::default()),
+        ));
+        let cfg = UploaderConfig {
+            generation: 1,
+            retention_class: RetentionClass::default(),
+            node_id: "n1".into(),
+            node_epoch: 1,
+            flush_tick: Duration::from_millis(25),
+            max_in_flight: 1,
+        };
+        let (handle1, _u1) = SegmentUploader::new(Arc::clone(&env), cfg.clone()).unwrap();
+        let r1 = tracker.reporter();
+        r1.start_dynamic(
+            LogPoint {
+                epoch: Epoch(1),
+                position: LogPosition(0),
+            },
+            handle1.admission(),
+        );
+        assert!(tracker.accepts_new_writes());
+        drop(r1);
+        assert!(!tracker.accepts_new_writes());
+
+        // Same-boot respawn must re-open admission cleanly.
+        let (handle2, _u2) = SegmentUploader::new(env, cfg).unwrap();
+        let r2 = tracker.reporter();
+        r2.start_dynamic(
+            LogPoint {
+                epoch: Epoch(2),
+                position: LogPosition(5),
+            },
+            handle2.admission(),
+        );
+        assert!(tracker.accepts_new_writes());
     }
 }
