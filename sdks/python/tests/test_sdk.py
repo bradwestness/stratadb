@@ -88,9 +88,24 @@ class StrataPythonSdkTest(unittest.TestCase):
         self.assertLess(u1, u2)
 
     def test_field_encryptor_and_dlq_processor(self) -> None:
+        from stratadb._aes_gcm import _pure_aes256_gcm_encrypt_for_test
+
+        # NIST SP 800-38D Test Case 14 (AES-256-GCM, 256-bit key=0, 96-bit iv=0, pt=16 zero bytes)
+        nist_ct = _pure_aes256_gcm_encrypt_for_test(
+            bytes(32), bytes(12), bytes(16), b""
+        )
+        self.assertEqual(
+            nist_ct.hex(),
+            "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919",
+        )
+
         enc = FieldEncryptor("kms-1", bytes([9]) * 32)
         env = enc.encrypt_value({"card": "4111"}, aad="acct-1")
+        self.assertEqual(env["$strata_enc"]["alg"], "AES-256-GCM")
+        self.assertNotIn("tag_hex", env["$strata_enc"])
         self.assertEqual(enc.decrypt_value(env, aad="acct-1"), {"card": "4111"})
+        with self.assertRaises(StrataError):
+            enc.decrypt_value(env, aad="wrong-aad")
 
         proc = ChangeFeedProcessor("billing", policy="DeadLetter", max_attempts=2)
         fail_second = True

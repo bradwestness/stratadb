@@ -55,8 +55,8 @@ public sealed class StrataKey
     {
         DateTime dt when dt.Kind == DateTimeKind.Unspecified =>
             throw new StrataException("InvalidArgument", "naive DateTime (DateTimeKind.Unspecified) is not allowed in keys; use DateTimeOffset or UTC DateTime"),
-        DateTime dt => new JsonObject { ["$ts"] = new DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds() * 1000L },
-        DateTimeOffset dto => new JsonObject { ["$ts"] = dto.ToUniversalTime().ToUnixTimeMilliseconds() * 1000L },
+        DateTime dt => new JsonObject { ["$ts"] = ToUnixTimeMicroseconds(new DateTimeOffset(dt.ToUniversalTime())) },
+        DateTimeOffset dto => new JsonObject { ["$ts"] = ToUnixTimeMicroseconds(dto) },
         Guid g => new JsonObject { ["$uuid"] = g.ToString("D") },
         byte[] bytes => new JsonObject { ["$bytes"] = "0x" + Convert.ToHexString(bytes).ToLowerInvariant() },
         double d when double.IsNaN(d) =>
@@ -65,6 +65,17 @@ public sealed class StrataKey
             throw new StrataException("InvalidArgument", "u64 values exceeding i64::MAX are rejected in tuple keys"),
         _ => JsonValue.Create(part),
     };
+
+    private static long ToUnixTimeMicroseconds(DateTimeOffset dto)
+    {
+        var ticksSinceEpoch = dto.ToUniversalTime().Ticks - DateTimeOffset.UnixEpoch.Ticks;
+        var micros = ticksSinceEpoch / TimeSpan.TicksPerMicrosecond;
+        if (ticksSinceEpoch < 0 && ticksSinceEpoch % TimeSpan.TicksPerMicrosecond != 0)
+        {
+            micros--;
+        }
+        return micros;
+    }
 
     public static StrataKey FromJsonElement(JsonElement arr)
     {

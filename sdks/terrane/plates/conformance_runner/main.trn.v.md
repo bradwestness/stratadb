@@ -11,6 +11,7 @@ Stdio JSON-lines conformance runner entrypoint executing all StrataDB SDK confor
 - `std/alloc` (allow: `alloc`)
 - `std/json` (allow: `alloc`)
 - `std/io` (allow: `alloc, io`)
+- `std/crypto` (allow: `alloc`)
 - `stratadb` (allow: `alloc, clock, fs, net, rng`)
 
 ## Limits

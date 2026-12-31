@@ -63,12 +63,21 @@ var u1 = StrataKeyCodec.GenerateUuidV7(1735387200000);
 var u2 = StrataKeyCodec.GenerateUuidV7(1735387200500);
 AssertEq(string.CompareOrdinal(u1, u2) < 0, true, "UUIDv7 lexical order");
 
-// 3. AES-256-GCM FieldEncryptor + ChangeFeedProcessor DLQ replay.
+// 3. AES-256-GCM FieldEncryptor + microsecond StrataKey timestamps + ChangeFeedProcessor DLQ replay.
 var rawKey = Enumerable.Repeat((byte)7, 32).ToArray();
 var enc = new FieldEncryptor("kms-dotnet-1", rawKey);
 var env = enc.EncryptValue(new Dictionary<string, string> { ["ssn"] = "999-00-1111" }, "tenant-a");
+AssertEq(env.StrataEnc.Alg, "AES-256-GCM", "canonical AES-256-GCM alg");
+AssertEq(env.StrataEnc.NonceHex.Length, 24, "12-byte GCM nonce hex");
 var plain = enc.DecryptValue<Dictionary<string, string>>(env, "tenant-a");
 AssertEq(plain["ssn"], "999-00-1111", "AES-GCM decrypt");
+
+var tsExact = DateTimeOffset.UnixEpoch.AddSeconds(10).AddTicks(123_450); // 10_012_345 us
+var tsJson = StrataKey.Of(tsExact).ToJsonArray()[0]!.AsObject();
+AssertEq(tsJson["$ts"]!.GetValue<long>(), 10_012_345L, "sub-millisecond DateTimeOffset microseconds preserved");
+var dtUtc = new DateTime(DateTimeOffset.UnixEpoch.Ticks + 5_000_780L, DateTimeKind.Utc);
+var dtJson = StrataKey.Of(dtUtc).ToJsonArray()[0]!.AsObject();
+AssertEq(dtJson["$ts"]!.GetValue<long>(), 500_078L, "sub-millisecond UTC DateTime microseconds preserved");
 
 var proc = new ChangeFeedProcessor("orders", "DeadLetter", maxAttempts: 2);
 var failSecond = true;

@@ -315,6 +315,7 @@ export class Keyspace<T> {
       expectedVersions.push(typeof sv === "number" ? sv : undefined);
     }
     const fetched = await this.getMany(keys, {
+      filterCel: opts?.filterCel,
       consistency: opts?.consistency,
       signal: opts?.signal,
     });
@@ -325,7 +326,7 @@ export class Keyspace<T> {
       if (
         verify &&
         expectedVersions[i] !== undefined &&
-        doc.version.position < expectedVersions[i]!
+        doc.version.position !== expectedVersions[i]!
       ) {
         return;
       }

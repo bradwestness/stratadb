@@ -105,6 +105,29 @@ public final class ConformanceRunner {
                 String pat = String.valueOf(args.getOrDefault("pattern", ""));
                 yield okJson(Map.of("count", KeyPatternParser.parseKeyPattern(pat).size()), 1);
             }
+            case "encrypt_field" -> {
+                String keyId = String.valueOf(args.getOrDefault("key_id", ""));
+                byte[] rawKey = StrataKeyCodec.fromHex(String.valueOf(args.getOrDefault("key_hex", "")));
+                String aad = String.valueOf(args.getOrDefault("aad", ""));
+                FieldEncryptor fe = new FieldEncryptor(keyId, rawKey);
+                Map<String, Object> env = fe.encryptValue(args.get("value"), aad);
+                yield okJson(Map.of("envelope", env), 1);
+            }
+            case "decrypt_field" -> {
+                String keyId = String.valueOf(args.getOrDefault("key_id", ""));
+                byte[] rawKey = StrataKeyCodec.fromHex(String.valueOf(args.getOrDefault("key_hex", "")));
+                String aad = String.valueOf(args.getOrDefault("aad", ""));
+                FieldEncryptor fe = new FieldEncryptor(keyId, rawKey);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> env =
+                        args.get("envelope") instanceof Map<?, ?> m
+                                ? (Map<String, Object>) m
+                                : Map.of();
+                Object plain = fe.decryptValue(env, aad);
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("value", plain);
+                yield okJson(res, 1);
+            }
             default -> dispatchRpc(op, args);
         };
     }

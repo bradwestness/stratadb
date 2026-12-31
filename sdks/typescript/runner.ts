@@ -3,6 +3,8 @@
 import {
   bytesToHex,
   encodeKeyTuple,
+  type EncryptedFieldEnvelope,
+  FieldEncryptor,
   type FieldNamingPolicy,
   hexToBytes,
   type KeyElement,
@@ -153,6 +155,28 @@ async function handle(req: RunnerReq): Promise<string> {
             p,
           ) => (p.kind === "any" ? "*" : p.element.type)),
         });
+      }
+      case "encrypt_field": {
+        const enc = new FieldEncryptor(
+          String(args.key_id ?? ""),
+          hexToBytes(String(args.key_hex ?? "")),
+        );
+        const envelope = await enc.encryptValue(
+          args.value,
+          String(args.aad ?? ""),
+        );
+        return okResp({ envelope });
+      }
+      case "decrypt_field": {
+        const enc = new FieldEncryptor(
+          String(args.key_id ?? ""),
+          hexToBytes(String(args.key_hex ?? "")),
+        );
+        const value = await enc.decryptValue(
+          args.envelope as EncryptedFieldEnvelope,
+          String(args.aad ?? ""),
+        );
+        return okResp({ value });
       }
       case "health": {
         const res = await requireClient().health();

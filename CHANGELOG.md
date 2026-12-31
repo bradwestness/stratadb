@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **SDK crypto, index verification, and processor parity:**
+  - Standardized `FieldEncryptor` onto one canonical cross-SDK AES-256-GCM `$strata_enc` JSON envelope (`alg`, `key_id`, `nonce_hex`, `ciphertext_hex = ciphertext || 16-byte tag`) across Rust (`AesGcmFieldEncryptor`), TypeScript, Python (pure-stdlib NIST FIPS 197 + SP 800-38D AES-256-GCM with optional native `cryptography` fast path), Go, .NET, JVM, and Terrane, verified by a live 7-language cross-SDK encrypt/decrypt matrix test.
+  - Fixed inverted `<` vs `!=` stale-index `sourceVersion` checks and wired `filter_cel` pushdown in TypeScript, Python, Go, and JVM `IndexScan` helpers.
+  - Fixed .NET `StrataKey` `DateTime` / `DateTimeOffset` sub-millisecond microsecond truncation (`ToUnixTimeMicroseconds`).
+  - Wired real `PoisonPolicy::Handler` callback invocation, `PoisonPolicy::Stop` subscription reset without advancing checkpoints, and multi-page `replay_dead_letters_live` pagination in `stratadb-client`.
+
 ### Fixed
 - **Generation Threading, Storage Safety, and Consumer Hygiene (`stratadb-node`, `stratadb-server`)**:
   - Replaced hardcoded `DEFAULT_GENERATION = 1`, `PartitionHead::initial` generation `1`, and `DrainNode` audit generation `1` paths across `strata-server` with `ctx.generation()` (`dr_config.generation`) so post-`PromoteRegion` (`gen-2+`) operation stays isolated under `gen-{g}/`.

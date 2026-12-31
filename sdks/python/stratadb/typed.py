@@ -399,6 +399,7 @@ class Keyspace(Generic[T]):
         limit: int = 100,
         allow_partial: bool = False,
         verify_source_version: bool = True,
+        filter_cel: str | None = None,
         consistency: str | None = None,
     ) -> list[StrataDocument[T]]:
         """Executes an indexed scan with 10 s cached schema check and `sourceVersion` verify."""
@@ -422,13 +423,15 @@ class Keyspace(Generic[T]):
             sk = val.get("sourceKey")
             keys.append(list(sk) if isinstance(sk, list) else list(idx_doc.key))
             sv = val.get("sourceVersion")
-            expected_versions.append(int(sv) if isinstance(sv, int) else None)
-        fetched = self.get_many(keys, consistency=consistency)
+            expected_versions.append(
+                int(sv) if isinstance(sv, int) and not isinstance(sv, bool) else None
+            )
+        fetched = self.get_many(keys, filter_cel=filter_cel, consistency=consistency)
         out: list[StrataDocument[T]] = []
         for doc, exp_v in zip(fetched, expected_versions):
             if doc is None:
                 continue
-            if verify_source_version and exp_v is not None and doc.version.position < exp_v:
+            if verify_source_version and exp_v is not None and doc.version.position != exp_v:
                 continue
             out.append(doc)
         return out

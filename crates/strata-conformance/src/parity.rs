@@ -256,6 +256,146 @@ pub async fn verify_cross_language_crud(
     Ok(())
 }
 
+/// Verifies live cross-language AES-256-GCM `$strata_enc` field encryption interoperability:
+/// `writer` encrypts a structured JSON value with AAD, writes the resulting envelope into
+/// live StrataDB, and `reader` fetches it, decrypts it with matching AAD (verifying exact
+/// value equality), and confirms decryption fails on mismatched AAD.
+pub async fn verify_cross_language_field_encryption(
+    writer: &mut StdioRunner,
+    reader: &mut StdioRunner,
+    tag: &str,
+) -> Result<()> {
+    const KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let key_id = "kms-xlang-v1";
+    let aad = format!("xlang-enc:{tag}:secret");
+    let secret = json!({
+        "ssn": "999-00-1234",
+        "tier": 3,
+        "active": true,
+        "tags": ["alpha", "beta"],
+        "writer": writer.name(),
+    });
+
+    let envelope = call_encrypt_field(writer, key_id, KEY_HEX, &secret, &aad).await?;
+    let doc_key = json!(["xlang_enc", tag, "doc"]);
+    let put_resp = writer
+        .call(
+            "put",
+            json!({ "key": doc_key, "json": { "secret": envelope, "writer": writer.name() } }),
+        )
+        .await?;
+    if !put_resp.ok {
+        bail!(
+            "writer '{}' put encrypted doc failed: {:?}",
+            writer.name(),
+            put_resp.error
+        );
+    }
+
+    let get_resp = reader.call("get", json!({ "key": doc_key })).await?;
+    let fetched_env = get_resp
+        .value
+        .get("document")
+        .and_then(|d| d.get("json"))
+        .and_then(|j| j.get("secret"))
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "reader '{}' get encrypted doc after '{}' put failed: {:?}",
+                reader.name(),
+                writer.name(),
+                get_resp
+            )
+        })?;
+    verify_decrypt_field(
+        reader,
+        writer.name(),
+        key_id,
+        KEY_HEX,
+        &fetched_env,
+        &aad,
+        &secret,
+    )
+    .await
+}
+
+async fn call_encrypt_field(
+    writer: &mut StdioRunner,
+    key_id: &str,
+    key_hex: &str,
+    secret: &Value,
+    aad: &str,
+) -> Result<Value> {
+    let enc_resp = writer
+        .call(
+            "encrypt_field",
+            json!({ "key_id": key_id, "key_hex": key_hex, "value": secret, "aad": aad }),
+        )
+        .await?;
+    if !enc_resp.ok {
+        bail!(
+            "writer '{}' encrypt_field failed: {:?}",
+            writer.name(),
+            enc_resp.error
+        );
+    }
+    let envelope = enc_resp
+        .value
+        .get("envelope")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("writer '{}' missing envelope", writer.name()))?;
+    let alg = envelope
+        .get("$strata_enc")
+        .and_then(|e| e.get("alg"))
+        .and_then(Value::as_str);
+    if alg != Some("AES-256-GCM") {
+        bail!(
+            "writer '{}' emitted non-canonical alg {:?} (envelope={envelope})",
+            writer.name(),
+            alg
+        );
+    }
+    Ok(envelope)
+}
+
+async fn verify_decrypt_field(
+    reader: &mut StdioRunner,
+    writer_name: &str,
+    key_id: &str,
+    key_hex: &str,
+    envelope: &Value,
+    aad: &str,
+    expected: &Value,
+) -> Result<()> {
+    let dec_resp = reader
+        .call(
+            "decrypt_field",
+            json!({ "key_id": key_id, "key_hex": key_hex, "envelope": envelope, "aad": aad }),
+        )
+        .await?;
+    if !dec_resp.ok || dec_resp.value.get("value") != Some(expected) {
+        bail!(
+            "reader '{}' decrypt_field after '{}' encrypt_field mismatch: expected {expected}, got {dec_resp:?}",
+            reader.name(),
+            writer_name
+        );
+    }
+    let bad_aad_resp = reader
+        .call(
+            "decrypt_field",
+            json!({ "key_id": key_id, "key_hex": key_hex, "envelope": envelope, "aad": "tampered-aad" }),
+        )
+        .await?;
+    if bad_aad_resp.ok {
+        bail!(
+            "reader '{}' decrypted '{}' envelope with tampered AAD!",
+            reader.name(),
+            writer_name
+        );
+    }
+    Ok(())
+}
+
 /// Encodes raw bytes as lowercase hexadecimal.
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {

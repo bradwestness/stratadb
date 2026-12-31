@@ -35,6 +35,18 @@ while ((line = await Console.In.ReadLineAsync()) is not null)
 }
 client?.Dispose();
 
+byte[] DecodeHexArg(string hex)
+{
+    try
+    {
+        return Convert.FromHexString(hex);
+    }
+    catch (FormatException ex)
+    {
+        throw new StrataException("InvalidArgument", $"invalid hex argument: {ex.Message}");
+    }
+}
+
 TokenProvider? BuildTokenProvider(JsonNode? raw)
 {
     if (raw is not JsonArray arr || arr.Count == 0)
@@ -89,6 +101,35 @@ async Task<(string, bool)> HandleAsync(string op, JsonObject args)
         case "parse_pattern":
             var pat = KeyPatternParser.ParseKeyPattern(args["pattern"]?.GetValue<string>() ?? "");
             return (OkJson(new JsonObject { ["count"] = pat.Count }, 1), false);
+        case "encrypt_field":
+        {
+            var keyId = args["key_id"]?.GetValue<string>() ?? "";
+            var keyBytes = DecodeHexArg(args["key_hex"]?.GetValue<string>() ?? "");
+            var aad = args["aad"]?.GetValue<string>() ?? "";
+            var fe = new FieldEncryptor(keyId, keyBytes);
+            var env = fe.EncryptValue(args["value"], aad);
+            var envNode = JsonSerializer.SerializeToNode(env);
+            return (OkJson(new JsonObject { ["envelope"] = envNode }, 1), false);
+        }
+        case "decrypt_field":
+        {
+            var keyId = args["key_id"]?.GetValue<string>() ?? "";
+            var keyBytes = DecodeHexArg(args["key_hex"]?.GetValue<string>() ?? "");
+            var aad = args["aad"]?.GetValue<string>() ?? "";
+            var fe = new FieldEncryptor(keyId, keyBytes);
+            EncryptedFieldEnvelope env;
+            try
+            {
+                env = args["envelope"].Deserialize<EncryptedFieldEnvelope>()
+                    ?? throw new StrataException("InvalidArgument", "missing envelope");
+            }
+            catch (JsonException ex)
+            {
+                throw new StrataException("InvalidArgument", $"invalid envelope JSON: {ex.Message}");
+            }
+            var plain = fe.DecryptValue<JsonNode?>(env, aad);
+            return (OkJson(new JsonObject { ["value"] = plain }, 1), false);
+        }
         case "close":
             return (OkJson(new JsonObject { ["closed"] = true }, 1), true);
         default:

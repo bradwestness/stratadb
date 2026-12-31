@@ -27,6 +27,13 @@ type FieldEncryptor struct {
 
 // NewFieldEncryptor initializes an AES-256-GCM FieldEncryptor from a 32-byte key.
 func NewFieldEncryptor(keyID string, rawKey []byte) (*FieldEncryptor, error) {
+	if keyID == "" {
+		return nil, &StrataError{
+			Kind:    "InvalidArgument",
+			Reason:  "BAD_KEY_ID",
+			Message: "encryption key_id must not be empty",
+		}
+	}
 	if len(rawKey) != 32 {
 		return nil, &StrataError{
 			Kind:    "InvalidArgument",
@@ -66,6 +73,13 @@ func (f *FieldEncryptor) EncryptValue(val any, aad string) (EncryptedFieldEnvelo
 
 // DecryptValue verifies and decrypts an EncryptedFieldEnvelope into `dest`.
 func (f *FieldEncryptor) DecryptValue(env EncryptedFieldEnvelope, aad string, dest any) error {
+	if env.StrataEnc.Alg != "AES-256-GCM" {
+		return &StrataError{
+			Kind:    "InvalidArgument",
+			Reason:  "UNSUPPORTED_ALG",
+			Message: fmt.Sprintf("unsupported encryption algorithm %q", env.StrataEnc.Alg),
+		}
+	}
 	if env.StrataEnc.KeyID != f.keyID {
 		return &StrataError{
 			Kind:    "InvalidArgument",
@@ -74,16 +88,19 @@ func (f *FieldEncryptor) DecryptValue(env EncryptedFieldEnvelope, aad string, de
 		}
 	}
 	nonce, err := hex.DecodeString(env.StrataEnc.NonceHex)
-	if err != nil {
-		return err
+	if err != nil || len(nonce) != f.aead.NonceSize() {
+		return &StrataError{Kind: "InvalidArgument", Reason: "BAD_NONCE", Message: "invalid 12-byte GCM nonce"}
 	}
 	ct, err := hex.DecodeString(env.StrataEnc.CiphertextHex)
-	if err != nil {
-		return err
+	if err != nil || len(ct) < f.aead.Overhead() {
+		return &StrataError{Kind: "InvalidArgument", Reason: "BAD_CIPHERTEXT", Message: "invalid GCM ciphertext"}
 	}
 	plain, err := f.aead.Open(nil, nonce, ct, []byte(aad))
 	if err != nil {
 		return &StrataError{Kind: "InvalidArgument", Reason: "DECRYPT_FAILED", Message: err.Error()}
 	}
-	return json.Unmarshal(plain, dest)
+	if err := json.Unmarshal(plain, dest); err != nil {
+		return &StrataError{Kind: "Deserialization", Reason: "BAD_JSON", Message: err.Error()}
+	}
+	return nil
 }

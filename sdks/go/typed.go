@@ -64,14 +64,6 @@ type ScanPage[T any] struct {
 	Recommendations []QueryRecommendation
 }
 
-// IndexScanOptions configures an indexed scan (`IX-01`..`IX-06`).
-type IndexScanOptions struct {
-	Limit               int
-	AllowPartial        bool
-	SkipSourceVerify    bool
-	Consistency         string
-}
-
 // Codec customizes JSON serialization for a typed Keyspace[T].
 type Codec[T any] interface {
 	Marshal(T) ([]byte, error)
@@ -121,11 +113,15 @@ func WithIfVersion(v DocVersion) PutOption {
 	}
 }
 
-func WithIdempotencyKey(key string) PutOption { return func(m map[string]any) { m["idempotency_key"] = key } }
-func WithTTLSeconds(seconds uint64) PutOption { return func(m map[string]any) { m["ttl_seconds"] = seconds } }
-func WithTTL(d time.Duration) PutOption       { return func(m map[string]any) { m["_ttl_duration"] = d } }
-func WithReturnPrevious() PutOption           { return func(m map[string]any) { m["return_previous"] = true } }
-func WithDurability(mode string) PutOption    { return func(m map[string]any) { m["durability"] = mode } }
+func WithIdempotencyKey(key string) PutOption {
+	return func(m map[string]any) { m["idempotency_key"] = key }
+}
+func WithTTLSeconds(seconds uint64) PutOption {
+	return func(m map[string]any) { m["ttl_seconds"] = seconds }
+}
+func WithTTL(d time.Duration) PutOption    { return func(m map[string]any) { m["_ttl_duration"] = d } }
+func WithReturnPrevious() PutOption        { return func(m map[string]any) { m["return_previous"] = true } }
+func WithDurability(mode string) PutOption { return func(m map[string]any) { m["durability"] = mode } }
 
 // ScanOption configures a typed Scan call.
 type ScanOption func(map[string]any)
@@ -182,7 +178,12 @@ func (ks *Keyspace[T]) Get(ctx context.Context, key []any) (*Document[T], error)
 	return ks.parseOptionalDoc(res.Value["document"])
 }
 
+// GetMany fetches multiple documents by key in parallel batches.
 func (ks *Keyspace[T]) GetMany(ctx context.Context, keys [][]any) ([]*Document[T], error) {
+	return ks.getManyWithArgs(ctx, keys, "", "")
+}
+
+func (ks *Keyspace[T]) getManyWithArgs(ctx context.Context, keys [][]any, filterCEL, consistency string) ([]*Document[T], error) {
 	normKeys := make([][]any, len(keys))
 	for i, k := range keys {
 		nk, err := NormalizeKeyComponents(k)
@@ -191,7 +192,14 @@ func (ks *Keyspace[T]) GetMany(ctx context.Context, keys [][]any) ([]*Document[T
 		}
 		normKeys[i] = nk
 	}
-	res, err := ks.client.GetMany(ctx, map[string]any{"keyspace": ks.ref, "keys": normKeys})
+	args := map[string]any{"keyspace": ks.ref, "keys": normKeys}
+	if filterCEL != "" {
+		args["filter_cel"] = filterCEL
+	}
+	if consistency != "" {
+		args["consistency"] = consistency
+	}
+	res, err := ks.client.GetMany(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -378,51 +386,6 @@ func (ks *Keyspace[T]) ScanIter(ctx context.Context, pattern string, opts ...Sca
 			pageToken = page.NextPageToken
 		}
 	}
-}
-
-// IndexScan executes an indexed scan with 10 s cached schema check and sourceVersion verify.
-func (ks *Keyspace[T]) IndexScan(ctx context.Context, indexName, pattern string, opts IndexScanOptions) ([]Document[T], error) {
-	if err := ks.client.CheckIndexQueryable(ctx, ks.ref["namespace"], ks.ref["keyspace"], indexName, opts.AllowPartial); err != nil {
-		return nil, err
-	}
-	idxKs := OpenKeyspace[map[string]any](ks.client, ks.ref["namespace"], ks.ref["keyspace"]+"."+indexName)
-	var scanOpts []ScanOption
-	if opts.Limit > 0 {
-		scanOpts = append(scanOpts, WithLimit(opts.Limit))
-	}
-	page, err := idxKs.Scan(ctx, pattern, scanOpts...)
-	if err != nil || len(page.Documents) == 0 {
-		return nil, err
-	}
-	keys := make([][]any, len(page.Documents))
-	expVersions := make([]uint64, len(page.Documents))
-	hasExp := make([]bool, len(page.Documents))
-	for i, d := range page.Documents {
-		if sk, ok := d.Value["sourceKey"].([]any); ok {
-			keys[i] = sk
-		} else {
-			keys[i] = d.Key
-		}
-		if sv, ok := d.Value["sourceVersion"].(float64); ok && sv >= 0 {
-			expVersions[i] = uint64(sv)
-			hasExp[i] = true
-		}
-	}
-	fetched, err := ks.GetMany(ctx, keys)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Document[T], 0, len(fetched))
-	for i, doc := range fetched {
-		if doc == nil {
-			continue
-		}
-		if !opts.SkipSourceVerify && hasExp[i] && doc.Version.Position < expVersions[i] {
-			continue
-		}
-		out = append(out, *doc)
-	}
-	return out, nil
 }
 
 func applyPutOpts(args map[string]any, opts []PutOption) error {

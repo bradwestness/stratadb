@@ -12,7 +12,8 @@ use common::{PreparedRunner, prepare_runners, repo_root};
 use serde_json::json;
 use strata_conformance::{
     ConformanceOrchestrator, FaultProxy, StdioRunner, load_scenarios_from_dir,
-    verify_cross_language_crud, verify_field_naming_parity, verify_key_encoding_parity,
+    verify_cross_language_crud, verify_cross_language_field_encryption, verify_field_naming_parity,
+    verify_key_encoding_parity,
 };
 use strata_server::RunningNode;
 use strata_server::config::dev_config;
@@ -123,6 +124,9 @@ async fn cross_language_conformance_matrix_verifies_all_installed_sdks() {
         verify_cross_language_crud(writer, reader, &tag)
             .await
             .unwrap_or_else(|e| panic!("cross-language CRUD {tag} failed: {e}"));
+        verify_cross_language_field_encryption(writer, reader, &tag)
+            .await
+            .unwrap_or_else(|e| panic!("cross-language FieldEncryptor {tag} failed: {e}"));
     }
 
     for runner in runners {

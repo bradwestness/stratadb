@@ -5,7 +5,9 @@ use bytes::Bytes;
 use serde_json::Value;
 use strata_conformance::protocol::RunnerResponse;
 use strata_keys::{KeyElement, KeyPattern, PatternElem};
-use stratadb_client::{ClientError, DocVersion, PatchOp};
+use stratadb_client::{
+    AesGcmFieldEncryptor, ClientError, DocVersion, EncryptedFieldEnvelope, PatchOp,
+};
 use uuid::Uuid;
 
 pub(crate) fn parse_typed_element(item: &Value) -> Result<KeyElement> {
@@ -189,4 +191,52 @@ pub(crate) fn hex_decode(hex: &str) -> Result<Vec<u8>> {
         out.push(u8::from_str_radix(s, 16)?);
     }
     Ok(out)
+}
+
+pub(crate) fn handle_encrypt_field(args: &Value) -> RunnerResponse {
+    let key_id = args.get("key_id").and_then(Value::as_str).unwrap_or("");
+    let key_hex = args.get("key_hex").and_then(Value::as_str).unwrap_or("");
+    let aad = args.get("aad").and_then(Value::as_str).unwrap_or("");
+    let value = args.get("value").cloned().unwrap_or(Value::Null);
+    let Ok(raw_key) = hex_decode(key_hex) else {
+        return RunnerResponse::failure("InvalidArgument", "BAD_HEX", "invalid key_hex", false, 1);
+    };
+    let enc = match AesGcmFieldEncryptor::new(key_id, &raw_key) {
+        Ok(enc) => enc,
+        Err(err) => return map_client_error(&err, 1),
+    };
+    match enc.encrypt_value(&value, aad) {
+        Ok(envelope) => RunnerResponse::success(serde_json::json!({ "envelope": envelope }), 1),
+        Err(err) => map_client_error(&err, 1),
+    }
+}
+
+pub(crate) fn handle_decrypt_field(args: &Value) -> RunnerResponse {
+    let key_id = args.get("key_id").and_then(Value::as_str).unwrap_or("");
+    let key_hex = args.get("key_hex").and_then(Value::as_str).unwrap_or("");
+    let aad = args.get("aad").and_then(Value::as_str).unwrap_or("");
+    let Ok(raw_key) = hex_decode(key_hex) else {
+        return RunnerResponse::failure("InvalidArgument", "BAD_HEX", "invalid key_hex", false, 1);
+    };
+    let enc = match AesGcmFieldEncryptor::new(key_id, &raw_key) {
+        Ok(enc) => enc,
+        Err(err) => return map_client_error(&err, 1),
+    };
+    let envelope: EncryptedFieldEnvelope =
+        match serde_json::from_value(args.get("envelope").cloned().unwrap_or(Value::Null)) {
+            Ok(env) => env,
+            Err(err) => {
+                return RunnerResponse::failure(
+                    "InvalidArgument",
+                    "BAD_ENVELOPE",
+                    err.to_string(),
+                    false,
+                    1,
+                );
+            }
+        };
+    match enc.decrypt_value(&envelope, aad) {
+        Ok(value) => RunnerResponse::success(serde_json::json!({ "value": value }), 1),
+        Err(err) => map_client_error(&err, 1),
+    }
 }
