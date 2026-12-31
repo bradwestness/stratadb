@@ -2,12 +2,10 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now - Ecosystem, Multi-Region Extensions & Developer Video Series
+## Now - Ecosystem & Multi-Region Extensions
 
 - Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
 - Active-passive automated DR failover orchestration and cross-region read replicas.
-- **Focused YouTube Demo Series (Now — Core Quickstart & Differentiators):**
-  - *One Commit Log for Everything*: Live `Watch` queries (`ENTERED`/`UPDATED`/`LEFT`), `LiveChangeFeedProcessor` + dead-letter replay, key version `History`, point-in-time `Get(as_of_micros)`, and server-side `Aggregate` pushdown.
 
 ## Next - Operations, Performance & Multi-Tenant Demos
 
