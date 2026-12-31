@@ -27,7 +27,9 @@ mod security;
 mod tests;
 pub use dr::{
     DEFAULT_MIRROR_DEBOUNCE_MS, DEFAULT_MIRROR_RECONCILE_INTERVAL_SECS,
-    DEFAULT_REPLICA_POLL_INTERVAL_MS, DrConfig, DrRole,
+    DEFAULT_REPLICA_POLL_INTERVAL_MS, DEFAULT_WITNESS_LEASE_TTL_MS,
+    DEFAULT_WITNESS_RENEW_INTERVAL_MS, DEFAULT_WITNESS_SAFETY_MARGIN_MS,
+    DEFAULT_WITNESS_TAKEOVER_GRACE_MS, DrConfig, DrRole, DrWitnessConfig,
 };
 pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
@@ -345,7 +347,7 @@ impl LogAdapterKind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum PrimaryStoreConfig {
     Filesystem(FilesystemConfig),
@@ -353,26 +355,26 @@ pub enum PrimaryStoreConfig {
     Cloud(CloudStoreConfig),
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FilesystemConfig {
     pub adapter: FilesystemTag,
     pub path: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FilesystemTag {
     Filesystem,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MemoryConfig {
     pub adapter: MemoryTag,
     #[serde(default = "default_single_zone")]
     pub redundancy: Redundancy,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MemoryTag {
     Memory,

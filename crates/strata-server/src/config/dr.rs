@@ -1,11 +1,14 @@
 //! Disaster recovery (DR) role, mirroring cadence, and read-replica settings (`[dr]`).
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+
+use super::PrimaryStoreConfig;
 
 /// Default cross-region read-replica polling interval in milliseconds.
 pub const DEFAULT_REPLICA_POLL_INTERVAL_MS: u64 = 1_000;
@@ -15,6 +18,18 @@ pub const DEFAULT_MIRROR_RECONCILE_INTERVAL_SECS: u64 = 60;
 
 /// Default debounce window for coalescing event-driven DR mirror flushes in milliseconds.
 pub const DEFAULT_MIRROR_DEBOUNCE_MS: u64 = 100;
+
+/// Default 3rd-region DR witness lease TTL in milliseconds (30 seconds).
+pub const DEFAULT_WITNESS_LEASE_TTL_MS: u64 = 30_000;
+
+/// Default 3rd-region DR witness lease renewal / poll interval in milliseconds (5 seconds).
+pub const DEFAULT_WITNESS_RENEW_INTERVAL_MS: u64 = 5_000;
+
+/// Default local pre-expiry primary fencing safety margin in milliseconds (5 seconds).
+pub const DEFAULT_WITNESS_SAFETY_MARGIN_MS: u64 = 5_000;
+
+/// Default standby takeover grace period past lease expiry in milliseconds (2 seconds).
+pub const DEFAULT_WITNESS_TAKEOVER_GRACE_MS: u64 = 2_000;
 
 /// Operating DR role for a `strata-node` instance (`[dr].role`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
@@ -35,6 +50,67 @@ impl DrRole {
             Self::Active => 0,
             Self::ReadReplica => 1,
         }
+    }
+}
+
+/// Optional 3rd-region [`strata_substrate::ObjectStore`] CAS witness-lease configuration
+/// (`[dr.witness]`) enabling split-brain-free automated DR failover.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrWitnessConfig {
+    /// 3rd-region object store hosting `dr/lease.json` via CAS (`OS1`–`OS3`).
+    pub store: PrimaryStoreConfig,
+    /// Logical region identifier for lease ownership (defaults to `node.zone` when empty).
+    #[serde(default)]
+    pub region_id: String,
+    /// Witness lease TTL in milliseconds (`>= 500`, default `30_000`).
+    #[serde(default = "default_witness_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    /// Renewal (active) / monitor (read-replica) poll interval in milliseconds (`>= 50`, default `5_000`).
+    #[serde(default = "default_witness_renew_interval_ms")]
+    pub renew_interval_ms: u64,
+    /// Pre-expiry primary fencing margin in milliseconds (`< lease_ttl_ms`, default `5_000`).
+    #[serde(default = "default_witness_safety_margin_ms")]
+    pub safety_margin_ms: u64,
+    /// Post-expiry standby takeover grace window in milliseconds (default `2_000`).
+    #[serde(default = "default_witness_takeover_grace_ms")]
+    pub takeover_grace_ms: u64,
+    /// Opt-in automated standby promotion when the active primary's witness lease expires.
+    #[serde(default)]
+    pub auto_promote: bool,
+    /// Optional target owner node ID stamped on promoted heads (defaults to `node.node_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_owner_node_id: Option<String>,
+    /// Optional replica set stamped on promoted heads (defaults to `[target_owner_node_id]`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub new_replicas: BTreeSet<String>,
+}
+
+impl DrWitnessConfig {
+    /// Validates witness lease timing invariants so the primary always fences strictly before expiry.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.lease_ttl_ms >= 500,
+            "dr.witness.lease_ttl_ms must be >= 500"
+        );
+        ensure!(
+            self.renew_interval_ms >= 50,
+            "dr.witness.renew_interval_ms must be >= 50"
+        );
+        ensure!(
+            self.safety_margin_ms < self.lease_ttl_ms,
+            "dr.witness.safety_margin_ms must be < dr.witness.lease_ttl_ms"
+        );
+        ensure!(
+            self.renew_interval_ms < self.lease_ttl_ms,
+            "dr.witness.renew_interval_ms must be < dr.witness.lease_ttl_ms"
+        );
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn renew_interval(&self) -> Duration {
+        Duration::from_millis(self.renew_interval_ms)
     }
 }
 
@@ -63,6 +139,9 @@ pub struct DrConfig {
     /// Optional default bounded-staleness limit (ms) enforced on read-replica queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_max_staleness_ms: Option<u64>,
+    /// Optional 3rd-region CAS witness configuration (`[dr.witness]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Box<DrWitnessConfig>>,
 }
 
 impl Default for DrConfig {
@@ -75,12 +154,13 @@ impl Default for DrConfig {
             mirror_reconcile_interval_secs: DEFAULT_MIRROR_RECONCILE_INTERVAL_SECS,
             mirror_debounce_ms: DEFAULT_MIRROR_DEBOUNCE_MS,
             default_max_staleness_ms: None,
+            witness: None,
         }
     }
 }
 
 impl DrConfig {
-    /// Validates timing bounds and staleness settings.
+    /// Validates timing bounds, staleness settings, and optional witness lease config.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.replica_poll_interval_ms >= 10,
@@ -94,6 +174,9 @@ impl DrConfig {
             self.default_max_staleness_ms != Some(0),
             "dr.default_max_staleness_ms must be >= 1 when set"
         );
+        if let Some(witness) = &self.witness {
+            witness.validate()?;
+        }
         Ok(())
     }
 
@@ -129,6 +212,22 @@ const fn default_mirror_debounce_ms() -> u64 {
     DEFAULT_MIRROR_DEBOUNCE_MS
 }
 
+const fn default_witness_lease_ttl_ms() -> u64 {
+    DEFAULT_WITNESS_LEASE_TTL_MS
+}
+
+const fn default_witness_renew_interval_ms() -> u64 {
+    DEFAULT_WITNESS_RENEW_INTERVAL_MS
+}
+
+const fn default_witness_safety_margin_ms() -> u64 {
+    DEFAULT_WITNESS_SAFETY_MARGIN_MS
+}
+
+const fn default_witness_takeover_grace_ms() -> u64 {
+    DEFAULT_WITNESS_TAKEOVER_GRACE_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +259,28 @@ default_max_staleness_ms = 5000
         let mut bad_stale = cfg;
         bad_stale.default_max_staleness_ms = Some(0);
         assert!(bad_stale.validate().is_err());
+
+        let witness_toml = r#"
+role = "read-replica"
+generation = 1
+
+[witness]
+region_id = "eu-west-1"
+lease_ttl_ms = 2000
+renew_interval_ms = 200
+safety_margin_ms = 400
+takeover_grace_ms = 200
+auto_promote = true
+
+[witness.store]
+adapter = "memory"
+"#;
+        let wcfg: DrConfig = toml::from_str(witness_toml).expect("parse witness dr config");
+        wcfg.validate().expect("valid witness config");
+        assert!(wcfg.witness.as_ref().expect("witness").auto_promote);
+
+        let mut bad_margin = wcfg;
+        bad_margin.witness.as_mut().unwrap().safety_margin_ms = 2000;
+        assert!(bad_margin.validate().is_err());
     }
 }

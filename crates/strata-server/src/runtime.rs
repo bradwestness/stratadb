@@ -46,6 +46,7 @@ pub(crate) mod repl_runtime;
 mod replica_reads;
 pub(crate) mod replica_runtime;
 mod startup_helpers;
+pub(crate) mod witness_runtime;
 use liveness_runtime::build_liveness_renewer;
 #[cfg(test)]
 use liveness_runtime::spawn_liveness_task;
@@ -188,12 +189,21 @@ impl RunningNode {
             .await;
         let _ = discovery_runtime::refresh_peers_once(&ctx).await;
         let started = Box::pin(security.start_services(listener, &ctx, &cfg.network)).await?;
-        let bg_tasks = spawn_background_tasks(
+        let mut bg_tasks = spawn_background_tasks(
             &ctx,
             shared_renewer,
             started.jwks_task,
             cfg.network.group_depth,
         );
+        if let Some(witness_task) = witness_runtime::start_active_witness_task(
+            &ctx,
+            cfg.network.security.as_deref(),
+            ctx.subscribe_shutdown(),
+        )
+        .await?
+        {
+            bg_tasks.push(witness_task);
+        }
         let bootstrap_archive_task = bootstrap_archive.map(|archive| archive.spawn(&ctx));
 
         let running = Self {
