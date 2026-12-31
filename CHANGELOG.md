@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **Scaling Modes, KEDA Autoscaling & Protocol Specification Documentation (`specs/`, `docs/`):**
+  - Updated `specs/proto.md`, `specs/protocol.md`, and `specs/client-behavior.md` with the `StrataFeed::Consume` competing-consumer protocol, bounded ack-bitmap durability contract, stateless auto-split/rebalance/zero-fence handoff, remote warm followers, zone-aware `PartitionRoute`, `DeleteRange`, `SetUpgradeGate`/`GetUpgradeGate`, `ApplySchema.access`, and cross-SDK AES-256-GCM `$strata_enc` field encryption.
+  - Added side-by-side Consumer Modes (`Consume(KEY_STICKY)` vs `Consume(UNORDERED)` vs `Subscribe` vs `Watch`) and Host Scaling Profiles (`object` vs `memory-object` vs `full`) trade-off matrices in `docs/architecture.md`, `CompetingFeedConsumer` + `DeleteRange` + `access:` examples in `docs/querying.md`, KEDA & `UpgradeGate` operational references in `docs/operations.md`, and ready-to-use Kubernetes `Deployment` + `DrainNode` + KEDA `ScaledObject` manifests for both consumer fleets and stateless `strata-node` hosts in `docs/deployment.md`.
+
 - **Server RPC, HTTP Gateway & Rust `stratadb-client` parity (`strata-proto`, `stratadb-node`, `stratadb-server`, `stratadb-client`):**
   - Added live `StrataData::DeleteRange` across primary `Full`, dynamic `Full`, and stateless (`object` / `memory-object`) partitions (with bounded `max_deletes`, cross-partition `has_more`/`next_start_key` cursoring, and internal `\x01idx:` local-index protection), plus `StrataAdmin::SetUpgradeGate` / `GetUpgradeGate` pausing background automation in both `elasticity_runtime` and `repl_runtime`.
   - Wired declarative namespace RBAC (`ApplySchema.access`) with `AC-05` anti-self-lockout enforcement (`check_no_self_lockout`), live `ServerAuth` reload, object-store persistence (`gen-{g}/catalog/{namespace}/_access.json`), and startup reload; exported `strata_clock_skew_clamps_total` from `BoundedHlc::skew_clamps()` across Prometheus and OTLP.

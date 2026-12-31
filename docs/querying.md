@@ -12,6 +12,11 @@ Keyspaces, key hierarchies, tier profiles, TTLs, and secondary indexes are decla
 ```yaml
 namespace: storefront
 
+access:
+  read: ["storefront.reader"]
+  write: ["storefront.writer"]
+  admin: ["storefront.admin"] # validated against AC-05 self-lockout on ApplySchema
+
 keyspaces:
   products:
     tier_profile: full
@@ -130,24 +135,69 @@ if let Some(metrics) = &page.metrics {
 }
 ```
 
-### Pull Change Feed with Consumer Groups
+### Bounded Range Deletion (`DeleteRange`)
+
+Delete up to `max_deletes` (default `256`, max `4,096`) live documents in a half-open key range `[start_key, end_key)` while atomically removing their local secondary index entries:
 
 ```rust
-// Search indexer, cache invalidator, and analytics warehouse each read at their own pace
-let mut stream = products
-    .subscribe("search-indexer")
-    .from_beginning()
-    .start()
+let mut start = Some(vec![KeyElement::str("electronics"), KeyElement::str("legacy")]);
+let end = Some(vec![KeyElement::str("electronics"), KeyElement::str("legacy~")]);
+loop {
+    let res = client
+        .delete_range(&products_ks, start.as_deref(), end.as_deref(), 500, None)
+        .await?;
+    if !res.has_more {
+        break;
+    }
+    start = res.next_start_key_tuple;
+}
+```
+
+### Pull Change Feed (`Subscribe`) vs. Brokerless Competing Consumers (`Consume`)
+
+- Use **`CompetingFeedConsumer` (`StrataFeed::Consume`)** when you want **KEDA-friendly horizontal worker scaling beyond physical partition count (`N >> P`)** with zero external broker:
+  - **`ConsumeMode::KeySticky` (default):** Strict per-key ordering while fanning out distinct keys across all workers.
+  - **`ConsumeMode::Unordered`:** Maximum concurrency even on a single hot key for idempotent handlers.
+  - Graceful `drain()` on `SIGTERM` immediately releases in-flight leases and refunds delivery attempts so scale-in never triggers false poison DLQ entries.
+- Use **`Subscribe` + `LiveFeedProcessor`** when you need strict cross-key per-partition commit ordering (`<= P` workers via `{ks}.leases.{consumer}`).
+
+```rust
+// Brokerless competing consumer: 50 KEDA pods can process a 1-partition keyspace concurrently
+let mut consumer = CompetingFeedConsumer::new(
+    client.clone(),
+    orders_ks.clone(),
+    "fulfillment-workers",
+    "pod-fulfillment-7f9b",
+    CompetingConsumerConfig::default(), // ConsumeMode::KeySticky, 30s lease, 5 max attempts
+);
+
+let outcome = consumer
+    .poll_and_process(16, |ev| async move {
+        // Process ev.change; returning Ok(()) acks, Err(msg) nacks/requeues (DLQ after max attempts)
+        handle_order_event(&ev.change).await
+    })
     .await?;
 
-while let Some(event) = stream.next().await? {
-    match event.kind {
-        ChangeKind::Upsert { old, new } => { /* update search document */ }
-        ChangeKind::Delete { old, reason } => {
-            // `old` is always present; `reason` distinguishes Explicit vs Expired (TTL)
-        }
+// On Kubernetes SIGTERM / preStop: release in-flight leases with attempt refund
+consumer.drain().await?;
+```
+
+```rust
+// Strict per-partition ordered pull stream (Subscribe)
+let mut stream = client
+    .subscribe(
+        &products_ks,
+        "search-indexer",
+        FeedStartMode::Beginning,
+        OnPositionExpired::Stop,
+        128,
+    )
+    .await?;
+
+while let Some(item) = stream.next_event().await? {
+    if let FeedItemEvent::Change(ev) = item {
+        // ev.old_json is always populated on deletes; ev.is_delete distinguishes deletes
     }
-    stream.checkpoint(event.position).await?;
 }
 ```
 

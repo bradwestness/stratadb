@@ -8,8 +8,8 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 
 - `proto/strata/v1/types.proto` — Shared keys, ranges, enums, documents, write options, cursors, metrics, schemas.
 - `proto/strata/v1/errors.proto` — Typed gRPC status detail messages (`Moved`, `NotOwner`, `VersionConflict`, `ConditionFailed`, `PatchFailed`, `Unavailable`, `RetryAfter`, `LimitExceeded`, `PositionExpired`, `SplitInProgress`).
-- `proto/strata/v1/document.proto` — `service StrataData` (point reads/writes, batches, scans, explain, `GetMany`, snapshot).
-- `proto/strata/v1/feed.proto` — `service StrataFeed` (pull change feed `Subscribe`).
+- `proto/strata/v1/document.proto` — `service StrataData` (point reads/writes, `DeleteRange`, batches, scans, explain, `GetMany`, snapshot, `History`, `Aggregate`).
+- `proto/strata/v1/feed.proto` — `service StrataFeed` (pull change feed `Subscribe`, live queries `Watch`, brokerless competing-consumer `Consume`, checkpoints).
 - `proto/strata/v1/admin.proto` — `service StrataAdmin` (health, routing, keyspace/schema/index lifecycle, splits, consumer registry, operator commands).
 - `proto/strata/testing/v1/test_control.proto` — `service TestControl`, compiled **only** behind the `test-hooks` cargo feature and never shipped in release builds.
 
@@ -70,10 +70,13 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 | `Put` | Unary | Inserts or replaces a document. Supports `if_version`, `durability`, `idempotency_key`, `expiry`. Returns `WriteResponse(version, timestamp_us, existed)`. |
 | `Patch` | Unary | Applies an ordered list of JSON Patch ops (`SET`, `ADD`, `APPEND`, `REMOVE`, `REPLACE`, `INCREMENT`, `MOVE`) with optional CEL `condition` over `doc`. Missing document returns `NOT_FOUND` (`DOCUMENT_NOT_FOUND`). `INCREMENT` on an absent member starts from `0`. |
 | `Delete` | Unary | Deletes a key. Unconditional delete of a missing key succeeds with `existed = false` without writing a log entry. Deleting an existing key logs a tombstone with the full previous document (`I14`). |
+| `DeleteRange` | Unary | Bounded half-open range deletion over `[start_key, end_key)` (`max_deletes` default `256`, max `4096`). Atomically deletes matching live documents and their local secondary index entries (`I11`), confirms linearizable authority on empty ranges (`I5`), and returns `(deleted_count, has_more, next_start_key, committed_versions, achieved_durability)`. Non-idempotent (no `idempotency_key`). |
 | `Batch` | Unary | Atomic multi-key mutation (`<= 100` ops, `<= 8 MiB`) restricted to keys sharing one `group_depth` transaction-group prefix. All preconditions and patches evaluate sequentially; any failure rolls back the entire batch. |
 | `Scan` | Server stream | Single-partition range or skip-scan over `(partition_id, pattern, filter, limit, consistency, populate_metrics, resume_after)`. Streams `DocumentBatch` frames (`<= 256` docs or `1 MiB` per batch), carrying `examined`, `filter_errors`, `last_key`, and (on the final batch when `populate_metrics = true`) `QueryMetrics`. |
-| `Explain` | Unary | Returns partition pruning, skip-scan level count, and routing version without executing a `Scan`. |
+| `Explain` | Unary | Returns partition pruning, skip-scan level count, `index_hint` resolution, `reverse`, `skip_scan_fallback_threshold`, and routing version without executing a `Scan`. |
 | `Snapshot` | Server stream | Single-partition consistent cut at one `snapshot_position` served by the owner in key order (skipping expired documents), returning `snapshot_position` and `resume_after` for gap-free `Snapshot → Subscribe` handoff. |
+| `History` | Unary | Chronological committed versions and delete tombstones for an exact key (`since_micros`, `as_of_micros`, `limit`, `reverse`). |
+| `Aggregate` | Unary | Server-side `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` pushdown with optional `group_by` (max `10,000` buckets), returning per-bucket `sample_counts` so multi-partition clients compute exact weighted `AVG`. |
 
 ### 3.1 CEL Filter Environment
 
@@ -88,13 +91,30 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 
 | RPC | Kind | Semantics |
 |---|---|---|
-| `Subscribe` | Server stream | Single-partition stateless pull change stream over `(partition_id, start_mode: NOW | AFTER_POSITION, after_position, key_filter, max_batch_size, consumer)`. |
+| `Subscribe` | Server stream | Single-partition stateless pull change stream over `(partition_id, start_mode: NOW | AFTER_POSITION, after_position, key_filter, max_batch_size, consumer)`. Strict per-partition sequential ordering. |
+| `Watch` | Server stream | Live membership query (`ENTERED`, `UPDATED`, `LEFT`) over a `KeyPattern` + optional `filter_cel`, with optional gap-free `include_initial` snapshot cut (`initial_sync_complete`). |
+| `Consume` | Bi-di stream | Brokerless competing-consumer dispatch over a partition (`KEY_STICKY` default or `UNORDERED`). Decouples consumer worker concurrency from physical partition count without an external broker. |
+| `Checkpoint` / `GetCheckpoints` | Unary | Stores and reads durable per-consumer partition checkpoints. |
+
+### 4.1 `Subscribe` Semantics
 
 - Streams `ChangeBatch` messages containing `records: repeated ChangeRecord` (`operation`, `key`, `new_document`, `old_document`, `version`, `timestamp_us`, `position`, `op_index`, `reason`), `last_position`, and optional `lineage: LineageEvent(seal_position, children: repeated ChildPartition)`.
 - **Heartbeats:** Every `1 s` while idle or filtering entries, the server sends an empty `ChangeBatch` advancing `last_position` past barriers, noops, and filtered-out records.
 - **Historical & non-replica serving:** Any node may serve archived history up to `archived_hwm`, then close with `NotOwner` replica hints for live tailing.
 - **Consumer field:** `consumer` registers/updates the consumer group's lag and `last_active_at` in the registry (throttled to at most once every `60 s`); the server stores **no** resumable cursor per stream.
 - **Retention expiry:** If `after_position` predates retained history, returns `OUT_OF_RANGE` with `PositionExpired(earliest_available)`.
+
+### 4.2 `Consume` (Brokerless Competing Consumers)
+
+- **Client messages (`ConsumeClientMsg`):**
+  - `Open(keyspace, partition_id, consumer_group, worker_id, mode: KEY_STICKY | UNORDERED, max_in_flight, visibility_timeout_ms, max_delivery_attempts, start_mode)` — registers a worker session and grants initial pull credits.
+  - `GrantCredits(credits)` — replenishes pull credits as the worker finishes records.
+  - `Ack(delivery_ids)` — marks leased records completed and advances the contiguous ack-bitmap watermark.
+  - `Nack(delivery_ids, requeue, reason)` — releases records immediately (`requeue = true`) or sends directly to the consumer's dead-letter keyspace (`requeue = false`).
+  - `ExtendLease(delivery_ids, extend_ms)` — extends visibility timeout for long-running handlers.
+  - `Drain` — graceful scale-in: releases all in-flight leases held by this worker immediately and **refunds** their delivery attempts so KEDA scale-in never triggers false poison DLQ entries.
+- **Server messages (`ConsumeServerMsg`):** `Deliver(LeasedChangeEvent)` (carrying `delivery_id`, `attempt`, `lease_expires_at_ms`, and the `ChangeEvent`), `Heartbeat`, and `PartitionSealed(child_partition_ids)` (emitted once all pre-seal entries have been acked/dead-lettered).
+- **HTTP-JSON Gateway endpoints:** For non-gRPC SDKs, `StrataFeed/ConsumePull`, `ConsumeAck`, `ConsumeNack`, `ConsumeExtendLease`, and `ConsumeRelease` expose the exact same server-side dispatcher semantics over unary HTTP-JSON.
 
 ---
 
@@ -103,18 +123,19 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 | RPC | Auth Level | Semantics |
 |---|---|---|
 | `Health` | Open / Read | Returns node ID, zone, `node_epoch`, readiness, and partition health counts without calling external dependencies. |
-| `GetRouting` | Read | Returns routing table (`version`, `min_version` wait support, `version` lookup for `ChangeFeedStart.Beginning`, sorted partition bounds, and `NodeInfo` endpoints/zones). |
+| `GetRouting` | Read | Returns routing table (`version`, `min_version` wait support, `version` lookup for `ChangeFeedStart.Beginning`, sorted partition bounds, `owner_addr`, `owner_zone`, `replica_addrs`, and `replica_zones` for same-zone `EVENTUAL` routing). |
 | `GetKeyspace` | Read | Returns `KeyspaceSpec`, `schema_version`, `state_version`, index states (`IndexStatus`), and per-partition `tier_profile` rollout progress. |
 | `CreateKeyspace` | Admin | Allocates `keyspace_id`, creates initial partition(s) (optionally pre-split via `split_points`), writes schema and routing v1. |
 | `AlterKeyspace` | Admin | Mutates mutable settings (`retention_class`, `default_ttl_s`, `pitr_window_s`, `tier_profile`, index add/drop). For `tier_profile` changes, validates live node capabilities (at least one log-device node per `target_rf` zone for `full`; rejects unmet prerequisites with `PROFILE_PREREQUISITES`). |
-| `ApplySchema` | Admin | Declarative schema-as-code plan/apply (`dry_run`, `expected_schema_versions`, desired namespaces/keyspaces/indexes/drops/undrops). Returns per-item actions (`CREATE`, `ALTER` with `ProfileChangePlan`, `DROP`, `UNDROP`, `UNCHANGED`, `REJECT`). Any `REJECT` blocks the entire apply; re-runs are idempotent. Rejects any change removing the caller's own `admin` role. |
+| `ApplySchema` | Admin | Declarative schema-as-code plan/apply (`dry_run`, `expected_schema_versions`, desired namespaces/keyspaces/indexes/drops/undrops, optional namespace `access` RBAC grants persisted at `gen-{g}/catalog/{ns}/_access.json`). Returns per-item actions (`CREATE`, `ALTER` with `ProfileChangePlan`, `DROP`, `UNDROP`, `UNCHANGED`, `REJECT`). Any `REJECT` blocks the entire apply; re-runs are idempotent. Rejects any `access` change removing the caller's own `admin` role (`AC-05`). |
 | `DropKeyspace` / `UndropKeyspace` | Admin | Soft-drops a keyspace (with configurable grace period `purge_after`) or restores it before purge. Data/feed requests on a soft-dropped keyspace fail with `NOT_FOUND` (`KEYSPACE_DROPPED`, `purge_after` metadata). |
 | `Split` | Admin | Triggers an immediate metadata-only split on a partition (optional explicit `split_key`). |
 | `EnsureConsumer` | **Read** | Idempotently registers a consumer group and creates `{ks}.leases.{consumer}` and `{ks}.deadletter.{consumer}` internal keyspaces. Requires only namespace `read`. Returns `recreated = true` if a 30-day drop marker existed. |
 | `ListConsumers` | Read | Lists consumer groups with `created_by`, `recent_principals` (newest 10), `last_active_at`, lag, `dead_letter_count`, `drop_after`, and `drop_pending` (true past 80% of `consumer_group_ttl`). |
 | `DropConsumer` | Admin | Immediately deletes a consumer group and its lease/dead-letter keyspaces (no undrop window). Refuses with `FAILED_PRECONDITION` (`CONSUMER_IN_USE`) unless `force = true` if active within `10 min` or dead letters remain. |
 | `GetIndexAdvice` | Read | Merges per-node sampled query-shape summaries (`advice/`) to rank high-waste query shapes (stripped of literal document values) and suggest schema snippets. |
-| `DrainNode` / `Scrub` / `RestoreToPoint` / `RestoreCluster` / `UnsafeRecover` | Cluster Admin | Operator lifecycle, integrity scrubbing, PITR restore, cold cross-cloud restore, and break-glass recovery (all emit immutable `audit/` records). |
+| `SetUpgradeGate` / `GetUpgradeGate` | Cluster Admin / Read | Pauses or resumes automated background membership reconciliation, auto-splitting, and rebalancing during rolling upgrades (`reason` required on write; emits an immutable `audit/` record). |
+| `DrainNode` / `Scrub` / `RestoreToPoint` / `RestoreCluster` / `UnsafeRecover` | Cluster Admin | Operator lifecycle (including zero-fence stateless handoff, scale-to-zero fold, and `drain=false` re-activation), integrity scrubbing, PITR restore, cold cross-cloud restore, and break-glass recovery (all emit immutable `audit/` records). |
 
 ---
 

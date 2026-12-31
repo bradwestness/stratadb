@@ -4,10 +4,10 @@ Language-neutral behavioral specification for all StrataDB client SDKs (Rust `st
 
 ## 1. Connections, Routing & Discovery
 
-- **Seed endpoints:** Configured with a primary `endpoint` plus optional `additional_endpoints`. Clients fetch initial topology via `StrataAdmin.GetRouting` and cache routing tables per keyspace along with node addresses and zones.
-- **Point request routing:** Clients prepend `be_u32(keyspace_id)` to the encoded user key and binary-search the cached routing table for the owning partition and node.
-  - `OWNER` reads and all writes go to the partition `owner`.
-  - `EVENTUAL` reads prefer a replica or warm follower in the client's configured `zone`, falling back to any other replica/follower, then the owner.
+- **Seed endpoints & initial routing warmup:** Configured with a primary `endpoint` plus optional `additional_endpoints`. On startup (`validate_on_start = true`, the default), clients fetch initial topology via `StrataAdmin.GetRouting` and cache sorted routing tables per keyspace along with node addresses and zones (`owner_zone`, `replica_zones`).
+- **Point request routing:** Clients prepend `be_u32(keyspace_id)` to the encoded user key and binary-search the sorted cached routing table for the owning partition and node.
+  - `OWNER` reads and all writes (`Put`, `Patch`, `Delete`, `Batch`, `DeleteRange`) go to the partition `owner`.
+  - `EVENTUAL` reads prefer a replica or warm follower in the client's configured `zone`, falling back to a same-zone owner, any other replica/follower, then the owner (falling back to the owner automatically on `Moved`/`NotOwner` bounces).
 - **Redirects & cache refresh:**
   - On `Moved`: update the routing cache (using `GetRouting(min_version = detail.routing_version)` if needed) and retry immediately.
   - On `NotOwner`: redirect to the hinted owner/replica immediately.
@@ -29,6 +29,7 @@ Language-neutral behavioral specification for all StrataDB client SDKs (Rust `st
 | Backoff | Full jitter `50 ms` → `2 s` | Server `retry_after_ms` hints scaled by `uniform(1.0, 1.2)` (never earlier than requested) |
 
 - **Automatic idempotency keys:** For every `Put`, `Patch`, `Delete`, and `Batch`, if the caller did not supply an `idempotency_key`, the SDK generates a **UUIDv7** once before the first attempt and reuses it across all retries. Caller-supplied keys are sent verbatim with no hidden prefixes.
+- **Non-idempotent `DeleteRange` safety:** Because `DeleteRange` carries no `idempotency_key`, SDKs retry pre-execution rejections (`Moved`, `NotOwner`, `Unauthenticated`, `RetryAfter`/`SplitInProgress`) but fail closed immediately with `Timeout { outcome_unknown = true }` on ambiguous transport/timeout errors so a range delete is never silently executed twice.
 - **Ambiguous write timeout (`outcome_unknown`):** If a write hits `operation_timeout`, `write_retry_window`, or `max_attempts` after at least one attempt was transmitted on the wire, the SDK raises `Timeout` with `outcome_unknown = true` so callers can distinguish "definitely not applied" from "may have committed".
 - **Token refresh (OIDC/JWT):** SDKs cache bearer tokens per client, proactively refresh `5 min` before expiry, perform **1 refresh + retry** on `UNAUTHENTICATED`, and transparently reopen `Subscribe` streams when a token expires.
 
@@ -55,8 +56,9 @@ Language-neutral behavioral specification for all StrataDB client SDKs (Rust `st
   - If any batch reports `filter_errors > 0`, log **one warning per scan** naming the keyspace, filter expression, and total error count, and increment `strata.client.scan.filter_errors`.
 - **`GetMany`:** Groups input keys by partition, executes up to **16 partition `GetMany` streams in flight**, reassembles results in the **caller's exact input order** (with `null`/`None` for missing keys and duplicated inputs preserved), and fails all-or-nothing on any final error.
 - **Index scans (`Index(name).Scan(...)`):**
-  1. Checks `IndexStatus` from `GetKeyspace` (cached `10 s`). Fails closed with `IndexNotQueryable` if state is `Missing`, `Dropping`, `Unknown`/`UNSPECIFIED`, or `Building` (unless `allow_partial = true`; `Unknown` is refused even with `allow_partial = true`).
-  2. Streams matching index entries (`{"sourceVersion": n}`) from `{ks}.{index}`, fetches source documents via `GetMany` carrying any user CEL `filter`, and when `verify = true` (default) skips re-evaluating the indexed fields if the fetched document's `version == sourceVersion` (re-verifying or dropping stale entries when versions differ).
+  1. Checks `IndexStatus` and `IndexScope` from `DescribeKeyspace` (cached `10 s`). Fails closed with `IndexNotQueryable` if state is `Missing`, `Dropping`, `Unknown`/`UNSPECIFIED`, or `Building` (unless `allow_partial = true`; `Unknown` is refused even with `allow_partial = true`).
+  2. For `Local` indexes, scans `ks` across overlapping partitions with `index_hint = name`. For `Global` indexes, paginates across all partitions of `{ks}.index.{name}` (skipping internal checkpoint keys and `dead: true` markers), fetches source documents via `GetMany` carrying any user CEL `filter`, and when `verify = true` (default) drops stale entries whose `(epoch, position)` disagrees with `(sourceEpoch, sourcePosition)` (or legacy `sourceVersion`).
+- **Client-side field encryption (`FieldEncryptor`):** All SDKs interoperate using one canonical AES-256-GCM `$strata_enc` JSON envelope (`{"$strata_enc": {"alg": "AES-256-GCM", "key_id": "...", "nonce_hex": "<24 hex>", "ciphertext_hex": "<ciphertext||16B tag>"}}`) authenticated with caller-supplied AAD.
 - **Opt-in `QueryMetrics` & client-side advice:** When `populate_metrics = true`, SDKs sum the final-batch `QueryMetrics` across all visited partitions (marking `partial = true` on early limit/cancel/error) and compute non-mutating `QueryRecommendation` items locally:
   - Split top-level `&&` filter clauses to rank equality fields by measured selectivity (at most one range field last).
   - Suggest `KeyPattern` rewrites for `key[i]` filter conditions.
@@ -126,6 +128,14 @@ A poison record MUST never stall a partition or crash a processor:
   - `Handler`: invokes user poison callback; checkpoints on success, retries with backoff on failure.
   - `Stop`: checkpoints up to the preceding record, stops processor, and faults completion with `PoisonStop`.
 - **Replay:** `replay_dead_letters` scans `{keyspace}.deadletter.{consumer}` in key order, invokes the handler per record, deletes on success (`if_version`), or increments `attempts` on failure.
+
+### 6.3 Brokerless Competing Consumer (`CompetingFeedConsumer`)
+
+When application throughput requires more concurrent workers than physical partitions (e.g. KEDA autoscaling `0 -> 50 -> 0` workers over a 1-partition keyspace), SDKs expose `CompetingFeedConsumer` backed by `StrataFeed::Consume` (gRPC bidi stream in Rust; HTTP-JSON `ConsumePull`/`ConsumeAck`/`ConsumeNack`/`ConsumeExtendLease`/`ConsumeRelease` in TypeScript, Python, Go, .NET, JVM, and Terrane):
+
+- **Default mode (`KEY_STICKY`):** Guarantees strict per-key ordering while fanning out distinct keys across any number of workers with zero partition-lease contention or rebalancing storms.
+- **Unordered mode (`UNORDERED`):** Removes per-key serialization for maximum throughput on hot keys when handlers are idempotent.
+- **Lifecycle:** Discovers all partitions of `ks`, opens credit-controlled streams, reconnects transparently on `NotOwner`/`Moved`/JWT expiry, follows `PartitionSealed` child partitions automatically, and exposes `drain()` so Kubernetes `SIGTERM`/`preStop` releases in-flight leases with attempt refund before pod exit.
 
 ---
 
