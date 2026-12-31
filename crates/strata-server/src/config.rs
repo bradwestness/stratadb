@@ -22,6 +22,7 @@ use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 
 mod dr;
 mod journal_reclaim;
+mod kms;
 mod security;
 #[cfg(test)]
 mod tests;
@@ -35,7 +36,8 @@ pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
 pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
 pub use security::{
-    AuthConfig, DEFAULT_JWKS_REFRESH_INTERVAL_SECS, KmsConfig, SecurityConfig, TlsConfig,
+    AuthConfig, DEFAULT_JWKS_REFRESH_INTERVAL_SECS, DEFAULT_KMS_CACHE_TTL_SECS, KmsConfig,
+    KmsProviderKind, SecurityConfig, TlsConfig,
 };
 
 /// Default local gRPC listen address (`127.0.0.1:7000`).

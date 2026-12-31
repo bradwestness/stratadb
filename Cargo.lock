@@ -2180,6 +2180,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratadb-kms"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stratadb-client",
+ "stratadb-node",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "stratadb-node"
 version = "0.4.0"
 dependencies = [
@@ -2237,6 +2254,7 @@ dependencies = [
  "stratadb-cloud",
  "stratadb-host",
  "stratadb-keys",
+ "stratadb-kms",
  "stratadb-node",
  "stratadb-proto",
  "stratadb-substrate",

@@ -139,7 +139,37 @@ For millisecond commits (`full` profile), run a cloud-agnostic `StatefulSet` wit
 - Pod anti-affinity across `topology.kubernetes.io/zone`
 - Standard cloud workload identity attached to the pod's ServiceAccount
 
-## 5. Distribution Targets
+## 5. Cloud KMS Envelope Encryption (`[network.security.kms]`)
+
+Enable envelope encryption at rest for every object written to object storage using `strata-kms` (`provider = "local" | "aws" | "gcp" | "azure" | "vault"`). Every object receives a fresh random 256-bit DEK wrapped by the configured KMS KEK and authenticated with the object path as AAD (`STEN` v1 framing), with an optional TTL-bounded DEK unwrap cache (`cache_ttl_secs`, default `60 s`):
+
+```toml
+# AWS KMS (SigV4; falls back to AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN)
+[network.security.kms]
+enabled = true
+provider = "aws"
+region = "us-east-1"
+key_id = "alias/stratadb-prod"
+cache_ttl_secs = 60
+
+# Google Cloud KMS REST v1 (falls back to GCP_KMS_ACCESS_TOKEN / GOOGLE_OAUTH_ACCESS_TOKEN)
+# provider = "gcp"
+# key_id = "projects/my-proj/locations/us/keyRings/strata/cryptoKeys/master"
+
+# Azure Key Vault REST API (falls back to AZURE_KEY_VAULT_ACCESS_TOKEN)
+# provider = "azure"
+# endpoint = "https://my-vault.vault.azure.net"
+# key_id = "strata-master"
+# azure_algorithm = "RSA-OAEP-256" # or "A256KW"
+
+# HashiCorp Vault Transit (falls back to VAULT_TOKEN / VAULT_NAMESPACE)
+# provider = "vault"
+# endpoint = "https://vault.internal:8200"
+# vault_mount = "transit"
+# key_id = "strata-master"
+```
+
+## 6. Distribution Targets
 
 - **Prebuilt release binaries:** GitHub Release archives (`x86_64` / `aarch64` Linux & macOS, with `SHA256SUMS.txt`) bundling both `strata-node` and `strata-cli` with all cloud adapters compiled in (`all-clouds`), plus `cargo install stratadb-server stratadb-cli`.
 - **Production distroless OCI image:** Multi-arch (`linux/amd64` + `linux/arm64`) `ghcr.io/bradwestness/stratadb` built from `deploy/Dockerfile` with all cloud adapters compiled in (`strata-node` + `strata-cli`).

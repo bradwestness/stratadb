@@ -98,7 +98,7 @@ fn wrap_store_with_kms(
     let Some(sec) = security else {
         return Ok(primary);
     };
-    let Some((key_id, kms)) = sec.kms.load_local_kms()? else {
+    let Some((key_id, kms)) = sec.kms.build_kms()? else {
         return Ok(primary);
     };
     let plain = match primary {
@@ -114,7 +114,7 @@ fn wrap_store_with_kms(
         }
     };
     Ok(ConfiguredObjectStore::Encrypted(Box::new(
-        EncryptedObjectStore::new(plain, key_id, kms),
+        EncryptedObjectStore::from_arc(plain, key_id, kms),
     )))
 }
 

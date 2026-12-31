@@ -2,16 +2,15 @@
 
 Strictly forward-looking plan organized in **Now / Next / Later** order for an iterative, simulation-first build. Completed milestones move to [CHANGELOG.md](CHANGELOG.md). Authoritative engineering contracts live in [specs/](specs/README.md).
 
-## Now - Ecosystem & Multi-Region Extensions
-
-- Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
-
-## Next - Connectors & Zero-Egress Lakehouse Export
+## Now - Connectors & Third-Party Ecosystem Plugins
 
 - **Connector Ecosystem (Phase 1 — Third-Party Ecosystem Plugins):**
   - **Redpanda Connect (Benthos) Go plugin** (`stratadb` input & output built on `sdks/go`, unlocking 200+ destinations including Kafka, NATS, SQS, ClickHouse, Snowflake, Elasticsearch, and HTTP webhooks).
   - **Kafka Connect JVM plugin** (`StrataSourceConnector` via `SnapshotWithHandoff` + `Subscribe(FromCheckpoint)` and `StrataSinkConnector` via idempotent `Batch`/`Put`/`Delete` built on `sdks/jvm`).
   - **Python ELT connector** (`dlt` / Airbyte source built on `sdks/python`).
+
+## Next - Zero-Egress Lakehouse Export
+
 - **Connector Ecosystem (Phase 2 — Zero-Egress Lakehouse Export):**
   - Pure-Rust **Parquet / Apache Iceberg exporter** writing analytics tables from StrataDB change feeds & snapshots directly into the same S3/GCS/Azure object-store bucket (zero cloud egress, instant DuckDB / Trino / Spark queries).
 
