@@ -287,7 +287,8 @@ public sealed class StrataClient : IDisposable
         }
         var bodyText = payload.ToJsonString();
         var ksKey = ExtractKsKey(payload);
-        var endpoint = _routing.SelectEndpoint(ksKey, null);
+        var partitionId = payload["partition_id"]?.GetValue<string>();
+        var endpoint = _routing.SelectEndpoint(ksKey, null, partitionId);
         var deadline = isWrite ? (_operationTimeout < _writeRetryWindow ? _operationTimeout : _writeRetryWindow) : _operationTimeout;
         var sw = Stopwatch.StartNew();
         var attempts = 0;
@@ -351,11 +352,26 @@ public sealed class StrataClient : IDisposable
                 if (err.Kind is "Moved" or "NotOwner")
                 {
                     lastError = err.Message;
-                    if (!string.IsNullOrEmpty(err.RedirectEndpoint) &&
-                        (err.RedirectEndpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                         err.RedirectEndpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    var prevEp = endpoint;
+                    var cand = _routing.ResolveRedirect(ksKey, partitionId, parsed, err.RedirectEndpoint);
+                    if (!string.IsNullOrEmpty(cand) && !string.Equals(cand, prevEp, StringComparison.OrdinalIgnoreCase))
                     {
-                        endpoint = StrataRoutingState.NormalizeUrl(err.RedirectEndpoint);
+                        endpoint = cand;
+                    }
+                    else if (!string.Equals(path, "/strata.v1.StrataAdmin/GetRouting", StringComparison.Ordinal))
+                    {
+                        try
+                        {
+                            var ksObj = payload["keyspace"] as JsonObject;
+                            var ns = ksObj?["namespace"]?.GetValue<string>() ?? DefaultNamespace;
+                            var ks = ksObj?["keyspace"]?.GetValue<string>() ?? DefaultKeyspace;
+                            await GetRoutingAsync(ns, ks, ct);
+                            endpoint = _routing.SelectEndpoint(ksKey, null, partitionId);
+                        }
+                        catch
+                        {
+                            // Best-effort refresh; retry loop backs off.
+                        }
                     }
                     if (immediateRedirects < StrataRoutingState.MaxImmediateRedirects)
                     {

@@ -57,9 +57,12 @@ export class RpcTransport {
     const bodyText = JSON.stringify(payload);
     const ksRef = (payload.keyspace as KeyspaceRef | undefined) ??
       this.cfg.defaultKeyspace;
-    let endpoint = this.cfg.routing.selectEndpoint(
-      `${ksRef.namespace}/${ksRef.keyspace}`,
-    );
+    const ksKey = `${ksRef.namespace}/${ksRef.keyspace}`;
+    const partitionId = typeof payload.partition_id === "string" &&
+        payload.partition_id.length > 0
+      ? payload.partition_id
+      : undefined;
+    let endpoint = this.cfg.routing.selectEndpoint(ksKey, partitionId);
     const maxAttempts = this.cfg.maxRetries + 1;
     const deadlineMs = isWrite
       ? Math.min(this.cfg.operationTimeoutMs, this.cfg.writeRetryWindowMs)
@@ -142,8 +145,37 @@ export class RpcTransport {
         const err = mapHttpStatusToError(resp.status, parsed, attempts);
         if (err.kind === "Moved" || err.kind === "NotOwner") {
           lastError = err.message;
-          if (err.redirectEndpoint && isHttpEndpoint(err.redirectEndpoint)) {
-            endpoint = normalizeEndpointUrl(err.redirectEndpoint);
+          const prevEndpoint = endpoint;
+          if (
+            parsed && typeof parsed.moved === "object" && parsed.moved !== null
+          ) {
+            this.cfg.routing.updateRoutes(
+              ksKey,
+              parsed.moved as Record<string, unknown>,
+            );
+          }
+          const redirected = extractRedirectEndpoint(
+            parsed,
+            err.redirectEndpoint,
+          );
+          if (redirected) {
+            endpoint = redirected;
+          } else {
+            const fromCache = this.cfg.routing.selectEndpoint(
+              ksKey,
+              partitionId,
+            );
+            if (fromCache !== prevEndpoint) {
+              endpoint = fromCache;
+            } else if (path !== "/strata.v1.StrataAdmin/GetRouting") {
+              await this.refreshRoutingBestEffort(
+                ksRef,
+                ksKey,
+                usedToken,
+                signal,
+              );
+              endpoint = this.cfg.routing.selectEndpoint(ksKey, partitionId);
+            }
           }
           if (immediateRedirects < MAX_IMMEDIATE_REDIRECTS) {
             immediateRedirects++;
@@ -193,6 +225,59 @@ export class RpcTransport {
       attempts,
     });
   }
+
+  private async refreshRoutingBestEffort(
+    ksRef: KeyspaceRef,
+    ksKey: string,
+    token: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      const seed = this.cfg.routing.selectEndpoint(ksKey);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const r = await fetch(`${seed}/strata.v1.StrataAdmin/GetRouting`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ keyspace: ksRef }),
+        signal,
+      });
+      if (r.status === 200) {
+        const body = tryParseJson(await r.text());
+        if (body) this.cfg.routing.updateRoutes(ksKey, body);
+      }
+    } catch {
+      // Best-effort refresh; retry loop handles backoff.
+    }
+  }
+}
+
+function extractRedirectEndpoint(
+  parsed: Record<string, unknown> | null,
+  fallback?: string,
+): string | undefined {
+  if (fallback && isHttpEndpoint(fallback)) {
+    return normalizeEndpointUrl(fallback);
+  }
+  const notOwner = parsed?.not_owner as Record<string, unknown> | undefined;
+  if (notOwner) {
+    if (
+      typeof notOwner.owner_node === "string" &&
+      isHttpEndpoint(notOwner.owner_node)
+    ) {
+      return normalizeEndpointUrl(notOwner.owner_node);
+    }
+    if (Array.isArray(notOwner.replica_hints)) {
+      for (const h of notOwner.replica_hints) {
+        if (typeof h === "string" && isHttpEndpoint(h)) {
+          return normalizeEndpointUrl(h);
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function tryParseJson(raw: string): Record<string, unknown> | null {

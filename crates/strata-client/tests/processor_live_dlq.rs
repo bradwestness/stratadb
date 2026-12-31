@@ -195,11 +195,13 @@ impl StrataData for ProcessorMockNode {
             return Err(Status::permission_denied("dlq write rejected"));
         }
         self.events.lock().await.push(format!("put:{ks_name}"));
-        let mut keys = self.dlq_idem_keys.lock().await;
-        if keys.contains(&r.idempotency_key) {
-            return Err(Status::already_exists("duplicate idempotency key"));
+        if ks_name.contains(".deadletter.") {
+            let mut keys = self.dlq_idem_keys.lock().await;
+            if keys.contains(&r.idempotency_key) {
+                return Err(Status::already_exists("duplicate idempotency key"));
+            }
+            keys.push(r.idempotency_key);
         }
-        keys.push(r.idempotency_key);
         Ok(Response::new(v1::PutResponse {
             version: Some(v1::DocumentVersion {
                 epoch: 1,
@@ -380,11 +382,13 @@ async fn f09_live_processor_persists_dlq_before_checkpoint_tracks_op_index_and_f
         outcome.dead_lettered[1].idempotency_key
     );
 
-    // 2. Both DLQ PUTs occurred STRICTLY BEFORE checkpoint!
+    // 2. Lease seeding ran on start(), and both DLQ PUTs occurred STRICTLY BEFORE checkpoint!
     let evs = node.events.lock().await.clone();
     assert_eq!(
         evs,
         vec![
+            "put:default.leases.cg_dlq",
+            "put:default.leases.cg_dlq",
             "put:default.deadletter.cg_dlq",
             "put:default.deadletter.cg_dlq",
             "checkpoint",

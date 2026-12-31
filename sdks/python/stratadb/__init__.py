@@ -2,6 +2,12 @@
 
 from .auth import AccessToken, TokenCache, TokenProvider, validate_bearer_token
 from .client import MAX_CLIENT_DOC_BYTES, CallResult, StrataClient
+from .competing import (
+    CompetingBatchOutcome,
+    CompetingFeedConsumer,
+    ConsumePullResult,
+    LeasedFeedRecord,
+)
 from .crypto import FieldEncryptor
 from .errors import StrataError, map_http_status_to_error
 from .keys import (
@@ -47,11 +53,15 @@ __all__ = [
     "BatchOutcome",
     "CallResult",
     "ChangeFeedProcessor",
+    "CompetingBatchOutcome",
+    "CompetingFeedConsumer",
+    "ConsumePullResult",
     "DeleteResult",
     "DocVersion",
     "FeedRecord",
     "FieldEncryptor",
     "Keyspace",
+    "LeasedFeedRecord",
     "LiveChangeFeedProcessor",
     "MAX_CLIENT_DOC_BYTES",
     "MAX_ENCODED_KEY_BYTES",

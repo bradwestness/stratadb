@@ -3,7 +3,8 @@
 High-level StrataDB Data, Query, Change Feed, and Admin RPC client built on `stratadb/transport`.
 Provides idiomatic pure-Terrane methods for CRUD, JSON Patch, Batch, Scan, Explain, Snapshot,
 Time-Travel (`History`, `GetAsOf`), `Aggregate`, `Watch`, Change Feed (`EnsureConsumer`,
-`Subscribe`, `Checkpoint`, `GetCheckpoints`), and Keyspace/Consumer Admin lifecycle.
+`Subscribe`, `Checkpoint`, `GetCheckpoints`, `ConsumePull`, `ConsumeAck`, `ConsumeNack`,
+`ConsumeExtendLease`, `ConsumeRelease`), and Keyspace/Consumer Admin lifecycle.
 
 ## Permissions
 - Only: `alloc, clock, fs, net, rng`
@@ -155,5 +156,30 @@ Calls `/strata.v1.StrataAdmin/DropConsumer`.
 
 ### `strata_get_index_advice(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
 Calls `/strata.v1.StrataAdmin/GetIndexAdvice`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_consume_pull(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataFeed/ConsumePull` for brokerless competing-consumer dispatch (`KEY_STICKY` or `UNORDERED`).
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_consume_ack(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataFeed/ConsumeAck`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_consume_nack(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataFeed/ConsumeNack`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_consume_extend_lease(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataFeed/ConsumeExtendLease`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_consume_release(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataFeed/ConsumeRelease` for graceful KEDA scale-in lease handoff.
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `live RPC over net effect; covered by 7-language conformance suite`

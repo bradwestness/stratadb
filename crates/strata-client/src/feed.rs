@@ -280,50 +280,19 @@ impl FeedSubscription {
     }
 
     fn handle_change(&mut self, ch: v1::ChangeEvent) -> Option<FeedItemEvent> {
-        let cur = ch.cursor.unwrap_or_default();
-        if cur.epoch > 0 {
-            self.partition_epochs
-                .insert(cur.partition_id.clone(), cur.epoch);
+        let (pid, epoch, position) = ch.cursor.as_ref().map_or((String::new(), 0, 0), |c| {
+            (c.partition_id.clone(), c.epoch, c.position)
+        });
+        if epoch > 0 {
+            self.partition_epochs.insert(pid.clone(), epoch);
         }
-        let op_index = self.advance_pending_op(&cur.partition_id, cur.position);
-        let pos = LogPosition(cur.position);
-        let deliver = self
-            .cursor_set
-            .should_deliver(&cur.partition_id, &ch.encoded_key, pos);
+        let op_index = self.advance_pending_op(&pid, position);
+        let pos = LogPosition(position);
+        let deliver = self.cursor_set.should_deliver(&pid, &ch.encoded_key, pos);
         if !deliver {
             return None;
         }
-        let (is_delete, old_json, new_json, version) = match ch.kind {
-            Some(v1::change_event::Kind::Upsert(u)) => (
-                false,
-                u.old_json,
-                Some(u.new_json),
-                version_from_proto(u.version),
-            ),
-            Some(v1::change_event::Kind::Delete(d)) => {
-                (true, Some(d.old_json), None, version_from_proto(d.version))
-            }
-            None => (false, None, None, DocVersion::default()),
-        };
-        let key = ch.key.map_or_default(|tk| {
-            tk.components
-                .into_iter()
-                .filter_map(proto_key_val_to_elem)
-                .collect()
-        });
-        Some(FeedItemEvent::Change(FeedChangeEvent {
-            partition_id: cur.partition_id,
-            epoch: cur.epoch,
-            position: cur.position,
-            op_index,
-            key,
-            encoded_key: ch.encoded_key,
-            committed_at_micros: ch.committed_at_micros,
-            is_delete,
-            old_json,
-            new_json,
-            version,
-        }))
+        Some(FeedItemEvent::Change(change_event_from_proto(ch, op_index)))
     }
 
     /// Defers `CursorSet::advance` until a strictly greater position arrives (or Heartbeat/Sealed)
@@ -443,6 +412,41 @@ impl StrataClient {
 
     pub(crate) async fn record_feed_node_failure(&self, endpoint: &str) -> bool {
         self.routing.write().await.record_node_failure(endpoint)
+    }
+}
+
+pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> FeedChangeEvent {
+    let cur = ch.cursor.unwrap_or_default();
+    let (is_delete, old_json, new_json, version) = match ch.kind {
+        Some(v1::change_event::Kind::Upsert(u)) => (
+            false,
+            u.old_json,
+            Some(u.new_json),
+            version_from_proto(u.version),
+        ),
+        Some(v1::change_event::Kind::Delete(d)) => {
+            (true, Some(d.old_json), None, version_from_proto(d.version))
+        }
+        None => (false, None, None, DocVersion::default()),
+    };
+    let key = ch.key.map_or_default(|tk| {
+        tk.components
+            .into_iter()
+            .filter_map(proto_key_val_to_elem)
+            .collect()
+    });
+    FeedChangeEvent {
+        partition_id: cur.partition_id,
+        epoch: cur.epoch,
+        position: cur.position,
+        op_index,
+        key,
+        encoded_key: ch.encoded_key,
+        committed_at_micros: ch.committed_at_micros,
+        is_delete,
+        old_json,
+        new_json,
+        version,
     }
 }
 

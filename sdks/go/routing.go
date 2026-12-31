@@ -1,6 +1,7 @@
 package stratadb
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -128,12 +129,13 @@ type cachedSchema struct {
 }
 
 type routingState struct {
-	mu       sync.Mutex
-	seeds    []string
-	failures map[string]int
-	owners   map[string]string
-	schemas  map[string]cachedSchema
-	cursor   int
+	mu              sync.Mutex
+	seeds           []string
+	failures        map[string]int
+	owners          map[string]string
+	partitionOwners map[string]string
+	schemas         map[string]cachedSchema
+	cursor          int
 }
 
 func newRoutingState(primary string, additional []string) *routingState {
@@ -147,16 +149,22 @@ func newRoutingState(primary string, additional []string) *routingState {
 		}
 	}
 	return &routingState{
-		seeds:    seeds,
-		failures: map[string]int{},
-		owners:   map[string]string{},
-		schemas:  map[string]cachedSchema{},
+		seeds:           seeds,
+		failures:        map[string]int{},
+		owners:          map[string]string{},
+		partitionOwners: map[string]string{},
+		schemas:         map[string]cachedSchema{},
 	}
 }
 
-func (r *routingState) selectEndpoint(ksKey string) string {
+func (r *routingState) selectEndpoint(ksKey, partitionID string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if partitionID != "" {
+		if owner, ok := r.partitionOwners[ksKey+"#"+partitionID]; ok && owner != "" {
+			return owner
+		}
+	}
 	if owner, ok := r.owners[ksKey]; ok && owner != "" {
 		return owner
 	}
@@ -168,16 +176,47 @@ func (r *routingState) updateRoutes(ksKey string, resp map[string]any) {
 	if !ok {
 		return
 	}
+	setKs := false
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, p := range parts {
 		if m, ok := p.(map[string]any); ok {
-			if owner, ok := m["owner_addr"].(string); ok && isHTTPEndpoint(owner) {
-				r.mu.Lock()
-				r.owners[ksKey] = normalizeEndpointURL(owner)
-				r.mu.Unlock()
-				return
+			owner, _ := m["owner_addr"].(string)
+			pid, _ := m["partition_id"].(string)
+			if isHTTPEndpoint(owner) {
+				norm := normalizeEndpointURL(owner)
+				if !setKs {
+					r.owners[ksKey] = norm
+					setKs = true
+				}
+				if pid != "" {
+					r.partitionOwners[ksKey+"#"+pid] = norm
+				}
 			}
 		}
 	}
+}
+
+func (r *routingState) resolveRedirect(ksKey, partitionID string, parsed map[string]any, fallback string) string {
+	if moved, ok := parsed["moved"].(map[string]any); ok {
+		r.updateRoutes(ksKey, moved)
+	}
+	if isHTTPEndpoint(fallback) {
+		return normalizeEndpointURL(fallback)
+	}
+	if no, ok := parsed["not_owner"].(map[string]any); ok {
+		if owner, ok := no["owner_node"].(string); ok && isHTTPEndpoint(owner) {
+			return normalizeEndpointURL(owner)
+		}
+		if hints, ok := no["replica_hints"].([]any); ok {
+			for _, h := range hints {
+				if hs, ok := h.(string); ok && isHTTPEndpoint(hs) {
+					return normalizeEndpointURL(hs)
+				}
+			}
+		}
+	}
+	return r.selectEndpoint(ksKey, partitionID)
 }
 
 func (r *routingState) recordSuccess(endpoint string) {
@@ -210,6 +249,31 @@ func (r *routingState) nextAlternateSeed(current string) string {
 		}
 	}
 	return current
+}
+
+func (c *Client) extractKsKey(payload map[string]any) string {
+	switch ks := payload["keyspace"].(type) {
+	case map[string]string:
+		return ks["namespace"] + "/" + ks["keyspace"]
+	case map[string]any:
+		ns, _ := ks["namespace"].(string)
+		k, _ := ks["keyspace"].(string)
+		if ns != "" && k != "" {
+			return ns + "/" + k
+		}
+	}
+	return c.defaultKeyspace["namespace"] + "/" + c.defaultKeyspace["keyspace"]
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func (r *routingState) getCachedSchema(ksKey string) (map[string]any, bool) {

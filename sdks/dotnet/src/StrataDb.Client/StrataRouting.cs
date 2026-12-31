@@ -91,22 +91,66 @@ internal sealed class StrataRoutingState
         _routes[ksKey] = parsed;
     }
 
-    public string SelectEndpoint(string ksKey, ReadConsistency? consistency)
+    public string SelectEndpoint(string ksKey, ReadConsistency? consistency, string? partitionId = null)
     {
         if (_routes.TryGetValue(ksKey, out var parts) && parts.Count > 0)
         {
-            var first = parts[0];
-            if (consistency == ReadConsistency.Eventual && first.ReplicaAddrs.Count > 0)
+            var chosen = !string.IsNullOrEmpty(partitionId)
+                ? parts.FirstOrDefault(p => string.Equals(p.PartitionId, partitionId, StringComparison.Ordinal)) ?? parts[0]
+                : parts[0];
+            if (consistency == ReadConsistency.Eventual && chosen.ReplicaAddrs.Count > 0)
             {
-                return first.ReplicaAddrs[0];
+                return chosen.ReplicaAddrs[0];
             }
-            if (!string.IsNullOrEmpty(first.OwnerAddr))
+            if (!string.IsNullOrEmpty(chosen.OwnerAddr))
             {
-                return first.OwnerAddr;
+                return chosen.OwnerAddr;
             }
         }
         return _seeds[0];
     }
+
+    public string? ResolveRedirect(string ksKey, string? partitionId, JsonElement? parsed, string? fallback)
+    {
+        if (parsed is { ValueKind: JsonValueKind.Object } root)
+        {
+            if (root.TryGetProperty("moved", out var moved) && moved.ValueKind == JsonValueKind.Object)
+            {
+                UpdateRoutes(ksKey, moved);
+            }
+            if (!string.IsNullOrEmpty(fallback) && IsHttpEndpoint(fallback))
+            {
+                return NormalizeUrl(fallback);
+            }
+            if (root.TryGetProperty("not_owner", out var no) && no.ValueKind == JsonValueKind.Object)
+            {
+                if (no.TryGetProperty("owner_node", out var on) && on.ValueKind == JsonValueKind.String
+                    && on.GetString() is { } ownerStr && IsHttpEndpoint(ownerStr))
+                {
+                    return NormalizeUrl(ownerStr);
+                }
+                if (no.TryGetProperty("replica_hints", out var hints) && hints.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var h in hints.EnumerateArray())
+                    {
+                        if (h.ValueKind == JsonValueKind.String && h.GetString() is { } hs && IsHttpEndpoint(hs))
+                        {
+                            return NormalizeUrl(hs);
+                        }
+                    }
+                }
+            }
+        }
+        else if (!string.IsNullOrEmpty(fallback) && IsHttpEndpoint(fallback))
+        {
+            return NormalizeUrl(fallback);
+        }
+        return SelectEndpoint(ksKey, null, partitionId);
+    }
+
+    private static bool IsHttpEndpoint(string url) =>
+        url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+        || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
     public bool RecordNodeFailure(string endpoint)
     {

@@ -478,4 +478,14 @@ export class StrataClient {
       signal,
     );
   }
+
+  /** Low-level RPC helper used by companion modules such as `CompetingFeedConsumer`. */
+  postRpc(
+    path: string,
+    payload: Record<string, unknown>,
+    isWrite = false,
+    signal?: AbortSignal,
+  ): Promise<CallResult<Record<string, unknown>>> {
+    return this.transport.postRpc(path, payload, isWrite, signal);
+  }
 }

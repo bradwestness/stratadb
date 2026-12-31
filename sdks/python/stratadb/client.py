@@ -369,7 +369,8 @@ class StrataClient:
         body = json.dumps(payload).encode("utf-8")
         ks_obj = payload.get("keyspace") if isinstance(payload.get("keyspace"), dict) else self.default_keyspace
         ks_key = f"{ks_obj.get('namespace', 'default')}/{ks_obj.get('keyspace', 'default')}"
-        endpoint = self._routing.select_endpoint(ks_key)
+        partition_id = payload.get("partition_id") if isinstance(payload.get("partition_id"), str) else None
+        endpoint = self._routing.select_endpoint(ks_key, partition_id)
         max_attempts = self.max_retries + 1
         deadline = (
             min(self.operation_timeout_seconds, self.write_retry_window_seconds)
@@ -432,8 +433,16 @@ class StrataClient:
                 err = map_http_status_to_error(exc.code, parsed, attempts)
                 if err.kind in ("Moved", "NotOwner"):
                     last_error = err.message
-                    if err.redirect_endpoint and is_http_endpoint(err.redirect_endpoint):
-                        endpoint = normalize_endpoint_url(err.redirect_endpoint)
+                    prev_ep = endpoint
+                    cand = self._routing.resolve_redirect(ks_key, partition_id, parsed, err.redirect_endpoint)
+                    if cand and cand != prev_ep:
+                        endpoint = cand
+                    elif path != "/strata.v1.StrataAdmin/GetRouting":
+                        try:
+                            self.get_routing(namespace=ks_obj.get("namespace"), keyspace=ks_obj.get("keyspace"))
+                            endpoint = self._routing.select_endpoint(ks_key, partition_id)
+                        except Exception:
+                            pass
                     if immediate_redirects < MAX_IMMEDIATE_REDIRECTS:
                         immediate_redirects += 1
                     else:

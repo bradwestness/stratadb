@@ -354,9 +354,15 @@ public final class StrataClient implements AutoCloseable {
         return out;
     }
 
+    void updateRoutesFor(String ksKey, Map<String, Object> routingResp) {
+        routing.updateRoutes(ksKey, routingResp);
+    }
+
     CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite) {
         String bodyText = MiniJson.stringify(payload);
-        String endpoint = routing.selectEndpoint(extractKsKey(payload));
+        String ksKey = extractKsKey(payload);
+        String partitionId = payload.get("partition_id") instanceof String s && !s.isEmpty() ? s : null;
+        String endpoint = routing.selectEndpoint(ksKey, partitionId);
         int maxAttempts = maxRetries + 1;
         long deadlineNanos =
                 isWrite && writeRetryWindow.compareTo(operationTimeout) < 0
@@ -381,7 +387,7 @@ public final class StrataClient implements AutoCloseable {
             String token = hasPendingToken ? pendingToken : tokens.getToken(false);
             hasPendingToken = false;
             pendingToken = null;
-            HttpRequest request = buildHttpRequest(endpoint, path, bodyText, token, attempts);
+            HttpRequest request = StrataRouting.buildHttpRequest(endpoint, path, bodyText, token, attemptTimeout, attempts);
             HttpResponse<String> resp;
             try {
                 resp = http.send(request, HttpResponse.BodyHandlers.ofString());
@@ -431,8 +437,16 @@ public final class StrataClient implements AutoCloseable {
             StrataException err = StrataException.fromHttpStatus(status, parsed, attempts);
             if ("Moved".equals(err.kind()) || "NotOwner".equals(err.kind())) {
                 lastErr = err.getMessage();
-                if (StrataRouting.isHttpEndpoint(err.redirectEndpoint())) {
-                    endpoint = StrataRouting.normalizeUrl(err.redirectEndpoint());
+                String prevEp = endpoint;
+                String cand = routing.resolveRedirect(ksKey, partitionId, parsed, err.redirectEndpoint());
+                if (StrataRouting.isHttpEndpoint(cand) && !cand.equals(prevEp)) {
+                    endpoint = cand;
+                } else if (!"/strata.v1.StrataAdmin/GetRouting".equals(path) && payload.get("keyspace") instanceof Map<?, ?> ksMap) {
+                    try {
+                        CallResult r = postRpc("/strata.v1.StrataAdmin/GetRouting", Map.of("keyspace", ksMap), false);
+                        routing.updateRoutes(ksKey, r.value());
+                        endpoint = routing.selectEndpoint(ksKey, partitionId);
+                    } catch (RuntimeException ignored) {}
                 }
                 if (immediateRedirects < StrataRouting.MAX_IMMEDIATE_REDIRECTS) {
                     immediateRedirects++;
@@ -462,30 +476,5 @@ public final class StrataClient implements AutoCloseable {
             return ns + "/" + ks;
         }
         return defaultNamespace + "/" + defaultKeyspaceName;
-    }
-
-    private HttpRequest buildHttpRequest(
-            String endpoint, String path, String bodyText, String token, int attempts) {
-        try {
-            HttpRequest.Builder builder =
-                    HttpRequest.newBuilder()
-                            .uri(URI.create(endpoint + path))
-                            .timeout(attemptTimeout)
-                            .header("Content-Type", "application/json")
-                            .POST(HttpRequest.BodyPublishers.ofString(bodyText));
-            if (token != null) {
-                TokenProvider.TokenCache.validateToken(token);
-                builder.header("Authorization", "Bearer " + token);
-            }
-            return builder.build();
-        } catch (IllegalArgumentException ex) {
-            throw new StrataException(
-                    "InvalidArgument",
-                    ex.getMessage() == null ? ex.toString() : ex.getMessage(),
-                    "INVALID_REQUEST",
-                    false,
-                    attempts,
-                    null);
-        }
     }
 }
