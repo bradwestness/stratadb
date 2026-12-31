@@ -7,7 +7,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 - Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
 - Active-passive automated DR failover orchestration and cross-region read replicas.
 - **Focused YouTube Demo Series (Now — Core Quickstart & Differentiators):**
-  - *Surviving Crashes, Disk Loss & Split-Brain*: Live 3-node S3 container chaos (`scripts/run-cluster-integration.sh --mode container`) demonstrating RF=3 zero-seed bootstrap, primary `SIGKILL` failover, local journal wipe + cold S3 recovery, `DrainNode` + `SplitPartition`, RF=2 shrink/regrow, bridge network-partition fencing, and `strata-bench verify-chaos` RPO 0 proof.
   - *One Commit Log for Everything*: Live `Watch` queries (`ENTERED`/`UPDATED`/`LEFT`), `LiveChangeFeedProcessor` + dead-letter replay, key version `History`, point-in-time `Get(as_of_micros)`, and server-side `Aggregate` pushdown.
 
 ## Next - Operations, Performance & Multi-Tenant Demos
