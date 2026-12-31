@@ -1,0 +1,154 @@
+; Canonical FieldNamingPolicy translation and KeyPattern colon parser (`stratadb/pattern`).
+(module stratadb/pattern
+  (use std/core/ascii as asc)
+  (use std/core/cursor as cur)
+  (use std/alloc/str_buf as sb)
+  (use std/json/builder as jb)
+
+  (struct PatternParseResult
+    (field ok bool)
+    (field elements_json bytes)
+    (field err_msg bytes))
+
+  (fn to_upper_ascii
+    (params (val c i64))
+    (eff)
+    (ret i64)
+    (body
+      (if (and (ge c 97) (le c 122)) (then (ret (sub c 32))))
+      (ret c)))
+
+  (fn flush_word
+    (params (mut out sb::StrBuf) (mut w sb::StrBuf) (val word_idx i64) (val mode i64))
+    (eff alloc)
+    (ret unit)
+    (body
+      (let wn (get w count))
+      (if (eq wn 0) (then (ret unit)))
+      (let wb (call sb::str_buf_as_bytes w))
+      (if (and (eq mode 1) (gt word_idx 0)) (then (do (call sb::str_buf_push_u8 out 95))))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i wn))) (decreases (sub wn i)) (lt i wn)
+        (let c (load_u8 wb i))
+        (let cap (and (eq i 0) (or (eq mode 2) (and (eq mode 0) (gt word_idx 0)))))
+        (let out_c (select cap (call to_upper_ascii c) (call asc::to_lower c)))
+        (do (call sb::str_buf_push_u8 out out_c))
+        (set i (add i 1)))
+      (do (call sb::str_buf_reset w))
+      (ret unit)))
+
+  (fn translate_field_name
+    (params (ref name bytes) (ref policy bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (if (call cur::bytes_eq policy "exact") (then (ret name)))
+      (let mode
+        (select (call cur::bytes_eq policy "snake_case") 1
+          (select (call cur::bytes_eq policy "pascal_case") 2 0)))
+      (let n (len name))
+      (let out (call sb::str_buf_new 64))
+      (let cur_w (call sb::str_buf_new 32))
+      (let_mut widx 0)
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i n) (ge widx 0) (le widx i))) (decreases (sub n i)) (lt i n)
+        (let c (load_u8 name i))
+        (if (or (eq c 95) (eq c 45))
+          (then
+            (if (gt (get cur_w count) 0)
+              (then
+                (do (call flush_word out cur_w widx mode))
+                (set widx (add widx 1)))))
+          (else
+            (if (and (call asc::is_upper c) (gt (get cur_w count) 0))
+              (then
+                (do (call flush_word out cur_w widx mode))
+                (set widx (add widx 1))))
+            (do (call sb::str_buf_push_u8 cur_w c))))
+        (set i (add i 1)))
+      (if (gt (get cur_w count) 0)
+        (then (do (call flush_word out cur_w widx mode))))
+      (ret (call sb::str_buf_finish out))))
+
+  (fn is_uuid_literal
+    (params (ref s bytes))
+    (eff)
+    (ret bool)
+    (body
+      (if (ne (len s) 36) (then (ret false)))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i 36))) (decreases (sub 36 i)) (lt i 36)
+        (let c (load_u8 s i))
+        (if (or (eq i 8) (eq i 13) (eq i 18) (eq i 23))
+          (then (if (ne c 45) (then (ret false))))
+          (else (if (not (call asc::is_hex c)) (then (ret false)))))
+        (set i (add i 1)))
+      (ret true)))
+
+  (fn is_hex_literal
+    (params (ref s bytes))
+    (eff)
+    (ret bool)
+    (body
+      (let n (len s))
+      (if (or (lt n 2) (ne (load_u8 s 0) 48) (ne (load_u8 s 1) 120)) (then (ret false)))
+      (if (ne (rem (sub n 2) 2) 0) (then (ret false)))
+      (let_mut i 2)
+      (while (inv (and (ge i 2) (le i n))) (decreases (sub n i)) (lt i n)
+        (if (not (call asc::is_hex (load_u8 s i))) (then (ret false)))
+        (set i (add i 1)))
+      (ret true)))
+
+  (fn classify_seg
+    (params (ref seg bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (if (call cur::bytes_eq seg "*") (then (ret "*")))
+      (if (call is_hex_literal seg) (then (ret "bytes")))
+      (if (call is_uuid_literal seg) (then (ret "uuid")))
+      (ret "string")))
+
+  (fn parse_key_pattern_json
+    (params (ref pattern bytes))
+    (eff alloc)
+    (ens (or (gt (len pattern) 0) (get result ok)))
+    (ret PatternParseResult)
+    (body
+      (let n (len pattern))
+      (if (eq n 0) (then (ret (new PatternParseResult true "[]" ""))))
+      (let b (call jb::json_new 64))
+      (do (call jb::json_begin_array b))
+      (let seg (call sb::str_buf_new 32))
+      (let_mut i 0)
+      (while (inv (and (ge i 0) (le i n))) (decreases (sub n i)) (lt i n)
+        (let c (load_u8 pattern i))
+        (if (eq c 92)
+          (then
+            (if (ge (add i 1) n)
+              (then (ret (new PatternParseResult false "" "trailing backslash in key pattern"))))
+            (set i (add i 1))
+            (do (call sb::str_buf_push_u8 seg (load_u8 pattern i))))
+          (else
+            (if (eq c 58)
+              (then
+                (let s (call sb::str_buf_as_bytes seg))
+                (do (call jb::json_str b (call classify_seg s)))
+                (do (call sb::str_buf_reset seg)))
+              (else
+                (do (call sb::str_buf_push_u8 seg c))))))
+        (set i (add i 1)))
+      (let last_s (call sb::str_buf_as_bytes seg))
+      (do (call jb::json_str b (call classify_seg last_s)))
+      (do (call jb::json_end_array b))
+      (ret (new PatternParseResult true (call jb::json_finish b) ""))))
+
+  (fn parse_key_pattern_types
+    (params (ref pattern bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let r (call parse_key_pattern_json pattern))
+      (if (not (get r ok)) (then (ret "")))
+      (ret (get r elements_json))))
+)

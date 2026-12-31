@@ -815,10 +815,53 @@ jobs:
             -t "ghcr.io/bradwestness/stratadb:latest" \
             "${sources[@]}"
 
+  publish-terrane:
+    name: Verify & Publish Terrane SDK Plate to GHCR
+    runs-on: ubuntu-latest
+    needs: [publish-crates]
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Z3 & Terrane
+        env:
+          TERRANE_VERSION: "1.1.0"
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq z3
+          curl -fsSL https://raw.githubusercontent.com/bradwestness/terrane/main/install.sh | sh
+          echo "$HOME/.terrane/bin" >> "$GITHUB_PATH"
+          "$HOME/.terrane/bin/terrane" --version
+
+      - name: Verify, lint & test Terrane SDK Plate
+        working-directory: sdks/terrane
+        run: |
+          terrane verify plates
+          terrane lint plates
+          terrane test plates
+          terrane plate inspect stratadb --plates-dir plates
+
+      - name: Push Terrane Plate to GHCR
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        working-directory: sdks/terrane
+        env:
+          TERRANE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' ../../Cargo.toml | head -n1)"
+          terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:${ws_version}" --plates-dir plates
+          terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:latest" --plates-dir plates
+
   github-release:
     name: Create GitHub Release & Attach Binaries
     runs-on: ubuntu-latest
-    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-emulator, publish-image, build-binaries]
+    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-terrane, publish-emulator, publish-image, build-binaries]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write

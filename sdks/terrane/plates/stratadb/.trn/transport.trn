@@ -1,0 +1,415 @@
+; Connect / HTTP-JSON RPC transport for StrataDB (`stratadb/transport`).
+(module stratadb/transport
+  (use std/core/cursor as cur)
+  (use std/alloc/str_buf as sb)
+  (use std/json/builder as jb)
+  (use std/json/parser as jp)
+  (use std/time/clock as clk)
+  (use std/crypto/encoding as enc)
+  (use std/crypto/rand as rng)
+  (use ext/http/client as hc)
+  (use stratadb/errors as errs)
+
+  (const MAX_CLIENT_DOC_BYTES i64 2097152)
+  (const MAX_IMMEDIATE_REDIRECTS i64 3)
+
+  (struct StrataClient
+    (field base_url bytes)
+    (field namespace bytes)
+    (field keyspace bytes)
+    (field max_retries i64)
+    (field timeout_ms i64)
+    (field bearer_token bytes)
+    (field refresh_tokens_json bytes)
+    (field token_idx i64)
+    (field ca_pem bytes)
+    (field closed bool))
+
+  (struct StrataResult
+    (field ok bool)
+    (field value_json bytes)
+    (field err_kind bytes)
+    (field err_reason bytes)
+    (field err_message bytes)
+    (field outcome_unknown bool)
+    (field attempts i64))
+
+  (fn r_ok
+    (params (ref val_json bytes) (val attempts i64))
+    (eff alloc)
+    (ens (get result ok))
+    (ret StrataResult)
+    (body (ret (new StrataResult true val_json "" "" "" false attempts))))
+
+  (fn r_err
+    (params (ref kind bytes) (ref reason bytes) (ref msg bytes) (val unknown bool) (val attempts i64))
+    (eff alloc)
+    (ens (not (get result ok)))
+    (ret StrataResult)
+    (body (ret (new StrataResult false "" kind reason msg unknown attempts))))
+
+  (fn clone_bytes
+    (params (ref s bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let n (len s))
+      (if (or (eq n 0) (gt n 4194304)) (then (ret (alloc_bytes 0))))
+      (let out (alloc_bytes n))
+      (copy_bytes out 0 s 0 n)
+      (ret out)))
+
+  (fn trim_trailing_slash
+    (params (ref url bytes))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let_mut end (len url))
+      (while (inv (and (ge end 0) (le end (len url)))) (decreases end)
+        (and (gt end 0) (eq (load_u8 url (sub end 1)) 47))
+        (set end (sub end 1)))
+      (ret (subslice_bytes url 0 end))))
+
+  (fn strata_client_new
+    (params (ref base_url bytes) (ref namespace bytes) (ref keyspace bytes))
+    (eff alloc)
+    (ens (and (eq (get result max_retries) 3) (not (get result closed))))
+    (ret StrataClient)
+    (body
+      (let ns (select (gt (len namespace) 0) namespace "default"))
+      (let ks (select (gt (len keyspace) 0) keyspace "default"))
+      (let clean (call trim_trailing_slash base_url))
+      (let e (alloc_bytes 0))
+      (ret (new StrataClient clean ns ks 3 5000 e e 0 e false))))
+
+  (fn strata_client_with_max_retries
+    (params (ref c StrataClient) (val max_retries i64))
+    (eff alloc)
+    (ens (and (ge (get result max_retries) 0) (le (get result max_retries) 64)))
+    (ret StrataClient)
+    (body
+      (let mr (select (lt max_retries 0) 0 (select (gt max_retries 64) 64 max_retries)))
+      (ret (new StrataClient (get c base_url) (get c namespace) (get c keyspace) mr
+        (get c timeout_ms) (get c bearer_token) (get c refresh_tokens_json)
+        (get c token_idx) (get c ca_pem) (get c closed)))))
+
+  (fn strata_client_with_bearer
+    (params (ref c StrataClient) (ref token bytes))
+    (eff alloc)
+    (ens (eq (len (get result bearer_token)) (len token)))
+    (ret StrataClient)
+    (body
+      (ret (new StrataClient (get c base_url) (get c namespace) (get c keyspace)
+        (get c max_retries) (get c timeout_ms) token (get c refresh_tokens_json)
+        (get c token_idx) (get c ca_pem) (get c closed)))))
+
+  (fn strata_client_with_refresh_tokens
+    (params (ref c StrataClient) (ref tokens_json bytes))
+    (eff alloc)
+    (ens (eq (get result token_idx) 0))
+    (ret StrataClient)
+    (body
+      (ret (new StrataClient (get c base_url) (get c namespace) (get c keyspace)
+        (get c max_retries) (get c timeout_ms) (get c bearer_token) tokens_json
+        0 (get c ca_pem) (get c closed)))))
+
+  (fn strata_client_with_ca_pem
+    (params (ref c StrataClient) (ref ca_pem bytes))
+    (eff alloc)
+    (ens (eq (len (get result ca_pem)) (len ca_pem)))
+    (ret StrataClient)
+    (body
+      (ret (new StrataClient (get c base_url) (get c namespace) (get c keyspace)
+        (get c max_retries) (get c timeout_ms) (get c bearer_token)
+        (get c refresh_tokens_json) (get c token_idx) ca_pem (get c closed)))))
+
+  (fn strata_client_close
+    (params (mut c StrataClient))
+    (eff)
+    (ens (get c closed))
+    (ret unit)
+    (body
+      (set_field c closed true)
+      (ret unit)))
+
+  (fn strata_generate_uuid_v7
+    (params)
+    (eff alloc clock rng)
+    (ens (eq (len result) 36))
+    (ret bytes)
+    (body
+      (let ms (call clk::now_ms))
+      (let rnd (call rng::random_bytes 10))
+      (let raw (alloc_bytes 16))
+      (store_u8 raw 0 (band (shr_u ms 40) 255))
+      (store_u8 raw 1 (band (shr_u ms 32) 255))
+      (store_u8 raw 2 (band (shr_u ms 24) 255))
+      (store_u8 raw 3 (band (shr_u ms 16) 255))
+      (store_u8 raw 4 (band (shr_u ms 8) 255))
+      (store_u8 raw 5 (band ms 255))
+      (let r0 (select (gt (len rnd) 0) (load_u8 rnd 0) 0))
+      (let r1 (select (gt (len rnd) 1) (load_u8 rnd 1) 0))
+      (let r2 (select (gt (len rnd) 2) (load_u8 rnd 2) 0))
+      (store_u8 raw 6 (bor 112 (band r0 15)))
+      (store_u8 raw 7 r1)
+      (store_u8 raw 8 (bor 128 (band r2 63)))
+      (let_mut i 3)
+      (while (inv (and (ge i 3) (le i 10))) (decreases (sub 10 i)) (lt i 10)
+        (let rb (select (lt i (len rnd)) (load_u8 rnd i) 0))
+        (store_u8 raw (add i 6) rb)
+        (set i (add i 1)))
+      (let hx (call enc::hex_encode raw))
+      (let out (alloc_bytes 36))
+      (if (ge (len hx) 32)
+        (then
+          (copy_bytes out 0 hx 0 8)
+          (store_u8 out 8 45)
+          (copy_bytes out 9 hx 8 4)
+          (store_u8 out 13 45)
+          (copy_bytes out 14 hx 12 4)
+          (store_u8 out 18 45)
+          (copy_bytes out 19 hx 16 4)
+          (store_u8 out 23 45)
+          (copy_bytes out 24 hx 20 12)))
+      (ret out)))
+
+  (fn current_bearer_token
+    (params (ref c StrataClient))
+    (eff alloc)
+    (ret bytes)
+    (body
+      (let rt (get c refresh_tokens_json))
+      (let n (len rt))
+      (if (gt n 0)
+        (then
+          (let cnt (call jp::array_len rt 0 n))
+          (if (gt cnt 0)
+            (then
+              (let idx (get c token_idx))
+              (let clamped (select (lt idx 0) 0 (select (ge idx cnt) (sub cnt 1) idx)))
+              (ret (call jp::array_string_at rt 0 n clamped ""))))))
+      (ret (get c bearer_token))))
+
+  (fn has_refresh_tokens
+    (params (ref c StrataClient))
+    (eff alloc)
+    (ret bool)
+    (body
+      (let rt (get c refresh_tokens_json))
+      (if (eq (len rt) 0) (then (ret false)))
+      (ret (gt (call jp::array_len rt 0 (len rt)) 0))))
+
+  (fn advance_refresh_token
+    (params (mut c StrataClient))
+    (eff alloc)
+    (ens (eq (get c closed) (old (get c closed))))
+    (ret unit)
+    (body
+      (let rt (get c refresh_tokens_json))
+      (let n (len rt))
+      (if (eq n 0) (then (ret unit)))
+      (let cnt (call jp::array_len rt 0 n))
+      (let idx (get c token_idx))
+      (if (and (gt cnt 1) (ge idx 0) (lt idx (sub cnt 1)))
+        (then (set_field c token_idx (add idx 1))))
+      (ret unit)))
+
+  (fn is_safe_redirect
+    (params (ref base_url bytes) (ref target bytes))
+    (eff)
+    (ret bool)
+    (body
+      (let target_https (call cur::slices_eq target 0 8 "https://" 0 8))
+      (let target_http (call cur::slices_eq target 0 7 "http://" 0 7))
+      (if (not (or target_https target_http)) (then (ret false)))
+      (let base_https (call cur::slices_eq base_url 0 8 "https://" 0 8))
+      (if (and base_https (not target_https)) (then (ret false)))
+      (ret true)))
+
+  (fn compute_backoff_ms
+    (params (val attempt i64) (val retry_after_ms i64))
+    (eff)
+    (ret i64)
+    (body
+      (if (ge retry_after_ms 0)
+        (then (ret (select (gt retry_after_ms 1000) 1000 retry_after_ms))))
+      (let clamped (select (lt attempt 1) 1 (select (gt attempt 6) 6 attempt)))
+      (ret (mul clamped 15))))
+
+  (fn is_empty_json_obj
+    (params (ref src bytes) (val s i64) (val e i64))
+    (eff)
+    (req (and (ge s 0) (lt s e) (le e (len src))))
+    (ret bool)
+    (body
+      (let_mut i (add s 1))
+      (while (inv (and (ge i s) (le i e))) (decreases (sub e i)) (lt i e)
+        (let c (load_u8 src i))
+        (if (and (ne c 32) (ne c 9) (ne c 10) (ne c 13))
+          (then (ret (eq c 125))))
+        (set i (add i 1)))
+      (ret true)))
+
+  (fn strata_enrich_payload
+    (params (ref args_json bytes) (ref default_ns bytes) (ref default_ks bytes)
+            (val add_ks bool) (val add_idem bool) (val add_ns_only bool) (val add_principal bool))
+    (eff alloc clock rng)
+    (ret bytes)
+    (body
+      (let n (len args_json))
+      (let base (select (and (gt n 0) (call jp::validate args_json)) args_json "{}"))
+      (let bn (len base))
+      (let ts (call cur::trim_start base 0 bn))
+      (let te (call cur::trim_end base ts bn))
+      (if (or (le (sub te ts) 1) (ne (load_u8 base ts) 123) (ne (load_u8 base (sub te 1)) 125))
+        (then (ret base)))
+      (let out (call sb::str_buf_new 128))
+      (do (call sb::str_buf_push_slice out base ts (sub (sub te ts) 1)))
+      (let_mut need_comma (not (call is_empty_json_obj base ts te)))
+      (if (and add_ks (not (call jp::has_key base "keyspace")))
+        (then
+          (if need_comma (then (do (call sb::str_buf_push_u8 out 44))))
+          (do (call sb::str_buf_push_bytes out "\"keyspace\":{\"namespace\":"))
+          (do (call sb::str_buf_push_json_str out default_ns))
+          (do (call sb::str_buf_push_bytes out ",\"keyspace\":"))
+          (do (call sb::str_buf_push_json_str out default_ks))
+          (do (call sb::str_buf_push_u8 out 125))
+          (set need_comma true)))
+      (if (and add_ns_only (not (call jp::has_key base "namespace")))
+        (then
+          (if need_comma (then (do (call sb::str_buf_push_u8 out 44))))
+          (do (call sb::str_buf_push_bytes out "\"namespace\":"))
+          (do (call sb::str_buf_push_json_str out default_ns))
+          (set need_comma true)))
+      (if (and add_idem (not (call jp::has_key base "idempotency_key")))
+        (then
+          (if need_comma (then (do (call sb::str_buf_push_u8 out 44))))
+          (do (call sb::str_buf_push_bytes out "\"idempotency_key\":"))
+          (do (call sb::str_buf_push_json_str out (call strata_generate_uuid_v7)))
+          (set need_comma true)))
+      (if (and add_principal (not (call jp::has_key base "principal")))
+        (then
+          (if need_comma (then (do (call sb::str_buf_push_u8 out 44))))
+          (do (call sb::str_buf_push_bytes out "\"principal\":\"terrane-sdk\""))
+          (set need_comma true)))
+      (do (call sb::str_buf_push_u8 out 125))
+      (ret (call sb::str_buf_finish out))))
+
+  (fn strata_check_put_limits
+    (params (ref payload_json bytes))
+    (eff alloc)
+    (ret StrataResult)
+    (body
+      (let n (len payload_json))
+      (if (or (eq n 0) (not (call jp::validate payload_json)))
+        (then (ret (call r_err "InvalidArgument" "INVALID_ARGUMENT" "invalid JSON payload" false 1))))
+      (if (call jp::has_key payload_json "ttl_seconds")
+        (then
+          (let ttl (call jp::get_i64_or payload_json "ttl_seconds" -1))
+          (if (lt ttl 1)
+            (then (ret (call r_err "InvalidArgument" "INVALID_TTL" "ttl_seconds must be >= 1" false 1))))))
+      (let span (alloc 2))
+      (if (eq (call jp::object_find_span payload_json 0 n "json" span) 1)
+        (then
+          (let s (load span 0))
+          (let e (load span 1))
+          (if (and (ge s 0) (le s e) (le e n) (gt (sub e s) MAX_CLIENT_DOC_BYTES))
+            (then (ret (call r_err "LimitExceeded" "DOCUMENT_TOO_LARGE" "document exceeds 2 MiB limit" false 1))))))
+      (ret (call r_ok "{}" 1))))
+
+  (fn send_once
+    (params (ref endpoint bytes) (ref ca_pem bytes) (val timeout_ms i64)
+            (ref bearer bytes) (ref path bytes) (ref body bytes))
+    (eff alloc clock fs net rng)
+    (ret hc::ClientResult)
+    (body
+      (let hdrs (call sb::str_buf_new 96))
+      (do (call sb::str_buf_push_bytes hdrs "Content-Type: application/json\r\nAccept: application/json"))
+      (let c0 (call hc::client_new endpoint))
+      (let c1 (call hc::client_with_timeouts c0 timeout_ms timeout_ms))
+      (let c2 (call hc::client_with_ca_pem c1 ca_pem))
+      (let c3 (call hc::client_with_http2 c2 false))
+      (let c4 (call hc::client_with_retry c3 1 10 50 false))
+      (if (gt (len bearer) 0)
+        (then
+          (let c5 (call hc::client_with_bearer c4 bearer))
+          (ret (call hc::client_send c5 "POST" path (call sb::str_buf_finish hdrs) body))))
+      (ret (call hc::client_send c4 "POST" path (call sb::str_buf_finish hdrs) body))))
+
+  (fn handle_http_200
+    (params (ref raw_body bytes) (val attempts i64))
+    (eff alloc)
+    (ret StrataResult)
+    (body
+      (let body (select (eq (len raw_body) 0) "{}" raw_body))
+      (if (not (call jp::validate body))
+        (then (ret (call r_err "Deserialization" "BAD_JSON" "HTTP 200 response was not valid JSON" false attempts))))
+      (let mode (call jp::get_string_or body "mode" ""))
+      (if (call cur::bytes_eq mode "UNSPECIFIED")
+        (then (ret (call r_err "Internal" "UNSPECIFIED_ENUM" "server returned UNSPECIFIED enum value" false attempts))))
+      (ret (call r_ok body attempts))))
+
+  (fn strata_post_rpc
+    (params (mut c StrataClient) (ref path bytes) (ref payload_json bytes) (val is_write bool))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret StrataResult)
+    (body
+      (if (get c closed)
+        (then (ret (call r_err "InvalidArgument" "CLIENT_CLOSED" "StrataClient has been closed" false 1))))
+      (if (eq (len (get c base_url)) 0)
+        (then (ret (call r_err "InvalidArgument" "EMPTY_ENDPOINT" "StrataClient base_url is empty" false 1))))
+      (let max_attempts (add (select (lt (get c max_retries) 0) 0 (select (gt (get c max_retries) 64) 64 (get c max_retries))) 1))
+      (let_mut endpoint (call clone_bytes (get c base_url)))
+      (let_mut attempts 0)
+      (let_mut redirects 0)
+      (let_mut auth_refreshed false)
+      (let_mut force_next false)
+      (let_mut ambiguous false)
+      (let_mut last_msg (call clone_bytes "operation timed out"))
+      (let max_loop (add max_attempts 6))
+      (let_mut iter 0)
+      (while (inv (and (ge iter 0) (le iter max_loop) (eq attempts iter) (not (get c closed))))
+        (decreases (sub max_loop iter))
+        (and (lt iter max_loop) (or (lt attempts max_attempts) force_next))
+        (set iter (add iter 1))
+        (set attempts (add attempts 1))
+        (set force_next false)
+        (let tok (call current_bearer_token c))
+        (let res (call send_once endpoint (get c ca_pem) (get c timeout_ms) tok path payload_json))
+        (if (get res ok)
+          (then
+            (let st (get res status))
+            (if (eq st 200) (then (ret (call handle_http_200 (get res body) attempts))))
+            (if (and (eq st 401) (call has_refresh_tokens c) (not auth_refreshed))
+              (then
+                (set auth_refreshed true)
+                (do (call advance_refresh_token c))
+                (set force_next true))
+              (else
+                (let e (call errs::map_http_error st (get res body) attempts))
+                (let is_redir (or (call cur::bytes_eq (get e kind) "Moved") (call cur::bytes_eq (get e kind) "NotOwner")))
+                (if is_redir
+                  (then
+                    (set last_msg (call clone_bytes (get e message)))
+                    (if (and (gt (len (get e redirect_endpoint)) 0) (call is_safe_redirect (get c base_url) (get e redirect_endpoint)))
+                      (then (set endpoint (call trim_trailing_slash (get e redirect_endpoint)))))
+                    (if (lt redirects MAX_IMMEDIATE_REDIRECTS)
+                      (then (set redirects (add redirects 1)))
+                      (else (do (call clk::sleep_ms (call compute_backoff_ms attempts (get e retry_after_ms)))))))
+                  (else
+                    (if (and (or (eq st 429) (eq st 503)) (lt attempts max_attempts))
+                      (then
+                        (set ambiguous (or ambiguous is_write))
+                        (set last_msg (call clone_bytes (get e message)))
+                        (do (call clk::sleep_ms (call compute_backoff_ms attempts (get e retry_after_ms)))))
+                      (else
+                        (ret (call r_err (get e kind) (get e reason) (get e message) false attempts)))))))))
+          (else
+            (set ambiguous (or ambiguous is_write))
+            (set last_msg (call clone_bytes (get res err_msg)))
+            (if (lt attempts max_attempts)
+              (then (do (call clk::sleep_ms (call compute_backoff_ms attempts -1))))
+              (else (ret (call r_err "Timeout" "TIMEOUT" last_msg ambiguous attempts)))))))
+      (ret (call r_err "Timeout" "TIMEOUT" last_msg ambiguous attempts))))
+)
