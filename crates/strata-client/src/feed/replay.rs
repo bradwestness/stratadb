@@ -7,6 +7,11 @@
 
 use strata_proto::v1;
 
+use crate::types::DocVersion;
+use crate::wire::version_from_proto;
+
+use super::FeedChangeEvent;
+
 #[derive(Clone, Debug)]
 pub(super) enum PartitionStartSpec {
     Now,
@@ -35,10 +40,6 @@ impl BatchReplayTracker {
             },
             _ => Self::default(),
         }
-    }
-
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
     }
 
     pub(super) fn prepare_reopen(&mut self) {
@@ -148,4 +149,39 @@ fn make_cursor_start(
         epoch: eff_epoch,
         position,
     })
+}
+
+pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> FeedChangeEvent {
+    let cur = ch.cursor.unwrap_or_default();
+    let (is_delete, old_json, new_json, version) = match ch.kind {
+        Some(v1::change_event::Kind::Upsert(u)) => (
+            false,
+            u.old_json,
+            Some(u.new_json),
+            version_from_proto(u.version),
+        ),
+        Some(v1::change_event::Kind::Delete(d)) => {
+            (true, Some(d.old_json), None, version_from_proto(d.version))
+        }
+        None => (false, None, None, DocVersion::default()),
+    };
+    let key = ch.key.map_or_default(|tk| {
+        tk.components
+            .into_iter()
+            .filter_map(|kv| crate::wire::key_elem_from_proto(kv).ok())
+            .collect()
+    });
+    FeedChangeEvent {
+        partition_id: cur.partition_id,
+        epoch: cur.epoch,
+        position: cur.position,
+        op_index,
+        key,
+        encoded_key: ch.encoded_key,
+        committed_at_micros: ch.committed_at_micros,
+        is_delete,
+        old_json,
+        new_json,
+        version,
+    }
 }

@@ -1,0 +1,24 @@
+# Tier Profile lifecycle scenarios (`TP-01`)
+id: TP-01
+area: TP
+title: Create and describe Object, MemoryObject, and Full tier-profile keyspaces
+description: Verifies every SDK can provision and describe keyspaces across all three StrataDB storage tier profiles.
+steps:
+  - op: create_keyspace
+    args: {"spec": {"keyspace": {"namespace": "default", "keyspace": "tp_object_ks"}, "tier_profile": "object", "key_levels": [{"name": "k", "level_type": "string"}], "group_depth": 1}, "if_not_exists": true}
+    expect: {"ok": true}
+  - op: describe_keyspace
+    args: {"keyspace": {"namespace": "default", "keyspace": "tp_object_ks"}}
+    expect: {"ok": true}
+  - op: create_keyspace
+    args: {"spec": {"keyspace": {"namespace": "default", "keyspace": "tp_memobj_ks"}, "tier_profile": "memory-object", "key_levels": [{"name": "k", "level_type": "string"}], "group_depth": 1}, "if_not_exists": true}
+    expect: {"ok": true}
+  - op: describe_keyspace
+    args: {"keyspace": {"namespace": "default", "keyspace": "tp_memobj_ks"}}
+    expect: {"ok": true}
+  - op: create_keyspace
+    args: {"spec": {"keyspace": {"namespace": "default", "keyspace": "tp_full_ks"}, "tier_profile": "full", "key_levels": [{"name": "k", "level_type": "string"}], "group_depth": 1}, "if_not_exists": true}
+    expect: {"ok": true}
+  - op: describe_keyspace
+    args: {"keyspace": {"namespace": "default", "keyspace": "tp_full_ks"}}
+    expect: {"ok": true}

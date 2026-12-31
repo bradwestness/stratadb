@@ -16,13 +16,13 @@ use tonic::Status;
 
 use super::data_service::routing_guard::ensure_active_keyspace_for;
 use super::feed_proto::{
-    emit_boundary_heartbeat, ensure_partition_belongs_to_keyspace, feed_item_to_proto,
-    send_not_owner_hint, send_subscribe_error, send_subscribe_or_shutdown,
+    apply_expire_before_hook, emit_boundary_heartbeat, ensure_partition_belongs_to_keyspace,
+    feed_item_to_proto, send_not_owner_hint, send_subscribe_error, send_subscribe_or_shutdown,
 };
 use super::partitions::MountedPartition;
 use super::{
     ServerContext, TrackedRpcContext, map_catalog_error, map_feed_error, not_owner_status,
-    position_expired_status, unauthenticated_status, wait_for_shutdown,
+    unauthenticated_status, wait_for_shutdown,
 };
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -256,10 +256,13 @@ async fn init_subscribe_state(
     }
 
     let last_pos = resolve_start_position(local_replica.as_deref(), cfg.start).await;
-    if let Err(status) = check_expire_before_hook(ctx, &cfg.partition_id, last_pos) {
-        send_subscribe_error(tx, status, shutdown_rx).await;
-        return None;
-    }
+    let last_pos = match apply_expire_before_hook(ctx, &cfg.partition_id, cfg.start, last_pos) {
+        Ok(pos) => pos,
+        Err(status) => {
+            send_subscribe_error(tx, status, shutdown_rx).await;
+            return None;
+        }
+    };
 
     let now_ns = ctx.env.clock().now().0;
     Some(SubscribeLoopState {
@@ -273,23 +276,6 @@ async fn init_subscribe_state(
         local_replica,
         head,
     })
-}
-
-fn check_expire_before_hook(
-    ctx: &ServerContext,
-    partition_id: &str,
-    pos: LogPosition,
-) -> Result<(), Status> {
-    if let Some(hooks) = ctx.test_hooks()
-        && let Some(&min_pos) = hooks.snapshot().expire_before.get(partition_id)
-        && pos.0 < min_pos
-    {
-        return Err(position_expired_status(
-            min_pos,
-            format!("position {} expired before watermark {min_pos}", pos.0),
-        ));
-    }
-    Ok(())
 }
 
 async fn check_stream_liveness(

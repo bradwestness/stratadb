@@ -246,9 +246,10 @@ async fn init_oblog_subscribe(
         FeedStart::Latest => guard.commit_index(),
         FeedStart::AfterPosition(pos) => pos,
     };
-    if let Some(hooks) = ctx.test_hooks()
+    if !matches!(cfg.start, FeedStart::Latest)
+        && let Some(hooks) = ctx.test_hooks()
         && let Some(&min_pos) = hooks.snapshot().expire_before.get(cfg.partition_id)
-        && after_pos.0 < min_pos
+        && after_pos.0.saturating_add(1) < min_pos
     {
         let err = position_expired_status(
             min_pos,

@@ -62,7 +62,16 @@ impl StrataClient {
                 }
             })
             .await?;
-        let mode = format!("{:?}", v1::ScanPlanMode::try_from(resp.mode).ok());
+        let parsed_mode =
+            v1::ScanPlanMode::try_from(resp.mode).map_err(|_| ClientError::Internal {
+                message: format!("server returned unknown ScanPlanMode {}", resp.mode),
+            })?;
+        if matches!(parsed_mode, v1::ScanPlanMode::Unspecified) {
+            return Err(ClientError::Internal {
+                message: "server returned UNSPECIFIED ScanPlanMode".to_owned(),
+            });
+        }
+        let mode = format!("{parsed_mode:?}");
         Ok(super::ExplainPlan {
             mode,
             routing_version: resp.routing_version,

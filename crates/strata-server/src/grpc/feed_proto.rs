@@ -182,6 +182,25 @@ pub(super) async fn send_not_owner_hint(
     .await;
 }
 
+pub(super) fn apply_expire_before_hook(
+    ctx: &ServerContext,
+    partition_id: &str,
+    start: strata_node::feed::FeedStart,
+    pos: strata_substrate::LogPosition,
+) -> Result<strata_substrate::LogPosition, Status> {
+    if !matches!(start, strata_node::feed::FeedStart::Latest)
+        && let Some(hooks) = ctx.test_hooks()
+        && let Some(&min_pos) = hooks.snapshot().expire_before.get(partition_id)
+        && pos.0.saturating_add(1) < min_pos
+    {
+        return Err(super::position_expired_status(
+            min_pos,
+            format!("position {} expired before watermark {min_pos}", pos.0),
+        ));
+    }
+    Ok(pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

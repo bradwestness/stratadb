@@ -98,29 +98,34 @@ impl StrataClient {
         index_name: &str,
         allow_partial: bool,
     ) -> Result<v1::IndexSpec, ClientError> {
-        let spec = if let Some(cached) = self.schema_cache.get_fresh(ks).await {
-            cached
-        } else {
-            let req_proto = v1::DescribeKeyspaceRequest {
-                keyspace: Some(ks_to_proto(ks)),
-            };
-            let desc = self
-                .execute_with_auth_retry(|chan, token| {
-                    let req = req_proto.clone();
-                    async move {
-                        let mut admin = StrataAdminClient::new(chan);
-                        admin
-                            .describe_keyspace(authorized_req(req, token.as_deref())?)
-                            .await
-                            .map(tonic::Response::into_inner)
-                            .map_err(RpcError::from)
-                    }
-                })
-                .await?;
-            self.schema_cache.put(ks.clone(), desc.spec.clone()).await;
-            desc.spec
+        if let Some(cached) = self.schema_cache.get_fresh(ks).await {
+            match validate_and_get_index_spec(cached.as_ref(), index_name, allow_partial) {
+                Ok(idx) => return Ok(idx),
+                Err(ClientError::IndexNotQueryable {
+                    state: IndexQueryState::Building,
+                    ..
+                }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let req_proto = v1::DescribeKeyspaceRequest {
+            keyspace: Some(ks_to_proto(ks)),
         };
-        validate_and_get_index_spec(spec.as_ref(), index_name, allow_partial)
+        let desc = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .describe_keyspace(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        self.schema_cache.put(ks.clone(), desc.spec.clone()).await;
+        validate_and_get_index_spec(desc.spec.as_ref(), index_name, allow_partial)
     }
 
     /// Executes an indexed scan (`Index(name).Scan(...)` per `specs/client-behavior.md` §4):

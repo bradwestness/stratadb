@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use strata_conformance::{
-    ConformanceOrchestrator, FaultProxy, StdioRunner, load_scenarios_from_dir,
+    ConformanceOrchestrator, GrpcFaultProxy, StdioRunner, load_scenarios_from_dir,
     verify_cross_language_crud, verify_field_naming_parity, verify_key_encoding_parity,
 };
 use strata_proto::testing::v1 as tv1;
@@ -109,40 +109,36 @@ async fn test_control_grpc_service_arms_and_resets_hooks() {
 }
 
 #[tokio::test]
-async fn rust_conformance_runner_passes_all_yaml_scenarios_through_fault_proxy() {
+async fn rust_conformance_runner_passes_all_yaml_scenarios_through_grpc_fault_proxy() {
     let dir = TempDir::new().expect("tempdir");
     let mut cfg = dev_config("conf-1".to_owned(), "zone-a".to_owned(), dir.path(), true);
     "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
 
     let node = RunningNode::start(cfg).await.expect("start node");
-    let http = node
-        .start_http_gateway("127.0.0.1:0")
+    let grpc_proxy = GrpcFaultProxy::start(node.local_addr())
         .await
-        .expect("start http gateway");
-    let proxy = FaultProxy::start(http.local_addr())
-        .await
-        .expect("start proxy");
+        .expect("start gRPC fault proxy");
 
     let runner_bin = env!("CARGO_BIN_EXE_strata-conformance-rust-runner");
-    let mut http_runner = StdioRunner::spawn("rust-http", runner_bin, &[], None).expect("spawn");
-    let cfg_resp = http_runner
+    let mut runner = StdioRunner::spawn("rust-grpc", runner_bin, &[], None).expect("spawn");
+    let cfg_resp = runner
         .call(
             "configure",
             json!({
-                "base_url": proxy.base_url(),
+                "grpc_url": grpc_proxy.base_url(),
                 "namespace": "default",
                 "keyspace": "default",
                 "max_retries": 3
             }),
         )
         .await
-        .expect("configure http runner");
+        .expect("configure rust gRPC runner");
     assert!(cfg_resp.ok, "configure failed: {cfg_resp:?}");
 
-    verify_key_encoding_parity(&mut http_runner)
+    verify_key_encoding_parity(&mut runner)
         .await
         .expect("KY-05/KY-06 parity");
-    verify_field_naming_parity(&mut http_runner)
+    verify_field_naming_parity(&mut runner)
         .await
         .expect("FN parity");
 
@@ -155,8 +151,8 @@ async fn rust_conformance_runner_passes_all_yaml_scenarios_through_fault_proxy()
         scenarios.len()
     );
 
-    let orchestrator = ConformanceOrchestrator::new(Some(&proxy));
-    let report = orchestrator.run_all(&mut http_runner, &scenarios).await;
+    let orchestrator = ConformanceOrchestrator::new(Some(&grpc_proxy));
+    let report = orchestrator.run_all(&mut runner, &scenarios).await;
     for res in &report.results {
         assert!(
             res.passed,
@@ -165,9 +161,10 @@ async fn rust_conformance_runner_passes_all_yaml_scenarios_through_fault_proxy()
         );
     }
 
-    // Verify cross-transport Rust gRPC runner <-> Rust HTTP runner CRUD interoperability.
-    let mut grpc_runner = StdioRunner::spawn("rust-grpc", runner_bin, &[], None).expect("spawn");
-    let grpc_cfg = grpc_runner
+    // Verify direct <-> proxied Rust StrataClient CRUD interoperability.
+    let mut direct_runner =
+        StdioRunner::spawn("rust-direct", runner_bin, &[], None).expect("spawn");
+    let direct_cfg = direct_runner
         .call(
             "configure",
             json!({
@@ -177,16 +174,18 @@ async fn rust_conformance_runner_passes_all_yaml_scenarios_through_fault_proxy()
             }),
         )
         .await
-        .expect("configure grpc runner");
-    assert!(grpc_cfg.ok, "grpc configure failed: {grpc_cfg:?}");
+        .expect("configure direct grpc runner");
+    assert!(
+        direct_cfg.ok,
+        "direct grpc configure failed: {direct_cfg:?}"
+    );
 
-    verify_cross_language_crud(&mut grpc_runner, &mut http_runner, "rust-pair")
+    verify_cross_language_crud(&mut direct_runner, &mut runner, "rust-pair")
         .await
-        .expect("gRPC <-> HTTP CRUD");
+        .expect("direct <-> proxied StrataClient CRUD");
 
-    grpc_runner.close().await.expect("close grpc runner");
-    http_runner.close().await.expect("close http runner");
-    proxy.shutdown().await;
-    http.shutdown().await;
+    direct_runner.close().await.expect("close direct runner");
+    runner.close().await.expect("close grpc runner");
+    grpc_proxy.shutdown().await;
     node.shutdown().await.expect("shutdown node");
 }
