@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use strata_substrate::{Epoch, LogEntry, LogPosition, ObjectPath, ObjectStore};
 
-use crate::archive::{ArchivePartition, Segment};
+use crate::archive::{ArchivePartition, Segment, SegmentFence};
 use crate::catalog::KeyspaceSchema;
 use crate::coord::PartitionHead;
 use crate::doc::{CommittedMutation, DocLogRecord, DocumentVersion, StoredDocument};
@@ -196,6 +196,11 @@ pub(super) async fn apply_mirrored_stsg_segment<S: ObjectStore>(
     docs: &mut BTreeMap<Bytes, ReplicaEntry>,
 ) -> Result<(Epoch, LogPosition, u64), DrError> {
     let obj = store.get(path, None).await?;
+    if SegmentFence::decode(&obj.bytes).is_ok() {
+        // First-gap STFN fence objects share the `/segments/...` namespace with STSG segments;
+        // they carry no document mutations and must not stall cross-region read replicas.
+        return Ok((Epoch(0), LogPosition(0), 0));
+    }
     let segment = Segment::decode(&obj.bytes).map_err(|e| {
         DrError::InvalidPath(format!("decode mirrored STSG {}: {e}", path.as_str()))
     })?;

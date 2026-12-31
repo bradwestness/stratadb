@@ -190,155 +190,62 @@ impl StrataFeed for MockClientServices {
     }
 }
 
-#[tonic::async_trait]
-impl StrataAdmin for MockClientServices {
-    async fn get_routing(
-        &self,
-        _request: Request<v1::GetRoutingRequest>,
-    ) -> Result<Response<v1::GetRoutingResponse>, Status> {
-        Ok(Response::new(v1::GetRoutingResponse {
-            routing_version: 3,
-            ..Default::default()
-        }))
-    }
-
-    async fn create_keyspace(
-        &self,
-        request: Request<v1::CreateKeyspaceRequest>,
-    ) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
-        Ok(Response::new(v1::CreateKeyspaceResponse {
-            spec: request.into_inner().spec,
-            routing_version: 1,
-            created: true,
-        }))
-    }
-
-    async fn describe_keyspace(
-        &self,
-        _request: Request<v1::DescribeKeyspaceRequest>,
-    ) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
-        Ok(Response::new(v1::DescribeKeyspaceResponse {
-            routing_version: 1,
-            ..Default::default()
-        }))
-    }
-
-    async fn list_keyspaces(
-        &self,
-        _request: Request<v1::ListKeyspacesRequest>,
-    ) -> Result<Response<v1::ListKeyspacesResponse>, Status> {
-        Ok(Response::new(v1::ListKeyspacesResponse::default()))
-    }
-
-    async fn apply_schema(
-        &self,
-        request: Request<v1::ApplySchemaRequest>,
-    ) -> Result<Response<v1::ApplySchemaResponse>, Status> {
-        Ok(Response::new(v1::ApplySchemaResponse {
-            applied: !request.into_inner().dry_run,
-            ..Default::default()
-        }))
-    }
-
-    async fn drop_keyspace(
-        &self,
-        _request: Request<v1::DropKeyspaceRequest>,
-    ) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
-        Ok(Response::new(v1::DropKeyspaceResponse {
-            dropped: true,
-            purge_after_ms: 1_000,
-        }))
-    }
-
-    async fn undrop_keyspace(
-        &self,
-        _request: Request<v1::UndropKeyspaceRequest>,
-    ) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
-        Ok(Response::new(v1::UndropKeyspaceResponse { restored: true }))
-    }
-
-    async fn get_index_advice(
-        &self,
-        _request: Request<v1::GetIndexAdviceRequest>,
-    ) -> Result<Response<v1::GetIndexAdviceResponse>, Status> {
-        Ok(Response::new(v1::GetIndexAdviceResponse::default()))
-    }
-
-    async fn split_partition(
-        &self,
-        _request: Request<v1::SplitPartitionRequest>,
-    ) -> Result<Response<v1::SplitPartitionResponse>, Status> {
-        Ok(Response::new(v1::SplitPartitionResponse::default()))
-    }
-
-    async fn ensure_consumer(
-        &self,
-        _request: Request<v1::EnsureConsumerRequest>,
-    ) -> Result<Response<v1::EnsureConsumerResponse>, Status> {
-        Ok(Response::new(v1::EnsureConsumerResponse::default()))
-    }
-
-    async fn list_consumers(
-        &self,
-        _request: Request<v1::ListConsumersRequest>,
-    ) -> Result<Response<v1::ListConsumersResponse>, Status> {
-        Ok(Response::new(v1::ListConsumersResponse::default()))
-    }
-
-    async fn drop_consumer(
-        &self,
-        _request: Request<v1::DropConsumerRequest>,
-    ) -> Result<Response<v1::DropConsumerResponse>, Status> {
-        Ok(Response::new(v1::DropConsumerResponse::default()))
-    }
-
-    async fn drain_node(
-        &self,
-        _request: Request<v1::DrainNodeRequest>,
-    ) -> Result<Response<v1::DrainNodeResponse>, Status> {
-        Ok(Response::new(v1::DrainNodeResponse::default()))
-    }
-
-    async fn scrub(
-        &self,
-        _request: Request<v1::ScrubRequest>,
-    ) -> Result<Response<v1::ScrubResponse>, Status> {
-        Ok(Response::new(v1::ScrubResponse::default()))
-    }
-
-    async fn restore_to_point(
-        &self,
-        _request: Request<v1::RestoreToPointRequest>,
-    ) -> Result<Response<v1::RestoreToPointResponse>, Status> {
-        Ok(Response::new(v1::RestoreToPointResponse::default()))
-    }
-
-    async fn restore_cluster(
-        &self,
-        _request: Request<v1::RestoreClusterRequest>,
-    ) -> Result<Response<v1::RestoreClusterResponse>, Status> {
-        Ok(Response::new(v1::RestoreClusterResponse::default()))
-    }
-
-    async fn unsafe_recover(
-        &self,
-        _request: Request<v1::UnsafeRecoverRequest>,
-    ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
-        Ok(Response::new(v1::UnsafeRecoverResponse::default()))
-    }
-
-    async fn health(
-        &self,
-        _request: Request<v1::HealthRequest>,
-    ) -> Result<Response<v1::HealthResponse>, Status> {
-        Ok(Response::new(v1::HealthResponse {
-            node_id: "node-a".to_owned(),
-            zone: "az-a".to_owned(),
-            ready: true,
-            version: "0.1.0".to_owned(),
-        }))
-    }
+macro_rules! impl_mock_strata_admin {
+    ($ty:ty; $($name:ident($req:ty) -> $resp:ty),* $(,)?) => {
+        #[tonic::async_trait]
+        impl StrataAdmin for $ty {
+            async fn get_routing(&self, _: Request<v1::GetRoutingRequest>) -> Result<Response<v1::GetRoutingResponse>, Status> {
+                Ok(Response::new(v1::GetRoutingResponse { routing_version: 3, ..Default::default() }))
+            }
+            async fn create_keyspace(&self, req: Request<v1::CreateKeyspaceRequest>) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
+                Ok(Response::new(v1::CreateKeyspaceResponse { spec: req.into_inner().spec, routing_version: 1, created: true }))
+            }
+            async fn describe_keyspace(&self, _: Request<v1::DescribeKeyspaceRequest>) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
+                Ok(Response::new(v1::DescribeKeyspaceResponse { routing_version: 1, ..Default::default() }))
+            }
+            async fn apply_schema(&self, req: Request<v1::ApplySchemaRequest>) -> Result<Response<v1::ApplySchemaResponse>, Status> {
+                Ok(Response::new(v1::ApplySchemaResponse { applied: !req.into_inner().dry_run, ..Default::default() }))
+            }
+            async fn drop_keyspace(&self, _: Request<v1::DropKeyspaceRequest>) -> Result<Response<v1::DropKeyspaceResponse>, Status> {
+                Ok(Response::new(v1::DropKeyspaceResponse { dropped: true, purge_after_ms: 1_000 }))
+            }
+            async fn undrop_keyspace(&self, _: Request<v1::UndropKeyspaceRequest>) -> Result<Response<v1::UndropKeyspaceResponse>, Status> {
+                Ok(Response::new(v1::UndropKeyspaceResponse { restored: true }))
+            }
+            $(
+                async fn $name(&self, _: Request<$req>) -> Result<Response<$resp>, Status> {
+                    Ok(Response::new(<$resp>::default()))
+                }
+            )*
+            async fn health(&self, _: Request<v1::HealthRequest>) -> Result<Response<v1::HealthResponse>, Status> {
+                Ok(Response::new(v1::HealthResponse {
+                    node_id: "node-a".to_owned(),
+                    zone: "az-a".to_owned(),
+                    ready: true,
+                    version: "0.1.0".to_owned(),
+                }))
+            }
+        }
+    };
 }
+
+impl_mock_strata_admin!(
+    MockClientServices;
+    list_keyspaces(v1::ListKeyspacesRequest) -> v1::ListKeyspacesResponse,
+    get_index_advice(v1::GetIndexAdviceRequest) -> v1::GetIndexAdviceResponse,
+    split_partition(v1::SplitPartitionRequest) -> v1::SplitPartitionResponse,
+    ensure_consumer(v1::EnsureConsumerRequest) -> v1::EnsureConsumerResponse,
+    list_consumers(v1::ListConsumersRequest) -> v1::ListConsumersResponse,
+    drop_consumer(v1::DropConsumerRequest) -> v1::DropConsumerResponse,
+    drain_node(v1::DrainNodeRequest) -> v1::DrainNodeResponse,
+    scrub(v1::ScrubRequest) -> v1::ScrubResponse,
+    restore_to_point(v1::RestoreToPointRequest) -> v1::RestoreToPointResponse,
+    restore_cluster(v1::RestoreClusterRequest) -> v1::RestoreClusterResponse,
+    unsafe_recover(v1::UnsafeRecoverRequest) -> v1::UnsafeRecoverResponse,
+    get_dr_status(v1::GetDrStatusRequest) -> v1::GetDrStatusResponse,
+    freeze_region(v1::FreezeRegionRequest) -> v1::FreezeRegionResponse,
+    promote_region(v1::PromoteRegionRequest) -> v1::PromoteRegionResponse,
+);
 
 async fn spawn_test_server() -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

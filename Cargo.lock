@@ -2092,11 +2092,13 @@ dependencies = [
  "stratadb-cloud",
  "stratadb-host",
  "stratadb-keys",
+ "stratadb-proto",
  "stratadb-server",
  "stratadb-substrate",
  "tempfile",
  "tokio",
  "toml",
+ "tonic",
  "url",
  "uuid",
 ]

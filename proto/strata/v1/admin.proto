@@ -317,6 +317,61 @@ message HealthResponse {
   string version = 4;
 }
 
+// Request for current node DR role, generation, mirror backlog, and replica lag status.
+message GetDrStatusRequest {}
+
+// Node DR status and replication telemetry snapshot.
+message GetDrStatusResponse {
+  string role = 1;
+  uint64 generation = 2;
+  bool frozen = 3;
+  uint64 mirror_pending_items = 4;
+  uint64 replica_lag_ms = 5;
+  uint64 replica_applied_position = 6;
+  uint64 replica_applied_epoch = 7;
+  optional string active_region_endpoint = 8;
+}
+
+// Request to freeze an active region against writes and optionally drain pending DR mirrors.
+message FreezeRegionRequest {
+  string region_id = 1;
+  string reason = 2;
+  bool flush_mirror = 3;
+}
+
+// Confirmation of FreezeRegion including final mirror flush count and immutable audit path.
+message FreezeRegionResponse {
+  string region_id = 1;
+  uint64 generation = 2;
+  uint64 frozen_at_us = 3;
+  bool already_frozen = 4;
+  uint64 flushed_mirror_objects = 5;
+  string audit_record_path = 6;
+}
+
+// Request to promote a standby region from generation g to g+1.
+message PromoteRegionRequest {
+  string region_id = 1;
+  string target_owner_node_id = 2;
+  repeated string new_replicas = 3;
+  optional string active_region_endpoint = 4;
+  string reason = 5;
+  bool dry_run = 6;
+}
+
+// Summary of PromoteRegion including generation bump and materialized document count.
+message PromoteRegionResponse {
+  string region_id = 1;
+  uint64 previous_generation = 2;
+  uint64 new_generation = 3;
+  uint64 promoted_partitions = 4;
+  uint64 promoted_schemas = 5;
+  uint64 materialized_documents = 6;
+  uint64 applied_position = 7;
+  bool dry_run = 8;
+  string audit_record_path = 9;
+}
+
 // Control-plane service for routing discovery, keyspace schema management, and diagnostics.
 service StrataAdmin {
   // Returns the authoritative partition routing table for a keyspace.
@@ -372,4 +427,13 @@ service StrataAdmin {
 
   // Reports node liveness and readiness status.
   rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Reports the node's DR role, generation, freeze status, mirror backlog, and replica lag.
+  rpc GetDrStatus(GetDrStatusRequest) returns (GetDrStatusResponse);
+
+  // Fences the active region against new writes and optionally drains pending DR mirrors.
+  rpc FreezeRegion(FreezeRegionRequest) returns (FreezeRegionResponse);
+
+  // Promotes a standby region to gen-(g+1) by materializing heads, schemas, and base data.
+  rpc PromoteRegion(PromoteRegionRequest) returns (PromoteRegionResponse);
 }

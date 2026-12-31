@@ -374,6 +374,15 @@ impl StandbyReadReplica {
         })
     }
 
+    /// Returns all currently live (non-expired) documents in canonical sorted key order.
+    #[must_use]
+    pub fn live_documents(&self, now_us: u64) -> Vec<StoredDocument> {
+        self.docs
+            .values()
+            .filter_map(|entry| live_entry(entry, now_us).cloned())
+            .collect()
+    }
+
     /// Returns current replication progress and lag telemetry.
     #[must_use]
     pub fn status(&self, now_us: u64) -> StandbyReplicaStatus {

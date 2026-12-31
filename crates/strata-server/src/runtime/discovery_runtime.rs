@@ -87,6 +87,7 @@ pub(super) fn spawn_discovery_task(
 /// Performs one synchronous zero-seed discovery pass using the persistent tracker, updating
 /// `ctx.env`'s peer endpoint directory for live non-cut peers and removing expired peers.
 pub(crate) async fn refresh_peers_once(ctx: &ServerContext) -> Result<usize> {
+    crate::grpc::admin_service::dr_ops::refresh_region_freeze_gate(ctx).await;
     let mut state = ctx.peer_discovery.inner.lock().await;
     poll_and_apply(ctx, &mut state).await
 }

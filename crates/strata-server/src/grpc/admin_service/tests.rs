@@ -7,9 +7,9 @@ use bytes::Bytes;
 use strata_host::{TonicPeerTransport, TonicTransportConfig};
 use strata_substrate::memory::MemoryObjectStore;
 use strata_substrate::{
-    ByteRange, Object, ObjectMeta, ObjectPath, PutMode, Redundancy, StoreError, Stored,
+    ByteRange, Object, ObjectMeta, ObjectPath, ObjectStore, PutMode, Redundancy, StoreError, Stored,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tonic::Code;
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};

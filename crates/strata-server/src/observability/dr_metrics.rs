@@ -1,7 +1,7 @@
 //! Lock-free DR mirroring and cross-region read-replica telemetry gauges and counters.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
@@ -13,6 +13,7 @@ use super::otlp_payload::kv_str;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrMetricsSnapshot {
     pub role: u64,
+    pub frozen: bool,
     pub replica_lag_us: u64,
     pub replica_applied_position: u64,
     pub replica_applied_epoch: u64,
@@ -24,6 +25,7 @@ pub struct DrMetricsSnapshot {
 #[derive(Default)]
 pub struct DrMetrics {
     role: AtomicU64,
+    frozen: AtomicBool,
     replica_lag_us: AtomicU64,
     replica_applied_position: AtomicU64,
     replica_applied_epoch: AtomicU64,
@@ -35,6 +37,17 @@ impl DrMetrics {
     /// Sets the node's DR role gauge (`0 = active`, `1 = read_replica`).
     pub fn set_role(&self, role: DrRole) {
         self.role.store(role.as_gauge_value(), Ordering::Relaxed);
+    }
+
+    /// Marks this region frozen (fencing all local writes with `REGION_FROZEN`).
+    pub fn set_frozen(&self, frozen: bool) {
+        self.frozen.store(frozen, Ordering::Release);
+    }
+
+    /// Returns `true` when this region has been frozen for DR switchover or demotion.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
     }
 
     /// Updates cross-region read-replica replication progress and lag gauges.
@@ -62,6 +75,7 @@ impl DrMetrics {
     pub fn snapshot(&self) -> DrMetricsSnapshot {
         DrMetricsSnapshot {
             role: self.role.load(Ordering::Relaxed),
+            frozen: self.frozen.load(Ordering::Acquire),
             replica_lag_us: self.replica_lag_us.load(Ordering::Relaxed),
             replica_applied_position: self.replica_applied_position.load(Ordering::Relaxed),
             replica_applied_epoch: self.replica_applied_epoch.load(Ordering::Relaxed),
@@ -81,6 +95,13 @@ pub(super) fn render_dr_metrics(out: &mut String, node_id: &str, snap: &DrMetric
          # TYPE strata_dr_role gauge\n\
          strata_dr_role{{node_id=\"{node_id}\"}} {}",
         snap.role
+    );
+    let _ = writeln!(
+        out,
+        "# HELP strata_dr_frozen Whether this region is frozen against writes (1=frozen, 0=active).\n\
+         # TYPE strata_dr_frozen gauge\n\
+         strata_dr_frozen{{node_id=\"{node_id}\"}} {}",
+        u8::from(snap.frozen)
     );
     let _ = writeln!(
         out,

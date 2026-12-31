@@ -1,5 +1,6 @@
-//! StrataDB operator CLI (`check-substrate`, `init`, `local`, and `inspect`).
+//! StrataDB operator CLI (`check-substrate`, `init`, `local`, `inspect`, and `dr`).
 
+mod dr;
 mod inspect;
 mod local;
 mod target;
@@ -39,6 +40,8 @@ enum Command {
     Local(local::LocalArgs),
     /// JSON-lines (`NDJSON`) health, document, scan, and key-encoding inspector.
     Inspect(inspect::InspectArgs),
+    /// Cross-region DR status, freeze, promote, and planned RPO-0 switchover orchestration.
+    Dr(dr::DrArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -162,6 +165,7 @@ async fn main() -> Result<()> {
         Command::Init(args) => run_init(args).await,
         Command::Local(args) => local::run_local(args),
         Command::Inspect(args) => inspect::run_inspect(args).await,
+        Command::Dr(args) => dr::run_dr(args).await,
     }
 }
 
