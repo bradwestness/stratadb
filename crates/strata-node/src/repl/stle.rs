@@ -43,18 +43,60 @@ pub const STLE_FLAG_ZSTD: u16 = 0x0001;
 /// Version 3 frame whose visibility requires the upload epoch's published A5 watermark.
 pub const STLE_FLAG_STAGED_A5: u16 = 0x0002;
 
+const STLE_ZSTD_LEVEL: i32 = 3;
+const STLE_ZSTD_WINDOW_LOG_MAX: u32 = 22;
+
 fn validate_flags(version: u8, flags: u16) -> Result<(), ReplError> {
-    if flags & STLE_FLAG_ZSTD != 0 {
-        return Err(ReplError::Codec(
-            "STLE zstd payload compression is not yet supported".to_owned(),
-        ));
-    }
-    if flags == 0 || (version == STLE_VERSION_JOURNAL && flags == STLE_FLAG_STAGED_A5) {
+    let allowed = match version {
+        STLE_VERSION_V1 => STLE_FLAG_ZSTD,
+        STLE_VERSION_JOURNAL => STLE_FLAG_ZSTD | STLE_FLAG_STAGED_A5,
+        _ => 0,
+    };
+    if flags & !allowed == 0 {
         return Ok(());
     }
     Err(ReplError::Codec(format!(
         "unsupported STLE flags 0x{flags:04x}"
     )))
+}
+
+fn compress_stle_payload(payload: &[u8]) -> Result<Vec<u8>, ReplError> {
+    let compressed = zstd::bulk::compress(payload, STLE_ZSTD_LEVEL)
+        .map_err(|e| ReplError::Codec(format!("STLE zstd compress failed: {e}")))?;
+    if compressed.len() > MAX_LOG_RECORD_BYTES {
+        return Err(ReplError::Codec(format!(
+            "compressed STLE payload ({} bytes) exceeds limit {MAX_LOG_RECORD_BYTES}",
+            compressed.len()
+        )));
+    }
+    Ok(compressed)
+}
+
+fn decompress_stle_payload(compressed: &[u8]) -> Result<Bytes, ReplError> {
+    let frame_len = zstd::zstd_safe::find_frame_compressed_size(compressed)
+        .map_err(|_| ReplError::Codec("invalid STLE zstd frame".to_owned()))?;
+    if frame_len != compressed.len() {
+        return Err(ReplError::Codec(
+            "trailing bytes after STLE zstd frame".to_owned(),
+        ));
+    }
+    let mut decompressor = zstd::bulk::Decompressor::new()
+        .map_err(|e| ReplError::Codec(format!("init STLE zstd decompressor: {e}")))?;
+    decompressor
+        .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+            STLE_ZSTD_WINDOW_LOG_MAX,
+        ))
+        .map_err(|e| ReplError::Codec(format!("configure STLE zstd window: {e}")))?;
+    let raw = decompressor
+        .decompress(compressed, MAX_LOG_RECORD_BYTES)
+        .map_err(|e| ReplError::Codec(format!("STLE zstd decompress failed: {e}")))?;
+    if raw.len() > MAX_LOG_RECORD_BYTES {
+        return Err(ReplError::Codec(format!(
+            "decompressed STLE payload ({} bytes) exceeds limit {MAX_LOG_RECORD_BYTES}",
+            raw.len()
+        )));
+    }
+    Ok(Bytes::from(raw))
 }
 
 /// Logical entry kind carried in an `STLE` frame (`specs/formats.md` §3.1).
@@ -157,10 +199,17 @@ pub fn encode_stle(header: &StleHeader, payload: &[u8]) -> Result<Bytes, ReplErr
             payload.len()
         )));
     }
-    let payload_len = u32::try_from(payload.len())
+    let compressed_buf;
+    let wire_payload: &[u8] = if header.flags & STLE_FLAG_ZSTD != 0 {
+        compressed_buf = compress_stle_payload(payload)?;
+        &compressed_buf
+    } else {
+        payload
+    };
+    let payload_len = u32::try_from(wire_payload.len())
         .map_err(|_| ReplError::Codec("STLE payload length exceeds u32".to_owned()))?;
 
-    let mut buf = BytesMut::with_capacity(STLE_HEADER_LEN + payload.len() + STLE_TRAILER_LEN);
+    let mut buf = BytesMut::with_capacity(STLE_HEADER_LEN + wire_payload.len() + STLE_TRAILER_LEN);
     buf.put_slice(&STLE_MAGIC);
     buf.put_u8(header.version);
     buf.put_u8(header.kind as u8);
@@ -173,12 +222,13 @@ pub fn encode_stle(header: &StleHeader, payload: &[u8]) -> Result<Bytes, ReplErr
     buf.put_u32_le(payload_len);
     let header_crc = crc32c(&buf[..52]);
     buf.put_u32_le(header_crc);
-    buf.put_slice(payload);
-    buf.put_u32_le(crc32c(payload));
+    buf.put_slice(wire_payload);
+    buf.put_u32_le(crc32c(wire_payload));
     Ok(buf.freeze())
 }
 
-/// Validates and decodes a canonical `STLE` binary frame, returning a view of its payload.
+/// Validates and decodes a canonical `STLE` binary frame, returning a view of its payload
+/// (transparently decompressing when [`STLE_FLAG_ZSTD`] is set).
 /// Version 3 also validates the embedded full-profile journal record against the header.
 pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
     if raw.len() < STLE_HEADER_LEN + STLE_TRAILER_LEN {
@@ -196,14 +246,19 @@ pub fn decode_stle(raw: &Bytes) -> Result<StleFrame, ReplError> {
         )));
     }
     let payload_end = STLE_HEADER_LEN + payload_len;
-    let payload = raw.slice(STLE_HEADER_LEN..payload_end);
+    let wire_payload = raw.slice(STLE_HEADER_LEN..payload_end);
     let expected_payload_crc = read_u32_le(&raw[payload_end..payload_end + STLE_TRAILER_LEN]);
-    let actual_payload_crc = crc32c(&payload);
+    let actual_payload_crc = crc32c(&wire_payload);
     if expected_payload_crc != actual_payload_crc {
         return Err(ReplError::Codec(format!(
             "STLE payload CRC32C mismatch: expected 0x{expected_payload_crc:08x}, got 0x{actual_payload_crc:08x}"
         )));
     }
+    let payload = if header.flags & STLE_FLAG_ZSTD != 0 {
+        decompress_stle_payload(&wire_payload)?
+    } else {
+        wire_payload
+    };
     let frame = StleFrame { header, payload };
     if header.version == STLE_VERSION_JOURNAL {
         validate_journal_frame(&frame)?;
@@ -371,107 +426,4 @@ fn read_u64_le(slice: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc32c_matches_rfc3720_test_vector() {
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
-    }
-
-    #[test]
-    fn stle_roundtrips_zero_copy_and_detects_corruption() {
-        let entry = LogEntry {
-            position: LogPosition(7),
-            epoch: Epoch(3),
-            payload: Bytes::from_static(br#"{"sku":"wh1000xm5"}"#),
-        };
-        let raw = stle_from_log_entry(42, StleKind::Write, Epoch(2), 1_700_000_000_123, &entry)
-            .expect("encode stle");
-        assert_eq!(
-            raw.len(),
-            STLE_HEADER_LEN + entry.payload.len() + STLE_TRAILER_LEN
-        );
-
-        let (hdr, decoded) = stle_to_log_entry(&raw).expect("decode stle");
-        assert_eq!(hdr.partition_id, 42);
-        assert_eq!(hdr.kind, StleKind::Write);
-        assert_eq!(hdr.prev_epoch, Epoch(2));
-        assert_eq!(hdr.hlc_us, 1_700_000_000_123);
-        assert_eq!(decoded, entry);
-
-        // Corrupt a header byte -> rejected by header_crc32c.
-        let mut bad_hdr = raw.to_vec();
-        bad_hdr[10] ^= 0x01;
-        assert!(matches!(
-            decode_stle(&Bytes::from(bad_hdr)),
-            Err(ReplError::Codec(_))
-        ));
-
-        // Corrupt a payload byte -> rejected by payload_crc32c.
-        let mut bad_payload = raw.to_vec();
-        bad_payload[STLE_HEADER_LEN] ^= 0x80;
-        assert!(matches!(
-            decode_stle(&Bytes::from(bad_payload)),
-            Err(ReplError::Codec(_))
-        ));
-    }
-
-    #[test]
-    fn stle_fails_closed_on_unsupported_zstd_and_unknown_flags() {
-        let zstd_hdr = StleHeader {
-            version: STLE_VERSION_V1,
-            kind: StleKind::Write,
-            flags: STLE_FLAG_ZSTD,
-            partition_id: 7,
-            epoch: Epoch(1),
-            position: LogPosition(1),
-            hlc_us: 100,
-            prev_epoch: Epoch(0),
-        };
-        assert!(matches!(
-            encode_stle(&zstd_hdr, b"payload"),
-            Err(ReplError::Codec(_))
-        ));
-
-        let unknown_hdr = StleHeader {
-            flags: 0x0004,
-            ..zstd_hdr
-        };
-        assert!(matches!(
-            encode_stle(&unknown_hdr, b"payload"),
-            Err(ReplError::Codec(_))
-        ));
-        let staged_v1 = StleHeader {
-            flags: STLE_FLAG_STAGED_A5,
-            ..zstd_hdr
-        };
-        assert!(matches!(
-            encode_stle(&staged_v1, b"payload"),
-            Err(ReplError::Codec(_))
-        ));
-
-        // Hand-craft a valid-CRC32C STLE frame with STLE_FLAG_ZSTD set and verify both
-        // decode_stle and stle_to_log_entry fail closed instead of leaking raw bytes.
-        let payload = b"fake-zstd-payload";
-        let mut buf = BytesMut::with_capacity(STLE_HEADER_LEN + payload.len() + STLE_TRAILER_LEN);
-        buf.put_slice(&STLE_MAGIC);
-        buf.put_u8(STLE_VERSION_V1);
-        buf.put_u8(StleKind::Write as u8);
-        buf.put_u16_le(STLE_FLAG_ZSTD);
-        buf.put_u64_le(7);
-        buf.put_u64_le(1);
-        buf.put_u64_le(1);
-        buf.put_u64_le(100);
-        buf.put_u64_le(0);
-        buf.put_u32_le(u32::try_from(payload.len()).expect("len"));
-        let hdr_crc = crc32c(&buf[..52]);
-        buf.put_u32_le(hdr_crc);
-        buf.put_slice(payload);
-        buf.put_u32_le(crc32c(payload));
-        let raw = buf.freeze();
-
-        assert!(matches!(decode_stle(&raw), Err(ReplError::Codec(_))));
-        assert!(matches!(stle_to_log_entry(&raw), Err(ReplError::Codec(_))));
-    }
-}
+mod tests;

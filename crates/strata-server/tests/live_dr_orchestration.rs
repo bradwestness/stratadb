@@ -128,6 +128,26 @@ async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+async fn http_post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect http");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write http");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read http");
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let resp_body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+    (status, resp_body)
+}
+
 async fn seed_region_a_and_freeze(active_a: &RunningNode) {
     let mut data_a = StrataDataClient::connect(active_a.endpoint_uri())
         .await
@@ -196,6 +216,7 @@ async fn seed_region_a_and_freeze(active_a: &RunningNode) {
 
     let metrics_a = http_get(active_a.http_addr().expect("http A"), "/metrics").await;
     assert!(metrics_a.contains(r#"strata_dr_frozen{node_id="active-a"} 1"#));
+    verify_http_dr_admin_endpoints(active_a.http_addr().expect("http A")).await;
 
     // PromoteRegion against an Active primary node must fail closed with FAILED_PRECONDITION.
     let bad_promo = admin_a
@@ -210,6 +231,35 @@ async fn seed_region_a_and_freeze(active_a: &RunningNode) {
         .await
         .unwrap_err();
     assert_eq!(bad_promo.code(), Code::FailedPrecondition);
+}
+
+async fn verify_http_dr_admin_endpoints(http_a: std::net::SocketAddr) {
+    let (code, body) = http_post_json(http_a, "/strata.v1.StrataAdmin/GetDrStatus", "{}").await;
+    assert_eq!(code, 200, "GetDrStatus HTTP body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["role"], "active");
+    assert_eq!(v["frozen"], true);
+
+    let (fcode, fbody) = http_post_json(
+        http_a,
+        "/strata.v1.StrataAdmin/FreezeRegion",
+        r#"{"region_id":"us-east-1","reason":"http idempotent freeze","flush_mirror":false}"#,
+    )
+    .await;
+    assert_eq!(fcode, 200, "FreezeRegion HTTP body: {fbody}");
+    let fv: serde_json::Value = serde_json::from_str(&fbody).expect("json");
+    assert_eq!(fv["already_frozen"], true);
+
+    let (pcode, _) = http_post_json(
+        http_a,
+        "/strata.v1.StrataAdmin/PromoteRegion",
+        r#"{"reason":"cannot promote active"}"#,
+    )
+    .await;
+    assert_eq!(
+        pcode, 412,
+        "PromoteRegion on active must return 412 FailedPrecondition"
+    );
 }
 
 async fn verify_promoted_region_b_and_reverse_mirror(store_a: &Path, store_b: &Path) {

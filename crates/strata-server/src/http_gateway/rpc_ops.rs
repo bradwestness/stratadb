@@ -36,6 +36,9 @@ pub(super) async fn dispatch_admin_ops(
         "/strata.v1.StrataAdmin/RestoreToPoint" => handle_restore_to_point(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/RestoreCluster" => handle_restore_cluster(ctx, auth, body).await,
         "/strata.v1.StrataAdmin/UnsafeRecover" => handle_unsafe_recover(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/GetDrStatus" => handle_get_dr_status(ctx, auth).await,
+        "/strata.v1.StrataAdmin/FreezeRegion" => handle_freeze_region(ctx, auth, body).await,
+        "/strata.v1.StrataAdmin/PromoteRegion" => handle_promote_region(ctx, auth, body).await,
         _ => return None,
     };
     Some(res)
@@ -235,6 +238,89 @@ async fn handle_unsafe_recover(
         "previous_epoch": resp.previous_epoch,
         "new_epoch": resp.new_epoch,
         "new_owner": resp.new_owner,
+        "audit_record_path": resp.audit_record_path,
+    }))
+}
+
+async fn handle_get_dr_status(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+) -> Result<Value, Status> {
+    let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let resp = svc
+        .get_dr_status(request_with_auth(v1::GetDrStatusRequest {}, auth)?)
+        .await?
+        .into_inner();
+    Ok(json!({
+        "role": resp.role,
+        "generation": resp.generation,
+        "frozen": resp.frozen,
+        "mirror_pending_items": resp.mirror_pending_items,
+        "replica_lag_ms": resp.replica_lag_ms,
+        "replica_applied_position": resp.replica_applied_position,
+        "replica_applied_epoch": resp.replica_applied_epoch,
+        "active_region_endpoint": resp.active_region_endpoint,
+    }))
+}
+
+async fn handle_freeze_region(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+    body: &Value,
+) -> Result<Value, Status> {
+    let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let req = v1::FreezeRegionRequest {
+        region_id: opt_str_field(body, "region_id")?
+            .unwrap_or_default()
+            .to_owned(),
+        reason: str_field(body, "reason")?,
+        flush_mirror: opt_bool_field(body, "flush_mirror")?.unwrap_or(true),
+    };
+    let resp = svc
+        .freeze_region(request_with_auth(req, auth)?)
+        .await?
+        .into_inner();
+    Ok(json!({
+        "region_id": resp.region_id,
+        "generation": resp.generation,
+        "frozen_at_us": resp.frozen_at_us,
+        "already_frozen": resp.already_frozen,
+        "flushed_mirror_objects": resp.flushed_mirror_objects,
+        "audit_record_path": resp.audit_record_path,
+    }))
+}
+
+async fn handle_promote_region(
+    ctx: &Arc<ServerContext>,
+    auth: HttpAuth<'_>,
+    body: &Value,
+) -> Result<Value, Status> {
+    let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let req = v1::PromoteRegionRequest {
+        region_id: opt_str_field(body, "region_id")?
+            .unwrap_or_default()
+            .to_owned(),
+        target_owner_node_id: opt_str_field(body, "target_owner_node_id")?
+            .unwrap_or_default()
+            .to_owned(),
+        new_replicas: parse_string_list(body.get("new_replicas"), "new_replicas")?,
+        active_region_endpoint: opt_str_field(body, "active_region_endpoint")?.map(str::to_owned),
+        reason: str_field(body, "reason")?,
+        dry_run: opt_bool_field(body, "dry_run")?.unwrap_or(false),
+    };
+    let resp = svc
+        .promote_region(request_with_auth(req, auth)?)
+        .await?
+        .into_inner();
+    Ok(json!({
+        "region_id": resp.region_id,
+        "previous_generation": resp.previous_generation,
+        "new_generation": resp.new_generation,
+        "promoted_partitions": resp.promoted_partitions,
+        "promoted_schemas": resp.promoted_schemas,
+        "materialized_documents": resp.materialized_documents,
+        "applied_position": resp.applied_position,
+        "dry_run": resp.dry_run,
         "audit_record_path": resp.audit_record_path,
     }))
 }
