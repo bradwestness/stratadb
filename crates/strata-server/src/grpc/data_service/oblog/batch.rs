@@ -20,16 +20,21 @@ use crate::grpc::{ServerContext, StatelessRuntime, map_doc_error};
 use super::helpers::{
     check_idem_locked, check_put_preconditions_doc, commit_and_record_oblog_record,
     enforce_oblog_group_cap, ensure_root_json_object, evaluate_patch_precondition_doc,
-    maybe_pause_commit, resolve_oblog_schema_limits, warm_to_prev_snap, warm_to_stored,
+    map_oblog_error, maybe_pause_commit, resolve_oblog_schema_limits, warm_to_prev_snap,
+    warm_to_stored,
 };
+use super::local_index::stage_stateless_batch_local_index_diffs;
 
 pub(in crate::grpc::data_service) async fn oblog_batch(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
+    ns: &str,
+    ks: &str,
     req: BatchRequest,
     return_previous_flags: &[bool],
 ) -> Result<v1::BatchResponse, Status> {
-    let limits = resolve_oblog_schema_limits(ctx);
+    let limits = resolve_oblog_schema_limits(ctx, ns, ks);
+    let local_schema = ctx.index_schemas.local_index_schema(ns, ks);
     validate_batch_request(&req, limits.group_depth).map_err(|e| map_doc_error(&e))?;
     let return_patch_docs: Vec<bool> = req
         .ops
@@ -39,7 +44,7 @@ pub(in crate::grpc::data_service) async fn oblog_batch(
     let fp = fingerprint_batch(&req);
     maybe_pause_commit(ctx, req.idempotency_key.as_deref()).await;
 
-    let mut guard = stateless.owner.lock().await;
+    let mut guard = super::helpers::lock_oblog_owner_or_cancel(ctx, stateless).await?;
     let now_wall_us = ctx.env.clock().wall().0;
     let now_us = i64::try_from(now_wall_us).unwrap_or(i64::MAX);
     if let Some(prev) = check_idem_locked(
@@ -56,14 +61,28 @@ pub(in crate::grpc::data_service) async fn oblog_batch(
         return prev.to_batch_response(return_previous_flags, &return_patch_docs);
     }
 
-    let (mutations, outcomes) = stage_oblog_batch(
-        &guard,
+    let (mut mutations, outcomes) = stage_oblog_batch(
+        ctx,
+        &mut guard,
         &req.ops,
         req.idempotency_key.as_deref(),
         limits.default_ttl_s,
         now_wall_us,
         now_us,
-    )?;
+    )
+    .await?;
+
+    if let Some(schema) = local_schema.as_deref() {
+        let idx_diffs = stage_stateless_batch_local_index_diffs(
+            ctx,
+            &mut guard,
+            schema,
+            &mutations,
+            now_wall_us,
+        )
+        .await?;
+        mutations.extend(idx_diffs);
+    }
 
     let record = DocLogRecord {
         kind: DocRecordKind::Batch,
@@ -72,7 +91,7 @@ pub(in crate::grpc::data_service) async fn oblog_batch(
         updated_at_micros: now_us,
         mutations,
     };
-    enforce_oblog_group_cap(guard.documents(), &record, limits, now_wall_us)?;
+    enforce_oblog_group_cap(ctx, &guard, &record, limits, now_wall_us).await?;
     let version =
         commit_and_record_oblog_record(ctx, stateless, &mut guard, &record, now_us).await?;
     drop(guard);
@@ -129,8 +148,9 @@ fn map_batch_op_doc_error(op_index: u32, key: &Bytes, err: DocError) -> Status {
     map_doc_error(&wrapped)
 }
 
-fn stage_oblog_batch(
-    guard: &OblogOwner,
+async fn stage_oblog_batch(
+    ctx: &ServerContext,
+    guard: &mut OblogOwner,
     ops: &[BatchMutation],
     idempotency_key: Option<&str>,
     default_ttl_s: Option<u32>,
@@ -149,9 +169,10 @@ fn stage_oblog_batch(
             entry.clone()
         } else {
             guard
-                .get_document(&key)
+                .get_document_merged(ctx.env.as_ref(), &key)
+                .await
+                .map_err(|e| map_oblog_error(&e))?
                 .filter(|d| !d.expiry.is_expired(now_wall_us))
-                .cloned()
         };
         stage_single_op(
             guard,
@@ -202,7 +223,9 @@ fn stage_single_op(
                 Some(WarmDocument {
                     json: p.json.clone(),
                     epoch: guard.head().epoch,
-                    position: guard.commit_index(),
+                    position: strata_substrate::LogPosition(
+                        guard.commit_index().0.saturating_add(1),
+                    ),
                     updated_at_micros: now_us,
                     expiry,
                 }),
@@ -279,7 +302,7 @@ fn stage_patch_op(
         Some(WarmDocument {
             json: new_json.clone(),
             epoch: guard.head().epoch,
-            position: guard.commit_index(),
+            position: strata_substrate::LogPosition(guard.commit_index().0.saturating_add(1)),
             updated_at_micros: now_us,
             expiry,
         }),

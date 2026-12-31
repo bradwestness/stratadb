@@ -91,17 +91,24 @@ async fn scan_single_partition(
     eventual: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<ScanPage, Status> {
+    if let Some(stateless) = part.as_stateless() {
+        let consistency = if eventual {
+            v1::ReadConsistency::Eventual as i32
+        } else {
+            v1::ReadConsistency::Linearizable as i32
+        };
+        return super::oblog::queries::oblog_scan(ctx, stateless, domain_req, consistency).await;
+    }
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut store = lock_dynamic_store_or_shutdown(ctx, part, shutdown_rx).await?;
     let res = if eventual {
-        run_store_op_or_cancel(
-            shutdown_rx,
-            store.scan_eventual(part.env.as_ref(), domain_req),
-        )
-        .await?
+        run_store_op_or_cancel(shutdown_rx, store.scan_eventual(env.as_ref(), domain_req)).await?
     } else {
         run_store_op_or_cancel(
             shutdown_rx,
-            store.scan_linearizable(part.env.as_ref(), domain_req),
+            store.scan_linearizable(env.as_ref(), domain_req),
         )
         .await?
     };

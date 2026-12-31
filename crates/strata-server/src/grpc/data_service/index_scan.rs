@@ -158,10 +158,19 @@ async fn run_local_index_scan(
             )
             .await);
         };
+        if let Some(stateless) = part.as_stateless() {
+            return super::oblog::local_index::oblog_scan_local_index(
+                ctx, stateless, schema, index_name, opts,
+            )
+            .await;
+        }
+        let Some((env, _, _)) = part.as_full() else {
+            return Err(Status::internal("unexpected dynamic partition backend"));
+        };
         let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
         return run_store_op_or_cancel(
             &mut shutdown_rx,
-            scan_local_index_page(&mut store, part.env.as_ref(), schema, index_name, opts),
+            scan_local_index_page(&mut store, env.as_ref(), schema, index_name, opts),
         )
         .await?
         .map_err(|e| map_index_error(&e));
@@ -178,6 +187,13 @@ async fn run_local_index_scan(
             ),
         )
         .await);
+    }
+
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        return super::oblog::local_index::oblog_scan_local_index(
+            ctx, &stateless, schema, index_name, opts,
+        )
+        .await;
     }
 
     let mut store = lock_owner_store_or_shutdown(ctx).await?;

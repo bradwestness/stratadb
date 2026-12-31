@@ -75,6 +75,24 @@ pub(super) const fn delete_reason_to_proto(reason: DeleteReason) -> v1::DeleteRe
     }
 }
 
+/// Resolves a locally hosted stateless runtime matching `(namespace, keyspace, partition_id)`.
+pub(crate) async fn resolve_stateless_for_stream(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    partition_id: &str,
+) -> Option<crate::grpc::StatelessRuntime> {
+    if let Some(part) = ctx.partitions.find_by_id(partition_id).await {
+        return (part.namespace == namespace && part.keyspace == keyspace)
+            .then(|| part.as_stateless().cloned())
+            .flatten();
+    }
+    if partition_id == ctx.partition_id && namespace == ctx.namespace && keyspace == ctx.keyspace {
+        return ctx.stateless.read().await.clone();
+    }
+    None
+}
+
 pub(crate) async fn ensure_partition_belongs_to_keyspace(
     ctx: &ServerContext,
     namespace: &str,

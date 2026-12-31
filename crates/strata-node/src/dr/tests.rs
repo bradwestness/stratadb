@@ -326,13 +326,13 @@ async fn live_profile_switch_commits_seal_folds_and_rolls_forward_after_crash_r1
         .await
         .unwrap()
         .expect("profile seal recorded");
-    assert_eq!(seal.1, TierProfile::Full);
-    assert_eq!(seal.2, TierProfile::MemoryObject);
+    assert_eq!(seal.2, TierProfile::Full);
+    assert_eq!(seal.3, TierProfile::MemoryObject);
     let (pre_roll_head, _) = load_head(env.primary_store(), "p-migrate").await.unwrap();
     assert_eq!(pre_roll_head.tier_profile, TierProfile::Full);
 
     // Roll forward idempotently completes fold + head CAS preserving partition_id & monotonicity.
-    let result = roll_forward_profile_switch(&env, Some(&mut doc_store), &plan, Some(seal.0))
+    let result = roll_forward_profile_switch(&env, Some(&mut doc_store), &plan, Some(seal.1))
         .await
         .unwrap();
     assert_eq!(result.head.partition_id, "p-migrate");
@@ -342,7 +342,7 @@ async fn live_profile_switch_commits_seal_folds_and_rolls_forward_after_crash_r1
     assert!(!result.head.degraded);
 
     // Calling roll-forward a second time is a pure idempotent no-op.
-    let again = roll_forward_profile_switch(&env, None, &plan, Some(seal.0))
+    let again = roll_forward_profile_switch(&env, None, &plan, Some(seal.1))
         .await
         .unwrap();
     assert_eq!(again.head, result.head);

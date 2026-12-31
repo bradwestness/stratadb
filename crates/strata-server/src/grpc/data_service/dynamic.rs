@@ -59,12 +59,18 @@ pub(super) async fn lock_dynamic_store_or_shutdown<'a>(
     if *shutdown_rx.borrow() {
         return Err(Status::unavailable("server shutting down"));
     }
+    let Some((_, _, store_arc)) = part.as_full() else {
+        return Err(Status::internal(format!(
+            "partition {} is stateless, expected Full store",
+            part.partition_id
+        )));
+    };
     let guard = tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        guard = part.store.lock() => guard,
+        guard = store_arc.lock() => guard,
     };
     if ctx.is_shutting_down() {
         return Err(Status::unavailable("server shutting down"));
@@ -127,18 +133,35 @@ pub(super) async fn dynamic_get(
 ) -> Result<Response<v1::GetResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let part = resolve_partition_for_keys(ctx, ns, ks, &[key.as_ref()]).await?;
+    if let Some(stateless) = part.as_stateless() {
+        return Ok(Response::new(
+            super::oblog::oblog_get(ctx, stateless, key, consistency).await?,
+        ));
+    }
+    dynamic_full_get(ctx, &part, key, consistency).await
+}
+
+async fn dynamic_full_get(
+    ctx: &ServerContext,
+    part: &MountedPartition,
+    key: Bytes,
+    consistency: i32,
+) -> Result<Response<v1::GetResponse>, Status> {
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
+    let mut store = lock_dynamic_store_or_shutdown(ctx, part, &mut shutdown_rx).await?;
     let read = if consistency == v1::ReadConsistency::Eventual as i32 {
         run_store_op_or_cancel(&mut shutdown_rx, store.sync_applied_log())
             .await?
             .map_err(|e| map_doc_error(&e))?;
-        let now_us = store.effective_expiry_now_us(part.env.as_ref());
+        let now_us = store.effective_expiry_now_us(env.as_ref());
         store
             .capture_eventual_at(&key, now_us)
             .map_err(|e| map_doc_error(&e))?
     } else {
-        run_store_op_or_cancel(&mut shutdown_rx, store.capture_get(part.env.as_ref(), &key))
+        run_store_op_or_cancel(&mut shutdown_rx, store.capture_get(env.as_ref(), &key))
             .await?
             .map_err(|e| map_doc_error(&e))?
     };
@@ -163,18 +186,26 @@ pub(super) async fn dynamic_put(
 ) -> Result<Response<v1::PutResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let part = resolve_partition_for_keys(ctx, ns, ks, &[req.key.as_ref()]).await?;
+    if let Some(stateless) = part.as_stateless() {
+        return Ok(Response::new(
+            super::oblog::oblog_put(ctx, stateless, ns, ks, req, return_previous).await?,
+        ));
+    }
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
             &mut force_cancel,
-            strata_node::index::put_with_local_indexes(&mut store, part.env.as_ref(), &schema, req),
+            strata_node::index::put_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
         .map_err(|e| map_index_error(&e))?
     } else {
-        run_store_op_or_cancel(&mut force_cancel, store.put(part.env.as_ref(), req))
+        run_store_op_or_cancel(&mut force_cancel, store.put(env.as_ref(), req))
             .await?
             .map_err(|e| map_doc_error(&e))?
     };
@@ -190,23 +221,26 @@ pub(super) async fn dynamic_patch(
 ) -> Result<Response<v1::PatchResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let part = resolve_partition_for_keys(ctx, ns, ks, &[req.key.as_ref()]).await?;
+    if let Some(stateless) = part.as_stateless() {
+        return Ok(Response::new(
+            super::oblog::oblog_patch(ctx, stateless, ns, ks, req).await?,
+        ));
+    }
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
             &mut force_cancel,
-            strata_node::index::patch_with_local_indexes(
-                &mut store,
-                part.env.as_ref(),
-                &schema,
-                req,
-            ),
+            strata_node::index::patch_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
         .map_err(|e| map_index_error(&e))?
     } else {
-        run_store_op_or_cancel(&mut force_cancel, store.patch(part.env.as_ref(), req))
+        run_store_op_or_cancel(&mut force_cancel, store.patch(env.as_ref(), req))
             .await?
             .map_err(|e| map_doc_error(&e))?
     };
@@ -222,23 +256,26 @@ pub(super) async fn dynamic_delete(
 ) -> Result<Response<v1::DeleteResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let part = resolve_partition_for_keys(ctx, ns, ks, &[req.key.as_ref()]).await?;
+    if let Some(stateless) = part.as_stateless() {
+        return Ok(Response::new(
+            super::oblog::oblog_delete(ctx, stateless, ns, ks, req).await?,
+        ));
+    }
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
             &mut force_cancel,
-            strata_node::index::delete_with_local_indexes(
-                &mut store,
-                part.env.as_ref(),
-                &schema,
-                req,
-            ),
+            strata_node::index::delete_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
         .map_err(|e| map_index_error(&e))?
     } else {
-        run_store_op_or_cancel(&mut force_cancel, store.delete(part.env.as_ref(), req))
+        run_store_op_or_cancel(&mut force_cancel, store.delete(env.as_ref(), req))
             .await?
             .map_err(|e| map_doc_error(&e))?
     };
@@ -256,23 +293,26 @@ pub(super) async fn dynamic_batch(
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let keys: Vec<&[u8]> = req.ops.iter().map(batch_op_key).collect();
     let part = resolve_partition_for_keys(ctx, ns, ks, &keys).await?;
+    if let Some(stateless) = part.as_stateless() {
+        return Ok(Response::new(
+            super::oblog::oblog_batch(ctx, stateless, ns, ks, req, return_previous_flags).await?,
+        ));
+    }
+    let Some((env, _, _)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let mut shutdown_rx = ctx.subscribe_shutdown();
     let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
             &mut force_cancel,
-            strata_node::index::batch_with_local_indexes(
-                &mut store,
-                part.env.as_ref(),
-                &schema,
-                req,
-            ),
+            strata_node::index::batch_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
         .map_err(|e| map_index_error(&e))?
     } else {
-        run_store_op_or_cancel(&mut force_cancel, store.batch(part.env.as_ref(), req))
+        run_store_op_or_cancel(&mut force_cancel, store.batch(env.as_ref(), req))
             .await?
             .map_err(|e| map_doc_error(&e))?
     };
@@ -334,23 +374,36 @@ async fn fetch_dynamic_get_many_item(
         keys: vec![key_bytes],
         filter_cel,
     };
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, shutdown_rx).await?;
-    let epoch = store.owner().head().epoch;
-    let res = if eventual {
-        run_store_op_or_cancel(
-            shutdown_rx,
-            store.get_many_eventual(part.env.as_ref(), &domain_req),
-        )
-        .await?
+    let (res, epoch) = if let Some(stateless) = part.as_stateless() {
+        let consistency = if eventual {
+            v1::ReadConsistency::Eventual as i32
+        } else {
+            v1::ReadConsistency::Linearizable as i32
+        };
+        super::oblog::queries::oblog_get_many(ctx, stateless, &domain_req, consistency).await?
     } else {
-        run_store_op_or_cancel(
-            shutdown_rx,
-            store.get_many_linearizable(part.env.as_ref(), &domain_req),
-        )
-        .await?
-    }
-    .map_err(|e| map_doc_error(&e))?;
-    drop(store);
+        let Some((env, _, _)) = part.as_full() else {
+            return Err(Status::internal("unexpected dynamic partition backend"));
+        };
+        let mut store = lock_dynamic_store_or_shutdown(ctx, &part, shutdown_rx).await?;
+        let epoch = store.owner().head().epoch;
+        let res = if eventual {
+            run_store_op_or_cancel(
+                shutdown_rx,
+                store.get_many_eventual(env.as_ref(), &domain_req),
+            )
+            .await?
+        } else {
+            run_store_op_or_cancel(
+                shutdown_rx,
+                store.get_many_linearizable(env.as_ref(), &domain_req),
+            )
+            .await?
+        }
+        .map_err(|e| map_doc_error(&e))?;
+        drop(store);
+        (res, epoch)
+    };
     let read_pos = Some(crate::grpc::convert::version_to_proto(
         strata_node::doc::DocumentVersion {
             epoch,

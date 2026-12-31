@@ -4,7 +4,8 @@
 //! verification lookup to its exact covering source partition without nested store locks, and
 //! only marks entries `dead: true` when the authoritative source partition confirms staleness.
 
-use std::collections::BTreeMap;
+mod fetch;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -12,14 +13,11 @@ use strata_node::catalog::{
     CatalogError, IndexDef, KeyspaceSchema, index_keyspace_name, load_latest_routing,
 };
 use strata_node::cel::CelProgram;
-use strata_node::coord::PartitionState;
-use strata_node::doc::{
-    GetManyRequest, MAX_GET_MANY_KEYS, ScanPattern, ScanRequest, StoredDocument,
-};
+use strata_node::doc::{MAX_GET_MANY_KEYS, ScanPattern, ScanRequest};
 use strata_node::index::{
     CandidateVerification, GlobalIndexScanOptions, GlobalIndexScanResult, IndexEntryDoc,
     LiveCandidate, build_global_index_scan_pattern, collect_live_candidates,
-    mark_index_entry_dead_if_unchanged, verify_fetched_candidate_doc,
+    verify_fetched_candidate_doc,
 };
 use strata_proto::v1;
 use strata_substrate::Env;
@@ -29,15 +27,15 @@ use tonic::{Response, Status};
 use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{ServerContext, map_catalog_error, map_doc_error, wait_for_shutdown};
 
+use self::fetch::{fetch_source_docs_for_candidates, mark_stale_entries_dead};
 use super::super::dynamic::{lock_dynamic_store_or_shutdown, moved_for_keyspace};
 use super::super::dynamic_scan::{
     ensure_scan_parts_complete, normalize_dynamic_scan_limit, partition_matches_cursor,
 };
-use super::super::routing_guard::{build_moved_status, head_rejects_keys};
-use super::super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
+use super::super::run_store_op_or_cancel;
 use super::{build_global_index_scan_response, map_index_error};
 
-enum SourcePartitions {
+pub(super) enum SourcePartitions {
     Primary,
     Dynamic(Vec<Arc<MountedPartition>>),
 }
@@ -276,20 +274,30 @@ async fn scan_one_index_page(
     reverse: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<strata_node::doc::ScanPage, Status> {
+    let scan_req = ScanRequest {
+        pattern: pattern.clone(),
+        total_levels,
+        limit,
+        page_token,
+        reverse,
+        ..ScanRequest::default()
+    };
+    if let Some(stateless) = idx_part.as_stateless() {
+        return crate::grpc::data_service::oblog::queries::oblog_scan(
+            ctx,
+            stateless,
+            &scan_req,
+            v1::ReadConsistency::Linearizable as i32,
+        )
+        .await;
+    }
+    let Some((env, _, _)) = idx_part.as_full() else {
+        return Err(Status::internal("unexpected index partition backend"));
+    };
     let mut idx_store = lock_dynamic_store_or_shutdown(ctx, idx_part, shutdown_rx).await?;
     run_store_op_or_cancel(
         shutdown_rx,
-        idx_store.scan_linearizable(
-            idx_part.env.as_ref(),
-            &ScanRequest {
-                pattern: pattern.clone(),
-                total_levels,
-                limit,
-                page_token,
-                reverse,
-                ..ScanRequest::default()
-            },
-        ),
+        idx_store.scan_linearizable(env.as_ref(), &scan_req),
     )
     .await?
     .map_err(|e| map_doc_error(&e))
@@ -333,139 +341,4 @@ async fn verify_candidate_page(
         }
     }
     Ok(stale_entries)
-}
-
-async fn fetch_source_docs_for_candidates(
-    ctx: &ServerContext,
-    schema: &KeyspaceSchema,
-    sources: &SourcePartitions,
-    candidates: &[LiveCandidate],
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<Vec<Option<StoredDocument>>, Status> {
-    match sources {
-        SourcePartitions::Primary => fetch_from_primary(ctx, candidates, shutdown_rx).await,
-        SourcePartitions::Dynamic(parts) => {
-            fetch_from_dynamic_parts(ctx, schema, parts, candidates, shutdown_rx).await
-        }
-    }
-}
-
-async fn fetch_from_primary(
-    ctx: &ServerContext,
-    candidates: &[LiveCandidate],
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<Vec<Option<StoredDocument>>, Status> {
-    let mut store = lock_owner_store_or_shutdown(ctx).await?;
-    let owner = store.owner();
-    let head = owner.head();
-    let key_refs: Vec<&[u8]> = candidates.iter().map(|c| c.source_key.as_ref()).collect();
-    if head.state == PartitionState::Split
-        || owner.is_stepped_down()
-        || head_rejects_keys(head, &key_refs)
-    {
-        let head = head.clone();
-        drop(store);
-        return Err(build_moved_status(ctx, &head).await);
-    }
-    let mut docs = Vec::with_capacity(candidates.len());
-    for chunk in candidates.chunks(MAX_GET_MANY_KEYS) {
-        let keys = chunk.iter().map(|c| c.source_key.clone()).collect();
-        let fetched = run_store_op_or_cancel(
-            shutdown_rx,
-            store.get_many_linearizable(
-                ctx.env.as_ref(),
-                &GetManyRequest {
-                    keys,
-                    filter_cel: None,
-                },
-            ),
-        )
-        .await?
-        .map_err(|e| map_doc_error(&e))?;
-        docs.extend(fetched.entries.into_iter().map(|entry| entry.document));
-    }
-    Ok(docs)
-}
-
-async fn fetch_from_dynamic_parts(
-    ctx: &ServerContext,
-    schema: &KeyspaceSchema,
-    parts: &[Arc<MountedPartition>],
-    candidates: &[LiveCandidate],
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<Vec<Option<StoredDocument>>, Status> {
-    let mut by_part: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (cand_idx, cand) in candidates.iter().enumerate() {
-        let Some(part_idx) = parts.iter().position(|p| p.covers_key(&cand.source_key)) else {
-            return Err(moved_for_keyspace(
-                ctx,
-                &schema.namespace,
-                &schema.keyspace,
-                format!(
-                    "no active local source partition for {}/{} covers global index candidate",
-                    schema.namespace, schema.keyspace
-                ),
-            )
-            .await);
-        };
-        by_part.entry(part_idx).or_default().push(cand_idx);
-    }
-
-    let mut out = vec![None; candidates.len()];
-    for (part_idx, cand_indices) in by_part {
-        let part = &parts[part_idx];
-        let mut store = lock_dynamic_store_or_shutdown(ctx, part, shutdown_rx).await?;
-        for chunk in cand_indices.chunks(MAX_GET_MANY_KEYS) {
-            let keys = chunk
-                .iter()
-                .map(|&idx| candidates[idx].source_key.clone())
-                .collect();
-            let fetched = run_store_op_or_cancel(
-                shutdown_rx,
-                store.get_many_linearizable(
-                    part.env.as_ref(),
-                    &GetManyRequest {
-                        keys,
-                        filter_cel: None,
-                    },
-                ),
-            )
-            .await?
-            .map_err(|e| map_doc_error(&e))?;
-            for (&cand_idx, item) in chunk.iter().zip(fetched.entries) {
-                out[cand_idx] = item.document;
-            }
-        }
-    }
-    Ok(out)
-}
-
-async fn mark_stale_entries_dead(
-    ctx: &ServerContext,
-    idx_part: &MountedPartition,
-    stale_entries: Vec<(Bytes, IndexEntryDoc)>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(), Status> {
-    if *shutdown_rx.borrow() {
-        return Ok(());
-    }
-    let mut force_cancel = ctx.subscribe_force_cancel();
-    for (index_key, entry) in stale_entries {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let mut idx_store = lock_dynamic_store_or_shutdown(ctx, idx_part, shutdown_rx).await?;
-        let _ = run_store_op_or_cancel(
-            &mut force_cancel,
-            mark_index_entry_dead_if_unchanged(
-                &mut idx_store,
-                idx_part.env.as_ref(),
-                index_key,
-                entry,
-            ),
-        )
-        .await?
-        .map_err(|e| map_index_error(&e))?;
-    }
-    Ok(())
 }

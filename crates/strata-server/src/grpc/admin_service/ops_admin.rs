@@ -3,6 +3,7 @@
 //! `RestoreCluster` (secondary -> primary), and `UnsafeRecover` (with local owner reload).
 
 mod restore;
+mod unsafe_recover;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -21,7 +22,8 @@ use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_coord_error, map_doc_error, wait_for_shutdown};
 use crate::runtime::discovery_runtime;
 
-use self::restore::{execute_restore_to_point, reconcile_local_after_unsafe_recover};
+use self::restore::execute_restore_to_point;
+use self::unsafe_recover::reconcile_local_after_unsafe_recover;
 
 fn actor_from_caller(caller: Option<&VerifiedCaller>) -> AuditActor {
     match caller {
@@ -213,17 +215,26 @@ async fn handoff_dynamic_partition(
     part: &std::sync::Arc<crate::grpc::partitions::MountedPartition>,
     live_peers: &[strata_node::ops::DiscoveredPeer],
 ) -> Result<Option<String>, Status> {
+    if part.is_stateless() {
+        let _ = ctx.partitions.remove_partition(&part.partition_id).await;
+        crate::runtime::oblog_runtime::sync_oblog_owned_liveness(ctx).await;
+        ctx.dispatchers.evict_partition(&part.partition_id).await;
+        return Ok(Some(format!("{}=>stepped_down", part.partition_id)));
+    }
+    let Some((env, _, store_arc)) = part.as_full() else {
+        return Ok(None);
+    };
     let maybe_target = {
-        let guard = part.store.lock().await;
+        let guard = store_arc.lock().await;
         select_handoff_target(ctx, &guard.owner().head().replicas, live_peers)
     };
     let Some(target) = maybe_target else {
         return Ok(None);
     };
     let (outcome, stepped_down) = {
-        let mut guard = part.store.lock().await;
+        let mut guard = store_arc.lock().await;
         let res = execute_graceful_handoff(
-            part.env.as_ref(),
+            env.as_ref(),
             guard.owner_mut(),
             &target,
             DEFAULT_HANDOFF_CATCHUP_BUDGET,
@@ -392,6 +403,10 @@ pub(super) async fn unsafe_recover_op(
         validate_id("new_owner", &req.new_owner)?;
         req.new_owner
     };
+    // Before bumping head.epoch via unsafe_recover_head, fold any locally hosted stateless
+    // overlay so same-incarnation re-activation never discards unfolded writes.
+    fold_local_stateless_before_unsafe_recover(ctx, &partition_id).await;
+
     let report = run_or_shutdown(
         shutdown_rx,
         unsafe_recover_head(
@@ -419,4 +434,24 @@ pub(super) async fn unsafe_recover_op(
         new_owner: report.new_owner,
         audit_record_path: report.audit_path,
     })
+}
+
+async fn fold_local_stateless_before_unsafe_recover(ctx: &ServerContext, partition_id: &str) {
+    if partition_id == ctx.partition_id
+        && let Some(stateless) = ctx.stateless.read().await.clone()
+    {
+        let mut owner = stateless.owner.lock().await;
+        if !owner.is_stepped_down() && owner.overlay_len() > 0 {
+            let _ = owner.fold_to_sst(ctx.env.as_ref()).await;
+        }
+        return;
+    }
+    if let Some(part) = ctx.partitions.find_by_id(partition_id).await
+        && let Some(stateless) = part.as_stateless()
+    {
+        let mut owner = stateless.owner.lock().await;
+        if !owner.is_stepped_down() && owner.overlay_len() > 0 {
+            let _ = owner.fold_to_sst(ctx.env.as_ref()).await;
+        }
+    }
 }

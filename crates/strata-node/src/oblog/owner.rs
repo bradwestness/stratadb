@@ -8,54 +8,41 @@ use rand::RngCore;
 use strata_substrate::{Clock, Env, Epoch, LogPosition, VersionToken};
 use tokio::sync::broadcast;
 
-use crate::archive::{ArchivePartition, UploadError, UploadHandle, UploadReceipt};
+use crate::archive::{ArchivePartition, UploadHandle};
 use crate::coord::{HeadCasOutcome, PartitionHead, cas_update_head, head_path};
-use crate::doc::DocLogRecord;
-use crate::repl::{STLE_VERSION_V1, StleHeader, StleKind, encode_stle};
+use crate::repl::{LogRecord, StleKind};
 
+use super::cache::{OblogLruCache, OblogMemoryPolicy, OblogOverlayEntry};
+use super::owner_frames::{
+    PendingOblogCommit, apply_frame_to_overlay, encode_stle_frame, invalidate_read_cache_for_frame,
+    map_upload_error, prepare_write_frames, scan_profile_seal, scan_split_seal,
+    trim_committed_tail,
+};
 use super::{CommittedOblogFrame, OblogError, WarmDocument, require_stateless_profile};
 
 /// Broadcast channel capacity for committed frames tailed by `memory-object` warm followers.
 const FOLLOWER_BROADCAST_CAPACITY: usize = 1024;
-
-/// A submitted batch awaiting contiguous `seq` prefix confirmation in object storage (`O1`).
-pub struct PendingOblogCommit {
-    receipt: UploadReceipt,
-    frames: Vec<CommittedOblogFrame>,
-}
-
-impl PendingOblogCommit {
-    /// Returns the assigned log positions for this pending batch.
-    #[must_use]
-    pub fn positions(&self) -> Vec<LogPosition> {
-        self.frames.iter().map(|f| f.position).collect()
-    }
-
-    /// Waits until the contiguous landed `seq` prefix covers this batch's segment.
-    ///
-    /// Returns `Err(OblogError::Fenced)` if the uploader was fenced (`STFN`) or stopped before
-    /// the contiguous prefix reached this batch.
-    pub async fn wait(self) -> Result<Vec<CommittedOblogFrame>, OblogError> {
-        self.receipt.wait().await.map_err(map_upload_error)?;
-        Ok(self.frames)
-    }
-}
 
 /// Partition owner for stateless `object` and `memory-object` profiles (`specs/protocol.md` §6).
 pub struct OblogOwner {
     node_id: String,
     node_epoch: NonZeroU64,
     partition_frame_id: u64,
-    head: PartitionHead,
+    pub(super) head: PartitionHead,
     head_token: VersionToken,
     upload: UploadHandle,
     next_position: LogPosition,
     prev_epoch: Epoch,
-    commit_index: LogPosition,
-    committed: Vec<CommittedOblogFrame>,
-    docs: BTreeMap<Bytes, WarmDocument>,
+    pub(super) commit_index: LogPosition,
+    pub(super) base_applied_position: LogPosition,
+    pub(super) has_sst_base: bool,
+    pub(super) policy: OblogMemoryPolicy,
+    pub(super) committed: Vec<CommittedOblogFrame>,
+    pub(super) overlay: BTreeMap<Bytes, OblogOverlayEntry>,
+    pub(super) overlay_bytes: usize,
+    pub(super) read_cache: OblogLruCache,
     follower_tx: broadcast::Sender<CommittedOblogFrame>,
-    stepped_down: bool,
+    pub(super) stepped_down: bool,
 }
 
 impl OblogOwner {
@@ -70,22 +57,55 @@ impl OblogOwner {
         upload: UploadHandle,
         replayed: Vec<CommittedOblogFrame>,
     ) -> Result<Self, OblogError> {
+        Self::new_with_base(
+            node_id,
+            node_epoch,
+            head,
+            head_token,
+            upload,
+            replayed,
+            false,
+            LogPosition(0),
+            OblogMemoryPolicy::default(),
+        )
+    }
+
+    /// Creates an owner aware of a pre-existing SST base (e.g. after fold recovery or split
+    /// child inheritance), replaying only frames strictly above `base_applied_position` into the
+    /// active dirty overlay while keeping memory bounded by `policy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_base(
+        node_id: impl Into<String>,
+        node_epoch: NonZeroU64,
+        head: PartitionHead,
+        head_token: VersionToken,
+        upload: UploadHandle,
+        replayed: Vec<CommittedOblogFrame>,
+        has_sst_base: bool,
+        base_applied_position: LogPosition,
+        policy: OblogMemoryPolicy,
+    ) -> Result<Self, OblogError> {
         require_stateless_profile(head.tier_profile)?;
         let node_id = node_id.into();
-        if head.owner != node_id {
+        if head.owner != node_id || head.owner_node_epoch != node_epoch.get() {
             return Err(OblogError::Fenced);
         }
         let partition = ArchivePartition::parse(&head.partition_id)
             .ok_or_else(|| OblogError::InvalidPartition(head.partition_id.clone()))?;
-        let (last_pos, prev_epoch) = replayed
+        let (last_replayed_pos, prev_epoch) = replayed
             .last()
             .map_or((LogPosition(0), Epoch(0)), |f| (f.position, f.epoch));
-        let mut docs = BTreeMap::new();
+        let last_pos = last_replayed_pos.max(base_applied_position);
+        let stepped_down = scan_split_seal(&replayed).is_some();
+        let mut overlay = BTreeMap::new();
+        let mut overlay_bytes = 0usize;
         for frame in &replayed {
-            apply_frame_to_docs(&mut docs, frame);
+            if frame.position > base_applied_position {
+                apply_frame_to_overlay(&mut overlay, &mut overlay_bytes, frame);
+            }
         }
         let (follower_tx, _) = broadcast::channel(FOLLOWER_BROADCAST_CAPACITY);
-        Ok(Self {
+        let mut owner = Self {
             node_id,
             node_epoch,
             partition_frame_id: partition.frame_id(),
@@ -95,50 +115,87 @@ impl OblogOwner {
             next_position: LogPosition(last_pos.0.saturating_add(1)),
             prev_epoch,
             commit_index: last_pos,
+            base_applied_position,
+            has_sst_base,
+            policy,
             committed: replayed,
-            docs,
+            overlay,
+            overlay_bytes,
+            read_cache: OblogLruCache::new(policy.max_cached_bytes),
             follower_tx,
-            stepped_down: false,
-        })
+            stepped_down,
+        };
+        owner.trim_committed_frames();
+        Ok(owner)
     }
 
-    /// Returns the authoritative partition head currently held by this owner.
+    /// Updates memory & folding thresholds on this owner.
+    pub fn set_memory_policy(&mut self, policy: OblogMemoryPolicy) {
+        self.policy = policy;
+        self.read_cache.set_max_bytes(policy.max_cached_bytes);
+        self.trim_committed_frames();
+    }
+
+    /// Returns the `OblogOverlay` / memory statistics getters.
     #[must_use]
     pub const fn head(&self) -> &PartitionHead {
         &self.head
     }
-
-    /// Returns the latest CAS [`VersionToken`] of the partition head.
     #[must_use]
     pub const fn head_token(&self) -> &VersionToken {
         &self.head_token
     }
-
-    /// Returns this owner's current committed log position.
+    /// Updates the owner's cached head & token after an authoritative head CAS (e.g. split intent).
+    pub fn adopt_head_update(&mut self, head: PartitionHead, token: VersionToken) {
+        self.head = head;
+        self.head_token = token;
+    }
     #[must_use]
     pub const fn commit_index(&self) -> LogPosition {
         self.commit_index
     }
-
-    /// Returns `true` if this owner has been fenced or stepped down.
+    #[must_use]
+    pub const fn base_applied_position(&self) -> LogPosition {
+        self.base_applied_position
+    }
+    #[must_use]
+    pub const fn has_sst_base(&self) -> bool {
+        self.has_sst_base
+    }
+    #[must_use]
+    pub const fn overlay_bytes(&self) -> usize {
+        self.overlay_bytes
+    }
+    #[must_use]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay.len()
+    }
+    #[must_use]
+    pub const fn read_cache_bytes(&self) -> usize {
+        self.read_cache.current_bytes()
+    }
+    #[must_use]
+    pub const fn read_cache_evictions(&self) -> u64 {
+        self.read_cache.evictions()
+    }
     #[must_use]
     pub const fn is_stepped_down(&self) -> bool {
         self.stepped_down
     }
 
-    /// Returns the latest committed document at `key`, if present.
+    /// Returns the latest in-memory document at `key` (overlay or LRU cache) without object-store I/O.
     #[must_use]
     pub fn get_document(&self, key: &[u8]) -> Option<&WarmDocument> {
-        self.docs.get(key)
+        if let Some(entry) = self.overlay.get(key) {
+            return match entry {
+                OblogOverlayEntry::Put(doc) => Some(doc),
+                OblogOverlayEntry::Delete { .. } => None,
+            };
+        }
+        self.read_cache.peek(key)
     }
 
-    /// Returns all currently materialized committed documents in key order.
-    #[must_use]
-    pub const fn documents(&self) -> &BTreeMap<Bytes, WarmDocument> {
-        &self.docs
-    }
-
-    /// Returns all committed frames known to this owner in ascending position order.
+    /// Returns all committed frames retained in memory in ascending position order.
     #[must_use]
     pub fn committed_frames(&self) -> &[CommittedOblogFrame] {
         &self.committed
@@ -152,6 +209,21 @@ impl OblogOwner {
             .filter(|frame| frame.position >= from_position)
             .cloned()
             .collect()
+    }
+
+    /// Scans retained committed frames at or above `base_applied_position` for the latest
+    /// `ProfileSeal` control record, returning `(seal_epoch, position, from, to)`.
+    #[must_use]
+    pub fn find_profile_seal(
+        &self,
+    ) -> Option<(Epoch, LogPosition, crate::TierProfile, crate::TierProfile)> {
+        scan_profile_seal(&self.committed, self.base_applied_position)
+    }
+
+    /// Scans retained committed frames for a `Seal` split control record.
+    #[must_use]
+    pub fn find_split_seal(&self) -> Option<(LogPosition, LogRecord)> {
+        scan_split_seal(&self.committed)
     }
 
     /// Subscribes to newly committed `STLE` frames for `memory-object` warm follower streaming.
@@ -171,28 +243,16 @@ impl OblogOwner {
         }
         let barrier_pos = self.next_position;
         let hlc_us = env.clock().wall().0;
-        let header = StleHeader {
-            version: STLE_VERSION_V1,
-            kind: StleKind::Barrier,
-            flags: 0,
-            partition_id: self.partition_frame_id,
-            epoch: self.head.epoch,
-            position: barrier_pos,
+        let raw_stle = encode_stle_frame(
+            self.partition_frame_id,
+            self.head.epoch,
+            self.prev_epoch,
+            StleKind::Barrier,
+            barrier_pos,
             hlc_us,
-            prev_epoch: self.prev_epoch,
-        };
-        let raw_stle = encode_stle(&header, &[])?;
-        let receipt = match self.upload.queue(self.head.epoch, raw_stle.clone()).await {
-            Ok(receipt) => receipt,
-            Err(err) => {
-                self.stepped_down = true;
-                return Err(map_upload_error(err));
-            }
-        };
-        if let Err(err) = receipt.wait().await {
-            self.stepped_down = true;
-            return Err(map_upload_error(err));
-        }
+            &[],
+        )?;
+        self.upload_and_wait_single(raw_stle.clone()).await?;
         let nonce = env.with_rng(RngCore::next_u64);
         let activated = self.head.next_activate_at(nonce, Some(barrier_pos))?;
         match cas_update_head(env.primary_store(), &self.head_token, &activated).await? {
@@ -223,9 +283,6 @@ impl OblogOwner {
 
     /// Queues a batch of data payloads into the unified segment uploader without blocking on
     /// segment landing, enabling callers to drive up to `max_in_flight = 4` parallel puts (`O1`).
-    ///
-    /// Call [`PendingOblogCommit::wait`] and then [`Self::acknowledge_committed`] (or use
-    /// [`Self::commit_batch`] for synchronous commit).
     pub async fn submit_batch<E: Env>(
         &mut self,
         env: &E,
@@ -237,44 +294,36 @@ impl OblogOwner {
                 "oblog commit requires at least one payload".into(),
             )));
         }
-        let mut frames = Vec::with_capacity(payloads.len());
+        // Pre-encode and validate every frame before queueing any segment so an invalid
+        // payload cannot orphan earlier queued frames while leaving the owner active.
+        let (prepared, cursor_pos, cursor_prev_epoch) = prepare_write_frames(
+            self.partition_frame_id,
+            self.head.epoch,
+            self.prev_epoch,
+            self.next_position,
+            env.clock().wall().0,
+            payloads,
+        )?;
         let mut last_receipt = None;
-        for payload in payloads {
-            let pos = self.next_position;
-            let hlc_us = env.clock().wall().0;
-            let header = StleHeader {
-                version: STLE_VERSION_V1,
-                kind: StleKind::Write,
-                flags: 0,
-                partition_id: self.partition_frame_id,
-                epoch: self.head.epoch,
-                position: pos,
-                hlc_us,
-                prev_epoch: self.prev_epoch,
-            };
-            let raw_stle = encode_stle(&header, &payload)?;
-            let receipt = match self.upload.queue(self.head.epoch, raw_stle.clone()).await {
+        for frame in &prepared {
+            let receipt = match self
+                .upload
+                .queue(self.head.epoch, frame.raw_stle.clone())
+                .await
+            {
                 Ok(receipt) => receipt,
                 Err(err) => {
                     self.stepped_down = true;
                     return Err(map_upload_error(err));
                 }
             };
-            self.next_position = LogPosition(pos.0.saturating_add(1));
-            self.prev_epoch = self.head.epoch;
-            frames.push(CommittedOblogFrame {
-                epoch: self.head.epoch,
-                position: pos,
-                kind: StleKind::Write,
-                hlc_us,
-                payload,
-                raw_stle,
-            });
             last_receipt = Some(receipt);
         }
+        self.next_position = cursor_pos;
+        self.prev_epoch = cursor_prev_epoch;
         Ok(PendingOblogCommit {
             receipt: last_receipt.expect("non-empty batch"),
-            frames,
+            frames: prepared,
         })
     }
 
@@ -305,52 +354,39 @@ impl OblogOwner {
         to: crate::TierProfile,
     ) -> Result<LogPosition, OblogError> {
         self.require_active()?;
-        for frame in self.committed.iter().rev() {
-            if frame.kind == StleKind::ProfileSeal
-                && let Ok(crate::repl::LogRecord::ProfileSeal { from: f, to: t }) =
-                    crate::repl::LogRecord::decode(&frame.payload)
-                && f == from
-                && t == to
-            {
-                return Ok(frame.position);
-            }
+        if let Some((seal_epoch, pos, f, t)) = self.find_profile_seal()
+            && seal_epoch == self.head.epoch
+            && f == from
+            && t == to
+        {
+            return Ok(pos);
         }
-        let payload = crate::repl::LogRecord::ProfileSeal { from, to }.encode()?;
-        let pos = self.next_position;
-        let hlc_us = env.clock().wall().0;
-        let header = StleHeader {
-            version: STLE_VERSION_V1,
-            kind: StleKind::ProfileSeal,
-            flags: 0,
-            partition_id: self.partition_frame_id,
-            epoch: self.head.epoch,
-            position: pos,
-            hlc_us,
-            prev_epoch: self.prev_epoch,
-        };
-        let raw_stle = encode_stle(&header, &payload)?;
-        let receipt = match self.upload.queue(self.head.epoch, raw_stle.clone()).await {
-            Ok(receipt) => receipt,
-            Err(err) => {
-                self.stepped_down = true;
-                return Err(map_upload_error(err));
-            }
-        };
-        if let Err(err) = receipt.wait().await {
-            self.stepped_down = true;
-            return Err(map_upload_error(err));
+        let payload = LogRecord::ProfileSeal { from, to }.encode()?;
+        self.commit_control_frame(env, StleKind::ProfileSeal, payload)
+            .await
+    }
+
+    /// Commits a `Seal` split control frame (`I7`) and immediately steps down so no post-Seal
+    /// mutation can commit on the parent partition.
+    pub async fn commit_split_seal<E: Env>(
+        &mut self,
+        env: &E,
+        split_key: Bytes,
+        left_child_id: String,
+        right_child_id: String,
+    ) -> Result<LogPosition, OblogError> {
+        self.require_active()?;
+        let payload = LogRecord::Seal {
+            split_key,
+            left_child_id,
+            right_child_id,
         }
-        self.next_position = LogPosition(pos.0.saturating_add(1));
-        self.prev_epoch = self.head.epoch;
-        self.record_committed_frame(CommittedOblogFrame {
-            epoch: self.head.epoch,
-            position: pos,
-            kind: StleKind::ProfileSeal,
-            hlc_us,
-            payload,
-            raw_stle,
-        });
-        Ok(pos)
+        .encode()?;
+        let res = self
+            .commit_control_frame(env, StleKind::Seal, payload)
+            .await;
+        self.stepped_down = true;
+        res
     }
 
     /// Records confirmed contiguous-prefix frames into committed history and notifies followers.
@@ -371,7 +407,7 @@ impl OblogOwner {
         (&self.node_id, self.node_epoch)
     }
 
-    fn require_active(&self) -> Result<(), OblogError> {
+    pub(super) fn require_active(&self) -> Result<(), OblogError> {
         if self.stepped_down {
             return Err(OblogError::Fenced);
         }
@@ -381,46 +417,76 @@ impl OblogOwner {
         Ok(())
     }
 
+    pub(super) fn mark_folded(&mut self, applied_position: LogPosition) {
+        self.has_sst_base = true;
+        self.base_applied_position = self.base_applied_position.max(applied_position);
+        self.overlay.clear();
+        self.overlay_bytes = 0;
+        self.read_cache.clear();
+        self.trim_committed_frames();
+    }
+
+    fn trim_committed_frames(&mut self) {
+        trim_committed_tail(
+            &mut self.committed,
+            self.has_sst_base,
+            self.base_applied_position,
+            self.policy.max_committed_frames,
+        );
+    }
+
+    async fn commit_control_frame<E: Env>(
+        &mut self,
+        env: &E,
+        kind: StleKind,
+        payload: Bytes,
+    ) -> Result<LogPosition, OblogError> {
+        let pos = self.next_position;
+        let hlc_us = env.clock().wall().0;
+        let raw_stle = encode_stle_frame(
+            self.partition_frame_id,
+            self.head.epoch,
+            self.prev_epoch,
+            kind,
+            pos,
+            hlc_us,
+            &payload,
+        )?;
+        self.upload_and_wait_single(raw_stle.clone()).await?;
+        self.next_position = LogPosition(pos.0.saturating_add(1));
+        self.prev_epoch = self.head.epoch;
+        self.record_committed_frame(CommittedOblogFrame {
+            epoch: self.head.epoch,
+            position: pos,
+            kind,
+            hlc_us,
+            payload,
+            raw_stle,
+        });
+        Ok(pos)
+    }
+
+    async fn upload_and_wait_single(&mut self, raw_stle: Bytes) -> Result<(), OblogError> {
+        let receipt = match self.upload.queue(self.head.epoch, raw_stle).await {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                self.stepped_down = true;
+                return Err(map_upload_error(err));
+            }
+        };
+        if let Err(err) = receipt.wait().await {
+            self.stepped_down = true;
+            return Err(map_upload_error(err));
+        }
+        Ok(())
+    }
+
     fn record_committed_frame(&mut self, frame: CommittedOblogFrame) {
         self.commit_index = self.commit_index.max(frame.position);
-        apply_frame_to_docs(&mut self.docs, &frame);
+        apply_frame_to_overlay(&mut self.overlay, &mut self.overlay_bytes, &frame);
+        invalidate_read_cache_for_frame(&mut self.read_cache, &frame);
         let _ = self.follower_tx.send(frame.clone());
         self.committed.push(frame);
-    }
-}
-
-fn apply_frame_to_docs(docs: &mut BTreeMap<Bytes, WarmDocument>, frame: &CommittedOblogFrame) {
-    if frame.kind != StleKind::Write {
-        return;
-    }
-    let Ok(record) = DocLogRecord::decode(&frame.payload) else {
-        return;
-    };
-    for (key, value) in record
-        .mutations
-        .iter()
-        .filter_map(crate::doc::CommittedMutation::effect_with_expiry)
-    {
-        if let Some((json, expiry)) = value {
-            docs.insert(
-                key.clone(),
-                WarmDocument {
-                    json: json.clone(),
-                    epoch: frame.epoch,
-                    position: frame.position,
-                    updated_at_micros: record.updated_at_micros,
-                    expiry,
-                },
-            );
-        } else {
-            docs.remove(key);
-        }
-    }
-}
-
-fn map_upload_error(err: UploadError) -> OblogError {
-    match err {
-        UploadError::SlotOccupied(_) | UploadError::Stopped => OblogError::Fenced,
-        other => OblogError::Upload(other),
+        self.trim_committed_frames();
     }
 }

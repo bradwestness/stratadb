@@ -2,13 +2,16 @@
 
 use std::time::Duration;
 
+pub(crate) use super::feed_decode::decode_oblog_frame_changes;
+use super::feed_decode::mutation_to_feed_item;
+
 use strata_node::catalog::{CatalogError, FeedImagePolicy};
-use strata_node::doc::{CommittedMutation, DeleteReason, DocLogRecord, DocumentVersion};
-use strata_node::feed::{FeedChange, FeedChangeKind, FeedCursor, FeedItem, FeedStart};
+use strata_node::doc::{DocLogRecord, DocumentVersion};
+use strata_node::feed::{FeedCursor, FeedItem, FeedStart, LineageEvent};
 use strata_node::oblog::CommittedOblogFrame;
-use strata_node::repl::StleKind;
+use strata_node::repl::{LogRecord, StleKind};
 use strata_proto::v1;
-use strata_substrate::{Clock, Env, LogPosition};
+use strata_substrate::{Clock, Env, Epoch, LogPosition};
 use tokio::sync::{mpsc, watch};
 use tonic::Status;
 
@@ -21,6 +24,7 @@ use crate::grpc::{
 
 const OBLOG_LIVENESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const OBLOG_CATALOG_CHECK_INTERVAL_NS: u64 = 1_000_000_000;
+const OBLOG_HEARTBEAT_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// Configuration passed into [`run_oblog_subscribe_loop`].
 pub(crate) struct OblogSubscribeConfig<'a> {
@@ -43,10 +47,12 @@ pub(crate) async fn run_oblog_subscribe_loop(
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) {
     let mut last_catalog_check_ns = ctx.env.clock().now().0;
+    let mut last_activity_ns = last_catalog_check_ns;
     if !check_oblog_stream_active(
         ctx,
         stateless,
         &cfg,
+        LogPosition(0),
         &mut last_catalog_check_ns,
         shutdown_rx,
         tx,
@@ -55,13 +61,26 @@ pub(crate) async fn run_oblog_subscribe_loop(
     {
         return;
     }
-    let Some((initial_frames, mut live_rx, mut last_pos)) =
+    let Some((initial_frames, mut live_rx, mut last_pos, mut last_epoch)) =
         init_oblog_subscribe(ctx, stateless, &cfg, shutdown_rx, tx).await
     else {
         return;
     };
-    if !emit_oblog_frame_slice(ctx, &cfg, &initial_frames, &mut last_pos, shutdown_rx, tx).await {
+    if !emit_oblog_frame_slice(
+        ctx,
+        &cfg,
+        &initial_frames,
+        &mut last_pos,
+        &mut last_epoch,
+        shutdown_rx,
+        tx,
+    )
+    .await
+    {
         return;
+    }
+    if !initial_frames.is_empty() {
+        last_activity_ns = ctx.env.clock().now().0;
     }
     loop {
         if *shutdown_rx.borrow() || tx.is_closed() {
@@ -71,6 +90,7 @@ pub(crate) async fn run_oblog_subscribe_loop(
             ctx,
             stateless,
             &cfg,
+            last_pos,
             &mut last_catalog_check_ns,
             shutdown_rx,
             tx,
@@ -79,18 +99,32 @@ pub(crate) async fn run_oblog_subscribe_loop(
         {
             return;
         }
+        let now_ns = ctx.env.clock().now().0;
+        if now_ns.saturating_sub(last_activity_ns) >= OBLOG_HEARTBEAT_INTERVAL_NS {
+            last_activity_ns = now_ns;
+            let hb = feed_item_to_proto(FeedItem::Heartbeat(FeedCursor {
+                partition_id: cfg.partition_id.to_owned(),
+                epoch: last_epoch,
+                position: last_pos,
+            }));
+            if !send_item_or_shutdown(tx, Ok(hb), shutdown_rx).await {
+                return;
+            }
+        }
         tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => return,
             () = tx.closed() => return,
             () = tokio::time::sleep(OBLOG_LIVENESS_POLL_INTERVAL) => {}
             recv_res = live_rx.recv() => {
+                last_activity_ns = ctx.env.clock().now().0;
                 if !handle_oblog_broadcast(
                     ctx,
                     stateless,
                     &cfg,
                     recv_res,
                     &mut last_pos,
+                    &mut last_epoch,
                     shutdown_rx,
                     tx,
                 )
@@ -103,10 +137,12 @@ pub(crate) async fn run_oblog_subscribe_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_oblog_stream_active(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
     cfg: &OblogSubscribeConfig<'_>,
+    last_pos: LogPosition,
     last_catalog_check_ns: &mut u64,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
@@ -133,14 +169,26 @@ async fn check_oblog_stream_active(
         let _ = send_item_or_shutdown(tx, Err(err), shutdown_rx).await;
         return false;
     }
-    if stateless.owner.lock().await.is_stepped_down() {
-        let _ = send_item_or_shutdown(
-            tx,
-            Err(Status::unavailable("oblog owner stepped down")),
-            shutdown_rx,
-        )
-        .await;
-        return false;
+    {
+        let guard = stateless.owner.lock().await;
+        if guard.is_stepped_down() {
+            let sealed_done = guard
+                .find_split_seal()
+                .is_some_and(|(seal_pos, _)| last_pos >= seal_pos);
+            if sealed_done {
+                return false;
+            }
+            if guard.find_split_seal().is_none() {
+                drop(guard);
+                let _ = send_item_or_shutdown(
+                    tx,
+                    Err(Status::unavailable("oblog owner stepped down")),
+                    shutdown_rx,
+                )
+                .await;
+                return false;
+            }
+        }
     }
     let now_ns = ctx.env.clock().now().0;
     if now_ns.saturating_sub(*last_catalog_check_ns) >= OBLOG_CATALOG_CHECK_INTERVAL_NS {
@@ -179,9 +227,12 @@ async fn init_oblog_subscribe(
     Vec<CommittedOblogFrame>,
     tokio::sync::broadcast::Receiver<CommittedOblogFrame>,
     LogPosition,
+    Epoch,
 )> {
     let guard = stateless.owner.lock().await;
-    if guard.is_stepped_down() {
+    let epoch = guard.head().epoch;
+    let split_seal = guard.find_split_seal();
+    if guard.is_stepped_down() && split_seal.is_none() {
         let _ = send_item_or_shutdown(
             tx,
             Err(Status::unavailable("oblog owner stepped down")),
@@ -209,10 +260,55 @@ async fn init_oblog_subscribe(
         let _ = send_item_or_shutdown(tx, Err(err), shutdown_rx).await;
         return None;
     }
+    if let Some((
+        seal_pos,
+        LogRecord::Seal {
+            split_key,
+            left_child_id,
+            right_child_id,
+        },
+    )) = split_seal
+        && after_pos >= seal_pos
+    {
+        drop(guard);
+        let item = feed_item_to_proto(FeedItem::Lineage(LineageEvent {
+            partition_id: cfg.partition_id.to_owned(),
+            seal_position: seal_pos,
+            split_key,
+            child_partition_ids: vec![left_child_id, right_child_id],
+        }));
+        let _ = send_item_or_shutdown(tx, Ok(item), shutdown_rx).await;
+        return None;
+    }
     let next_from = LogPosition(after_pos.0.saturating_add(1));
+    if let Some(earliest_retained) = check_oblog_trimmed_gap(&guard, next_from) {
+        let err = position_expired_status(
+            earliest_retained.0,
+            format!(
+                "position {} expired before retained stateless log watermark {}",
+                after_pos.0, earliest_retained.0
+            ),
+        );
+        let _ = send_item_or_shutdown(tx, Err(err), shutdown_rx).await;
+        return None;
+    }
     let frames = guard.committed_frames_from(next_from);
     let rx = guard.subscribe_committed();
-    Some((frames, rx, after_pos))
+    Some((frames, rx, after_pos, epoch))
+}
+
+fn check_oblog_trimmed_gap(
+    guard: &strata_node::oblog::OblogOwner,
+    next_from: LogPosition,
+) -> Option<LogPosition> {
+    if next_from > guard.commit_index() {
+        return None;
+    }
+    match guard.committed_frames().first() {
+        Some(first) if first.position > next_from => Some(first.position),
+        None => Some(guard.commit_index()),
+        _ => None,
+    }
 }
 
 async fn emit_oblog_frame_slice(
@@ -220,47 +316,59 @@ async fn emit_oblog_frame_slice(
     cfg: &OblogSubscribeConfig<'_>,
     frames: &[CommittedOblogFrame],
     last_pos: &mut LogPosition,
+    last_epoch: &mut Epoch,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) -> bool {
     for frame in frames {
-        if !emit_oblog_frame(ctx, cfg, frame, last_pos, shutdown_rx, tx).await {
+        if !emit_oblog_frame(ctx, cfg, frame, last_pos, last_epoch, shutdown_rx, tx).await {
             return false;
         }
     }
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_oblog_broadcast(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
     cfg: &OblogSubscribeConfig<'_>,
     res: Result<CommittedOblogFrame, tokio::sync::broadcast::error::RecvError>,
     last_pos: &mut LogPosition,
+    last_epoch: &mut Epoch,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) -> bool {
     match res {
-        Ok(frame) => emit_oblog_frame(ctx, cfg, &frame, last_pos, shutdown_rx, tx).await,
+        Ok(frame) => {
+            emit_oblog_frame(ctx, cfg, &frame, last_pos, last_epoch, shutdown_rx, tx).await
+        }
         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            let next_from = LogPosition(last_pos.0.saturating_add(1));
             let catchup = {
                 let guard = stateless.owner.lock().await;
-                if guard.is_stepped_down() {
-                    None
+                if guard.is_stepped_down() && guard.find_split_seal().is_none() {
+                    Err(Status::unavailable("oblog owner stepped down"))
+                } else if let Some(earliest) = check_oblog_trimmed_gap(&guard, next_from) {
+                    Err(position_expired_status(
+                        earliest.0,
+                        format!(
+                            "position {} expired before retained stateless log watermark {}",
+                            last_pos.0, earliest.0
+                        ),
+                    ))
                 } else {
-                    Some(guard.committed_frames_from(LogPosition(last_pos.0.saturating_add(1))))
+                    Ok(guard.committed_frames_from(next_from))
                 }
             };
-            let Some(catchup) = catchup else {
-                let _ = send_item_or_shutdown(
-                    tx,
-                    Err(Status::unavailable("oblog owner stepped down")),
-                    shutdown_rx,
-                )
-                .await;
-                return false;
+            let catchup = match catchup {
+                Ok(frames) => frames,
+                Err(status) => {
+                    let _ = send_item_or_shutdown(tx, Err(status), shutdown_rx).await;
+                    return false;
+                }
             };
-            emit_oblog_frame_slice(ctx, cfg, &catchup, last_pos, shutdown_rx, tx).await
+            emit_oblog_frame_slice(ctx, cfg, &catchup, last_pos, last_epoch, shutdown_rx, tx).await
         }
         Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
     }
@@ -271,6 +379,7 @@ async fn emit_oblog_frame(
     cfg: &OblogSubscribeConfig<'_>,
     frame: &CommittedOblogFrame,
     last_pos: &mut LogPosition,
+    last_epoch: &mut Epoch,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) -> bool {
@@ -278,6 +387,24 @@ async fn emit_oblog_frame(
         return true;
     }
     *last_pos = frame.position;
+    *last_epoch = frame.epoch;
+    if frame.kind == StleKind::Seal {
+        if let Ok(LogRecord::Seal {
+            split_key,
+            left_child_id,
+            right_child_id,
+        }) = LogRecord::decode(&frame.payload)
+        {
+            let sealed = feed_item_to_proto(FeedItem::Lineage(LineageEvent {
+                partition_id: cfg.partition_id.to_owned(),
+                seal_position: frame.position,
+                split_key,
+                child_partition_ids: vec![left_child_id, right_child_id],
+            }));
+            let _ = send_item_or_shutdown(tx, Ok(sealed), shutdown_rx).await;
+        }
+        return false;
+    }
     if frame.kind != StleKind::Write {
         return true;
     }
@@ -330,125 +457,4 @@ async fn emit_oblog_frame(
         }
     }
     true
-}
-
-/// Decodes one committed stateless [`CommittedOblogFrame`] into ordered [`FeedChange`]s
-/// with full `NewAndOld` before/after images (used by stateless `RestoreToPoint`).
-pub(crate) fn decode_oblog_frame_changes(
-    partition_id: &str,
-    frame: &CommittedOblogFrame,
-) -> Vec<FeedChange> {
-    if frame.kind != StleKind::Write {
-        return Vec::new();
-    }
-    let Ok(record) = DocLogRecord::decode(&frame.payload) else {
-        return Vec::new();
-    };
-    let cursor = FeedCursor {
-        partition_id: partition_id.to_owned(),
-        epoch: frame.epoch,
-        position: frame.position,
-    };
-    let ver = DocumentVersion {
-        epoch: frame.epoch,
-        position: frame.position,
-    };
-    let mut out = Vec::with_capacity(record.mutations.len());
-    for (idx, m) in record.mutations.into_iter().enumerate() {
-        let op_index = u32::try_from(idx).unwrap_or(u32::MAX);
-        if let Some(FeedItem::Change(ch)) = mutation_to_feed_item(
-            m,
-            FeedImagePolicy::NewAndOld,
-            cursor.clone(),
-            op_index,
-            record.updated_at_micros,
-            ver,
-        ) {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn mutation_to_feed_item(
-    m: CommittedMutation,
-    feed_images: FeedImagePolicy,
-    cursor: FeedCursor,
-    op_index: u32,
-    committed_at_micros: i64,
-    ver: DocumentVersion,
-) -> Option<FeedItem> {
-    match m {
-        CommittedMutation::Put {
-            key,
-            new_json,
-            previous,
-            expiry,
-        } => {
-            let previous_expiry = previous.as_ref().map_or_default(|p| p.expiry);
-            let old_json = match feed_images {
-                FeedImagePolicy::NewAndOld => previous.map(|p| p.json),
-                FeedImagePolicy::New => None,
-            };
-            Some(FeedItem::Change(FeedChange {
-                cursor,
-                op_index,
-                committed_at_micros,
-                key,
-                previous_expiry,
-                kind: FeedChangeKind::Upsert {
-                    new_json,
-                    old_json,
-                    version: ver,
-                    expiry,
-                },
-            }))
-        }
-        CommittedMutation::Patch {
-            key,
-            new_json,
-            previous,
-            expiry,
-        } => {
-            let previous_expiry = previous.expiry;
-            let old_json = match feed_images {
-                FeedImagePolicy::NewAndOld => Some(previous.json),
-                FeedImagePolicy::New => None,
-            };
-            Some(FeedItem::Change(FeedChange {
-                cursor,
-                op_index,
-                committed_at_micros,
-                key,
-                previous_expiry,
-                kind: FeedChangeKind::Upsert {
-                    new_json,
-                    old_json,
-                    version: ver,
-                    expiry,
-                },
-            }))
-        }
-        CommittedMutation::Delete {
-            key,
-            previous,
-            reason,
-        } => Some(FeedItem::Change(FeedChange {
-            cursor,
-            op_index,
-            committed_at_micros,
-            key,
-            previous_expiry: previous.expiry,
-            kind: FeedChangeKind::Delete {
-                old_json: previous.json,
-                version: ver,
-                reason: if reason == DeleteReason::Expired {
-                    DeleteReason::Expired
-                } else {
-                    reason
-                },
-            },
-        })),
-        CommittedMutation::NoopDelete { .. } => None,
-    }
 }

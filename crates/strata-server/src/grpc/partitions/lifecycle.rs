@@ -17,7 +17,9 @@ use strata_node::doc::DocStoreConfig;
 use strata_substrate::{Clock, Env, StoreError, VersionToken};
 
 use crate::grpc::ServerContext;
+use crate::runtime::oblog_runtime::sync_oblog_owned_liveness;
 
+use super::opener::build_initial_dynamic_head;
 use super::split_recovery::reconcile_pending_splits;
 use super::{
     MountedPartition, PartitionRegistry, open_and_activate_partition, validate_existing_owner,
@@ -43,12 +45,18 @@ impl PartitionRegistry {
         ctx.index_schemas.upsert(schema.clone());
         let routing = reconcile_pending_splits(ctx, schema, routing.clone()).await?;
         let doc_cfg = doc_config_from_schema(schema);
-        let _mount_guard = self.mount_lock.lock().await;
+        let mount_guard = self.mount_lock.lock().await;
         let prepared = self
             .prepare_active_partitions(ctx, schema, &routing, &doc_cfg)
             .await?;
+        let has_stateless = prepared.iter().any(|p| p.is_stateless());
         self.register_prepared_partitions(&schema.namespace, &schema.keyspace, &prepared)
-            .await
+            .await?;
+        drop(mount_guard);
+        if has_stateless {
+            sync_oblog_owned_liveness(ctx).await;
+        }
+        Ok(())
     }
 
     async fn prepare_active_partitions(
@@ -60,42 +68,66 @@ impl PartitionRegistry {
     ) -> Result<Vec<Arc<MountedPartition>>> {
         let mut prepared = Vec::new();
         for part in &routing.partitions {
-            if part.sealed || part.owner != ctx.node_id {
-                continue;
-            }
-            if part.partition_id == ctx.partition_id
-                && schema.namespace == ctx.namespace
-                && schema.keyspace == ctx.keyspace
+            if let Some(mounted) = self
+                .prepare_one_active_partition(ctx, schema, part, doc_cfg)
+                .await?
             {
-                continue;
+                prepared.push(mounted);
             }
-            let (head, token) = ensure_or_load_dynamic_head(ctx, part).await?;
-            if head.state != PartitionState::Active
-                || head.owner != ctx.node_id
-                || head.tier_profile != TierProfile::Full
-            {
-                continue;
-            }
-            let mounted = match self.find_by_id(&head.partition_id).await {
-                Some(existing) if !existing.store.lock().await.owner().is_stepped_down() => {
-                    validate_existing_owner(&existing, &schema.namespace, &schema.keyspace)?;
-                    existing
-                }
-                _ => {
-                    open_and_activate_partition(
-                        ctx,
-                        &schema.namespace,
-                        &schema.keyspace,
-                        head,
-                        token,
-                        doc_cfg.clone(),
-                    )
-                    .await?
-                }
-            };
-            prepared.push(mounted);
         }
         Ok(prepared)
+    }
+
+    async fn prepare_one_active_partition(
+        &self,
+        ctx: &ServerContext,
+        schema: &KeyspaceSchema,
+        part: &PartitionRoutingEntry,
+        doc_cfg: &DocStoreConfig,
+    ) -> Result<Option<Arc<MountedPartition>>> {
+        if part.sealed || part.owner != ctx.node_id {
+            return Ok(None);
+        }
+        if part.partition_id == ctx.partition_id
+            && schema.namespace == ctx.namespace
+            && schema.keyspace == ctx.keyspace
+        {
+            return Ok(None);
+        }
+        let (head, token) = ensure_or_load_dynamic_head(ctx, schema, part).await?;
+        if head.state != PartitionState::Active
+            || head.owner != ctx.node_id
+            || (head.tier_profile == TierProfile::Full && ctx.env.log_device().is_none())
+        {
+            return Ok(None);
+        }
+        self.mount_or_reuse_active(ctx, schema, head, token, doc_cfg)
+            .await
+    }
+
+    async fn mount_or_reuse_active(
+        &self,
+        ctx: &ServerContext,
+        schema: &KeyspaceSchema,
+        head: PartitionHead,
+        token: VersionToken,
+        doc_cfg: &DocStoreConfig,
+    ) -> Result<Option<Arc<MountedPartition>>> {
+        if let Some(existing) = self.find_by_id(&head.partition_id).await
+            && !existing.is_stepped_down().await
+        {
+            validate_existing_owner(&existing, &schema.namespace, &schema.keyspace)?;
+            return Ok(Some(existing));
+        }
+        open_and_activate_partition(
+            ctx,
+            &schema.namespace,
+            &schema.keyspace,
+            head,
+            token,
+            doc_cfg.clone(),
+        )
+        .await
     }
 
     async fn register_prepared_partitions(
@@ -107,24 +139,37 @@ impl PartitionRegistry {
         if prepared.is_empty() {
             return Ok(());
         }
-        let mut guard = self.inner.write().await;
-        for part in prepared {
-            if let Some(existing) = guard.by_id.get(&part.partition_id) {
-                validate_existing_owner(existing, namespace, keyspace)?;
-            } else {
-                guard
-                    .by_id
-                    .insert(part.partition_id.clone(), Arc::clone(part));
+        let mut replaced_old = Vec::new();
+        {
+            let mut guard = self.inner.write().await;
+            for part in prepared {
+                if let Some(existing) = guard.by_id.get(&part.partition_id) {
+                    validate_existing_owner(existing, namespace, keyspace)?;
+                    if !Arc::ptr_eq(existing, part) {
+                        replaced_old.extend(
+                            guard
+                                .by_id
+                                .insert(part.partition_id.clone(), Arc::clone(part)),
+                        );
+                    }
+                } else {
+                    guard
+                        .by_id
+                        .insert(part.partition_id.clone(), Arc::clone(part));
+                }
+            }
+            let entry = guard
+                .by_keyspace
+                .entry((namespace.to_owned(), keyspace.to_owned()))
+                .or_default();
+            for part in prepared {
+                if !entry.contains(&part.partition_id) {
+                    entry.push(part.partition_id.clone());
+                }
             }
         }
-        let entry = guard
-            .by_keyspace
-            .entry((namespace.to_owned(), keyspace.to_owned()))
-            .or_default();
-        for part in prepared {
-            if !entry.contains(&part.partition_id) {
-                entry.push(part.partition_id.clone());
-            }
+        for old in replaced_old {
+            old.step_down_and_stop().await;
         }
         Ok(())
     }
@@ -144,13 +189,13 @@ impl PartitionRegistry {
             }
             part
         };
-        removed.store.lock().await.owner_mut().step_down();
+        removed.step_down_and_stop().await;
         Some(removed)
     }
 
     /// Replaces or removes a dynamic partition after `UnsafeRecover` under `mount_lock`:
     /// steps down and removes any stale mount from both `by_id` and `by_keyspace`, and when
-    /// `new_owner == ctx.node_id` immediately re-opens and activates a fresh `Full` owner.
+    /// `new_owner == ctx.node_id` immediately re-opens and activates a fresh owner.
     pub async fn replace_after_unsafe_recover(
         &self,
         ctx: &ServerContext,
@@ -173,33 +218,40 @@ impl PartitionRegistry {
         let Some(old) = old else {
             return Ok(());
         };
-        old.store.lock().await.owner_mut().step_down();
+        old.step_down_and_stop().await;
         let (ns, ks) = (old.namespace.clone(), old.keyspace.clone());
         drop(old);
 
         if new_owner != ctx.node_id {
+            sync_oblog_owned_liveness(ctx).await;
             return Ok(());
         }
         let (head, token) = load_head(ctx.env.primary_store(), partition_id)
             .await
             .with_context(|| format!("reload recovered head for {partition_id}"))?;
-        if head.state != PartitionState::Active
-            || head.owner != ctx.node_id
-            || head.tier_profile != TierProfile::Full
-        {
+        if head.state != PartitionState::Active || head.owner != ctx.node_id {
+            return Ok(());
+        }
+        if head.tier_profile == TierProfile::Full && ctx.env.log_device().is_none() {
             return Ok(());
         }
         let doc_cfg = ctx
             .index_schemas
             .get(&ns, &ks)
             .map_or_else(DocStoreConfig::default, |s| doc_config_from_schema(&s));
-        let fresh = open_and_activate_partition(ctx, &ns, &ks, head, token, doc_cfg).await?;
+        let Some(fresh) = open_and_activate_partition(ctx, &ns, &ks, head, token, doc_cfg).await?
+        else {
+            sync_oblog_owned_liveness(ctx).await;
+            return Ok(());
+        };
         let mut guard = self.inner.write().await;
         guard.by_id.insert(partition_id.to_owned(), fresh);
         let entry = guard.by_keyspace.entry((ns, ks)).or_default();
         if !entry.iter().any(|id| id == partition_id) {
             entry.push(partition_id.to_owned());
         }
+        drop(guard);
+        sync_oblog_owned_liveness(ctx).await;
         Ok(())
     }
 
@@ -393,17 +445,14 @@ pub(super) fn decode_head_range(range: Option<&KeyRangeHex>) -> Result<(Bytes, B
 
 async fn ensure_or_load_dynamic_head(
     ctx: &ServerContext,
+    schema: &KeyspaceSchema,
     part: &PartitionRoutingEntry,
 ) -> Result<(PartitionHead, VersionToken)> {
     let store = ctx.env.primary_store();
     match load_head(store, &part.partition_id).await {
         Ok(loaded) => Ok(loaded),
         Err(strata_node::coord::CoordError::HeadNotFound(_)) => {
-            let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
-            let mut replicas: BTreeSet<String> = part.replicas.iter().cloned().collect();
-            replicas.insert(ctx.node_id.clone());
-            let mut head =
-                PartitionHead::initial(&part.partition_id, &ctx.node_id, replicas, now_ms)?;
+            let mut head = build_initial_dynamic_head(ctx, schema, part)?;
             head.generation = ctx.generation().get();
             head.range = Some(KeyRangeHex {
                 min_key_hex: part.min_key_hex.clone(),

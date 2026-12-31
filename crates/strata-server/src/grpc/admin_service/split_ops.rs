@@ -2,7 +2,7 @@
 //! mounting and activating the resulting child partitions live on the owning node.
 
 use strata_node::catalog::{CatalogError, KeyspaceSchema, KeyspaceState, load_keyspace_schema};
-use strata_node::split::{SplitRequest, execute_metadata_only_split};
+use strata_node::split::{SplitRequest, execute_metadata_only_split, execute_stateless_split};
 use strata_proto::v1;
 use strata_proto::validate::{validate_keyspace_ref, validate_split_partition_request};
 use strata_substrate::Env;
@@ -113,42 +113,54 @@ async fn execute_split_on_target(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<strata_node::split::SplitOutcome, Status> {
     if let Some(part) = ctx.partitions.find_by_id(partition_id).await {
-        if part.namespace != namespace || part.keyspace != keyspace {
-            return Err(Status::not_found(format!(
-                "partition {namespace}/{keyspace}/{partition_id} is not hosted on this node"
-            )));
-        }
-        let mut guard = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown_rx) => {
-                return Err(Status::unavailable("server shutting down"));
-            }
-            guard = part.store.lock() => guard,
-        };
-        let mut force_cancel = ctx.subscribe_force_cancel();
-        let res = tokio::select! {
-            biased;
-            () = wait_for_shutdown(&mut force_cancel) => {
-                Err(Status::unavailable("server shutting down"))
-            }
-            res = execute_metadata_only_split(part.env.as_ref(), &mut guard, split_req) => {
-                res.map_err(|e| map_split_error(&e))
-            }
-        };
-        let stepped_down = guard.owner().is_stepped_down();
-        drop(guard);
-        if res.is_err() && stepped_down {
-            ctx.partitions
-                .deactivate_in_keyspace(namespace, keyspace, partition_id)
-                .await;
-        }
-        return res;
+        return execute_dynamic_split(ctx, &part, namespace, keyspace, split_req, shutdown_rx)
+            .await;
     }
-
     if namespace != ctx.namespace || keyspace != ctx.keyspace || partition_id != ctx.partition_id {
         return Err(Status::not_found(format!(
             "partition {namespace}/{keyspace}/{partition_id} is not hosted on this node"
         )));
+    }
+    execute_primary_split(ctx, split_req, shutdown_rx).await
+}
+
+async fn execute_dynamic_split(
+    ctx: &ServerContext,
+    part: &crate::grpc::partitions::MountedPartition,
+    namespace: &str,
+    keyspace: &str,
+    split_req: SplitRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<strata_node::split::SplitOutcome, Status> {
+    if part.namespace != namespace || part.keyspace != keyspace {
+        return Err(Status::not_found(format!(
+            "partition {namespace}/{keyspace}/{} is not hosted on this node",
+            part.partition_id
+        )));
+    }
+    let (res, stepped_down) = if let Some(stateless) = part.as_stateless() {
+        run_stateless_split_locked(ctx, stateless, split_req, shutdown_rx).await?
+    } else if let Some((env, _, store_arc)) = part.as_full() {
+        run_full_split_locked(ctx, env.as_ref(), store_arc, split_req, shutdown_rx).await?
+    } else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
+    if res.is_err() && stepped_down {
+        ctx.partitions
+            .deactivate_in_keyspace(namespace, keyspace, &part.partition_id)
+            .await;
+    }
+    res
+}
+
+async fn execute_primary_split(
+    ctx: &ServerContext,
+    split_req: SplitRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<strata_node::split::SplitOutcome, Status> {
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        let (res, _) = run_stateless_split_locked(ctx, &stateless, split_req, shutdown_rx).await?;
+        return res;
     }
     let Some(store_handle) = ctx.owner_store().await else {
         return Err(not_owner_status(
@@ -160,21 +172,60 @@ async fn execute_split_on_target(
             ),
         ));
     };
+    let (res, _) =
+        run_full_split_locked(ctx, ctx.env.as_ref(), &store_handle, split_req, shutdown_rx).await?;
+    res
+}
+
+async fn run_stateless_split_locked(
+    ctx: &ServerContext,
+    stateless: &crate::grpc::StatelessRuntime,
+    split_req: SplitRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(Result<strata_node::split::SplitOutcome, Status>, bool), Status> {
     let mut guard = tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        guard = store_handle.lock() => guard,
+        guard = stateless.owner.lock() => guard,
     };
     let mut force_cancel = ctx.subscribe_force_cancel();
-    tokio::select! {
+    let res = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut force_cancel) => {
             Err(Status::unavailable("server shutting down"))
         }
-        res = execute_metadata_only_split(ctx.env.as_ref(), &mut guard, split_req) => {
+        res = execute_stateless_split(ctx.env.as_ref(), &mut guard, split_req) => {
             res.map_err(|e| map_split_error(&e))
         }
-    }
+    };
+    Ok((res, guard.is_stepped_down()))
+}
+
+async fn run_full_split_locked<E: strata_substrate::SharedPrimaryStore>(
+    ctx: &ServerContext,
+    env: &E,
+    store_arc: &tokio::sync::Mutex<strata_node::doc::PartitionDocumentStore>,
+    split_req: SplitRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(Result<strata_node::split::SplitOutcome, Status>, bool), Status> {
+    let mut guard = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        guard = store_arc.lock() => guard,
+    };
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    let res = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut force_cancel) => {
+            Err(Status::unavailable("server shutting down"))
+        }
+        res = execute_metadata_only_split(env, &mut guard, split_req) => {
+            res.map_err(|e| map_split_error(&e))
+        }
+    };
+    Ok((res, guard.owner().is_stepped_down()))
 }

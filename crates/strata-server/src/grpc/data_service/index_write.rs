@@ -47,7 +47,15 @@ pub(super) async fn execute_primary_put(
     return_previous: bool,
 ) -> Result<Response<v1::PutResponse>, Status> {
     if let Some(stateless) = ctx.stateless.read().await.clone() {
-        let resp = super::oblog::oblog_put(ctx, &stateless, domain_req, return_previous).await?;
+        let resp = super::oblog::oblog_put(
+            ctx,
+            &stateless,
+            &ctx.namespace,
+            &ctx.keyspace,
+            domain_req,
+            return_previous,
+        )
+        .await?;
         return Ok(Response::new(resp));
     }
     maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
@@ -95,7 +103,9 @@ pub(super) async fn execute_primary_patch(
     domain_req: PatchRequest,
 ) -> Result<Response<v1::PatchResponse>, Status> {
     if let Some(stateless) = ctx.stateless.read().await.clone() {
-        let resp = super::oblog::oblog_patch(ctx, &stateless, domain_req).await?;
+        let resp =
+            super::oblog::oblog_patch(ctx, &stateless, &ctx.namespace, &ctx.keyspace, domain_req)
+                .await?;
         return Ok(Response::new(resp));
     }
     maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
@@ -147,7 +157,9 @@ pub(super) async fn execute_primary_delete(
     domain_req: DeleteRequest,
 ) -> Result<Response<v1::DeleteResponse>, Status> {
     if let Some(stateless) = ctx.stateless.read().await.clone() {
-        let resp = super::oblog::oblog_delete(ctx, &stateless, domain_req).await?;
+        let resp =
+            super::oblog::oblog_delete(ctx, &stateless, &ctx.namespace, &ctx.keyspace, domain_req)
+                .await?;
         return Ok(Response::new(resp));
     }
     maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;
@@ -200,8 +212,15 @@ pub(super) async fn execute_primary_batch(
     return_previous_flags: &[bool],
 ) -> Result<Response<v1::BatchResponse>, Status> {
     if let Some(stateless) = ctx.stateless.read().await.clone() {
-        let resp =
-            super::oblog::oblog_batch(ctx, &stateless, domain_req, return_previous_flags).await?;
+        let resp = super::oblog::oblog_batch(
+            ctx,
+            &stateless,
+            &ctx.namespace,
+            &ctx.keyspace,
+            domain_req,
+            return_previous_flags,
+        )
+        .await?;
         return Ok(Response::new(resp));
     }
     maybe_pause_commit_hook(ctx, domain_req.idempotency_key.as_deref()).await;

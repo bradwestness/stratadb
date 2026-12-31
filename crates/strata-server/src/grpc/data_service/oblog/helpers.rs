@@ -22,19 +22,26 @@ pub(super) struct OblogSchemaLimits {
     pub(super) max_group_bytes: Option<u64>,
 }
 
-pub(super) fn resolve_oblog_schema_limits(ctx: &ServerContext) -> OblogSchemaLimits {
-    if let Some(schema) = ctx.index_schemas.get(&ctx.namespace, &ctx.keyspace) {
+pub(super) fn resolve_oblog_schema_limits(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+) -> OblogSchemaLimits {
+    if let Some(schema) = ctx.index_schemas.get(ns, ks) {
         return OblogSchemaLimits {
             group_depth: (schema.group_depth > 0).then_some(schema.group_depth as usize),
             default_ttl_s: schema.default_ttl_s,
             max_group_bytes: schema.max_group_bytes,
         };
     }
-    OblogSchemaLimits {
-        group_depth: ctx.configured_group_depth,
-        default_ttl_s: None,
-        max_group_bytes: None,
+    if ns == ctx.namespace && ks == ctx.keyspace {
+        return OblogSchemaLimits {
+            group_depth: ctx.configured_group_depth,
+            default_ttl_s: None,
+            max_group_bytes: None,
+        };
     }
+    OblogSchemaLimits::default()
 }
 
 pub(in crate::grpc) fn map_oblog_error(err: &OblogError) -> Status {
@@ -83,6 +90,14 @@ pub(super) fn ensure_root_json_object(json: &[u8]) -> Result<(), Status> {
     Ok(())
 }
 
+pub(super) async fn lock_oblog_owner_or_cancel<'a>(
+    ctx: &ServerContext,
+    stateless: &'a StatelessRuntime,
+) -> Result<tokio::sync::MutexGuard<'a, OblogOwner>, Status> {
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    super::super::run_store_op_or_cancel(&mut force_cancel, stateless.owner.lock()).await
+}
+
 pub(super) async fn confirm_oblog_authority(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
@@ -91,7 +106,13 @@ pub(super) async fn confirm_oblog_authority(
     if guard.is_stepped_down() {
         return Err(Status::unavailable("oblog owner stepped down"));
     }
-    if let Err(err) = stateless.epoch_checker.confirm(ctx.env.as_ref()).await {
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    let res = super::super::run_store_op_or_cancel(
+        &mut force_cancel,
+        stateless.epoch_checker.confirm(ctx.env.as_ref()),
+    )
+    .await?;
+    if let Err(err) = res {
         if matches!(err, OblogError::Fenced) {
             guard.mark_fenced();
         }
@@ -143,11 +164,14 @@ pub(super) async fn commit_and_record_oblog_record(
     record: &DocLogRecord,
     now_us: i64,
 ) -> Result<DocumentVersion, Status> {
+    let mut force_cancel = ctx.subscribe_force_cancel();
     let encoded = record.encode().map_err(|e| map_doc_error(&e))?;
-    let positions = guard
-        .commit_batch(ctx.env.as_ref(), vec![encoded])
-        .await
-        .map_err(|e| map_oblog_error(&e))?;
+    let positions = super::super::run_store_op_or_cancel(
+        &mut force_cancel,
+        guard.commit_batch(ctx.env.as_ref(), vec![encoded]),
+    )
+    .await?
+    .map_err(|e| map_oblog_error(&e))?;
     let position = positions
         .first()
         .copied()
@@ -164,8 +188,9 @@ pub(super) async fn commit_and_record_oblog_record(
     Ok(version)
 }
 
-pub(super) fn enforce_oblog_group_cap(
-    docs: &BTreeMap<Bytes, WarmDocument>,
+pub(super) async fn enforce_oblog_group_cap(
+    ctx: &ServerContext,
+    owner: &OblogOwner,
     record: &DocLogRecord,
     limits: OblogSchemaLimits,
     now_us: u64,
@@ -194,9 +219,28 @@ pub(super) fn enforce_oblog_group_cap(
     let group_end = exclusive_prefix_end(&tuple.0[..depth])
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
+    let group_docs = owner
+        .scan_range_docs_merged(ctx.env.as_ref(), &group_prefix, &group_end)
+        .await
+        .map_err(|e| map_oblog_error(&e))?;
+    let (current_bytes, next_bytes) = compute_group_size_transition(&group_docs, &effects, now_us);
+    if next_bytes > limit && next_bytes > current_bytes {
+        return Err(map_doc_error(&DocError::GroupSizeLimitExceeded {
+            group_prefix,
+            limit,
+            actual: next_bytes,
+        }));
+    }
+    Ok(())
+}
+
+fn compute_group_size_transition(
+    group_docs: &BTreeMap<Bytes, WarmDocument>,
+    effects: &BTreeMap<&Bytes, Option<&Bytes>>,
+    now_us: u64,
+) -> (u64, u64) {
     let mut live_sizes: BTreeMap<&[u8], u64> = BTreeMap::new();
-    let range = group_prefix.clone()..group_end;
-    for (k, doc) in docs.range(range) {
+    for (k, doc) in group_docs {
         if !doc.expiry.is_expired(now_us) {
             let size = (k.len() as u64).saturating_add(doc.json.len() as u64);
             live_sizes.insert(k.as_ref(), size);
@@ -213,20 +257,19 @@ pub(super) fn enforce_oblog_group_cap(
             next_bytes = next_bytes.saturating_add(doc_bytes);
         }
     }
-    if next_bytes > limit && next_bytes > current_bytes {
-        return Err(map_doc_error(&DocError::GroupSizeLimitExceeded {
-            group_prefix,
-            limit,
-            actual: next_bytes,
-        }));
-    }
-    Ok(())
+    (current_bytes, next_bytes)
 }
 
 pub(super) async fn sync_warm_follower(stateless: &StatelessRuntime, owner: &OblogOwner) {
     if let Some(follower_arc) = &stateless.follower {
         let mut follower = follower_arc.lock().await;
-        let _ = follower.catch_up_from_owner(owner);
+        if let Err(err) = follower.catch_up_from_owner(owner) {
+            tracing::warn!(
+                partition_id = %owner.head().partition_id,
+                error = %err,
+                "warm follower catch-up failed after stateless commit"
+            );
+        }
     }
 }
 

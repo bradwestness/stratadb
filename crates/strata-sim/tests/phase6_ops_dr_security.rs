@@ -158,7 +158,7 @@ async fn r1_live_profile_switch_and_crash_roll_forward_across_seeds() {
             .await
             .unwrap()
             .expect("ProfileSeal committed before crash");
-        let rolled = roll_forward_profile_switch(&env, Some(&mut store), &plan, Some(seal.0))
+        let rolled = roll_forward_profile_switch(&env, Some(&mut store), &plan, Some(seal.1))
             .await
             .unwrap();
         // Old epoch-1 owner is cleanly fenced after head CAS bumps to epoch 2.

@@ -32,6 +32,7 @@ pub use audit::{
     audit_record_path, list_audit_records, write_audit_record,
 };
 pub use discovery::{DiscoveredPeer, PeerDiscovery};
+pub use pitr::restore_changes_to_oblog_point;
 pub use placement::{
     AutoSplitPolicy, AutoSplitTrigger, DEFAULT_AUTO_SPLIT_COOLDOWN_MS,
     DEFAULT_AUTO_SPLIT_MAX_BYTES, DEFAULT_AUTO_SPLIT_MAX_SSTS, PartitionLoad, PlacementDecision,

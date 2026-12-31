@@ -88,7 +88,10 @@ pub(super) async fn start_watch_stream(
     ensure_partition_belongs_to_keyspace(&tracked.ctx, &ns, &ks, &req.partition_id).await?;
     ensure_active_keyspace_for(&tracked.ctx, &ns, &ks).await?;
 
-    let is_stateless = dynamic_part.is_none() && tracked.ctx.stateless.read().await.is_some();
+    let is_stateless = match &dynamic_part {
+        Some(part) => part.is_stateless(),
+        None => tracked.ctx.stateless.read().await.is_some(),
+    };
     let initial_cut = if req.include_initial && !is_stateless {
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         Some(capture_cut(&tracked, dynamic_part.as_ref(), &mut shutdown_rx).await?)

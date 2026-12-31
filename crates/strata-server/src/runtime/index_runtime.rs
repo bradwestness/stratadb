@@ -2,6 +2,7 @@
 //! feed tail -> `Active`, plus `Dropping` cleanup) and periodic query-advice summary flusher.
 
 mod global;
+mod local;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,6 @@ use strata_node::catalog::{
     transition_index_state_from,
 };
 use strata_node::doc::PartitionDocumentStore;
-use strata_node::index::{backfill_local_index_page, purge_local_index_page};
 use strata_node::repl::ReplicaState;
 use strata_substrate::{Clock, Env};
 use tokio::sync::{Mutex, watch};
@@ -24,10 +24,10 @@ use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use self::global::{maintain_global_dropping, maintain_global_live};
+use self::local::{backfill_one_local_source, purge_one_local_source};
 
 const INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const ADVICE_FLUSH_INTERVAL_NS: u64 = 60 * 1_000_000_000;
-const LOCAL_MAINTENANCE_PAGE_SIZE: usize = 64;
 
 /// Spawns the periodic background worker maintaining secondary indexes (`Building`/`Active`/
 /// `Dropping`) and flushing sampled query-shape advice summaries every 60 s.
@@ -141,14 +141,28 @@ pub(super) enum SourcePartitionHandle {
         store: Arc<Mutex<PartitionDocumentStore>>,
         replica: Arc<ReplicaState>,
     },
+    StatelessPrimary {
+        partition_id: String,
+        runtime: crate::grpc::StatelessRuntime,
+    },
     Dynamic(Arc<MountedPartition>),
 }
 
 impl SourcePartitionHandle {
     pub(super) fn partition_id(&self) -> &str {
         match self {
-            Self::Primary { partition_id, .. } => partition_id.as_str(),
+            Self::Primary { partition_id, .. } | Self::StatelessPrimary { partition_id, .. } => {
+                partition_id.as_str()
+            }
             Self::Dynamic(part) => part.partition_id.as_str(),
+        }
+    }
+
+    pub(super) fn stateless_runtime(&self) -> Option<&crate::grpc::StatelessRuntime> {
+        match self {
+            Self::StatelessPrimary { runtime, .. } => Some(runtime),
+            Self::Dynamic(part) => part.as_stateless(),
+            Self::Primary { .. } => None,
         }
     }
 }
@@ -167,15 +181,20 @@ pub(super) async fn local_source_partitions(
             .map(SourcePartitionHandle::Dynamic)
             .collect();
     }
-    if schema.namespace == ctx.namespace
-        && schema.keyspace == ctx.keyspace
-        && let (Some(store), Some(replica)) = (ctx.owner_store().await, ctx.replica.clone())
-    {
-        return vec![SourcePartitionHandle::Primary {
-            partition_id: ctx.partition_id.clone(),
-            store,
-            replica,
-        }];
+    if schema.namespace == ctx.namespace && schema.keyspace == ctx.keyspace {
+        if let (Some(store), Some(replica)) = (ctx.owner_store().await, ctx.replica.clone()) {
+            return vec![SourcePartitionHandle::Primary {
+                partition_id: ctx.partition_id.clone(),
+                store,
+                replica,
+            }];
+        }
+        if let Some(runtime) = ctx.stateless.read().await.clone() {
+            return vec![SourcePartitionHandle::StatelessPrimary {
+                partition_id: ctx.partition_id.clone(),
+                runtime,
+            }];
+        }
     }
     Vec::new()
 }
@@ -284,66 +303,6 @@ async fn maintain_local_building(
     Ok(())
 }
 
-async fn backfill_one_local_source(
-    ctx: &ServerContext,
-    schema: &KeyspaceSchema,
-    idx: &IndexDef,
-    src: &SourcePartitionHandle,
-    shutdown_rx: &watch::Receiver<bool>,
-) -> Result<bool> {
-    if *shutdown_rx.borrow() {
-        return Ok(false);
-    }
-    let cut = match src {
-        SourcePartitionHandle::Primary { store, .. } => {
-            let mut guard = store.lock().await;
-            guard.capture_snapshot_cut(ctx.env.as_ref()).await?
-        }
-        SourcePartitionHandle::Dynamic(part) => {
-            let mut guard = part.store.lock().await;
-            guard.capture_snapshot_cut(part.env.as_ref()).await?
-        }
-    };
-    let mut resume_after = None;
-    loop {
-        if *shutdown_rx.borrow() {
-            return Ok(false);
-        }
-        let (_, next_resume, done) = match src {
-            SourcePartitionHandle::Primary { store, .. } => {
-                let mut guard = store.lock().await;
-                backfill_local_index_page(
-                    &mut guard,
-                    ctx.env.as_ref(),
-                    &cut,
-                    schema,
-                    idx,
-                    resume_after,
-                    LOCAL_MAINTENANCE_PAGE_SIZE,
-                )
-                .await?
-            }
-            SourcePartitionHandle::Dynamic(part) => {
-                let mut guard = part.store.lock().await;
-                backfill_local_index_page(
-                    &mut guard,
-                    part.env.as_ref(),
-                    &cut,
-                    schema,
-                    idx,
-                    resume_after,
-                    LOCAL_MAINTENANCE_PAGE_SIZE,
-                )
-                .await?
-            }
-        };
-        if done {
-            return Ok(true);
-        }
-        resume_after = next_resume;
-    }
-}
-
 async fn maintain_local_dropping(
     ctx: &ServerContext,
     schema: &KeyspaceSchema,
@@ -391,47 +350,6 @@ async fn maintain_local_dropping(
     .await?;
     ctx.index_schemas.upsert(updated);
     Ok(())
-}
-
-async fn purge_one_local_source(
-    ctx: &ServerContext,
-    schema: &KeyspaceSchema,
-    index_name: &str,
-    src: &SourcePartitionHandle,
-    shutdown_rx: &watch::Receiver<bool>,
-) -> Result<bool> {
-    loop {
-        if *shutdown_rx.borrow() {
-            return Ok(false);
-        }
-        let (_, done) = match src {
-            SourcePartitionHandle::Primary { store, .. } => {
-                let mut guard = store.lock().await;
-                purge_local_index_page(
-                    &mut guard,
-                    ctx.env.as_ref(),
-                    schema,
-                    index_name,
-                    LOCAL_MAINTENANCE_PAGE_SIZE,
-                )
-                .await?
-            }
-            SourcePartitionHandle::Dynamic(part) => {
-                let mut guard = part.store.lock().await;
-                purge_local_index_page(
-                    &mut guard,
-                    part.env.as_ref(),
-                    schema,
-                    index_name,
-                    LOCAL_MAINTENANCE_PAGE_SIZE,
-                )
-                .await?
-            }
-        };
-        if done {
-            return Ok(true);
-        }
-    }
 }
 
 impl ServerContext {

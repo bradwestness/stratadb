@@ -114,18 +114,28 @@ async fn load_key_history(
             &mut shutdown_rx,
         )
         .await?;
-        let head = load_head_or_shutdown(
-            part.env.primary_store(),
-            &part.partition_id,
-            &mut shutdown_rx,
-        )
-        .await?;
+        if let Some(stateless) = part.as_stateless() {
+            let (frames, read_position) =
+                read_oblog_frames(ctx, stateless, consistency, &mut shutdown_rx).await?;
+            return Ok(HistoryResult {
+                entries: filter_and_limit_history(
+                    collect_oblog_matching(&frames, encoded_key),
+                    query,
+                ),
+                read_position,
+            });
+        }
+        let Some((env, replica, _)) = part.as_full() else {
+            return Err(Status::internal("unexpected dynamic partition backend"));
+        };
+        let head = load_head_or_shutdown(env.primary_store(), &part.partition_id, &mut shutdown_rx)
+            .await?;
         return run_store_op_or_cancel(
             &mut shutdown_rx,
             read_key_history(
-                part.env.as_ref(),
+                env.as_ref(),
                 head.as_ref(),
-                Some(part.replica.as_ref()),
+                Some(replica.as_ref()),
                 &part.partition_id,
                 encoded_key,
                 query,
@@ -183,18 +193,25 @@ async fn load_key_as_of(
             &mut shutdown_rx,
         )
         .await?;
-        let head = load_head_or_shutdown(
-            part.env.primary_store(),
-            &part.partition_id,
-            &mut shutdown_rx,
-        )
-        .await?;
+        if let Some(stateless) = part.as_stateless() {
+            let (frames, read_position) =
+                read_oblog_frames(ctx, stateless, consistency, &mut shutdown_rx).await?;
+            return Ok((
+                resolve_oblog_as_of(&frames, encoded_key, as_of_micros),
+                read_position,
+            ));
+        }
+        let Some((env, replica, _)) = part.as_full() else {
+            return Err(Status::internal("unexpected dynamic partition backend"));
+        };
+        let head = load_head_or_shutdown(env.primary_store(), &part.partition_id, &mut shutdown_rx)
+            .await?;
         return run_store_op_or_cancel(
             &mut shutdown_rx,
             read_key_as_of(
-                part.env.as_ref(),
+                env.as_ref(),
                 head.as_ref(),
-                Some(part.replica.as_ref()),
+                Some(replica.as_ref()),
                 &part.partition_id,
                 encoded_key,
                 as_of_micros,
@@ -250,13 +267,15 @@ async fn confirm_dynamic_history_authority(
         )
         .await);
     };
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, shutdown_rx).await?;
-    if consistency != v1::ReadConsistency::Eventual as i32 {
-        run_store_op_or_cancel(shutdown_rx, store.confirm_gets(part.env.as_ref()))
-            .await?
-            .map_err(|e| map_doc_error(&e))?;
+    if let Some((env, _, _)) = part.as_full() {
+        let mut store = lock_dynamic_store_or_shutdown(ctx, &part, shutdown_rx).await?;
+        if consistency != v1::ReadConsistency::Eventual as i32 {
+            run_store_op_or_cancel(shutdown_rx, store.confirm_gets(env.as_ref()))
+                .await?
+                .map_err(|e| map_doc_error(&e))?;
+        }
+        drop(store);
     }
-    drop(store);
     Ok(part)
 }
 

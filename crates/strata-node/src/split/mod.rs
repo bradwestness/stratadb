@@ -5,6 +5,7 @@ mod child_manifest;
 mod chooser;
 mod error;
 mod roll_forward;
+mod stateless;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -25,6 +26,7 @@ pub use child_manifest::publish_inherited_child_manifest;
 pub use chooser::{choose_split_key, validate_explicit_split_key};
 pub use error::SplitError;
 use roll_forward::roll_forward_split_with_hook;
+pub use stateless::execute_stateless_split;
 
 /// Inputs specifying a metadata-only partition split.
 #[derive(Clone, Debug, PartialEq, Eq)]

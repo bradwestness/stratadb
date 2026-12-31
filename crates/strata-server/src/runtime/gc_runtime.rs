@@ -98,8 +98,11 @@ pub(crate) async fn collect_local_pins(
         if part.partition_id == ctx.partition_id {
             continue;
         }
+        let Some((env, _, store_arc)) = part.as_full() else {
+            continue;
+        };
         let (part_gen, base_version) = {
-            let guard = part.store.lock().await;
+            let guard = store_arc.lock().await;
             (
                 guard.owner().head().generation,
                 guard.base_manifest_version(),
@@ -113,7 +116,7 @@ pub(crate) async fn collect_local_pins(
             generation,
             &part.partition_id,
             base_version,
-            part.env.log_device(),
+            env.log_device(),
         )?;
     }
     pins.manifests.extend(

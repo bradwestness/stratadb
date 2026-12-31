@@ -11,18 +11,15 @@
 //! from the committed `ProfileSeal` record (`R1`).
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 
 use strata_substrate::{Env, LogPosition, VersionToken};
 
 use crate::TierProfile;
 use crate::coord::{HeadCasOutcome, PartitionHead, cas_update_head, load_head};
-use crate::doc::{DocumentVersion, PartitionDocumentStore};
+use crate::doc::PartitionDocumentStore;
 use crate::oblog::OblogOwner;
 use crate::ops::{DiscoveredPeer, PlacementPolicy, plan_initial_placement};
 use crate::repl::{LogRecord, ReplicaState};
-use crate::sst::manifest::{ManifestScope, ManifestStore};
-use crate::sst::{SstBuilder, SstRecord, SstStore};
 
 use super::DrError;
 
@@ -141,6 +138,8 @@ pub fn plan_profile_switch(
             .iter()
             .filter(|p| p.node_id != decision.owner)
             .map(|p| p.node_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .take(2)
             .collect()
     } else {
@@ -158,10 +157,19 @@ pub fn plan_profile_switch(
     })
 }
 
-/// Scans `replica`'s committed log for the latest [`LogRecord::ProfileSeal`] entry.
+/// Scans `replica`'s committed log for the latest [`LogRecord::ProfileSeal`] entry, returning
+/// `(seal_epoch, position, from, to)`.
 pub async fn find_profile_seal(
     replica: &ReplicaState,
-) -> Result<Option<(LogPosition, TierProfile, TierProfile)>, DrError> {
+) -> Result<
+    Option<(
+        strata_substrate::Epoch,
+        LogPosition,
+        TierProfile,
+        TierProfile,
+    )>,
+    DrError,
+> {
     let commit = replica.commit_index().await;
     let mut pos = LogPosition(1);
     let mut found = None;
@@ -175,7 +183,7 @@ pub async fn find_profile_seal(
                 break;
             }
             if let LogRecord::ProfileSeal { from, to } = LogRecord::decode(&entry.payload)? {
-                found = Some((entry.position, from, to));
+                found = Some((entry.epoch, entry.position, from, to));
             }
             pos = LogPosition(entry.position.0.saturating_add(1));
         }
@@ -184,7 +192,8 @@ pub async fn find_profile_seal(
 }
 
 /// Executes an in-place profile migration on a live [`PartitionDocumentStore`]:
-/// commits `LogRecord::ProfileSeal`, folds state to SST manifest, and CAS-updates `PartitionHead`.
+/// commits `LogRecord::ProfileSeal`, folds state to SST manifest, steps down the owner before
+/// head CAS so no post-seal writes can commit on error, and CAS-updates `PartitionHead`.
 pub async fn execute_profile_switch<E: Env>(
     env: &E,
     store: &mut PartitionDocumentStore,
@@ -198,22 +207,29 @@ pub async fn execute_profile_switch<E: Env>(
         ));
     }
 
-    let folded_manifest_version = fold_if_dirty(env, store).await?;
+    let folded_manifest_version = match fold_if_dirty(env, store).await {
+        Ok(ver) => ver,
+        Err(err) => {
+            store.owner_mut().step_down();
+            return Err(err);
+        }
+    };
+    // Step down immediately after fold (and before head CAS / simulated crash) so no post-seal
+    // mutation can ever commit on the deposed owner even if head CAS fails or is indeterminate.
+    store.owner_mut().step_down();
     if crash_after == Some(ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas) {
         return Err(DrError::SimulatedCrash(
             ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas,
         ));
     }
 
-    let result =
-        publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await?;
-    store.owner_mut().step_down();
-    Ok(result)
+    publish_profile_head_cas(env, plan, seal_position, folded_manifest_version).await
 }
 
 /// Executes an in-place profile migration from a live stateless [`OblogOwner`]:
 /// commits `LogRecord::ProfileSeal`, folds committed documents into an SST manifest,
-/// CAS-updates `PartitionHead` to `plan.to` at `epoch + 1`, and fences the old owner (`R1`).
+/// fences the old owner before head CAS so no post-seal writes can commit on error,
+/// and CAS-updates `PartitionHead` to `plan.to` at `epoch + 1` (`R1`).
 pub async fn execute_stateless_profile_switch<E: Env>(
     env: &E,
     owner: &mut OblogOwner,
@@ -227,62 +243,30 @@ pub async fn execute_stateless_profile_switch<E: Env>(
         ));
     }
 
-    let folded_manifest_version = fold_stateless_owner_to_sst(env, owner).await?;
+    let folded_manifest_version = match fold_stateless_owner_to_sst(env, owner).await {
+        Ok(ver) => ver,
+        Err(err) => {
+            owner.mark_fenced();
+            return Err(err);
+        }
+    };
+    // Fence immediately after fold (and before head CAS / simulated crash) so no post-seal
+    // write can ever commit on the old stateless owner if head CAS is indeterminate or conflicts.
+    owner.mark_fenced();
     if crash_after == Some(ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas) {
         return Err(DrError::SimulatedCrash(
             ProfileSwitchCrashPoint::AfterFoldBeforeHeadCas,
         ));
     }
 
-    let result =
-        publish_profile_head_cas(env, plan, Some(seal_position), folded_manifest_version).await?;
-    owner.mark_fenced();
-    Ok(result)
+    publish_profile_head_cas(env, plan, Some(seal_position), folded_manifest_version).await
 }
 
 async fn fold_stateless_owner_to_sst<E: Env>(
     env: &E,
-    owner: &OblogOwner,
+    owner: &mut OblogOwner,
 ) -> Result<Option<u64>, DrError> {
-    if owner.documents().is_empty() {
-        return Ok(None);
-    }
-    let scope = ManifestScope::new(NonZeroU64::MIN, &owner.head().partition_id)?;
-    let manifest_store = ManifestStore::new(env, scope.clone())?;
-    let writer = manifest_store.fence(owner.head()).await?;
-    let reservation = writer.reserve().await?;
-    let sst_store = SstStore::new(env, scope);
-
-    let mut builder = SstBuilder::new();
-    let mut max_hlc_us = 0_u64;
-    for (key, doc) in owner.documents() {
-        let hlc = u64::try_from(doc.updated_at_micros).unwrap_or(0);
-        max_hlc_us = max_hlc_us.max(hlc);
-        builder
-            .add(&SstRecord {
-                key: key.clone(),
-                version: DocumentVersion {
-                    epoch: doc.epoch,
-                    position: doc.position,
-                },
-                updated_at_micros: doc.updated_at_micros,
-                value: Some(doc.json.clone()),
-                expiry: doc.expiry,
-            })
-            .map_err(crate::doc::FoldError::Encoding)?;
-    }
-    let table_bytes = builder.finish().map_err(crate::doc::FoldError::Encoding)?;
-    let prepared = sst_store
-        .prepare(table_bytes)
-        .map_err(crate::doc::FoldError::Objects)?;
-    let sst_ref = sst_store
-        .upload(&prepared)
-        .await
-        .map_err(crate::doc::FoldError::Objects)?;
-    let published = reservation
-        .publish(owner.commit_index(), max_hlc_us, vec![vec![sst_ref]])
-        .await?;
-    Ok(published.manifest.map(|m| m.manifest_version.get()))
+    Ok(owner.fold_to_sst(env).await?)
 }
 
 /// Idempotently completes a profile migration after a crash following `LogRecord::ProfileSeal` (`R1`).
@@ -324,7 +308,10 @@ async fn ensure_profile_seal_committed<E: Env>(
     if env.log_device().is_none() {
         return Ok(None);
     }
-    if let Some((pos, from, to)) = find_profile_seal(store.owner().local_replica()).await?
+    let owner_epoch = store.owner().head().epoch;
+    if let Some((seal_epoch, pos, from, to)) =
+        find_profile_seal(store.owner().local_replica()).await?
+        && seal_epoch == owner_epoch
         && from == plan.from
         && to == plan.to
     {

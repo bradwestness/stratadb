@@ -27,20 +27,31 @@ pub(super) async fn handle_follow(
     if *shutdown_rx.borrow() {
         return Err(Status::unavailable("server shutting down"));
     }
-    if req.partition_id != tracked.ctx.partition_id {
+    let owner_lock = if let Some(part) = tracked.ctx.partitions.find_by_id(&req.partition_id).await
+    {
+        part.as_stateless()
+            .map(|s| std::sync::Arc::clone(&s.owner))
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "partition {:?} is not an active stateless oblog owner",
+                    req.partition_id
+                ))
+            })?
+    } else if req.partition_id == tracked.ctx.partition_id {
+        tracked
+            .ctx
+            .stateless
+            .read()
+            .await
+            .as_ref()
+            .map(|s| std::sync::Arc::clone(&s.owner))
+            .ok_or_else(|| Status::failed_precondition("node is not an active oblog owner"))?
+    } else {
         return Err(Status::not_found(format!(
             "partition {:?} is not hosted on this node (hosted: {:?})",
             req.partition_id, tracked.ctx.partition_id
         )));
-    }
-    let owner_lock = tracked
-        .ctx
-        .stateless
-        .read()
-        .await
-        .as_ref()
-        .map(|s| std::sync::Arc::clone(&s.owner))
-        .ok_or_else(|| Status::failed_precondition("node is not an active oblog owner"))?;
+    };
 
     let (catchup, commit_index, live_rx) = {
         let owner = owner_lock.lock().await;

@@ -93,7 +93,7 @@ async fn reconcile_one_partition_split(
     };
     let seal_pos = match intent.sealed_position {
         Some(pos) => Some(pos),
-        None => probe_local_seal_position(ctx, &head.partition_id, is_primary).await?,
+        None => probe_local_seal_position(ctx, head, is_primary).await?,
     };
     let Some(seal_position) = seal_pos else {
         let _ = abort_unsealed_split(ctx.env.as_ref(), &head.partition_id)
@@ -123,9 +123,28 @@ async fn reconcile_one_partition_split(
 
 async fn probe_local_seal_position(
     ctx: &ServerContext,
-    partition_id: &str,
+    head: &PartitionHead,
     is_primary: bool,
 ) -> Result<Option<strata_substrate::LogPosition>> {
+    let partition_id = head.partition_id.as_str();
+    if matches!(
+        head.tier_profile,
+        strata_node::TierProfile::Object | strata_node::TierProfile::MemoryObject
+    ) {
+        if is_primary
+            && let Some(rt) = ctx.stateless.read().await.clone()
+            && let Some((pos, _)) = rt.owner.lock().await.find_split_seal()
+        {
+            return Ok(Some(pos));
+        }
+        if let Some(part) = ctx.partitions.find_by_id(partition_id).await
+            && let Some(rt) = part.as_stateless()
+            && let Some((pos, _)) = rt.owner.lock().await.find_split_seal()
+        {
+            return Ok(Some(pos));
+        }
+        return Ok(None);
+    }
     if is_primary {
         let Some(replica) = &ctx.replica else {
             return Ok(None);
@@ -150,13 +169,18 @@ async fn probe_local_seal_position(
 }
 
 async fn sync_primary_split_head(ctx: &ServerContext, is_primary: bool) {
-    if !is_primary || ctx.owner_store().await.is_none() {
+    if !is_primary {
         return;
     }
     if let Ok((fresh_head, _)) = load_head(ctx.env.primary_store(), &ctx.partition_id).await
         && fresh_head.state == PartitionState::Split
     {
-        ctx.clear_owner_store().await;
+        if ctx.owner_store().await.is_some() {
+            ctx.clear_owner_store().await;
+        }
+        if let Some(rt) = ctx.stateless.write().await.take() {
+            rt.owner.lock().await.mark_fenced();
+        }
     }
 }
 

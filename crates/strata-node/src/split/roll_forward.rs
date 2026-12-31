@@ -63,13 +63,20 @@ pub(super) async fn roll_forward_split_with_hook<E: Env>(
         parent_seal_position: plan.seal_position,
         split_key_hex: split_key_hex.clone(),
     };
+    let left_replicas =
+        child_replicas_for_profile(plan.tier_profile, &plan.parent_owner, &plan.parent_replicas);
+    let right_replicas = child_replicas_for_profile(
+        plan.tier_profile,
+        &plan.right_child_owner,
+        &plan.parent_replicas,
+    );
     let left_head = ensure_child_head(
         store,
         &plan.left_child_id,
         plan.generation.get(),
         child_epoch,
         &plan.parent_owner,
-        &plan.parent_replicas,
+        &left_replicas,
         plan.tier_profile,
         left_range.clone(),
         lineage.clone(),
@@ -82,7 +89,7 @@ pub(super) async fn roll_forward_split_with_hook<E: Env>(
         plan.generation.get(),
         child_epoch,
         &plan.right_child_owner,
-        &plan.parent_replicas,
+        &right_replicas,
         plan.tier_profile,
         right_range.clone(),
         lineage,
@@ -260,7 +267,17 @@ async fn publish_split_routing<S: ObjectStore>(
     {
         return Ok(current.version);
     }
-    let replicas_vec: Vec<String> = plan.parent_replicas.iter().cloned().collect();
+    let left_replicas: Vec<String> =
+        child_replicas_for_profile(plan.tier_profile, &plan.parent_owner, &plan.parent_replicas)
+            .into_iter()
+            .collect();
+    let right_replicas: Vec<String> = child_replicas_for_profile(
+        plan.tier_profile,
+        &plan.right_child_owner,
+        &plan.parent_replicas,
+    )
+    .into_iter()
+    .collect();
     let mut next_partitions = Vec::with_capacity(current.partitions.len() + 2);
     let mut replaced = false;
     for entry in &current.partitions {
@@ -275,14 +292,14 @@ async fn publish_split_routing<S: ObjectStore>(
                 left_range,
                 child_epoch,
                 &plan.parent_owner,
-                &replicas_vec,
+                &left_replicas,
             ));
             next_partitions.push(child_route(
                 &plan.right_child_id,
                 right_range,
                 child_epoch,
                 &plan.right_child_owner,
-                &replicas_vec,
+                &right_replicas,
             ));
             replaced = true;
         } else {
@@ -304,6 +321,21 @@ async fn publish_split_routing<S: ObjectStore>(
     };
     let _ = publish_routing_version(store, &next_table, ptr_tok.as_ref()).await?;
     Ok(next_table.version)
+}
+
+fn child_replicas_for_profile(
+    profile: crate::TierProfile,
+    child_owner: &str,
+    parent_replicas: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if matches!(
+        profile,
+        crate::TierProfile::Object | crate::TierProfile::MemoryObject
+    ) {
+        BTreeSet::from([child_owner.to_owned()])
+    } else {
+        parent_replicas.clone()
+    }
 }
 
 fn child_route(

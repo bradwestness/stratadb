@@ -14,8 +14,10 @@ use crate::grpc::ServerContext;
 use super::catalog_runtime::{spawn_consumer_cleanup_task, spawn_keyspace_purger_task};
 use super::discovery_runtime::spawn_discovery_task;
 use super::dr_runtime::spawn_dr_mirror_task;
+use super::expiry_runtime::spawn_stateless_expiry_task;
 use super::index_runtime::spawn_index_and_advice_task;
 use super::liveness_runtime::spawn_liveness_task;
+use super::oblog_runtime::spawn_oblog_fold_task;
 use super::repl_runtime::spawn_repl_membership_task;
 
 pub(super) fn spawn_background_tasks(
@@ -35,7 +37,14 @@ pub(super) fn spawn_background_tasks(
         spawn_consumer_cleanup_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_index_and_advice_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_discovery_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+        spawn_oblog_fold_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
     ];
+    if ctx.replica.is_none() {
+        bg_tasks.push(spawn_stateless_expiry_task(
+            Arc::clone(ctx),
+            ctx.subscribe_shutdown(),
+        ));
+    }
     if let Some(jwks) = jwks_task {
         bg_tasks.push(jwks);
     }

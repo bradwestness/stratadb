@@ -8,11 +8,15 @@ use strata_substrate::{Clock, Env, LogPosition};
 
 use crate::catalog::FeedImagePolicy;
 use crate::coord::PartitionHead;
-use crate::doc::{DocumentExpiry, PartitionDocumentStore, PutRequest, ScanRequest};
+use crate::doc::{
+    CommittedMutation, DocLogRecord, DocRecordKind, DocumentExpiry, PartitionDocumentStore,
+    PutRequest, ScanRequest,
+};
 use crate::feed::{
     FeedChange, FeedChangeKind, FeedError, FeedItem, FeedReadRequest, read_feed_batch,
 };
 use crate::index::is_local_index_key;
+use crate::oblog::OblogOwner;
 use crate::repl::ReplicaState;
 
 use super::OpsError;
@@ -105,6 +109,71 @@ pub async fn restore_changes_to_point<ES: Env, ET: Env>(
         target_store,
         target_timestamp_us,
         reconstructed,
+        skipped_after_target,
+        actor,
+        reason,
+    )
+    .await
+}
+
+/// Point-in-time restore from an ordered sequence of decoded [`FeedChange`] events into a
+/// stateless [`OblogOwner`] target partition, recording an [`AuditRecord`].
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_changes_to_oblog_point<ES: Env, ET: Env>(
+    source_env: &ES,
+    target_env: &ET,
+    generation: u64,
+    source_pid: &str,
+    target_owner: &mut OblogOwner,
+    changes: Vec<FeedChange>,
+    target_timestamp_us: u64,
+    actor: AuditActor,
+    reason: &str,
+) -> Result<RestorePointReport, OpsError> {
+    if reason.trim().is_empty() {
+        return Err(OpsError::InvalidArgument(
+            "restore_to_point requires a non-empty reason".to_owned(),
+        ));
+    }
+    let target_pid = target_owner.head().partition_id.clone();
+    let mut state = PitrReplayState::default();
+    for ch in changes {
+        state.apply_change(ch, target_timestamp_us);
+    }
+    let (reconstructed, skipped_after_target) = state.finalize();
+    let now_us = target_env.clock().wall().0;
+    let now_i64 = i64::try_from(now_us).unwrap_or(i64::MAX);
+    let mut restored_documents = 0_u64;
+    let mut payloads = Vec::new();
+    for (key, json) in reconstructed {
+        let rec = DocLogRecord {
+            kind: DocRecordKind::Put,
+            idempotency_key: None,
+            request_fingerprint: 0,
+            updated_at_micros: now_i64,
+            mutations: vec![CommittedMutation::Put {
+                key,
+                new_json: json,
+                previous: None,
+                expiry: DocumentExpiry::default(),
+            }],
+        };
+        payloads.push(rec.encode()?);
+        restored_documents = restored_documents.saturating_add(1);
+    }
+    if !payloads.is_empty() {
+        target_owner
+            .commit_batch(target_env, payloads)
+            .await
+            .map_err(|e| OpsError::InvalidArgument(format!("stateless restore commit: {e}")))?;
+    }
+    write_restore_audit(
+        source_env,
+        generation,
+        source_pid,
+        &target_pid,
+        target_timestamp_us,
+        restored_documents,
         skipped_after_target,
         actor,
         reason,
@@ -324,6 +393,32 @@ async fn write_restored_documents_and_audit<ES: Env, ET: Env>(
         restored_documents = restored_documents.saturating_add(1);
     }
 
+    write_restore_audit(
+        source_env,
+        generation,
+        source_pid,
+        target_pid,
+        target_timestamp_us,
+        restored_documents,
+        skipped_after_target,
+        actor,
+        reason,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_restore_audit<ES: Env>(
+    source_env: &ES,
+    generation: u64,
+    source_pid: &str,
+    target_pid: &str,
+    target_timestamp_us: u64,
+    restored_documents: u64,
+    skipped_after_target: u64,
+    actor: AuditActor,
+    reason: &str,
+) -> Result<RestorePointReport, OpsError> {
     let now_us = source_env.clock().wall().0;
     let mut details = BTreeMap::new();
     details.insert("target_partition".to_owned(), target_pid.to_owned());

@@ -100,6 +100,7 @@ pub fn map_split_error(err: &SplitError) -> Status {
         SplitError::Doc(e) => map_doc_error(e),
         SplitError::Catalog(e) => map_catalog_error(e),
         SplitError::Store(e) => map_store_error(e),
+        SplitError::Oblog(e) => crate::grpc::data_service::oblog::map_oblog_error(e),
         SplitError::Fold(_) | SplitError::Manifest(_) | SplitError::Sst(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }

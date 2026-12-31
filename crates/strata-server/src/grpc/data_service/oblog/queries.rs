@@ -1,16 +1,14 @@
-//! Stateless `object` and `memory-object` query handlers (`Scan`, `GetMany`, `Snapshot`).
-
-use std::collections::BTreeMap;
-use std::ops::Bound;
+//! Stateless `object` and `memory-object` query handlers (`Scan`, `GetMany`, `Snapshot`)
+//! reading transparently across both folded SST bases and active in-memory overlays.
 
 use bytes::Bytes;
 use strata_keys::decode_tuple;
 use strata_node::cel::{CelMatch, CelProgram};
 use strata_node::doc::{
-    DocumentVersion, GetManyEntry, GetManyRequest, GetManyResult, MAX_GET_MANY_KEYS,
-    MAX_SCAN_LIMIT, ScanMetrics, ScanPage, ScanRequest, StoredDocument,
+    DocumentVersion, GetManyEntry, GetManyRequest, GetManyResult, MAX_GET_MANY_KEYS, ScanPage,
+    ScanRequest, StoredDocument,
 };
-use strata_node::oblog::WarmDocument;
+use strata_node::index::is_local_index_key;
 use strata_proto::v1;
 use strata_substrate::{Clock, Env, Epoch};
 use tokio::sync::{mpsc, watch};
@@ -22,7 +20,7 @@ use crate::grpc::{
     ServerContext, StatelessRuntime, TrackedRpcContext, unauthenticated_status, wait_for_shutdown,
 };
 
-use super::helpers::{map_oblog_error, warm_to_stored};
+use super::helpers::{lock_oblog_owner_or_cancel, map_oblog_error, warm_to_stored};
 
 async fn confirm_read_consistency(
     ctx: &ServerContext,
@@ -30,11 +28,13 @@ async fn confirm_read_consistency(
     consistency: i32,
 ) -> Result<(), Status> {
     if consistency != v1::ReadConsistency::Eventual as i32 {
-        stateless
-            .epoch_checker
-            .confirm(ctx.env.as_ref())
-            .await
-            .map_err(|e| map_oblog_error(&e))?;
+        let mut force_cancel = ctx.subscribe_force_cancel();
+        super::super::run_store_op_or_cancel(
+            &mut force_cancel,
+            stateless.epoch_checker.confirm(ctx.env.as_ref()),
+        )
+        .await?
+        .map_err(|e| map_oblog_error(&e))?;
     }
     Ok(())
 }
@@ -45,117 +45,19 @@ pub(in crate::grpc::data_service) async fn oblog_scan(
     req: &ScanRequest,
     consistency: i32,
 ) -> Result<ScanPage, Status> {
-    let started_ns = ctx.env.clock().now().0;
-    let limit = if req.limit == 0 {
-        100
-    } else if req.limit > MAX_SCAN_LIMIT {
-        return Err(Status::invalid_argument(format!(
-            "scan limit {} exceeds maximum {MAX_SCAN_LIMIT}",
-            req.limit
-        )));
-    } else {
-        req.limit
-    };
-    let cel = req
-        .filter_cel
-        .as_deref()
-        .map(CelProgram::compile)
-        .transpose()
-        .map_err(|e| Status::invalid_argument(format!("invalid filter_cel: {e}")))?;
+    confirm_read_consistency(ctx, stateless, consistency).await?;
     let now_us = ctx.env.clock().wall().0;
-
-    let (matched, has_more, mut metrics, read_position) = if consistency
-        == v1::ReadConsistency::Eventual as i32
-        && let Some(follower_arc) = &stateless.follower
-    {
-        let f = follower_arc.lock().await;
-        let (m, more, metrics) = scan_docs_map(f.documents(), req, cel.as_ref(), now_us, limit);
-        (m, more, metrics, f.applied_position())
-    } else {
-        confirm_read_consistency(ctx, stateless, consistency).await?;
-        let guard = stateless.owner.lock().await;
-        if guard.is_stepped_down() {
-            return Err(Status::unavailable("oblog owner stepped down"));
-        }
-        let (m, more, metrics) = scan_docs_map(guard.documents(), req, cel.as_ref(), now_us, limit);
-        (m, more, metrics, guard.commit_index())
-    };
-
-    let next_page_token = has_more
-        .then(|| matched.last().map(|d| d.key.clone()))
-        .flatten();
-    metrics.docs_returned = matched.len() as u64;
-    metrics.execution_micros = ctx.env.clock().now().0.saturating_sub(started_ns) / 1_000;
-    Ok(ScanPage {
-        documents: matched,
-        next_page_token,
-        metrics,
-        read_position,
-    })
-}
-
-fn scan_docs_map(
-    docs_map: &BTreeMap<Bytes, WarmDocument>,
-    req: &ScanRequest,
-    cel: Option<&CelProgram>,
-    now_us: u64,
-    limit: usize,
-) -> (Vec<StoredDocument>, bool, ScanMetrics) {
-    let mut metrics = ScanMetrics::default();
-    let mut matched = Vec::with_capacity(limit.min(256));
-    let mut has_more = false;
-    let range_bounds = match (&req.page_token, req.reverse) {
-        (Some(tok), false) => (Bound::Excluded(tok.clone()), Bound::Unbounded),
-        (Some(tok), true) => (Bound::Unbounded, Bound::Excluded(tok.clone())),
-        (None, _) => (Bound::Unbounded, Bound::Unbounded),
-    };
-    let iter: Box<dyn Iterator<Item = (&Bytes, &WarmDocument)> + '_> = if req.reverse {
-        Box::new(docs_map.range(range_bounds).rev())
-    } else {
-        Box::new(docs_map.range(range_bounds))
-    };
-    for (k, warm) in iter {
-        if !matches_scan_entry(k, warm, req, cel, now_us, &mut metrics) {
-            continue;
-        }
-        if matched.len() == limit {
-            has_more = true;
-            break;
-        }
-        matched.push(warm_to_stored(k.clone(), warm));
+    let guard = lock_oblog_owner_or_cancel(ctx, stateless).await?;
+    if guard.is_stepped_down() {
+        return Err(Status::unavailable("oblog owner stepped down"));
     }
-    (matched, has_more, metrics)
-}
-
-fn matches_scan_entry(
-    k: &Bytes,
-    warm: &WarmDocument,
-    req: &ScanRequest,
-    cel: Option<&CelProgram>,
-    now_us: u64,
-    metrics: &mut ScanMetrics,
-) -> bool {
-    if warm.expiry.is_expired(now_us) {
-        return false;
-    }
-    metrics.keys_examined += 1;
-    let Ok(tuple) = decode_tuple(k) else {
-        return false;
-    };
-    if !req.pattern.matches_tuple(&tuple) {
-        return false;
-    }
-    let Some(prog) = cel else {
-        return true;
-    };
-    match prog.eval_bool(&warm.json, &tuple) {
-        CelMatch::Matched => true,
-        CelMatch::NotMatched => false,
-        CelMatch::RuntimeError => {
-            metrics.filter_errors += 1;
-            false
-        }
-    }
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    super::super::run_store_op_or_cancel(
+        &mut force_cancel,
+        guard.scan_merged(ctx.env.as_ref(), req, now_us),
+    )
+    .await?
+    .map_err(|e| map_oblog_error(&e))
 }
 
 pub(in crate::grpc::data_service) async fn oblog_get_many(
@@ -181,16 +83,34 @@ pub(in crate::grpc::data_service) async fn oblog_get_many(
     let (found_docs, epoch, read_position) = if consistency == v1::ReadConsistency::Eventual as i32
         && let Some(follower_arc) = &stateless.follower
     {
-        let f = follower_arc.lock().await;
-        let docs = collect_requested_keys(f.documents(), &req.keys, now_us);
+        let mut f = follower_arc.lock().await;
+        let mut docs = Vec::with_capacity(req.keys.len());
+        for key in &req.keys {
+            let found = f
+                .get_eventual_merged(ctx.env.as_ref(), ctx.generation(), key)
+                .await
+                .map_err(|e| map_oblog_error(&e))?
+                .filter(|w| !w.expiry.is_expired(now_us))
+                .map(|w| warm_to_stored(key.clone(), &w));
+            docs.push(found);
+        }
         (docs, f.applied_epoch(), f.applied_position())
     } else {
         confirm_read_consistency(ctx, stateless, consistency).await?;
-        let guard = stateless.owner.lock().await;
+        let mut guard = lock_oblog_owner_or_cancel(ctx, stateless).await?;
         if guard.is_stepped_down() {
             return Err(Status::unavailable("oblog owner stepped down"));
         }
-        let docs = collect_requested_keys(guard.documents(), &req.keys, now_us);
+        let mut docs = Vec::with_capacity(req.keys.len());
+        for key in &req.keys {
+            let found = guard
+                .get_document_merged(ctx.env.as_ref(), key)
+                .await
+                .map_err(|e| map_oblog_error(&e))?
+                .filter(|w| !w.expiry.is_expired(now_us))
+                .map(|w| warm_to_stored(key.clone(), &w));
+            docs.push(found);
+        }
         (docs, guard.head().epoch, guard.commit_index())
     };
 
@@ -215,21 +135,6 @@ pub(in crate::grpc::data_service) async fn oblog_get_many(
         },
         epoch,
     ))
-}
-
-fn collect_requested_keys(
-    docs_map: &BTreeMap<Bytes, WarmDocument>,
-    keys: &[Bytes],
-    now_us: u64,
-) -> Vec<Option<StoredDocument>> {
-    keys.iter()
-        .map(|key| {
-            docs_map
-                .get(key)
-                .filter(|w| !w.expiry.is_expired(now_us))
-                .map(|w| warm_to_stored(key.clone(), w))
-        })
-        .collect()
 }
 
 fn eval_get_many_cel(
@@ -269,39 +174,30 @@ pub(in crate::grpc::data_service) async fn oblog_snapshot(
     )
     .await?;
     let now_us = tracked.ctx.env.clock().wall().0;
-    let (live, epoch, commit_pos) = {
-        let guard = stateless.owner.lock().await;
+    let snap_ver = {
+        let guard = super::helpers::lock_oblog_owner_or_cancel(&tracked.ctx, &stateless).await?;
         if guard.is_stepped_down() {
             return Err(Status::unavailable("oblog owner stepped down"));
         }
-        let range = match &resume_after {
-            Some(cur) => (Bound::Excluded(cur.clone()), Bound::Unbounded),
-            None => (Bound::Unbounded, Bound::Unbounded),
-        };
-        let docs: Vec<StoredDocument> = guard
-            .documents()
-            .range(range)
-            .filter(|(_, w)| !w.expiry.is_expired(now_us))
-            .map(|(k, w)| warm_to_stored(k.clone(), w))
-            .collect();
-        (docs, guard.head().epoch, guard.commit_index())
+        DocumentVersion {
+            epoch: guard.head().epoch,
+            position: guard.commit_index(),
+        }
     };
     let chunk_size = if batch_size == 0 {
         256
     } else {
         batch_size.min(1_000)
     };
-    let snap_ver = DocumentVersion {
-        epoch,
-        position: commit_pos,
-    };
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         stream_oblog_snapshot_chunks(
             tracked,
+            stateless,
             ns,
             ks,
-            live,
+            resume_after,
+            now_us,
             chunk_size,
             snap_ver,
             token_expires_at_s,
@@ -317,56 +213,107 @@ pub(in crate::grpc::data_service) async fn oblog_snapshot(
 #[allow(clippy::too_many_arguments)]
 async fn stream_oblog_snapshot_chunks(
     tracked: TrackedRpcContext,
+    stateless: StatelessRuntime,
     ns: String,
     ks: String,
-    live: Vec<StoredDocument>,
+    mut cursor: Option<Bytes>,
+    now_us: u64,
     chunk_size: usize,
     snap_ver: DocumentVersion,
     token_expires_at_s: Option<u64>,
     tx: mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-    if !check_oblog_snapshot_active(&tracked, &ns, &ks, token_expires_at_s, &tx).await {
-        return;
-    }
-    if live.is_empty() {
-        let batch = v1::SnapshotBatch {
-            documents: Vec::new(),
-            snapshot_position: Some(version_to_proto(snap_ver)),
-            resume_after: Bytes::new(),
-            done: true,
-        };
-        let _ = send_batch_or_shutdown(&tx, batch, &mut shutdown_rx).await;
-        return;
-    }
-    let total_chunks = live.len().div_ceil(chunk_size);
-    for (idx, chunk) in live.chunks(chunk_size).enumerate() {
+    loop {
         if *shutdown_rx.borrow() || tx.is_closed() {
             return;
         }
-        if !check_oblog_snapshot_active(&tracked, &ns, &ks, token_expires_at_s, &tx).await {
+        if !check_oblog_snapshot_active(
+            &tracked,
+            &ns,
+            &ks,
+            token_expires_at_s,
+            &tx,
+            &mut shutdown_rx,
+        )
+        .await
+        {
             return;
         }
-        let mut proto_docs = Vec::with_capacity(chunk.len());
-        for doc in chunk {
-            match stored_doc_to_proto(doc.clone()) {
+        let page = match load_oblog_snapshot_page(
+            &tracked.ctx,
+            &stateless,
+            cursor.clone(),
+            chunk_size,
+            now_us,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(status) => {
+                let _ = send_snapshot_item_or_shutdown(&tx, Err(status), &mut shutdown_rx).await;
+                return;
+            }
+        };
+        let done = page.next_page_token.is_none();
+        cursor = page.next_page_token;
+        let mut proto_docs = Vec::with_capacity(page.documents.len());
+        for doc in page.documents {
+            if is_local_index_key(&doc.key) {
+                continue;
+            }
+            match stored_doc_to_proto(doc) {
                 Ok(d) => proto_docs.push(d),
                 Err(status) => {
-                    let _ = tx.try_send(Err(status));
+                    let _ =
+                        send_snapshot_item_or_shutdown(&tx, Err(status), &mut shutdown_rx).await;
                     return;
                 }
             }
         }
+        let resume_after = cursor
+            .clone()
+            .or_else(|| proto_docs.last().map(|_| Bytes::new()))
+            .unwrap_or_default();
         let batch = v1::SnapshotBatch {
             documents: proto_docs,
             snapshot_position: Some(version_to_proto(snap_ver)),
-            resume_after: chunk.last().map_or_default(|d| d.key.clone()),
-            done: idx + 1 == total_chunks,
+            resume_after,
+            done,
         };
-        if !send_batch_or_shutdown(&tx, batch, &mut shutdown_rx).await {
+        if !send_snapshot_item_or_shutdown(&tx, Ok(batch), &mut shutdown_rx).await || done {
             return;
         }
     }
+}
+
+async fn load_oblog_snapshot_page(
+    ctx: &ServerContext,
+    stateless: &StatelessRuntime,
+    page_token: Option<Bytes>,
+    limit: usize,
+    now_us: u64,
+) -> Result<strata_node::doc::ScanPage, Status> {
+    let guard = super::helpers::lock_oblog_owner_or_cancel(ctx, stateless).await?;
+    if guard.is_stepped_down() {
+        return Err(Status::unavailable("oblog owner stepped down"));
+    }
+    let mut force_cancel = ctx.subscribe_force_cancel();
+    super::super::run_store_op_or_cancel(
+        &mut force_cancel,
+        guard.scan_merged(
+            ctx.env.as_ref(),
+            &strata_node::doc::ScanRequest {
+                pattern: strata_node::doc::ScanPattern::new(),
+                limit,
+                page_token,
+                ..strata_node::doc::ScanRequest::default()
+            },
+            now_us,
+        ),
+    )
+    .await?
+    .map_err(|e| map_oblog_error(&e))
 }
 
 async fn check_oblog_snapshot_active(
@@ -375,21 +322,27 @@ async fn check_oblog_snapshot_active(
     ks: &str,
     token_expires_at_s: Option<u64>,
     tx: &mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     if token_expires_at_s.is_some_and(|exp| tracked.ctx.now_unix_secs() > exp) {
-        let _ = tx.try_send(Err(unauthenticated_status("bearer token expired")));
+        let _ = send_snapshot_item_or_shutdown(
+            tx,
+            Err(unauthenticated_status("bearer token expired")),
+            shutdown_rx,
+        )
+        .await;
         return false;
     }
     if let Err(status) = ensure_active_keyspace_for(&tracked.ctx, ns, ks).await {
-        let _ = tx.try_send(Err(status));
+        let _ = send_snapshot_item_or_shutdown(tx, Err(status), shutdown_rx).await;
         return false;
     }
     true
 }
 
-async fn send_batch_or_shutdown(
+async fn send_snapshot_item_or_shutdown(
     tx: &mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
-    batch: v1::SnapshotBatch,
+    item: Result<v1::SnapshotBatch, Status>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     tokio::select! {
@@ -398,6 +351,6 @@ async fn send_batch_or_shutdown(
             let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
             false
         }
-        res = tx.send(Ok(batch)) => res.is_ok(),
+        res = tx.send(item) => res.is_ok(),
     }
 }

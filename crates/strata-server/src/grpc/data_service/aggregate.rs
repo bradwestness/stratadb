@@ -288,22 +288,28 @@ async fn accumulate_dynamic_partition(
             include_metrics: true,
             filter_cel: exec.filter_cel.map(str::to_owned),
         };
-        let mut store = lock_dynamic_store_or_shutdown(exec.ctx, part, shutdown_rx).await?;
-        let page = if eventual {
-            run_store_op_or_cancel(
-                shutdown_rx,
-                store.scan_eventual(part.env.as_ref(), &domain_req),
-            )
-            .await?
+        let page = if let Some(stateless) = part.as_stateless() {
+            super::oblog::queries::oblog_scan(exec.ctx, stateless, &domain_req, exec.consistency)
+                .await?
         } else {
-            run_store_op_or_cancel(
-                shutdown_rx,
-                store.scan_linearizable(part.env.as_ref(), &domain_req),
-            )
-            .await?
-        }
-        .map_err(|e| map_doc_error(&e))?;
-        drop(store);
+            let Some((env, _, _)) = part.as_full() else {
+                return Err(Status::internal("unexpected dynamic partition backend"));
+            };
+            let mut store = lock_dynamic_store_or_shutdown(exec.ctx, part, shutdown_rx).await?;
+            let p = if eventual {
+                run_store_op_or_cancel(shutdown_rx, store.scan_eventual(env.as_ref(), &domain_req))
+                    .await?
+            } else {
+                run_store_op_or_cancel(
+                    shutdown_rx,
+                    store.scan_linearizable(env.as_ref(), &domain_req),
+                )
+                .await?
+            }
+            .map_err(|e| map_doc_error(&e))?;
+            drop(store);
+            p
+        };
         page_token = ingest_scan_page(page, acc, metrics, scanned)?;
         if page_token.is_none() {
             break;
