@@ -413,6 +413,21 @@ const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
 
     <div class="card">
       <div class="card-head">
+        <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>Disaster Recovery &amp; Cross-Region Replication</h2>
+        <span id="drSummary" class="card-meta">active</span>
+      </div>
+      <div class="signal-grid">
+        <div class="signal-box"><div class="signal-lbl">DR Role</div><div id="drRoleVal" class="signal-val">Active</div></div>
+        <div class="signal-box"><div class="signal-lbl">Write Gate</div><div id="drGateVal" class="signal-val">Open</div></div>
+        <div class="signal-box"><div class="signal-lbl">Mirror Queue / Flushes</div><div id="drMirrorVal" class="signal-val">0 pending</div></div>
+        <div class="signal-box"><div class="signal-lbl">Replica Lag</div><div id="drLagVal" class="signal-val">n/a</div></div>
+        <div class="signal-box"><div class="signal-lbl">Witness Lease</div><div id="drWitnessVal" class="signal-val">Not configured</div></div>
+        <div class="signal-box"><div class="signal-lbl">Auto-Promotions</div><div id="drPromoVal" class="signal-val">0</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
         <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>Cluster Nodes</h2>
         <span id="clusterSummary" class="card-meta">discovering...</span>
       </div>

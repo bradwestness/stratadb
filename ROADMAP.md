@@ -5,7 +5,6 @@ Strictly forward-looking plan organized in **Now / Next / Later** order for an i
 ## Now - Ecosystem & Multi-Region Extensions
 
 - Cloud KMS provider adapter crates (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault) implementing `strata_node::security::KeyManagementService`.
-- Active-passive automated DR failover orchestration and cross-region read replicas.
 
 ## Next - Connectors & Zero-Egress Lakehouse Export
 

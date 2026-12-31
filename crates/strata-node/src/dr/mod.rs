@@ -17,6 +17,9 @@ mod replica_tests;
 pub mod state;
 #[cfg(test)]
 mod tests;
+pub mod witness;
+#[cfg(test)]
+mod witness_tests;
 
 use strata_substrate::StoreError;
 use thiserror::Error;
@@ -50,6 +53,11 @@ pub use state::{
     CLUSTER_GENERATION_PATH, ClusterGenerationMarker, DR_STATE_PATH, RegionDrState, RegionState,
     advance_cluster_generation, load_cluster_generation, load_region_dr_state,
     save_region_dr_state_cas,
+};
+pub use witness::{
+    DR_WITNESS_LEASE_PATH, WitnessLease, WitnessLeaseConfig, WitnessLeaseGuard,
+    WitnessRenewOutcome, WitnessTakeoverOutcome, WitnessTakeoverRequest, load_witness_lease,
+    try_takeover_expired_witness_lease,
 };
 
 /// Errors raised by DR mirroring and live tier-profile migrations.

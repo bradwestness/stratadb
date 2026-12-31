@@ -84,6 +84,13 @@ pub(super) async fn start_read_replica(
         Arc::clone(&ctx),
         ctx.subscribe_shutdown(),
     ));
+    if let Some(witness_task) = super::witness_runtime::start_replica_witness_task(
+        &ctx,
+        cfg.network.security.as_deref(),
+        ctx.subscribe_shutdown(),
+    )? {
+        bg_tasks.push(witness_task);
+    }
     ctx.set_ready(true);
 
     Ok(RunningNode {

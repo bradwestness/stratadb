@@ -261,6 +261,7 @@
     document.getElementById('kpiMemSub').textContent = `journal ${fmtBytes(journalBytes)}`;
 
     renderHostResources(parsed);
+    renderDrStatus(parsed, drPending);
 
     renderHistogram('writeHist', 'writeHistStats', wHist, 'write');
     renderHistogram('readHist', 'readHistStats', rHist, 'read');
@@ -301,6 +302,29 @@
         return `<tr><td class="mono">${esc(p.pid)}</td><td>${badge}</td><td class="num">${p.epoch}</td><td class="num">RF ${p.replicas || 1}</td><td class="num">${fmtBytes(p.memtable)}</td><td class="num">${p.foldLag}</td></tr>`;
       })
       .join('');
+  }
+
+  function renderDrStatus(parsed, drPending) {
+    const roleVal = sumMetric(parsed, 'strata_dr_role');
+    const isReplica = roleVal >= 1;
+    const isFrozen = sumMetric(parsed, 'strata_dr_frozen') >= 1;
+    const evFlush = sumMetric(parsed, 'strata_dr_mirror_flushes_total', { trigger: 'event' });
+    const recFlush = sumMetric(parsed, 'strata_dr_mirror_flushes_total', { trigger: 'reconcile' });
+    const repLag = sumMetric(parsed, 'strata_replica_lag_seconds');
+    const repPos = sumMetric(parsed, 'strata_replica_applied_position');
+    const wCfg = sumMetric(parsed, 'strata_dr_witness_configured') >= 1;
+    const wHeld = sumMetric(parsed, 'strata_dr_witness_lease_held') >= 1;
+    const wRem = sumMetric(parsed, 'strata_dr_witness_lease_remaining_seconds');
+    const autoPromos = sumMetric(parsed, 'strata_dr_witness_auto_promotions_total');
+    const el = (id) => document.getElementById(id);
+    if (!el('drRoleVal')) return;
+    el('drRoleVal').textContent = isReplica ? 'Read Replica' : 'Active';
+    el('drGateVal').textContent = isReplica ? 'Read-Only' : isFrozen ? 'FROZEN' : 'Open';
+    el('drMirrorVal').textContent = `${drPending} pending · ${evFlush}/${recFlush} flushes`;
+    el('drLagVal').textContent = isReplica ? `${fmtMs(repLag)} (pos ${repPos})` : 'n/a';
+    el('drWitnessVal').textContent = !wCfg ? 'Not configured' : wHeld ? `Held (${wRem.toFixed(1)}s)` : 'Fenced / Standby';
+    el('drPromoVal').textContent = String(autoPromos);
+    el('drSummary').textContent = isReplica ? 'standby replica' : isFrozen ? 'region frozen' : wCfg ? 'witness active' : 'active';
   }
 
   async function refreshCatalogAndAdvice() {
