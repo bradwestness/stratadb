@@ -135,6 +135,7 @@
       (let anc (call sb::str_buf_new 2048))
       (do (call append_html_ids anc "Home" index_html))
       (do (call append_html_ids anc "index" index_html))
+      (do (call append_html_ids anc ".." index_html))
       (do (call append_html_ids anc "videos" videos_html))
       (do (call append_html_ids anc "api" api_html))
       (let anchors_tsv (call sb::str_buf_finish anc))
