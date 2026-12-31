@@ -11,6 +11,7 @@ use strata_node::doc::{
     PutRequest, StoredDocument,
 };
 use strata_node::oblog::{OblogError, OblogOwner, WarmDocument};
+use strata_substrate::{Clock, Env};
 use tonic::Status;
 
 use crate::grpc::{OblogIdemRecord, ServerContext, StatelessRuntime, map_doc_error};
@@ -180,6 +181,11 @@ pub(super) async fn commit_and_record_oblog_record(
         epoch: guard.head().epoch,
         position,
     };
+    let write_ops = u64::try_from(record.mutations.len().max(1)).unwrap_or(1);
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    ctx.metrics
+        .partition_writes
+        .record_write(&guard.head().partition_id, write_ops, mono_ms);
     sync_warm_follower(stateless, guard).await;
     if record.idempotency_key.is_some() {
         let mut cache = stateless.idempotency.lock().await;

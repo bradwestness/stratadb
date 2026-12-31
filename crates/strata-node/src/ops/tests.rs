@@ -185,7 +185,7 @@ fn rebalancer_evacuates_draining_owner_first_and_smooths_load_imbalance() {
         replicas: BTreeSet::from(["n1".into(), "n2".into()]),
         live_bytes: 1024,
         sst_count: 1,
-        last_split_at_ms: 0,
+        ..PartitionLoad::default()
     }];
     let evac = plan_rebalance(&peers, &parts, 2).expect("evacuate draining");
     assert_eq!(evac.reason, RebalanceReason::DrainingOwner);
@@ -203,7 +203,7 @@ fn rebalancer_evacuates_draining_owner_first_and_smooths_load_imbalance() {
             replicas: BTreeSet::from(["n2".into()]),
             live_bytes: 100,
             sst_count: 1,
-            last_split_at_ms: 0,
+            ..PartitionLoad::default()
         },
         PartitionLoad {
             partition_id: "p1".into(),
@@ -211,7 +211,7 @@ fn rebalancer_evacuates_draining_owner_first_and_smooths_load_imbalance() {
             replicas: BTreeSet::from(["n2".into(), "n3".into()]),
             live_bytes: 100,
             sst_count: 1,
-            last_split_at_ms: 0,
+            ..PartitionLoad::default()
         },
         PartitionLoad {
             partition_id: "p2".into(),
@@ -219,7 +219,7 @@ fn rebalancer_evacuates_draining_owner_first_and_smooths_load_imbalance() {
             replicas: BTreeSet::from(["n2".into()]),
             live_bytes: 100,
             sst_count: 1,
-            last_split_at_ms: 0,
+            ..PartitionLoad::default()
         },
     ];
     let bal = plan_rebalance(&healthy, &imbalanced, 2).expect("rebalance");
@@ -229,10 +229,12 @@ fn rebalancer_evacuates_draining_owner_first_and_smooths_load_imbalance() {
 }
 
 #[test]
-fn auto_split_respects_size_sst_fanout_and_cooldown() {
+fn auto_split_respects_size_sst_fanout_write_qps_and_cooldown() {
     let policy = AutoSplitPolicy {
         max_partition_bytes: 10_000,
         max_sst_count: 8,
+        max_write_qps: 500,
+        min_hot_duration_ms: 10_000,
         cooldown_ms: 60_000,
     };
     let mut load = PartitionLoad {
@@ -241,6 +243,8 @@ fn auto_split_respects_size_sst_fanout_and_cooldown() {
         replicas: BTreeSet::from(["n1".into()]),
         live_bytes: 12_000,
         sst_count: 2,
+        write_qps: 0,
+        sustained_hot_ms: 0,
         last_split_at_ms: 100_000,
     };
     assert_eq!(should_auto_split(&load, &policy, 120_000), None);
@@ -253,5 +257,14 @@ fn auto_split_respects_size_sst_fanout_and_cooldown() {
     assert_eq!(
         should_auto_split(&load, &policy, 170_000),
         Some(AutoSplitTrigger::SstFanout)
+    );
+    load.sst_count = 2;
+    load.write_qps = 600;
+    load.sustained_hot_ms = 5_000;
+    assert_eq!(should_auto_split(&load, &policy, 170_000), None);
+    load.sustained_hot_ms = 10_000;
+    assert_eq!(
+        should_auto_split(&load, &policy, 170_000),
+        Some(AutoSplitTrigger::WriteQps)
     );
 }

@@ -17,7 +17,7 @@ const LONG_ANCHOR: u64 = 65_537;
 #[tokio::test]
 async fn interrupted_claim_recovers_long_committed_anchor_after_reopening() {
     for replacement_boot in [false, true] {
-        let mut env = interrupt_after_claim().await;
+        let mut env = Box::pin(interrupt_after_claim()).await;
         let (claim, _) = load_head(&env.store, PARTITION).await.unwrap();
         assert!(!claim.activated);
         assert!(claim.sealed_recovery_required);
@@ -279,7 +279,7 @@ async fn assert_claim_anchor_and_resume(env: &RecoveryEnv<PausedStore>) {
 
 #[tokio::test]
 async fn matching_anchor_position_with_a_different_prefix_cannot_resume_claim() {
-    let env = interrupt_after_claim().await;
+    let env = Box::pin(interrupt_after_claim()).await;
     let (claim, token) = load_head(&env.store, PARTITION).await.unwrap();
     let mut entries = env
         .log

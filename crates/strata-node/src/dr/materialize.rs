@@ -364,6 +364,7 @@ fn build_promoted_head(
         shared_a5_since_epoch: None,
         archive_fence: None,
         prev_quorum: None,
+        folded_handoff_epoch: None,
         updated_at_ms: timestamp_us / 1_000,
     };
     head.validate()?;

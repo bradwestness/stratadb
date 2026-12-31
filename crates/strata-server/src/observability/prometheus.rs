@@ -41,6 +41,7 @@ pub fn render_prometheus(ctx: &ServerContext) -> String {
     super::host_stats::render_host_metrics(&mut out, &node_id, &host_snap);
     super::dr_metrics::render_dr_metrics(&mut out, &node_id, &ctx.metrics.dr.snapshot());
     super::consumer_metrics::render_consumer_prometheus(&mut out, ctx);
+    super::partition_load::render_host_elasticity_prometheus(&mut out, ctx);
     out
 }
 
@@ -101,27 +102,7 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
         m.in_flight_rpcs()
     );
 
-    write_header(
-        out,
-        "strata_upload_lag_ms",
-        "gauge",
-        "Archive upload lag in milliseconds.",
-    );
-    let _ = writeln!(
-        out,
-        "strata_upload_lag_ms{{partition_id=\"{pid}\"}} {upload_lag_ms}"
-    );
-
-    write_header(
-        out,
-        "strata_archive_upload_lag_seconds",
-        "gauge",
-        "Archive upload lag in seconds.",
-    );
-    let _ = writeln!(
-        out,
-        "strata_archive_upload_lag_seconds{{node_id=\"{node_id}\",partition_id=\"{pid}\"}} {upload_lag_secs:.6}"
-    );
+    render_upload_lag_gauges(out, ctx, &node_id, &pid, upload_lag_ms, upload_lag_secs);
 
     write_header(
         out,
@@ -144,6 +125,44 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
         out,
         "strata_dr_mirror_pending_items{{node_id=\"{node_id}\"}} {}",
         m.dr_mirror_pending()
+    );
+}
+
+fn render_upload_lag_gauges(
+    out: &mut String,
+    ctx: &ServerContext,
+    node_id: &str,
+    pid: &str,
+    upload_lag_ms: u64,
+    upload_lag_secs: f64,
+) {
+    write_header(
+        out,
+        "strata_upload_lag_ms",
+        "gauge",
+        "Archive upload lag in milliseconds.",
+    );
+    let _ = writeln!(
+        out,
+        "strata_upload_lag_ms{{partition_id=\"{pid}\"}} {upload_lag_ms}"
+    );
+    for p in ctx.snapshot_partition_metrics_nonblocking() {
+        if p.partition_id == ctx.partition_id {
+            continue;
+        }
+        let dyn_pid = escape_prom_label(&p.partition_id);
+        let _ = writeln!(out, "strata_upload_lag_ms{{partition_id=\"{dyn_pid}\"}} 0");
+    }
+
+    write_header(
+        out,
+        "strata_archive_upload_lag_seconds",
+        "gauge",
+        "Archive upload lag in seconds.",
+    );
+    let _ = writeln!(
+        out,
+        "strata_archive_upload_lag_seconds{{node_id=\"{node_id}\",partition_id=\"{pid}\"}} {upload_lag_secs:.6}"
     );
 }
 

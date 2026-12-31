@@ -275,6 +275,7 @@ pub struct ServerMetrics {
     primary_replicas: AtomicU64,
     pub host_stats: super::host_stats::HostStatsCollector,
     pub dr: super::dr_metrics::DrMetrics,
+    pub partition_writes: super::partition_load::PartitionWriteTracker,
 }
 
 impl Default for ServerMetrics {
@@ -302,6 +303,7 @@ impl Default for ServerMetrics {
             primary_replicas: AtomicU64::new(0),
             host_stats: super::host_stats::HostStatsCollector::new(),
             dr: super::dr_metrics::DrMetrics::default(),
+            partition_writes: super::partition_load::PartitionWriteTracker::default(),
         }
     }
 }

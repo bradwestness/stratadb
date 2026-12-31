@@ -9,7 +9,7 @@ use strata_node::doc::{
     BatchMutation, BatchRequest, DeleteRequest, PartitionDocumentStore, PatchRequest, PutRequest,
 };
 use strata_proto::v1;
-use strata_substrate::Env;
+use strata_substrate::{Clock, Env};
 use tokio::sync::{MutexGuard, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Response, Status};
@@ -210,6 +210,10 @@ pub(super) async fn dynamic_put(
             .map_err(|e| map_doc_error(&e))?
     };
     drop(store);
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    ctx.metrics
+        .partition_writes
+        .record_write(&part.partition_id, 1, mono_ms);
     Ok(Response::new(put_result_to_proto(res, return_previous)?))
 }
 
@@ -245,6 +249,10 @@ pub(super) async fn dynamic_patch(
             .map_err(|e| map_doc_error(&e))?
     };
     drop(store);
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    ctx.metrics
+        .partition_writes
+        .record_write(&part.partition_id, 1, mono_ms);
     Ok(Response::new(patch_result_to_proto(res)?))
 }
 
@@ -280,6 +288,10 @@ pub(super) async fn dynamic_delete(
             .map_err(|e| map_doc_error(&e))?
     };
     drop(store);
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    ctx.metrics
+        .partition_writes
+        .record_write(&part.partition_id, 1, mono_ms);
     Ok(Response::new(delete_result_to_proto(res)?))
 }
 
@@ -317,6 +329,11 @@ pub(super) async fn dynamic_batch(
             .map_err(|e| map_doc_error(&e))?
     };
     drop(store);
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    let ops = u64::try_from(res.results.len().max(1)).unwrap_or(1);
+    ctx.metrics
+        .partition_writes
+        .record_write(&part.partition_id, ops, mono_ms);
     Ok(Response::new(batch_result_to_proto(
         res,
         return_previous_flags,

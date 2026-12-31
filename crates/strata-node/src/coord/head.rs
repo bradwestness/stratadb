@@ -168,6 +168,12 @@ pub struct PartitionHead {
     /// before activating a successor epoch (`A1`, `I1`, `I3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_quorum: Option<PrevQuorumRef>,
+    /// Highest stateless epoch that cooperatively folded its overlay to SST and fenced itself
+    /// locally before handing off ownership. Future takeovers skip `STFN`-fencing epochs at or
+    /// below this watermark so live former owners' shared canonical archive streams are never
+    /// poisoned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded_handoff_epoch: Option<Epoch>,
     /// Monotonic millisecond update timestamp.
     #[serde(default)]
     pub updated_at_ms: u64,
@@ -219,6 +225,7 @@ impl PartitionHead {
             shared_a5_since_epoch: None,
             archive_fence: None,
             prev_quorum: None,
+            folded_handoff_epoch: None,
             updated_at_ms: 0,
         };
         head.validate()?;

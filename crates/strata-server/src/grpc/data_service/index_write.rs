@@ -5,6 +5,7 @@
 use strata_node::doc::{BatchRequest, DeleteRequest, DocError, PatchRequest, PutRequest};
 use strata_node::index::IndexError;
 use strata_proto::v1;
+use strata_substrate::{Clock, Env};
 use tonic::{Response, Status};
 
 use crate::grpc::ServerContext;
@@ -92,6 +93,11 @@ pub(super) async fn execute_primary_put(
     let version = Some(result.version);
     archive.classify_commit(mutation.store.owner().head(), version);
     drop(mutation);
+    ctx.metrics.partition_writes.record_write(
+        &ctx.partition_id,
+        1,
+        ctx.env.clock().now().0 / 1_000_000,
+    );
     let mut resp = put_result_to_proto(result, return_previous)?;
     resp.achieved_durability = archive.confirm(version).await?;
     Ok(Response::new(resp))
@@ -146,6 +152,11 @@ pub(super) async fn execute_primary_patch(
     let version = Some(result.version);
     archive.classify_commit(mutation.store.owner().head(), version);
     drop(mutation);
+    ctx.metrics.partition_writes.record_write(
+        &ctx.partition_id,
+        1,
+        ctx.env.clock().now().0 / 1_000_000,
+    );
     let mut resp = patch_result_to_proto(result)?;
     resp.achieved_durability = archive.confirm(version).await?;
     Ok(Response::new(resp))
@@ -200,6 +211,11 @@ pub(super) async fn execute_primary_delete(
     let version = result.commit_version;
     archive.classify_commit(mutation.store.owner().head(), version);
     drop(mutation);
+    ctx.metrics.partition_writes.record_write(
+        &ctx.partition_id,
+        1,
+        ctx.env.clock().now().0 / 1_000_000,
+    );
     let mut resp = delete_result_to_proto(result)?;
     resp.achieved_durability = archive.confirm(version).await?;
     Ok(Response::new(resp))
@@ -259,8 +275,14 @@ pub(super) async fn execute_primary_batch(
     )
     .await?;
     let version = Some(result.version);
+    let batch_ops = u64::try_from(result.results.len().max(1)).unwrap_or(1);
     archive.classify_commit(mutation.store.owner().head(), version);
     drop(mutation);
+    ctx.metrics.partition_writes.record_write(
+        &ctx.partition_id,
+        batch_ops,
+        ctx.env.clock().now().0 / 1_000_000,
+    );
     let mut resp = batch_result_to_proto(result, return_previous_flags)?;
     resp.achieved_durability = archive.confirm(version).await?;
     Ok(Response::new(resp))

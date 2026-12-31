@@ -68,6 +68,7 @@ impl PartitionHead {
             shared_a5_since_epoch: None,
             archive_fence: None,
             prev_quorum: None,
+            folded_handoff_epoch: None,
             updated_at_ms: 0,
         };
         head.validate()?;

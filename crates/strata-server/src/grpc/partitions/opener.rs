@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use rand::RngCore;
 use strata_node::TierProfile;
-use strata_node::catalog::{KeyspaceSchema, PartitionRoutingEntry};
+use strata_node::catalog::{
+    CatalogError, KeyspaceSchema, PartitionRoutingEntry, load_keyspace_schema,
+};
 use strata_node::coord::{PartitionHead, load_head};
 use strata_node::doc::{DocStoreConfig, PartitionDocumentStore};
 use strata_node::oblog::OblogConfig;
@@ -22,8 +24,9 @@ use crate::runtime::oblog_runtime::{
     OpenStatelessOutcome, open_stateless_partition, roll_forward_full_profile_seal_if_needed,
 };
 
-use super::lifecycle::decode_head_range;
+use super::lifecycle::{decode_head_range, doc_config_from_schema};
 use super::mounted::{MountedBackend, MountedPartition};
+use super::{PartitionRegistry, validate_existing_owner};
 
 enum OpenAttempt {
     Mounted(Arc<MountedPartition>),
@@ -208,4 +211,110 @@ pub(super) fn build_initial_dynamic_head(
         replicas,
         now_ms,
     )?)
+}
+
+impl PartitionRegistry {
+    /// Serializes a stateless failover takeover under `mount_lock`, handling an interrupted
+    /// `ProfileSeal` roll-forward if present, and returns the newly activated `PartitionHead`.
+    pub(crate) async fn mount_stateless_failover(
+        &self,
+        ctx: &ServerContext,
+        schema: &KeyspaceSchema,
+        head: PartitionHead,
+        token: VersionToken,
+    ) -> Result<Option<PartitionHead>> {
+        let pid = head.partition_id.clone();
+        let _mount_guard = self.mount_lock.lock().await;
+        if let Some(existing) = self.find_by_id(&pid).await
+            && !existing.is_stepped_down().await
+        {
+            return Ok(None);
+        }
+        let cfg = OblogConfig {
+            retention_class: head.retention_class,
+            ..OblogConfig::default()
+        };
+        let mounted = match open_stateless_partition(ctx, head, token, cfg).await? {
+            OpenStatelessOutcome::Mounted { runtime } => {
+                let activated_head = runtime.owner.lock().await.head().clone();
+                let (min_key, max_key) = decode_head_range(activated_head.range.as_ref())?;
+                let part = Arc::new(MountedPartition {
+                    namespace: schema.namespace.clone(),
+                    keyspace: schema.keyspace.clone(),
+                    partition_id: pid.clone(),
+                    min_key,
+                    max_key,
+                    backend: MountedBackend::Stateless { runtime },
+                });
+                (part, activated_head)
+            }
+            OpenStatelessOutcome::ProfileRolledForward(_) => {
+                let (reloaded, fresh_tok) = load_head(ctx.env.primary_store(), &pid).await?;
+                let doc_cfg = doc_config_from_schema(schema);
+                let Some(part) = open_and_activate_partition(
+                    ctx,
+                    &schema.namespace,
+                    &schema.keyspace,
+                    reloaded,
+                    fresh_tok,
+                    doc_cfg,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                let (fresh_head, _) = load_head(ctx.env.primary_store(), &pid).await?;
+                (part, fresh_head)
+            }
+        };
+        let (part, activated_head) = mounted;
+        let replaced = {
+            let mut guard = self.inner.write().await;
+            if let Some(existing) = guard.by_id.get(&pid) {
+                validate_existing_owner(existing, &schema.namespace, &schema.keyspace)?;
+            }
+            let old = guard.by_id.insert(pid.clone(), Arc::clone(&part));
+            let entry = guard
+                .by_keyspace
+                .entry((schema.namespace.clone(), schema.keyspace.clone()))
+                .or_default();
+            if !entry.contains(&pid) {
+                entry.push(pid);
+            }
+            old
+        };
+        if let Some(old) = replaced {
+            old.step_down_and_stop().await;
+        }
+        Ok(Some(activated_head))
+    }
+}
+
+pub(super) async fn resolve_split_doc_config(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    schema: Option<&KeyspaceSchema>,
+) -> Result<DocStoreConfig> {
+    if let Some(schema) = schema {
+        return Ok(doc_config_from_schema(schema));
+    }
+    match load_keyspace_schema(
+        ctx.env.primary_store(),
+        ctx.generation(),
+        namespace,
+        keyspace,
+    )
+    .await
+    {
+        Ok((loaded, _)) => Ok(doc_config_from_schema(&loaded)),
+        Err(CatalogError::KeyspaceNotFound { .. })
+            if namespace == ctx.namespace && keyspace == ctx.keyspace =>
+        {
+            Ok(DocStoreConfig::default())
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!("load keyspace schema {namespace}/{keyspace} for split children")
+        }),
+    }
 }

@@ -23,7 +23,7 @@ use strata_node::coord::{CoordError, PartitionHead, RetentionClass, create_head,
 use strata_node::doc::{DocLogRecord, DocumentVersion};
 use strata_node::oblog::{
     CoalescedNodeEpochChecker, OblogConfig, OblogFollower, OblogMemoryPolicy, OblogOwner,
-    takeover_oblog_partition,
+    resume_same_incarnation_oblog, takeover_oblog_partition,
 };
 use strata_node::repl::StleKind;
 use strata_node::sst::manifest::{ManifestScope, ManifestStore};
@@ -79,41 +79,8 @@ pub(crate) async fn open_stateless_partition(
         .acquire(ctx, generation, incarnation, &partition_id, effective_cfg)
         .await?;
 
-    let mut owner = if !head.activated
-        && head.owner == ctx.node_id
-        && head.owner_node_epoch == incarnation.get()
-    {
-        let (has_base, base_pos) = load_manifest_base(ctx, generation, &partition_id).await?;
-        let mut owner = OblogOwner::new_with_base(
-            ctx.node_id.clone(),
-            incarnation,
-            head,
-            token,
-            handle,
-            Vec::new(),
-            has_base,
-            base_pos,
-            OblogMemoryPolicy::default(),
-        )
-        .with_context(|| format!("open fresh stateless owner for {partition_id}"))?;
-        owner
-            .activate(ctx.env.as_ref())
-            .await
-            .with_context(|| format!("activate stateless owner for {partition_id}"))?;
-        owner
-    } else {
-        let (owner, _) = takeover_oblog_partition(
-            ctx.env.as_ref(),
-            ctx.node_id.clone(),
-            incarnation,
-            &partition_id,
-            handle,
-        )
-        .await
-        .with_context(|| format!("take over stateless partition {partition_id}"))?;
-        ctx.metrics.record_failover(FailoverKind::Stateless);
-        owner
-    };
+    let mut owner =
+        open_or_takeover_stateless_owner(ctx, head, token, false, incarnation, handle).await?;
 
     if let Some(updated_head) =
         roll_forward_stateless_profile_seal_if_needed(ctx, &mut owner, pre_takeover_epoch).await?
@@ -157,7 +124,8 @@ pub(super) async fn start_stateless(
         .await?;
 
     let mut owner =
-        open_or_takeover_primary(ctx, head, token, created_fresh, incarnation, handle).await?;
+        open_or_takeover_stateless_owner(ctx, head, token, created_fresh, incarnation, handle)
+            .await?;
 
     if let Some(updated_head) =
         roll_forward_stateless_profile_seal_if_needed(ctx, &mut owner, pre_takeover_epoch).await?
@@ -214,7 +182,7 @@ async fn ensure_primary_stateless_head(
     }
 }
 
-async fn open_or_takeover_primary(
+async fn open_or_takeover_stateless_owner(
     ctx: &ServerContext,
     head: PartitionHead,
     token: VersionToken,
@@ -222,45 +190,70 @@ async fn open_or_takeover_primary(
     incarnation: NonZeroU64,
     handle: strata_node::archive::UploadHandle,
 ) -> Result<OblogOwner> {
-    if created_fresh
-        || (!head.activated
-            && head.owner == ctx.node_id
-            && head.owner_node_epoch == incarnation.get())
-    {
-        let generation = NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation);
-        let (has_base, base_pos) = if created_fresh {
-            (false, LogPosition(0))
-        } else {
-            load_manifest_base(ctx, generation, &ctx.partition_id).await?
-        };
-        let mut owner = OblogOwner::new_with_base(
+    let partition_id = head.partition_id.clone();
+    let is_local_unactivated = !head.activated
+        && head.owner == ctx.node_id
+        && (head.owner_node_epoch == incarnation.get() || head.owner_node_epoch == 0);
+    if created_fresh || is_local_unactivated {
+        return fast_activate_stateless_owner(ctx, head, token, created_fresh, incarnation, handle)
+            .await;
+    }
+    if head.activated && head.owner == ctx.node_id && head.owner_node_epoch == incarnation.get() {
+        return resume_same_incarnation_oblog(
+            ctx.env.as_ref(),
             ctx.node_id.clone(),
             incarnation,
             head,
             token,
             handle,
-            Vec::new(),
-            has_base,
-            base_pos,
-            OblogMemoryPolicy::default(),
         )
-        .context("open initial stateless oblog owner")?;
-        owner
-            .activate(ctx.env.as_ref())
-            .await
-            .context("activate initial stateless oblog owner")?;
-        return Ok(owner);
+        .await
+        .with_context(|| format!("resume stateless owner for {partition_id}"));
     }
     let (owner, _) = takeover_oblog_partition(
         ctx.env.as_ref(),
         ctx.node_id.clone(),
         incarnation,
-        &ctx.partition_id,
+        &partition_id,
         handle,
     )
     .await
-    .context("take over existing stateless oblog partition")?;
+    .with_context(|| format!("take over stateless partition {partition_id}"))?;
     ctx.metrics.record_failover(FailoverKind::Stateless);
+    Ok(owner)
+}
+
+async fn fast_activate_stateless_owner(
+    ctx: &ServerContext,
+    head: PartitionHead,
+    token: VersionToken,
+    created_fresh: bool,
+    incarnation: NonZeroU64,
+    handle: strata_node::archive::UploadHandle,
+) -> Result<OblogOwner> {
+    let partition_id = head.partition_id.clone();
+    let generation = NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation);
+    let (has_base, base_pos) = if created_fresh {
+        (false, LogPosition(0))
+    } else {
+        load_manifest_base(ctx, generation, &partition_id).await?
+    };
+    let mut owner = OblogOwner::new_with_base(
+        ctx.node_id.clone(),
+        incarnation,
+        head,
+        token,
+        handle,
+        Vec::new(),
+        has_base,
+        base_pos,
+        OblogMemoryPolicy::default(),
+    )
+    .with_context(|| format!("open fresh stateless owner for {partition_id}"))?;
+    owner
+        .activate(ctx.env.as_ref())
+        .await
+        .with_context(|| format!("activate stateless owner for {partition_id}"))?;
     Ok(owner)
 }
 

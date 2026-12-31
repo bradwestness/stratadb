@@ -9,6 +9,7 @@
 
 mod cache;
 mod follower;
+mod handoff;
 mod owner;
 mod owner_frames;
 mod read_index;
@@ -24,6 +25,10 @@ pub use cache::{
 pub use follower::{
     DEFAULT_MEMORY_OBJECT_FOLLOWERS, MAX_MEMORY_OBJECT_FOLLOWERS, OblogFollower, WarmDocument,
     select_oblog_takeover_order,
+};
+pub use handoff::{
+    StatelessHandoffOutcome, execute_stateless_handoff, resume_same_incarnation_oblog,
+    update_routing_partition_owner,
 };
 pub use owner::OblogOwner;
 pub use owner_frames::PendingOblogCommit;

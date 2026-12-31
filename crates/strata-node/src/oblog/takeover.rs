@@ -22,7 +22,7 @@ use super::storage::load_existing_base_position;
 use super::{CommittedOblogFrame, OblogError, OblogOwner, require_stateless_profile};
 
 /// Upper bound on physical segment slots scanned per prior incarnation during takeover.
-const MAX_TAKEOVER_SCAN_SLOTS: u64 = 1_048_576;
+pub(super) const MAX_TAKEOVER_SCAN_SLOTS: u64 = 1_048_576;
 
 /// Result of taking over a stateless `object`/`memory-object` partition (`O1`).
 #[derive(Clone, Debug)]
@@ -116,7 +116,7 @@ pub async fn takeover_oblog_partition<E: Env>(
     Ok((owner, outcome))
 }
 
-async fn load_all_owner_history<S: strata_substrate::ObjectStore>(
+pub(super) async fn load_all_owner_history<S: strata_substrate::ObjectStore>(
     store: &S,
     head: &PartitionHead,
 ) -> Result<BTreeMap<u64, OwnerHistoryEntry>, OblogError> {
@@ -178,12 +178,13 @@ fn collect_prior_incarnations(
     head: &PartitionHead,
     full_history: &BTreeMap<u64, OwnerHistoryEntry>,
 ) -> BTreeSet<(String, u64)> {
+    let folded_watermark = head.folded_handoff_epoch.map_or(0, |ep| ep.0);
     let mut set = BTreeSet::new();
-    if head.owner_node_epoch > 0 {
+    if head.owner_node_epoch > 0 && head.epoch.0 > folded_watermark {
         set.insert((head.owner.clone(), head.owner_node_epoch));
     }
-    for entry in full_history.values() {
-        if entry.node_epoch > 0 {
+    for (&ep, entry) in full_history {
+        if ep > folded_watermark && entry.node_epoch > 0 {
             set.insert((entry.node_id.clone(), entry.node_epoch));
         }
     }
@@ -245,7 +246,7 @@ async fn place_first_gap_fence<S: strata_substrate::ObjectStore>(
     Err(OblogError::Fenced)
 }
 
-fn collect_trusted_frames(
+pub(super) fn collect_trusted_frames(
     partition: &ArchivePartition,
     full_history: &BTreeMap<u64, OwnerHistoryEntry>,
     node_id: &str,

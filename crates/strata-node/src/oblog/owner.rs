@@ -9,7 +9,7 @@ use strata_substrate::{Clock, Env, Epoch, LogPosition, VersionToken};
 use tokio::sync::broadcast;
 
 use crate::archive::{ArchivePartition, UploadHandle};
-use crate::coord::{HeadCasOutcome, PartitionHead, cas_update_head, head_path};
+use crate::coord::{A5ArchiveMode, HeadCasOutcome, PartitionHead, cas_update_head, head_path};
 use crate::repl::{LogRecord, StleKind};
 
 use super::cache::{OblogLruCache, OblogMemoryPolicy, OblogOverlayEntry};
@@ -87,7 +87,9 @@ impl OblogOwner {
     ) -> Result<Self, OblogError> {
         require_stateless_profile(head.tier_profile)?;
         let node_id = node_id.into();
-        if head.owner != node_id || head.owner_node_epoch != node_epoch.get() {
+        let node_epoch_matches = head.owner_node_epoch == node_epoch.get()
+            || (!head.activated && head.owner_node_epoch == 0);
+        if head.owner != node_id || !node_epoch_matches {
             return Err(OblogError::Fenced);
         }
         let partition = ArchivePartition::parse(&head.partition_id)
@@ -254,7 +256,12 @@ impl OblogOwner {
         )?;
         self.upload_and_wait_single(raw_stle.clone()).await?;
         let nonce = env.with_rng(RngCore::next_u64);
-        let activated = self.head.next_activate_at(nonce, Some(barrier_pos))?;
+        let activated = self.head.next_activate_with_node_epoch(
+            nonce,
+            Some(barrier_pos),
+            Some(self.node_epoch),
+            A5ArchiveMode::Legacy,
+        )?;
         match cas_update_head(env.primary_store(), &self.head_token, &activated).await? {
             HeadCasOutcome::Committed { head, token } => {
                 self.head = head;

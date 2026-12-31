@@ -2,17 +2,15 @@
 //! `draining` publish + graceful ownership handoff), `Scrub`, `RestoreToPoint`,
 //! `RestoreCluster` (secondary -> primary), and `UnsafeRecover` (with local owner reload).
 
+mod drain;
 mod restore;
 mod unsafe_recover;
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use strata_node::ops::{
-    AuditAction, AuditActor, AuditRecord, OpsError, restore_cluster_from_secondary,
-    scrub_partition, unsafe_recover_head, write_audit_record,
+    AuditActor, OpsError, restore_cluster_from_secondary, scrub_partition, unsafe_recover_head,
 };
-use strata_node::repl::{DEFAULT_HANDOFF_CATCHUP_BUDGET, execute_graceful_handoff};
 use strata_proto::v1;
 use strata_substrate::{Clock, Env};
 use tokio::sync::watch;
@@ -20,8 +18,8 @@ use tonic::Status;
 
 use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_coord_error, map_doc_error, wait_for_shutdown};
-use crate::runtime::discovery_runtime;
 
+pub(super) use self::drain::drain_node_op;
 use self::restore::execute_restore_to_point;
 use self::unsafe_recover::reconcile_local_after_unsafe_recover;
 
@@ -73,206 +71,6 @@ pub(super) fn map_ops_error(err: &OpsError) -> Status {
         OpsError::Manifest(e) => Status::internal(e.to_string()),
         OpsError::Store(e) => Status::unavailable(e.to_string()),
     }
-}
-
-pub(super) async fn drain_node_op(
-    ctx: &ServerContext,
-    req: v1::DrainNodeRequest,
-    caller: Option<&VerifiedCaller>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<v1::DrainNodeResponse, Status> {
-    let target_node = if req.node_id.is_empty() {
-        ctx.node_id.clone()
-    } else {
-        validate_id("node_id", &req.node_id)?;
-        req.node_id
-    };
-    if target_node != ctx.node_id {
-        return Err(Status::failed_precondition(format!(
-            "DrainNode target {target_node:?} does not match local node {:?}",
-            ctx.node_id
-        )));
-    }
-    run_or_shutdown(shutdown_rx, ctx.publish_draining_liveness(req.drain))
-        .await?
-        .map_err(|e| Status::unavailable(format!("publish draining liveness: {e}")))?;
-    ctx.set_draining(req.drain);
-
-    let handed_off = if req.drain {
-        drain_dispatchers_and_handoff(ctx, shutdown_rx).await?
-    } else {
-        Vec::new()
-    };
-
-    let now_us = ctx.env.clock().wall().0;
-    let mut details = BTreeMap::new();
-    details.insert("draining".to_owned(), req.drain.to_string());
-    if !handed_off.is_empty() {
-        details.insert("handed_off_partitions".to_owned(), handed_off.join(","));
-    }
-    let record = AuditRecord {
-        record_id: AuditRecord::deterministic_id(now_us, 10),
-        generation: ctx.generation().get(),
-        timestamp_us: now_us,
-        actor: actor_from_caller(caller),
-        action: AuditAction::DrainNode,
-        target: target_node.clone(),
-        reason: if req.reason.trim().is_empty() {
-            "operator drain_node".to_owned()
-        } else {
-            req.reason
-        },
-        outcome: if req.drain { "draining" } else { "active" }.to_owned(),
-        details,
-    };
-    let path = run_or_shutdown(
-        shutdown_rx,
-        write_audit_record(ctx.env.primary_store(), &record),
-    )
-    .await?
-    .map_err(|e| map_ops_error(&e))?;
-    Ok(v1::DrainNodeResponse {
-        node_id: target_node,
-        draining: req.drain,
-        audit_record_path: path.as_str().to_owned(),
-    })
-}
-
-async fn drain_dispatchers_and_handoff(
-    ctx: &ServerContext,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<Vec<String>, Status> {
-    ctx.dispatchers.notify_all().await;
-    run_or_shutdown(shutdown_rx, ctx.dispatchers.flush_all(ctx)).await??;
-    let handed = run_or_shutdown(shutdown_rx, handoff_owned_partitions(ctx)).await??;
-    run_or_shutdown(shutdown_rx, ctx.dispatchers.flush_all(ctx)).await??;
-    Ok(handed)
-}
-
-async fn handoff_owned_partitions(ctx: &ServerContext) -> Result<Vec<String>, Status> {
-    let live_peers = discovery_runtime::discover_live_peers(ctx)
-        .await
-        .unwrap_or_default();
-    let _ = discovery_runtime::refresh_peers_once(ctx).await;
-    let mut handed_off = Vec::new();
-
-    if let Some(entry) = handoff_primary_partition(ctx, &live_peers).await? {
-        handed_off.push(entry);
-    }
-    for part in ctx.partitions.list_all_active().await {
-        if let Some(entry) = handoff_dynamic_partition(ctx, &part, &live_peers).await? {
-            handed_off.push(entry);
-        }
-    }
-    Ok(handed_off)
-}
-
-async fn handoff_primary_partition(
-    ctx: &ServerContext,
-    live_peers: &[strata_node::ops::DiscoveredPeer],
-) -> Result<Option<String>, Status> {
-    let _lifecycle = ctx.owner_lifecycle.lock().await;
-    if let Some(stateless) = ctx.stateless.write().await.take() {
-        stateless.owner.lock().await.mark_fenced();
-        ctx.dispatchers.evict_partition(&ctx.partition_id).await;
-        return Ok(Some(format!("{}=>stepped_down", ctx.partition_id)));
-    }
-    let Some(store_arc) = ctx.owner_store().await else {
-        return Ok(None);
-    };
-    let maybe_target = {
-        let guard = store_arc.lock().await;
-        select_handoff_target(ctx, &guard.owner().head().replicas, live_peers)
-    };
-    let Some(target) = maybe_target else {
-        return Ok(None);
-    };
-    let (outcome, stepped_down) = {
-        let mut guard = store_arc.lock().await;
-        let res = execute_graceful_handoff(
-            ctx.env.as_ref(),
-            guard.owner_mut(),
-            &target,
-            DEFAULT_HANDOFF_CATCHUP_BUDGET,
-        )
-        .await;
-        let stepped = guard.owner().is_stepped_down();
-        (res, stepped)
-    };
-    if stepped_down {
-        ctx.clear_owner_store().await;
-        ctx.dispatchers.evict_partition(&ctx.partition_id).await;
-    }
-    let done = outcome.map_err(|e| Status::unavailable(format!("graceful handoff failed: {e}")))?;
-    Ok(Some(format!(
-        "{}=>{}",
-        done.partition_id, done.target_owner
-    )))
-}
-
-async fn handoff_dynamic_partition(
-    ctx: &ServerContext,
-    part: &std::sync::Arc<crate::grpc::partitions::MountedPartition>,
-    live_peers: &[strata_node::ops::DiscoveredPeer],
-) -> Result<Option<String>, Status> {
-    if part.is_stateless() {
-        let _ = ctx.partitions.remove_partition(&part.partition_id).await;
-        crate::runtime::oblog_runtime::sync_oblog_owned_liveness(ctx).await;
-        ctx.dispatchers.evict_partition(&part.partition_id).await;
-        return Ok(Some(format!("{}=>stepped_down", part.partition_id)));
-    }
-    let Some((env, _, store_arc)) = part.as_full() else {
-        return Ok(None);
-    };
-    let maybe_target = {
-        let guard = store_arc.lock().await;
-        select_handoff_target(ctx, &guard.owner().head().replicas, live_peers)
-    };
-    let Some(target) = maybe_target else {
-        return Ok(None);
-    };
-    let (outcome, stepped_down) = {
-        let mut guard = store_arc.lock().await;
-        let res = execute_graceful_handoff(
-            env.as_ref(),
-            guard.owner_mut(),
-            &target,
-            DEFAULT_HANDOFF_CATCHUP_BUDGET,
-        )
-        .await;
-        let stepped = guard.owner().is_stepped_down();
-        (res, stepped)
-    };
-    if stepped_down {
-        let _ = ctx.partitions.remove_partition(&part.partition_id).await;
-        ctx.dispatchers.evict_partition(&part.partition_id).await;
-    }
-    let done = outcome.map_err(|e| {
-        Status::unavailable(format!(
-            "graceful handoff for {} failed: {e}",
-            part.partition_id
-        ))
-    })?;
-    Ok(Some(format!(
-        "{}=>{}",
-        done.partition_id, done.target_owner
-    )))
-}
-
-fn select_handoff_target(
-    ctx: &ServerContext,
-    replicas: &std::collections::BTreeSet<String>,
-    live_peers: &[strata_node::ops::DiscoveredPeer],
-) -> Option<String> {
-    replicas
-        .iter()
-        .find(|peer_id| {
-            peer_id.as_str() != ctx.node_id
-                && live_peers
-                    .iter()
-                    .any(|p| p.node_id == **peer_id && p.live && !p.capabilities.draining)
-        })
-        .cloned()
 }
 
 pub(super) async fn scrub_op(

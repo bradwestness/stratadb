@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use strata_node::catalog::{CatalogError, KeyspaceSchema, load_keyspace_schema};
+use strata_node::catalog::KeyspaceSchema;
 use strata_node::coord::{PartitionHead, PartitionState, load_head};
 use strata_node::doc::DocStoreConfig;
 use strata_node::split::SplitOutcome;
@@ -27,8 +27,7 @@ use crate::env::ServerEnv;
 use crate::grpc::ServerContext;
 use crate::runtime::oblog_runtime::sync_oblog_owned_liveness;
 
-use self::lifecycle::doc_config_from_schema;
-use self::opener::open_and_activate_partition;
+use self::opener::{open_and_activate_partition, resolve_split_doc_config};
 
 #[derive(Default)]
 struct RegistryInner {
@@ -463,33 +462,4 @@ pub(super) fn validate_existing_owner(
         existing.keyspace
     );
     Ok(())
-}
-
-async fn resolve_split_doc_config(
-    ctx: &ServerContext,
-    namespace: &str,
-    keyspace: &str,
-    schema: Option<&KeyspaceSchema>,
-) -> Result<DocStoreConfig> {
-    if let Some(schema) = schema {
-        return Ok(doc_config_from_schema(schema));
-    }
-    match load_keyspace_schema(
-        ctx.env.primary_store(),
-        ctx.generation(),
-        namespace,
-        keyspace,
-    )
-    .await
-    {
-        Ok((loaded, _)) => Ok(doc_config_from_schema(&loaded)),
-        Err(CatalogError::KeyspaceNotFound { .. })
-            if namespace == ctx.namespace && keyspace == ctx.keyspace =>
-        {
-            Ok(DocStoreConfig::default())
-        }
-        Err(err) => Err(err).with_context(|| {
-            format!("load keyspace schema {namespace}/{keyspace} for split children")
-        }),
-    }
 }
