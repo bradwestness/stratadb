@@ -80,6 +80,9 @@ pub struct ApplySchemaParams {
     pub dry_run: bool,
     pub owner_node_id: String,
     pub replica_node_ids: Vec<String>,
+    /// Optional per-keyspace `(owner_node_id, replica_node_ids)` overrides for mixed-profile
+    /// `ApplySchema` batches; falls back to `owner_node_id` / `replica_node_ids` when absent.
+    pub keyspace_placements: BTreeMap<String, (String, Vec<String>)>,
 }
 
 /// Result of planning or applying declarative schema changes.
@@ -253,6 +256,16 @@ async fn execute_planned_ops<E: Env>(
                 for idx in &mut indexes {
                     idx.state = IndexState::Building;
                 }
+                let (owner_node_id, replica_node_ids) = params
+                    .keyspace_placements
+                    .get(&spec.keyspace)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            params.owner_node_id.clone(),
+                            params.replica_node_ids.clone(),
+                        )
+                    });
                 let _ = create_keyspace_catalog(
                     env,
                     CreateKeyspaceParams {
@@ -268,8 +281,8 @@ async fn execute_planned_ops<E: Env>(
                         default_ttl_s: spec.default_ttl_s,
                         indexes,
                         initial_partition_id: String::new(),
-                        owner_node_id: params.owner_node_id.clone(),
-                        replica_node_ids: params.replica_node_ids.clone(),
+                        owner_node_id,
+                        replica_node_ids,
                         if_not_exists: false,
                     },
                 )

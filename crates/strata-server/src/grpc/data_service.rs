@@ -24,6 +24,7 @@ use super::{ServerContext, map_doc_error, map_proto_error, upgrade_active_ctx};
 
 mod aggregate;
 mod dynamic;
+mod dynamic_get_many;
 mod dynamic_scan;
 mod get_many;
 mod history;
@@ -58,6 +59,37 @@ impl StrataDataService {
 #[cfg(test)]
 pub(super) use mutation::{lock_mutation_store, run_mutation_op};
 use mutation::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
+
+async fn authorize_read(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    peer: &super::auth::GrpcPeerInfo,
+    ns: &str,
+    ks: &str,
+) -> Result<(), Status> {
+    ctx.authorize_grpc(meta, peer, ns, Some(ks), AccessLevel::Read)
+        .await?;
+    Ok(())
+}
+
+async fn authorize_write(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    peer: &super::auth::GrpcPeerInfo,
+    ns: &str,
+    ks: &str,
+) -> Result<(), Status> {
+    ctx.authorize_grpc(meta, peer, ns, Some(ks), AccessLevel::Write)
+        .await?;
+    routing_guard::ensure_writable_keyspace(ns, ks)?;
+    replica_ops::ensure_not_read_replica(ctx)
+}
+
+async fn has_dynamic_read_ks(ctx: &ServerContext, ns: &str, ks: &str) -> bool {
+    ctx.partitions.has_keyspace(ns, ks).await
+        || ctx.partitions.has_passive_keyspace(ns, ks).await
+        || ctx.warm_followers.has_keyspace(ns, ks).await
+}
 
 fn ensure_primary_hosted(ctx: &ServerContext, ks: Option<&v1::KeyspaceRef>) -> Result<(), Status> {
     ensure_hosted_keyspace(ks, &ctx.namespace, &ctx.keyspace)
@@ -104,10 +136,7 @@ impl StrataData for StrataDataService {
                 let (meta, _, req) = request.into_parts();
                 validate_get_request(&req).map_err(|e| map_proto_error(&e))?;
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
-                    .await?;
+                authorize_read(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
                 if tracked.ctx.is_read_replica() {
                     return replica_ops::handle_replica_get(
@@ -131,9 +160,7 @@ impl StrataData for StrataDataService {
                     )
                     .await;
                 }
-                if tracked.ctx.partitions.has_keyspace(ns, ks).await
-                    || tracked.ctx.warm_followers.has_keyspace(ns, ks).await
-                {
+                if has_dynamic_read_ks(&tracked.ctx, ns, ks).await {
                     return dynamic::dynamic_get(
                         &tracked.ctx,
                         ns,
@@ -173,19 +200,16 @@ impl StrataData for StrataDataService {
                 let (meta, _, req) = request.into_parts();
                 validate_put_request(&req).map_err(|e| map_proto_error(&e))?;
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
-                    .await?;
-                routing_guard::ensure_writable_keyspace(ns, ks)?;
-                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
+                authorize_write(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+                    let durability = req.durability();
                     let (domain_req, return_previous) = put_request_from_proto(req, true)?;
                     return dynamic::dynamic_put(
                         &tracked.ctx,
                         &ns_owned,
                         &ks_owned,
+                        durability,
                         domain_req,
                         return_previous,
                     )
@@ -223,17 +247,19 @@ impl StrataData for StrataDataService {
                 let (meta, _, req) = request.into_parts();
                 validate_patch_request(&req).map_err(|e| map_proto_error(&e))?;
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
-                    .await?;
-                routing_guard::ensure_writable_keyspace(ns, ks)?;
-                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
+                authorize_write(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+                    let durability = req.durability();
                     let domain_req = patch_request_from_proto(req, true)?;
-                    return dynamic::dynamic_patch(&tracked.ctx, &ns_owned, &ks_owned, domain_req)
-                        .await;
+                    return dynamic::dynamic_patch(
+                        &tracked.ctx,
+                        &ns_owned,
+                        &ks_owned,
+                        durability,
+                        domain_req,
+                    )
+                    .await;
                 }
                 warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
                 ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
@@ -261,17 +287,19 @@ impl StrataData for StrataDataService {
                 let (meta, _, req) = request.into_parts();
                 validate_delete_request(&req).map_err(|e| map_proto_error(&e))?;
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
-                    .await?;
-                routing_guard::ensure_writable_keyspace(ns, ks)?;
-                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
+                authorize_write(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+                    let durability = req.durability();
                     let domain_req = delete_request_from_proto(req, true)?;
-                    return dynamic::dynamic_delete(&tracked.ctx, &ns_owned, &ks_owned, domain_req)
-                        .await;
+                    return dynamic::dynamic_delete(
+                        &tracked.ctx,
+                        &ns_owned,
+                        &ks_owned,
+                        durability,
+                        domain_req,
+                    )
+                    .await;
                 }
                 warm_follower_read::maybe_redirect_warm_write(&tracked.ctx, ns, ks).await?;
                 ensure_primary_hosted(&tracked.ctx, req.keyspace.as_ref())?;
@@ -299,19 +327,16 @@ impl StrataData for StrataDataService {
                 let (meta, _, req) = request.into_parts();
                 validate_batch_request(&req).map_err(|e| map_proto_error(&e))?;
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
-                    .await?;
-                routing_guard::ensure_writable_keyspace(ns, ks)?;
-                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
+                authorize_write(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
+                    let durability = req.durability();
                     let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;
                     return dynamic::dynamic_batch(
                         &tracked.ctx,
                         &ns_owned,
                         &ks_owned,
+                        durability,
                         domain_req,
                         &return_previous_flags,
                     )
@@ -353,10 +378,7 @@ impl StrataData for StrataDataService {
                 let peer = extract_grpc_peer_info(&request);
                 let (meta, _, req) = request.into_parts();
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
-                    .await?;
+                authorize_read(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 scan::handle_scan(&tracked.ctx, req).await
             }),
         )
@@ -376,10 +398,7 @@ impl StrataData for StrataDataService {
                 let peer = extract_grpc_peer_info(&request);
                 let (meta, _, req) = request.into_parts();
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
-                    .await?;
+                authorize_read(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 get_many::handle_get_many(&tracked.ctx, req).await
             }),
         )
@@ -447,10 +466,7 @@ impl StrataData for StrataDataService {
                 let peer = extract_grpc_peer_info(&request);
                 let (meta, _, req) = request.into_parts();
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
-                    .await?;
+                authorize_read(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 history::handle_history(&tracked.ctx, req).await
             }),
         )
@@ -470,10 +486,7 @@ impl StrataData for StrataDataService {
                 let peer = extract_grpc_peer_info(&request);
                 let (meta, _, req) = request.into_parts();
                 let (ns, ks) = ks_ref_parts(req.keyspace.as_ref(), &tracked.ctx);
-                tracked
-                    .ctx
-                    .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
-                    .await?;
+                authorize_read(&tracked.ctx, &meta, &peer, ns, ks).await?;
                 aggregate::handle_aggregate(&tracked.ctx, req).await
             }),
         )

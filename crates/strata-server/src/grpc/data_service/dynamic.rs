@@ -1,5 +1,7 @@
 //! Multi-partition & split-child `StrataData` execution against [`PartitionRegistry`].
 
+mod durability;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,19 +12,19 @@ use strata_node::doc::{
 };
 use strata_proto::v1;
 use strata_substrate::{Clock, Env};
-use tokio::sync::{MutexGuard, mpsc, watch};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::{MutexGuard, watch};
 use tonic::{Response, Status};
 
 use crate::grpc::admin_service::catalog_ops::routing_table_to_proto_partitions;
 use crate::grpc::convert::{
     batch_result_to_proto, delete_result_to_proto, patch_result_to_proto, put_result_to_proto,
-    stored_doc_to_proto, tuple_key_to_encoded_bytes,
+    stored_doc_to_proto,
 };
 use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{ServerContext, map_doc_error, moved_status, wait_for_shutdown};
 
-use super::get_many::GetManyStream;
+use self::durability::{confirm_dynamic_full_durability, lock_and_admit_dynamic_full};
+
 use super::index_scan::map_index_error;
 use super::routing_guard::{build_moved_status_for, ensure_active_keyspace_for};
 use super::run_store_op_or_cancel;
@@ -133,10 +135,13 @@ pub(super) async fn dynamic_get(
 ) -> Result<Response<v1::GetResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
     let Some(part) = ctx.partitions.find_for_key(ns, ks, &key).await else {
-        if consistency == v1::ReadConsistency::Eventual as i32
-            && let Some(wf) = ctx.warm_followers.find_for_key(ns, ks, &key).await
-        {
-            return super::warm_follower_read::warm_get_from_mounted(ctx, &wf, key).await;
+        if consistency == v1::ReadConsistency::Eventual as i32 {
+            if let Some(passive) = ctx.partitions.find_passive_for_key(ns, ks, &key).await {
+                return passive_replica_eventual_get(ctx, &passive, &key).await;
+            }
+            if let Some(wf) = ctx.warm_followers.find_for_key(ns, ks, &key).await {
+                return super::warm_follower_read::warm_get_from_mounted(ctx, &wf, key).await;
+            }
         }
         return Err(moved_for_keyspace(
             ctx,
@@ -152,6 +157,32 @@ pub(super) async fn dynamic_get(
         ));
     }
     dynamic_full_get(ctx, &part, key, consistency).await
+}
+
+async fn passive_replica_eventual_get(
+    ctx: &ServerContext,
+    passive: &crate::grpc::partitions::PassiveFullReplica,
+    key: &[u8],
+) -> Result<Response<v1::GetResponse>, Status> {
+    let log = passive
+        .env
+        .log_device()
+        .ok_or_else(|| Status::unavailable("passive replica log unavailable"))?;
+    let mut shutdown_rx = ctx.subscribe_shutdown();
+    let now_us = ctx.env.clock().wall().0;
+    let read = run_store_op_or_cancel(&mut shutdown_rx, passive.view.capture_at(log, key, now_us))
+        .await?
+        .map_err(|e| map_doc_error(&e))?
+        .ok_or_else(|| Status::unavailable("replica has not applied a committed prefix"))?;
+    let read_position = read.position().0;
+    let doc = run_store_op_or_cancel(&mut shutdown_rx, read.resolve())
+        .await?
+        .map_err(|e| map_doc_error(&e))?;
+    let proto_doc = doc.map(stored_doc_to_proto).transpose()?;
+    Ok(Response::new(v1::GetResponse {
+        document: proto_doc,
+        read_position,
+    }))
 }
 
 async fn dynamic_full_get(
@@ -194,6 +225,7 @@ pub(super) async fn dynamic_put(
     ctx: &ServerContext,
     ns: &str,
     ks: &str,
+    durability: v1::Durability,
     req: PutRequest,
     return_previous: bool,
 ) -> Result<Response<v1::PutResponse>, Status> {
@@ -208,7 +240,8 @@ pub(super) async fn dynamic_put(
         return Err(Status::internal("unexpected dynamic partition backend"));
     };
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
+    let (mut store, mut admission) =
+        lock_and_admit_dynamic_full(ctx, &part, durability, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
@@ -216,24 +249,28 @@ pub(super) async fn dynamic_put(
             strata_node::index::put_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
-        .map_err(|e| map_index_error(&e))?
+        .map_err(|e| map_index_error(&e))
     } else {
         run_store_op_or_cancel(&mut force_cancel, store.put(env.as_ref(), req))
             .await?
-            .map_err(|e| map_doc_error(&e))?
+            .map_err(|e| map_doc_error(&e))
     };
+    admission.observe_post_write(ctx, &part, store.owner());
     drop(store);
-    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
-    ctx.metrics
-        .partition_writes
-        .record_write(&part.partition_id, 1, mono_ms);
-    Ok(Response::new(put_result_to_proto(res, return_previous)?))
+    let res = res?;
+    let achieved =
+        confirm_dynamic_full_durability(ctx, &part, admission, Some(res.version)).await?;
+    record_dynamic_write_metric(ctx, &part.partition_id, 1);
+    let mut proto = put_result_to_proto(res, return_previous)?;
+    proto.achieved_durability = achieved;
+    Ok(Response::new(proto))
 }
 
 pub(super) async fn dynamic_patch(
     ctx: &ServerContext,
     ns: &str,
     ks: &str,
+    durability: v1::Durability,
     req: PatchRequest,
 ) -> Result<Response<v1::PatchResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
@@ -247,7 +284,8 @@ pub(super) async fn dynamic_patch(
         return Err(Status::internal("unexpected dynamic partition backend"));
     };
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
+    let (mut store, mut admission) =
+        lock_and_admit_dynamic_full(ctx, &part, durability, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
@@ -255,24 +293,28 @@ pub(super) async fn dynamic_patch(
             strata_node::index::patch_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
-        .map_err(|e| map_index_error(&e))?
+        .map_err(|e| map_index_error(&e))
     } else {
         run_store_op_or_cancel(&mut force_cancel, store.patch(env.as_ref(), req))
             .await?
-            .map_err(|e| map_doc_error(&e))?
+            .map_err(|e| map_doc_error(&e))
     };
+    admission.observe_post_write(ctx, &part, store.owner());
     drop(store);
-    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
-    ctx.metrics
-        .partition_writes
-        .record_write(&part.partition_id, 1, mono_ms);
-    Ok(Response::new(patch_result_to_proto(res)?))
+    let res = res?;
+    let achieved =
+        confirm_dynamic_full_durability(ctx, &part, admission, Some(res.version)).await?;
+    record_dynamic_write_metric(ctx, &part.partition_id, 1);
+    let mut proto = patch_result_to_proto(res)?;
+    proto.achieved_durability = achieved;
+    Ok(Response::new(proto))
 }
 
 pub(super) async fn dynamic_delete(
     ctx: &ServerContext,
     ns: &str,
     ks: &str,
+    durability: v1::Durability,
     req: DeleteRequest,
 ) -> Result<Response<v1::DeleteResponse>, Status> {
     ensure_active_keyspace_for(ctx, ns, ks).await?;
@@ -286,7 +328,8 @@ pub(super) async fn dynamic_delete(
         return Err(Status::internal("unexpected dynamic partition backend"));
     };
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
+    let (mut store, mut admission) =
+        lock_and_admit_dynamic_full(ctx, &part, durability, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
@@ -294,24 +337,27 @@ pub(super) async fn dynamic_delete(
             strata_node::index::delete_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
-        .map_err(|e| map_index_error(&e))?
+        .map_err(|e| map_index_error(&e))
     } else {
         run_store_op_or_cancel(&mut force_cancel, store.delete(env.as_ref(), req))
             .await?
-            .map_err(|e| map_doc_error(&e))?
+            .map_err(|e| map_doc_error(&e))
     };
+    admission.observe_post_write(ctx, &part, store.owner());
     drop(store);
-    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
-    ctx.metrics
-        .partition_writes
-        .record_write(&part.partition_id, 1, mono_ms);
-    Ok(Response::new(delete_result_to_proto(res)?))
+    let res = res?;
+    let achieved = confirm_dynamic_full_durability(ctx, &part, admission, res.version).await?;
+    record_dynamic_write_metric(ctx, &part.partition_id, 1);
+    let mut proto = delete_result_to_proto(res)?;
+    proto.achieved_durability = achieved;
+    Ok(Response::new(proto))
 }
 
 pub(super) async fn dynamic_batch(
     ctx: &ServerContext,
     ns: &str,
     ks: &str,
+    durability: v1::Durability,
     req: BatchRequest,
     return_previous_flags: &[bool],
 ) -> Result<Response<v1::BatchResponse>, Status> {
@@ -327,7 +373,8 @@ pub(super) async fn dynamic_batch(
         return Err(Status::internal("unexpected dynamic partition backend"));
     };
     let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut store = lock_dynamic_store_or_shutdown(ctx, &part, &mut shutdown_rx).await?;
+    let (mut store, mut admission) =
+        lock_and_admit_dynamic_full(ctx, &part, durability, &mut shutdown_rx).await?;
     let mut force_cancel = ctx.subscribe_force_cancel();
     let res = if let Some(schema) = ctx.index_schemas.local_index_schema(ns, ks) {
         run_store_op_or_cancel(
@@ -335,158 +382,27 @@ pub(super) async fn dynamic_batch(
             strata_node::index::batch_with_local_indexes(&mut store, env.as_ref(), &schema, req),
         )
         .await?
-        .map_err(|e| map_index_error(&e))?
+        .map_err(|e| map_index_error(&e))
     } else {
         run_store_op_or_cancel(&mut force_cancel, store.batch(env.as_ref(), req))
             .await?
-            .map_err(|e| map_doc_error(&e))?
+            .map_err(|e| map_doc_error(&e))
     };
+    admission.observe_post_write(ctx, &part, store.owner());
     drop(store);
-    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
+    let res = res?;
+    let achieved =
+        confirm_dynamic_full_durability(ctx, &part, admission, Some(res.version)).await?;
     let ops = u64::try_from(res.results.len().max(1)).unwrap_or(1);
+    record_dynamic_write_metric(ctx, &part.partition_id, ops);
+    let mut proto = batch_result_to_proto(res, return_previous_flags)?;
+    proto.achieved_durability = achieved;
+    Ok(Response::new(proto))
+}
+
+fn record_dynamic_write_metric(ctx: &ServerContext, partition_id: &str, ops: u64) {
+    let mono_ms = ctx.env.clock().now().0 / 1_000_000;
     ctx.metrics
         .partition_writes
-        .record_write(&part.partition_id, ops, mono_ms);
-    Ok(Response::new(batch_result_to_proto(
-        res,
-        return_previous_flags,
-    )?))
-}
-
-pub(super) async fn dynamic_get_many(
-    ctx: &ServerContext,
-    ns: &str,
-    ks: &str,
-    req: v1::GetManyRequest,
-) -> Result<Response<GetManyStream>, Status> {
-    ensure_active_keyspace_for(ctx, ns, ks).await?;
-    let mut encoded_keys = Vec::with_capacity(req.keys.len());
-    for key in &req.keys {
-        encoded_keys.push(tuple_key_to_encoded_bytes(Some(key))?);
-    }
-    let eventual = req.consistency == v1::ReadConsistency::Eventual as i32;
-    let mut shutdown_rx = ctx.subscribe_shutdown();
-    let mut items = Vec::with_capacity(encoded_keys.len());
-    let mut filter_errors = 0_u64;
-    for (idx, key_bytes) in encoded_keys.into_iter().enumerate() {
-        let (maybe_item, errs) = fetch_dynamic_get_many_item(
-            ctx,
-            ns,
-            ks,
-            idx,
-            key_bytes,
-            req.filter_cel.clone(),
-            eventual,
-            &mut shutdown_rx,
-        )
-        .await?;
-        filter_errors = filter_errors.saturating_add(errs);
-        if let Some(item) = maybe_item {
-            items.push(item);
-        }
-    }
-    Ok(build_dynamic_get_many_response(items, filter_errors))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_dynamic_get_many_item(
-    ctx: &ServerContext,
-    ns: &str,
-    ks: &str,
-    idx: usize,
-    key_bytes: Bytes,
-    filter_cel: Option<String>,
-    eventual: bool,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<(Option<v1::GetManyItem>, u64), Status> {
-    let Some(part) = ctx.partitions.find_for_key(ns, ks, &key_bytes).await else {
-        if eventual && let Some(wf) = ctx.warm_followers.find_for_key(ns, ks, &key_bytes).await {
-            return super::warm_follower_read::warm_get_many_item(
-                ctx,
-                &wf,
-                idx,
-                key_bytes,
-                filter_cel.as_deref(),
-            )
-            .await;
-        }
-        return Err(moved_for_keyspace(
-            ctx,
-            ns,
-            ks,
-            format!("no active local partition for {ns}/{ks} covers requested key"),
-        )
-        .await);
-    };
-    let domain_req = strata_node::doc::GetManyRequest {
-        keys: vec![key_bytes],
-        filter_cel,
-    };
-    let (res, epoch) = if let Some(stateless) = part.as_stateless() {
-        let consistency = if eventual {
-            v1::ReadConsistency::Eventual as i32
-        } else {
-            v1::ReadConsistency::Linearizable as i32
-        };
-        super::oblog::queries::oblog_get_many(ctx, stateless, &domain_req, consistency).await?
-    } else {
-        let Some((env, _, _)) = part.as_full() else {
-            return Err(Status::internal("unexpected dynamic partition backend"));
-        };
-        let mut store = lock_dynamic_store_or_shutdown(ctx, &part, shutdown_rx).await?;
-        let epoch = store.owner().head().epoch;
-        let res = if eventual {
-            run_store_op_or_cancel(
-                shutdown_rx,
-                store.get_many_eventual(env.as_ref(), &domain_req),
-            )
-            .await?
-        } else {
-            run_store_op_or_cancel(
-                shutdown_rx,
-                store.get_many_linearizable(env.as_ref(), &domain_req),
-            )
-            .await?
-        }
-        .map_err(|e| map_doc_error(&e))?;
-        drop(store);
-        (res, epoch)
-    };
-    let read_pos = Some(crate::grpc::convert::version_to_proto(
-        strata_node::doc::DocumentVersion {
-            epoch,
-            position: res.read_position,
-        },
-    ));
-    let item = match res.entries.into_iter().next() {
-        Some(entry) => Some(v1::GetManyItem {
-            request_index: u32::try_from(idx).unwrap_or(u32::MAX),
-            document: entry.document.map(stored_doc_to_proto).transpose()?,
-            read_position: read_pos,
-            filter_error: entry.filter_error,
-        }),
-        None => None,
-    };
-    Ok((item, res.filter_errors))
-}
-
-fn build_dynamic_get_many_response(
-    items: Vec<v1::GetManyItem>,
-    filter_errors: u64,
-) -> Response<GetManyStream> {
-    let (tx, rx) = mpsc::channel(items.len().clamp(1, 128));
-    tokio::spawn(async move {
-        for item in items {
-            if tx.send(Ok(item)).await.is_err() {
-                break;
-            }
-        }
-    });
-    let mut resp: Response<GetManyStream> = Response::new(Box::pin(ReceiverStream::new(rx)));
-    if filter_errors > 0
-        && let Ok(val) = tonic::metadata::MetadataValue::try_from(filter_errors.to_string())
-    {
-        resp.metadata_mut().insert("strata-filter-errors", val);
-    }
-    resp
+        .record_write(partition_id, ops, mono_ms);
 }

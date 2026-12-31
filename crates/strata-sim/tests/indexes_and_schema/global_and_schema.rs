@@ -328,6 +328,7 @@ async fn advice_merge_and_declarative_apply_schema_soft_drop_lifecycle_in_sim() 
         dry_run,
         owner_node_id: OWNER.into(),
         replica_node_ids: vec![OWNER.into()],
+        keyspace_placements: BTreeMap::new(),
     };
     let applied = apply_schema(env, make_req(vec![spec.clone()], false))
         .await

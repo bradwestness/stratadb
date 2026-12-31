@@ -293,11 +293,13 @@ impl LivenessRenewer {
         self.capabilities.draining
     }
 
-    /// Updates the capped list of degraded RF-1 partitions owned by this node.
-    pub fn set_degraded_owned(&mut self, ids: impl IntoIterator<Item = String>) {
+    /// Updates the capped list of degraded RF-1 partitions owned by this node (`true` if changed).
+    pub fn set_degraded_owned(&mut self, ids: impl IntoIterator<Item = String>) -> bool {
         let (list, truncated) = cap_owned_partition_list(ids);
+        let changed = self.degraded_owned != list || self.degraded_owned_truncated != truncated;
         self.degraded_owned = list;
         self.degraded_owned_truncated = truncated;
+        changed
     }
 
     /// Updates the capped list of `object`/`memory-object` partitions owned by this node.
@@ -307,19 +309,15 @@ impl LivenessRenewer {
         self.oblog_owned_truncated = truncated;
     }
 
-    /// Updates the capped list of remote `memory-object` partitions warm-followed by this node.
-    ///
-    /// Returns `true` if the advertised list changed.
+    /// Updates the capped list of remote `memory-object` partitions warm-followed (`true` if changed).
     pub fn set_warm_following(&mut self, ids: impl IntoIterator<Item = String>) -> bool {
         let mut sorted: Vec<String> = ids.into_iter().collect();
         sorted.sort();
         sorted.dedup();
         sorted.truncate(MAX_WARM_FOLLOWING_LEN);
-        if self.warm_following == sorted {
-            return false;
-        }
+        let changed = self.warm_following != sorted;
         self.warm_following = sorted;
-        true
+        changed
     }
 
     /// Returns the last confirmed [`VersionToken`] of this node's liveness record.

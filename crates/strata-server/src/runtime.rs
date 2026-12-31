@@ -33,6 +33,7 @@ mod catalog_runtime;
 mod compaction_runtime;
 pub(crate) mod discovery_runtime;
 pub(crate) mod dr_runtime;
+pub(crate) mod dynamic_full_runtime;
 pub(crate) mod elasticity_runtime;
 pub(crate) mod expiry_runtime;
 mod fold_runtime;

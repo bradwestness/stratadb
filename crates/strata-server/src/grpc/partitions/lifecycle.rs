@@ -52,6 +52,11 @@ impl PartitionRegistry {
         let has_stateless = prepared.iter().any(|p| p.is_stateless());
         self.register_prepared_partitions(&schema.namespace, &schema.keyspace, &prepared)
             .await?;
+        for part in &routing.partitions {
+            let _ = self
+                .ensure_passive_from_routing_locked(ctx, schema, part)
+                .await?;
+        }
         drop(mount_guard);
         if has_stateless {
             sync_oblog_owned_liveness(ctx).await;
@@ -119,6 +124,7 @@ impl PartitionRegistry {
             validate_existing_owner(&existing, &schema.namespace, &schema.keyspace)?;
             return Ok(Some(existing));
         }
+        let existing_passive = self.find_passive_by_id(&head.partition_id).await;
         open_and_activate_partition(
             ctx,
             &schema.namespace,
@@ -126,6 +132,7 @@ impl PartitionRegistry {
             head,
             token,
             doc_cfg.clone(),
+            existing_passive,
         )
         .await
     }
@@ -143,6 +150,7 @@ impl PartitionRegistry {
         {
             let mut guard = self.inner.write().await;
             for part in prepared {
+                guard.passive_replicas.remove(&part.partition_id);
                 if let Some(existing) = guard.by_id.get(&part.partition_id) {
                     validate_existing_owner(existing, namespace, keyspace)?;
                     if !Arc::ptr_eq(existing, part) {
@@ -239,12 +247,16 @@ impl PartitionRegistry {
             .index_schemas
             .get(&ns, &ks)
             .map_or_else(DocStoreConfig::default, |s| doc_config_from_schema(&s));
-        let Some(fresh) = open_and_activate_partition(ctx, &ns, &ks, head, token, doc_cfg).await?
+        let existing_passive = self.find_passive_by_id(partition_id).await;
+        let Some(fresh) =
+            open_and_activate_partition(ctx, &ns, &ks, head, token, doc_cfg, existing_passive)
+                .await?
         else {
             sync_oblog_owned_liveness(ctx).await;
             return Ok(());
         };
         let mut guard = self.inner.write().await;
+        guard.passive_replicas.remove(partition_id);
         guard.by_id.insert(partition_id.to_owned(), fresh);
         let entry = guard.by_keyspace.entry((ns, ks)).or_default();
         if !entry.iter().any(|id| id == partition_id) {

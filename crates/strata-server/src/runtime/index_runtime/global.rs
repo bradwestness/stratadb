@@ -247,6 +247,14 @@ async fn ensure_global_index_partitions(
         name: "__source_key".to_owned(),
         level_type: KeyLevelKind::Bytes,
     });
+    let (owner_node_id, replica_node_ids) =
+        crate::grpc::admin_service::placement::plan_dynamic_keyspace_placement(
+            ctx,
+            schema.tier_profile,
+            true,
+        )
+        .await
+        .map_err(|status| anyhow::anyhow!("plan global index placement: {status}"))?;
     let created = create_keyspace_catalog(
         ctx.env.as_ref(),
         CreateKeyspaceParams {
@@ -262,8 +270,8 @@ async fn ensure_global_index_partitions(
             default_ttl_s: None,
             indexes: Vec::new(),
             initial_partition_id: String::new(),
-            owner_node_id: ctx.node_id.clone(),
-            replica_node_ids: vec![ctx.node_id.clone()],
+            owner_node_id,
+            replica_node_ids,
             if_not_exists: true,
         },
     )
@@ -271,6 +279,7 @@ async fn ensure_global_index_partitions(
     ctx.partitions
         .mount_keyspace_partitions(ctx, &created.schema, &created.routing)
         .await?;
+    crate::grpc::admin_service::placement::notify_routing_head_changed(ctx, &created.routing).await;
     let mounted = ctx
         .partitions
         .list_for_keyspace(&schema.namespace, &idx_ks)

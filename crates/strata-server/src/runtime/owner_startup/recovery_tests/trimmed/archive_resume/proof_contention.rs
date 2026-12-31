@@ -44,9 +44,9 @@ async fn deferred_archive_repairs_an_interrupted_append_after_proof_timeout() {
             .unwrap();
         ctx.trigger_shutdown();
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(worker, wait_for_receipt)
-    })
+    }))
     .await
     .unwrap();
     result.unwrap();

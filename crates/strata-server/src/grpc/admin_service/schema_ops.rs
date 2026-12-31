@@ -54,6 +54,8 @@ pub(super) async fn apply_schema_op(
         req.expected_schema_versions.into_iter().collect();
     let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
     let reload_ns = namespace.clone();
+    let (owner_node_id, replica_node_ids, keyspace_placements) =
+        plan_schema_placements(ctx, &desired).await?;
     let params = ApplySchemaParams {
         generation: ctx.generation(),
         namespace: namespace.clone(),
@@ -62,8 +64,9 @@ pub(super) async fn apply_schema_op(
         expected_schema_versions,
         drop_grace_ms,
         dry_run: req.dry_run,
-        owner_node_id: ctx.node_id.clone(),
-        replica_node_ids: vec![ctx.node_id.clone()],
+        owner_node_id,
+        replica_node_ids,
+        keyspace_placements,
     };
 
     // 1. Validate schema changes (expected_schema_versions, immutable fields, REJECT items)
@@ -104,6 +107,26 @@ pub(super) async fn apply_schema_op(
     }
 
     Ok(apply_report_to_proto(report))
+}
+
+type SchemaPlacementPlan = (String, Vec<String>, BTreeMap<String, (String, Vec<String>)>);
+
+async fn plan_schema_placements(
+    ctx: &ServerContext,
+    desired: &[DesiredKeyspaceSpec],
+) -> Result<SchemaPlacementPlan, Status> {
+    let mut keyspace_placements = BTreeMap::new();
+    for spec in desired {
+        let placement =
+            super::placement::plan_dynamic_keyspace_placement(ctx, spec.tier_profile, false)
+                .await?;
+        keyspace_placements.insert(spec.keyspace.clone(), placement);
+    }
+    let (owner_node_id, replica_node_ids) = desired
+        .first()
+        .and_then(|d| keyspace_placements.get(&d.keyspace).cloned())
+        .unwrap_or_else(|| (ctx.node_id.clone(), vec![ctx.node_id.clone()]));
+    Ok((owner_node_id, replica_node_ids, keyspace_placements))
 }
 
 fn apply_report_to_proto(
@@ -163,6 +186,7 @@ async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
                 .partitions
                 .mount_keyspace_partitions(ctx, schema, &routing)
                 .await;
+            super::placement::notify_routing_head_changed(ctx, &routing).await;
         }
     }
 }

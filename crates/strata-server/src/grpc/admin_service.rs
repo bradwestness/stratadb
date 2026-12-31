@@ -20,6 +20,7 @@ mod consumer_ops;
 pub(crate) mod dr_ops;
 mod helpers;
 mod ops_admin;
+pub(crate) mod placement;
 mod profile_switch;
 mod schema_ops;
 mod split_ops;
