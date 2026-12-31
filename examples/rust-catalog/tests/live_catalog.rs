@@ -93,11 +93,7 @@ async fn assert_schema_admin_rpcs(catalog: &CatalogService) {
         .list_keyspaces("default")
         .await
         .expect("list keyspaces");
-    assert!(ks_list.iter().any(|k| {
-        k.keyspace
-            .as_ref()
-            .is_some_and(|r| r.keyspace == "products")
-    }));
+    assert!(ks_list.iter().any(|k| k.keyspace.keyspace == "products"));
     let products_ref = stratadb_client::KeyspaceRef::new("default", "products");
     let consumers = catalog
         .client()

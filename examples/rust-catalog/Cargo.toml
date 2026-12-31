@@ -15,7 +15,6 @@ maud = { version = "0.28", features = ["axum"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 strata-keys = { package = "stratadb-keys", path = "../../crates/strata-keys" }
-strata-proto = { package = "stratadb-proto", path = "../../crates/strata-proto" }
 strata-server = { package = "stratadb-server", path = "../../crates/strata-server" }
 stratadb-client = { path = "../../crates/strata-client" }
 tempfile = "3.19"

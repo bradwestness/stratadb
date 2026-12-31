@@ -2043,7 +2043,6 @@ dependencies = [
  "serde_json",
  "stratadb-client",
  "stratadb-keys",
- "stratadb-proto",
  "stratadb-server",
  "tempfile",
  "tokio",
@@ -2060,6 +2059,7 @@ dependencies = [
  "bytes",
  "futures",
  "rand",
+ "ring",
  "serde",
  "serde_json",
  "stratadb-host",
@@ -2111,6 +2111,21 @@ dependencies = [
  "serde",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "stratadb-kms"
+version = "0.4.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stratadb-node",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2166,6 +2181,7 @@ dependencies = [
  "stratadb-cloud",
  "stratadb-host",
  "stratadb-keys",
+ "stratadb-kms",
  "stratadb-node",
  "stratadb-proto",
  "stratadb-substrate",
