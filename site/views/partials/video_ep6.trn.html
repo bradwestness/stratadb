@@ -1,0 +1,79 @@
+  <section id="scale-to-zero-vs-full" class="section">
+    <div class="container">
+      <div class="section-eyebrow">Episode 6 &middot; Storage Tiers, Benchmarks &amp; Cost</div>
+      <h2>Scale-to-Zero vs. Full Tier</h2>
+      <p class="section-lead">
+        Compare StrataDB's three composable storage tiers (<code>object</code>, <code>memory-object</code>, and
+        <code>full</code>) live with <code>strata-bench</code> over VersityGW S3, watch a live 492 ms stateless
+        scale-to-zero <code>STFN</code> cold start with RPO 0, and break down S3 request cost trade-offs vs. local
+        NVMe replication.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/2Hmq7Kavrt0?rel=0"
+            title="Scale-to-Zero vs. Full Tier: Live Storage Tier Benchmarks &amp; 492 ms Cold Start in StrataDB"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Scale-to-Zero vs. Full Tier &middot; 2:46</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/2Hmq7Kavrt0" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=0" rel="noopener"><code>0:00</code> <span>Intro: Scale-to-Zero vs. Full Tier</span></a></li>
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=2" rel="noopener"><code>0:02</code> <span>Three Composable Storage Tiers in One Engine</span></a></li>
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=38" rel="noopener"><code>0:38</code> <span>Live strata-bench: object vs. memory-object vs. full</span></a></li>
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=80" rel="noopener"><code>1:20</code> <span>Stateless Cold-Start &amp; STFN Takeover in 492 ms</span></a></li>
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=110" rel="noopener"><code>1:50</code> <span>Object-Store Cost Trade-Offs &amp; Per-Keyspace Tiering</span></a></li>
+            <li><a href="https://youtu.be/2Hmq7Kavrt0?t=143" rel="noopener"><code>2:23</code> <span>Benchmark Locally &amp; Next in the Series</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Live Numbers &amp; Command</span>
+          </h3>
+          <p>
+            Run the live stateless cold-start scenario on Podman or Docker with zero local disks mounted.
+          </p>
+          <ul class="card-list">
+            <li>Cold start: <code>./scripts/run-cluster-integration.sh --mode container --scenarios stateless</code></li>
+            <li>Stateless STFN takeover: <code>492 ms</code> to <code>/readyz 200 OK</code> (RPO 0)</li>
+            <li>Full vs. object OLTP: <code>10.2x</code> lower P50 latency (<code>51.2 ms</code> vs. <code>520.2 ms</code>)</li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/2Hmq7Kavrt0" rel="noopener">
+              <span>Watch Episode 6 on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="../#tiers">
+              <span>Compare Storage Tiers</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
