@@ -111,7 +111,9 @@ export function mapHttpStatusToError(
     kind = "NotOwner";
   } else if (status === 409 && reason === "IDEMPOTENCY_CONFLICT") {
     kind = "IdempotencyConflict";
-  } else if ((status === 409 || status === 412) && reason === "CONDITION_FAILED") {
+  } else if (
+    (status === 409 || status === 412) && reason === "CONDITION_FAILED"
+  ) {
     kind = "ConditionFailed";
   } else if (status === 409) {
     kind = "VersionConflict";
