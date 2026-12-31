@@ -144,7 +144,31 @@ Stateless profiles reuse the **exact same unified per-retention-class segment up
 1. **Commit path & cost-conscious flush tick:** Each node runs its shared per-retention-class segment uploader with a configurable flush tick (`100 ms` default economy-friendly tick, tunable from `25 ms` for low latency up to `1000 ms` for low-cost trickle workloads; **zero `PUT`s emitted when idle** for true `$0` scale-to-zero) and `max_in_flight` up to `4` concurrent `16 MiB` `PutMode::Create` uploads.
 2. **Prefix commit rule:** Entries commit ONLY once the contiguous landed `seq` prefix covers their segment AND the partition epoch is activated (`joint_replicas == null`). Parallel puts hide object-store latency while contiguous prefix commits prevent a gap from hiding an acknowledged write.
 3. **Takeover & fencing:** Every `object`/`memory-object` epoch activates before committing. On owner expiry, candidates (warm `followers` in head order, then capable nodes by rendezvous rank; using the archive discovery scan in §5.3) bump the dead owner's `node_epoch`, place a create-only `STFN` fence at the **first gap** in every retention class for each incarnation since activation, replay trusted frames, take over, and activate.
-4. **Warm followers (`memory-object`):** `0..=2` followers (default `1`) recorded in `head.followers` tail committed frames from the owner via `Follow` stream, keeping hot memtables for sub-millisecond `EVENTUAL` reads and near-instant failover without participating in write quorums.
+4. **Warm followers (`memory-object`):** `0..=2` followers (default `1`) automatically attach to peer-owned `memory-object` partitions via `PeerReplication::Follow` (advertising up to 64 followed partition IDs in `LivenessRecord.warm_following`), applying committed `STLE` frames into their local LRU-bounded overlay + cold SST base for sub-millisecond same-zone `EVENTUAL` reads and prioritized takeover ordering without participating in write quorums.
+5. **Decentralized Auto-Split, Rebalancing & Zero-Fence Cooperative Handoff:**
+   - **Auto-split (`AutoSplitTrigger`):** Partition owners monitor both storage/memtable size and sustained write throughput (`AutoSplitTrigger::WriteQps`, default `2,000` writes/s sustained for `30 s`). When triggered, stateless owners perform a metadata-only zero-copy split (`execute_stateless_split`) and assign the right child directly to the least-loaded live peer hosting the same profile.
+   - **Profile-segregated rebalancing:** Background `elasticity_runtime` balances partition counts across live pods of matching capability (`plan_rebalance_with_replica_constraint`), pausing automatically whenever `UpgradeGate.paused == true`.
+   - **Zero-fence cooperative handoff (`folded_handoff_epoch`):** During rebalancing or `DrainNode` scale-in, a stateless owner folds its dirty overlay to SST (`fold_to_sst`), advances `head.json` via CAS (`PartitionHead::next_stateless_handoff`) stamping `folded_handoff_epoch = old_epoch`, updates catalog routing via CAS, and hands off in `~50 ms` without placing `STFN` archive fences on its still-live shared canonical archive stream. On scale-to-zero (`0` surviving peers), `DrainNode` folds all dirty overlays cleanly and flushes competing-consumer checkpoints before exit; `DrainNode(drain=false)` re-activates assigned partitions in the same incarnation without self-fencing.
+
+---
+
+## 6.5 Brokerless Competing-Consumer Dispatcher (`StrataFeed::Consume`)
+
+To let consumer fleets scale beyond physical partition counts (including KEDA `0 -> N -> 0`) without an external broker, each partition owner runs an on-demand, deterministic `CompetingDispatcher` per active `(partition_id, consumer_group)`:
+
+1. **Dispatch Modes:**
+   - `KEY_STICKY` (default): At most one record per encoded document key is in flight at any time across all workers. Distinct keys on the same partition dispatch concurrently across `N` workers (`N >> P`), preserving strict per-key ordering while unlocking horizontal parallelism.
+   - `UNORDERED`: Maximum concurrency up to `max_in_flight` even for repeated writes to a single hot key (for idempotent/commutative handlers).
+2. **Bounded Out-of-Order Ack-Bitmap Durability:**
+   - `AckTracker` tracks completed `(position, op_index)` entries above `contiguous_watermark` in a bounded bitmap (`max_window = 4,096` entries; backpressure pauses further dispatch if the head entry stalls unacked past the window).
+   - State (`contiguous_watermark`, acked offsets, delivery attempt counts, and `sealed_children` progress) persists to object storage at `gen-{g}/consumers/{ns}/{ks}/dispatch/{consumer}/{pid}.json` via strict CAS on periodic flush (`1 s` or `64` acks) and synchronously on `DrainNode` / graceful shutdown.
+   - On owner crash or handoff, the new owner reloads the persisted bitmap (at-least-once delivery for un-flushed in-flight items; completed items beyond the watermark are skipped).
+3. **Visibility Timeouts, Graceful Scale-In & Poison DLQ:**
+   - Each leased record carries a monotonic `visibility_timeout_ms` (default `30 s`, extendable via `ExtendLease`). On worker crash or timeout expiry, the record re-enters the dispatch queue with `attempts + 1`.
+   - On graceful `Drain` (or `preStop` scale-in), all leases held by the exiting worker are released immediately and their delivery attempt counts are **refunded** so scale-in never causes false poison dead-lettering.
+   - Records reaching `max_delivery_attempts` (default `5`) or explicit `Nack(requeue = false)` transition to `PendingDeadLetter`; the server durably writes `PoisonChange` to `{ks}.deadletter.{consumer}` before calling `confirm_dead_lettered` to advance the bitmap.
+4. **KEDA Metrics (Scale-From-Zero Safe):**
+   - Partition owners expose `strata_consumer_lag_entries{namespace,keyspace,consumer_group,partition_id}`, `strata_consumer_in_flight{...}`, and `strata_consumer_dlq_total{...}` on `/metrics` and OTLP. Lag is computed dynamically against the partition's live `commit_position` even when `0` workers are connected, enabling direct KEDA `0 -> N` scale-up.
 
 ---
 
@@ -194,7 +218,7 @@ Internal node-to-node HTTP/2 gRPC service (`proto/strata/peer/v1/peer.proto`), m
 | `ReadIndex` | Unary | Confirms `epoch` against replica `promised_epoch` for linearizable owner reads (`I5`). |
 | `Heartbeat` | Unary | Bidirectional `50 ms` liveness & clock-offset probe carrying sender `wall_clock_us` and per-partition `(epoch, commit_position)` summaries. `BeatStatus::Ok` at owner epoch counts toward quorum liveness; unpromised higher epochs return `NOT_PROMISED`. |
 | `HeadChanged` | Unary | Advisory hint (`TAKEOVER`, `HANDOFF`, `SPLIT`, `PROFILE`) prompting the receiver to re-read `head.json` immediately instead of waiting for the `30 s` refresh timer. |
-| `Follow` | Server stream | Streams committed `STLE` frames to warm `memory-object` followers (`Phase 2`). |
+| `Follow` | Server stream | Streams committed `STLE` frames to warm `memory-object` followers (`warm_follower_runtime`). |
 
 Internal peer enums fail closed at zero (`PEER_RESULT_UNSPECIFIED = 0`, `HEAD_CHANGE_REASON_UNSPECIFIED = 0`, `FETCH_MODE_COMMITTED = 0`).
 
@@ -220,4 +244,7 @@ Internal peer enums fail closed at zero (`PEER_RESULT_UNSPECIFIED = 0`, `HEAD_CH
 | Backpressure: upload lag | `2 s` soft / `10 s` hard |
 | Backpressure: fold lag | flush age + `60 s` soft / + `10 min` hard |
 | Backpressure: replica lag | `1 s` soft / `10 s` hard |
+| Stateless auto-split sustained write QPS / duration | `2,000` writes/s / `30 s` |
+| Competing-consumer visibility timeout / ack bitmap window | `30 s` / `4,096` entries |
+| Competing-consumer checkpoint flush cadence | `1 s` or `64` acks (plus sync on `DrainNode`) |
 | Backpressure: memtable memory & unuploaded local disk | `50%` soft / `80%` hard |

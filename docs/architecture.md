@@ -119,9 +119,30 @@ sequenceDiagram
     Note over O: Child partitions serve traffic immediately (zero SST copying)
 ```
 
+## Consumer Modes & Trade-Offs (Zero External Broker)
+
+StrataDB decouples horizontal consumer concurrency from physical partition count without running Kafka, RabbitMQ, or Service Bus. Choose the mode matching your ordering and latency needs:
+
+| Mode | Ordering Guarantee | Max Parallel Workers | Hot-Key Behavior | Rebalance / Lease Contention | Scale-to-Zero (`0 -> N -> 0`) | Best For |
+|---|---|---|---|---|---|---|
+| **`Consume(KEY_STICKY)`** *(default competing)* | **Strict per-key** (at most 1 in-flight record per key across all workers) | **Unlimited** (`N >> P`, decoupled from physical partitions) | Serializes updates to the same hot key; distinct keys fan out freely | **None** — server-side credit pull + bounded ack bitmap (`4,096` window) | **Yes** (KEDA on `strata_consumer_lag_entries`; `Drain` refunds attempts) | General event-driven workers, KEDA autoscaling, projections, webhooks |
+| **`Consume(UNORDERED)`** | None (at-least-once) | **Unlimited** (`N >> P` even on a single hot key) | Maximum concurrency across repeated writes to the same key | **None** — credit pull + bounded ack bitmap | **Yes** (KEDA on `strata_consumer_lag_entries`) | Idempotent/commutative workloads (search indexing, cache busting, fan-out notifications) |
+| **`Subscribe` + `LiveFeedProcessor`** | **Strict per-partition** (cross-key commit order within a partition) | `<= P` (1 active owner per partition via `{ks}.leases.{consumer}`) | Same as partition limit | Low (`10 s` renew, max 1 steal/tick, instant release on `stop()`) | Possible with `minReplicaCount: 0` (scales up to `P`) | Cross-key transactional projections, ordered ledgers, CDC sinks requiring partition order |
+| **`Watch`** | Live state transitions (`ENTERED` / `UPDATED` / `LEFT`) | Per-subscriber (independent) | Coalesced into live state transitions | None (stateless subscription) | Client-managed | Live UI queries, cache sync, alerting on CEL predicate membership |
+
+## Host Scaling Profiles & Trade-Offs (`strata-node` Compute)
+
+Every keyspace selects one of three storage profiles. Stateless (`object` / `memory-object`) and disk-backed (`full`) pods can run side by side in the same cluster and migrate live via `ApplySchema`:
+
+| Profile | K8s Workload | Write Latency | Read Latency (`EVENTUAL` / `LINEARIZABLE`) | Elastic Host Scaling (KEDA) | Scale-to-Zero | Memory Bounds | Failover (RPO / RTO) |
+|---|---|---|---|---|---|---|---|
+| **`object`** | Stateless `Deployment` (no PVCs) | ~25–60 ms (object-store commit, idle-silent) | Cold SST + bounded LRU / coalesced liveness `GET` | **Fast** — auto-split (`2,000` QPS/30 s) + `~50 ms` zero-fence handoff on `DrainNode` | **Yes (`$0` idle PUTs)** | Bounded LRU SST cache + overlay fold | `RPO 0` / ~15–20 s crash, `~50 ms` drain |
+| **`memory-object`** | Stateless `Deployment` (no PVCs) | ~25–60 ms (object-store commit, idle-silent) | **Sub-ms same-zone** via remote warm followers (`Follow`) / coalesced liveness `GET` | **Fast** — new pods attach as warm followers immediately to absorb read spikes, then adopt split partitions | **Yes (`$0` idle PUTs)** | Bounded LRU + warm overlay pruned after fold | `RPO 0` / prioritized warm-follower takeover |
+| **`full`** | `StatefulSet` (NVMe / block PVC per pod) | **~1–3 ms** (RF-2/RF-3 disk quorum + async L3 archive) | **Sub-ms same-zone** from local/peer replica / quorum `ReadIndex` | Planned scale-out (PVCs + learner catch-up; `15–60 s` regrow hysteresis) | No (persistent journal volumes) | Bounded memtable (`50%` soft / `80%` hard backpressure) | `RPO 0` / `2 s` shrink, ~15–20 s owner loss |
+
 ## Change Feed Across Splits
 
-1. Consumers stream committed entries directly from partition replicas (or archived segments for older cursors).
+1. Consumers stream committed entries directly from partition owners/replicas (or archived segments for older cursors) via `Subscribe` (strict partition order) or `Consume` (brokerless competing consumers with `KEY_STICKY` or `UNORDERED` dispatch).
 2. Deletes of existing documents always include the previous document image and a tombstone marker.
-3. When a consumer reaches a `Seal(N)` entry on a split parent, the server returns `Sealed { children: [child_L, child_R], split_at: N }`.
-4. The SDK seamlessly expands the cursor set to both children starting at `N + 1`, preserving per-key ordering without duplicating or dropping records.
+3. When a partition splits at `Seal(N)`, `Subscribe` emits `Sealed { children: [child_L, child_R], split_at: N }` and `Consume` emits `PartitionSealed` once all pre-seal deliveries are acked or dead-lettered.
+4. SDKs seamlessly expand cursors and worker sessions to both children starting at `N + 1`, preserving ordering without duplicating or dropping records.

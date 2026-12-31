@@ -132,6 +132,139 @@ redundancy = "multi-zone"
 
 Because `object` and `memory-object` keyspaces require **no local disk**, nodes can run as plain stateless containers on Fly.io, Google Cloud Run, AWS ECS Fargate, Nomad, or a Kubernetes `Deployment` — scaling horizontally or to zero with `RPO 0`.
 
+### Elastic Autoscaling with KEDA (Consumer Fleets & Stateless `strata-node` Hosts)
+
+StrataDB supports **two independent KEDA autoscaling loops** with zero external broker and zero partition-count ceiling (see [architecture.md](architecture.md#consumer-modes--trade-offs-zero-external-broker) for full mode & profile trade-offs):
+
+1. **Consumer Worker Fleet (`CompetingFeedConsumer`):** Scale workers `0 -> N -> 0` on `strata_consumer_lag_entries` regardless of how many physical partitions exist. `KEY_STICKY` (default) preserves strict per-key ordering while distributing distinct keys across every replica; `Drain` on `SIGTERM` releases leases immediately with delivery-attempt refund.
+2. **Stateless `strata-node` Host Fleet (`memory-object` / `object`):** Scale host pods on `strata_partition_write_qps` and `strata_upload_lag_ms`. New `memory-object` pods attach as remote warm followers (`Follow`) to absorb same-zone `EVENTUAL` read spikes immediately, while sustained hot partitions (`>= 2,000` writes/s for `30 s`) auto-split and rebalance onto new pods. On scale-in, calling `StrataAdmin/DrainNode` before termination executes a `~50 ms` zero-fence cooperative handoff (or clean SST fold on scale-to-zero), while `SIGTERM` cleanly flushes dispatchers and oblog uploaders.
+
+#### 1. Stateless `strata-node` Deployment + `DrainNode` + KEDA `ScaledObject`
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: strata-stateless
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: strata-stateless }
+  template:
+    metadata:
+      labels: { app: strata-stateless }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: strata-node
+          image: ghcr.io/bradwestness/stratadb:latest
+          args: ["start", "--profile", "memory-object", "--http-addr", "0.0.0.0:8080"]
+          env:
+            - name: STRATA_STORE_URL
+              value: "s3://my-strata-prod?region=us-west-2"
+            - name: STRATA_NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: STRATA_ZONE
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          ports:
+            - { name: grpc, containerPort: 7000 }
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          # Optional zero-fence pre-drain hook (when using a shell-enabled image or sidecar;
+          # the distroless image omits /bin/sh and relies on SIGTERM flushing or external
+          # POST /strata.v1.StrataAdmin/DrainNode calls):
+          # lifecycle:
+          #   preStop:
+          #     exec:
+          #       command:
+          #         - /bin/sh
+          #         - -c
+          #         - >-
+          #           curl -fsS -X POST http://127.0.0.1:8080/strata.v1.StrataAdmin/DrainNode
+          #           -H "Content-Type: application/json"
+          #           -d "{\"node_id\":\"$STRATA_NODE_ID\",\"drain\":true,\"reason\":\"k8s-prestop-scale-in\"}"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: strata-stateless-scaler
+spec:
+  scaleTargetRef:
+    name: strata-stateless
+  minReplicaCount: 0 # set >= 2 for zero cold-start warm followers across AZs
+  maxReplicaCount: 32
+  cooldownPeriod: 180
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring:9090
+        query: sum(strata_partition_write_qps)
+        threshold: "1500"
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring:9090
+        query: max(strata_upload_lag_ms)
+        threshold: "1500"
+```
+
+#### 2. Brokerless Competing-Consumer Worker Fleet + KEDA `ScaledObject`
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-fulfillment-workers
+spec:
+  replicas: 0
+  selector:
+    matchLabels: { app: order-fulfillment-workers }
+  template:
+    metadata:
+      labels: { app: order-fulfillment-workers }
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: worker
+          image: my-registry/order-fulfillment-worker:latest
+          env:
+            - name: STRATA_ENDPOINT
+              value: "http://strata-stateless.default.svc:7000"
+            - name: STRATA_CONSUMER_GROUP
+              value: "fulfillment-workers"
+            - name: STRATA_CONSUME_MODE
+              value: "key_sticky" # or "unordered" for maximum hot-key concurrency
+          # Handler calls consumer.drain() on SIGTERM so in-flight leases release with attempt refund.
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: order-fulfillment-workers-scaler
+spec:
+  scaleTargetRef:
+    name: order-fulfillment-workers
+  minReplicaCount: 0
+  maxReplicaCount: 100 # scales freely beyond physical partition count
+  pollingInterval: 10
+  cooldownPeriod: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring:9090
+        query: >-
+          sum(strata_consumer_lag_entries{namespace="storefront",keyspace="orders",consumer_group="fulfillment-workers"})
+        threshold: "50" # target ~50 lagged entries per replica
+        activationThreshold: "1" # wakes from 0 -> 1 as soon as 1 entry lags
+```
+
 ### Kubernetes (`full` Profile)
 
 For millisecond commits (`full` profile), run a cloud-agnostic `StatefulSet` with:
