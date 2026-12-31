@@ -1,7 +1,5 @@
 //! Protobuf conversions for `StrataFeed` change events, cursors, and delete reasons.
 
-use std::num::NonZeroU64;
-
 use strata_node::catalog::load_latest_routing;
 use strata_node::coord::PartitionHead;
 use strata_node::doc::DeleteReason;
@@ -14,8 +12,6 @@ use tonic::Status;
 use super::ServerContext;
 use super::convert::{encoded_bytes_to_tuple_key, version_to_proto};
 use super::status::not_owner_status;
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 pub(super) fn feed_item_to_proto(item: FeedItem) -> v1::SubscribeItem {
     let inner = match item {
@@ -95,8 +91,7 @@ pub(super) async fn ensure_partition_belongs_to_keyspace(
         return Ok(());
     }
     let store = ctx.env.primary_store();
-    if let Ok((table, _)) =
-        load_latest_routing(store, DEFAULT_GENERATION, namespace, keyspace).await
+    if let Ok((table, _)) = load_latest_routing(store, ctx.generation(), namespace, keyspace).await
         && table
             .partitions
             .iter()

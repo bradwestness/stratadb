@@ -1,6 +1,5 @@
 //! Live `strata.v1.StrataFeed` gRPC service backed by `strata_node::feed` (`I8`).
 
-use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Weak;
 
@@ -29,7 +28,6 @@ use super::{
     wait_for_shutdown,
 };
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 
 /// Concrete `strata.v1.StrataFeed` gRPC service mounted on `strata-server`.
@@ -215,7 +213,7 @@ impl StrataFeed for StrataFeedService {
             .collect();
         let updated_count = save_consumer_checkpoints(
             tracked.ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            tracked.ctx.generation(),
             ns,
             ks,
             &req.consumer_group,
@@ -257,7 +255,7 @@ impl StrataFeed for StrataFeedService {
             .map_err(|e| map_proto_error(&e))?;
         let cursors = load_consumer_checkpoints(
             tracked.ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            tracked.ctx.generation(),
             ns,
             ks,
             &req.consumer_group,
@@ -286,7 +284,7 @@ async fn resolve_request_start(
         Some(v1::subscribe_request::StartFrom::FromCheckpoint(true)) => {
             let cursors = load_consumer_checkpoints(
                 ctx.env.primary_store(),
-                DEFAULT_GENERATION,
+                ctx.generation(),
                 namespace,
                 keyspace,
                 &req.consumer_group,
@@ -319,7 +317,7 @@ pub(super) async fn ensure_hosted_keyspace_or_moved(
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_latest_routing(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+        res = load_latest_routing(ctx.env.primary_store(), ctx.generation(), ns, ks) => {
             res.ok().map(|(table, _)| table)
         }
     };
@@ -341,7 +339,7 @@ async fn resolve_feed_images(
 ) -> FeedImagePolicy {
     match load_keyspace_schema(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         namespace,
         keyspace,
     )

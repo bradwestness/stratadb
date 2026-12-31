@@ -1,7 +1,5 @@
 //! `StrataAdmin` consumer-group RPC handlers (`EnsureConsumer`, `ListConsumers`, `DropConsumer`).
 
-use std::num::NonZeroU64;
-
 use strata_node::catalog::{
     DEFAULT_CONSUMER_GROUP_TTL_MS, EnsureConsumerParams, drop_consumer, ensure_consumer,
     list_consumers,
@@ -17,8 +15,6 @@ use tonic::Status;
 
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
-
 pub(super) async fn ensure_consumer_op(
     ctx: &ServerContext,
     req: v1::EnsureConsumerRequest,
@@ -27,13 +23,14 @@ pub(super) async fn ensure_consumer_op(
     validate_ensure_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
     let (namespace, keyspace) =
         validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let generation = ctx.generation();
     let principal = if req.principal.is_empty() {
         "anonymous".to_owned()
     } else {
         req.principal
     };
     let params = EnsureConsumerParams {
-        generation: DEFAULT_GENERATION,
+        generation,
         namespace: namespace.to_owned(),
         keyspace: keyspace.to_owned(),
         consumer: req.consumer_group,
@@ -53,20 +50,10 @@ pub(super) async fn ensure_consumer_op(
     for internal_ks in [&outcome.lease_keyspace, &outcome.deadletter_keyspace] {
         let store = ctx.env.primary_store();
         if let (Ok((schema, _)), Ok((routing, _))) = (
-            strata_node::catalog::load_keyspace_schema(
-                store,
-                DEFAULT_GENERATION,
-                namespace,
-                internal_ks,
-            )
-            .await,
-            strata_node::catalog::load_latest_routing(
-                store,
-                DEFAULT_GENERATION,
-                namespace,
-                internal_ks,
-            )
-            .await,
+            strata_node::catalog::load_keyspace_schema(store, generation, namespace, internal_ks)
+                .await,
+            strata_node::catalog::load_latest_routing(store, generation, namespace, internal_ks)
+                .await,
         ) {
             let _ = ctx
                 .partitions
@@ -99,7 +86,7 @@ pub(super) async fn list_consumers_op(
         }
         res = list_consumers(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             namespace,
             keyspace,
             now_ms,
@@ -140,7 +127,7 @@ pub(super) async fn drop_consumer_op(
         }
         res = drop_consumer(
             ctx.env.as_ref(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             namespace,
             keyspace,
             &req.consumer_group,
@@ -149,6 +136,10 @@ pub(super) async fn drop_consumer_op(
             res.map_err(|e| map_catalog_error(&e))?
         }
     };
+    ctx.unmount_internal_keyspace(namespace, &report.lease_keyspace)
+        .await;
+    ctx.unmount_internal_keyspace(namespace, &report.deadletter_keyspace)
+        .await;
     Ok(v1::DropConsumerResponse {
         dropped: report.dropped,
     })

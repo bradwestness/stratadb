@@ -20,8 +20,7 @@ use crate::grpc::ServerContext;
 
 use super::split_recovery::reconcile_pending_splits;
 use super::{
-    DEFAULT_GENERATION, MountedPartition, PartitionRegistry, open_and_activate_partition,
-    validate_existing_owner,
+    MountedPartition, PartitionRegistry, open_and_activate_partition, validate_existing_owner,
 };
 
 impl PartitionRegistry {
@@ -207,7 +206,7 @@ impl PartitionRegistry {
     /// Discovers and mounts active catalog keyspaces and split children owned by `ctx.node_id` on
     /// startup, propagating catalog/mount errors rather than exposing a half-mounted node.
     pub async fn mount_catalog_on_startup(&self, ctx: &ServerContext) -> Result<()> {
-        let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), DEFAULT_GENERATION)
+        let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation())
             .await
             .context("list catalog keyspace schemas on startup")?;
         for schema in schemas {
@@ -223,7 +222,7 @@ impl PartitionRegistry {
             }
             let routing = match load_latest_routing(
                 ctx.env.primary_store(),
-                DEFAULT_GENERATION,
+                ctx.generation(),
                 &schema.namespace,
                 &schema.keyspace,
             )
@@ -260,7 +259,7 @@ impl PartitionRegistry {
     ) -> Result<PurgeReport, CatalogError> {
         let store = ctx.env.primary_store();
         let now_ms = ctx.env.clock().wall().0 / 1_000;
-        let schemas = list_all_keyspace_schemas(store, DEFAULT_GENERATION).await?;
+        let schemas = list_all_keyspace_schemas(store, ctx.generation()).await?;
 
         let mut report = PurgeReport::default();
         let mut surviving = BTreeSet::new();
@@ -277,7 +276,7 @@ impl PartitionRegistry {
             }
             match purge_expired_keyspace(
                 ctx.env.as_ref(),
-                DEFAULT_GENERATION,
+                ctx.generation(),
                 &schema.namespace,
                 &schema.keyspace,
                 now_ms,
@@ -309,6 +308,34 @@ impl PartitionRegistry {
         Ok(report)
     }
 
+    /// Unmounts `(namespace, keyspace)` under `mount_lock` ONLY if object storage confirms the
+    /// keyspace schema is missing or no longer `Active`, preventing a racing `DropConsumer` or
+    /// idle sweep from clobbering a concurrently recreated live consumer keyspace.
+    pub async fn unmount_keyspace_if_absent(
+        &self,
+        ctx: &ServerContext,
+        namespace: &str,
+        keyspace: &str,
+    ) -> bool {
+        let _mount_guard = self.mount_lock.lock().await;
+        let still_active = matches!(
+            load_keyspace_schema(
+                ctx.env.primary_store(),
+                ctx.generation(),
+                namespace,
+                keyspace,
+            )
+            .await,
+            Ok((schema, _)) if schema.state == KeyspaceState::Active
+        );
+        if still_active {
+            return false;
+        }
+        self.unmount_keyspace_locked(Some(ctx.env.as_ref()), namespace, keyspace)
+            .await;
+        true
+    }
+
     async fn unmount_purged_keyspace(&self, ctx: &ServerContext, ns: &str, ks: &str) {
         self.unmount_keyspace_with_env(Some(ctx.env.as_ref()), ns, ks)
             .await;
@@ -336,7 +363,7 @@ impl PartitionRegistry {
                 continue;
             }
             if matches!(
-                load_keyspace_schema(store, DEFAULT_GENERATION, &ns, &ks).await,
+                load_keyspace_schema(store, ctx.generation(), &ns, &ks).await,
                 Err(CatalogError::KeyspaceNotFound { .. })
             ) {
                 self.unmount_purged_keyspace(ctx, &ns, &ks).await;
@@ -377,6 +404,7 @@ async fn ensure_or_load_dynamic_head(
             replicas.insert(ctx.node_id.clone());
             let mut head =
                 PartitionHead::initial(&part.partition_id, &ctx.node_id, replicas, now_ms)?;
+            head.generation = ctx.generation().get();
             head.range = Some(KeyRangeHex {
                 min_key_hex: part.min_key_hex.clone(),
                 max_key_hex: part.max_key_hex.clone(),

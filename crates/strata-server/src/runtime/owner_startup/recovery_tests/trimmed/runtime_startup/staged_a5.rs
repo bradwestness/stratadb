@@ -201,10 +201,16 @@ pub(super) async fn start_reclaimed_archive(
 ) {
     let policy = TakeoverPolicy::configured(config).unwrap().unwrap();
     let (_, mut env) = boot_node(config).unwrap().into_parts();
-    let startup = StartupPartition::open(&env, OWNER, &config.network, Some(policy.streams()))
-        .await
-        .unwrap()
-        .unwrap();
+    let startup = StartupPartition::open(
+        &env,
+        OWNER,
+        &config.network,
+        config.dr.generation,
+        Some(policy.streams()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let boot =
         crate::runtime::reserve_boot_incarnation(env.primary_store(), OWNER, env.clock().wall())
             .await

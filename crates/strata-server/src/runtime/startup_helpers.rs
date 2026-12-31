@@ -11,7 +11,7 @@ use crate::config::NetworkConfig;
 use crate::env::ServerEnv;
 use crate::grpc::ServerContext;
 
-use super::catalog_runtime::spawn_keyspace_purger_task;
+use super::catalog_runtime::{spawn_consumer_cleanup_task, spawn_keyspace_purger_task};
 use super::discovery_runtime::spawn_discovery_task;
 use super::dr_runtime::spawn_dr_mirror_task;
 use super::index_runtime::spawn_index_and_advice_task;
@@ -32,6 +32,7 @@ pub(super) fn spawn_background_tasks(
             Arc::clone(&ctx.metrics),
         ),
         spawn_keyspace_purger_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+        spawn_consumer_cleanup_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_index_and_advice_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_discovery_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
     ];

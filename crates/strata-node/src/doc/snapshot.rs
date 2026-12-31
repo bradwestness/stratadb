@@ -58,6 +58,12 @@ impl FrozenSnapshotCut {
         self.snapshot_position
     }
 
+    /// Returns the SST base manifest version pinned by this frozen cut (`0` if memtable-only).
+    #[must_use]
+    pub const fn base_manifest_version(&self) -> u64 {
+        self.state.base_version()
+    }
+
     /// Reads the next key-ordered page after `resume_after` from this frozen cut.
     pub async fn next_page<E: Env>(
         &self,

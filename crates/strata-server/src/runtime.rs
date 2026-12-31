@@ -137,12 +137,17 @@ impl RunningNode {
         let (node_cfg, mut env) = node.into_parts();
 
         let protected_streams = takeover.as_ref().map(TakeoverPolicy::streams);
-        let (replica, mut partition_head, reclaimed) =
-            StartupPartition::open(&env, &node_cfg.node_id, &cfg.network, protected_streams)
-                .await?
-                .map_or((None, None, None), |startup| {
-                    (Some(startup.replica), Some(startup.head), startup.reclaimed)
-                });
+        let (replica, mut partition_head, reclaimed) = StartupPartition::open(
+            &env,
+            &node_cfg.node_id,
+            &cfg.network,
+            cfg.dr.generation,
+            protected_streams,
+        )
+        .await?
+        .map_or((None, None, None), |startup| {
+            (Some(startup.replica), Some(startup.head), startup.reclaimed)
+        });
 
         let incarnation =
             reserve_boot_incarnation(env.primary_store(), &node_cfg.node_id, env.clock().wall())

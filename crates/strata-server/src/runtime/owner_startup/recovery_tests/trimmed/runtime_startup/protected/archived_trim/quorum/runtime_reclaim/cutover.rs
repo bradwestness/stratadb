@@ -177,10 +177,16 @@ async fn interrupt_ordinary_activation(dir: &Path, store: &FilesystemObjectStore
     let settings = cutover_config(dir);
     let policy = TakeoverPolicy::configured(&settings).unwrap().unwrap();
     let (_, env) = boot_node(&settings).unwrap().into_parts();
-    let startup = StartupPartition::open(&env, OWNER, &settings.network, Some(policy.streams()))
-        .await
-        .unwrap()
-        .unwrap();
+    let startup = StartupPartition::open(
+        &env,
+        OWNER,
+        &settings.network,
+        settings.dr.generation,
+        Some(policy.streams()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let env = reboot_for_claim(env, store, OWNER, ActivationFault::Reject).await;
     let (head, token) = startup.head;
     let mut owner = PartitionOwner::new(OWNER, head, token, startup.replica).unwrap();

@@ -3,8 +3,6 @@
 
 mod global;
 
-use std::num::NonZeroU64;
-
 use strata_keys::{KeyElement, encode_tuple};
 use strata_node::catalog::{
     IndexDef, IndexScope, KeyspaceSchema, index_keyspace_name, load_keyspace_schema,
@@ -33,8 +31,6 @@ use super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
 
 use self::global::execute_global_index_scan;
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
-
 /// Maps [`IndexError`] to a canonical gRPC [`Status`].
 pub(crate) fn map_index_error(err: &IndexError) -> Status {
     match err {
@@ -62,7 +58,7 @@ async fn load_schema_for_index(
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => res,
+        res = load_keyspace_schema(ctx.env.primary_store(), ctx.generation(), ns, ks) => res,
     };
     let (schema, _) = res.map_err(|e| map_catalog_error(&e))?;
     ctx.index_schemas.upsert(schema.clone());
@@ -275,7 +271,7 @@ pub(super) async fn handle_index_hint_explain(
         }
         res = load_latest_routing(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             ns,
             &routing_ks,
         ) => res.ok().map(|(t, _)| t)

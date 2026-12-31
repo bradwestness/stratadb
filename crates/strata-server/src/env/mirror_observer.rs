@@ -102,14 +102,25 @@ impl UnobservedObjectStore {
     #[must_use]
     pub(crate) const fn as_filesystem(&self) -> Option<&FilesystemObjectStore> {
         match self {
-            Self::Plain(PlainObjectStore::Filesystem(s)) => Some(s),
-            _ => None,
+            Self::Plain(s) => s.as_filesystem(),
+            Self::Encrypted(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_encrypted_filesystem(&self) -> bool {
+        match self {
+            Self::Encrypted(s) => s.is_filesystem(),
+            Self::Plain(_) => false,
         }
     }
 
     #[must_use]
     pub(crate) const fn is_cloud(&self) -> bool {
-        matches!(self, Self::Plain(PlainObjectStore::Cloud(_)))
+        match self {
+            Self::Plain(s) => s.is_cloud(),
+            Self::Encrypted(s) => s.is_cloud(),
+        }
     }
 }
 
@@ -305,6 +316,11 @@ impl MirrorObservedStore {
     #[must_use]
     pub(crate) const fn as_filesystem(&self) -> Option<&FilesystemObjectStore> {
         self.inner.as_filesystem()
+    }
+
+    #[must_use]
+    pub(crate) const fn is_encrypted_filesystem(&self) -> bool {
+        self.inner.is_encrypted_filesystem()
     }
 
     #[must_use]

@@ -127,13 +127,14 @@ async fn run_restore_between_handles(
     actor: AuditActor,
     reason: &str,
 ) -> Result<strata_node::ops::RestorePointReport, OpsError> {
+    let generation = ctx.generation().get();
     let (mut src, mut tgt) = lock_store_pair(source.store(), target.store()).await?;
     match (source, target) {
         (PartitionHandle::Primary(_), PartitionHandle::Dynamic { env: tgt_env, .. }) => {
             restore_to_point(
                 ctx.env.as_ref(),
                 tgt_env.as_ref(),
-                1,
+                generation,
                 &mut src,
                 &mut tgt,
                 target_timestamp_us,
@@ -146,7 +147,7 @@ async fn run_restore_between_handles(
             restore_to_point(
                 src_env.as_ref(),
                 ctx.env.as_ref(),
-                1,
+                generation,
                 &mut src,
                 &mut tgt,
                 target_timestamp_us,
@@ -162,7 +163,7 @@ async fn run_restore_between_handles(
             restore_to_point(
                 src_env.as_ref(),
                 tgt_env.as_ref(),
-                1,
+                generation,
                 &mut src,
                 &mut tgt,
                 target_timestamp_us,
@@ -219,13 +220,14 @@ async fn resolve_or_mount_target_partition(
     let (head, token) = match load_head(ctx.env.primary_store(), target_pid).await {
         Ok(pair) => pair,
         Err(CoordError::HeadNotFound(_)) => {
-            let head = PartitionHead::initial(
+            let mut head = PartitionHead::initial(
                 target_pid,
                 &ctx.node_id,
                 BTreeSet::from([ctx.node_id.clone()]),
                 1,
             )
             .map_err(|e| Status::internal(format!("construct restore target head: {e}")))?;
+            head.generation = ctx.generation().get();
             let token = create_head(ctx.env.primary_store(), &head)
                 .await
                 .map_err(|e| Status::unavailable(format!("create restore target head: {e}")))?;

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use strata_keys::decode_tuple;
-use strata_node::doc::{FrozenSnapshotCut, StoredDocument};
+use strata_node::doc::StoredDocument;
 use strata_node::query::watch::matches_initial_watch;
 use strata_proto::v1;
 use strata_substrate::{Env, LogPosition};
@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 use tonic::Status;
 
 use crate::grpc::data_service::oblog::map_oblog_error;
-use crate::grpc::data_service::snapshot::capture_cut;
+use crate::grpc::data_service::snapshot::{PinnedSnapshotCut, capture_cut};
 use crate::grpc::partitions::MountedPartition;
 use crate::grpc::{
     ServerContext, StatelessRuntime, TrackedRpcContext, map_doc_error, unauthenticated_status,
@@ -27,7 +27,7 @@ pub(super) async fn emit_initial_snapshot(
     tracked: &TrackedRpcContext,
     cfg: &WatchConfig,
     dynamic_part: Option<&Arc<MountedPartition>>,
-    initial_cut: Option<FrozenSnapshotCut>,
+    initial_cut: Option<PinnedSnapshotCut>,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::WatchItem, Status>>,
 ) -> Option<LogPosition> {
@@ -59,19 +59,19 @@ pub(super) async fn emit_initial_snapshot(
 async fn emit_cut_for_partition(
     tracked: &TrackedRpcContext,
     dynamic_part: Option<&Arc<MountedPartition>>,
-    cut: FrozenSnapshotCut,
+    cut: PinnedSnapshotCut,
     cfg: &WatchConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::WatchItem, Status>>,
 ) -> Option<LogPosition> {
     if let Some(part) = dynamic_part {
-        emit_store_initial_from_cut(&tracked.ctx, part.env.as_ref(), cut, cfg, shutdown_rx, tx)
+        emit_store_initial_from_cut(&tracked.ctx, part.env.as_ref(), &cut, cfg, shutdown_rx, tx)
             .await
     } else {
         emit_store_initial_from_cut(
             &tracked.ctx,
             tracked.ctx.env.as_ref(),
-            cut,
+            &cut,
             cfg,
             shutdown_rx,
             tx,
@@ -83,11 +83,12 @@ async fn emit_cut_for_partition(
 async fn emit_store_initial_from_cut<E: Env>(
     ctx: &ServerContext,
     env: &E,
-    cut: FrozenSnapshotCut,
+    pinned: &PinnedSnapshotCut,
     cfg: &WatchConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::WatchItem, Status>>,
 ) -> Option<LogPosition> {
+    let cut = &pinned.cut;
     let mut resume = None;
     loop {
         if check_watch_token_expired(ctx, cfg.token_expires_at_s, shutdown_rx, tx).await {

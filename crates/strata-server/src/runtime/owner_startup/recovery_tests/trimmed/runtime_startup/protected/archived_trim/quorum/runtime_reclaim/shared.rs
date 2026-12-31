@@ -358,10 +358,16 @@ async fn open_reclaimed_startup(
         .unwrap()
         .unwrap();
     let (_, env) = boot_node(settings).unwrap().into_parts();
-    let startup = StartupPartition::open(&env, OWNER, &settings.network, Some(policy.streams()))
-        .await
-        .unwrap()
-        .unwrap();
+    let startup = StartupPartition::open(
+        &env,
+        OWNER,
+        &settings.network,
+        settings.dr.generation,
+        Some(policy.streams()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     (env, startup)
 }
 

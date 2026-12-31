@@ -9,7 +9,6 @@
 //! - `Disabled`: `GET /` and `/v1/console/catalog` return `404 Not Found`.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
@@ -27,8 +26,6 @@ const CONSOLE_JS: &str = include_str!("inspector/console.js");
 const EXPLORER_CEL_JS: &str = include_str!("inspector/console_explorer_cel.js");
 const EXPLORER_JS: &str = include_str!("inspector/console_explorer.js");
 const BRAND_ICON_PNG: &[u8] = include_bytes!("inspector/icon.png");
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 /// Serves `GET /` and `GET /index.html` according to `ctx.web_ui`.
 pub(super) fn handle_console(ctx: &Arc<ServerContext>) -> HttpResponse {
@@ -136,8 +133,7 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
                 "indexes": 0,
             }));
     }
-    if let Ok(schemas) =
-        list_all_keyspace_schemas(ctx.env.primary_store(), DEFAULT_GENERATION).await
+    if let Ok(schemas) = list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation()).await
     {
         for schema in schemas {
             if schema.state != KeyspaceState::Active {

@@ -6,7 +6,10 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use anyhow::Result;
-use strata_node::catalog::{KeyspaceState, list_all_keyspace_schemas, sweep_idle_consumers};
+use strata_node::catalog::{
+    DEFAULT_CONSUMER_GROUP_TTL_MS, KeyspaceState, deadletter_keyspace_name, is_internal_keyspace,
+    lease_keyspace_name, list_all_keyspace_schemas, sweep_idle_consumers,
+};
 use strata_node::coord::{LivenessRenewer, LivenessTracker, StormGuard};
 use strata_node::dr::{MirrorFlushReport, ReplicaSyncReport, StandbyReplicaStatus};
 use strata_node::repl::{ReconfigAction, ReconfigPolicy};
@@ -22,9 +25,12 @@ use crate::runtime::{
 use super::ServerContext;
 use super::test_control::TestHooksState;
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
-
 impl ServerContext {
+    /// Returns this node's active cluster generation (`dr_config.generation`, default `1`).
+    #[must_use]
+    pub(crate) const fn generation(&self) -> NonZeroU64 {
+        self.dr_config.generation
+    }
     /// Attaches the node's shared [`LivenessRenewer`] so `DrainNode` publishes draining status
     /// immediately to `cluster/nodes/{node_id}`.
     pub(crate) async fn attach_liveness_renewer(&self, renewer: Arc<Mutex<LivenessRenewer>>) {
@@ -128,28 +134,77 @@ impl ServerContext {
         expiry_runtime::sweep_all_once(self).await
     }
 
-    /// Runs idle consumer cleanup across all active catalog keyspaces, returning the total
-    /// number of dropped consumer groups.
+    /// Runs idle consumer cleanup across all active catalog keyspaces using the default
+    /// `DEFAULT_CONSUMER_GROUP_TTL_MS`, unmounting internal lease/dead-letter keyspaces for
+    /// dropped groups and returning the total number of dropped consumer groups.
     pub async fn run_consumer_cleanup_once(&self) -> Result<u64> {
-        let now_ms = (self.env.clock().wall().0 / 1_000).max(1);
-        let schemas =
-            list_all_keyspace_schemas(self.env.primary_store(), DEFAULT_GENERATION).await?;
+        self.run_consumer_cleanup_with_ttl(DEFAULT_CONSUMER_GROUP_TTL_MS)
+            .await
+    }
+
+    /// Runs idle consumer cleanup across all active catalog keyspaces with an explicit idle TTL
+    /// (`0` disables cleanup), unmounting internal keyspaces for any dropped groups.
+    pub async fn run_consumer_cleanup_with_ttl(&self, consumer_group_ttl_ms: u64) -> Result<u64> {
+        let generation = self.generation();
+        let schemas = list_all_keyspace_schemas(self.env.primary_store(), generation).await?;
         let mut total_dropped = 0_u64;
+        let mut first_err: Option<anyhow::Error> = None;
         for schema in schemas {
-            if schema.state != KeyspaceState::Active {
+            if schema.state != KeyspaceState::Active || is_internal_keyspace(&schema.keyspace) {
                 continue;
             }
-            let dropped = sweep_idle_consumers(
+            let dropped = match sweep_idle_consumers(
                 self.env.as_ref(),
-                DEFAULT_GENERATION,
+                generation,
                 &schema.namespace,
                 &schema.keyspace,
-                now_ms,
+                consumer_group_ttl_ms,
             )
-            .await?;
+            .await
+            {
+                Ok(dropped) => dropped,
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %schema.namespace,
+                        keyspace = %schema.keyspace,
+                        error = %err,
+                        "idle consumer cleanup failed for keyspace"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err.into());
+                    }
+                    continue;
+                }
+            };
+            for consumer in &dropped {
+                let lease_ks = lease_keyspace_name(&schema.keyspace, consumer);
+                let dl_ks = deadletter_keyspace_name(&schema.keyspace, consumer);
+                self.unmount_internal_keyspace(&schema.namespace, &lease_ks)
+                    .await;
+                self.unmount_internal_keyspace(&schema.namespace, &dl_ks)
+                    .await;
+            }
             total_dropped = total_dropped.saturating_add(dropped.len() as u64);
         }
+        if total_dropped == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
         Ok(total_dropped)
+    }
+
+    /// Unmounts an internal keyspace (such as `{ks}.leases.{c}` or `{ks}.deadletter.{c}`)
+    /// only if it is actually absent or non-active in object storage, preventing races with a
+    /// concurrent `EnsureConsumer` recreating the group.
+    pub(crate) async fn unmount_internal_keyspace(&self, namespace: &str, keyspace: &str) {
+        if self
+            .partitions
+            .unmount_keyspace_if_absent(self, namespace, keyspace)
+            .await
+        {
+            self.index_schemas.remove(namespace, keyspace);
+        }
     }
 
     /// Physically purges any soft-dropped keyspaces past `purge_after_ms` and unmounts them.

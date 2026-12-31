@@ -20,7 +20,6 @@ use tonic::Status;
 
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const MIN_VERSION_WAIT_CAP: Duration = Duration::from_secs(2);
 const MIN_VERSION_POLL_STEP: Duration = Duration::from_millis(25);
 
@@ -279,7 +278,7 @@ pub(super) async fn create_keyspace_op(
         String::new()
     };
     let params = CreateKeyspaceParams {
-        generation: DEFAULT_GENERATION,
+        generation: ctx.generation(),
         namespace: namespace.to_owned(),
         keyspace: keyspace.to_owned(),
         tier_profile,
@@ -344,13 +343,13 @@ pub(super) async fn describe_keyspace_op(
     let store = ctx.env.primary_store();
     let (schema, _) = run_or_shutdown(
         shutdown_rx,
-        load_keyspace_schema(store, DEFAULT_GENERATION, namespace, keyspace),
+        load_keyspace_schema(store, ctx.generation(), namespace, keyspace),
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
     let (routing, _) = run_or_shutdown(
         shutdown_rx,
-        load_latest_routing(store, DEFAULT_GENERATION, namespace, keyspace),
+        load_latest_routing(store, ctx.generation(), namespace, keyspace),
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
@@ -368,7 +367,7 @@ pub(super) async fn list_keyspaces_op(
     let namespace = normalize_namespace(&req.namespace).map_err(|e| map_proto_error(&e))?;
     let schemas = run_or_shutdown(
         shutdown_rx,
-        list_keyspaces(ctx.env.primary_store(), DEFAULT_GENERATION, namespace),
+        list_keyspaces(ctx.env.primary_store(), ctx.generation(), namespace),
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;
@@ -390,7 +389,7 @@ pub(super) async fn get_routing_from_catalog(
             .ok_or_else(|| Status::invalid_argument("routing version must be >= 1"))?;
         let table = run_or_shutdown(
             shutdown_rx,
-            load_routing_version(store, DEFAULT_GENERATION, namespace, keyspace, ver),
+            load_routing_version(store, ctx.generation(), namespace, keyspace, ver),
         )
         .await?
         .map_err(|e| map_catalog_error(&e))?;
@@ -443,7 +442,7 @@ async fn poll_routing_min_version(
     loop {
         let loaded = run_or_shutdown(
             shutdown_rx,
-            load_latest_routing(store, DEFAULT_GENERATION, namespace, keyspace),
+            load_latest_routing(store, ctx.generation(), namespace, keyspace),
         )
         .await?;
         let table = match loaded {

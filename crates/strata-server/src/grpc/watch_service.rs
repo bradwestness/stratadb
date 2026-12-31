@@ -10,7 +10,7 @@ use futures::StreamExt;
 use strata_keys::decode_tuple;
 use strata_node::catalog::FeedImagePolicy;
 use strata_node::cel::CelProgram;
-use strata_node::doc::{FrozenSnapshotCut, ScanPattern};
+use strata_node::doc::ScanPattern;
 use strata_node::feed::FeedStart;
 use strata_node::query::watch::{WatchTransition, classify_watch_transition};
 use strata_proto::v1;
@@ -23,7 +23,7 @@ use tonic::{Response, Status};
 use super::convert::ensure_hosted_keyspace;
 use super::data_service::routing_guard::ensure_active_keyspace_for;
 use super::data_service::scan::proto_pattern_to_domain;
-use super::data_service::snapshot::{capture_cut, try_catalog_moved_status};
+use super::data_service::snapshot::{PinnedSnapshotCut, capture_cut, try_catalog_moved_status};
 use super::feed_proto::ensure_partition_belongs_to_keyspace;
 use super::feed_service::request_namespace;
 use super::feed_stream::{StreamConfig, run_subscribe_loop};
@@ -154,7 +154,7 @@ async fn run_watch_loop(
     tracked: TrackedRpcContext,
     cfg: WatchConfig,
     dynamic_part: Option<Arc<MountedPartition>>,
-    initial_cut: Option<FrozenSnapshotCut>,
+    initial_cut: Option<PinnedSnapshotCut>,
     tx: mpsc::Sender<Result<v1::WatchItem, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();

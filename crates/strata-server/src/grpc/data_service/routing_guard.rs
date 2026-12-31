@@ -1,10 +1,8 @@
 //! `MOVED` key-range checks and structured `NOT_OWNER` redirect builders for `StrataDataService`.
 
-use std::num::NonZeroU64;
-
 use strata_node::catalog::{
-    CatalogError, KeyspaceSchema, KeyspaceState, decode_hex, load_keyspace_schema,
-    load_latest_routing,
+    CatalogError, KeyspaceSchema, KeyspaceState, decode_hex, is_internal_keyspace,
+    load_keyspace_schema, load_latest_routing,
 };
 use strata_node::coord::{PartitionHead, PartitionState, load_head};
 use strata_substrate::{Clock, Env, MonoTime};
@@ -13,9 +11,21 @@ use tonic::Status;
 use crate::grpc::admin_service::catalog_ops::{
     resolve_node_addr, routing_table_to_proto_partitions,
 };
+use crate::grpc::auth::is_consumer_internal_keyspace;
+use crate::grpc::status::internal_keyspace_status;
 use crate::grpc::{
     ServerContext, map_catalog_error, moved_status, not_owner_status, wait_for_shutdown,
 };
+
+/// Rejects direct client writes targeting engine-maintained internal keyspaces such as
+/// `{ks}.{index}` with `INVALID_ARGUMENT` (`INTERNAL_KEYSPACE`, `specs/proto.md` §1.5),
+/// while allowing authorized consumer `{ks}.leases.{c}` and `{ks}.deadletter.{c}` writes.
+pub(crate) fn ensure_writable_keyspace(namespace: &str, keyspace: &str) -> Result<(), Status> {
+    if is_internal_keyspace(keyspace) && !is_consumer_internal_keyspace(keyspace) {
+        return Err(internal_keyspace_status(namespace, keyspace));
+    }
+    Ok(())
+}
 
 /// Monotonically versioned cache of the hosted keyspace's soft-drop state keyed by
 /// [`KeyspaceSchema::state_version`], preventing stale reads from clobbering newer drops/undrops.
@@ -59,7 +69,7 @@ pub(crate) async fn ensure_active_keyspace_for(
         }
         res = load_keyspace_schema(
             ctx.env.primary_store(),
-            NonZeroU64::MIN,
+            ctx.generation(),
             namespace,
             keyspace,
         ) => res,
@@ -121,7 +131,7 @@ pub(crate) async fn refresh_keyspace_drop_cache(ctx: &ServerContext) {
         () = wait_for_shutdown(&mut shutdown_rx) => return,
         res = load_keyspace_schema(
             ctx.env.primary_store(),
-            NonZeroU64::MIN,
+            ctx.generation(),
             &ctx.namespace,
             &ctx.keyspace,
         ) => res,
@@ -261,7 +271,7 @@ pub(super) async fn build_moved_status_for(
     let loaded = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => None,
-        res = load_latest_routing(store, NonZeroU64::MIN, namespace, keyspace) => {
+        res = load_latest_routing(store, ctx.generation(), namespace, keyspace) => {
             res.ok().map(|(table, _)| table)
         }
     };

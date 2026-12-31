@@ -13,8 +13,6 @@ use strata_substrate::Env;
 
 use crate::grpc::ServerContext;
 
-use super::DEFAULT_GENERATION;
-
 const MAX_STARTUP_SPLIT_ROLLFORWARD_PASSES: usize = 8;
 
 /// Reconciles any unsealed `split_intent` (aborting cleanly) or post-`Seal` / `Split` parent
@@ -47,20 +45,15 @@ pub(super) async fn reconcile_pending_splits(
         if !rolled_forward {
             return Ok(routing);
         }
-        routing = load_latest_routing(
-            store,
-            DEFAULT_GENERATION,
-            &schema.namespace,
-            &schema.keyspace,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "reload routing for {}/{} after split roll-forward",
-                schema.namespace, schema.keyspace
-            )
-        })?
-        .0;
+        routing = load_latest_routing(store, ctx.generation(), &schema.namespace, &schema.keyspace)
+            .await
+            .with_context(|| {
+                format!(
+                    "reload routing for {}/{} after split roll-forward",
+                    schema.namespace, schema.keyspace
+                )
+            })?
+            .0;
     }
     Ok(routing)
 }
@@ -182,7 +175,7 @@ fn build_roll_forward_plan(
         max_key_hex: String::new(),
     });
     Ok(RollForwardPlan {
-        generation: DEFAULT_GENERATION,
+        generation: schema.generation,
         namespace: schema.namespace.clone(),
         keyspace: schema.keyspace.clone(),
         parent_partition_id: head.partition_id.clone(),

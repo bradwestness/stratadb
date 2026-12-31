@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Generation Threading, Storage Safety, and Consumer Hygiene (`stratadb-node`, `stratadb-server`)**:
+  - Replaced hardcoded `DEFAULT_GENERATION = 1`, `PartitionHead::initial` generation `1`, and `DrainNode` audit generation `1` paths across `strata-server` with `ctx.generation()` (`dr_config.generation`) so post-`PromoteRegion` (`gen-2+`) operation stays isolated under `gen-{g}/`.
+  - Fixed shared journal reclamation under KMS envelope encryption by routing KMS-encrypted cloud and filesystem stores to `ReclaimMode::Pinned` through `ctx.env.primary_store()` without exposing unencrypted `as_filesystem()` handles.
+  - Extended `gc_runtime::collect_local_pins` to pin same-generation dynamically mounted partitions (`ctx.partitions`) and added generation-filtered RAII `SnapshotPinRegistry` pins for active `Snapshot` and `Watch(include_initial)` cuts (`I10`).
+  - Added `PartitionDocumentStore::sweep_expired_with_schema` with user-first candidate ordering and indivisible atomic `(user_doc + local_indexes)` batch grouping (`I11`/`T1`) and wired `expiry_runtime` so TTL sweeps never leave orphan local secondary index pointers.
+  - Enforced `INVALID_ARGUMENT` (`INTERNAL_KEYSPACE`) rejection on direct client writes (`Put`/`Patch`/`Delete`/`Batch`) targeting internal global index keyspaces (`{ks}.{index}`), while preserving authorized consumer `.leases.` / `.deadletter.` writes.
+  - Fixed `run_consumer_cleanup_once` TTL calculation and multi-node `ConsumerNotFound` resilience, spawned the periodic background idle consumer-group sweeper in `catalog_runtime`, and updated `DropConsumer` / idle cleanup to step down and race-safely unmount absent internal `.leases.` and `.deadletter.` keyspaces.
+
 ### Added
 - **Cloud KMS Provider Adapters (`stratadb-kms`, `stratadb-node`, `stratadb-server`, `docs`)**:
   - Added pure-Rust `stratadb-kms` (`strata_kms`) crate implementing `strata_node::security::KeyManagementService` for **AWS KMS** (`TrentService.Encrypt`/`Decrypt` with pure-Rust AWS SigV4 signing), **Google Cloud KMS** REST v1 (`:encrypt`/`:decrypt`), **Azure Key Vault** REST API (`wrapkey`/`unwrapkey`, `RSA-OAEP-256` & `A256KW`, base64url), and **`HashiCorp` Vault Transit** (`/v1/{mount}/encrypt|decrypt`, `X-Vault-Token` + `X-Vault-Namespace`), plus a TTL/capacity-bounded `CachingKms` decorator, redacted `KmsSecret`, HTTPS-by-default endpoint enforcement, and a dedicated non-blocking HTTP worker.

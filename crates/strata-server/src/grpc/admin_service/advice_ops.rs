@@ -1,7 +1,5 @@
 //! `StrataAdmin::GetIndexAdvice` handler merging per-node sampled advice summaries.
 
-use std::num::NonZeroU64;
-
 use strata_node::advice::{load_cluster_advice_summaries, merge_cluster_advice};
 use strata_node::catalog::{IndexScope, KeyLevelKind, load_keyspace_schema};
 use strata_proto::v1;
@@ -12,7 +10,6 @@ use tonic::Status;
 
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const MAX_ADVICE_RESULTS: usize = 16;
 
 pub(super) async fn get_index_advice_op(
@@ -31,7 +28,7 @@ pub(super) async fn get_index_advice_op(
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_keyspace_schema(store, DEFAULT_GENERATION, namespace, keyspace) => {
+        res = load_keyspace_schema(store, ctx.generation(), namespace, keyspace) => {
             res.map_err(|e| map_catalog_error(&e))?
         }
     };
@@ -41,7 +38,7 @@ pub(super) async fn get_index_advice_op(
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_cluster_advice_summaries(store, DEFAULT_GENERATION, now_ms) => {
+        res = load_cluster_advice_summaries(store, ctx.generation(), now_ms) => {
             res.map_err(|e| Status::internal(e.to_string()))?
         }
     };

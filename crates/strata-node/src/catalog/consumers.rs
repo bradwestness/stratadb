@@ -234,9 +234,18 @@ pub async fn sweep_idle_consumers<E: Env>(
         };
         let record: ConsumerRecord = decode_json(&obj.bytes)?;
         if now_ms.saturating_sub(record.last_active_at_ms) >= consumer_group_ttl_ms {
-            let _ =
-                drop_consumer(env, generation, namespace, keyspace, &record.consumer, true).await?;
-            dropped.push(record.consumer);
+            match drop_consumer(env, generation, namespace, keyspace, &record.consumer, true).await
+            {
+                Ok(_) | Err(CatalogError::ConsumerNotFound { .. }) => {
+                    dropped.push(record.consumer);
+                }
+                Err(err) => {
+                    if dropped.is_empty() {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
         }
     }
     dropped.sort();

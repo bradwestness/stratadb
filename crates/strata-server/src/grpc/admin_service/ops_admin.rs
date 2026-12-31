@@ -110,7 +110,7 @@ pub(super) async fn drain_node_op(
     }
     let record = AuditRecord {
         record_id: AuditRecord::deterministic_id(now_us, 10),
-        generation: 1,
+        generation: ctx.generation().get(),
         timestamp_us: now_us,
         actor: actor_from_caller(caller),
         action: AuditAction::DrainNode,
@@ -262,7 +262,7 @@ pub(super) async fn scrub_op(
         validate_id("partition_id", &req.partition_id)?;
         req.partition_id
     };
-    let generation = NonZeroU64::new(req.generation.unwrap_or(1))
+    let generation = NonZeroU64::new(req.generation.unwrap_or(ctx.generation().get()))
         .ok_or_else(|| Status::invalid_argument("generation must be >= 1"))?;
     let report = run_or_shutdown(
         shutdown_rx,
@@ -299,7 +299,7 @@ pub(super) async fn restore_cluster_op(
     caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::RestoreClusterResponse, Status> {
-    let generation = req.generation.unwrap_or(1);
+    let generation = req.generation.unwrap_or(ctx.generation().get());
     let now_us = ctx.env.clock().wall().0;
     let secondary = match ctx.env.secondary_store() {
         Some(sec) => sec,
@@ -382,7 +382,7 @@ pub(super) async fn unsafe_recover_op(
         shutdown_rx,
         unsafe_recover_head(
             ctx.env.as_ref(),
-            1,
+            ctx.generation().get(),
             &partition_id,
             &new_owner,
             &req.reason,

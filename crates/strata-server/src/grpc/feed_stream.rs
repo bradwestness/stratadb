@@ -1,6 +1,5 @@
 //! Live `Subscribe` streaming loop, heartbeats, and consumer activity reporting for `StrataFeed`.
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ use super::{
     position_expired_status, unauthenticated_status, wait_for_shutdown,
 };
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CONSUMER_ACTIVITY_INTERVAL_NS: u64 = 60 * 1_000_000_000;
 
@@ -423,7 +421,7 @@ async fn maybe_record_activity(
         () = wait_for_shutdown(shutdown_rx) => {}
         _ = record_consumer_activity(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             &cfg.namespace,
             &cfg.keyspace,
             consumer,

@@ -200,10 +200,16 @@ async fn interrupt_replacement_claim(
     settings.network.protected_archive = Some(protected_config(&pending.0));
     let policy = TakeoverPolicy::configured(&settings).unwrap().unwrap();
     let (_, mut env) = boot_node(&settings).unwrap().into_parts();
-    let startup = StartupPartition::open(&env, PEER, &settings.network, Some(policy.streams()))
-        .await
-        .unwrap()
-        .unwrap();
+    let startup = StartupPartition::open(
+        &env,
+        PEER,
+        &settings.network,
+        settings.dr.generation,
+        Some(policy.streams()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(&startup.head, pending);
     let boot = reserve_boot_incarnation(store, PEER, env.clock().wall())
         .await

@@ -39,7 +39,8 @@ pub enum ConfiguredObjectStore {
 }
 
 impl ConfiguredObjectStore {
-    /// Returns the underlying filesystem store if backed directly by local filesystem storage.
+    /// Returns the underlying local filesystem store when unencrypted (safe for advisory
+    /// reads and direct filesystem write reservations without bypassing KMS).
     #[must_use]
     pub(crate) const fn as_filesystem(&self) -> Option<&FilesystemObjectStore> {
         match self {
@@ -49,11 +50,24 @@ impl ConfiguredObjectStore {
         }
     }
 
-    /// Returns `true` if backed directly by a cloud object store adapter.
+    /// Returns `true` if backed by a KMS-encrypted local filesystem store (uses `ReclaimMode::Pinned`
+    /// through the encrypted primary store rather than raw unencrypted filesystem reservations).
+    #[must_use]
+    pub(crate) const fn is_encrypted_filesystem(&self) -> bool {
+        match self {
+            Self::Encrypted(s) => s.is_filesystem(),
+            Self::Observed(obs) => obs.is_encrypted_filesystem(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if backed directly by a cloud object store adapter (unwrapping KMS
+    /// envelope encryption and DR mirror observation wrappers).
     #[must_use]
     pub(crate) const fn is_cloud(&self) -> bool {
         match self {
             Self::Cloud(_) => true,
+            Self::Encrypted(s) => s.is_cloud(),
             Self::Observed(obs) => obs.is_cloud(),
             _ => false,
         }
@@ -354,5 +368,43 @@ impl ObjectStore for ConfiguredObjectStore {
             #[cfg(all(test, target_os = "linux"))]
             Self::PausedMemory(s) => s.inner.list_child_prefixes_page(prefix, continuation).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strata_host::FilesystemObjectStore;
+    use strata_node::security::LocalStaticKms;
+    use tempfile::TempDir;
+
+    use super::{
+        ConfiguredObjectStore, DrMirrorNotifier, EncryptedObjectStore, MirrorObservedStore,
+        PlainObjectStore, UnobservedObjectStore,
+    };
+
+    #[test]
+    fn encrypted_store_preserves_kms_boundary_and_pinned_reclaim_detection() {
+        let dir = TempDir::new().expect("tempdir");
+        let fs = FilesystemObjectStore::open(dir.path()).expect("fs");
+        let kms = LocalStaticKms::new();
+        let enc = EncryptedObjectStore::new(PlainObjectStore::Filesystem(fs), "k1".into(), kms);
+        let store = ConfiguredObjectStore::Encrypted(Box::new(enc));
+        assert!(store.as_filesystem().is_none());
+        assert!(store.is_encrypted_filesystem());
+        assert!(!store.is_cloud());
+
+        let fs2 = FilesystemObjectStore::open(dir.path()).expect("fs2");
+        let kms2 = LocalStaticKms::new();
+        let enc2 = EncryptedObjectStore::new(PlainObjectStore::Filesystem(fs2), "k1".into(), kms2);
+        let obs = MirrorObservedStore::new(
+            UnobservedObjectStore::Encrypted(Box::new(enc2)),
+            Arc::new(DrMirrorNotifier::new()),
+        );
+        let observed = ConfiguredObjectStore::Observed(Box::new(obs));
+        assert!(observed.as_filesystem().is_none());
+        assert!(observed.is_encrypted_filesystem());
+        assert!(!observed.is_cloud());
     }
 }

@@ -174,6 +174,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                routing_guard::ensure_writable_keyspace(ns, ks)?;
                 replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
@@ -226,6 +227,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                routing_guard::ensure_writable_keyspace(ns, ks)?;
                 replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
@@ -266,6 +268,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                routing_guard::ensure_writable_keyspace(ns, ks)?;
                 replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
@@ -306,6 +309,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                routing_guard::ensure_writable_keyspace(ns, ks)?;
                 replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
