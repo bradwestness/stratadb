@@ -118,7 +118,7 @@ pub struct FeedSubscription {
     tx: mpsc::Sender<WorkerMsg>,
     rx: mpsc::Receiver<WorkerMsg>,
     workers: BTreeMap<String, JoinHandle<()>>,
-    queued: VecDeque<(String, PartitionStartSpec)>,
+    queued: VecDeque<(String, PartitionStartSpec, Option<String>)>,
     started: bool,
 }
 
@@ -138,10 +138,20 @@ impl FeedSubscription {
             })
     }
 
-    /// Returns a reference to the underlying [`CursorSet`].
+    /// Returns `true` when `partition_id` still has active snapshot-handoff dedup segments.
     #[must_use]
-    pub const fn cursor_set(&self) -> &CursorSet {
-        &self.cursor_set
+    pub fn has_handoff(&self, partition_id: &str) -> bool {
+        self.cursor_set.handoff.contains_key(partition_id)
+    }
+
+    /// Returns the current committed position for every tracked partition.
+    #[must_use]
+    pub fn partition_positions(&self) -> BTreeMap<String, u64> {
+        self.cursor_set
+            .partitions
+            .iter()
+            .map(|(pid, pos)| (pid.clone(), pos.0))
+            .collect()
     }
 
     /// Receives the next filtered event across all active partition streams, transparently
@@ -193,7 +203,7 @@ impl FeedSubscription {
 
     fn fill_worker_slots(&mut self) {
         while self.workers.len() < MAX_SUBSCRIBE_CONCURRENCY
-            && let Some((partition_id, start_spec)) = self.queued.pop_front()
+            && let Some((partition_id, start_spec, initial_endpoint)) = self.queued.pop_front()
         {
             if self.workers.contains_key(&partition_id) {
                 continue;
@@ -203,6 +213,7 @@ impl FeedSubscription {
                 ks: self.ks.clone(),
                 consumer_group: self.consumer_group.clone(),
                 partition_id: partition_id.clone(),
+                initial_endpoint,
                 start_spec,
                 on_expired: self.on_expired,
                 max_batch_size: self.max_batch_size,
@@ -258,7 +269,7 @@ impl FeedSubscription {
                 let _ = self.client.refresh_routing(&self.ks, None).await;
                 for child in &s.child_partition_ids {
                     if !self.workers.contains_key(child)
-                        && !self.queued.iter().any(|(pid, _)| pid == child)
+                        && !self.queued.iter().any(|(pid, _, _)| pid == child)
                     {
                         self.queued.push_back((
                             child.clone(),
@@ -266,6 +277,7 @@ impl FeedSubscription {
                                 position: 0,
                                 epoch: 0,
                             },
+                            None,
                         ));
                     }
                 }
@@ -374,7 +386,7 @@ impl StrataClient {
         ks: &KeyspaceRef,
         start_mode: &FeedStartMode,
         cursor_set: &CursorSet,
-    ) -> Result<VecDeque<(String, PartitionStartSpec)>, ClientError> {
+    ) -> Result<VecDeque<(String, PartitionStartSpec, Option<String>)>, ClientError> {
         if !cursor_set.partitions.is_empty() {
             if self.routing.read().await.get(ks).is_none() {
                 let _ = self.refresh_routing(ks, None).await;
@@ -389,11 +401,16 @@ impl StrataClient {
                             position: pos.0,
                             epoch: u64::from(pos.0 != 0),
                         },
+                        None,
                     )
                 })
                 .collect());
         }
-        let table = self.refresh_routing(ks, None).await?;
+        let table = if matches!(start_mode, FeedStartMode::Beginning) {
+            self.resolve_beginning_routing(ks).await?
+        } else {
+            self.refresh_routing(ks, None).await?
+        };
         let base_spec = match start_mode {
             FeedStartMode::Now => PartitionStartSpec::Now,
             FeedStartMode::Beginning => PartitionStartSpec::Beginning,
@@ -406,8 +423,35 @@ impl StrataClient {
         Ok(table
             .partitions
             .into_iter()
-            .map(|p| (p.partition_id, base_spec.clone()))
+            .map(|p| {
+                let ep = (!p.owner_addr.is_empty()).then_some(p.owner_addr);
+                (p.partition_id, base_spec.clone(), ep)
+            })
             .collect())
+    }
+
+    async fn resolve_beginning_routing(
+        &self,
+        ks: &KeyspaceRef,
+    ) -> Result<crate::routing::CachedRoutingTable, ClientError> {
+        match self.get_routing_version(ks, 1).await {
+            Ok(v1_table) if !v1_table.partitions.is_empty() => Ok(v1_table),
+            Ok(_)
+            | Err(ClientError::KeyspaceNotFound { .. } | ClientError::DocumentNotFound { .. }) => {
+                let latest = self.refresh_routing(ks, None).await?;
+                let is_unsplit_root = latest.partitions.len() == 1
+                    && latest.partitions[0].min_key.is_empty()
+                    && latest.partitions[0].max_key.is_empty();
+                if latest.routing_version <= 1 || is_unsplit_root {
+                    Ok(latest)
+                } else {
+                    Err(ClientError::PositionExpired {
+                        earliest_available: 0,
+                    })
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn record_feed_node_failure(&self, endpoint: &str) -> bool {
@@ -432,7 +476,7 @@ pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> Fee
     let key = ch.key.map_or_default(|tk| {
         tk.components
             .into_iter()
-            .filter_map(proto_key_val_to_elem)
+            .filter_map(|kv| crate::wire::key_elem_from_proto(kv).ok())
             .collect()
     });
     FeedChangeEvent {
@@ -447,20 +491,5 @@ pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> Fee
         old_json,
         new_json,
         version,
-    }
-}
-
-fn proto_key_val_to_elem(kv: v1::KeyValue) -> Option<KeyElement> {
-    match kv.value? {
-        v1::key_value::Value::StringValue(s) => Some(KeyElement::String(s)),
-        v1::key_value::Value::Int64Value(i) => Some(KeyElement::Int64(i)),
-        v1::key_value::Value::Uint64Value(u) => i64::try_from(u).ok().map(KeyElement::Int64),
-        v1::key_value::Value::Float64Value(f) => Some(KeyElement::Float64(f)),
-        v1::key_value::Value::BoolValue(b) => Some(KeyElement::Bool(b)),
-        v1::key_value::Value::BytesValue(b) => Some(KeyElement::Bytes(b)),
-        v1::key_value::Value::UuidValue(b) => uuid::Uuid::from_slice(b.as_ref())
-            .ok()
-            .map(KeyElement::Uuid),
-        v1::key_value::Value::TimestampMicros(t) => Some(KeyElement::Int64(t)),
     }
 }

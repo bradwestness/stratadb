@@ -35,6 +35,7 @@ pub(super) struct WorkerParams {
     pub(super) ks: KeyspaceRef,
     pub(super) consumer_group: String,
     pub(super) partition_id: String,
+    pub(super) initial_endpoint: Option<String>,
     pub(super) start_spec: PartitionStartSpec,
     pub(super) on_expired: OnPositionExpired,
     pub(super) max_batch_size: u32,
@@ -63,10 +64,15 @@ impl WorkerState {
 }
 
 pub(super) async fn run_partition_worker(params: WorkerParams) {
-    let endpoint = params
-        .client
-        .resolve_partition_endpoint(&params.ks, &params.partition_id)
-        .await;
+    let endpoint = match params.initial_endpoint.clone() {
+        Some(ep) if !ep.is_empty() => ep,
+        _ => {
+            params
+                .client
+                .resolve_partition_endpoint(&params.ks, &params.partition_id)
+                .await
+        }
+    };
     let tracker = BatchReplayTracker::from_start(&params.start_spec);
     let mut state = WorkerState {
         params,

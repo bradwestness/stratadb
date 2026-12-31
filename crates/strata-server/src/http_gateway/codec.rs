@@ -2,14 +2,16 @@
 
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
-use strata_proto::{decode_error_detail, v1};
+use strata_proto::v1;
 use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Status};
+use tonic::{Request, Status};
 use uuid::Uuid;
 
 use crate::grpc::auth::VerifiedPeerCert;
 
-use super::{HttpAuth, HttpResponse};
+use super::HttpAuth;
+pub(super) use super::codec_parse::{parse_consistency, parse_durability, parse_pattern};
+pub(super) use super::error_codec::status_to_http;
 
 pub(super) fn request_with_auth<T>(inner: T, auth: HttpAuth<'_>) -> Result<Request<T>, Status> {
     let mut req = Request::new(inner);
@@ -56,25 +58,7 @@ pub(super) fn parse_tuple_key(val: Option<&Value>) -> Result<v1::TupleKey, Statu
     Ok(v1::TupleKey { components })
 }
 
-pub(super) fn parse_pattern(val: Option<&Value>) -> Result<v1::KeyPattern, Status> {
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Ok(v1::KeyPattern::default());
-    };
-    let mut components = Vec::with_capacity(arr.len());
-    for elem in arr {
-        let matcher = if elem.as_str() == Some("*") {
-            v1::key_component_matcher::Matcher::Any(true)
-        } else {
-            v1::key_component_matcher::Matcher::Exact(json_to_key_val(elem)?)
-        };
-        components.push(v1::KeyComponentMatcher {
-            matcher: Some(matcher),
-        });
-    }
-    Ok(v1::KeyPattern { components })
-}
-
-fn json_to_key_val(v: &Value) -> Result<v1::KeyValue, Status> {
+pub(super) fn json_to_key_val(v: &Value) -> Result<v1::KeyValue, Status> {
     let inner = match v {
         Value::String(s) => v1::key_value::Value::StringValue(s.clone()),
         Value::Bool(b) => v1::key_value::Value::BoolValue(*b),
@@ -143,24 +127,6 @@ pub(super) fn parse_version(val: Option<&Value>) -> Result<Option<v1::DocumentVe
         epoch: parse_version_u64(obj.get("epoch"), "epoch")?,
         position: parse_version_u64(obj.get("position"), "position")?,
     }))
-}
-
-pub(super) fn parse_consistency(val: Option<&Value>) -> i32 {
-    match val.and_then(Value::as_str) {
-        Some("linearizable" | "LINEARIZABLE" | "owner" | "OWNER") => {
-            v1::ReadConsistency::Linearizable as i32
-        }
-        Some("eventual" | "EVENTUAL") => v1::ReadConsistency::Eventual as i32,
-        _ => v1::ReadConsistency::Unspecified as i32,
-    }
-}
-
-pub(super) fn parse_durability(val: Option<&Value>) -> i32 {
-    match val.and_then(Value::as_str) {
-        Some("replicated" | "REPLICATED") => v1::Durability::Replicated as i32,
-        Some("archived" | "ARCHIVED") => v1::Durability::Archived as i32,
-        _ => v1::Durability::Unspecified as i32,
-    }
 }
 
 pub(super) fn parse_json_bytes(val: Option<&Value>) -> Result<Bytes, Status> {
@@ -397,101 +363,4 @@ pub(super) fn decode_hex(raw: &str) -> Result<Vec<u8>, Status> {
         out.push(byte);
     }
     Ok(out)
-}
-
-pub(super) fn status_to_http(status: &Status) -> HttpResponse {
-    let (http_code, http_reason) = match status.code() {
-        Code::InvalidArgument => (400, "Bad Request"),
-        Code::Unauthenticated => (401, "Unauthorized"),
-        Code::PermissionDenied => (403, "Forbidden"),
-        Code::NotFound => (404, "Not Found"),
-        Code::AlreadyExists | Code::Aborted => (409, "Conflict"),
-        Code::OutOfRange => (410, "Gone"),
-        Code::FailedPrecondition => (412, "Precondition Failed"),
-        Code::ResourceExhausted => (429, "Too Many Requests"),
-        Code::Unavailable => (503, "Service Unavailable"),
-        Code::Unimplemented => (501, "Not Implemented"),
-        _ => (500, "Internal Server Error"),
-    };
-    let detail = decode_error_detail(status.details()).ok();
-    let info = detail.as_ref().and_then(|d| d.info.as_ref());
-    let mut obj = Map::new();
-    obj.insert("code".to_owned(), json!(format!("{:?}", status.code())));
-    obj.insert(
-        "reason".to_owned(),
-        json!(info.map_or("", |i| i.reason.as_str())),
-    );
-    obj.insert("message".to_owned(), json!(status.message()));
-    obj.insert("metadata".to_owned(), json!(info.map(|i| &i.metadata)));
-    if let Some(d) = detail.as_ref().and_then(|env| env.detail.as_ref()) {
-        attach_error_detail(&mut obj, d);
-    }
-    HttpResponse::json(http_code, http_reason, &Value::Object(obj))
-}
-
-fn attach_error_detail(obj: &mut Map<String, Value>, detail: &v1::error_detail::Detail) {
-    match detail {
-        v1::error_detail::Detail::Moved(m) => {
-            let parts: Vec<Value> = m.partitions.iter().map(route_to_json).collect();
-            obj.insert(
-                "moved".to_owned(),
-                json!({ "routing_version": m.routing_version, "partitions": parts }),
-            );
-        }
-        v1::error_detail::Detail::NotOwner(n) => {
-            obj.insert(
-                "not_owner".to_owned(),
-                json!({ "owner_node": n.owner_node, "replica_hints": n.replica_hints }),
-            );
-        }
-        v1::error_detail::Detail::VersionConflict(vc) => {
-            obj.insert(
-                "version_conflict".to_owned(),
-                json!({
-                    "key": encode_hex(&vc.key),
-                    "expected": vc.expected.map(version_to_json),
-                    "actual": vc.actual.map(version_to_json),
-                    "exists": vc.exists,
-                    "op_index": vc.op_index,
-                }),
-            );
-        }
-        v1::error_detail::Detail::ConditionFailed(cf) => {
-            obj.insert(
-                "condition_failed".to_owned(),
-                json!({ "op_index": cf.op_index, "expression": cf.expression }),
-            );
-        }
-        v1::error_detail::Detail::PatchFailed(pf) => {
-            obj.insert(
-                "patch_failed".to_owned(),
-                json!({ "op_index": pf.op_index, "path": pf.path, "reason": pf.reason }),
-            );
-        }
-        v1::error_detail::Detail::Unavailable(u) => {
-            obj.insert("retry_after_ms".to_owned(), json!(u.retry_after_ms));
-        }
-        v1::error_detail::Detail::RetryAfter(r) => {
-            obj.insert("retry_after_ms".to_owned(), json!(r.delay_ms));
-        }
-        v1::error_detail::Detail::LimitExceeded(le) => {
-            obj.insert(
-                "limit_exceeded".to_owned(),
-                json!({ "limit": le.limit, "max": le.max, "actual": le.actual }),
-            );
-        }
-        v1::error_detail::Detail::PositionExpired(pe) => {
-            obj.insert(
-                "position_expired".to_owned(),
-                json!({ "earliest_available": pe.earliest_available }),
-            );
-        }
-        v1::error_detail::Detail::SplitInProgress(sp) => {
-            obj.insert("retry_after_ms".to_owned(), json!(sp.retry_after_ms));
-            obj.insert(
-                "split_in_progress".to_owned(),
-                json!({ "partition_id": sp.partition_id, "retry_after_ms": sp.retry_after_ms }),
-            );
-        }
-    }
 }

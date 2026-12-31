@@ -37,7 +37,7 @@ fn maintained_local_indexes(schema: &KeyspaceSchema) -> Vec<&IndexDef> {
 /// Computes synchronous local secondary index diff mutations (`Put`/`Delete`) for one source
 /// document transition `(old_json -> new_json)` inside a stateless `OblogOwner`.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn stage_stateless_local_index_diffs(
+pub(in crate::grpc::data_service) async fn stage_stateless_local_index_diffs(
     ctx: &ServerContext,
     owner: &mut OblogOwner,
     schema: &KeyspaceSchema,

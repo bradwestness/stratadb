@@ -217,7 +217,7 @@ pub(crate) fn batch_op_to_proto(
 }
 
 pub(crate) fn routing_from_proto(resp: v1::GetRoutingResponse) -> CachedRoutingTable {
-    let partitions = resp
+    let mut partitions: Vec<PartitionRouteEntry> = resp
         .partitions
         .into_iter()
         .filter(|p| !p.sealed)
@@ -242,6 +242,7 @@ pub(crate) fn routing_from_proto(resp: v1::GetRoutingResponse) -> CachedRoutingT
             }
         })
         .collect();
+    partitions.sort_by(|a, b| a.min_key.cmp(&b.min_key));
     CachedRoutingTable {
         routing_version: resp.routing_version,
         partitions,

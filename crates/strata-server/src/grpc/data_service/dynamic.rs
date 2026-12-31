@@ -1,6 +1,6 @@
 //! Multi-partition & split-child `StrataData` execution against [`PartitionRegistry`].
 
-mod durability;
+pub(super) mod durability;
 
 use std::sync::Arc;
 

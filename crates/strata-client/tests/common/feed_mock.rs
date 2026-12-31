@@ -175,6 +175,18 @@ impl StrataAdmin for FeedMockNode {
     ) -> Result<Response<v1::UnsafeRecoverResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn set_upgrade_gate(
+        &self,
+        _: Request<v1::SetUpgradeGateRequest>,
+    ) -> Result<Response<v1::SetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn get_upgrade_gate(
+        &self,
+        _: Request<v1::GetUpgradeGateRequest>,
+    ) -> Result<Response<v1::GetUpgradeGateResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_dr_status(
         &self,
         _: Request<v1::GetDrStatusRequest>,
@@ -215,6 +227,12 @@ impl StrataData for FeedMockNode {
         &self,
         _: Request<v1::DeleteRequest>,
     ) -> Result<Response<v1::DeleteResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn delete_range(
+        &self,
+        _: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
     async fn batch(

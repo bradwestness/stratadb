@@ -15,10 +15,13 @@ pub(super) mod queries;
 pub(super) use batch::oblog_batch;
 pub(in crate::grpc) use helpers::map_oblog_error;
 use helpers::{
-    check_expected_version, check_idem_locked, check_put_preconditions,
-    commit_and_record_oblog_record, confirm_oblog_authority, enforce_oblog_group_cap,
+    check_expected_version, check_idem_locked, check_put_preconditions, enforce_oblog_group_cap,
     ensure_root_json_object, evaluate_patch_precondition, maybe_pause_commit,
-    resolve_oblog_schema_limits, warm_to_prev_snap, warm_to_stored,
+    resolve_oblog_schema_limits, warm_to_stored,
+};
+pub(super) use helpers::{
+    commit_and_record_oblog_record, confirm_oblog_authority, lock_oblog_owner_or_cancel,
+    warm_to_prev_snap,
 };
 use local_index::stage_stateless_local_index_diffs;
 

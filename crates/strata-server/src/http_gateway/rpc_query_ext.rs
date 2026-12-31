@@ -106,7 +106,7 @@ pub(super) async fn handle_aggregate(
             .map(str::to_owned),
         group_by,
         metrics,
-        consistency: parse_consistency(body.get("consistency")),
+        consistency: parse_consistency(body.get("consistency"))?,
         include_metrics: body
             .get("include_metrics")
             .and_then(Value::as_bool)
@@ -125,17 +125,20 @@ pub(super) async fn handle_aggregate(
         .into_iter()
         .map(|b| {
             let mut vals = serde_json::Map::with_capacity(b.values.len());
+            let mut counts = serde_json::Map::with_capacity(b.values.len());
             for (k, v) in b.values {
                 let jv = match v.value {
                     Some(v1::aggregate_value::Value::IntValue(i)) => json!(i),
                     Some(v1::aggregate_value::Value::FloatValue(f)) => json!(f),
                     Some(v1::aggregate_value::Value::IsNull(_)) | None => Value::Null,
                 };
+                counts.insert(k.clone(), json!(v.sample_count));
                 vals.insert(k, jv);
             }
             json!({
                 "group_values": b.group_values,
                 "values": Value::Object(vals),
+                "sample_counts": Value::Object(counts),
                 "matched_docs": b.matched_docs,
             })
         })

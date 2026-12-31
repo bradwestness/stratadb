@@ -383,7 +383,7 @@ async fn f04_position_expired_restart_is_partition_scoped_and_clears_handoff() {
     };
     assert_eq!(ch.key, vec![KeyElement::str("k5")]);
     assert!(
-        !sub2.cursor_set().handoff.contains_key("p0"),
+        !sub2.has_handoff("p0"),
         "stale handoff segments must be cleared on PositionExpired restart"
     );
     let _ = shut2.send(());

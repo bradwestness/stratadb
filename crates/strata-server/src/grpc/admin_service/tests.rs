@@ -14,6 +14,7 @@ use tonic::Code;
 
 use crate::env::{ConfiguredObjectStore, ServerEnv};
 
+use super::helpers::load_head_or_shutdown;
 use super::*;
 
 struct StallingGetStore {

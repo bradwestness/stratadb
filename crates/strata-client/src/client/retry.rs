@@ -1,50 +1,22 @@
 //! Routed retry, multi-node redirect (`Moved`/`NotOwner`), per-attempt timeout enforcement,
 //! and single-flight auth-refresh execution helpers for [`super::StrataClient`].
 
+mod state;
+
 use std::time::{Duration, Instant};
 
 use strata_proto::v1;
 use tonic::transport::Channel;
 
 use crate::error::{ClientError, WireFailure, classify_status};
-use crate::routing::{MAX_IMMEDIATE_REDIRECTS, compute_backoff};
+use crate::routing::compute_backoff;
 use crate::types::{KeyspaceRef, ReadMode};
 use crate::wire::routing_from_proto;
 
+pub(crate) use self::state::PendingToken;
+use self::state::{RetryState, RetryTarget, delay_or_redirect};
 use super::StrataClient;
 pub(crate) use super::unary::{RpcError, authorized_req, map_final_or_internal};
-
-#[derive(Default)]
-pub(crate) enum PendingToken {
-    #[default]
-    Fetch,
-    Refreshed(Option<String>),
-}
-
-impl PendingToken {
-    pub(crate) const fn is_refreshed(&self) -> bool {
-        matches!(self, Self::Refreshed(_))
-    }
-}
-
-#[derive(Default)]
-struct RetryState {
-    attempts: u32,
-    immediate_redirects: u32,
-    auth_refreshed: bool,
-    ambiguous_write: bool,
-    pending_token: PendingToken,
-    target_endpoint: String,
-    last_error: String,
-}
-
-struct RetryTarget<'a> {
-    ks: &'a KeyspaceRef,
-    key_hint: Option<&'a [u8]>,
-    partition_hint: Option<&'a str>,
-    read_mode: Option<ReadMode>,
-    is_write: bool,
-}
 
 impl StrataClient {
     pub(super) async fn execute_with_retry<T, F, Fut>(
@@ -81,6 +53,32 @@ impl StrataClient {
             .await
     }
 
+    /// Executes a non-idempotent write RPC (such as `DeleteRange`, which has no
+    /// `idempotency_key`): retries pre-execution rejections (`Moved`, `NotOwner`,
+    /// `Unauthenticated`, `SplitInProgress`, `RetryAfter`), but fails immediately with
+    /// `Timeout { outcome_unknown: true }` on ambiguous transport/timeout failures.
+    pub(super) async fn execute_non_idempotent_write<T, F, Fut>(
+        &self,
+        ks: &KeyspaceRef,
+        key_hint: Option<&[u8]>,
+        op: F,
+    ) -> Result<(T, u32), ClientError>
+    where
+        F: FnMut(Channel, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        let initial = self.select_initial_endpoint(ks, key_hint, None).await;
+        let target = RetryTarget {
+            ks,
+            key_hint,
+            partition_hint: None,
+            read_mode: None,
+            is_write: true,
+            idempotent: false,
+        };
+        self.execute_retry_loop(target, initial, op).await
+    }
+
     /// Executes an RPC targeting a specific `partition_id` with routing lookup, `Moved`/`NotOwner`
     /// redirects, seed failover, per-attempt timeout enforcement, and `UNAUTHENTICATED` refresh.
     pub(super) async fn execute_with_retry_for_partition<T, F, Fut>(
@@ -101,6 +99,7 @@ impl StrataClient {
             partition_hint: Some(partition_id),
             read_mode: None,
             is_write,
+            idempotent: true,
         };
         self.execute_retry_loop(target, initial, op).await
     }
@@ -125,6 +124,7 @@ impl StrataClient {
             partition_hint: None,
             read_mode,
             is_write,
+            idempotent: true,
         };
         self.execute_retry_loop(target, initial_endpoint, op).await
     }
@@ -181,6 +181,12 @@ impl StrataClient {
                         .await?;
                 }
                 Err(_) => {
+                    if !target.idempotent {
+                        return Err(ClientError::Timeout {
+                            outcome_unknown: true,
+                            last_error: "non-idempotent write attempt timed out".to_owned(),
+                        });
+                    }
                     let rem = deadline.saturating_sub(start.elapsed());
                     self.handle_transport_failure(
                         &target,
@@ -236,14 +242,14 @@ impl StrataClient {
         routing_version: u64,
         partitions: Vec<v1::PartitionRoute>,
     ) {
-        if partitions.is_empty() {
+        let table = routing_from_proto(v1::GetRoutingResponse {
+            routing_version,
+            unchanged: false,
+            partitions,
+        });
+        if table.partitions.is_empty() {
             let _ = self.refresh_routing(ks, Some(routing_version)).await;
         } else {
-            let table = routing_from_proto(v1::GetRoutingResponse {
-                routing_version,
-                unchanged: false,
-                partitions,
-            });
             self.routing.write().await.update(ks.clone(), table);
         }
     }
@@ -369,8 +375,7 @@ impl StrataClient {
                     } else {
                         next_ep
                     };
-                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
-                    .await;
+                delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining).await;
                 None
             }
             WireFailure::NotOwner {
@@ -389,14 +394,22 @@ impl StrataClient {
                     } else {
                         next_ep
                     };
-                self.delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining)
-                    .await;
+                delay_or_redirect(state.attempts, &mut state.immediate_redirects, remaining).await;
                 None
             }
             WireFailure::Retryable {
                 retry_after_ms,
                 message,
             } => {
+                // Non-idempotent writes (`DeleteRange`) may retry explicit pre-execution
+                // throttling (`retry_after_ms.is_some()` / SplitInProgress / Backpressure),
+                // but must fail closed with `outcome_unknown = true` on ambiguous transport errors.
+                if !target.idempotent && retry_after_ms.is_none() {
+                    return Some(ClientError::Timeout {
+                        outcome_unknown: true,
+                        last_error: message,
+                    });
+                }
                 self.handle_transport_failure(
                     target,
                     message,
@@ -455,22 +468,6 @@ impl StrataClient {
         let delay = compute_backoff(state.attempts, retry_after_ms).min(remaining);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
-        }
-    }
-
-    async fn delay_or_redirect(
-        &self,
-        attempts: u32,
-        immediate_redirects: &mut u32,
-        remaining: Duration,
-    ) {
-        if *immediate_redirects < MAX_IMMEDIATE_REDIRECTS {
-            *immediate_redirects += 1;
-        } else {
-            let delay = compute_backoff(attempts, None).min(remaining);
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
         }
     }
 }

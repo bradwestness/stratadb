@@ -99,6 +99,13 @@ message SchemaChange {
   string detail = 3;
 }
 
+// Declarative namespace RBAC access grants applied via ApplySchema.
+message NamespaceAccessSpec {
+  repeated string read = 1;
+  repeated string write = 2;
+  repeated string admin = 3;
+}
+
 // Declarative schema-as-code plan/apply request.
 message ApplySchemaRequest {
   string namespace = 1;
@@ -111,6 +118,8 @@ message ApplySchemaRequest {
   repeated string drop_keyspaces = 5;
   // Optional soft-drop grace period in whole seconds (defaults to 7 days when unset).
   optional uint64 drop_grace_seconds = 6;
+  // Optional declarative namespace RBAC access grant update (checked for anti-self-lockout).
+  optional NamespaceAccessSpec access = 7;
 }
 
 // Result of planning or applying a declarative schema change.
@@ -306,6 +315,34 @@ message UnsafeRecoverResponse {
   string audit_record_path = 5;
 }
 
+// Request to configure the cluster rolling-upgrade automation gate.
+message SetUpgradeGateRequest {
+  bool paused = 1;
+  string target_version = 2;
+  string reason = 3;
+}
+
+// Confirmation of SetUpgradeGate with immutable audit record path.
+message SetUpgradeGateResponse {
+  bool paused = 1;
+  string target_version = 2;
+  uint64 updated_at_us = 3;
+  string reason = 4;
+  string audit_record_path = 5;
+}
+
+// Request to read the current cluster rolling-upgrade automation gate.
+message GetUpgradeGateRequest {}
+
+// Current cluster rolling-upgrade automation gate status.
+message GetUpgradeGateResponse {
+  bool configured = 1;
+  bool paused = 2;
+  string target_version = 3;
+  uint64 updated_at_us = 4;
+  string reason = 5;
+}
+
 // Lightweight node health check request.
 message HealthRequest {}
 
@@ -424,6 +461,12 @@ service StrataAdmin {
 
   // Break-glass operator recovery bumping a partition epoch with a mandatory audit reason.
   rpc UnsafeRecover(UnsafeRecoverRequest) returns (UnsafeRecoverResponse);
+
+  // Configures the rolling-upgrade automation gate (pausing auto-split, rebalance, and regrow).
+  rpc SetUpgradeGate(SetUpgradeGateRequest) returns (SetUpgradeGateResponse);
+
+  // Returns the current rolling-upgrade automation gate status.
+  rpc GetUpgradeGate(GetUpgradeGateRequest) returns (GetUpgradeGateResponse);
 
   // Reports node liveness and readiness status.
   rpc Health(HealthRequest) returns (HealthResponse);

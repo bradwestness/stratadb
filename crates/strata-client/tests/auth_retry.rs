@@ -99,6 +99,8 @@ impl_mock_auth_admin!(
     restore_to_point(v1::RestoreToPointRequest) -> v1::RestoreToPointResponse,
     restore_cluster(v1::RestoreClusterRequest) -> v1::RestoreClusterResponse,
     unsafe_recover(v1::UnsafeRecoverRequest) -> v1::UnsafeRecoverResponse,
+    set_upgrade_gate(v1::SetUpgradeGateRequest) -> v1::SetUpgradeGateResponse,
+    get_upgrade_gate(v1::GetUpgradeGateRequest) -> v1::GetUpgradeGateResponse,
     get_dr_status(v1::GetDrStatusRequest) -> v1::GetDrStatusResponse,
     freeze_region(v1::FreezeRegionRequest) -> v1::FreezeRegionResponse,
     promote_region(v1::PromoteRegionRequest) -> v1::PromoteRegionResponse,
@@ -125,6 +127,13 @@ impl StrataData for MockAuthState {
             }),
             ..v1::PutResponse::default()
         }))
+    }
+
+    async fn delete_range(
+        &self,
+        _: Request<v1::DeleteRangeRequest>,
+    ) -> Result<Response<v1::DeleteRangeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
     }
 
     async fn get_many(

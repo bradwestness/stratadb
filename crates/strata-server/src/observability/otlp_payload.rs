@@ -149,7 +149,7 @@ pub(crate) fn build_metrics_payload(
         )],
     ));
 
-    append_partition_metrics(&mut metrics, &partitions, now_ns);
+    append_partition_metrics(&mut metrics, &partitions, start_ns, now_ns);
     append_histogram_metrics(&mut metrics, ctx, start_ns, now_ns);
     append_counter_metrics(&mut metrics, ctx, start_ns, now_ns);
     super::dr_metrics::append_dr_otlp_metrics(
@@ -179,6 +179,7 @@ pub(crate) fn build_metrics_payload(
 fn append_partition_metrics(
     metrics: &mut Vec<Value>,
     partitions: &[super::metrics::PartitionMetricsSnapshot],
+    start_ns: u64,
     now_ns: u64,
 ) {
     let memtable_pts: Vec<Value> = partitions
@@ -227,6 +228,23 @@ fn append_partition_metrics(
         "strata_fold_lag_entries",
         "Unfolded committed log entries",
         &fold_pts,
+    ));
+
+    let skew_pts: Vec<Value> = partitions
+        .iter()
+        .map(|p| {
+            sum_pt(
+                start_ns,
+                now_ns,
+                p.clock_skew_clamps,
+                &[kv_str("partition_id", &p.partition_id)],
+            )
+        })
+        .collect();
+    metrics.push(sum_metric(
+        "strata_clock_skew_clamps_total",
+        "Total forward wall-clock drift clamps applied by BoundedHlc",
+        &skew_pts,
     ));
 }
 

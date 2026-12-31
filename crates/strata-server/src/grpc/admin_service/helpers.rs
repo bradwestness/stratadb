@@ -7,7 +7,7 @@ use strata_substrate::{ObjectStore, VersionToken};
 use tokio::sync::watch;
 use tonic::Status;
 
-use crate::grpc::auth::GrpcPeerInfo;
+use crate::grpc::auth::{GrpcPeerInfo, VerifiedCaller};
 use crate::grpc::data_service::replica_ops::ensure_not_read_replica;
 use crate::grpc::{ServerContext, map_coord_error, wait_for_shutdown};
 
@@ -35,17 +35,17 @@ pub(super) async fn auth_ns(
     peer: &GrpcPeerInfo,
     namespace: &str,
     level: AccessLevel,
-) -> Result<(), Status> {
+) -> Result<Option<VerifiedCaller>, Status> {
     let ns = if namespace.is_empty() {
         strata_proto::validate::DEFAULT_NAMESPACE
     } else {
         namespace
     };
-    ctx.authorize_grpc(meta, peer, ns, None, level).await?;
+    let caller = ctx.authorize_grpc(meta, peer, ns, None, level).await?;
     if level != AccessLevel::Read {
         ensure_not_read_replica(ctx)?;
     }
-    Ok(())
+    Ok(caller)
 }
 
 pub(super) async fn load_head_or_shutdown<S: ObjectStore>(

@@ -249,6 +249,7 @@ pub struct PartitionMetricsSnapshot {
     pub replicas: u64,
     pub memtable_bytes: u64,
     pub fold_lag_entries: u64,
+    pub clock_skew_clamps: u64,
 }
 
 /// Lock-free server-wide metrics registry mounted on [`crate::grpc::ServerContext`].
@@ -270,6 +271,7 @@ pub struct ServerMetrics {
     no_quorum: AtomicU64,
     dr_mirror_pending: AtomicU64,
     primary_fold_lag_entries: AtomicU64,
+    primary_clock_skew_clamps: AtomicU64,
     primary_degraded: AtomicU64,
     primary_epoch: AtomicU64,
     primary_replicas: AtomicU64,
@@ -298,6 +300,7 @@ impl Default for ServerMetrics {
             no_quorum: AtomicU64::new(0),
             dr_mirror_pending: AtomicU64::new(0),
             primary_fold_lag_entries: AtomicU64::new(0),
+            primary_clock_skew_clamps: AtomicU64::new(0),
             primary_degraded: AtomicU64::new(0),
             primary_epoch: AtomicU64::new(0),
             primary_replicas: AtomicU64::new(0),
@@ -455,31 +458,34 @@ impl ServerMetrics {
             .store(fold_lag_entries, Ordering::Relaxed);
     }
 
+    pub fn set_primary_clock_skew_clamps(&self, clamps: u64) {
+        self.primary_clock_skew_clamps
+            .store(clamps, Ordering::Relaxed);
+    }
+    #[must_use]
+    pub fn primary_clock_skew_clamps(&self) -> u64 {
+        self.primary_clock_skew_clamps.load(Ordering::Relaxed)
+    }
     #[must_use]
     pub fn backpressure_throttled(&self) -> u64 {
         self.backpressure_throttled.load(Ordering::Relaxed)
     }
-
     #[must_use]
     pub fn backpressure_rejected(&self) -> u64 {
         self.backpressure_rejected.load(Ordering::Relaxed)
     }
-
     #[must_use]
     pub fn routing_moved(&self) -> u64 {
         self.routing_moved.load(Ordering::Relaxed)
     }
-
     #[must_use]
     pub fn no_quorum(&self) -> u64 {
         self.no_quorum.load(Ordering::Relaxed)
     }
-
     #[must_use]
     pub fn dr_mirror_pending(&self) -> u64 {
         self.dr_mirror_pending.load(Ordering::Relaxed)
     }
-
     #[must_use]
     pub fn primary_partition_cached(&self) -> (bool, u64, u64, u64) {
         (

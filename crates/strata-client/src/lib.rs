@@ -26,6 +26,12 @@ pub use client::query_ext::{
     AggregateSpec, HistoryEntry, HistoryOptions, HistoryPage, WatchChangeEvent, WatchItemEvent,
     WatchOptions, WatchStream, WatchTransitionKind,
 };
+pub use client::schema_types::{
+    ApplySchemaRequest, ApplySchemaResponse, ClientFeedImageMode, ClientIndexScope,
+    ClientIndexState, ClientKeyLevelKind, ClientTierProfile, ConsumerInfo, DeleteRangeOutcome,
+    DropKeyspaceOutcome, IndexKeyLevelSpec, IndexRecommendation, IndexSpec, KeyLevelSpec,
+    KeyspaceSpec, NamespaceAccessSpec, SchemaChange, UpgradeGateStatus,
+};
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
 pub use competing::{
     CompetingBatchOutcome, CompetingConsumerConfig, CompetingFeedConsumer, ConsumeMode,

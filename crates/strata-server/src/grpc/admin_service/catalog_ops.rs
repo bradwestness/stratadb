@@ -349,6 +349,46 @@ pub(super) async fn list_keyspaces_op(
     })
 }
 
+pub(super) async fn get_routing_op(
+    ctx: &ServerContext,
+    namespace: &str,
+    keyspace: &str,
+    req: &v1::GetRoutingRequest,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::GetRoutingResponse, Status> {
+    if let Some(resp) = get_routing_from_catalog(ctx, namespace, keyspace, req, shutdown_rx).await?
+    {
+        return Ok(resp);
+    }
+    if namespace != ctx.namespace || keyspace != ctx.keyspace {
+        return Err(Status::not_found(format!(
+            "keyspace {namespace}/{keyspace} not found"
+        )));
+    }
+    let (head, _token) = super::helpers::load_head_or_shutdown(
+        ctx.env.primary_store(),
+        &ctx.partition_id,
+        shutdown_rx,
+    )
+    .await?;
+    let routing_version = head.revision;
+    if req.known_version == Some(routing_version)
+        && req.min_version.is_none_or(|min_v| routing_version >= min_v)
+    {
+        return Ok(v1::GetRoutingResponse {
+            routing_version,
+            unchanged: true,
+            partitions: Vec::new(),
+        });
+    }
+    let route = single_head_route(ctx, &head);
+    Ok(v1::GetRoutingResponse {
+        routing_version,
+        unchanged: false,
+        partitions: vec![route],
+    })
+}
+
 pub(super) async fn get_routing_from_catalog(
     ctx: &ServerContext,
     namespace: &str,
@@ -360,12 +400,20 @@ pub(super) async fn get_routing_from_catalog(
     if let Some(exact_ver) = req.version {
         let ver = NonZeroU64::new(exact_ver)
             .ok_or_else(|| Status::invalid_argument("routing version must be >= 1"))?;
-        let table = run_or_shutdown(
+        let table = match run_or_shutdown(
             shutdown_rx,
             load_routing_version(store, ctx.generation(), namespace, keyspace, ver),
         )
         .await?
-        .map_err(|e| map_catalog_error(&e))?;
+        {
+            Ok(t) => t,
+            Err(CatalogError::KeyspaceNotFound { .. } | CatalogError::RoutingNotFound { .. })
+                if exact_ver == 1 && namespace == ctx.namespace && keyspace == ctx.keyspace =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(map_catalog_error(&e)),
+        };
         let partitions = routing_table_to_proto_partitions(ctx, &table)?;
         return Ok(Some(v1::GetRoutingResponse {
             routing_version: table.version.get(),

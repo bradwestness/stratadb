@@ -3,10 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use strata_keys::KeyElement;
-use strata_proto::v1;
 use stratadb_client::{
-    ClientError, DeleteOptions, PatchOp, PatchOptions, PutOptions, ScanOptions, StrataClient,
-    TypedDocument, TypedKeyspace,
+    ClientError, ClientFeedImageMode, ClientKeyLevelKind, ClientTierProfile, DeleteOptions,
+    KeyLevelSpec, KeyspaceRef, KeyspaceSpec, PatchOp, PatchOptions, PutOptions, ScanOptions,
+    StrataClient, TypedDocument, TypedKeyspace,
 };
 use uuid::Uuid;
 
@@ -62,7 +62,7 @@ impl CatalogService {
         ];
         for spec in specs {
             self.client
-                .create_keyspace(spec, true)
+                .create_keyspace(&spec, true)
                 .await
                 .context("create catalog keyspace")?;
         }
@@ -320,23 +320,20 @@ fn keyspace_spec(
     levels: &[&str],
     group_depth: u32,
     default_ttl_seconds: Option<u64>,
-) -> v1::KeyspaceSpec {
-    v1::KeyspaceSpec {
-        keyspace: Some(v1::KeyspaceRef {
-            namespace: NAMESPACE.to_owned(),
-            keyspace: name.to_owned(),
-        }),
-        tier_profile: v1::TierProfile::Full as i32,
+) -> KeyspaceSpec {
+    KeyspaceSpec {
+        keyspace: KeyspaceRef::new(NAMESPACE, name),
+        tier_profile: ClientTierProfile::Full,
         key_levels: levels
             .iter()
-            .map(|level| v1::KeyLevelSpec {
+            .map(|level| KeyLevelSpec {
                 name: (*level).to_owned(),
-                level_type: v1::KeyLevelType::String as i32,
+                level_type: ClientKeyLevelKind::String,
             })
             .collect(),
         group_depth,
         max_group_bytes: None,
-        feed_images: v1::FeedImageMode::NewAndOld as i32,
+        feed_images: ClientFeedImageMode::NewAndOld,
         default_ttl_seconds,
         indexes: Vec::new(),
     }

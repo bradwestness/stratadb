@@ -1,21 +1,17 @@
 //! Admin, routing, index queryability, consumer registration, and local query advice
 //! methods on [`super::StrataClient`].
 
-use strata_node::advice::{
-    QueryMetricsSummary as NodeQueryMetricsSummary, QueryRecommendation, analyze_query,
-};
-use strata_node::catalog::KeyspaceSchema;
-use strata_node::cel::CelProgram;
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
 use strata_proto::v1::strata_feed_client::StrataFeedClient;
 
 use crate::error::{ClientError, IndexQueryState};
 use crate::routing::CachedRoutingTable;
-use crate::types::KeyspaceRef;
+use crate::types::{KeyspaceRef, QueryMetricsSummary};
 use crate::wire::{ks_to_proto, routing_from_proto};
 
 use super::retry::{RpcError, authorized_req};
+use super::schema_types::{ClientIndexScope, IndexRecommendation, KeyspaceSpec};
 use super::{ConsumerRegistration, HealthStatus, StrataClient};
 
 impl StrataClient {
@@ -65,8 +61,38 @@ impl StrataClient {
             })
             .await?;
         let table = routing_from_proto(resp);
-        self.routing.write().await.update(ks.clone(), table.clone());
-        Ok(table)
+        let mut cache = self.routing.write().await;
+        cache.update(ks.clone(), table.clone());
+        Ok(cache.get(ks).cloned().unwrap_or(table))
+    }
+
+    /// Fetches a specific historical routing table version (e.g. `version = 1` for
+    /// `FeedStartMode::Beginning` root-partition discovery) without overwriting latest cache.
+    pub async fn get_routing_version(
+        &self,
+        ks: &KeyspaceRef,
+        version: u64,
+    ) -> Result<CachedRoutingTable, ClientError> {
+        let req_proto = v1::GetRoutingRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            known_version: None,
+            min_version: None,
+            version: Some(version),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .get_routing(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        Ok(routing_from_proto(resp))
     }
 
     /// Checks whether `ks` exists via `DescribeKeyspace`.
@@ -178,6 +204,41 @@ impl StrataClient {
         })
     }
 
+    /// Persists consumer-group checkpoints via `StrataFeed::Checkpoint`.
+    pub async fn checkpoint(
+        &self,
+        ks: &KeyspaceRef,
+        consumer_group: &str,
+        cursors: &[(String, u64, u64)],
+    ) -> Result<u64, ClientError> {
+        let proto_cursors = cursors
+            .iter()
+            .map(|(pid, epoch, pos)| v1::FeedCursor {
+                partition_id: pid.clone(),
+                epoch: *epoch,
+                position: *pos,
+            })
+            .collect();
+        let req_proto = v1::CheckpointRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            consumer_group: consumer_group.to_owned(),
+            cursors: proto_cursors,
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut feed = StrataFeedClient::new(chan);
+                    feed.checkpoint(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        Ok(resp.updated_count)
+    }
+
     /// Fetches persisted consumer-group checkpoints.
     pub async fn get_checkpoints(
         &self,
@@ -207,14 +268,42 @@ impl StrataClient {
             .collect())
     }
 
-    /// Computes non-mutating local client-side `QueryRecommendation` items from observed metrics.
+    /// Computes non-mutating local client-side index recommendations from observed query metrics
+    /// without exposing internal engine types.
     #[must_use]
     pub fn local_query_advice(
-        schema: &KeyspaceSchema,
+        spec: &KeyspaceSpec,
         pattern_exact_prefix_len: usize,
-        filter: Option<&CelProgram>,
-        metrics: &NodeQueryMetricsSummary,
-    ) -> Vec<QueryRecommendation> {
-        analyze_query(schema, pattern_exact_prefix_len, filter, metrics)
+        filter_cel: Option<&str>,
+        metrics: &QueryMetricsSummary,
+    ) -> Vec<IndexRecommendation> {
+        if metrics.keys_examined < 100
+            || metrics.documents_returned.saturating_mul(10) >= metrics.keys_examined
+        {
+            return Vec::new();
+        }
+        let scope = if spec.group_depth > 0 && pattern_exact_prefix_len >= spec.group_depth as usize
+        {
+            ClientIndexScope::Local
+        } else {
+            ClientIndexScope::Global
+        };
+        let rationale = match filter_cel {
+            Some(expr) => format!(
+                "low selectivity ({}/{}) with filter {expr:?}",
+                metrics.documents_returned, metrics.keys_examined
+            ),
+            None => format!(
+                "low selectivity ({}/{}) with prefix depth {pattern_exact_prefix_len}",
+                metrics.documents_returned, metrics.keys_examined
+            ),
+        };
+        vec![IndexRecommendation {
+            suggested_name: format!("idx_{}_auto", spec.keyspace.keyspace),
+            recommended_scope: scope,
+            key_levels: Vec::new(),
+            rationale,
+            observed_scans: 1,
+        }]
     }
 }

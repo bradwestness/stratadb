@@ -243,6 +243,21 @@ fn render_partition_gauges(out: &mut String, ctx: &ServerContext) {
             p.fold_lag_entries
         );
     }
+
+    write_header(
+        out,
+        "strata_clock_skew_clamps_total",
+        "counter",
+        "Total forward wall-clock drift clamps applied by BoundedHlc (H1).",
+    );
+    for p in &partitions {
+        let pid = escape_prom_label(&p.partition_id);
+        let _ = writeln!(
+            out,
+            "strata_clock_skew_clamps_total{{partition_id=\"{pid}\"}} {}",
+            p.clock_skew_clamps
+        );
+    }
 }
 
 fn render_rpc_metrics(out: &mut String, ctx: &ServerContext) {
@@ -436,5 +451,6 @@ pub(crate) fn sample_store_nonblocking(
         replicas: u64::try_from(head.replicas.len()).unwrap_or(u64::MAX),
         memtable_bytes: guard.memtable_bytes(),
         fold_lag_entries: guard.unfolded_entries(),
+        clock_skew_clamps: guard.hlc().skew_clamps(),
     })
 }

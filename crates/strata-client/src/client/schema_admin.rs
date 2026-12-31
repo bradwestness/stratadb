@@ -1,5 +1,5 @@
-//! Application-level keyspace schema, consumer lifecycle, and index-advice admin RPCs on
-//! [`super::StrataClient`].
+//! Application-level keyspace schema, consumer lifecycle, upgrade-gate, and index-advice
+//! admin RPCs on [`super::StrataClient`] using clean domain types (no protobuf leakage).
 
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
@@ -10,19 +10,21 @@ use crate::wire::ks_to_proto;
 
 use super::StrataClient;
 use super::retry::{RpcError, authorized_req};
+use super::schema_types::{
+    ApplySchemaRequest, ApplySchemaResponse, ConsumerInfo, DropKeyspaceOutcome,
+    IndexRecommendation, KeyspaceSpec, SchemaChange, UpgradeGateStatus, index_rec_from_proto,
+    keyspace_spec_from_proto, keyspace_spec_to_proto,
+};
 
 impl StrataClient {
     /// Creates a keyspace via `StrataAdmin::CreateKeyspace`.
-    ///
-    /// Returns `Ok(true)` if the keyspace was newly created, or `Ok(false)` when
-    /// `if_not_exists = true` and the keyspace already existed.
     pub async fn create_keyspace(
         &self,
-        spec: v1::KeyspaceSpec,
+        spec: &KeyspaceSpec,
         if_not_exists: bool,
     ) -> Result<bool, ClientError> {
         let req_proto = v1::CreateKeyspaceRequest {
-            spec: Some(spec),
+            spec: Some(keyspace_spec_to_proto(spec)),
             if_not_exists,
         };
         let resp = self
@@ -41,30 +43,62 @@ impl StrataClient {
         Ok(resp.created)
     }
 
-    /// Declaratively applies a namespace schema via `StrataAdmin::ApplySchema`.
+    /// Declaratively applies a namespace schema (and optional RBAC `access` policy) via
+    /// `StrataAdmin::ApplySchema`.
     pub async fn apply_schema(
         &self,
-        request: v1::ApplySchemaRequest,
-    ) -> Result<v1::ApplySchemaResponse, ClientError> {
-        self.execute_with_auth_retry(|chan, token| {
-            let req = request.clone();
-            async move {
-                let mut admin = StrataAdminClient::new(chan);
-                admin
-                    .apply_schema(authorized_req(req, token.as_deref())?)
-                    .await
-                    .map(tonic::Response::into_inner)
-                    .map_err(RpcError::from)
-            }
+        request: &ApplySchemaRequest,
+    ) -> Result<ApplySchemaResponse, ClientError> {
+        let req_proto = v1::ApplySchemaRequest {
+            namespace: request.namespace.clone(),
+            keyspaces: request
+                .keyspaces
+                .iter()
+                .map(keyspace_spec_to_proto)
+                .collect(),
+            dry_run: request.dry_run,
+            expected_schema_versions: request
+                .expected_schema_versions
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            drop_keyspaces: request.drop_keyspaces.clone(),
+            drop_grace_seconds: request.drop_grace_seconds,
+            access: request.access.as_ref().map(|a| v1::NamespaceAccessSpec {
+                read: a.read.clone(),
+                write: a.write.clone(),
+                admin: a.admin.clone(),
+            }),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .apply_schema(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        Ok(ApplySchemaResponse {
+            applied: resp.applied,
+            changes: resp
+                .changes
+                .into_iter()
+                .map(|c| SchemaChange {
+                    target: c.target,
+                    action: c.action,
+                    detail: c.detail,
+                })
+                .collect(),
         })
-        .await
     }
 
     /// Lists keyspaces in `namespace` via `StrataAdmin::ListKeyspaces`.
-    pub async fn list_keyspaces(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<v1::KeyspaceSpec>, ClientError> {
+    pub async fn list_keyspaces(&self, namespace: &str) -> Result<Vec<KeyspaceSpec>, ClientError> {
         let req_proto = v1::ListKeyspacesRequest {
             namespace: namespace.to_owned(),
         };
@@ -81,7 +115,11 @@ impl StrataClient {
                 }
             })
             .await?;
-        Ok(resp.keyspaces)
+        Ok(resp
+            .keyspaces
+            .into_iter()
+            .map(keyspace_spec_from_proto)
+            .collect())
     }
 
     /// Soft-drops `ks` via `StrataAdmin::DropKeyspace`.
@@ -89,23 +127,28 @@ impl StrataClient {
         &self,
         ks: &KeyspaceRef,
         grace_period_seconds: Option<u64>,
-    ) -> Result<v1::DropKeyspaceResponse, ClientError> {
+    ) -> Result<DropKeyspaceOutcome, ClientError> {
         let req_proto = v1::DropKeyspaceRequest {
             keyspace: Some(ks_to_proto(ks)),
             grace_period_seconds,
         };
-        self.execute_with_auth_retry(|chan, token| {
-            let req = req_proto.clone();
-            async move {
-                let mut admin = StrataAdminClient::new(chan);
-                admin
-                    .drop_keyspace(authorized_req(req, token.as_deref())?)
-                    .await
-                    .map(tonic::Response::into_inner)
-                    .map_err(RpcError::from)
-            }
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .drop_keyspace(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        Ok(DropKeyspaceOutcome {
+            dropped: resp.dropped,
+            purge_after_ms: resp.purge_after_ms,
         })
-        .await
     }
 
     /// Restores a soft-dropped keyspace during its grace window via `StrataAdmin::UndropKeyspace`.
@@ -130,10 +173,7 @@ impl StrataClient {
     }
 
     /// Lists registered change-feed consumers on `ks` via `StrataAdmin::ListConsumers`.
-    pub async fn list_consumers(
-        &self,
-        ks: &KeyspaceRef,
-    ) -> Result<Vec<v1::ConsumerInfo>, ClientError> {
+    pub async fn list_consumers(&self, ks: &KeyspaceRef) -> Result<Vec<ConsumerInfo>, ClientError> {
         let req_proto = v1::ListConsumersRequest {
             keyspace: Some(ks_to_proto(ks)),
         };
@@ -150,7 +190,21 @@ impl StrataClient {
                 }
             })
             .await?;
-        Ok(resp.consumers)
+        Ok(resp
+            .consumers
+            .into_iter()
+            .map(|c| ConsumerInfo {
+                consumer_group: c.consumer_group,
+                created_by: c.created_by,
+                recent_principals: c.recent_principals,
+                last_active_at_ms: c.last_active_at_ms,
+                lag: c.lag,
+                dead_letter_count: c.dead_letter_count,
+                drop_after_ms: c.drop_after_ms,
+                drop_pending: c.drop_pending,
+                dropping: c.dropping,
+            })
+            .collect())
     }
 
     /// Drops a registered change-feed consumer group via `StrataAdmin::DropConsumer`.
@@ -185,7 +239,7 @@ impl StrataClient {
     pub async fn get_index_advice(
         &self,
         ks: &KeyspaceRef,
-    ) -> Result<Vec<v1::IndexRecommendation>, ClientError> {
+    ) -> Result<Vec<IndexRecommendation>, ClientError> {
         let req_proto = v1::GetIndexAdviceRequest {
             keyspace: Some(ks_to_proto(ks)),
         };
@@ -202,6 +256,70 @@ impl StrataClient {
                 }
             })
             .await?;
-        Ok(resp.recommendations)
+        Ok(resp
+            .recommendations
+            .into_iter()
+            .map(index_rec_from_proto)
+            .collect())
+    }
+
+    /// Configures the cluster rolling-upgrade automation gate via `StrataAdmin::SetUpgradeGate`.
+    pub async fn set_upgrade_gate(
+        &self,
+        paused: bool,
+        target_version: &str,
+        reason: &str,
+    ) -> Result<UpgradeGateStatus, ClientError> {
+        let req_proto = v1::SetUpgradeGateRequest {
+            paused,
+            target_version: target_version.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .set_upgrade_gate(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        Ok(UpgradeGateStatus {
+            configured: true,
+            paused: resp.paused,
+            target_version: resp.target_version,
+            updated_at_us: resp.updated_at_us,
+            reason: resp.reason,
+            audit_record_path: Some(resp.audit_record_path),
+        })
+    }
+
+    /// Reads the current rolling-upgrade automation gate status via `StrataAdmin::GetUpgradeGate`.
+    pub async fn get_upgrade_gate(&self) -> Result<UpgradeGateStatus, ClientError> {
+        let resp = self
+            .execute_with_auth_retry(|chan, token| async move {
+                let mut admin = StrataAdminClient::new(chan);
+                admin
+                    .get_upgrade_gate(authorized_req(
+                        v1::GetUpgradeGateRequest {},
+                        token.as_deref(),
+                    )?)
+                    .await
+                    .map(tonic::Response::into_inner)
+                    .map_err(RpcError::from)
+            })
+            .await?;
+        Ok(UpgradeGateStatus {
+            configured: resp.configured,
+            paused: resp.paused,
+            target_version: resp.target_version,
+            updated_at_us: resp.updated_at_us,
+            reason: resp.reason,
+            audit_record_path: None,
+        })
     }
 }

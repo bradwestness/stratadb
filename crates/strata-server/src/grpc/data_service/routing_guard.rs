@@ -27,6 +27,43 @@ pub(crate) fn ensure_writable_keyspace(namespace: &str, keyspace: &str) -> Resul
     Ok(())
 }
 
+pub(super) async fn authorize_read(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    peer: &crate::grpc::auth::GrpcPeerInfo,
+    ns: &str,
+    ks: &str,
+) -> Result<(), Status> {
+    ctx.authorize_grpc(
+        meta,
+        peer,
+        ns,
+        Some(ks),
+        strata_node::security::AccessLevel::Read,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn authorize_write(
+    ctx: &ServerContext,
+    meta: &tonic::metadata::MetadataMap,
+    peer: &crate::grpc::auth::GrpcPeerInfo,
+    ns: &str,
+    ks: &str,
+) -> Result<(), Status> {
+    ctx.authorize_grpc(
+        meta,
+        peer,
+        ns,
+        Some(ks),
+        strata_node::security::AccessLevel::Write,
+    )
+    .await?;
+    ensure_writable_keyspace(ns, ks)?;
+    super::replica_ops::ensure_not_read_replica(ctx)
+}
+
 /// Monotonically versioned cache of the hosted keyspace's soft-drop state keyed by
 /// [`KeyspaceSchema::state_version`], preventing stale reads from clobbering newer drops/undrops.
 #[derive(Clone, Copy, Debug, Default)]

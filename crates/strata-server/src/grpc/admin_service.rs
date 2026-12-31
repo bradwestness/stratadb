@@ -7,13 +7,13 @@ use strata_node::security::AccessLevel;
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_server::StrataAdmin;
 use strata_proto::validate::validate_keyspace_ref;
-use strata_substrate::Env;
 use tonic::{Request, Response, Status};
 
 use super::auth::extract_grpc_peer_info;
 use super::data_service::replica_ops::ensure_not_read_replica;
 use super::{ServerContext, map_proto_error, upgrade_active_ctx};
 
+pub(crate) mod access_ops;
 mod advice_ops;
 pub(crate) mod catalog_ops;
 mod consumer_ops;
@@ -25,15 +25,13 @@ mod profile_switch;
 mod schema_ops;
 mod split_ops;
 use advice_ops::get_index_advice_op;
-use catalog_ops::{
-    create_keyspace_op, describe_keyspace_op, get_routing_from_catalog, list_keyspaces_op,
-    single_head_route,
-};
+use catalog_ops::{create_keyspace_op, describe_keyspace_op, get_routing_op, list_keyspaces_op};
 use consumer_ops::{drop_consumer_op, ensure_consumer_op, list_consumers_op};
 use dr_ops::{freeze_region_op, get_dr_status_op, promote_region_op};
-use helpers::{auth_ks, auth_ns, load_head_or_shutdown};
+use helpers::{auth_ks, auth_ns};
 use ops_admin::{
-    drain_node_op, restore_cluster_op, restore_to_point_op, scrub_op, unsafe_recover_op,
+    drain_node_op, get_upgrade_gate_op, restore_cluster_op, restore_to_point_op, scrub_op,
+    set_upgrade_gate_op, unsafe_recover_op,
 };
 use schema_ops::{apply_schema_op, drop_keyspace_op, undrop_keyspace_op};
 use split_ops::split_partition_op;
@@ -70,39 +68,9 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc(&meta, &peer, namespace, Some(keyspace), AccessLevel::Read)
             .await?;
-        if let Some(resp) =
-            get_routing_from_catalog(&tracked.ctx, namespace, keyspace, &req, &mut shutdown_rx)
-                .await?
-        {
-            return Ok(Response::new(resp));
-        }
-        if namespace != tracked.ctx.namespace || keyspace != tracked.ctx.keyspace {
-            return Err(Status::not_found(format!(
-                "keyspace {namespace}/{keyspace} not found"
-            )));
-        }
-        let (head, _token) = load_head_or_shutdown(
-            tracked.ctx.env.primary_store(),
-            &tracked.ctx.partition_id,
-            &mut shutdown_rx,
-        )
-        .await?;
-        let routing_version = head.revision;
-        if req.known_version == Some(routing_version)
-            && req.min_version.is_none_or(|min_v| routing_version >= min_v)
-        {
-            return Ok(Response::new(v1::GetRoutingResponse {
-                routing_version,
-                unchanged: true,
-                partitions: Vec::new(),
-            }));
-        }
-        let route = single_head_route(&tracked.ctx, &head);
-        Ok(Response::new(v1::GetRoutingResponse {
-            routing_version,
-            unchanged: false,
-            partitions: vec![route],
-        }))
+        let resp =
+            get_routing_op(&tracked.ctx, namespace, keyspace, &req, &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
     }
 
     async fn create_keyspace(
@@ -166,7 +134,7 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ns(
+        let caller = auth_ns(
             &tracked.ctx,
             &meta,
             &peer,
@@ -175,7 +143,7 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = apply_schema_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = apply_schema_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -409,6 +377,37 @@ impl StrataAdmin for StrataAdminService {
             &mut shutdown_rx,
         ))
         .await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn set_upgrade_gate(
+        &self,
+        request: Request<v1::SetUpgradeGateRequest>,
+    ) -> Result<Response<v1::SetUpgradeGateResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, req) = request.into_parts();
+        let caller = tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp =
+            set_upgrade_gate_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn get_upgrade_gate(
+        &self,
+        request: Request<v1::GetUpgradeGateRequest>,
+    ) -> Result<Response<v1::GetUpgradeGateResponse>, Status> {
+        let tracked = upgrade_active_ctx(&self.ctx)?;
+        let peer = extract_grpc_peer_info(&request);
+        let (meta, _, _) = request.into_parts();
+        auth_ns(&tracked.ctx, &meta, &peer, "", AccessLevel::Read).await?;
+        let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
+        let resp = get_upgrade_gate_op(&tracked.ctx, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 

@@ -5,6 +5,7 @@
 mod drain;
 mod restore;
 mod unsafe_recover;
+mod upgrade_gate;
 
 use std::num::NonZeroU64;
 
@@ -22,6 +23,7 @@ use crate::grpc::{ServerContext, map_coord_error, map_doc_error, wait_for_shutdo
 pub(super) use self::drain::drain_node_op;
 use self::restore::execute_restore_to_point;
 use self::unsafe_recover::reconcile_local_after_unsafe_recover;
+pub(super) use self::upgrade_gate::{get_upgrade_gate_op, set_upgrade_gate_op};
 
 fn actor_from_caller(caller: Option<&VerifiedCaller>) -> AuditActor {
     match caller {

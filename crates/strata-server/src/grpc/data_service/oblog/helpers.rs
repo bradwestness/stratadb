@@ -70,7 +70,7 @@ pub(super) fn warm_to_stored(key: Bytes, doc: &WarmDocument) -> StoredDocument {
     }
 }
 
-pub(super) fn warm_to_prev_snap(d: &WarmDocument) -> PreviousDocSnapshot {
+pub(in crate::grpc::data_service) fn warm_to_prev_snap(d: &WarmDocument) -> PreviousDocSnapshot {
     PreviousDocSnapshot {
         json: d.json.clone(),
         version: DocumentVersion {
@@ -91,7 +91,7 @@ pub(super) fn ensure_root_json_object(json: &[u8]) -> Result<(), Status> {
     Ok(())
 }
 
-pub(super) async fn lock_oblog_owner_or_cancel<'a>(
+pub(in crate::grpc::data_service) async fn lock_oblog_owner_or_cancel<'a>(
     ctx: &ServerContext,
     stateless: &'a StatelessRuntime,
 ) -> Result<tokio::sync::MutexGuard<'a, OblogOwner>, Status> {
@@ -99,7 +99,7 @@ pub(super) async fn lock_oblog_owner_or_cancel<'a>(
     super::super::run_store_op_or_cancel(&mut force_cancel, stateless.owner.lock()).await
 }
 
-pub(super) async fn confirm_oblog_authority(
+pub(in crate::grpc::data_service) async fn confirm_oblog_authority(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
     guard: &mut OblogOwner,
@@ -158,7 +158,7 @@ pub(super) async fn check_idem_locked(
 
 /// Commits one encoded [`DocLogRecord`] on `guard`, syncs any warm follower, and records the
 /// idempotency entry while still holding `stateless.owner.lock()`.
-pub(super) async fn commit_and_record_oblog_record(
+pub(in crate::grpc::data_service) async fn commit_and_record_oblog_record(
     ctx: &ServerContext,
     stateless: &StatelessRuntime,
     guard: &mut OblogOwner,
