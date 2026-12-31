@@ -67,9 +67,88 @@
     </div>
   </section>
 
-  <section class="section section-alt">
+  <section id="zero-to-app" class="section section-alt">
     <div class="container">
-      <div class="section-eyebrow">Featured Episode</div>
+      <div class="section-eyebrow">Episode 1 &middot; Developer Quickstart</div>
+      <h2>Zero-to-App in 3 Minutes</h2>
+      <p class="section-lead">
+        Spin up a zero-credential local <code>strata-node dev</code> instance or distroless emulator container,
+        tour the built-in Observability Portal and Read-Only Document Explorer with its auto-discovered CEL filter
+        builder, and run real Rust MASH and .NET 10 Aspire catalog applications.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/tqoqWqxZYww?rel=0"
+            title="StrataDB Zero-to-App in 3 Minutes: Local Dev, Built-In Console &amp; .NET Aspire"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Zero-to-App in 3 Minutes &middot; 2:48</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/tqoqWqxZYww" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=0" rel="noopener"><code>0:00</code> <span>Intro &amp; Quickstart</span></a></li>
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=2" rel="noopener"><code>0:02</code> <span>One-Command Local Node &amp; Emulator</span></a></li>
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=32" rel="noopener"><code>0:32</code> <span>Built-In Observability Portal</span></a></li>
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=68" rel="noopener"><code>1:08</code> <span>Hierarchical Document Explorer &amp; CEL Filter Builder</span></a></li>
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=104" rel="noopener"><code>1:44</code> <span>Real Reference Apps: Rust MASH Catalog &amp; .NET Aspire</span></a></li>
+            <li><a href="https://youtu.be/tqoqWqxZYww?t=140" rel="noopener"><code>2:20</code> <span>Try StrataDB v0.4 &amp; Next in the Series</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Commands Shown</span>
+          </h3>
+          <p>
+            Run the local dev node or either runnable storefront directly from a fresh clone with zero cloud credentials.
+          </p>
+          <ul class="card-list">
+            <li>Dev node: <code>strata-node dev --in-memory --http-addr 127.0.0.1:8080</code></li>
+            <li>Rust MASH: <code>cargo run --manifest-path examples/rust-catalog/Cargo.toml</code></li>
+            <li>.NET Aspire: <code>dotnet run --project examples/aspire-catalog/Catalog.AppHost</code></li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/tqoqWqxZYww" rel="noopener">
+              <span>Watch Quickstart on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="https://github.com/bradwestness/stratadb/tree/main/examples" rel="noopener">
+              <span>Browse Examples on GitHub</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="overview" class="section">
+    <div class="container">
+      <div class="section-eyebrow">Overview Episode</div>
       <h2>Architecture &amp; Design Overview</h2>
       <p class="section-lead">
         A 2:28 visual tour of StrataDB's two-layer peer and object-store architecture, ordered tuple keys with
