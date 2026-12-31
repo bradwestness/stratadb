@@ -10,6 +10,7 @@ mod balancer;
 mod checkpoints;
 mod cursor;
 mod decode;
+pub mod dispatcher;
 mod handoff;
 mod leases;
 mod poison;
@@ -37,6 +38,12 @@ pub use checkpoints::{
 };
 pub use cursor::{CursorSet, HandoffSegment};
 pub use decode::{DecodedFeedEntry, decode_log_entry};
+pub use dispatcher::{
+    AckOutcome, AckTracker, CompetingDispatcher, ConsumerWindowState, DEFAULT_DISPATCH_WINDOW_SIZE,
+    DEFAULT_VISIBILITY_TIMEOUT, DeliveryCountEntry, DispatchMetricsSnapshot, DispatchMode,
+    DispatcherConfig, LeasedRecord, MAX_ACK_BITMAP_BITS, MAX_DISPATCH_WINDOW_SIZE, NackOutcome,
+    PendingDeadLetter, RecordId, load_consumer_window_state, save_consumer_window_state,
+};
 pub use handoff::SnapshotHandoffBuilder;
 pub use leases::{
     DeliveryAttempt, GapRecord, InstanceHeartbeatDoc, LEASE_EXPIRY_WINDOW, LEASE_RENEW_INTERVAL,

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **Brokerless competing-consumer dispatcher engine (`strata-node`):**
+  - Added deterministic `CompetingDispatcher` (`DispatchMode::KeySticky` and `DispatchMode::Unordered`), bounded out-of-order `AckTracker` bitmap with multi-op `Batch` support, CAS object-store state persistence (`gen-{g}/consumers/{ns}/{ks}/dispatch/{consumer}/{pid}.json`), visibility-timeout reclamation, graceful scale-in attempt refund, poison DLQ isolation (`PendingDeadLetter` -> `confirm_dead_lettered`), split-lineage draining, and KEDA-ready lag metrics (`DispatchMetricsSnapshot`), verified by deterministic `strata-sim` fault-injection tests.
+
 - **SDK crypto, index verification, and processor parity:**
   - Standardized `FieldEncryptor` onto one canonical cross-SDK AES-256-GCM `$strata_enc` JSON envelope (`alg`, `key_id`, `nonce_hex`, `ciphertext_hex = ciphertext || 16-byte tag`) across Rust (`AesGcmFieldEncryptor`), TypeScript, Python (pure-stdlib NIST FIPS 197 + SP 800-38D AES-256-GCM with optional native `cryptography` fast path), Go, .NET, JVM, and Terrane, verified by a live 7-language cross-SDK encrypt/decrypt matrix test.
   - Fixed inverted `<` vs `!=` stale-index `sourceVersion` checks and wired `filter_cel` pushdown in TypeScript, Python, Go, and JVM `IndexScan` helpers.
