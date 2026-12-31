@@ -1,8 +1,6 @@
 //! `StrataAdmin::SplitPartition` RPC handler backed by `strata_node::split`, immediately
 //! mounting and activating the resulting child partitions live on the owning node.
 
-use std::num::NonZeroU64;
-
 use strata_node::catalog::{CatalogError, KeyspaceSchema, KeyspaceState, load_keyspace_schema};
 use strata_node::split::{SplitRequest, execute_metadata_only_split};
 use strata_proto::v1;
@@ -15,8 +13,6 @@ use crate::grpc::{
     ServerContext, map_catalog_error, map_proto_error, map_split_error, not_owner_status,
     wait_for_shutdown,
 };
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 pub(super) async fn split_partition_op(
     ctx: &ServerContext,
@@ -37,7 +33,7 @@ pub(super) async fn split_partition_op(
         .filter(|h| h.snapshot().held_splits.contains(&req.partition_id))
         .map(|_| strata_node::split::SplitCrashPoint::AfterSealBeforeChildManifests);
     let split_req = SplitRequest {
-        generation: DEFAULT_GENERATION,
+        generation: ctx.generation(),
         namespace: namespace.to_owned(),
         keyspace: keyspace.to_owned(),
         left_child_id: req.left_child_id,
@@ -83,7 +79,7 @@ async fn load_active_split_schema(
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, namespace, keyspace) => res,
+        res = load_keyspace_schema(ctx.env.primary_store(), ctx.generation(), namespace, keyspace) => res,
     };
     match loaded {
         Ok((schema, _)) => match schema.state {

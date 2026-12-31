@@ -1,7 +1,5 @@
 //! Replays and publishes the document store while retaining owner state on failed installation.
 
-use std::num::NonZeroU64;
-
 use anyhow::{Context, Result};
 use strata_node::TierProfile;
 use strata_node::catalog::load_keyspace_schema;
@@ -118,10 +116,9 @@ pub(super) async fn prepare_and_install_store(
 }
 
 async fn load_keyspace_limits(ctx: &ServerContext) -> (Option<u32>, Option<u64>) {
-    let gen_id = NonZeroU64::MIN;
     match load_keyspace_schema(
         ctx.env.primary_store(),
-        gen_id,
+        ctx.generation(),
         &ctx.namespace,
         &ctx.keyspace,
     )

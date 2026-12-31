@@ -8,7 +8,6 @@ mod lifecycle;
 mod split_recovery;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -25,8 +24,6 @@ use crate::env::{PartitionEnv, ServerEnv};
 use crate::grpc::ServerContext;
 
 use self::lifecycle::{decode_head_range, doc_config_from_schema};
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 /// One dynamically mounted active partition hosted by this node.
 pub struct MountedPartition {
@@ -168,7 +165,8 @@ impl PartitionRegistry {
     }
 
     /// Unmounts all partitions belonging to `(namespace, keyspace)` (including deactivated split
-    /// parents in `by_id`), serialized under `mount_lock`, and removes their local journal dirs.
+    /// parents in `by_id`), serialized under `mount_lock`, stepping down every owner before
+    /// removing their local journal dirs.
     pub async fn unmount_keyspace_with_env(
         &self,
         env: Option<&ServerEnv>,
@@ -176,6 +174,15 @@ impl PartitionRegistry {
         keyspace: &str,
     ) {
         let _mount_guard = self.mount_lock.lock().await;
+        self.unmount_keyspace_locked(env, namespace, keyspace).await;
+    }
+
+    pub(super) async fn unmount_keyspace_locked(
+        &self,
+        env: Option<&ServerEnv>,
+        namespace: &str,
+        keyspace: &str,
+    ) {
         let removed_parts: Vec<Arc<MountedPartition>> = {
             let mut guard = self.inner.write().await;
             let key = (namespace.to_owned(), keyspace.to_owned());
@@ -192,10 +199,11 @@ impl PartitionRegistry {
                 .filter_map(|id| guard.by_id.remove(&id))
                 .collect()
         };
-        let removed_ids: Vec<String> = removed_parts
-            .iter()
-            .map(|p| p.partition_id.clone())
-            .collect();
+        let mut removed_ids = Vec::with_capacity(removed_parts.len());
+        for part in &removed_parts {
+            part.store.lock().await.owner_mut().step_down();
+            removed_ids.push(part.partition_id.clone());
+        }
         // Drop strong `MountedPartition` references before removing local disk journals.
         drop(removed_parts);
         if let Some(env) = env {
@@ -471,7 +479,7 @@ async fn resolve_split_doc_config(
     }
     match load_keyspace_schema(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         namespace,
         keyspace,
     )

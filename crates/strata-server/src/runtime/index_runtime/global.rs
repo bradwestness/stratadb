@@ -22,7 +22,7 @@ use crate::grpc::ServerContext;
 use crate::grpc::partitions::MountedPartition;
 
 use self::sync::{drain_sealed_source_if_checkpointed, sync_one_source_to_global_index};
-use super::{DEFAULT_GENERATION, active_routing_partition_ids, local_source_partitions};
+use super::{active_routing_partition_ids, local_source_partitions};
 
 pub(super) enum SealedSourceHandle {
     Primary {
@@ -128,7 +128,7 @@ async fn try_promote_global_index(
     let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
     if let Some((updated, _)) = transition_index_state_from(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
         &idx.name,
@@ -151,7 +151,7 @@ pub(super) async fn maintain_global_dropping(
     let idx_ks = index_keyspace_name(&schema.keyspace, &idx.name);
     match soft_drop_keyspace(
         ctx.env.as_ref(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &idx_ks,
         0,
@@ -173,7 +173,7 @@ pub(super) async fn maintain_global_dropping(
     let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
     let (updated, _) = remove_dropping_index(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
         &idx.name,
@@ -190,7 +190,7 @@ async fn local_sealed_source_partitions(
 ) -> Result<Vec<SealedSourceHandle>> {
     let table = match load_latest_routing(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
     )
@@ -249,7 +249,7 @@ async fn ensure_global_index_partitions(
     let created = create_keyspace_catalog(
         ctx.env.as_ref(),
         CreateKeyspaceParams {
-            generation: DEFAULT_GENERATION,
+            generation: ctx.generation(),
             namespace: schema.namespace.clone(),
             keyspace: idx_ks.clone(),
             tier_profile: schema.tier_profile,

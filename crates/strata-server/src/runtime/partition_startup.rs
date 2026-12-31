@@ -1,6 +1,7 @@
 //! Recovers an exclusive local partition before admitting it to the cluster.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +46,7 @@ impl StartupPartition {
         env: &ServerEnv,
         node_id: &str,
         network: &NetworkConfig,
+        generation: NonZeroU64,
         protected_streams: Option<&ProtectedStreams>,
     ) -> Result<Option<Self>> {
         let Some(log) = env.log_device() else {
@@ -56,7 +58,7 @@ impl StartupPartition {
         let base = replica.replay_base().await;
         let (head, reclaimed) = if base.position.0 == 0 {
             (
-                ensure_partition_head(env, node_id, network, &replica).await?,
+                ensure_partition_head(env, node_id, network, generation, &replica).await?,
                 None,
             )
         } else {
@@ -341,6 +343,7 @@ pub(super) async fn ensure_partition_head(
     env: &ServerEnv,
     node_id: &str,
     network: &NetworkConfig,
+    generation: NonZeroU64,
     replica: &ReplicaState,
 ) -> Result<(PartitionHead, VersionToken)> {
     let store = env.primary_store();
@@ -365,8 +368,9 @@ pub(super) async fn ensure_partition_head(
             let mut replicas: BTreeSet<String> = network.replicas.clone();
             replicas.insert(owner.clone());
             let nonce = env.with_rng(RngCore::next_u64);
-            let initial = PartitionHead::initial(&network.partition_id, owner, replicas, nonce)
+            let mut initial = PartitionHead::initial(&network.partition_id, owner, replicas, nonce)
                 .context("construct initial PartitionHead")?;
+            initial.generation = generation.get();
             match create_head(store, &initial).await {
                 Ok(token) => Ok((initial, token)),
                 Err(CoordError::HeadAlreadyExists(_)) => load_head(store, &network.partition_id)

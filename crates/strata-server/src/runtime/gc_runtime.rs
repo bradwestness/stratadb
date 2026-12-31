@@ -67,7 +67,7 @@ async fn sweep_once(
                 .1
         }
     };
-    let pins = collect_local_pins(ctx, generation, base_version)?;
+    let pins = collect_local_pins(ctx, generation, base_version).await?;
     let report = gc.sweep(ctx.env.as_ref(), &pins).await?;
     if report.deleted_tables > 0 || report.deleted_manifests > 0 {
         tracing::info!(
@@ -81,17 +81,60 @@ async fn sweep_once(
     Ok(())
 }
 
-fn collect_local_pins(
+pub(crate) async fn collect_local_pins(
     ctx: &ServerContext,
     generation: NonZeroU64,
-    base_version: u64,
+    primary_base_version: u64,
 ) -> Result<GcPinnedRoots> {
     let mut pins = GcPinnedRoots::default();
-    let scope = ManifestScope::new(generation, &ctx.partition_id)?;
+    pin_partition_roots(
+        &mut pins,
+        generation,
+        &ctx.partition_id,
+        primary_base_version,
+        ctx.env.log_device_for_partition(&ctx.partition_id),
+    )?;
+    for part in ctx.partitions.list_all_active().await {
+        if part.partition_id == ctx.partition_id {
+            continue;
+        }
+        let (part_gen, base_version) = {
+            let guard = part.store.lock().await;
+            (
+                guard.owner().head().generation,
+                guard.base_manifest_version(),
+            )
+        };
+        if part_gen != generation.get() {
+            continue;
+        }
+        pin_partition_roots(
+            &mut pins,
+            generation,
+            &part.partition_id,
+            base_version,
+            part.env.log_device(),
+        )?;
+    }
+    pins.manifests.extend(
+        ctx.snapshot_pins
+            .pinned_manifests_for_generation(generation),
+    );
+    Ok(pins)
+}
+
+fn pin_partition_roots<L: LogDevice>(
+    pins: &mut GcPinnedRoots,
+    generation: NonZeroU64,
+    partition_id: &str,
+    base_version: u64,
+    log: Option<&L>,
+) -> Result<()> {
+    let scope = ManifestScope::new(generation, partition_id)?;
     if let Some(version) = NonZeroU64::new(base_version) {
         pins.manifests.insert(scope.manifest_path(version)?);
     }
-    if let Some(log) = ctx.env.log_device_for_partition(&ctx.partition_id)
+    if let Some(log) = log
         && let Some(Some(anchor)) = log.with_replay_anchor(|anchor| anchor)?
         && anchor.base.point.position.0 != 0
     {
@@ -100,5 +143,5 @@ fn collect_local_pins(
             pins.manifests.insert(scope.manifest_path(version)?);
         }
     }
-    Ok(pins)
+    Ok(())
 }

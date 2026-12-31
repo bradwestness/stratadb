@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use strata_substrate::Env;
 
+use crate::catalog::{IndexScope, IndexState, KeyspaceSchema};
+use crate::index::{extract_index_key, is_local_index_key};
+
 use super::error::DocError;
 use super::record::{
     CommittedMutation, DOC_RECORD_HEADER_BYTES, DocLogRecord, DocRecordKind, PreviousDocSnapshot,
@@ -60,6 +63,18 @@ impl PartitionDocumentStore {
         env: &E,
         config: &ExpirySweepConfig,
     ) -> Result<ExpirySweepReport, DocError> {
+        self.sweep_expired_with_schema(env, config, None).await
+    }
+
+    /// Runs one bounded TTL expiry sweep pass and, when `schema` is supplied with active or
+    /// building local secondary indexes, removes the expired documents' local index entries in
+    /// the same sweep so TTL expiration never leaves orphan index pointers (`I8`/`I11`/`T1`).
+    pub async fn sweep_expired_with_schema<E: Env>(
+        &mut self,
+        env: &E,
+        config: &ExpirySweepConfig,
+        schema: Option<&KeyspaceSchema>,
+    ) -> Result<ExpirySweepReport, DocError> {
         if config.max_deletes_per_sweep == 0 {
             return Err(DocError::InvalidRequest(
                 "max_deletes_per_sweep must be >= 1".to_owned(),
@@ -85,10 +100,14 @@ impl PartitionDocumentStore {
             return Ok(report);
         }
 
-        let chunks = pack_delete_chunks(verified, DeleteReason::Expired)?;
+        let groups = self.build_atomic_delete_groups(verified, schema).await?;
+        let chunks = pack_delete_group_chunks(groups, DeleteReason::Expired)?;
         for mutations in chunks {
-            let count = mutations.len();
-            let kind = if count == 1 {
+            let user_deleted = mutations
+                .iter()
+                .filter(|m| !matches!(m, CommittedMutation::Delete { key, .. } if is_local_index_key(key)))
+                .count();
+            let kind = if mutations.len() == 1 {
                 DocRecordKind::Delete
             } else {
                 DocRecordKind::Batch
@@ -101,10 +120,49 @@ impl PartitionDocumentStore {
                 mutations,
             };
             let committed = self.commit_and_apply_record(env, record, |_| true).await?;
-            report.deleted_count += count;
+            report.deleted_count += user_deleted;
             report.committed_versions.push(committed.version);
         }
         Ok(report)
+    }
+
+    async fn build_atomic_delete_groups(
+        &self,
+        verified: Vec<StoredDocument>,
+        schema: Option<&KeyspaceSchema>,
+    ) -> Result<Vec<Vec<StoredDocument>>, DocError> {
+        let local_indexes: Vec<_> = schema.map_or_default(|s| {
+            s.indexes
+                .iter()
+                .filter(|idx| idx.scope == IndexScope::Local && idx.state != IndexState::Dropping)
+                .collect()
+        });
+        let mut seen = BTreeSet::new();
+        let mut groups = Vec::with_capacity(verified.len());
+        for doc in verified {
+            if !seen.insert(doc.key.clone()) {
+                continue;
+            }
+            let is_idx = is_local_index_key(&doc.key);
+            let mut group = vec![doc];
+            if !is_idx
+                && let Some(schema) = schema
+                && !local_indexes.is_empty()
+            {
+                let (src_key, src_json) = (group[0].key.clone(), group[0].json.clone());
+                for idx in &local_indexes {
+                    if let Ok(Some(idx_key)) = extract_index_key(schema, idx, &src_key, &src_json)
+                        && seen.insert(idx_key.clone())
+                        && let Some(idx_doc) =
+                            self.state.mutation_before_image(&idx_key, None).await?
+                    {
+                        group.push(idx_doc);
+                    }
+                }
+            }
+            groups.push(group);
+        }
+        Ok(groups)
     }
 
     async fn collect_expired_candidates(
@@ -143,8 +201,19 @@ impl PartitionDocumentStore {
         now_us: u64,
         limit: usize,
     ) -> Result<Vec<StoredDocument>, DocError> {
-        let mut verified = Vec::new();
+        // Prioritize user documents before standalone local-index keys (`\x01idx:...` sorts
+        // before printable user keys) so expired index entries never starve user sweeps.
+        let mut user_keys = Vec::new();
+        let mut index_keys = Vec::new();
         for key in candidates {
+            if is_local_index_key(&key) {
+                index_keys.push(key);
+            } else {
+                user_keys.push(key);
+            }
+        }
+        let mut verified = Vec::new();
+        for key in user_keys.into_iter().chain(index_keys) {
             if verified.len() >= limit {
                 break;
             }
@@ -164,31 +233,45 @@ pub(super) fn pack_delete_chunks(
     docs: Vec<StoredDocument>,
     reason: DeleteReason,
 ) -> Result<Vec<Vec<CommittedMutation>>, DocError> {
+    let groups = docs.into_iter().map(|d| vec![d]).collect();
+    pack_delete_group_chunks(groups, reason)
+}
+
+/// Packs indivisible atomic delete groups `(user_doc + its local index entries)` into chunks
+/// fitting within `MAX_BATCH_OPS` and `MAX_DOC_LOG_RECORD_BYTES` (`I11`).
+fn pack_delete_group_chunks(
+    groups: Vec<Vec<StoredDocument>>,
+    reason: DeleteReason,
+) -> Result<Vec<Vec<CommittedMutation>>, DocError> {
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut current_bytes = DOC_RECORD_HEADER_BYTES;
 
-    for doc in docs {
-        let mutation = CommittedMutation::Delete {
-            key: doc.key,
-            previous: PreviousDocSnapshot {
-                json: doc.json,
-                version: doc.version,
-                updated_at_micros: doc.updated_at_micros,
-                expiry: doc.expiry,
-            },
-            reason,
-        };
-        let len = mutation_encoded_len(&mutation)?;
-        if !current.is_empty()
-            && (current.len() >= MAX_BATCH_OPS
-                || current_bytes.saturating_add(len) > MAX_DOC_LOG_RECORD_BYTES)
-        {
+    for group in groups {
+        let mut group_muts = Vec::with_capacity(group.len());
+        let mut group_bytes = 0_usize;
+        for doc in group {
+            let mutation = CommittedMutation::Delete {
+                key: doc.key,
+                previous: PreviousDocSnapshot {
+                    json: doc.json,
+                    version: doc.version,
+                    updated_at_micros: doc.updated_at_micros,
+                    expiry: doc.expiry,
+                },
+                reason,
+            };
+            group_bytes = group_bytes.saturating_add(mutation_encoded_len(&mutation)?);
+            group_muts.push(mutation);
+        }
+        let exceeds = current.len().saturating_add(group_muts.len()) > MAX_BATCH_OPS
+            || current_bytes.saturating_add(group_bytes) > MAX_DOC_LOG_RECORD_BYTES;
+        if !current.is_empty() && exceeds {
             chunks.push(std::mem::take(&mut current));
             current_bytes = DOC_RECORD_HEADER_BYTES;
         }
-        current_bytes = current_bytes.saturating_add(len);
-        current.push(mutation);
+        current_bytes = current_bytes.saturating_add(group_bytes);
+        current.extend(group_muts);
     }
     if !current.is_empty() {
         chunks.push(current);

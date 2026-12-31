@@ -1,6 +1,5 @@
 //! Multi-partition & split-child `StrataData` execution against [`PartitionRegistry`].
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -28,8 +27,6 @@ use super::index_scan::map_index_error;
 use super::routing_guard::{build_moved_status_for, ensure_active_keyspace_for};
 use super::run_store_op_or_cancel;
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
-
 pub(super) async fn moved_for_keyspace(
     ctx: &ServerContext,
     ns: &str,
@@ -40,7 +37,7 @@ pub(super) async fn moved_for_keyspace(
     let loaded = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => None,
-        res = load_latest_routing(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+        res = load_latest_routing(ctx.env.primary_store(), ctx.generation(), ns, ks) => {
             res.ok().map(|(t, _)| t)
         }
     };

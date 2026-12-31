@@ -33,7 +33,9 @@ impl ReclaimMode {
         let primary = ctx.env.primary_store();
         if let Some(store) = primary.as_filesystem() {
             Some(Self::Filesystem(store.clone()))
-        } else if primary.is_cloud() && ctx.cloud_journal_reclaim == CloudJournalReclaim::Enabled {
+        } else if primary.is_encrypted_filesystem()
+            || (primary.is_cloud() && ctx.cloud_journal_reclaim == CloudJournalReclaim::Enabled)
+        {
             Some(Self::Pinned)
         } else {
             None

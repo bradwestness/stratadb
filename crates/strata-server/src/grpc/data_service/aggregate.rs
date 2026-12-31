@@ -2,7 +2,6 @@
 //! with optional `GROUP BY`).
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
 
 use strata_keys::decode_tuple;
 use strata_node::catalog::load_latest_routing;
@@ -31,7 +30,6 @@ use super::scan::{
     lookup_key_level_count, proto_pattern_to_domain, run_owner_scan, try_replica_eventual_scan,
 };
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 /// Upper safety bound on total matched documents scanned in one aggregate RPC.
 const MAX_AGGREGATE_SCANNED_DOCS: u64 = 500_000;
 
@@ -170,7 +168,7 @@ async fn execute_partition_scoped(
         }
         res = load_latest_routing(
             exec.ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            exec.ctx.generation(),
             exec.ns,
             exec.ks,
         ) => res.is_ok(),

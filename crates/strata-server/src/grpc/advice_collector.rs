@@ -14,8 +14,6 @@ use strata_node::cel::CelProgram;
 use strata_node::doc::ScanComponent;
 use strata_substrate::ObjectStore;
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
-
 /// Hard cap on distinct query shapes buffered per flush window to bound node RAM.
 const MAX_BUFFERED_SHAPES: usize = 256;
 
@@ -135,6 +133,7 @@ impl AdviceCollector {
     pub async fn flush_to_store(
         &self,
         store: &impl ObjectStore,
+        generation: NonZeroU64,
         node_id: &str,
         now_ms: u64,
     ) -> Result<bool, AdviceError> {
@@ -172,7 +171,7 @@ impl AdviceCollector {
                 .then_with(|| a.normalized_filter.cmp(&b.normalized_filter))
         });
         let mut summary = NodeAdviceSummary {
-            generation: DEFAULT_GENERATION,
+            generation,
             node_id: node_id.to_owned(),
             bucket_utc: format_advice_bucket_utc(now_ms),
             captured_at_ms: now_ms,
@@ -229,6 +228,8 @@ fn trim_summary_to_budget(summary: &mut NodeAdviceSummary) {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use strata_node::doc::ScanComponent;
     use strata_substrate::memory::MemoryObjectStore;
 
@@ -257,14 +258,14 @@ mod tests {
         }
 
         let written = collector
-            .flush_to_store(&store, "node-a", 1_700_000_000_000)
+            .flush_to_store(&store, NonZeroU64::MIN, "node-a", 1_700_000_000_000)
             .await
             .expect("flush must fit within MAX_ADVICE_JSON_BYTES");
         assert!(written);
 
         // Second flush finds empty buffer (not poisoned/re-buffered).
         let second = collector
-            .flush_to_store(&store, "node-a", 1_700_000_060_000)
+            .flush_to_store(&store, NonZeroU64::MIN, "node-a", 1_700_000_060_000)
             .await
             .expect("second flush");
         assert!(!second);

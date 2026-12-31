@@ -3,7 +3,6 @@
 
 mod global;
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ use crate::grpc::{ServerContext, wait_for_shutdown};
 
 use self::global::{maintain_global_dropping, maintain_global_live};
 
-pub(super) const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const ADVICE_FLUSH_INTERVAL_NS: u64 = 60 * 1_000_000_000;
 const LOCAL_MAINTENANCE_PAGE_SIZE: usize = 64;
@@ -80,7 +78,12 @@ pub(crate) async fn flush_advice_summary_once(ctx: &ServerContext) -> Result<boo
     let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
     Ok(ctx
         .advice_collector
-        .flush_to_store(ctx.env.primary_store(), &ctx.node_id, now_ms)
+        .flush_to_store(
+            ctx.env.primary_store(),
+            ctx.generation(),
+            &ctx.node_id,
+            now_ms,
+        )
         .await?)
 }
 
@@ -95,7 +98,7 @@ async fn run_index_maintenance_once_with_shutdown(
     ctx: &ServerContext,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<()> {
-    let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), DEFAULT_GENERATION).await?;
+    let schemas = list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation()).await?;
     // Refresh the in-memory schema cache for every catalog keyspace before running any index
     // maintenance so an error on one keyspace can never starve schema visibility for others.
     for schema in &schemas {
@@ -183,7 +186,7 @@ pub(super) async fn active_routing_partition_ids(
 ) -> Result<Vec<String>> {
     match load_latest_routing(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
     )
@@ -266,7 +269,7 @@ async fn maintain_local_building(
     let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
     if let Some((updated, _)) = transition_index_state_from(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
         &idx.name,
@@ -379,7 +382,7 @@ async fn maintain_local_dropping(
     let now_ms = (ctx.env.clock().wall().0 / 1_000).max(1);
     let (updated, _) = remove_dropping_index(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         &schema.namespace,
         &schema.keyspace,
         &idx.name,

@@ -18,6 +18,7 @@ use tonic::{Response, Status};
 use crate::grpc::admin_service::catalog_ops::routing_table_to_proto_partitions;
 use crate::grpc::convert::{ensure_hosted_keyspace, stored_doc_to_proto, version_to_proto};
 use crate::grpc::partitions::MountedPartition;
+use crate::grpc::snapshot_pins::SnapshotPinGuard;
 use crate::grpc::{
     TrackedRpcContext, map_doc_error, map_proto_error, moved_status, not_owner_status,
     unauthenticated_status, wait_for_shutdown,
@@ -29,8 +30,14 @@ use super::routing_guard::{build_moved_status_for, ensure_active_keyspace_for};
 pub(super) type SnapshotStream =
     Pin<Box<dyn Stream<Item = Result<v1::SnapshotBatch, Status>> + Send + 'static>>;
 
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const SNAPSHOT_CHANNEL_CAPACITY: usize = 32;
+
+/// Frozen point-in-time snapshot cut paired with an RAII manifest pin protecting its SST base
+/// from concurrent garbage collection until the stream finishes (`I10`).
+pub(in crate::grpc) struct PinnedSnapshotCut {
+    pub(in crate::grpc) cut: FrozenSnapshotCut,
+    _pin: Option<SnapshotPinGuard>,
+}
 
 pub(super) async fn snapshot_op(
     tracked: TrackedRpcContext,
@@ -123,7 +130,12 @@ pub(in crate::grpc) async fn try_catalog_moved_status(
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_latest_routing(tracked.ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+        res = load_latest_routing(
+            tracked.ctx.env.primary_store(),
+            tracked.ctx.generation(),
+            ns,
+            ks,
+        ) => {
             res.ok().map(|(table, _)| table)
         }
     };
@@ -142,7 +154,7 @@ pub(in crate::grpc) async fn capture_cut(
     tracked: &TrackedRpcContext,
     dynamic_part: Option<&Arc<MountedPartition>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<FrozenSnapshotCut, Status> {
+) -> Result<PinnedSnapshotCut, Status> {
     if let Some(part) = dynamic_part {
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
@@ -168,11 +180,23 @@ pub(in crate::grpc) async fn capture_cut(
             )
             .await);
         }
-        return tokio::select! {
+        let cut = tokio::select! {
             biased;
-            () = wait_for_shutdown(shutdown_rx) => Err(Status::unavailable("server shutting down")),
-            res = guard.capture_snapshot_cut(part.env.as_ref()) => res.map_err(|e| map_doc_error(&e)),
+            () = wait_for_shutdown(shutdown_rx) => {
+                return Err(Status::unavailable("server shutting down"));
+            }
+            res = guard.capture_snapshot_cut(part.env.as_ref()) => {
+                res.map_err(|e| map_doc_error(&e))?
+            }
         };
+        let head_gen = NonZeroU64::new(guard.owner().head().generation)
+            .unwrap_or_else(|| tracked.ctx.generation());
+        let pin = tracked.ctx.snapshot_pins.pin_manifest(
+            head_gen,
+            &part.partition_id,
+            cut.base_manifest_version(),
+        );
+        return Ok(PinnedSnapshotCut { cut, _pin: pin });
     }
     let mut guard = lock_owner_store_or_shutdown(&tracked.ctx).await?;
     if guard.owner().head().state == PartitionState::Split || guard.owner().is_stepped_down() {
@@ -186,11 +210,23 @@ pub(in crate::grpc) async fn capture_cut(
         )
         .await);
     }
-    tokio::select! {
+    let cut = tokio::select! {
         biased;
-        () = wait_for_shutdown(shutdown_rx) => Err(Status::unavailable("server shutting down")),
-        res = guard.capture_snapshot_cut(tracked.ctx.env.as_ref()) => res.map_err(|e| map_doc_error(&e)),
-    }
+        () = wait_for_shutdown(shutdown_rx) => {
+            return Err(Status::unavailable("server shutting down"));
+        }
+        res = guard.capture_snapshot_cut(tracked.ctx.env.as_ref()) => {
+            res.map_err(|e| map_doc_error(&e))?
+        }
+    };
+    let head_gen = NonZeroU64::new(guard.owner().head().generation)
+        .unwrap_or_else(|| tracked.ctx.generation());
+    let pin = tracked.ctx.snapshot_pins.pin_manifest(
+        head_gen,
+        &tracked.ctx.partition_id,
+        cut.base_manifest_version(),
+    );
+    Ok(PinnedSnapshotCut { cut, _pin: pin })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -205,13 +241,14 @@ async fn stream_snapshot_pages(
     tx: mpsc::Sender<Result<v1::SnapshotBatch, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-    let cut = match capture_cut(&tracked, dynamic_part.as_ref(), &mut shutdown_rx).await {
-        Ok(cut) => cut,
+    let pinned = match capture_cut(&tracked, dynamic_part.as_ref(), &mut shutdown_rx).await {
+        Ok(pinned) => pinned,
         Err(status) => {
             let _ = tx.try_send(Err(status));
             return;
         }
     };
+    let cut = &pinned.cut;
 
     loop {
         if *shutdown_rx.borrow() || tx.is_closed() {

@@ -22,6 +22,23 @@ pub enum PlainObjectStore {
     Cloud(CloudObjectStore),
 }
 
+impl PlainObjectStore {
+    /// Returns the underlying local filesystem store if backed by local filesystem storage.
+    #[must_use]
+    pub(crate) const fn as_filesystem(&self) -> Option<&FilesystemObjectStore> {
+        match self {
+            Self::Filesystem(s) => Some(s),
+            Self::Memory(_) | Self::Cloud(_) => None,
+        }
+    }
+
+    /// Returns `true` if backed directly by a cloud object store adapter.
+    #[must_use]
+    pub(crate) const fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud(_))
+    }
+}
+
 impl ObjectStore for PlainObjectStore {
     fn redundancy(&self) -> Redundancy {
         match self {
@@ -244,6 +261,18 @@ impl EncryptedObjectStore {
             key_id,
             rng: Arc::new(SystemRandom::new()),
         }
+    }
+
+    /// Returns `true` if the backing store beneath envelope encryption is a local filesystem store.
+    #[must_use]
+    pub(crate) const fn is_filesystem(&self) -> bool {
+        self.inner.as_filesystem().is_some()
+    }
+
+    /// Returns `true` if the backing store beneath envelope encryption is a cloud object store.
+    #[must_use]
+    pub(crate) const fn is_cloud(&self) -> bool {
+        self.inner.is_cloud()
     }
 
     async fn encrypt_body(&self, path: &ObjectPath, plaintext: Bytes) -> Result<Bytes, StoreError> {

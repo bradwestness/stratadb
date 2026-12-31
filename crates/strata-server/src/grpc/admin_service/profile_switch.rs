@@ -1,8 +1,6 @@
 //! Live in-place tier-profile switching (`object` <-> `memory-object` <-> `full`, `R1`)
 //! pre-validated before any mutation and executed during `ApplySchema` after schema checks pass.
 
-use std::num::NonZeroU64;
-
 use strata_node::TierProfile;
 use strata_node::catalog::{
     CatalogError, DesiredKeyspaceSpec, KeyspaceState, load_keyspace_schema, load_latest_routing,
@@ -22,8 +20,6 @@ use crate::runtime::discovery_runtime;
 use crate::runtime::oblog_runtime::activate_stateless_on_context;
 use crate::runtime::owner_startup::attach_bootstrap;
 use crate::runtime::try_install_activated_store;
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 /// Pre-validated tier-profile switch plan for a single partition.
 pub(super) struct PlannedPartitionSwitch {
@@ -98,7 +94,7 @@ async fn collect_changing_keyspaces<'a>(
         }
         let existing = match load_keyspace_schema(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             namespace,
             &spec.keyspace,
         )
@@ -162,7 +158,7 @@ async fn active_partition_ids_for_keyspace(
 ) -> Result<Vec<String>, Status> {
     match load_latest_routing(
         ctx.env.primary_store(),
-        DEFAULT_GENERATION,
+        ctx.generation(),
         namespace,
         keyspace,
     )

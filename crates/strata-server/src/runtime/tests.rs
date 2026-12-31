@@ -326,18 +326,16 @@ pub(super) async fn startup_context(
     incarnation: u64,
 ) -> (ServerContext, PartitionHead, VersionToken) {
     let (_, mut env) = boot_node(cfg).unwrap().into_parts();
-    let node_id = "node-a";
-    env.set_local_identity(node_id.into(), NonZeroU64::new(incarnation).unwrap());
+    env.set_local_identity("node-a".into(), NonZeroU64::new(incarnation).unwrap());
     let replica = Arc::new(
         ReplicaState::open("p0", env.log_device().unwrap())
             .await
             .unwrap(),
     );
-    let (head, token) = ensure_partition_head(&env, node_id, &cfg.network, &replica)
-        .await
-        .unwrap();
+    let head_res = ensure_partition_head(&env, "node-a", &cfg.network, cfg.dr.generation, &replica);
+    let (head, token) = head_res.await.unwrap();
     let ctx = ServerContext::new(
-        node_id.into(),
+        "node-a".into(),
         "zone-a".into(),
         "http://127.0.0.1:9000".into(),
         "p0".into(),

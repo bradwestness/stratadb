@@ -35,7 +35,7 @@ use super::super::dynamic_scan::{
 };
 use super::super::routing_guard::{build_moved_status, head_rejects_keys};
 use super::super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
-use super::{DEFAULT_GENERATION, build_global_index_scan_response, map_index_error};
+use super::{build_global_index_scan_response, map_index_error};
 
 enum SourcePartitions {
     Primary,
@@ -160,7 +160,7 @@ async fn ensure_primary_routing_complete(
         }
         res = load_latest_routing(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             &schema.namespace,
             &schema.keyspace,
         ) => res,

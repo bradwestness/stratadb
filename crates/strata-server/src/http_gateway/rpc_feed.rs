@@ -2,7 +2,6 @@
 //! `GetCheckpoints`) and multi-partition target resolution with `Moved` redirects.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -24,8 +23,6 @@ use super::codec::{
     encode_hex, parse_ks_ref, request_with_auth, tuple_key_to_json, version_to_json,
 };
 use super::rpc_feed_collect::collect_subscribe_items;
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 /// One resolved local or explicitly requested partition target for HTTP `Snapshot`/`Subscribe`/`SSE`.
 pub(super) struct PartitionTarget {
@@ -117,7 +114,7 @@ async fn load_catalog_routing_if_present(
         }
         res = load_latest_routing(
             ctx.env.primary_store(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             &ks.namespace,
             &ks.keyspace,
         ) => Ok(res.ok().map(|(table, _)| table)),

@@ -2,7 +2,6 @@
 //! `StrataAdminService`.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
 
 use strata_node::catalog::{
     ApplySchemaParams, DEFAULT_DROP_GRACE_MS, DesiredKeyspaceSpec, KeyLevelDef, apply_schema,
@@ -21,8 +20,6 @@ use super::catalog_ops::{
     feed_images_from_proto, index_def_from_proto, key_level_kind_from_proto,
     tier_profile_from_proto,
 };
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 async fn run_or_shutdown<T>(
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -58,7 +55,7 @@ pub(super) async fn apply_schema_op(
     let drop_grace_ms = req.drop_grace_seconds.map(|s| s.saturating_mul(1_000));
     let reload_ns = namespace.clone();
     let params = ApplySchemaParams {
-        generation: DEFAULT_GENERATION,
+        generation: ctx.generation(),
         namespace: namespace.clone(),
         keyspaces: desired.clone(),
         drop_keyspaces: req.drop_keyspaces,
@@ -131,7 +128,7 @@ async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
     use strata_substrate::Env;
     let store = ctx.env.primary_store();
     let Ok(schemas) =
-        strata_node::catalog::list_keyspaces(store, DEFAULT_GENERATION, namespace).await
+        strata_node::catalog::list_keyspaces(store, ctx.generation(), namespace).await
     else {
         return;
     };
@@ -156,7 +153,7 @@ async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
             .await;
         if let Ok((routing, _)) = strata_node::catalog::load_latest_routing(
             store,
-            DEFAULT_GENERATION,
+            ctx.generation(),
             &schema.namespace,
             &schema.keyspace,
         )
@@ -184,7 +181,7 @@ pub(super) async fn drop_keyspace_op(
         shutdown_rx,
         soft_drop_keyspace(
             ctx.env.as_ref(),
-            DEFAULT_GENERATION,
+            ctx.generation(),
             namespace,
             keyspace,
             grace_ms,
@@ -220,7 +217,7 @@ pub(super) async fn undrop_keyspace_op(
         validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
     let (schema, restored) = run_or_shutdown(
         shutdown_rx,
-        undrop_keyspace(ctx.env.as_ref(), DEFAULT_GENERATION, namespace, keyspace),
+        undrop_keyspace(ctx.env.as_ref(), ctx.generation(), namespace, keyspace),
     )
     .await?
     .map_err(|e| map_catalog_error(&e))?;

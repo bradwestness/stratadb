@@ -1,7 +1,5 @@
 //! Single-partition `Scan` and `Explain` gRPC handlers for `StrataDataService`.
 
-use std::num::NonZeroU64;
-
 use strata_node::catalog::{load_keyspace_schema, load_latest_routing};
 use strata_node::coord::PartitionState;
 use strata_node::doc::{ExplainMode, ScanComponent, ScanPattern, ScanRequest, explain_scan};
@@ -18,8 +16,6 @@ use crate::grpc::{ServerContext, map_doc_error, map_proto_error, wait_for_shutdo
 
 use super::routing_guard::{build_moved_status, ensure_active_keyspace};
 use super::{lock_owner_store_or_shutdown, run_store_op_or_cancel};
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 pub(super) async fn handle_scan(
     ctx: &ServerContext,
@@ -208,7 +204,7 @@ pub(super) async fn handle_explain(
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_latest_routing(store, DEFAULT_GENERATION, &ns, &ks) => {
+        res = load_latest_routing(store, ctx.generation(), &ns, &ks) => {
             res.ok().map(|(table, _)| table)
         }
     };
@@ -253,7 +249,7 @@ pub(super) async fn lookup_key_level_count(ctx: &ServerContext, ns: &str, ks: &s
     tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => 0,
-        res = load_keyspace_schema(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => {
+        res = load_keyspace_schema(ctx.env.primary_store(), ctx.generation(), ns, ks) => {
             res.map_or(0, |(schema, _)| schema.key_levels.len())
         }
     }

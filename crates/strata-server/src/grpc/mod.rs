@@ -18,6 +18,7 @@ pub mod partitions;
 pub mod peer_service;
 mod router;
 mod rpc_guard;
+mod snapshot_pins;
 pub mod status;
 pub mod test_control;
 pub(crate) mod watch_service;
@@ -84,6 +85,7 @@ pub struct ServerContext {
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
     pub(crate) partitions: partitions::PartitionRegistry,
+    pub(crate) snapshot_pins: snapshot_pins::SnapshotPinRegistry,
     pub(crate) advice_collector: advice_collector::AdviceCollector,
     pub(crate) index_schemas: index_cache::KeyspaceSchemaCache,
     pub(crate) liveness_renewer: RwLock<Option<Arc<Mutex<LivenessRenewer>>>>,
@@ -153,6 +155,7 @@ impl ServerContext {
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
             partitions: partitions::PartitionRegistry::default(),
+            snapshot_pins: snapshot_pins::SnapshotPinRegistry::default(),
             advice_collector: advice_collector::AdviceCollector::default(),
             index_schemas: index_cache::KeyspaceSchemaCache::default(),
             liveness_renewer: RwLock::new(None),

@@ -55,8 +55,13 @@ async fn sweep_all_once_with_config(
 ) -> Result<u64> {
     let mut total_deleted = 0_u64;
     if let Some(owner) = ctx.owner_store().await {
+        let schema = ctx
+            .index_schemas
+            .local_index_schema(&ctx.namespace, &ctx.keyspace);
         let mut store = owner.lock().await;
-        let report = store.sweep_expired(ctx.env.as_ref(), config).await?;
+        let report = store
+            .sweep_expired_with_schema(ctx.env.as_ref(), config, schema.as_deref())
+            .await?;
         total_deleted = total_deleted.saturating_add(report.deleted_count as u64);
         if report.deleted_count > 0 {
             tracing::info!(
@@ -70,8 +75,14 @@ async fn sweep_all_once_with_config(
         }
     }
     for part in ctx.partitions.list_all_active().await {
+        let schema = ctx
+            .index_schemas
+            .local_index_schema(&part.namespace, &part.keyspace);
         let mut store = part.store.lock().await;
-        if let Ok(report) = store.sweep_expired(part.env.as_ref(), config).await {
+        if let Ok(report) = store
+            .sweep_expired_with_schema(part.env.as_ref(), config, schema.as_deref())
+            .await
+        {
             total_deleted = total_deleted.saturating_add(report.deleted_count as u64);
         }
     }

@@ -47,6 +47,18 @@ pub(crate) fn limit_exceeded_status(
     )
 }
 
+/// Builds a canonical `INVALID_ARGUMENT` (`INTERNAL_KEYSPACE`) status rejecting direct client
+/// mutations against internal engine-maintained keyspaces such as `{ks}.{index}`.
+#[must_use]
+pub(crate) fn internal_keyspace_status(namespace: &str, keyspace: &str) -> Status {
+    status_with_detail(
+        Code::InvalidArgument,
+        format!("direct writes to internal keyspace {namespace}/{keyspace} are not permitted"),
+        "INTERNAL_KEYSPACE",
+        None,
+    )
+}
+
 pub(super) fn status_with_detail(
     code: Code,
     message: impl Into<String>,

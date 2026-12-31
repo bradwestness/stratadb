@@ -1,7 +1,6 @@
 //! Multi-partition `StrataData::Scan` pagination and routing-completeness verification.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use strata_node::catalog::{CatalogError, load_latest_routing};
@@ -18,8 +17,6 @@ use super::dynamic::{lock_dynamic_store_or_shutdown, moved_for_keyspace};
 use super::routing_guard::ensure_active_keyspace_for;
 use super::run_store_op_or_cancel;
 use super::scan::{build_scan_response, lookup_key_level_count, proto_pattern_to_domain};
-
-const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 
 pub(super) async fn dynamic_scan(
     ctx: &ServerContext,
@@ -204,7 +201,7 @@ pub(super) async fn ensure_range_parts_complete(
         () = wait_for_shutdown(shutdown_rx) => {
             return Err(Status::unavailable("server shutting down"));
         }
-        res = load_latest_routing(ctx.env.primary_store(), DEFAULT_GENERATION, ns, ks) => res,
+        res = load_latest_routing(ctx.env.primary_store(), ctx.generation(), ns, ks) => res,
     };
     match loaded {
         Ok((table, _)) => {
