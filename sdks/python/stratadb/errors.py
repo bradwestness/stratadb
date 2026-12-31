@@ -77,10 +77,10 @@ def map_http_status_to_error(
         kind = "NotOwner"
     elif status == 409 and reason == "IDEMPOTENCY_CONFLICT":
         kind = "IdempotencyConflict"
+    elif status in (409, 412) and reason == "CONDITION_FAILED":
+        kind = "ConditionFailed"
     elif status == 409:
         kind = "VersionConflict"
-    elif status == 412 and reason == "CONDITION_FAILED":
-        kind = "ConditionFailed"
     elif status == 412:
         kind = "PatchFailed"
     elif status == 404 and reason == "KEYSPACE_DROPPED":

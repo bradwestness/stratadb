@@ -18,11 +18,6 @@ use super::{
 const MAX_PENDING_READS: usize = 256;
 
 pub(super) async fn capture_eventual(ctx: &ServerContext, key: &[u8]) -> Result<PointRead, Status> {
-    if ctx.replica.is_none() {
-        return Err(Status::unimplemented(
-            "eventual read consistency requires a full-profile replica",
-        ));
-    }
     let mut routes = ctx.owner_route.subscribe();
     loop {
         let route = routes.borrow_and_update().clone();

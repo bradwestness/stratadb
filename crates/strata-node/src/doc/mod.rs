@@ -16,6 +16,7 @@ pub mod get_many;
 mod group_cap;
 mod idempotency;
 mod indexed;
+mod json_increment;
 mod json_lexer;
 mod json_pointer;
 pub mod json_scan;

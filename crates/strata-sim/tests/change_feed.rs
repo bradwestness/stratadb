@@ -334,6 +334,7 @@ async fn i8_multi_instance_lease_takeover_split_batch_restart_policy_and_poison_
         op_index: 0,
         key: enc(&["t0", "bad"]),
         committed_at_micros: 1_700_000_000_000_000,
+        previous_expiry: strata_node::doc::DocumentExpiry::NEVER,
         kind: strata_node::feed::FeedChangeKind::Upsert {
             old_json: None,
             new_json: Bytes::from_static(br#"{"bad":true}"#),

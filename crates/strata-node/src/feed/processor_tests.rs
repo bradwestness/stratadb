@@ -276,6 +276,7 @@ async fn poison_isolation_deadletter_idempotency_and_replay() {
         op_index: 0,
         key: Bytes::from_static(b"k-bad"),
         committed_at_micros: 1_700_000_000_000_000,
+        previous_expiry: crate::doc::DocumentExpiry::NEVER,
         kind: FeedChangeKind::Upsert {
             old_json: Some(Bytes::from_static(br#"{"v":1}"#)),
             new_json: Bytes::from_static(br#"{"v":2}"#),

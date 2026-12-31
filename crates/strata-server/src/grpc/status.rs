@@ -268,7 +268,16 @@ pub fn map_repl_error(err: &ReplError) -> Status {
 /// Maps owner document engine [`DocError`]s into canonical gRPC statuses with `ErrorDetail`.
 #[must_use]
 pub fn map_doc_error(err: &DocError) -> Status {
+    map_doc_error_with_context(err, 0, Bytes::new())
+}
+
+fn map_doc_error_with_context(err: &DocError, op_index: u32, key: Bytes) -> Status {
     match err {
+        DocError::BatchOp {
+            op_index: inner_idx,
+            key: inner_key,
+            source,
+        } => map_doc_error_with_context(source, *inner_idx, inner_key.clone()),
         DocError::InvalidDocument(_)
         | DocError::InvalidKey(_)
         | DocError::InvalidKeyBytes(_)
@@ -305,12 +314,12 @@ pub fn map_doc_error(err: &DocError) -> Status {
             status_with_detail(Code::NotFound, err.to_string(), "DOCUMENT_NOT_FOUND", None)
         }
         DocError::ConditionFailed(expression) => status_with_detail(
-            Code::FailedPrecondition,
+            Code::Aborted,
             err.to_string(),
             "CONDITION_FAILED",
             Some(v1::error_detail::Detail::ConditionFailed(
                 v1::ConditionFailed {
-                    op_index: 0,
+                    op_index,
                     expression: expression.clone(),
                 },
             )),
@@ -327,15 +336,15 @@ pub fn map_doc_error(err: &DocError) -> Status {
             "VERSION_CONFLICT",
             Some(v1::error_detail::Detail::VersionConflict(
                 v1::VersionConflict {
-                    key: Bytes::new(),
+                    key,
                     expected: expected.map(version_to_proto),
                     actual: actual.map(version_to_proto),
                     exists: actual.is_some(),
-                    op_index: 0,
+                    op_index,
                 },
             )),
         ),
-        DocError::Patch(patch_err) => map_patch_error(patch_err),
+        DocError::Patch(patch_err) => map_patch_error(patch_err, op_index),
         DocError::Repl(repl_err) => map_repl_error(repl_err),
         DocError::Codec(_)
         | DocError::FoldedReplayMismatch(_)
@@ -347,7 +356,7 @@ pub fn map_doc_error(err: &DocError) -> Status {
     }
 }
 
-fn map_patch_error(err: &PatchError) -> Status {
+fn map_patch_error(err: &PatchError, op_index: u32) -> Status {
     match err {
         PatchError::InvalidPointer(_) | PatchError::InvalidJson(_) => {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
@@ -357,7 +366,7 @@ fn map_patch_error(err: &PatchError) -> Status {
             err.to_string(),
             "PATCH_FAILED",
             Some(v1::error_detail::Detail::PatchFailed(v1::PatchFailed {
-                op_index: 0,
+                op_index,
                 path: path.clone(),
                 reason: err.to_string(),
             })),
@@ -367,7 +376,7 @@ fn map_patch_error(err: &PatchError) -> Status {
             err.to_string(),
             "PATCH_FAILED",
             Some(v1::error_detail::Detail::PatchFailed(v1::PatchFailed {
-                op_index: 0,
+                op_index,
                 path: String::new(),
                 reason: err.to_string(),
             })),

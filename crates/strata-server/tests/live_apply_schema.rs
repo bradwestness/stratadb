@@ -110,7 +110,7 @@ async fn live_grpc_apply_schema_plan_apply_reject_and_soft_drop_undrop() {
     assert_eq!(rerun.changes[0].action, "UNCHANGED");
 
     // 3. Immutable field change rejects whole apply atomically; expected_schema_versions conflict
-    // returns ABORTED (SCHEMA_VERSION_CONFLICT).
+    // returns FAILED_PRECONDITION (SCHEMA_VERSION_CONFLICT).
     let rejected = admin
         .apply_schema(v1::ApplySchemaRequest {
             namespace: "default".to_owned(),
@@ -137,7 +137,7 @@ async fn live_grpc_apply_schema_plan_apply_reject_and_soft_drop_undrop() {
         })
         .await
         .expect_err("version conflict");
-    assert_eq!(conflict.code(), tonic::Code::Aborted);
+    assert_eq!(conflict.code(), tonic::Code::FailedPrecondition);
     let detail = decode_error_detail(conflict.details()).expect("error detail");
     assert_eq!(detail.info.expect("info").reason, "SCHEMA_VERSION_CONFLICT");
 

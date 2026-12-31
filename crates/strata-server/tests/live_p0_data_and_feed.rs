@@ -79,7 +79,7 @@ async fn live_patch_precondition_cel_standalone_and_in_batch() {
     .await
     .expect("seed put");
 
-    // 1. Failing precondition_cel rejects with FailedPrecondition (CONDITION_FAILED).
+    // 1. Failing precondition_cel rejects with Aborted (CONDITION_FAILED).
     let err = data
         .patch(v1::PatchRequest {
             keyspace: Some(default_ks()),
@@ -91,7 +91,7 @@ async fn live_patch_precondition_cel_standalone_and_in_batch() {
         })
         .await
         .expect_err("false precondition must fail");
-    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(err.code(), Code::Aborted);
     let detail = decode_error_detail(err.details()).expect("error detail");
     assert_eq!(detail.info.expect("info").reason, "CONDITION_FAILED");
 
@@ -143,7 +143,7 @@ async fn live_patch_precondition_cel_standalone_and_in_batch() {
         })
         .await
         .expect_err("batch false precondition must fail");
-    assert_eq!(batch_err.code(), Code::FailedPrecondition);
+    assert_eq!(batch_err.code(), Code::Aborted);
 
     node.shutdown().await.expect("shutdown");
 }

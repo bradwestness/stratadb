@@ -220,8 +220,8 @@ fn map_http_failure(status: u16, val: &Value, attempts: u32) -> RunnerResponse {
     let kind = match (status, reason) {
         (410, _) | (_, "POSITION_EXPIRED") => "PositionExpired",
         (409, "IDEMPOTENCY_CONFLICT") => "IdempotencyConflict",
+        (409 | 412, "CONDITION_FAILED") => "ConditionFailed",
         (409, _) => "VersionConflict",
-        (412, "CONDITION_FAILED") => "ConditionFailed",
         (412, _) => "PatchFailed",
         (404, "KEYSPACE_DROPPED") => "KeyspaceDropped",
         (404, "KEYSPACE_NOT_FOUND") => "KeyspaceNotFound",

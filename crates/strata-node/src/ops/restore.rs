@@ -4,15 +4,15 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, PutMode, StoreError};
+use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError};
 
 use crate::catalog::KeyspaceSchema;
 use crate::coord::PartitionHead;
-use crate::doc::{PartitionDocumentStore, PutRequest, ScanRequest};
 use crate::dr::should_mirror_path;
 
 use super::OpsError;
 use super::audit::{AuditAction, AuditActor, AuditRecord, write_audit_record};
+pub use super::pitr::{RestorePointReport, restore_changes_to_point, restore_to_point};
 
 /// Summary returned by [`restore_cluster_from_secondary`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,109 +157,6 @@ async fn record_restore_cluster_audit<P: ObjectStore>(
         details,
     };
     write_audit_record(primary, &record).await
-}
-
-/// Summary returned by [`restore_to_point`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestorePointReport {
-    pub source_partition_id: String,
-    pub target_partition_id: String,
-    pub target_timestamp_us: u64,
-    pub restored_documents: u64,
-    pub skipped_after_target: u64,
-    pub audit_path: String,
-}
-
-/// Point-in-time restore (`RestoreToPoint`): copies live documents from `source_store` whose
-/// `updated_at_micros <= target_timestamp_us` into `target_store`, and records an [`AuditRecord`].
-#[allow(clippy::too_many_arguments)]
-pub async fn restore_to_point<ES: Env, ET: Env>(
-    source_env: &ES,
-    target_env: &ET,
-    generation: u64,
-    source_store: &mut PartitionDocumentStore,
-    target_store: &mut PartitionDocumentStore,
-    target_timestamp_us: u64,
-    actor: AuditActor,
-    reason: &str,
-) -> Result<RestorePointReport, OpsError> {
-    if reason.trim().is_empty() {
-        return Err(OpsError::InvalidArgument(
-            "restore_to_point requires a non-empty reason".to_owned(),
-        ));
-    }
-    let source_pid = source_store.owner().head().partition_id.clone();
-    let target_pid = target_store.owner().head().partition_id.clone();
-    let mut restored_documents = 0_u64;
-    let mut skipped_after_target = 0_u64;
-    let mut page_token: Option<Bytes> = None;
-
-    loop {
-        let page = source_store
-            .scan_linearizable(
-                source_env,
-                &ScanRequest {
-                    limit: 256,
-                    page_token,
-                    ..ScanRequest::default()
-                },
-            )
-            .await?;
-        for doc in page.documents {
-            let updated_us = u64::try_from(doc.updated_at_micros).unwrap_or(0);
-            if updated_us <= target_timestamp_us {
-                target_store
-                    .put(
-                        target_env,
-                        PutRequest {
-                            key: doc.key,
-                            json: doc.json,
-                            ..PutRequest::default()
-                        },
-                    )
-                    .await?;
-                restored_documents = restored_documents.saturating_add(1);
-            } else {
-                skipped_after_target = skipped_after_target.saturating_add(1);
-            }
-        }
-        if page.next_page_token.is_none() {
-            break;
-        }
-        page_token = page.next_page_token;
-    }
-
-    let now_us = source_env.clock().wall().0;
-    let mut details = BTreeMap::new();
-    details.insert("target_partition".to_owned(), target_pid.clone());
-    details.insert(
-        "target_timestamp_us".to_owned(),
-        target_timestamp_us.to_string(),
-    );
-    details.insert(
-        "restored_documents".to_owned(),
-        restored_documents.to_string(),
-    );
-    let record = AuditRecord {
-        record_id: AuditRecord::deterministic_id(now_us, 4),
-        generation,
-        timestamp_us: now_us,
-        actor,
-        action: AuditAction::RestoreToPoint,
-        target: source_pid.clone(),
-        reason: reason.to_owned(),
-        outcome: "restored".to_owned(),
-        details,
-    };
-    let audit_path = write_audit_record(source_env.primary_store(), &record).await?;
-    Ok(RestorePointReport {
-        source_partition_id: source_pid,
-        target_partition_id: target_pid,
-        target_timestamp_us,
-        restored_documents,
-        skipped_after_target,
-        audit_path: audit_path.as_str().to_owned(),
-    })
 }
 
 async fn list_all_paths<S: ObjectStore>(store: &S) -> Result<Vec<ObjectPath>, OpsError> {

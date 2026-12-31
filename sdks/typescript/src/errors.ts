@@ -111,10 +111,12 @@ export function mapHttpStatusToError(
     kind = "NotOwner";
   } else if (status === 409 && reason === "IDEMPOTENCY_CONFLICT") {
     kind = "IdempotencyConflict";
+  } else if (
+    (status === 409 || status === 412) && reason === "CONDITION_FAILED"
+  ) {
+    kind = "ConditionFailed";
   } else if (status === 409) {
     kind = "VersionConflict";
-  } else if (status === 412 && reason === "CONDITION_FAILED") {
-    kind = "ConditionFailed";
   } else if (status === 412) {
     kind = "PatchFailed";
   } else if (status === 404 && reason === "KEYSPACE_DROPPED") {

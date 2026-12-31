@@ -248,13 +248,23 @@ impl PartitionDocumentStore {
         env: &E,
         req: &ScanRequest,
     ) -> Result<ScanPage, DocError> {
+        self.scan_linearizable_at(env, req, self.effective_expiry_now_us(env))
+            .await
+    }
+
+    /// Scans live documents linearly, evaluating TTL expiration against `expiry_now_us` (for PITR).
+    pub async fn scan_linearizable_at<E: Env>(
+        &mut self,
+        env: &E,
+        req: &ScanRequest,
+        expiry_now_us: u64,
+    ) -> Result<ScanPage, DocError> {
         reject_client_local_index_pattern(&req.pattern)?;
         self.confirm_read_authority(env).await?;
-        let now_us = self.effective_expiry_now_us(env);
         execute_scan(
             &self.state,
             self.applied_position,
-            now_us,
+            expiry_now_us,
             env.clock().now().0,
             env,
             req,

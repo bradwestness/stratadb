@@ -1977,28 +1977,22 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
             BatchRequest {
                 ops: vec![
                     BatchMutation::Patch(PatchRequest {
-                        precondition_cel: None,
                         key: key.clone(),
                         ops: vec![PatchOp::Increment {
                             path: "/i".to_owned(),
                             delta: IncrementDelta::Int(1),
                         }],
                         if_version: Some(p1.version),
-                        idempotency_key: None,
-                        return_document: false,
-                        expiry: None,
+                        ..Default::default()
                     }),
                     BatchMutation::Patch(PatchRequest {
-                        precondition_cel: None,
                         key,
                         ops: vec![PatchOp::Increment {
                             path: "/i".to_owned(),
                             delta: IncrementDelta::Int(1),
                         }],
                         if_version: Some(wrong_ver),
-                        idempotency_key: None,
-                        return_document: false,
-                        expiry: None,
+                        ..Default::default()
                     }),
                 ],
                 idempotency_key: None,
@@ -2006,7 +2000,10 @@ async fn oversized_patch_batch_on_2mib_doc_fails_fast_during_staging() {
         )
         .await
         .expect_err("stale if_version must report VersionMismatch");
-    assert!(matches!(mismatch_err, DocError::VersionMismatch { .. }));
+    assert!(matches!(
+        mismatch_err.unwrap_batch_op(),
+        DocError::VersionMismatch { .. }
+    ));
 }
 
 fn make_near_2mib_counter_doc() -> Bytes {
@@ -2605,7 +2602,10 @@ async fn bounded_hlc_advances_across_sample_gaps_and_failed_batch_does_not_tick(
         )
         .await
         .expect_err("stale if_version batch must fail");
-    assert!(matches!(err, DocError::VersionMismatch { .. }));
+    assert!(matches!(
+        err.unwrap_batch_op(),
+        DocError::VersionMismatch { .. }
+    ));
     assert_eq!(store.hlc().last_hlc_us(), hlc_before);
     assert_eq!(store.hlc().skew_clamps(), clamps_before);
 }
@@ -2752,7 +2752,7 @@ async fn patch_move_to_root_preserves_root_object_invariant() {
         .await
         .expect_err("batch move of scalar to root must fail");
     assert!(matches!(
-        batch_err,
+        batch_err.unwrap_batch_op(),
         DocError::Patch(PatchError::InvalidJson(_))
     ));
 

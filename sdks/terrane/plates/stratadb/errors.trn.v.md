@@ -38,6 +38,7 @@ Convenience helper returning only the canonical error kind string for `status` a
 | 403 | "{\"reason\":\"PERMISSION_DENIED\",\"message\":\"denied\"}" | "PermissionDenied" |
 | 409 | "{\"reason\":\"IDEMPOTENCY_CONFLICT\",\"message\":\"dup\"}" | "IdempotencyConflict" |
 | 409 | "{\"reason\":\"VERSION_CONFLICT\",\"message\":\"stale\"}" | "VersionConflict" |
+| 409 | "{\"reason\":\"CONDITION_FAILED\",\"message\":\"cond\"}" | "ConditionFailed" |
 | 412 | "{\"reason\":\"CONDITION_FAILED\",\"message\":\"cond\"}" | "ConditionFailed" |
 | 404 | "{\"reason\":\"KEYSPACE_DROPPED\",\"message\":\"gone\"}" | "KeyspaceDropped" |
 | 400 | "{\"reason\":\"LIMIT_EXCEEDED\",\"message\":\"big\"}" | "LimitExceeded" |

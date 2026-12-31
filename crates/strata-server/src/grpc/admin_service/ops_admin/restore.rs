@@ -7,17 +7,21 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use strata_node::TierProfile;
-use strata_node::coord::{CoordError, PartitionHead, create_head, load_head};
+use strata_node::catalog::{
+    CreateKeyspaceParams, FeedImagePolicy, KeyLevelDef, KeyLevelKind, create_keyspace_catalog,
+};
+use strata_node::coord::{CoordError, PartitionHead, RetentionClass, create_head, load_head};
 use strata_node::doc::{DocStoreConfig, PartitionDocumentStore};
-use strata_node::ops::{AuditActor, OpsError, restore_to_point};
+use strata_node::ops::{AuditActor, OpsError, restore_changes_to_point, restore_to_point};
 use strata_node::repl::PartitionOwner;
 use strata_proto::v1;
-use strata_substrate::Env;
+use strata_substrate::{Env, LogPosition};
 use tokio::sync::{Mutex, MutexGuard, watch};
 use tonic::Status;
 
 use crate::env::PartitionEnv;
-use crate::grpc::ServerContext;
+use crate::grpc::data_service::oblog::feed::decode_oblog_frame_changes;
+use crate::grpc::{ServerContext, StatelessRuntime};
 use crate::runtime::oblog_runtime::activate_stateless_on_context;
 use crate::runtime::owner_startup::attach_bootstrap;
 use crate::runtime::try_install_activated_store;
@@ -26,6 +30,7 @@ use super::{map_ops_error, run_or_shutdown, validate_id};
 
 enum PartitionHandle {
     Primary(Arc<Mutex<PartitionDocumentStore>>),
+    StatelessPrimary(StatelessRuntime),
     Dynamic {
         env: Arc<PartitionEnv>,
         store: Arc<Mutex<PartitionDocumentStore>>,
@@ -33,9 +38,10 @@ enum PartitionHandle {
 }
 
 impl PartitionHandle {
-    fn store(&self) -> &Arc<Mutex<PartitionDocumentStore>> {
+    fn store(&self) -> Option<&Arc<Mutex<PartitionDocumentStore>>> {
         match self {
-            Self::Primary(s) | Self::Dynamic { store: s, .. } => s,
+            Self::Primary(s) | Self::Dynamic { store: s, .. } => Some(s),
+            Self::StatelessPrimary(_) => None,
         }
     }
 }
@@ -119,6 +125,63 @@ pub(super) async fn execute_restore_to_point(
     })
 }
 
+async fn run_stateless_restore(
+    ctx: &ServerContext,
+    stateless: &StatelessRuntime,
+    target: &PartitionHandle,
+    target_timestamp_us: u64,
+    actor: AuditActor,
+    reason: &str,
+) -> Result<strata_node::ops::RestorePointReport, OpsError> {
+    let generation = ctx.generation().get();
+    let frames = {
+        let guard = stateless.owner.lock().await;
+        guard.committed_frames_from(LogPosition(0))
+    };
+    let mut changes = Vec::new();
+    for frame in &frames {
+        changes.extend(decode_oblog_frame_changes(&ctx.partition_id, frame));
+    }
+    match target {
+        PartitionHandle::Dynamic {
+            env: tgt_env,
+            store,
+        } => {
+            let mut tgt = store.lock().await;
+            restore_changes_to_point(
+                ctx.env.as_ref(),
+                tgt_env.as_ref(),
+                generation,
+                &ctx.partition_id,
+                &mut tgt,
+                changes,
+                target_timestamp_us,
+                actor,
+                reason,
+            )
+            .await
+        }
+        PartitionHandle::Primary(store) => {
+            let mut tgt = store.lock().await;
+            restore_changes_to_point(
+                ctx.env.as_ref(),
+                ctx.env.as_ref(),
+                generation,
+                &ctx.partition_id,
+                &mut tgt,
+                changes,
+                target_timestamp_us,
+                actor,
+                reason,
+            )
+            .await
+        }
+        PartitionHandle::StatelessPrimary(_) => Err(OpsError::InvalidArgument(
+            "restore target partition must be a writable document store".into(),
+        )),
+    }
+}
+
 async fn run_restore_between_handles(
     ctx: &ServerContext,
     source: &PartitionHandle,
@@ -127,8 +190,17 @@ async fn run_restore_between_handles(
     actor: AuditActor,
     reason: &str,
 ) -> Result<strata_node::ops::RestorePointReport, OpsError> {
+    if let PartitionHandle::StatelessPrimary(stateless) = source {
+        return run_stateless_restore(ctx, stateless, target, target_timestamp_us, actor, reason)
+            .await;
+    }
     let generation = ctx.generation().get();
-    let (mut src, mut tgt) = lock_store_pair(source.store(), target.store()).await?;
+    let (Some(src_store), Some(tgt_store)) = (source.store(), target.store()) else {
+        return Err(OpsError::InvalidArgument(
+            "restore target partition must be a writable document store".into(),
+        ));
+    };
+    let (mut src, mut tgt) = lock_store_pair(src_store, tgt_store).await?;
     match (source, target) {
         (PartitionHandle::Primary(_), PartitionHandle::Dynamic { env: tgt_env, .. }) => {
             restore_to_point(
@@ -172,9 +244,9 @@ async fn run_restore_between_handles(
             )
             .await
         }
-        (PartitionHandle::Primary(_), PartitionHandle::Primary(_)) => Err(
-            OpsError::InvalidArgument("source and target cannot both be primary partition".into()),
-        ),
+        _ => Err(OpsError::InvalidArgument(
+            "source and target cannot both be primary partition".into(),
+        )),
     }
 }
 
@@ -189,11 +261,15 @@ async fn resolve_source_partition(
         });
     }
     if source_pid == ctx.partition_id {
-        let store = ctx
-            .owner_store()
-            .await
-            .ok_or_else(|| Status::failed_precondition("partition document store not mounted"))?;
-        return Ok(PartitionHandle::Primary(store));
+        if let Some(store) = ctx.owner_store().await {
+            return Ok(PartitionHandle::Primary(store));
+        }
+        if let Some(stateless) = ctx.stateless.read().await.clone() {
+            return Ok(PartitionHandle::StatelessPrimary(stateless));
+        }
+        return Err(Status::failed_precondition(
+            "partition document store not mounted",
+        ));
     }
     Err(Status::not_found(format!(
         "source partition {source_pid:?} is not mounted on this node"
@@ -217,8 +293,9 @@ async fn resolve_or_mount_target_partition(
             .ok_or_else(|| Status::failed_precondition("target partition store not mounted"))?;
         return Ok(PartitionHandle::Primary(store));
     }
-    let (head, token) = match load_head(ctx.env.primary_store(), target_pid).await {
-        Ok(pair) => pair,
+    let (head, token, created_new_head) = match load_head(ctx.env.primary_store(), target_pid).await
+    {
+        Ok((head, token)) => (head, token, false),
         Err(CoordError::HeadNotFound(_)) => {
             let mut head = PartitionHead::initial(
                 target_pid,
@@ -231,20 +308,38 @@ async fn resolve_or_mount_target_partition(
             let token = create_head(ctx.env.primary_store(), &head)
                 .await
                 .map_err(|e| Status::unavailable(format!("create restore target head: {e}")))?;
-            (head, token)
+            (head, token, true)
         }
         Err(err) => return Err(Status::unavailable(err.to_string())),
     };
-    let restore_ks: String = target_pid
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let restore_ks = derive_restore_keyspace(target_pid);
+    if created_new_head {
+        create_keyspace_catalog(
+            ctx.env.as_ref(),
+            CreateKeyspaceParams {
+                generation: ctx.generation(),
+                namespace: "restore".to_owned(),
+                keyspace: restore_ks.clone(),
+                tier_profile: TierProfile::Full,
+                retention_class: RetentionClass::default(),
+                key_levels: vec![KeyLevelDef {
+                    name: "key".to_owned(),
+                    level_type: KeyLevelKind::String,
+                }],
+                group_depth: 0,
+                max_group_bytes: None,
+                feed_images: FeedImagePolicy::NewAndOld,
+                default_ttl_s: None,
+                indexes: Vec::new(),
+                initial_partition_id: target_pid.to_owned(),
+                owner_node_id: ctx.node_id.clone(),
+                replica_node_ids: vec![ctx.node_id.clone()],
+                if_not_exists: true,
+            },
+        )
+        .await
+        .map_err(|e| Status::internal(format!("register restore keyspace catalog: {e}")))?;
+    }
     let mounted = ctx
         .partitions
         .mount_partition(
@@ -261,6 +356,36 @@ async fn resolve_or_mount_target_partition(
         env: Arc::clone(&mounted.env),
         store: Arc::clone(&mounted.store),
     })
+}
+
+fn derive_restore_keyspace(target_pid: &str) -> String {
+    let bytes = target_pid.as_bytes();
+    let is_valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
+    if is_valid {
+        return target_pid.to_owned();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let sanitized: String = target_pid
+        .chars()
+        .take(44)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("p_{sanitized}_{hash:016x}")
 }
 
 /// Steps down any stale local owner (Full or stateless) after `UnsafeRecover` and immediately

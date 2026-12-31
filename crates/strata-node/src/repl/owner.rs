@@ -117,6 +117,12 @@ impl PartitionOwner {
         &self.head_token
     }
 
+    /// Returns the underlying local [`ReplicaState`] backing this partition owner.
+    #[must_use]
+    pub fn replica(&self) -> &ReplicaState {
+        &self.local_replica
+    }
+
     /// Returns the owner's current committed log position.
     #[must_use]
     pub const fn commit_index(&self) -> LogPosition {

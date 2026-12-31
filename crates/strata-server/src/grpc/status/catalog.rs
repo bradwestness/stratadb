@@ -197,7 +197,7 @@ pub fn map_catalog_error(err: &CatalogError) -> Status {
             None,
         ),
         CatalogError::SchemaVersionConflict { .. } => status_with_detail(
-            Code::Aborted,
+            Code::FailedPrecondition,
             err.to_string(),
             "SCHEMA_VERSION_CONFLICT",
             None,

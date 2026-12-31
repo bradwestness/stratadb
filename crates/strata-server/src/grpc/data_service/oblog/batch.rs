@@ -18,8 +18,8 @@ use crate::grpc::convert::{stored_doc_to_proto, version_to_proto};
 use crate::grpc::{ServerContext, StatelessRuntime, map_doc_error};
 
 use super::helpers::{
-    check_idem_locked, check_put_preconditions, commit_and_record_oblog_record,
-    enforce_oblog_group_cap, ensure_root_json_object, evaluate_patch_precondition,
+    check_idem_locked, check_put_preconditions_doc, commit_and_record_oblog_record,
+    enforce_oblog_group_cap, ensure_root_json_object, evaluate_patch_precondition_doc,
     maybe_pause_commit, resolve_oblog_schema_limits, warm_to_prev_snap, warm_to_stored,
 };
 
@@ -115,6 +115,20 @@ fn check_running_len(running: usize, add: usize) -> Result<usize, Status> {
     Ok(next)
 }
 
+fn map_batch_op_doc_error(op_index: u32, key: &Bytes, err: DocError) -> Status {
+    let wrapped = match err {
+        DocError::VersionMismatch { .. } | DocError::ConditionFailed(_) | DocError::Patch(_) => {
+            DocError::BatchOp {
+                op_index,
+                key: key.clone(),
+                source: Box::new(err),
+            }
+        }
+        other => other,
+    };
+    map_doc_error(&wrapped)
+}
+
 fn stage_oblog_batch(
     guard: &OblogOwner,
     ops: &[BatchMutation],
@@ -128,7 +142,8 @@ fn stage_oblog_batch(
     let mut outcomes = Vec::with_capacity(ops.len());
     let mut running_len =
         check_running_len(DOC_RECORD_HEADER_BYTES, idempotency_key.map_or(0, str::len))?;
-    for op in ops {
+    for (idx, op) in ops.iter().enumerate() {
+        let op_index = u32::try_from(idx).unwrap_or(u32::MAX);
         let key = Bytes::copy_from_slice(op.key());
         let current = if let Some(entry) = working.get(&key) {
             entry.clone()
@@ -140,6 +155,7 @@ fn stage_oblog_batch(
         };
         stage_single_op(
             guard,
+            op_index,
             op,
             current,
             default_ttl_s,
@@ -160,6 +176,7 @@ fn stage_oblog_batch(
 #[allow(clippy::too_many_arguments)]
 fn stage_single_op(
     guard: &OblogOwner,
+    op_index: u32,
     op: &BatchMutation,
     current: Option<WarmDocument>,
     default_ttl_s: Option<u32>,
@@ -171,7 +188,8 @@ fn stage_single_op(
 ) -> Result<(), Status> {
     match op {
         BatchMutation::Put(p) => {
-            check_put_preconditions(p, current.as_ref())?;
+            check_put_preconditions_doc(p, current.as_ref())
+                .map_err(|e| map_batch_op_doc_error(op_index, &p.key, e))?;
             let expiry = DocumentExpiry::resolve_put(p.expiry, default_ttl_s, now_wall_us);
             mutations.push(CommittedMutation::Put {
                 key: p.key.clone(),
@@ -196,6 +214,7 @@ fn stage_single_op(
         BatchMutation::Patch(p) => {
             stage_patch_op(
                 guard,
+                op_index,
                 p,
                 current,
                 default_ttl_s,
@@ -207,7 +226,7 @@ fn stage_single_op(
             )?;
         }
         BatchMutation::Delete(d) => {
-            stage_delete_op(d, current, working, mutations, outcomes)?;
+            stage_delete_op(op_index, d, current, working, mutations, outcomes)?;
         }
     }
     Ok(())
@@ -216,6 +235,7 @@ fn stage_single_op(
 #[allow(clippy::too_many_arguments)]
 fn stage_patch_op(
     guard: &OblogOwner,
+    op_index: u32,
     p: &strata_node::doc::PatchRequest,
     current: Option<WarmDocument>,
     default_ttl_s: Option<u32>,
@@ -233,14 +253,19 @@ fn stage_patch_op(
     if let Some(exp) = p.if_version
         && actual != exp
     {
-        return Err(map_doc_error(&DocError::VersionMismatch {
-            expected: Some(exp),
-            actual: Some(actual),
-        }));
+        return Err(map_batch_op_doc_error(
+            op_index,
+            &p.key,
+            DocError::VersionMismatch {
+                expected: Some(exp),
+                actual: Some(actual),
+            },
+        ));
     }
-    evaluate_patch_precondition(&p.key, &prev.json, p.precondition_cel.as_deref())?;
-    let new_json =
-        apply_patch_ops(&prev.json, &p.ops).map_err(|e| map_doc_error(&DocError::Patch(e)))?;
+    evaluate_patch_precondition_doc(&p.key, &prev.json, p.precondition_cel.as_deref())
+        .map_err(|e| map_batch_op_doc_error(op_index, &p.key, e))?;
+    let new_json = apply_patch_ops(&prev.json, &p.ops)
+        .map_err(|e| map_batch_op_doc_error(op_index, &p.key, DocError::Patch(e)))?;
     ensure_root_json_object(&new_json)?;
     let expiry = DocumentExpiry::resolve_patch(p.expiry, prev.expiry, default_ttl_s, now_wall_us);
     mutations.push(CommittedMutation::Patch {
@@ -270,6 +295,7 @@ fn stage_patch_op(
 }
 
 fn stage_delete_op(
+    op_index: u32,
     d: &strata_node::doc::DeleteRequest,
     current: Option<WarmDocument>,
     working: &mut BTreeMap<Bytes, Option<WarmDocument>>,
@@ -282,10 +308,14 @@ fn stage_delete_op(
             position: c.position,
         });
         if actual != Some(exp) {
-            return Err(map_doc_error(&DocError::VersionMismatch {
-                expected: Some(exp),
-                actual,
-            }));
+            return Err(map_batch_op_doc_error(
+                op_index,
+                &d.key,
+                DocError::VersionMismatch {
+                    expected: Some(exp),
+                    actual,
+                },
+            ));
         }
     }
     if let Some(prev) = current {
