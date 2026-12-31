@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **`STLE_FLAG_ZSTD` Frame Compression & HTTP-JSON DR Admin Parity (`stratadb-node`, `stratadb-server`)**:
+  - Implemented bounded `zstd` payload compression and decompression for `STLE_FLAG_ZSTD` frames in `strata-node::repl::stle` (for both v1 and v3/`STLE_FLAG_STAGED_A5` frames) with single-frame trailing-byte rejection, `WindowLogMax(22)` cap, and `MAX_LOG_RECORD_BYTES` zip-bomb defense.
+  - Wired `StrataAdmin/GetDrStatus`, `StrataAdmin/FreezeRegion`, and `StrataAdmin/PromoteRegion` into the Connect/HTTP-JSON gateway (`http_gateway/rpc_ops.rs`) for full HTTP-JSON parity with gRPC.
 - **Automated 3rd-Region CAS Witness-Lease DR Failover & Web Console DR Panel (`stratadb-node`, `stratadb-server`, `strata-sim`, `docs`)**:
   - Added deterministic 3rd-region `ObjectStore` CAS witness-lease engine in `strata-node::dr::witness` (`DR_WITNESS_LEASE_PATH = "dr/lease.json"`, `WitnessLeaseGuard`, `try_takeover_expired_witness_lease`) with local monotonic pre-expiry primary self-fencing (`ttl - safety_margin`) and crash-resilient idempotent standby CAS takeover + promotion (`gen-{g} -> gen-{g+1}`).
   - Added optional `[dr.witness]` server configuration (`DrWitnessConfig`: `store`, `region_id`, `lease_ttl_ms`, `renew_interval_ms`, `safety_margin_ms`, `takeover_grace_ms`, opt-in `auto_promote`, `target_owner_node_id`, `new_replicas`) and `witness_runtime.rs` with RPC-budget-bounded primary lease renewal (fencing stalled/unreachable witness connections strictly before lease expiry via separate `witness_fenced` gate) and automated standby promotion.
