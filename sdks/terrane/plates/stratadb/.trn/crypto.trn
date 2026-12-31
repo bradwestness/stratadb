@@ -56,6 +56,8 @@
     (body
       (if (ne (len raw_key32) 32)
         (then (ret (call c_err "AES-256-GCM key must be 32 bytes"))))
+      (if (eq (len key_id) 0)
+        (then (ret (call c_err "key_id must not be empty"))))
       (let nonce (call rng::random_bytes 12))
       (if (ne (len nonce) 12)
         (then (ret (call c_err "CSPRNG failed to generate 12-byte nonce"))))
@@ -85,6 +87,8 @@
     (body
       (if (ne (len raw_key32) 32)
         (then (ret (call c_err "AES-256-GCM key must be 32 bytes"))))
+      (if (eq (len key_id) 0)
+        (then (ret (call c_err "key_id must not be empty"))))
       (let n (len envelope_json))
       (if (or (eq n 0) (not (call jp::validate envelope_json)))
         (then (ret (call c_err "envelope_json must be valid JSON"))))
@@ -112,5 +116,8 @@
       (let opened (call gcm::aes256_gcm_open raw_key32 nonce aad ct))
       (if (not (get opened ok))
         (then (ret (call c_err "AES-256-GCM authentication failed"))))
-      (ret (new CryptoResult true (get opened plaintext) ""))))
+      (let pt (get opened plaintext))
+      (if (or (eq (len pt) 0) (not (call jp::validate pt)))
+        (then (ret (call c_err "decrypted plaintext is not valid JSON"))))
+      (ret (new CryptoResult true pt ""))))
 )

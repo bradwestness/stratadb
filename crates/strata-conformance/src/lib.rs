@@ -18,8 +18,8 @@ pub mod scenario;
 
 pub use orchestrator::{ConformanceOrchestrator, ConformanceReport, ScenarioResult};
 pub use parity::{
-    canonical_key_vectors, hex_encode, verify_cross_language_crud, verify_field_naming_parity,
-    verify_key_encoding_parity,
+    canonical_key_vectors, hex_encode, verify_cross_language_crud,
+    verify_cross_language_field_encryption, verify_field_naming_parity, verify_key_encoding_parity,
 };
 pub use protocol::{RunnerError, RunnerRequest, RunnerResponse, StdioRunner};
 pub use proxy::{FaultProxy, ProxyFault, ProxyStats};

@@ -11,6 +11,7 @@ Thin stdio JSON-lines conformance runner (`specs/conformance.md` §1.3) driving 
 - `std/alloc` (allow: `alloc`)
 - `std/json` (allow: `alloc`)
 - `std/io` (allow: `alloc, io`)
+- `std/crypto` (allow: `alloc`)
 - `stratadb` (allow: `alloc, clock, fs, net, rng`)
 
 ## Limits

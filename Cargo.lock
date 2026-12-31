@@ -2110,6 +2110,7 @@ dependencies = [
  "bytes",
  "futures",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
  "stratadb-host",

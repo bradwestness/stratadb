@@ -6,6 +6,9 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService, NONCE_LEN};
 use uuid::Uuid;
@@ -13,6 +16,138 @@ use uuid::Uuid;
 use crate::error::ClientError;
 
 const ENC_WRAPPER_KEY: &str = "$strata_enc";
+const CANONICAL_ALG: &str = "AES-256-GCM";
+const GCM_TAG_LEN: usize = 16;
+
+/// Canonical cross-SDK AES-256-GCM encrypted field payload (`specs/client-behavior.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedFieldPayload {
+    pub alg: String,
+    pub key_id: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+/// Canonical cross-SDK `$strata_enc` JSON envelope interoperable across Rust, TypeScript,
+/// Python, Go, .NET, JVM, and Terrane SDKs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedFieldEnvelope {
+    #[serde(rename = "$strata_enc")]
+    pub strata_enc: EncryptedFieldPayload,
+}
+
+/// Raw 32-byte AES-256-GCM client-side field encryptor producing the canonical cross-SDK
+/// `{"$strata_enc":{"alg":"AES-256-GCM","key_id":...,"nonce_hex":...,"ciphertext_hex":...}}`
+/// envelope where `ciphertext_hex` carries `ciphertext || 16-byte GCM tag`.
+pub struct AesGcmFieldEncryptor {
+    key_id: String,
+    key: LessSafeKey,
+    rng: SystemRandom,
+}
+
+impl AesGcmFieldEncryptor {
+    /// Initializes an AES-256-GCM encryptor from a 32-byte symmetric key.
+    pub fn new(key_id: impl Into<String>, raw_key32: &[u8]) -> Result<Self, ClientError> {
+        let key_id = key_id.into();
+        if raw_key32.len() != 32 {
+            return Err(ClientError::InvalidRequest {
+                message: "AES-256-GCM key must be 32 bytes".to_owned(),
+            });
+        }
+        if key_id.is_empty() {
+            return Err(ClientError::InvalidRequest {
+                message: "encryption key_id must not be empty".to_owned(),
+            });
+        }
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, raw_key32).map_err(|_| ClientError::InvalidRequest {
+                message: "invalid AES-256-GCM key".to_owned(),
+            })?;
+        Ok(Self {
+            key_id,
+            key: LessSafeKey::new(unbound),
+            rng: SystemRandom::new(),
+        })
+    }
+
+    /// Encrypts any JSON value with associated data `aad` into the canonical cross-SDK envelope.
+    pub fn encrypt_value(
+        &self,
+        value: &Value,
+        aad: &str,
+    ) -> Result<EncryptedFieldEnvelope, ClientError> {
+        let mut in_out = serde_json::to_vec(value).map_err(|e| ClientError::Internal {
+            message: format!("serialize value for encryption: {e}"),
+        })?;
+        let mut nonce_bytes = [0_u8; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| ClientError::Internal {
+                message: "CSPRNG failed to generate 12-byte GCM nonce".to_owned(),
+            })?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::from(aad.as_bytes()), &mut in_out)
+            .map_err(|_| ClientError::Internal {
+                message: "AES-256-GCM encryption failed".to_owned(),
+            })?;
+        Ok(EncryptedFieldEnvelope {
+            strata_enc: EncryptedFieldPayload {
+                alg: CANONICAL_ALG.to_owned(),
+                key_id: self.key_id.clone(),
+                nonce_hex: encode_hex(&nonce_bytes),
+                ciphertext_hex: encode_hex(&in_out),
+            },
+        })
+    }
+
+    /// Authenticates and decrypts a canonical `$strata_enc` envelope, verifying `alg`, `key_id`,
+    /// `aad`, and the 128-bit GCM authentication tag.
+    pub fn decrypt_value(
+        &self,
+        envelope: &EncryptedFieldEnvelope,
+        aad: &str,
+    ) -> Result<Value, ClientError> {
+        let enc = &envelope.strata_enc;
+        if enc.alg != CANONICAL_ALG {
+            return Err(ClientError::InvalidRequest {
+                message: format!("unsupported encryption algorithm {:?}", enc.alg),
+            });
+        }
+        if enc.key_id != self.key_id {
+            return Err(ClientError::InvalidRequest {
+                message: format!("unexpected encryption key_id {:?}", enc.key_id),
+            });
+        }
+        let nonce_raw = decode_hex(&enc.nonce_hex).map_err(|e| ClientError::InvalidRequest {
+            message: format!("invalid nonce_hex: {e}"),
+        })?;
+        let nonce_arr: [u8; NONCE_LEN] =
+            nonce_raw
+                .try_into()
+                .map_err(|_| ClientError::InvalidRequest {
+                    message: "AES-256-GCM nonce must be 12 bytes".to_owned(),
+                })?;
+        let mut ct = decode_hex(&enc.ciphertext_hex).map_err(|e| ClientError::InvalidRequest {
+            message: format!("invalid ciphertext_hex: {e}"),
+        })?;
+        if ct.len() < GCM_TAG_LEN {
+            return Err(ClientError::InvalidRequest {
+                message: "AES-256-GCM ciphertext shorter than 16-byte tag".to_owned(),
+            });
+        }
+        let nonce = Nonce::assume_unique_for_key(nonce_arr);
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(aad.as_bytes()), &mut ct)
+            .map_err(|_| ClientError::InvalidRequest {
+                message: "AES-256-GCM authentication failed".to_owned(),
+            })?;
+        serde_json::from_slice(plain).map_err(|e| ClientError::Deserialization {
+            message: format!("decode decrypted field JSON: {e}"),
+        })
+    }
+}
 
 /// Client-side field encryptor wrapping any [`KeyManagementService`].
 pub struct FieldEncryptor<K: KeyManagementService> {

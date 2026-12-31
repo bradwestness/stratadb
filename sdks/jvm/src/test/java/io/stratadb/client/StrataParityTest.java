@@ -95,7 +95,7 @@ public final class StrataParityTest {
                     } else if (path.endsWith("/Scan")) {
                         if (bodyStr.contains("products.by_cat")) {
                             resp =
-                                    "{\"documents\":[{\"key\":[\"cat\",\"a\"],\"json\":{\"sourceKey\":[\"a\"],\"sourceVersion\":10},\"version\":{\"epoch\":1,\"position\":1}}]}";
+                                    "{\"documents\":[{\"key\":[\"cat\",\"a\"],\"json\":{\"sourceKey\":[\"a\"],\"sourceVersion\":10},\"version\":{\"epoch\":1,\"position\":1}},{\"key\":[\"cat\",\"stale\"],\"json\":{\"sourceKey\":[\"stale\"],\"sourceVersion\":9},\"version\":{\"epoch\":1,\"position\":2}}]}";
                         } else if (bodyStr.contains("\"p2\"")) {
                             resp =
                                     "{\"documents\":[{\"key\":[\"b\"],\"json\":{\"name\":\"B\"},\"version\":{\"epoch\":1,\"position\":11}}]}";
@@ -105,7 +105,7 @@ public final class StrataParityTest {
                         }
                     } else if (path.endsWith("/GetMany")) {
                         resp =
-                                "{\"items\":[{\"request_index\":0,\"document\":{\"key\":[\"a\"],\"json\":{\"name\":\"A\"},\"version\":{\"epoch\":1,\"position\":10}}}]}";
+                                "{\"items\":[{\"request_index\":0,\"document\":{\"key\":[\"a\"],\"json\":{\"name\":\"A\"},\"version\":{\"epoch\":1,\"position\":10}}},{\"request_index\":1,\"document\":{\"key\":[\"stale\"],\"json\":{\"name\":\"Stale\"},\"version\":{\"epoch\":1,\"position\":12}}}]}";
                     } else if (path.endsWith("/EnsureConsumer")) {
                         resp = "{\"deadletter_keyspace\":\"products.deadletter.cg_jvm\"}";
                     } else if (path.endsWith("/Subscribe")) {

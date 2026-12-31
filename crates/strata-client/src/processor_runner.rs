@@ -63,6 +63,16 @@ impl LiveFeedProcessor {
         self
     }
 
+    /// Registers the user-supplied poison callback for `PoisonPolicy::Handler`.
+    #[must_use]
+    pub fn with_poison_handler<H>(mut self, handler: H) -> Self
+    where
+        H: FnMut(&PoisonChange) -> Result<(), String> + Send + 'static,
+    {
+        self.inner = self.inner.with_poison_handler(handler);
+        self
+    }
+
     /// Configures maximum handler attempts before isolating a record as poison.
     #[must_use]
     pub fn with_max_handler_attempts(mut self, attempts: u32) -> Self {
@@ -104,11 +114,24 @@ impl LiveFeedProcessor {
     {
         self.ensure_subscription(start_mode, on_expired, max_events)
             .await?;
-        let (records, latest_cursors) = self.collect_poll_batch(max_events).await?;
-        let outcome = self.inner.process_batch(&records, &mut handler)?;
+        let (records, record_epochs, latest_cursors) = self.collect_poll_batch(max_events).await?;
+        let outcome = match self.inner.process_batch_detailed(&records, &mut handler) {
+            Ok(outcome) => outcome,
+            Err((err, failed_idx)) => {
+                self.checkpoint_completed_prefix(&records, &record_epochs, failed_idx)
+                    .await;
+                self.subscription = None;
+                self.active_sub_mode = None;
+                return Err(err);
+            }
+        };
         if self.inner.policy == PoisonPolicy::DeadLetter {
             for poison in &outcome.dead_lettered {
-                self.persist_dead_letter(poison).await?;
+                if let Err(err) = self.persist_dead_letter(poison).await {
+                    self.subscription = None;
+                    self.active_sub_mode = None;
+                    return Err(err);
+                }
             }
         }
         if !latest_cursors.is_empty() {
@@ -122,6 +145,37 @@ impl LiveFeedProcessor {
                 .await?;
         }
         Ok(outcome)
+    }
+
+    async fn checkpoint_completed_prefix(
+        &self,
+        records: &[FeedBatchRecord],
+        record_epochs: &[u64],
+        failed_idx: usize,
+    ) {
+        let Some(failed) = records.get(failed_idx) else {
+            return;
+        };
+        let mut safe: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (rec, &epoch) in records[..failed_idx]
+            .iter()
+            .zip(&record_epochs[..failed_idx])
+        {
+            if rec.partition_id == failed.partition_id && rec.position >= failed.position {
+                continue;
+            }
+            safe.insert(rec.partition_id.clone(), (epoch, rec.position));
+        }
+        if !safe.is_empty() {
+            let cursors: Vec<(String, u64, u64)> = safe
+                .into_iter()
+                .map(|(pid, (epoch, pos))| (pid, epoch, pos))
+                .collect();
+            let _ = self
+                .client
+                .checkpoint(&self.ks, &self.consumer_group, &cursors)
+                .await;
+        }
     }
 
     async fn ensure_subscription(
@@ -159,8 +213,9 @@ impl LiveFeedProcessor {
     async fn collect_poll_batch(
         &mut self,
         max_events: usize,
-    ) -> Result<(Vec<FeedBatchRecord>, BTreeMap<String, (u64, u64)>), ClientError> {
+    ) -> Result<(Vec<FeedBatchRecord>, Vec<u64>, BTreeMap<String, (u64, u64)>), ClientError> {
         let mut records = Vec::new();
+        let mut record_epochs = Vec::new();
         let mut latest_cursors: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         while records.len() < max_events {
             let Some(sub) = self.subscription.as_mut() else {
@@ -170,6 +225,7 @@ impl LiveFeedProcessor {
                 Ok(Some(FeedItemEvent::Change(ev))) => {
                     let epoch = if ev.position == 0 { 0 } else { ev.epoch.max(1) };
                     latest_cursors.insert(ev.partition_id.clone(), (epoch, ev.position));
+                    record_epochs.push(epoch);
                     records.push(change_to_batch_record(ev));
                 }
                 Ok(Some(FeedItemEvent::Lineage {
@@ -204,7 +260,7 @@ impl LiveFeedProcessor {
                 }
             }
         }
-        Ok((records, latest_cursors))
+        Ok((records, record_epochs, latest_cursors))
     }
 
     /// Persists a [`PoisonChange`] document into `{ks}.deadletter.{consumer}` using the
@@ -233,8 +289,9 @@ impl LiveFeedProcessor {
         Ok(())
     }
 
-    /// Scans `{ks}.deadletter.{consumer}` in key order, invokes `handler` per record, deletes
-    /// succeeded records with `if_version`, or increments `attempts` on failed records.
+    /// Scans all pages of `{ks}.deadletter.{consumer}` in key order, invokes `handler` per
+    /// record, deletes succeeded records with `if_version`, or increments `attempts` on failed
+    /// records.
     pub async fn replay_dead_letters_live<F>(
         &self,
         mut handler: F,
@@ -243,53 +300,80 @@ impl LiveFeedProcessor {
         F: FnMut(&PoisonChange) -> Result<(), String>,
     {
         let dl_ks = self.deadletter_keyspace();
-        let page = self
-            .client
-            .scan(
-                &dl_ks,
-                &strata_keys::KeyPattern::default(),
-                ScanOptions::default(),
-            )
-            .await?;
         let mut succeeded = 0usize;
         let mut failed = 0usize;
-        for doc in page.documents {
-            let mut poison: PoisonChange = doc.deserialize()?;
-            match handler(&poison) {
-                Ok(()) => {
-                    self.client
-                        .delete(
-                            &dl_ks,
-                            &doc.key,
-                            DeleteOptions {
-                                if_version: Some(doc.version),
-                                ..DeleteOptions::default()
-                            },
-                        )
-                        .await?;
-                    succeeded += 1;
-                }
-                Err(msg) => {
-                    poison.attempts = poison.attempts.saturating_add(1);
-                    poison.error_message = msg;
-                    let body =
-                        serde_json::to_vec(&poison).map_err(|e| ClientError::InvalidRequest {
-                            message: format!("serialize PoisonChange: {e}"),
+        let mut page_token = Bytes::new();
+        loop {
+            let page = self
+                .client
+                .scan(
+                    &dl_ks,
+                    &strata_keys::KeyPattern::default(),
+                    ScanOptions {
+                        page_token: page_token.clone(),
+                        ..ScanOptions::default()
+                    },
+                )
+                .await?;
+            for doc in page.documents {
+                let mut poison: PoisonChange = doc.deserialize()?;
+                match handler(&poison) {
+                    Ok(()) => {
+                        match self
+                            .client
+                            .delete(
+                                &dl_ks,
+                                &doc.key,
+                                DeleteOptions {
+                                    if_version: Some(doc.version),
+                                    ..DeleteOptions::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(_) => succeeded += 1,
+                            Err(
+                                ClientError::VersionConflict { .. }
+                                | ClientError::DocumentNotFound { .. },
+                            ) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(msg) => {
+                        poison.attempts = poison.attempts.saturating_add(1);
+                        poison.error_message = msg;
+                        let body = serde_json::to_vec(&poison).map_err(|e| {
+                            ClientError::InvalidRequest {
+                                message: format!("serialize PoisonChange: {e}"),
+                            }
                         })?;
-                    self.client
-                        .put(
-                            &dl_ks,
-                            &doc.key,
-                            Bytes::from(body),
-                            PutOptions {
-                                if_version: Some(doc.version),
-                                ..PutOptions::default()
-                            },
-                        )
-                        .await?;
-                    failed += 1;
+                        match self
+                            .client
+                            .put(
+                                &dl_ks,
+                                &doc.key,
+                                Bytes::from(body),
+                                PutOptions {
+                                    if_version: Some(doc.version),
+                                    ..PutOptions::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(_) => failed += 1,
+                            Err(
+                                ClientError::VersionConflict { .. }
+                                | ClientError::DocumentNotFound { .. },
+                            ) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
                 }
             }
+            if page.next_page_token.is_empty() || page.next_page_token == page_token {
+                break;
+            }
+            page_token = page.next_page_token;
         }
         Ok((succeeded, failed))
     }

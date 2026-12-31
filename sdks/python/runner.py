@@ -9,6 +9,7 @@ from typing import Any
 
 from stratadb import (
     AccessToken,
+    FieldEncryptor,
     StrataClient,
     StrataError,
     encode_key_tuple,
@@ -112,6 +113,24 @@ def main() -> None:
                 )
             elif op == "parse_pattern":
                 out = ok_resp({"elements": parse_key_pattern(str(args.get("pattern", "")))})
+            elif op == "encrypt_field":
+                try:
+                    raw_key = bytes.fromhex(str(args.get("key_hex", "")))
+                except ValueError as exc:
+                    raise StrataError("InvalidArgument", f"invalid key_hex: {exc}") from exc
+                enc = FieldEncryptor(str(args.get("key_id", "")), raw_key)
+                out = ok_resp(
+                    {"envelope": enc.encrypt_value(args.get("value"), str(args.get("aad", "")))}
+                )
+            elif op == "decrypt_field":
+                try:
+                    raw_key = bytes.fromhex(str(args.get("key_hex", "")))
+                except ValueError as exc:
+                    raise StrataError("InvalidArgument", f"invalid key_hex: {exc}") from exc
+                enc = FieldEncryptor(str(args.get("key_id", "")), raw_key)
+                out = ok_resp(
+                    {"value": enc.decrypt_value(args.get("envelope") or {}, str(args.get("aad", "")))}
+                )
             elif op == "health":
                 res = require_client().health()
                 out = ok_resp(res.value, res.attempts)

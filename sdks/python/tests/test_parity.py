@@ -104,7 +104,12 @@ class StrataPythonParityTest(unittest.TestCase):
                                         "key": ["cat", "a"],
                                         "json": {"sourceKey": ["a"], "sourceVersion": 10},
                                         "version": {"epoch": 1, "position": 1},
-                                    }
+                                    },
+                                    {
+                                        "key": ["cat", "stale"],
+                                        "json": {"sourceKey": ["stale"], "sourceVersion": 9},
+                                        "version": {"epoch": 1, "position": 2},
+                                    },
                                 ]
                             },
                         )
@@ -140,7 +145,15 @@ class StrataPythonParityTest(unittest.TestCase):
                                         "json": {"name": "A"},
                                         "version": {"epoch": 1, "position": 10},
                                     },
-                                }
+                                },
+                                {
+                                    "request_index": 1,
+                                    "document": {
+                                        "key": ["stale"],
+                                        "json": {"name": "Stale"},
+                                        "version": {"epoch": 1, "position": 12},
+                                    },
+                                },
                             ]
                         },
                     )

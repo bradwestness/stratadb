@@ -85,6 +85,11 @@ func TestCoalesced401ShortTTLBatchScanIndexAndLiveFeed(t *testing.T) {
 							"json":    map[string]any{"sourceKey": []any{"a"}, "sourceVersion": 10},
 							"version": map[string]any{"epoch": 1, "position": 1},
 						},
+						map[string]any{
+							"key":     []any{"cat", "stale"},
+							"json":    map[string]any{"sourceKey": []any{"stale"}, "sourceVersion": 9},
+							"version": map[string]any{"epoch": 1, "position": 2},
+						},
 					},
 				})
 				return
@@ -106,6 +111,10 @@ func TestCoalesced401ShortTTLBatchScanIndexAndLiveFeed(t *testing.T) {
 					map[string]any{
 						"request_index": 0,
 						"document":      map[string]any{"key": []any{"a"}, "json": map[string]any{"name": "A"}, "version": map[string]any{"epoch": 1, "position": 10}},
+					},
+					map[string]any{
+						"request_index": 1,
+						"document":      map[string]any{"key": []any{"stale"}, "json": map[string]any{"name": "Stale"}, "version": map[string]any{"epoch": 1, "position": 12}},
 					},
 				},
 			})

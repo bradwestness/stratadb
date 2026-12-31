@@ -146,12 +146,21 @@ public final class StrataKeyspace<T> {
     }
 
     public List<Optional<StrataDocument<T>>> getMany(List<StrataKey> keys) {
+        return getMany(keys, null);
+    }
+
+    public List<Optional<StrataDocument<T>>> getMany(List<StrataKey> keys, String filterCel) {
         List<Object> wireKeys = new ArrayList<>(keys.size());
         for (StrataKey k : keys) {
             wireKeys.add(k.components());
         }
-        StrataClient.CallResult res =
-                client.getMany(Map.of("keyspace", keyspaceRef, "keys", wireKeys));
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("keyspace", keyspaceRef);
+        req.put("keys", wireKeys);
+        if (filterCel != null && !filterCel.isEmpty()) {
+            req.put("filter_cel", filterCel);
+        }
+        StrataClient.CallResult res = client.getMany(req);
         List<Optional<StrataDocument<T>>> out = new ArrayList<>(keys.size());
         for (int i = 0; i < keys.size(); i++) {
             out.add(Optional.empty());
@@ -284,9 +293,20 @@ public final class StrataKeyspace<T> {
     }
 
     /** Executes an indexed scan with 10 s cached schema check and {@code sourceVersion} verify. */
-    @SuppressWarnings("unchecked")
     public List<StrataDocument<T>> indexScan(
             String indexName, String pattern, int limit, boolean allowPartial, boolean verifySourceVersion) {
+        return indexScan(indexName, pattern, limit, allowPartial, verifySourceVersion, null);
+    }
+
+    /** Executes an indexed scan with optional {@code filterCel} pushdown and {@code sourceVersion} verify. */
+    @SuppressWarnings("unchecked")
+    public List<StrataDocument<T>> indexScan(
+            String indexName,
+            String pattern,
+            int limit,
+            boolean allowPartial,
+            boolean verifySourceVersion,
+            String filterCel) {
         client.checkIndexQueryable(namespace, keyspace, indexName, allowPartial);
         DocumentCodec<Map<String, Object>> mapCodec =
                 new DocumentCodec<>() {
@@ -312,14 +332,14 @@ public final class StrataKeyspace<T> {
             expVersions.add(
                     idxDoc.value().get("sourceVersion") instanceof Number n ? n.longValue() : null);
         }
-        List<Optional<StrataDocument<T>>> fetched = getMany(keys);
+        List<Optional<StrataDocument<T>>> fetched = getMany(keys, filterCel);
         List<StrataDocument<T>> out = new ArrayList<>();
         for (int i = 0; i < fetched.size(); i++) {
             Optional<StrataDocument<T>> opt = fetched.get(i);
             if (opt.isEmpty()) continue;
             StrataDocument<T> doc = opt.get();
             Long exp = expVersions.get(i);
-            if (verifySourceVersion && exp != null && doc.version().position() < exp) continue;
+            if (verifySourceVersion && exp != null && doc.version().position() != exp) continue;
             out.add(doc);
         }
         return out;

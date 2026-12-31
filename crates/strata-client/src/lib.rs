@@ -24,7 +24,9 @@ pub use client::query_ext::{
     WatchOptions, WatchStream, WatchTransitionKind,
 };
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
-pub use crypto::FieldEncryptor;
+pub use crypto::{
+    AesGcmFieldEncryptor, EncryptedFieldEnvelope, EncryptedFieldPayload, FieldEncryptor,
+};
 pub use embedded::EmbeddedClient;
 pub use error::{ClientError, IndexQueryState};
 pub use feed::{

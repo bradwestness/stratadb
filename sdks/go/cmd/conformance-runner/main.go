@@ -175,6 +175,48 @@ func handle(req runnerReq, clientPtr **stratadb.Client) (runnerResp, bool) {
 			return errJSON(err), false
 		}
 		return okJSON(map[string]any{"count": len(parsed)}, 1), false
+	case "encrypt_field":
+		keyID, _ := args["key_id"].(string)
+		keyHex, _ := args["key_hex"].(string)
+		aad, _ := args["aad"].(string)
+		rawKey, err := hex.DecodeString(keyHex)
+		if err != nil {
+			return errJSON(&stratadb.StrataError{Kind: "InvalidArgument", Reason: "BAD_HEX", Message: err.Error(), Attempts: 1}), false
+		}
+		enc, err := stratadb.NewFieldEncryptor(keyID, rawKey)
+		if err != nil {
+			return errJSON(err), false
+		}
+		env, err := enc.EncryptValue(args["value"], aad)
+		if err != nil {
+			return errJSON(err), false
+		}
+		return okJSON(map[string]any{"envelope": env}, 1), false
+	case "decrypt_field":
+		keyID, _ := args["key_id"].(string)
+		keyHex, _ := args["key_hex"].(string)
+		aad, _ := args["aad"].(string)
+		rawKey, err := hex.DecodeString(keyHex)
+		if err != nil {
+			return errJSON(&stratadb.StrataError{Kind: "InvalidArgument", Reason: "BAD_HEX", Message: err.Error(), Attempts: 1}), false
+		}
+		enc, err := stratadb.NewFieldEncryptor(keyID, rawKey)
+		if err != nil {
+			return errJSON(err), false
+		}
+		envBytes, err := json.Marshal(args["envelope"])
+		if err != nil {
+			return errJSON(err), false
+		}
+		var env stratadb.EncryptedFieldEnvelope
+		if err := json.Unmarshal(envBytes, &env); err != nil {
+			return errJSON(err), false
+		}
+		var plain any
+		if err := enc.DecryptValue(env, aad, &plain); err != nil {
+			return errJSON(err), false
+		}
+		return okJSON(map[string]any{"value": plain}, 1), false
 	case "close":
 		if *clientPtr != nil {
 			_ = (*clientPtr).Close()

@@ -127,6 +127,7 @@ export interface IndexScanOptions {
   readonly limit?: number;
   readonly allowPartial?: boolean;
   readonly verifySourceVersion?: boolean;
+  readonly filterCel?: string;
   readonly consistency?: "owner" | "linearizable" | "eventual";
   readonly signal?: AbortSignal;
 }

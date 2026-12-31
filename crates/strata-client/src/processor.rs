@@ -53,17 +53,32 @@ pub struct FeedBatchRecord {
 pub struct ProcessorBatchOutcome {
     pub processed: usize,
     pub dead_lettered: Vec<PoisonChange>,
+    pub handled_poison: usize,
     pub last_checkpoint_position: Option<u64>,
 }
 
+type PoisonCallback = Box<dyn FnMut(&PoisonChange) -> Result<(), String> + Send>;
+
 /// Client-side change-feed processor implementing single-record poison isolation and
 /// dead-letter replay (`specs/client-behavior.md` §6.2).
-#[derive(Clone, Debug)]
 pub struct ChangeFeedProcessor {
     pub consumer_group: String,
     pub policy: PoisonPolicy,
     pub max_handler_attempts: u32,
     dead_letters: Vec<PoisonChange>,
+    poison_handler: Option<PoisonCallback>,
+}
+
+impl std::fmt::Debug for ChangeFeedProcessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeFeedProcessor")
+            .field("consumer_group", &self.consumer_group)
+            .field("policy", &self.policy)
+            .field("max_handler_attempts", &self.max_handler_attempts)
+            .field("dead_letters", &self.dead_letters)
+            .field("has_poison_handler", &self.poison_handler.is_some())
+            .finish()
+    }
 }
 
 impl ChangeFeedProcessor {
@@ -75,6 +90,7 @@ impl ChangeFeedProcessor {
             policy: PoisonPolicy::DeadLetter,
             max_handler_attempts: DEFAULT_HANDLER_MAX_ATTEMPTS,
             dead_letters: Vec::new(),
+            poison_handler: None,
         }
     }
 
@@ -82,6 +98,16 @@ impl ChangeFeedProcessor {
     #[must_use]
     pub const fn with_policy(mut self, policy: PoisonPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Registers the user-supplied poison handler invoked when `policy == PoisonPolicy::Handler`.
+    #[must_use]
+    pub fn with_poison_handler<H>(mut self, handler: H) -> Self
+    where
+        H: FnMut(&PoisonChange) -> Result<(), String> + Send + 'static,
+    {
+        self.poison_handler = Some(Box::new(handler));
         self
     }
 
@@ -104,18 +130,32 @@ impl ChangeFeedProcessor {
     pub fn process_batch<F>(
         &mut self,
         batch: &[FeedBatchRecord],
-        mut handler: F,
+        handler: F,
     ) -> Result<ProcessorBatchOutcome, ClientError>
     where
         F: FnMut(&FeedBatchRecord) -> Result<(), String>,
     {
+        self.process_batch_detailed(batch, handler)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn process_batch_detailed<F>(
+        &mut self,
+        batch: &[FeedBatchRecord],
+        mut handler: F,
+    ) -> Result<ProcessorBatchOutcome, (ClientError, usize)>
+    where
+        F: FnMut(&FeedBatchRecord) -> Result<(), String>,
+    {
         let mut outcome = ProcessorBatchOutcome::default();
-        for rec in batch {
+        for (idx, rec) in batch.iter().enumerate() {
             if let Some(err_msg) = &rec.deserialization_error {
                 let attempts =
                     PoisonReason::Deserialization.max_attempts(self.max_handler_attempts);
                 let poison = build_poison(rec, "deserialization", err_msg, attempts);
-                self.handle_poison(poison, &mut outcome)?;
+                if let Err(err) = self.handle_poison(poison, &mut outcome) {
+                    return Err((err, idx));
+                }
                 outcome.last_checkpoint_position = Some(rec.position);
                 continue;
             }
@@ -132,7 +172,9 @@ impl ChangeFeedProcessor {
             }
             if let Some(err_msg) = last_err {
                 let poison = build_poison(rec, "handler", &err_msg, max_tries);
-                self.handle_poison(poison, &mut outcome)?;
+                if let Err(err) = self.handle_poison(poison, &mut outcome) {
+                    return Err((err, idx));
+                }
             } else {
                 outcome.processed += 1;
             }
@@ -177,9 +219,27 @@ impl ChangeFeedProcessor {
                     poison.partition_id, poison.position, poison.reason, poison.error_message
                 ),
             }),
-            PoisonPolicy::DeadLetter | PoisonPolicy::Handler => {
+            PoisonPolicy::DeadLetter => {
                 self.dead_letters.push(poison.clone());
                 outcome.dead_lettered.push(poison);
+                Ok(())
+            }
+            PoisonPolicy::Handler => {
+                let Some(cb) = self.poison_handler.as_mut() else {
+                    return Err(ClientError::PoisonStop {
+                        reason: format!(
+                            "PoisonPolicy::Handler configured without a poison handler at {}:{}",
+                            poison.partition_id, poison.position
+                        ),
+                    });
+                };
+                cb(&poison).map_err(|err_msg| ClientError::PoisonStop {
+                    reason: format!(
+                        "poison handler failed at {}:{}: {err_msg}",
+                        poison.partition_id, poison.position
+                    ),
+                })?;
+                outcome.handled_poison += 1;
                 Ok(())
             }
         }

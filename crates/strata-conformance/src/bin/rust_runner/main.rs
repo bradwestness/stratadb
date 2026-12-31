@@ -21,8 +21,8 @@ use stratadb_client::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use self::codec::{
-    hex_decode, map_client_error, parse_opt_version, parse_patch_ops, parse_simple_key,
-    parse_simple_pattern, parse_typed_element,
+    handle_decrypt_field, handle_encrypt_field, hex_decode, map_client_error, parse_opt_version,
+    parse_patch_ops, parse_simple_key, parse_simple_pattern, parse_typed_element,
 };
 use self::http::{HttpAuthState, handle_http_op};
 
@@ -102,6 +102,8 @@ async fn handle_request(state: &mut RunnerState, req: RunnerRequest) -> RunnerRe
         "decode_key" => handle_decode_key(&req.args),
         "field_name" => handle_field_name(&req.args),
         "parse_pattern" => handle_parse_pattern(&req.args),
+        "encrypt_field" => handle_encrypt_field(&req.args),
+        "decrypt_field" => handle_decrypt_field(&req.args),
         "health" | "get_routing" | "describe_keyspace" | "create_keyspace" | "list_keyspaces"
         | "drop_keyspace" | "undrop_keyspace" | "list_consumers" | "drop_consumer"
         | "get_index_advice" | "put" | "get" | "get_as_of" | "get_many" | "patch" | "delete"

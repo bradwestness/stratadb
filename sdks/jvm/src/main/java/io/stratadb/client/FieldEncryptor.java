@@ -16,6 +16,9 @@ public final class FieldEncryptor {
     private final SecretKeySpec secretKey;
 
     public FieldEncryptor(String keyId, byte[] rawKey32) {
+        if (keyId == null || keyId.isEmpty()) {
+            throw new StrataException("InvalidArgument", "encryption key_id must not be empty");
+        }
         if (rawKey32 == null || rawKey32.length != 32) {
             throw new StrataException("InvalidArgument", "AES-256-GCM key must be 32 bytes");
         }
@@ -50,13 +53,25 @@ public final class FieldEncryptor {
 
     @SuppressWarnings("unchecked")
     public Object decryptValue(Map<String, Object> envelope, String aad) {
+        if (envelope == null) {
+            throw new StrataException("InvalidArgument", "missing $strata_enc envelope");
+        }
         Object rawInner = envelope.get("$strata_enc");
-        if (!(rawInner instanceof Map<?, ?> inner) || !keyId.equals(inner.get("key_id"))) {
+        if (!(rawInner instanceof Map<?, ?> inner)) {
+            throw new StrataException("InvalidArgument", "missing $strata_enc envelope");
+        }
+        if (!"AES-256-GCM".equals(inner.get("alg"))) {
+            throw new StrataException("InvalidArgument", "unsupported encryption algorithm");
+        }
+        if (!keyId.equals(inner.get("key_id"))) {
             throw new StrataException("InvalidArgument", "unexpected encryption key_id");
         }
         try {
             byte[] nonce = StrataKeyCodec.fromHex(String.valueOf(inner.get("nonce_hex")));
             byte[] ciphertext = StrataKeyCodec.fromHex(String.valueOf(inner.get("ciphertext_hex")));
+            if (nonce.length != 12 || ciphertext.length < 16) {
+                throw new StrataException("InvalidArgument", "invalid AES-256-GCM nonce or ciphertext length");
+            }
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(128, nonce));
             if (aad != null && !aad.isEmpty()) {
