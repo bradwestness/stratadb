@@ -16,7 +16,7 @@ use strata_server::config::{
     FilesystemConfig, FilesystemTag, LogAdapterKind, LogDeviceConfig, NetworkConfig,
     PrimaryStoreConfig, ServerConfig, SubstrateSection, dev_config,
 };
-use strata_substrate::Env;
+use strata_substrate::{Env, ObjectStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -358,7 +358,21 @@ async fn verify_profile_switch_mirror_and_recover(
         .await
         .expect("dr mirror")
         .expect("secondary configured");
-    assert!(mirror.uploaded >= 2);
+    assert_eq!(mirror.failed, 0);
+    let mirrored_objects = node
+        .env()
+        .secondary_store()
+        .expect("secondary store")
+        .list(None, None)
+        .await
+        .expect("list secondary store");
+    assert!(
+        mirrored_objects.len() >= 2,
+        "expected >= 2 mirrored objects in secondary store, got {} (uploaded={}, skipped_existing={})",
+        mirrored_objects.len(),
+        mirror.uploaded,
+        mirror.skipped_existing,
+    );
 
     let rec = admin
         .unsafe_recover(v1::UnsafeRecoverRequest {
