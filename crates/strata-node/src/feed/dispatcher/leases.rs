@@ -295,26 +295,28 @@ impl LeaseTable {
         extended
     }
 
-    pub(super) fn release_worker(
+    pub(super) fn release_deliveries(
         &mut self,
         worker_id: &str,
+        delivery_ids: &[u64],
         count_as_failure: bool,
         delivery_counts: &mut BTreeMap<RecordId, u32>,
     ) -> usize {
-        let owned: Vec<(RecordId, u64)> = self
-            .window
-            .iter()
-            .filter_map(|(&id, entry)| match &entry.state {
-                EntryState::InFlight(lease) if lease.worker_id == worker_id => {
-                    Some((id, lease.delivery_id))
-                }
-                _ => None,
-            })
-            .collect();
-        for (id, delivery_id) in &owned {
-            self.by_delivery.remove(delivery_id);
-            let attempts = adjust_attempts_on_release(delivery_counts, *id, count_as_failure);
-            if let Some(entry) = self.window.get_mut(id) {
+        let mut released = 0usize;
+        for &delivery_id in delivery_ids {
+            let Some(&id) = self.by_delivery.get(&delivery_id) else {
+                continue;
+            };
+            let owned = matches!(
+                self.window.get(&id).map(|e| &e.state),
+                Some(EntryState::InFlight(lease)) if lease.worker_id == worker_id
+            );
+            if !owned {
+                continue;
+            }
+            self.by_delivery.remove(&delivery_id);
+            let attempts = adjust_attempts_on_release(delivery_counts, id, count_as_failure);
+            if let Some(entry) = self.window.get_mut(&id) {
                 entry.state = if count_as_failure && attempts >= self.max_delivery_attempts {
                     EntryState::PendingDlq {
                         reason: PoisonReason::Handler,
@@ -325,8 +327,28 @@ impl LeaseTable {
                     EntryState::Ready
                 };
             }
+            released += 1;
         }
-        owned.len()
+        released
+    }
+
+    pub(super) fn release_worker(
+        &mut self,
+        worker_id: &str,
+        count_as_failure: bool,
+        delivery_counts: &mut BTreeMap<RecordId, u32>,
+    ) -> usize {
+        let owned: Vec<u64> = self
+            .window
+            .values()
+            .filter_map(|entry| match &entry.state {
+                EntryState::InFlight(lease) if lease.worker_id == worker_id => {
+                    Some(lease.delivery_id)
+                }
+                _ => None,
+            })
+            .collect();
+        self.release_deliveries(worker_id, &owned, count_as_failure, delivery_counts)
     }
 
     pub(super) fn pending_dead_letters(&self) -> Vec<PendingDeadLetter> {

@@ -34,7 +34,7 @@ pub(super) fn cursor_to_proto(cur: FeedCursor) -> v1::FeedCursor {
     }
 }
 
-fn change_to_proto(change: FeedChange) -> v1::ChangeEvent {
+pub(super) fn change_to_proto(change: FeedChange) -> v1::ChangeEvent {
     let tuple = encoded_bytes_to_tuple_key(&change.key).ok();
     let kind = match change.kind {
         FeedChangeKind::Upsert {
@@ -75,7 +75,7 @@ pub(super) const fn delete_reason_to_proto(reason: DeleteReason) -> v1::DeleteRe
     }
 }
 
-pub(super) async fn ensure_partition_belongs_to_keyspace(
+pub(crate) async fn ensure_partition_belongs_to_keyspace(
     ctx: &ServerContext,
     namespace: &str,
     keyspace: &str,

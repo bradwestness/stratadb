@@ -123,6 +123,38 @@ impl ConsumerWindowState {
         counts
     }
 
+    /// Builds a serializable snapshot from active dispatcher state parts.
+    #[must_use]
+    pub fn from_parts(
+        partition_id: &str,
+        tracker: &AckTracker,
+        delivery_counts: &BTreeMap<RecordId, u32>,
+        dlq_total: u64,
+        lineage: Option<&LineageEvent>,
+    ) -> Self {
+        let floor = tracker.acked_floor();
+        let entries = delivery_counts
+            .iter()
+            .filter(|(id, _)| id.position > floor && !tracker.is_acked(**id))
+            .map(|(id, &attempts)| DeliveryCountEntry {
+                position: id.position,
+                op_index: id.op_index,
+                attempts,
+            })
+            .collect();
+        Self {
+            partition_id: partition_id.to_owned(),
+            acked_floor: floor,
+            acked_bitmap: tracker.acked_bitmap().to_vec(),
+            partial_acked_ops: tracker.partial_acked_ops().clone(),
+            delivery_counts: entries,
+            dlq_total,
+            sealed_at: lineage.map(|l| l.seal_position.0),
+            split_key: lineage.map_or_default(|l| l.split_key.to_vec()),
+            child_partition_ids: lineage.map_or_default(|l| l.child_partition_ids.clone()),
+        }
+    }
+
     /// Validates bounded cardinality of persisted fields before use.
     pub fn validate(&self) -> Result<(), FeedError> {
         if self.delivery_counts.len() > MAX_DELIVERY_COUNT_ENTRIES {

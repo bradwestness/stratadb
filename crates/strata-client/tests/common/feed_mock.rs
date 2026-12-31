@@ -265,6 +265,14 @@ impl StrataData for FeedMockNode {
 impl StrataFeed for FeedMockNode {
     type SubscribeStream = BoxStream<v1::SubscribeItem>;
     type WatchStream = BoxStream<v1::WatchItem>;
+    type ConsumeStream = BoxStream<v1::ConsumeServerMsg>;
+
+    async fn consume(
+        &self,
+        _: Request<tonic::Streaming<v1::ConsumeClientMsg>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
 
     async fn watch(
         &self,

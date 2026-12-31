@@ -97,7 +97,7 @@ pub(super) async fn drain_node_op(
     ctx.set_draining(req.drain);
 
     let handed_off = if req.drain {
-        run_or_shutdown(shutdown_rx, handoff_owned_partitions(ctx)).await??
+        drain_dispatchers_and_handoff(ctx, shutdown_rx).await?
     } else {
         Vec::new()
     };
@@ -136,6 +136,17 @@ pub(super) async fn drain_node_op(
     })
 }
 
+async fn drain_dispatchers_and_handoff(
+    ctx: &ServerContext,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<String>, Status> {
+    ctx.dispatchers.notify_all().await;
+    run_or_shutdown(shutdown_rx, ctx.dispatchers.flush_all(ctx)).await??;
+    let handed = run_or_shutdown(shutdown_rx, handoff_owned_partitions(ctx)).await??;
+    run_or_shutdown(shutdown_rx, ctx.dispatchers.flush_all(ctx)).await??;
+    Ok(handed)
+}
+
 async fn handoff_owned_partitions(ctx: &ServerContext) -> Result<Vec<String>, Status> {
     let live_peers = discovery_runtime::discover_live_peers(ctx)
         .await
@@ -161,6 +172,7 @@ async fn handoff_primary_partition(
     let _lifecycle = ctx.owner_lifecycle.lock().await;
     if let Some(stateless) = ctx.stateless.write().await.take() {
         stateless.owner.lock().await.mark_fenced();
+        ctx.dispatchers.evict_partition(&ctx.partition_id).await;
         return Ok(Some(format!("{}=>stepped_down", ctx.partition_id)));
     }
     let Some(store_arc) = ctx.owner_store().await else {
@@ -187,6 +199,7 @@ async fn handoff_primary_partition(
     };
     if stepped_down {
         ctx.clear_owner_store().await;
+        ctx.dispatchers.evict_partition(&ctx.partition_id).await;
     }
     let done = outcome.map_err(|e| Status::unavailable(format!("graceful handoff failed: {e}")))?;
     Ok(Some(format!(
@@ -221,6 +234,7 @@ async fn handoff_dynamic_partition(
     };
     if stepped_down {
         let _ = ctx.partitions.remove_partition(&part.partition_id).await;
+        ctx.dispatchers.evict_partition(&part.partition_id).await;
     }
     let done = outcome.map_err(|e| {
         Status::unavailable(format!(

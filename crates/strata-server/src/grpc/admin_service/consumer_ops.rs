@@ -136,6 +136,9 @@ pub(super) async fn drop_consumer_op(
             res.map_err(|e| map_catalog_error(&e))?
         }
     };
+    ctx.dispatchers
+        .evict_consumer(namespace, keyspace, &req.consumer_group)
+        .await;
     ctx.unmount_internal_keyspace(namespace, &report.lease_keyspace)
         .await;
     ctx.unmount_internal_keyspace(namespace, &report.deadletter_keyspace)

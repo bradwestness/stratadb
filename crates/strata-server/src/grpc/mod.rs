@@ -5,10 +5,11 @@ pub mod admin_service;
 mod advice_collector;
 pub mod auth;
 mod backpressure;
+pub(crate) mod consume_service;
 mod context_ops;
 pub mod convert;
 pub mod data_service;
-mod feed_proto;
+pub(crate) mod feed_proto;
 pub mod feed_service;
 mod feed_stream;
 mod index_cache;
@@ -85,6 +86,7 @@ pub struct ServerContext {
     pub store: Arc<RwLock<Option<Arc<Mutex<PartitionDocumentStore>>>>>,
     pub stateless: Arc<RwLock<Option<StatelessRuntime>>>,
     pub(crate) partitions: partitions::PartitionRegistry,
+    pub(crate) dispatchers: consume_service::DispatcherRegistry,
     pub(crate) snapshot_pins: snapshot_pins::SnapshotPinRegistry,
     pub(crate) advice_collector: advice_collector::AdviceCollector,
     pub(crate) index_schemas: index_cache::KeyspaceSchemaCache,
@@ -155,6 +157,7 @@ impl ServerContext {
             store: Arc::new(RwLock::new(None)),
             stateless: Arc::new(RwLock::new(None)),
             partitions: partitions::PartitionRegistry::default(),
+            dispatchers: consume_service::DispatcherRegistry::default(),
             snapshot_pins: snapshot_pins::SnapshotPinRegistry::default(),
             advice_collector: advice_collector::AdviceCollector::default(),
             index_schemas: index_cache::KeyspaceSchemaCache::default(),
@@ -220,7 +223,6 @@ impl ServerContext {
     pub fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::Release);
     }
-
     /// Updates this node's graduated backpressure thresholds (`I12`).
     pub fn set_backpressure_config(
         &self,
@@ -228,17 +230,14 @@ impl ServerContext {
     ) -> Result<(), BackpressureConfigError> {
         self.backpressure.set_config(config)
     }
-
     /// Records the latest observed archive upload lag for write backpressure evaluation.
     pub fn record_upload_lag(&self, lag: Duration) {
         self.backpressure.record_upload_lag(lag);
     }
-
     /// Records the latest observed retained local journal disk usage for write backpressure.
     pub fn record_retained_journal_bytes(&self, bytes: u64) {
         self.backpressure.record_retained_journal_bytes(bytes);
     }
-
     /// Updates the cached lock-free owner memtable byte gauge for `/metrics`.
     pub(crate) fn record_memtable_bytes(&self, bytes: u64) {
         self.backpressure.record_memtable_bytes(bytes);

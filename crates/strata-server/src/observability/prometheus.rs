@@ -40,6 +40,7 @@ pub fn render_prometheus(ctx: &ServerContext) -> String {
     let host_snap = ctx.metrics.host_stats.snapshot();
     super::host_stats::render_host_metrics(&mut out, &node_id, &host_snap);
     super::dr_metrics::render_dr_metrics(&mut out, &node_id, &ctx.metrics.dr.snapshot());
+    super::consumer_metrics::render_consumer_prometheus(&mut out, ctx);
     out
 }
 

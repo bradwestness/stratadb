@@ -1,6 +1,7 @@
 //! Server observability: lock-free Prometheus metrics, structured text/JSON logging,
 //! and optional OpenTelemetry OTLP/HTTP trace & metrics export.
 
+pub(crate) mod consumer_metrics;
 pub mod dr_metrics;
 pub mod host_stats;
 pub mod metrics;

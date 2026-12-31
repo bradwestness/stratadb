@@ -13,6 +13,10 @@ use crate::grpc::admin_service::StrataAdminService;
 
 use super::HttpAuth;
 use super::codec::{parse_ks_ref, request_with_auth, route_to_json};
+use super::rpc_consume::{
+    handle_consume_ack, handle_consume_extend_lease, handle_consume_nack, handle_consume_pull,
+    handle_consume_release,
+};
 use super::rpc_feed::{handle_checkpoint, handle_get_checkpoints, handle_subscribe};
 use super::rpc_ops::dispatch_admin_ops;
 use super::rpc_query_ext::handle_watch_batch;
@@ -63,6 +67,13 @@ async fn dispatch_feed(
         "/strata.v1.StrataFeed/Checkpoint" => handle_checkpoint(ctx, auth, body).await,
         "/strata.v1.StrataFeed/GetCheckpoints" => handle_get_checkpoints(ctx, auth, body).await,
         "/strata.v1.StrataFeed/Watch" => handle_watch_batch(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/ConsumePull" => handle_consume_pull(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/ConsumeAck" => handle_consume_ack(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/ConsumeNack" => handle_consume_nack(ctx, auth, body).await,
+        "/strata.v1.StrataFeed/ConsumeExtendLease" => {
+            handle_consume_extend_lease(ctx, auth, body).await
+        }
+        "/strata.v1.StrataFeed/ConsumeRelease" => handle_consume_release(ctx, auth, body).await,
         _ => Err(Status::unimplemented(format!("unknown RPC path {path}"))),
     }
 }

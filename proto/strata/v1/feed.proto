@@ -142,6 +142,91 @@ message WatchItem {
   }
 }
 
+// Competing-consumer ordering mode for StrataFeed.Consume.
+enum ConsumeMode {
+  // Defaults to CONSUME_MODE_KEY_STICKY.
+  CONSUME_MODE_UNSPECIFIED = 0;
+  // Strict FIFO order per group_depth prefix (or per key), parallel across distinct keys.
+  CONSUME_MODE_KEY_STICKY = 1;
+  // Maximum parallelism across every record with at-least-once delivery and no key ordering.
+  CONSUME_MODE_UNORDERED = 2;
+}
+
+// Initial handshake sent as the first message on StrataFeed.Consume.
+message ConsumeInit {
+  KeyspaceRef keyspace = 1;
+  string consumer_group = 2;
+  string partition_id = 3;
+  string worker_id = 4;
+  ConsumeMode mode = 5;
+  // Visibility timeout in milliseconds (0 uses server default: 30000 ms).
+  uint32 visibility_timeout_ms = 6;
+  // Maximum delivery attempts before DLQ isolation (0 uses server default: 5).
+  uint32 max_delivery_attempts = 7;
+  // Initial flow-control credits granted upon handshake.
+  uint32 initial_credits = 8;
+}
+
+// Grants additional flow-control credits for delivering records on StrataFeed.Consume.
+message ConsumePullCredits {
+  uint32 max_records = 1;
+}
+
+// Acknowledges completed deliveries by delivery_id.
+message ConsumeAck {
+  repeated uint64 delivery_ids = 1;
+}
+
+// Negatively acknowledges a delivery; terminal=true isolates immediately to DLQ.
+message ConsumeNack {
+  uint64 delivery_id = 1;
+  string reason = 2;
+  bool terminal = 3;
+}
+
+// Extends the visibility timeout for in-flight deliveries.
+message ConsumeExtendLease {
+  repeated uint64 delivery_ids = 1;
+}
+
+// Signals graceful scale-in: releases in-flight leases and refunds delivery attempt counts.
+message ConsumeDrain {}
+
+// Client-to-server message on the StrataFeed.Consume bidirectional stream.
+message ConsumeClientMsg {
+  oneof msg {
+    ConsumeInit init = 1;
+    ConsumePullCredits pull_credits = 2;
+    ConsumeAck ack = 3;
+    ConsumeNack nack = 4;
+    ConsumeExtendLease extend_lease = 5;
+    ConsumeDrain drain = 6;
+  }
+}
+
+// One leased change-feed record delivered to a competing-consumer worker.
+message LeasedChangeEvent {
+  uint64 delivery_id = 1;
+  uint32 op_index = 2;
+  uint32 attempt = 3;
+  uint64 lease_expires_at_ms = 4;
+  ChangeEvent change = 5;
+}
+
+// Batch of leased change-feed records delivered on StrataFeed.Consume.
+message ConsumeBatch {
+  repeated LeasedChangeEvent records = 1;
+}
+
+// Server-to-client message on the StrataFeed.Consume bidirectional stream.
+message ConsumeServerMsg {
+  oneof msg {
+    ConsumeBatch batch = 1;
+    PartitionSealed sealed = 2;
+    FeedCursor heartbeat = 3;
+  }
+}
+
 // Pull-model change-feed service backed directly by partition commit logs and archives (I8).
 service StrataFeed {
   // Streams committed mutations, heartbeats, and split-lineage Seal markers for a partition.
@@ -155,4 +240,7 @@ service StrataFeed {
 
   // Live query stream emitting ENTERED / UPDATED / LEFT transitions for a pattern + CEL filter.
   rpc Watch(WatchRequest) returns (stream WatchItem);
+
+  // Brokerless competing-consumer bidirectional stream (KEY_STICKY / UNORDERED) for KEDA scaling.
+  rpc Consume(stream ConsumeClientMsg) returns (stream ConsumeServerMsg);
 }
