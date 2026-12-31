@@ -93,12 +93,12 @@ async fn strata_bench_oltp_query_and_stream_smoke_on_full_profile() {
             subscribers: 3,
             writers: 1,
             duration_secs: 10,
-            partition_id: String::new(),
+            partition_id: "   ".to_owned(),
             include_initial: true,
         },
     )
     .await;
-    let err = bad_stream.expect_err("empty partition_id must fail initial sync");
+    let err = bad_stream.expect_err("blank partition_id must fail initial sync");
     let msg = err.to_string();
     assert!(msg.contains("zero watch subscribers"), "unexpected: {msg}");
     assert!(msg.contains("watch open failed"), "unexpected: {msg}");
