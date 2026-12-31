@@ -25,6 +25,9 @@ pub(super) async fn handle_scan(
     ctx: &ServerContext,
     req: v1::ScanRequest,
 ) -> Result<Response<v1::ScanResponse>, Status> {
+    if ctx.is_read_replica() {
+        return super::replica_ops::handle_replica_scan(ctx, req).await;
+    }
     super::index_scan::validate_index_hint(&req)?;
     validate_scan_request(&req).map_err(|e| map_proto_error(&e))?;
     let (ns, ks) = {
@@ -47,9 +50,17 @@ pub(super) async fn handle_scan(
     }
     ensure_hosted_keyspace(req.keyspace.as_ref(), &ctx.namespace, &ctx.keyspace)?;
     ensure_active_keyspace(ctx).await?;
+    execute_hosted_scan(ctx, &ns, &ks, req).await
+}
 
+async fn execute_hosted_scan(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+    req: v1::ScanRequest,
+) -> Result<Response<v1::ScanResponse>, Status> {
     let pattern = proto_pattern_to_domain(req.pattern.as_ref())?;
-    let total_levels = lookup_key_level_count(ctx, &ns, &ks).await;
+    let total_levels = lookup_key_level_count(ctx, ns, ks).await;
     let domain_req = ScanRequest {
         pattern,
         total_levels,
@@ -77,8 +88,8 @@ pub(super) async fn handle_scan(
         .await?
     };
     ctx.advice_collector.record_scan(
-        &ns,
-        &ks,
+        ns,
+        ks,
         domain_req.filter_cel.as_deref(),
         &domain_req.pattern.components,
         page.metrics.keys_examined,

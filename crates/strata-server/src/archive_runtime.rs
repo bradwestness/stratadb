@@ -42,12 +42,9 @@ const MAX_PENDING_RECEIPTS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 pub(crate) fn advisory_filesystem_store(
     store: &ConfiguredObjectStore,
 ) -> Option<ConfiguredObjectStore> {
-    match store {
-        ConfiguredObjectStore::Filesystem(store) => Some(ConfiguredObjectStore::Filesystem(
-            store.with_advisory_reads(),
-        )),
-        _ => None,
-    }
+    store
+        .as_filesystem()
+        .map(|fs| ConfiguredObjectStore::Filesystem(fs.with_advisory_reads()))
 }
 
 #[derive(Clone)]

@@ -16,9 +16,9 @@ mod runtime_tests;
 pub mod security;
 
 pub use config::{
-    CliLogAdapter, CliTierProfile, HistoricalArchiveConfig, LogAdapterKind, LogDeviceConfig,
-    NetworkConfig, PrimaryStoreConfig, ProtectedArchiveConfig, ServerConfig, SubstrateSection,
-    WebUiMode, dev_config, parse_peer_arg, parse_store_url,
+    CliLogAdapter, CliTierProfile, DrConfig, DrRole, HistoricalArchiveConfig, LogAdapterKind,
+    LogDeviceConfig, NetworkConfig, PrimaryStoreConfig, ProtectedArchiveConfig, ServerConfig,
+    SubstrateSection, WebUiMode, dev_config, parse_peer_arg, parse_store_url,
 };
 pub use env::{ConfiguredLogDevice, ConfiguredObjectStore, ServerEnv, boot_node};
 pub use observability::{LogFormat, OtlpConfig, OtlpHandle, ServerMetrics};

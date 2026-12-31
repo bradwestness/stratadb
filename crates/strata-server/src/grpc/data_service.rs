@@ -32,6 +32,7 @@ mod index_write;
 mod mutation;
 pub(super) mod oblog;
 mod reads;
+pub(crate) mod replica_ops;
 pub(crate) mod routing_guard;
 pub(super) mod scan;
 pub(super) mod snapshot;
@@ -103,6 +104,16 @@ impl StrataData for StrataDataService {
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Read)
                     .await?;
                 let encoded_key = tuple_key_to_encoded_bytes(req.key.as_ref())?;
+                if tracked.ctx.is_read_replica() {
+                    return replica_ops::handle_replica_get(
+                        &tracked.ctx,
+                        req.keyspace.as_ref(),
+                        encoded_key,
+                        req.as_of_micros,
+                        req.consistency,
+                    )
+                    .await;
+                }
                 if let Some(as_of_micros) = req.as_of_micros {
                     return history::handle_get_as_of(
                         &tracked.ctx,
@@ -163,6 +174,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
                     let (domain_req, return_previous) = put_request_from_proto(req, true)?;
@@ -214,6 +226,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
                     let domain_req = patch_request_from_proto(req, true)?;
@@ -253,6 +266,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
                     let domain_req = delete_request_from_proto(req, true)?;
@@ -292,6 +306,7 @@ impl StrataData for StrataDataService {
                     .ctx
                     .authorize_grpc(&meta, &peer, ns, Some(ks), AccessLevel::Write)
                     .await?;
+                replica_ops::ensure_not_read_replica(&tracked.ctx)?;
                 if tracked.ctx.partitions.has_keyspace(ns, ks).await {
                     let (ns_owned, ks_owned) = (ns.to_owned(), ks.to_owned());
                     let (domain_req, return_previous_flags) = batch_request_from_proto(req)?;

@@ -76,6 +76,7 @@ fn two_node_zero_seed_cfg(
             initial_owner: Some(initial_owner.to_owned()),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     }
 }
 

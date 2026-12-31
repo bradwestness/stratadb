@@ -187,6 +187,7 @@ mod tests {
                 partition_id: "0000000000000001".to_owned(),
                 ..NetworkConfig::default()
             },
+            dr: crate::config::DrConfig::default(),
         }
     }
 

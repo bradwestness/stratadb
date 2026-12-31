@@ -28,6 +28,9 @@ pub(super) async fn handle_get_many(
     ctx: &ServerContext,
     req: v1::GetManyRequest,
 ) -> Result<Response<GetManyStream>, Status> {
+    if ctx.is_read_replica() {
+        return super::replica_ops::handle_replica_get_many(ctx, req).await;
+    }
     validate_get_many_request(&req).map_err(|e| map_proto_error(&e))?;
     let (ns, ks) = {
         let (ns, ks) = strata_proto::validate::validate_keyspace_ref(req.keyspace.as_ref())
@@ -118,7 +121,7 @@ async fn execute_get_many_locked(
     Ok((result, epoch))
 }
 
-fn build_get_many_response(
+pub(super) fn build_get_many_response(
     result: GetManyResult,
     epoch: Epoch,
 ) -> Result<Response<GetManyStream>, Status> {

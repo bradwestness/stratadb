@@ -12,7 +12,6 @@ use strata_node::TierProfile;
 use strata_node::coord::LivenessRenewer;
 use strata_node::coord::{PartitionHead, reserve_boot_incarnation};
 use strata_node::oblog::OblogConfig;
-use strata_proto::peer_codec::validate_identifier;
 use strata_substrate::{Clock, Env, VersionToken};
 use tokio::net::TcpListener;
 #[cfg(test)]
@@ -20,7 +19,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::archive_runtime;
-use crate::config::{NetworkConfig, ServerConfig};
+use crate::config::ServerConfig;
 use crate::env::{ServerEnv, boot_node};
 use crate::grpc::ServerContext;
 #[cfg(test)]
@@ -45,19 +44,19 @@ pub(crate) mod owner_startup;
 mod partition_startup;
 pub(crate) mod repl_runtime;
 mod replica_reads;
-use catalog_runtime::spawn_keyspace_purger_task;
-use discovery_runtime::spawn_discovery_task;
-use dr_runtime::spawn_dr_mirror_task;
-use index_runtime::spawn_index_and_advice_task;
+pub(crate) mod replica_runtime;
+mod startup_helpers;
+use liveness_runtime::build_liveness_renewer;
+#[cfg(test)]
+use liveness_runtime::spawn_liveness_task;
 #[cfg(test)]
 pub(crate) use liveness_runtime::spawn_liveness_task_with_interval;
-use liveness_runtime::{build_liveness_renewer, spawn_liveness_task};
 use owner_startup::{activate_starting_owner, spawn_partition_task};
 pub(crate) use owner_startup::{owner_recovery_unavailable, try_install_activated_store};
 use partition_startup::StartupPartition;
 pub use partition_startup::capture_archived_recovery_prefix;
 pub(crate) use partition_startup::{ReclaimedStartupTarget, retry_reclaimed_proof};
-use repl_runtime::spawn_repl_membership_task;
+use startup_helpers::{build_server_context, resolve_advertise_addr, spawn_background_tasks};
 
 /// Maximum time [`RunningNode::shutdown`] waits for in-flight HTTP/2 streams (including
 /// flow-control-stalled clients) to drain after `GOAWAY` before aborting the server task.
@@ -82,7 +81,7 @@ impl RunningNode {
     /// and marks the node ready. The partition worker completes protected recovery or
     /// an outstanding startup archive receipt before marking a pending owner ready.
     pub async fn start(cfg: ServerConfig) -> Result<Self> {
-        validate_network_identifiers(&cfg.network)?;
+        cfg.network.validate_identifiers()?;
         let listener = TcpListener::bind(&cfg.network.listen_addr)
             .await
             .with_context(|| format!("bind gRPC listener on {}", cfg.network.listen_addr))?;
@@ -94,13 +93,44 @@ impl RunningNode {
     /// Verifies the local journal and resolves its partition head before allocating a boot
     /// incarnation, publishing liveness, or serving peer RPCs on the bound listener.
     pub async fn start_with_listener(cfg: ServerConfig, listener: TcpListener) -> Result<Self> {
-        validate_network_identifiers(&cfg.network)?;
+        cfg.network.validate_identifiers()?;
+        cfg.dr.validate()?;
         let security =
             Box::new(Box::pin(PreparedSecurity::load(cfg.network.security.as_deref())).await?);
         let tls_enabled = security.grpc_tls.is_some();
-        let takeover = TakeoverPolicy::configured(&cfg)?;
         let local_addr = listener.local_addr().context("query bound local_addr")?;
         let advertise_addr = resolve_advertise_addr(&cfg.network, local_addr, tls_enabled);
+        if cfg.dr.role == crate::config::DrRole::ReadReplica {
+            return replica_runtime::start_read_replica(
+                cfg,
+                listener,
+                security,
+                local_addr,
+                advertise_addr,
+                tls_enabled,
+            )
+            .await;
+        }
+        Self::start_active_node(
+            cfg,
+            listener,
+            security,
+            local_addr,
+            advertise_addr,
+            tls_enabled,
+        )
+        .await
+    }
+
+    async fn start_active_node(
+        cfg: ServerConfig,
+        listener: TcpListener,
+        security: Box<PreparedSecurity>,
+        local_addr: SocketAddr,
+        advertise_addr: String,
+        tls_enabled: bool,
+    ) -> Result<Self> {
+        let takeover = TakeoverPolicy::configured(&cfg)?;
 
         let node = boot_node(&cfg)?;
         let (node_cfg, mut env) = node.into_parts();
@@ -139,6 +169,7 @@ impl RunningNode {
             protected_streams,
             cfg.substrate.log.as_ref(),
         );
+        ctx.dr_config = cfg.dr.clone();
         let bootstrap_archive = archive_runtime::prepare_bootstrap(
             &mut ctx,
             partition_head.as_mut(),
@@ -374,104 +405,6 @@ impl Drop for RunningNode {
             task.abort();
         }
     }
-}
-
-fn spawn_background_tasks(
-    ctx: &Arc<ServerContext>,
-    shared_renewer: Arc<tokio::sync::Mutex<strata_node::coord::LivenessRenewer>>,
-    jwks_task: Option<JoinHandle<()>>,
-    group_depth: Option<usize>,
-) -> Vec<JoinHandle<()>> {
-    let mut bg_tasks = vec![
-        spawn_liveness_task(
-            Arc::clone(&ctx.env),
-            shared_renewer,
-            ctx.subscribe_shutdown(),
-            Arc::clone(&ctx.metrics),
-        ),
-        spawn_keyspace_purger_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
-        spawn_index_and_advice_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
-        spawn_discovery_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
-    ];
-    if let Some(jwks) = jwks_task {
-        bg_tasks.push(jwks);
-    }
-    if let Some(dr) = spawn_dr_mirror_task(Arc::clone(ctx), ctx.subscribe_shutdown()) {
-        bg_tasks.push(dr);
-    }
-    if let Some(repl) =
-        spawn_repl_membership_task(Arc::clone(ctx), group_depth, ctx.subscribe_shutdown())
-    {
-        bg_tasks.push(repl);
-    }
-    bg_tasks
-}
-
-fn validate_network_identifiers(network: &NetworkConfig) -> Result<()> {
-    validate_identifier("partition_id", &network.partition_id)
-        .context("invalid network.partition_id")?;
-    validate_identifier("namespace", &network.namespace).context("invalid network.namespace")?;
-    validate_identifier("keyspace", &network.keyspace).context("invalid network.keyspace")?;
-    if let Some(owner) = &network.initial_owner {
-        validate_identifier("initial_owner", owner).context("invalid network.initial_owner")?;
-    }
-    for replica in &network.replicas {
-        validate_identifier("replicas", replica).context("invalid network.replicas entry")?;
-    }
-    Ok(())
-}
-
-fn resolve_advertise_addr(
-    network: &NetworkConfig,
-    local_addr: SocketAddr,
-    tls_enabled: bool,
-) -> String {
-    let scheme = if tls_enabled { "https" } else { "http" };
-    network
-        .advertise_addr
-        .clone()
-        .unwrap_or_else(|| format!("{scheme}://{local_addr}"))
-}
-
-fn build_server_context(
-    node_cfg: &strata_node::NodeConfig,
-    network: &NetworkConfig,
-    advertise_addr: String,
-    env: ServerEnv,
-    replica: Option<Arc<strata_node::repl::ReplicaState>>,
-    protected_streams: Option<&crate::protected_takeover::ProtectedStreams>,
-    log_cfg: Option<&crate::config::LogDeviceConfig>,
-) -> ServerContext {
-    let mut ctx = ServerContext::new(
-        node_cfg.node_id.clone(),
-        node_cfg.zone.clone(),
-        advertise_addr,
-        network.partition_id.clone(),
-        network.namespace.clone(),
-        network.keyspace.clone(),
-        Arc::new(env),
-        replica,
-    );
-    if let Some(log) = log_cfg
-        && log.adapter != crate::config::LogAdapterKind::Memory
-        && !log.path.as_os_str().is_empty()
-    {
-        ctx.metrics.host_stats.set_disk_path(log.path.clone());
-    }
-    ctx.require_degraded_archive = network.require_degraded_archive;
-    ctx.enable_auto_membership = network.enable_auto_membership;
-    ctx.web_ui = network.web_ui;
-    ctx.configured_group_depth = network.group_depth;
-    ctx.shared_only_a5 = network.shared_only_a5;
-    ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;
-    ctx.cloud_journal_reclaim = network.cloud_journal_reclaim;
-    ctx.cloud_journal_reclaim_authority_timeout = Duration::from_secs(u64::from(
-        network.cloud_journal_reclaim_authority_timeout_secs.get(),
-    ));
-    if network.stages_a5() {
-        ctx.staged_a5 = protected_streams.cloned();
-    }
-    ctx
 }
 
 #[cfg(test)]

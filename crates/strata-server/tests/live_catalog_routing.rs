@@ -107,6 +107,7 @@ fn rf2_node_config(
             group_depth: Some(1),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     }
 }
 

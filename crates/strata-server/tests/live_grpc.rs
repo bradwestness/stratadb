@@ -96,9 +96,9 @@ fn rf2_node_config(
             group_depth: Some(1),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     }
 }
-
 fn make_dev_ephemeral_cfg(dir: &Path) -> ServerConfig {
     let mut cfg = dev_config("dev-1".to_owned(), "local".to_owned(), dir, false);
     "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);

@@ -20,10 +20,15 @@ use url::Url;
 
 use crate::env::{ConfiguredLogDevice, ConfiguredObjectStore};
 
+mod dr;
 mod journal_reclaim;
 mod security;
 #[cfg(test)]
 mod tests;
+pub use dr::{
+    DEFAULT_MIRROR_DEBOUNCE_MS, DEFAULT_MIRROR_RECONCILE_INTERVAL_SECS,
+    DEFAULT_REPLICA_POLL_INTERVAL_MS, DrConfig, DrRole,
+};
 pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
 pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
@@ -103,6 +108,8 @@ pub struct ServerConfig {
     pub substrate: SubstrateSection,
     #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub dr: DrConfig,
 }
 
 /// Networking, peer directory, and single-partition bootstrap settings (`[network]`).
@@ -222,6 +229,24 @@ impl Default for NetworkConfig {
 impl NetworkConfig {
     pub(crate) const fn stages_a5(&self) -> bool {
         self.staged_a5 || self.shared_only_a5
+    }
+
+    pub(crate) fn validate_identifiers(&self) -> Result<()> {
+        strata_proto::peer_codec::validate_identifier("partition_id", &self.partition_id)
+            .context("invalid network.partition_id")?;
+        strata_proto::peer_codec::validate_identifier("namespace", &self.namespace)
+            .context("invalid network.namespace")?;
+        strata_proto::peer_codec::validate_identifier("keyspace", &self.keyspace)
+            .context("invalid network.keyspace")?;
+        if let Some(owner) = &self.initial_owner {
+            strata_proto::peer_codec::validate_identifier("initial_owner", owner)
+                .context("invalid network.initial_owner")?;
+        }
+        for replica in &self.replicas {
+            strata_proto::peer_codec::validate_identifier("replicas", replica)
+                .context("invalid network.replicas entry")?;
+        }
+        Ok(())
     }
 }
 
@@ -463,5 +488,6 @@ pub fn dev_config(node_id: String, zone: String, data_dir: &Path, in_memory: boo
             web_ui: WebUiMode::Full,
             ..NetworkConfig::default()
         },
+        dr: DrConfig::default(),
     }
 }
