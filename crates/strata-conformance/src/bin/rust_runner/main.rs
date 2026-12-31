@@ -1,47 +1,45 @@
-//! Thin Rust SDK conformance runner implementing the stdio JSON-lines protocol
-//! (`specs/conformance.md` §1.3) backed by `strata-keys` and `strata-client`.
+//! Native Rust SDK conformance runner implementing the stdio JSON-lines protocol
+//! (`specs/conformance.md` §1.3) 100% through `strata-keys` and `stratadb_client::StrataClient`
+//! (zero bespoke HTTP bypass).
 
 mod codec;
-mod http;
+mod grpc_admin;
+mod grpc_data;
+mod grpc_feed;
+mod grpc_query_ext;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use bytes::Bytes;
 use serde_json::{Value, json};
 use strata_conformance::parity::hex_encode;
 use strata_conformance::protocol::{RunnerRequest, RunnerResponse};
 use strata_keys::{KeyElement, PatternElem, decode_tuple, encode_tuple};
 use stratadb_client::{
-    ClientConfig, DeleteOptions, FieldNamingPolicy, KeyspaceRef, PatchOptions, PutOptions,
-    ReadMode, ScanOptions, StrataClient, parse_key_pattern_string, translate_field_name,
+    AccessToken, ClientConfig, FieldNamingPolicy, FnTokenProvider, KeyspaceRef, StrataClient,
+    parse_key_pattern_string, translate_field_name,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use self::codec::{
-    handle_decrypt_field, handle_encrypt_field, hex_decode, map_client_error, parse_opt_version,
-    parse_patch_ops, parse_simple_key, parse_simple_pattern, parse_typed_element,
+    handle_decrypt_field, handle_encrypt_field, hex_decode, map_client_error,
+    parse_keyspace_override, parse_typed_element,
 };
-use self::http::{HttpAuthState, handle_http_op};
 
 struct RunnerState {
-    base_url: Option<String>,
-    grpc_client: Option<StrataClient>,
+    client: Option<StrataClient>,
     keyspace: KeyspaceRef,
-    max_retries: u32,
-    http_auth: HttpAuthState,
+    token_fetches: Arc<AtomicUsize>,
 }
 
 impl Default for RunnerState {
     fn default() -> Self {
         Self {
-            base_url: None,
-            grpc_client: None,
+            client: None,
             keyspace: KeyspaceRef::new("default", "default"),
-            max_retries: 3,
-            http_auth: HttpAuthState::default(),
+            token_fetches: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -104,21 +102,8 @@ async fn handle_request(state: &mut RunnerState, req: RunnerRequest) -> RunnerRe
         "parse_pattern" => handle_parse_pattern(&req.args),
         "encrypt_field" => handle_encrypt_field(&req.args),
         "decrypt_field" => handle_decrypt_field(&req.args),
-        "health" | "get_routing" | "describe_keyspace" | "create_keyspace" | "list_keyspaces"
-        | "drop_keyspace" | "undrop_keyspace" | "list_consumers" | "drop_consumer"
-        | "get_index_advice" | "put" | "get" | "get_as_of" | "get_many" | "patch" | "delete"
-        | "batch" | "scan" | "explain" | "snapshot" | "history" | "aggregate" | "watch"
-        | "ensure_consumer" | "subscribe" | "checkpoint" | "get_checkpoints" => {
-            handle_data_op(state, &req.op, &req.args).await
-        }
         "close" => RunnerResponse::success(json!({"closed": true}), 1),
-        other => RunnerResponse::failure(
-            "InvalidArgument",
-            "UNKNOWN_OP",
-            format!("unsupported runner op '{other}'"),
-            false,
-            1,
-        ),
+        op => handle_client_op(state, op, &req.args).await,
     }
 }
 
@@ -132,12 +117,46 @@ async fn handle_configure(state: &mut RunnerState, args: &Value) -> RunnerRespon
         .and_then(Value::as_str)
         .unwrap_or("default");
     state.keyspace = KeyspaceRef::new(ns, ks);
-    state.base_url = args
-        .get("base_url")
+    state.client = None;
+
+    let endpoint = args
+        .get("grpc_url")
         .and_then(Value::as_str)
-        .map(str::to_owned);
-    state.max_retries =
-        u32::try_from(args.get("max_retries").and_then(Value::as_u64).unwrap_or(3)).unwrap_or(3);
+        .or_else(|| args.get("base_url").and_then(Value::as_str));
+    let Some(endpoint) = endpoint else {
+        return RunnerResponse::failure(
+            "InvalidArgument",
+            "MISSING_ENDPOINT",
+            "configure requires grpc_url (or base_url)",
+            false,
+            1,
+        );
+    };
+
+    let mut cfg = ClientConfig::new(endpoint);
+    cfg.validate_on_start = false;
+    if let Some(retries) = args.get("max_retries").and_then(Value::as_u64) {
+        cfg.max_attempts = u32::try_from(retries.saturating_add(1)).unwrap_or(4);
+    }
+    if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
+        cfg.attempt_timeout = Duration::from_millis(ms);
+    }
+    if let Some(zone) = args.get("client_zone").and_then(Value::as_str) {
+        cfg.zone = Some(zone.to_owned());
+    }
+    state.token_fetches = Arc::new(AtomicUsize::new(0));
+    apply_auth_config(&mut cfg, args, Arc::clone(&state.token_fetches));
+
+    match StrataClient::connect(cfg).await {
+        Ok(client) => {
+            state.client = Some(client);
+            RunnerResponse::success(json!({"configured": true}), 1)
+        }
+        Err(err) => map_client_error(&err, 1),
+    }
+}
+
+fn apply_auth_config(cfg: &mut ClientConfig, args: &Value, fetches: Arc<AtomicUsize>) {
     let refresh_tokens: Vec<String> = args
         .get("refresh_tokens")
         .and_then(Value::as_array)
@@ -147,31 +166,61 @@ async fn handle_configure(state: &mut RunnerState, args: &Value) -> RunnerRespon
                 .map(str::to_owned)
                 .collect()
         });
-    let bearer_token = if refresh_tokens.is_empty() {
-        args.get("bearer_token")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    state.http_auth = HttpAuthState {
-        bearer_token,
-        refresh_tokens: Arc::new(refresh_tokens),
-        refresh_idx: Arc::new(AtomicUsize::new(0)),
-    };
-    state.grpc_client = None;
-
-    if let Some(grpc_url) = args.get("grpc_url").and_then(Value::as_str) {
-        let mut cfg = ClientConfig::new(grpc_url);
-        if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
-            cfg.attempt_timeout = Duration::from_millis(ms);
-        }
-        match StrataClient::connect(cfg).await {
-            Ok(client) => state.grpc_client = Some(client),
-            Err(err) => return map_client_error(&err, 1),
-        }
+    if !refresh_tokens.is_empty() {
+        let tokens = Arc::new(refresh_tokens);
+        let idx = Arc::new(AtomicUsize::new(0));
+        cfg.token_provider = Some(FnTokenProvider::new(move |_| {
+            let tokens = Arc::clone(&tokens);
+            let idx = Arc::clone(&idx);
+            let fetches = Arc::clone(&fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                let pos = idx.fetch_add(1, Ordering::SeqCst).min(tokens.len() - 1);
+                Ok(AccessToken::permanent(tokens[pos].clone()))
+            }
+        }));
+    } else if let Some(tok) = args.get("bearer_token").and_then(Value::as_str) {
+        cfg.bearer_token = Some(tok.to_owned());
     }
-    RunnerResponse::success(json!({"configured": true}), 1)
+}
+
+async fn handle_client_op(state: &RunnerState, op: &str, args: &Value) -> RunnerResponse {
+    let Some(client) = &state.client else {
+        return RunnerResponse::failure(
+            "InvalidArgument",
+            "NOT_CONFIGURED",
+            "runner not configured with StrataClient endpoint",
+            false,
+            1,
+        );
+    };
+    let ks = parse_keyspace_override(args, &state.keyspace);
+    let fetches_before = state.token_fetches.load(Ordering::SeqCst);
+    if let Some(resp) = grpc_admin::try_handle(client, &ks, op, args).await {
+        return resp;
+    }
+    if let Some(mut resp) = grpc_data::try_handle(client, &ks, op, args).await {
+        let extra_fetches = state
+            .token_fetches
+            .load(Ordering::SeqCst)
+            .saturating_sub(fetches_before);
+        if op == "get" && extra_fetches > 0 {
+            resp.attempts = resp
+                .attempts
+                .saturating_add(u32::try_from(extra_fetches).unwrap_or(1));
+        }
+        return resp;
+    }
+    if let Some(resp) = grpc_feed::try_handle(client, &ks, op, args).await {
+        return resp;
+    }
+    RunnerResponse::failure(
+        "InvalidArgument",
+        "UNKNOWN_OP",
+        format!("unsupported runner op '{op}'"),
+        false,
+        1,
+    )
 }
 
 fn handle_encode_key(args: &Value) -> RunnerResponse {
@@ -257,230 +306,4 @@ fn handle_parse_pattern(args: &Value) -> RunnerResponse {
         })
         .collect();
     RunnerResponse::success(json!({ "elements": parts }), 1)
-}
-
-async fn handle_data_op(state: &RunnerState, op: &str, args: &Value) -> RunnerResponse {
-    if let Some(client) = &state.grpc_client {
-        return handle_grpc_op(client, &state.keyspace, op, args).await;
-    }
-    if let Some(base_url) = &state.base_url {
-        return handle_http_op(
-            base_url,
-            &state.keyspace,
-            state.max_retries,
-            &state.http_auth,
-            op,
-            args,
-        )
-        .await;
-    }
-    RunnerResponse::failure(
-        "InvalidArgument",
-        "NOT_CONFIGURED",
-        "runner not configured with grpc_url or base_url",
-        false,
-        1,
-    )
-}
-
-async fn handle_grpc_op(
-    client: &StrataClient,
-    ks: &KeyspaceRef,
-    op: &str,
-    args: &Value,
-) -> RunnerResponse {
-    match op {
-        "health" => match client.health().await {
-            Ok(h) => RunnerResponse::success(
-                json!({"node_id": h.node_id, "zone": h.zone, "ready": h.ready}),
-                1,
-            ),
-            Err(e) => map_client_error(&e, 1),
-        },
-        "put" => grpc_put(client, ks, args).await,
-        "get" => grpc_get(client, ks, args).await,
-        "patch" => grpc_patch(client, ks, args).await,
-        "delete" => grpc_delete(client, ks, args).await,
-        "scan" => grpc_scan(client, ks, args).await,
-        "explain" => grpc_explain(client, ks, args).await,
-        _ => RunnerResponse::failure("InvalidArgument", "UNSUPPORTED_GRPC_OP", op, false, 1),
-    }
-}
-
-async fn grpc_put(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let Ok(key) = parse_simple_key(args.get("key")) else {
-        return RunnerResponse::failure("InvalidArgument", "BAD_KEY", "invalid key", false, 1);
-    };
-    let body = Bytes::from(
-        serde_json::to_vec(args.get("json").unwrap_or(&Value::Null)).unwrap_or_default(),
-    );
-    let put_opts = PutOptions {
-        if_version: parse_opt_version(args.get("if_version")),
-        if_not_exists: args
-            .get("if_not_exists")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        idempotency_key: args
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        ttl_seconds: args.get("ttl_seconds").and_then(Value::as_u64),
-        ..PutOptions::default()
-    };
-    match client.put(ks, &key, body, put_opts).await {
-        Ok(out) => RunnerResponse::success(
-            json!({
-                "version": {"epoch": out.version.epoch, "position": out.version.position},
-                "deduplicated": out.deduplicated
-            }),
-            out.attempts,
-        ),
-        Err(e) => map_client_error(&e, 1),
-    }
-}
-
-async fn grpc_get(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let Ok(key) = parse_simple_key(args.get("key")) else {
-        return RunnerResponse::failure("InvalidArgument", "BAD_KEY", "invalid key", false, 1);
-    };
-    let mode = match args.get("consistency").and_then(Value::as_str) {
-        Some("linearizable" | "LINEARIZABLE") => Some(ReadMode::Linearizable),
-        Some("eventual" | "EVENTUAL") => Some(ReadMode::Eventual),
-        _ => None,
-    };
-    match client.get(ks, &key, mode).await {
-        Ok(Some(doc)) => RunnerResponse::success(
-            json!({
-                "document": {
-                    "json": serde_json::from_slice::<Value>(&doc.json).unwrap_or(Value::Null),
-                    "version": {"epoch": doc.version.epoch, "position": doc.version.position}
-                }
-            }),
-            1,
-        ),
-        Ok(None) => RunnerResponse::success(json!({ "document": Value::Null }), 1),
-        Err(e) => map_client_error(&e, 1),
-    }
-}
-
-async fn grpc_patch(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let Ok(key) = parse_simple_key(args.get("key")) else {
-        return RunnerResponse::failure("InvalidArgument", "BAD_KEY", "invalid key", false, 1);
-    };
-    let Ok(patch_ops) = parse_patch_ops(args.get("ops")) else {
-        return RunnerResponse::failure(
-            "InvalidArgument",
-            "BAD_OPS",
-            "invalid patch ops",
-            false,
-            1,
-        );
-    };
-    let options = PatchOptions {
-        precondition_cel: args
-            .get("precondition_cel")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        if_version: parse_opt_version(args.get("if_version")),
-        idempotency_key: args
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        return_document: true,
-        ..PatchOptions::default()
-    };
-    match client.patch(ks, &key, &patch_ops, options).await {
-        Ok(out) => RunnerResponse::success(
-            json!({
-                "version": {"epoch": out.version.epoch, "position": out.version.position},
-                "deduplicated": out.deduplicated
-            }),
-            out.attempts,
-        ),
-        Err(e) => map_client_error(&e, 1),
-    }
-}
-
-async fn grpc_delete(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let Ok(key) = parse_simple_key(args.get("key")) else {
-        return RunnerResponse::failure("InvalidArgument", "BAD_KEY", "invalid key", false, 1);
-    };
-    let del_opts = DeleteOptions {
-        if_version: parse_opt_version(args.get("if_version")),
-        idempotency_key: args
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        ..DeleteOptions::default()
-    };
-    match client.delete(ks, &key, del_opts).await {
-        Ok(out) => RunnerResponse::success(
-            json!({ "deleted": out.deleted, "deduplicated": out.deduplicated }),
-            out.attempts,
-        ),
-        Err(e) => map_client_error(&e, 1),
-    }
-}
-
-async fn grpc_scan(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let pattern = parse_simple_pattern(args.get("pattern"));
-    let scan_opts = ScanOptions {
-        filter_cel: args
-            .get("filter_cel")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        limit: u32::try_from(args.get("limit").and_then(Value::as_u64).unwrap_or(100))
-            .unwrap_or(100),
-        populate_metrics: args
-            .get("include_metrics")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        reverse: args
-            .get("reverse")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        ..ScanOptions::default()
-    };
-    match client.scan(ks, &pattern, scan_opts).await {
-        Ok(page) => {
-            let docs: Vec<Value> = page
-                .documents
-                .iter()
-                .map(|d| {
-                    json!({
-                        "json": serde_json::from_slice::<Value>(&d.json).unwrap_or(Value::Null),
-                        "version": {"epoch": d.version.epoch, "position": d.version.position}
-                    })
-                })
-                .collect();
-            RunnerResponse::success(
-                json!({ "documents": docs, "filter_errors": page.filter_errors }),
-                1,
-            )
-        }
-        Err(e) => map_client_error(&e, 1),
-    }
-}
-
-async fn grpc_explain(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> RunnerResponse {
-    let pattern = parse_simple_pattern(args.get("pattern"));
-    let filter = args
-        .get("filter_cel")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let reverse = args
-        .get("reverse")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    match client.explain(ks, &pattern, filter, reverse).await {
-        Ok(plan) => RunnerResponse::success(
-            json!({
-                "mode": plan.mode,
-                "pruned_partition_ids": plan.pruned_partition_ids,
-                "reverse": plan.reverse
-            }),
-            1,
-        ),
-        Err(e) => map_client_error(&e, 1),
-    }
 }

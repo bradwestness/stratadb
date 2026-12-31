@@ -71,6 +71,7 @@ fn build_test_auth() -> ServerAuth {
 async fn verify_runner_auth_and_limits(
     runner: &mut StdioRunner,
     base_url: &str,
+    grpc_url: &str,
     now: u64,
     sdk: &str,
 ) {
@@ -83,7 +84,7 @@ async fn verify_runner_auth_and_limits(
     let cfg = runner
         .call(
             "configure",
-            json!({ "base_url": base_url, "max_retries": 2 }),
+            json!({ "base_url": base_url, "grpc_url": grpc_url, "max_retries": 2 }),
         )
         .await
         .expect("configure unauth");
@@ -102,7 +103,7 @@ async fn verify_runner_auth_and_limits(
         let cfg = runner
             .call(
                 "configure",
-                json!({ "base_url": base_url, "bearer_token": bad, "max_retries": 2 }),
+                json!({ "base_url": base_url, "grpc_url": grpc_url, "bearer_token": bad, "max_retries": 2 }),
             )
             .await
             .expect("configure bad token");
@@ -121,7 +122,7 @@ async fn verify_runner_auth_and_limits(
     let cfg = runner
         .call(
             "configure",
-            json!({ "base_url": base_url, "bearer_token": reader_tok, "max_retries": 2 }),
+            json!({ "base_url": base_url, "grpc_url": grpc_url, "bearer_token": reader_tok, "max_retries": 2 }),
         )
         .await
         .expect("configure reader");
@@ -138,12 +139,14 @@ async fn verify_runner_auth_and_limits(
         "{sdk} AC-03 reader put: {r:?}"
     );
 
-    // AC-01 + AC-05: TokenProvider starts with expired token, receives 401, transparently refreshes to writer token, and succeeds!
+    // AC-01 + AC-05: TokenProvider starts with expired token, receives 401/UNAUTHENTICATED,
+    // transparently refreshes to writer token, and succeeds!
     let cfg = runner
         .call(
             "configure",
             json!({
                 "base_url": base_url,
+                "grpc_url": grpc_url,
                 "refresh_tokens": [expired_tok, writer_tok],
                 "max_retries": 2
             }),
@@ -216,6 +219,7 @@ async fn cross_language_auth_and_limits_matrix_passes_for_all_installed_sdks() {
         .await
         .expect("start http gateway");
     let base_url = format!("http://{}", http.local_addr());
+    let grpc_url = format!("http://{}", node.local_addr());
     let now = now_secs();
 
     for spec in &specs {
@@ -223,7 +227,7 @@ async fn cross_language_auth_and_limits_matrix_passes_for_all_installed_sdks() {
         let mut runner =
             StdioRunner::spawn(&spec.name, &spec.program, &arg_refs, spec.cwd.as_deref())
                 .unwrap_or_else(|e| panic!("spawn '{}' failed: {e}", spec.name));
-        verify_runner_auth_and_limits(&mut runner, &base_url, now, &spec.name).await;
+        verify_runner_auth_and_limits(&mut runner, &base_url, &grpc_url, now, &spec.name).await;
         runner.close().await.expect("close runner");
     }
 

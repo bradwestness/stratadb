@@ -25,11 +25,12 @@ strata-keys.workspace = true
 strata-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 strata-node.workspace = true
 strata-server.workspace = true
+strata-substrate.workspace = true
 tempfile.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true

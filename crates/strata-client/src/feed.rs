@@ -8,6 +8,8 @@ mod replay;
 mod worker;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
 use strata_keys::KeyElement;
@@ -21,9 +23,9 @@ use tokio::task::JoinHandle;
 use crate::client::StrataClient;
 use crate::error::ClientError;
 use crate::types::{DocVersion, Document, KeyspaceRef};
-use crate::wire::version_from_proto;
 
 use self::replay::PartitionStartSpec;
+pub(crate) use self::replay::change_event_from_proto;
 use self::worker::{WorkerMsg, WorkerParams, run_partition_worker};
 
 /// Maximum concurrent per-partition `Subscribe` streams in flight (`specs/client-behavior.md` §5).
@@ -120,6 +122,7 @@ pub struct FeedSubscription {
     workers: BTreeMap<String, JoinHandle<()>>,
     queued: VecDeque<(String, PartitionStartSpec, Option<String>)>,
     started: bool,
+    open_attempts: Arc<AtomicU32>,
 }
 
 impl Drop for FeedSubscription {
@@ -142,6 +145,13 @@ impl FeedSubscription {
     #[must_use]
     pub fn has_handoff(&self, partition_id: &str) -> bool {
         self.cursor_set.handoff.contains_key(partition_id)
+    }
+
+    /// Returns the total number of `Subscribe` stream open attempts performed across all
+    /// partition workers (including disconnect/transient-error reopens).
+    #[must_use]
+    pub fn open_attempts(&self) -> u32 {
+        self.open_attempts.load(Ordering::Relaxed)
     }
 
     /// Returns the current committed position for every tracked partition.
@@ -218,6 +228,7 @@ impl FeedSubscription {
                 on_expired: self.on_expired,
                 max_batch_size: self.max_batch_size,
                 tx: self.tx.clone(),
+                open_attempts: Arc::clone(&self.open_attempts),
             };
             let handle = tokio::spawn(run_partition_worker(params));
             self.workers.insert(partition_id, handle);
@@ -378,6 +389,7 @@ impl StrataClient {
             workers: BTreeMap::new(),
             queued,
             started: false,
+            open_attempts: Arc::new(AtomicU32::new(0)),
         })
     }
 
@@ -456,40 +468,5 @@ impl StrataClient {
 
     pub(crate) async fn record_feed_node_failure(&self, endpoint: &str) -> bool {
         self.routing.write().await.record_node_failure(endpoint)
-    }
-}
-
-pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> FeedChangeEvent {
-    let cur = ch.cursor.unwrap_or_default();
-    let (is_delete, old_json, new_json, version) = match ch.kind {
-        Some(v1::change_event::Kind::Upsert(u)) => (
-            false,
-            u.old_json,
-            Some(u.new_json),
-            version_from_proto(u.version),
-        ),
-        Some(v1::change_event::Kind::Delete(d)) => {
-            (true, Some(d.old_json), None, version_from_proto(d.version))
-        }
-        None => (false, None, None, DocVersion::default()),
-    };
-    let key = ch.key.map_or_default(|tk| {
-        tk.components
-            .into_iter()
-            .filter_map(|kv| crate::wire::key_elem_from_proto(kv).ok())
-            .collect()
-    });
-    FeedChangeEvent {
-        partition_id: cur.partition_id,
-        epoch: cur.epoch,
-        position: cur.position,
-        op_index,
-        key,
-        encoded_key: ch.encoded_key,
-        committed_at_micros: ch.committed_at_micros,
-        is_delete,
-        old_json,
-        new_json,
-        version,
     }
 }

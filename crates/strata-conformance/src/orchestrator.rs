@@ -1,11 +1,11 @@
 //! Conformance orchestrator executing YAML scenarios against a runner and optional
-//! [`FaultProxy`] (`specs/conformance.md`).
+//! [`FaultController`] (`specs/conformance.md`).
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::protocol::{RunnerResponse, StdioRunner};
-use crate::proxy::{FaultProxy, ProxyFault};
+use crate::proxy::{FaultController, ProxyFault};
 use crate::scenario::{Scenario, ScenarioExpect, ScenarioStep};
 
 /// Result of running one conformance scenario.
@@ -38,16 +38,18 @@ impl ConformanceReport {
     }
 }
 
-/// Orchestrates conformance scenarios against a runner and optional [`FaultProxy`].
+/// Orchestrates conformance scenarios against a runner and optional [`FaultController`].
 pub struct ConformanceOrchestrator<'a> {
-    proxy: Option<&'a FaultProxy>,
+    proxy: Option<&'a dyn FaultController>,
 }
 
 impl<'a> ConformanceOrchestrator<'a> {
-    /// Creates an orchestrator attached to an optional [`FaultProxy`].
+    /// Creates an orchestrator attached to an optional [`FaultController`].
     #[must_use]
-    pub const fn new(proxy: Option<&'a FaultProxy>) -> Self {
-        Self { proxy }
+    pub fn new<P: FaultController + 'a>(proxy: Option<&'a P>) -> Self {
+        Self {
+            proxy: proxy.map(|p| p as &'a dyn FaultController),
+        }
     }
 
     /// Executes all `scenarios` sequentially against `runner`.

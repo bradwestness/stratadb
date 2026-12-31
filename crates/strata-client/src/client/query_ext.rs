@@ -121,7 +121,7 @@ impl Default for WatchOptions {
     fn default() -> Self {
         Self {
             filter_cel: None,
-            partition_id: "p0".to_owned(),
+            partition_id: String::new(),
             include_initial: false,
             max_batch_size: 100,
         }
@@ -288,7 +288,32 @@ impl StrataClient {
         pattern: &KeyPattern,
         options: WatchOptions,
     ) -> Result<WatchStream, ClientError> {
-        let partition_id = options.partition_id;
+        let partition_id = if options.partition_id.is_empty() {
+            let table = self.refresh_routing(ks, None).await?;
+            let prefix_elems: Vec<KeyElement> = pattern
+                .0
+                .iter()
+                .map_while(|el| match el {
+                    strata_keys::PatternElem::Eq(k) => Some(k.clone()),
+                    strata_keys::PatternElem::Any => None,
+                })
+                .collect();
+            let prefix_bytes = if prefix_elems.is_empty() {
+                Bytes::new()
+            } else {
+                strata_keys::encode_tuple(&prefix_elems).unwrap_or_default()
+            };
+            let matched = if prefix_bytes.is_empty() {
+                table.partitions.first()
+            } else {
+                table
+                    .partition_for_key(&prefix_bytes)
+                    .or_else(|| table.partitions.first())
+            };
+            matched.map_or_else(|| "p0".to_owned(), |p| p.partition_id.clone())
+        } else {
+            options.partition_id
+        };
         let req_proto = v1::WatchRequest {
             keyspace: Some(ks_to_proto(ks)),
             pattern: Some(pattern_to_proto(pattern)?),

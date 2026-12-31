@@ -9,7 +9,7 @@
 mod common;
 
 use serde_json::{Value, json};
-use strata_conformance::{FaultProxy, ProxyFault, StdioRunner};
+use strata_conformance::{FaultController, FaultProxy, GrpcFaultProxy, ProxyFault, StdioRunner};
 use strata_server::RunningNode;
 use strata_server::config::dev_config;
 use tempfile::TempDir;
@@ -244,7 +244,7 @@ async fn verify_aggregate_and_watch(runner: &mut StdioRunner, ks_ref: &Value) {
 
 async fn verify_feed_reconnect_resume(
     runner: &mut StdioRunner,
-    proxy: &FaultProxy,
+    proxy: &dyn FaultController,
     ns: &str,
     ks: &str,
 ) {
@@ -336,16 +336,22 @@ async fn verify_feed_reconnect_resume(
 
 async fn inject_disconnect_and_verify_resume(
     runner: &mut StdioRunner,
-    proxy: &FaultProxy,
+    proxy: &dyn FaultController,
     ks_ref: &Value,
     group: &str,
 ) {
-    proxy.push_fault(ProxyFault::DropConnection);
-    proxy.push_fault(ProxyFault::InjectStatus {
-        http_status: 503,
-        code: "Unavailable".to_owned(),
-        reason: "TRANSIENT_DISCONNECT".to_owned(),
-        retry_after_ms: Some(10),
+    proxy.push_fault(ProxyFault::ForPath {
+        path_contains: "/Subscribe".to_owned(),
+        fault: Box::new(ProxyFault::DropConnection),
+    });
+    proxy.push_fault(ProxyFault::ForPath {
+        path_contains: "/Subscribe".to_owned(),
+        fault: Box::new(ProxyFault::InjectStatus {
+            http_status: 503,
+            code: "Unavailable".to_owned(),
+            reason: "TRANSIENT_DISCONNECT".to_owned(),
+            retry_after_ms: Some(10),
+        }),
     });
 
     let resumed = runner
@@ -401,7 +407,9 @@ async fn live_6_language_query_admin_and_stream_resilience_matrix() {
     let node = RunningNode::start(cfg).await.unwrap();
     let http_addr = node.http_addr().expect("http gateway enabled");
     let proxy = FaultProxy::start(http_addr).await.unwrap();
+    let grpc_proxy = GrpcFaultProxy::start(node.local_addr()).await.unwrap();
     let proxy_url = proxy.base_url();
+    let grpc_proxy_url = grpc_proxy.base_url();
 
     let prepared = common::prepare_runners(
         &common::repo_root(),
@@ -422,6 +430,7 @@ async fn live_6_language_query_admin_and_stream_resilience_matrix() {
                 "configure",
                 json!({
                     "base_url": proxy_url,
+                    "grpc_url": grpc_proxy_url,
                     "namespace": ns,
                     "keyspace": ks,
                     "max_retries": 4
@@ -433,7 +442,12 @@ async fn live_6_language_query_admin_and_stream_resilience_matrix() {
 
         verify_schema_admin_lifecycle(&mut runner, &ns, &ks).await;
         verify_query_extensions(&mut runner, &ns, &ks).await;
-        verify_feed_reconnect_resume(&mut runner, &proxy, &ns, &ks).await;
+        let controller: &dyn FaultController = if spec.name == "rust" {
+            &grpc_proxy
+        } else {
+            &proxy
+        };
+        verify_feed_reconnect_resume(&mut runner, controller, &ns, &ks).await;
         eprintln!(
             "  [{}] PASS (admin + history/as_of/aggregate/watch + disconnect/resume)",
             spec.name
@@ -441,6 +455,7 @@ async fn live_6_language_query_admin_and_stream_resilience_matrix() {
         runner.close().await.unwrap();
     }
 
+    grpc_proxy.shutdown().await;
     proxy.shutdown().await;
     node.shutdown().await.unwrap();
 }

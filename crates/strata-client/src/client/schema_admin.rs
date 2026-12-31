@@ -97,6 +97,30 @@ impl StrataClient {
         })
     }
 
+    /// Describes a single keyspace via `StrataAdmin::DescribeKeyspace`.
+    pub async fn describe_keyspace(&self, ks: &KeyspaceRef) -> Result<KeyspaceSpec, ClientError> {
+        let req_proto = v1::DescribeKeyspaceRequest {
+            keyspace: Some(ks_to_proto(ks)),
+        };
+        let resp = self
+            .execute_with_auth_retry(|chan, token| {
+                let req = req_proto.clone();
+                async move {
+                    let mut admin = StrataAdminClient::new(chan);
+                    admin
+                        .describe_keyspace(authorized_req(req, token.as_deref())?)
+                        .await
+                        .map(tonic::Response::into_inner)
+                        .map_err(RpcError::from)
+                }
+            })
+            .await?;
+        let spec = resp.spec.ok_or_else(|| ClientError::Internal {
+            message: "DescribeKeyspace response missing spec".to_owned(),
+        })?;
+        Ok(keyspace_spec_from_proto(spec))
+    }
+
     /// Lists keyspaces in `namespace` via `StrataAdmin::ListKeyspaces`.
     pub async fn list_keyspaces(&self, namespace: &str) -> Result<Vec<KeyspaceSpec>, ClientError> {
         let req_proto = v1::ListKeyspacesRequest {

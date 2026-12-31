@@ -36,6 +36,12 @@ pub enum ProxyFault {
     },
     /// Forward to upstream, then rewrite a JSON response field to `"UNSPECIFIED"` (`EX-05`).
     RewriteUnspecifiedEnum { field: String },
+    /// Apply `fault` only when the request path contains `path_contains` (leaving it queued
+    /// for later requests if another path arrives first, e.g. `GetRouting` before `Subscribe`).
+    ForPath {
+        path_contains: String,
+        fault: Box<Self>,
+    },
 }
 
 /// Recorded proxy observation metrics.
@@ -47,22 +53,55 @@ pub struct ProxyStats {
     pub last_path: Option<String>,
 }
 
-struct ProxyState {
-    upstream: SocketAddr,
-    proxy_addr: SocketAddr,
+/// Control surface shared by HTTP ([`FaultProxy`]) and gRPC ([`crate::GrpcFaultProxy`])
+/// fault-injecting reverse proxies.
+pub trait FaultController: Send + Sync {
+    /// Queues a one-shot fault for the next intercepted request.
+    fn push_fault(&self, fault: ProxyFault);
+    /// Clears all queued faults.
+    fn clear_faults(&self);
+    /// Returns a snapshot of observed proxy request and fault counts.
+    fn stats(&self) -> ProxyStats;
+}
+
+/// Shared thread-safe fault queue and request counters reused by HTTP and gRPC proxies.
+#[derive(Default)]
+pub(crate) struct SharedFaultState {
     faults: Mutex<VecDeque<ProxyFault>>,
     stats: Mutex<ProxyStats>,
 }
 
-impl ProxyState {
-    fn pop_fault(&self) -> Option<ProxyFault> {
+impl SharedFaultState {
+    pub(crate) fn push_fault(&self, fault: ProxyFault) {
         self.faults
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
+            .push_back(fault);
     }
 
-    fn record_request(&self, path: &str) {
+    pub(crate) fn clear_faults(&self) {
+        self.faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn pop_fault_for(&self, path: &str) -> Option<ProxyFault> {
+        let mut queue = self
+            .faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = queue.iter().position(|f| match f {
+            ProxyFault::ForPath { path_contains, .. } => path.contains(path_contains.as_str()),
+            _ => true,
+        })?;
+        match queue.remove(idx)? {
+            ProxyFault::ForPath { fault, .. } => Some(*fault),
+            other => Some(other),
+        }
+    }
+
+    pub(crate) fn record_request(&self, path: &str) {
         let mut s = self
             .stats
             .lock()
@@ -71,7 +110,7 @@ impl ProxyState {
         s.last_path = Some(path.to_owned());
     }
 
-    fn record_fault(&self) {
+    pub(crate) fn record_fault(&self) {
         let mut s = self
             .stats
             .lock()
@@ -79,12 +118,43 @@ impl ProxyState {
         s.faults_injected = s.faults_injected.saturating_add(1);
     }
 
-    fn record_routing_rewrite(&self) {
+    pub(crate) fn record_routing_rewrite(&self) {
         let mut s = self
             .stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.routing_rewrites = s.routing_rewrites.saturating_add(1);
+    }
+
+    pub(crate) fn stats(&self) -> ProxyStats {
+        self.stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct ProxyState {
+    upstream: SocketAddr,
+    proxy_addr: SocketAddr,
+    shared: SharedFaultState,
+}
+
+impl ProxyState {
+    fn pop_fault_for(&self, path: &str) -> Option<ProxyFault> {
+        self.shared.pop_fault_for(path)
+    }
+
+    fn record_request(&self, path: &str) {
+        self.shared.record_request(path);
+    }
+
+    fn record_fault(&self) {
+        self.shared.record_fault();
+    }
+
+    fn record_routing_rewrite(&self) {
+        self.shared.record_routing_rewrite();
     }
 }
 
@@ -105,8 +175,7 @@ impl FaultProxy {
         let state = Arc::new(ProxyState {
             upstream,
             proxy_addr,
-            faults: Mutex::new(VecDeque::new()),
-            stats: Mutex::new(ProxyStats::default()),
+            shared: SharedFaultState::default(),
         });
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let loop_state = Arc::clone(&state);
@@ -148,30 +217,18 @@ impl FaultProxy {
 
     /// Queues a one-shot fault for the next intercepted request.
     pub fn push_fault(&self, fault: ProxyFault) {
-        self.state
-            .faults
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(fault);
+        self.state.shared.push_fault(fault);
     }
 
     /// Clears all queued faults.
     pub fn clear_faults(&self) {
-        self.state
-            .faults
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.state.shared.clear_faults();
     }
 
     /// Returns a snapshot of observed proxy request and fault counts.
     #[must_use]
     pub fn stats(&self) -> ProxyStats {
-        self.state
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.state.shared.stats()
     }
 
     /// Stops accepting connections and waits for the proxy accept loop to exit.
@@ -180,6 +237,20 @@ impl FaultProxy {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+}
+
+impl FaultController for FaultProxy {
+    fn push_fault(&self, fault: ProxyFault) {
+        Self::push_fault(self, fault);
+    }
+
+    fn clear_faults(&self) {
+        Self::clear_faults(self);
+    }
+
+    fn stats(&self) -> ProxyStats {
+        Self::stats(self)
     }
 }
 
@@ -203,7 +274,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ProxyState>) -> Result<()> 
         .to_owned();
     state.record_request(&path);
 
-    let fault = state.pop_fault();
+    let fault = state.pop_fault_for(&path);
     let mut rewrite_field = None;
     if let Some(active) = fault {
         state.record_fault();
@@ -228,6 +299,7 @@ async fn handle_client(stream: TcpStream, state: Arc<ProxyState>) -> Result<()> 
             ProxyFault::RewriteUnspecifiedEnum { field } => {
                 rewrite_field = Some(field);
             }
+            ProxyFault::ForPath { .. } => {}
         }
     }
 

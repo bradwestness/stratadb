@@ -2055,6 +2055,7 @@ dependencies = [
  "stratadb-node",
  "stratadb-proto",
  "stratadb-server",
+ "stratadb-substrate",
  "tempfile",
  "thiserror",
  "tokio",

@@ -2,6 +2,9 @@
 //! `NotOwner`/`Moved` redirects, bounded `UNAUTHENTICATED` (`AC-06`) and `PositionExpired`
 //! reopen retries, and mid-batch replay deduplication without data loss.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use strata_proto::v1;
 use strata_proto::v1::strata_feed_client::StrataFeedClient;
 use tokio::sync::mpsc;
@@ -40,6 +43,7 @@ pub(super) struct WorkerParams {
     pub(super) on_expired: OnPositionExpired,
     pub(super) max_batch_size: u32,
     pub(super) tx: mpsc::Sender<WorkerMsg>,
+    pub(super) open_attempts: Arc<AtomicU32>,
 }
 
 struct WorkerState {
@@ -145,6 +149,7 @@ async fn open_stream(
         max_batch_size: state.params.max_batch_size,
     };
     let auth_req = authorized_req(req, token.as_deref())?;
+    state.params.open_attempts.fetch_add(1, Ordering::Relaxed);
     let mut feed = StrataFeedClient::new(chan);
     let timeout = state.params.client.config().attempt_timeout;
     match tokio::time::timeout(timeout, feed.subscribe(auth_req)).await {
@@ -280,7 +285,14 @@ async fn handle_position_expired(
                 earliest_available,
                 "strata.client.feed.position_expired_restarts (RestartFromEarliest)"
             );
-            PartitionStartSpec::Beginning
+            if earliest_available > 0 {
+                PartitionStartSpec::Cursor {
+                    position: earliest_available.saturating_sub(1),
+                    epoch: 0,
+                }
+            } else {
+                PartitionStartSpec::Beginning
+            }
         }
         OnPositionExpired::RestartFromNow => {
             tracing::warn!(
@@ -296,7 +308,7 @@ async fn handle_position_expired(
     if state.consecutive_expired > MAX_CONSECUTIVE_EXPIRED_RESTARTS {
         return Err(ClientError::PositionExpired { earliest_available });
     }
-    state.tracker.reset();
+    state.tracker = BatchReplayTracker::from_start(&next_spec);
     state.params.start_spec = next_spec;
     let _ = state
         .params
