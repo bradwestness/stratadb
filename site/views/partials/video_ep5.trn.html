@@ -1,0 +1,80 @@
+  <section id="production-observability" class="section section-alt">
+    <div class="container">
+      <div class="section-eyebrow">Episode 5 &middot; Production Ops &amp; Telemetry</div>
+      <h2>Production Observability Out of the Box</h2>
+      <p class="section-lead">
+        Operate StrataDB in production with zero sidecar agents: tour the production-safe
+        <code>--web-ui observability</code> portal (2s cached CPU/RAM/disk meters, latency histograms, sibling
+        Cluster Nodes), import the bundled Prometheus alerts and 7-panel Grafana dashboard, and export correlated
+        OTLP/HTTP <code>/v1/traces</code>, <code>/v1/logs</code> (<code>traceId</code>/<code>spanId</code>), and
+        <code>/v1/metrics</code> directly to Datadog, Splunk, Grafana, or .NET Aspire.
+      </p>
+
+      <div class="video-card" style="margin-bottom: 24px;">
+        <div class="video-frame">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/aoxDobAdqi4?rel=0"
+            title="Production Observability Out of the Box: Built-In Console, Grafana &amp; Correlated OTLP in StrataDB"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        </div>
+        <div class="video-footer">
+          <span class="video-meta">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Production Observability Out of the Box &middot; 2:25</span>
+          </span>
+          <div class="video-actions">
+            <a class="inline-link" href="https://youtu.be/aoxDobAdqi4" rel="noopener">
+              <span>Watch on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+            <span>Chapters</span>
+          </h3>
+          <ul class="chapter-list">
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=0" rel="noopener"><code>0:00</code> <span>Intro: Production Observability Out of the Box</span></a></li>
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=2" rel="noopener"><code>0:02</code> <span>Production-Safe Built-In Observability Portal</span></a></li>
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=40" rel="noopener"><code>0:40</code> <span>125 Prometheus Metrics, 7 Alerts &amp; Grafana Dashboard</span></a></li>
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=69" rel="noopener"><code>1:09</code> <span>Correlated OTLP/HTTP Traces, Logs &amp; Metrics</span></a></li>
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=102" rel="noopener"><code>1:42</code> <span>Hardening Web Console &amp; Health Probes Per Environment</span></a></li>
+            <li><a href="https://youtu.be/aoxDobAdqi4?t=125" rel="noopener"><code>2:05</code> <span>Deploy with OTLP &amp; Next in the Series</span></a></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>
+            <span class="card-icon-wrap" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></span>
+            <span>Included Ops Assets</span>
+          </h3>
+          <p>
+            Enable pure-Rust OTLP export with one env var and drop the bundled alerts and dashboard straight into Prometheus and Grafana.
+          </p>
+          <ul class="card-list">
+            <li>OTLP export: <code>OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 strata-node start</code></li>
+            <li>Alerts: <code>deploy/observability/prometheus-alerts.yml</code> (7 rules)</li>
+            <li>Dashboard: <code>deploy/observability/grafana-dashboard.json</code> (7 panels)</li>
+          </ul>
+          <div style="margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px;">
+            <a class="inline-link" href="https://youtu.be/aoxDobAdqi4" rel="noopener">
+              <span>Watch Episode 5 on YouTube</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </a>
+            <a class="inline-link" href="https://github.com/bradwestness/stratadb/tree/main/deploy/observability" rel="noopener">
+              <span>Browse deploy/observability/</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
