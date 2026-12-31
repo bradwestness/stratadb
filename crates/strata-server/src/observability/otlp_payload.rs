@@ -152,6 +152,13 @@ pub(crate) fn build_metrics_payload(
     append_partition_metrics(&mut metrics, &partitions, now_ns);
     append_histogram_metrics(&mut metrics, ctx, start_ns, now_ns);
     append_counter_metrics(&mut metrics, ctx, start_ns, now_ns);
+    super::dr_metrics::append_dr_otlp_metrics(
+        &mut metrics,
+        &ctx.node_id,
+        &m.dr.snapshot(),
+        start_ns,
+        now_ns,
+    );
 
     json!({
         "resourceMetrics": [{

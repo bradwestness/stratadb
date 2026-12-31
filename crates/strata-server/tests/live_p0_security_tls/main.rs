@@ -382,6 +382,7 @@ pub(crate) async fn start_mtls_two_node_cluster() -> (TempDir, RunningNode, Runn
             security: Some(build_mtls_security(&paths, &client_sub)),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     };
     let n2 = RunningNode::start_with_listener(make_cfg("n2", "az-b", &j2_dir, false), l2)
         .await

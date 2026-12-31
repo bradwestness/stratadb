@@ -14,7 +14,6 @@ use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::config::CloudJournalReclaim;
-use crate::env::ConfiguredObjectStore;
 use crate::grpc::ServerContext;
 use crate::runtime::base_adoption::OwnerStore;
 
@@ -31,14 +30,13 @@ pub(in crate::runtime) enum ReclaimMode {
 
 impl ReclaimMode {
     pub(in crate::runtime) fn for_context(ctx: &ServerContext) -> Option<Self> {
-        match ctx.env.primary_store() {
-            ConfiguredObjectStore::Filesystem(store) => Some(Self::Filesystem(store.clone())),
-            ConfiguredObjectStore::Cloud(_)
-                if ctx.cloud_journal_reclaim == CloudJournalReclaim::Enabled =>
-            {
-                Some(Self::Pinned)
-            }
-            _ => None,
+        let primary = ctx.env.primary_store();
+        if let Some(store) = primary.as_filesystem() {
+            Some(Self::Filesystem(store.clone()))
+        } else if primary.is_cloud() && ctx.cloud_journal_reclaim == CloudJournalReclaim::Enabled {
+            Some(Self::Pinned)
+        } else {
+            None
         }
     }
 

@@ -8,14 +8,16 @@ use std::sync::Arc;
 use anyhow::Result;
 use strata_node::catalog::{KeyspaceState, list_all_keyspace_schemas, sweep_idle_consumers};
 use strata_node::coord::{LivenessRenewer, LivenessTracker, StormGuard};
-use strata_node::dr::MirrorFlushReport;
+use strata_node::dr::{MirrorFlushReport, ReplicaSyncReport, StandbyReplicaStatus};
 use strata_node::repl::{ReconfigAction, ReconfigPolicy};
 use strata_substrate::{Clock, Env};
 use tokio::sync::Mutex;
 
 use crate::observability::PartitionMetricsSnapshot;
 use crate::observability::prometheus::sample_store_nonblocking;
-use crate::runtime::{discovery_runtime, dr_runtime, expiry_runtime, repl_runtime};
+use crate::runtime::{
+    discovery_runtime, dr_runtime, expiry_runtime, repl_runtime, replica_runtime,
+};
 
 use super::ServerContext;
 use super::test_control::TestHooksState;
@@ -78,6 +80,23 @@ impl ServerContext {
     /// Runs one deterministic DR mirroring pass to `[substrate.secondary]`, if configured.
     pub async fn run_dr_mirror_once(&self) -> Result<Option<MirrorFlushReport>> {
         dr_runtime::mirror_once(self).await
+    }
+
+    /// Returns `true` when this node is running in strictly read-only cross-region replica mode.
+    #[must_use]
+    pub const fn is_read_replica(&self) -> bool {
+        self.read_replica.is_some()
+    }
+
+    /// Runs one deterministic read-only sync pass on the cross-region standby replica, if mounted.
+    pub async fn sync_read_replica_once(&self) -> Result<Option<ReplicaSyncReport>> {
+        replica_runtime::sync_read_replica_once(self).await
+    }
+
+    /// Returns the current cross-region standby replica status and lag telemetry, if mounted.
+    pub async fn read_replica_status(&self) -> Option<StandbyReplicaStatus> {
+        let replica = self.read_replica.as_ref()?.read().await;
+        Some(replica.status(self.env.clock().wall().0))
     }
 
     /// Runs one deterministic replication membership reconciliation pass on the primary owner.

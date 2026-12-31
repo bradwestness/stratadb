@@ -3,6 +3,12 @@
 
 pub mod mirror;
 pub mod profile_switch;
+pub mod replica;
+mod replica_delta;
+mod replica_query;
+mod replica_replay;
+#[cfg(test)]
+mod replica_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +31,10 @@ pub use profile_switch::{
     execute_stateless_profile_switch, find_profile_seal, plan_profile_switch,
     roll_forward_profile_switch, validate_profile_prerequisites,
 };
+pub use replica::{
+    ReplicaSyncReport, StandbyReadReplica, StandbyReplicaConfig, StandbyReplicaStatus,
+};
+pub use replica_delta::{ReplicaDelta, ReplicaSyncCursor};
 
 /// Errors raised by DR mirroring and live tier-profile migrations.
 #[derive(Debug, Error)]
@@ -50,6 +60,12 @@ pub enum DrError {
     InvalidPath(String),
     #[error("CAS conflict while updating head for partition {0:?}")]
     HeadCasConflict(String),
+    #[error(
+        "REPLICA_STALE: standby replica lag ({lag_ms} ms) exceeds requested bound ({max_staleness_ms} ms)"
+    )]
+    ReplicaStale { lag_ms: u64, max_staleness_ms: u64 },
+    #[error("READ_ONLY_REPLICA: standby read replica does not accept writes or linearizable reads")]
+    ReadOnlyReplica { active_region_hint: Option<String> },
     #[error(transparent)]
     Ops(#[from] OpsError),
     #[error(transparent)]

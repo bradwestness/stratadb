@@ -103,6 +103,7 @@ async fn start_two_node_cluster() -> (TempDir, RunningNode, RunningNode) {
             .collect(),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     };
     let n2 = RunningNode::start_with_listener(make_cfg("n2", "az-b", &j2_dir), l2)
         .await
@@ -195,6 +196,7 @@ async fn unapplied_follower_eventual_scan_and_get_many_fail_closed() {
             .collect(),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     };
     let n2 = RunningNode::start_with_listener(cfg_n2, l2)
         .await

@@ -67,6 +67,7 @@ fn stateless_cfg(dir: &std::path::Path, node_id: &str) -> ServerConfig {
             partition_id: "0000000000000001".to_owned(),
             ..NetworkConfig::default()
         },
+        dr: strata_server::DrConfig::default(),
     }
 }
 

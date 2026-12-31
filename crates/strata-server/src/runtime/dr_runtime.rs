@@ -22,12 +22,13 @@ use strata_substrate::{Env, ObjectPath, ObjectStore};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::env::DrMirrorNotifier;
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::observability::ObjectStoreOp;
 
-const DR_MIRROR_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_GENERATION: NonZeroU64 = NonZeroU64::MIN;
 const MAX_CONFIRMED_IMMUTABLE: usize = 200_000;
+const DR_MIRROR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Persistent incremental state for DR mirroring across ticks so confirmed artifacts are never
 /// re-enqueued and bulk immutable backfill cannot starve partition heads or schemas.
@@ -52,48 +53,164 @@ struct InFlightBatch {
     last_immutable_cursor: Option<ObjectPath>,
 }
 
-/// Spawns the periodic secondary-store DR mirroring worker if `[substrate.secondary]` is configured.
+/// Spawns the event-driven secondary-store DR mirroring worker if `[substrate.secondary]` is
+/// configured. Flushes hinted writes immediately (debounced) without bucket-wide `LIST` calls,
+/// and performs a periodic full `LIST` reconciliation on boot and every
+/// `dr.mirror_reconcile_interval_secs` as a safety net.
 pub(super) fn spawn_dr_mirror_task(
     ctx: Arc<ServerContext>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     ctx.env.secondary_store()?;
-    Some(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown_rx) => break,
-                () = tokio::time::sleep(DR_MIRROR_INTERVAL) => {}
-            }
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let step = mirror_once(&ctx);
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown_rx) => break,
-                res = step => {
-                    if let Err(err) = res {
-                        tracing::warn!(error = %err, "DR secondary mirror pass failed");
-                    }
-                }
-            }
-        }
-    }))
+    Some(tokio::spawn(run_dr_mirror_loop(ctx, shutdown_rx)))
 }
 
-/// Runs one deterministic DR mirroring pass from `ctx.env.primary_store()` to
-/// `ctx.env.secondary_store()`. Returns `Ok(None)` when no secondary store is configured.
+async fn run_dr_mirror_loop(ctx: Arc<ServerContext>, mut shutdown_rx: watch::Receiver<bool>) {
+    let reconcile_interval = ctx.dr_config.mirror_reconcile_interval();
+    let debounce = ctx.dr_config.mirror_debounce();
+    run_cancellable_reconcile(&ctx, &mut shutdown_rx).await;
+    while !*shutdown_rx.borrow() {
+        let notifier = ctx.env.dr_mirror_notifier().cloned();
+        let has_pending = ctx.metrics.dr_mirror_pending() > 0;
+        let sleep_dur = if has_pending {
+            reconcile_interval.min(DR_MIRROR_RETRY_INTERVAL)
+        } else {
+            reconcile_interval
+        };
+        let trigger = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => return,
+            () = wait_for_hint(notifier.as_deref()) => MirrorTrigger::Event,
+            () = tokio::time::sleep(sleep_dur) => {
+                if has_pending { MirrorTrigger::RetryPending } else { MirrorTrigger::Reconcile }
+            }
+        };
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        match trigger {
+            MirrorTrigger::Event => {
+                handle_mirror_event(&ctx, notifier.as_deref(), debounce, &mut shutdown_rx).await;
+            }
+            MirrorTrigger::RetryPending => {
+                run_cancellable_event_flush(&ctx, Vec::new(), &mut shutdown_rx).await;
+            }
+            MirrorTrigger::Reconcile => {
+                if let Some(n) = notifier.as_deref() {
+                    let _ = n.take_pending();
+                }
+                run_cancellable_reconcile(&ctx, &mut shutdown_rx).await;
+            }
+        }
+    }
+}
+
+async fn handle_mirror_event(
+    ctx: &ServerContext,
+    notifier: Option<&DrMirrorNotifier>,
+    debounce: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    if !debounce.is_zero() {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return,
+            () = tokio::time::sleep(debounce) => {}
+        }
+    }
+    let (paths, needs_full) =
+        notifier.map_or_else(|| (Vec::new(), true), DrMirrorNotifier::take_pending);
+    if needs_full {
+        run_cancellable_reconcile(ctx, shutdown_rx).await;
+    } else if !paths.is_empty() {
+        run_cancellable_event_flush(ctx, paths, shutdown_rx).await;
+    }
+}
+
+enum MirrorTrigger {
+    Event,
+    RetryPending,
+    Reconcile,
+}
+
+async fn wait_for_hint(notifier: Option<&DrMirrorNotifier>) {
+    match notifier {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn run_cancellable_reconcile(ctx: &ServerContext, shutdown_rx: &mut watch::Receiver<bool>) {
+    let step = mirror_once(ctx);
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {}
+        res = step => {
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "DR secondary mirror reconciliation failed");
+            }
+        }
+    }
+}
+
+async fn run_cancellable_event_flush(
+    ctx: &ServerContext,
+    paths: Vec<ObjectPath>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let step = mirror_paths(ctx, paths);
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {}
+        res = step => {
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "DR secondary event-driven mirror flush failed");
+            }
+        }
+    }
+}
+
+/// Flushes a targeted batch of primary object paths to `ctx.env.secondary_store()` without
+/// performing any bucket-wide `LIST` operation.
+pub(crate) async fn mirror_paths(
+    ctx: &ServerContext,
+    paths: Vec<ObjectPath>,
+) -> Result<Option<MirrorFlushReport>> {
+    let report = mirror_path_set(ctx, paths, false).await?;
+    if report.is_some() {
+        ctx.metrics.dr.record_mirror_event_flush();
+    }
+    Ok(report)
+}
+
+/// Runs one full-bucket `LIST` reconciliation DR mirroring pass from `ctx.env.primary_store()`
+/// to `ctx.env.secondary_store()`. Returns `Ok(None)` when no secondary store is configured.
 pub(crate) async fn mirror_once(ctx: &ServerContext) -> Result<Option<MirrorFlushReport>> {
-    let Some(secondary) = ctx.env.secondary_store() else {
+    if ctx.env.secondary_store().is_none() {
         return Ok(None);
-    };
+    }
     let primary = ctx.env.primary_store();
     let list_start = Instant::now();
     let list_res = list_all_primary_paths(primary).await;
     ctx.metrics
         .record_object_store_op(ObjectStoreOp::List, list_start.elapsed(), list_res.is_ok());
     let paths = list_res?;
+    let report = mirror_path_set(ctx, paths, true).await?;
+    if report.is_some() {
+        ctx.metrics.dr.record_mirror_reconcile_flush();
+    }
+    Ok(report)
+}
+
+async fn mirror_path_set(
+    ctx: &ServerContext,
+    paths: Vec<ObjectPath>,
+    update_resume_cursor: bool,
+) -> Result<Option<MirrorFlushReport>> {
+    let Some(secondary) = ctx.env.secondary_store() else {
+        return Ok(None);
+    };
+    let primary = ctx.env.primary_store();
     let (metadata_paths, immutable_paths) = partition_mirror_paths(paths);
 
     let mut state = ctx.dr_mirror.lock().await;
@@ -105,13 +222,16 @@ pub(crate) async fn mirror_once(ctx: &ServerContext) -> Result<Option<MirrorFlus
         last_immutable_cursor: None,
     };
 
-    // Priority 1: mirror updated partition heads and keyspace schemas before bulk immutable objects.
     for path in metadata_paths {
         enqueue_metadata_path(primary, &mut state, path, &mut batch).await?;
     }
 
-    // Priority 2: mirror unconfirmed immutable objects, resuming after the previous cursor if capped.
-    enqueue_immutable_paths(&mut state, immutable_paths, &mut batch)?;
+    enqueue_immutable_paths(
+        &mut state,
+        immutable_paths,
+        update_resume_cursor,
+        &mut batch,
+    )?;
     ctx.metrics
         .set_dr_mirror_pending(state.mirror.stats().pending);
 
@@ -124,7 +244,7 @@ pub(crate) async fn mirror_once(ctx: &ServerContext) -> Result<Option<MirrorFlus
             report.failed == 0,
         );
     }
-    confirm_flushed_items(&mut state, batch);
+    confirm_flushed_items(&mut state, batch, update_resume_cursor);
     ctx.metrics
         .set_dr_mirror_pending(state.mirror.stats().pending);
     Ok(Some(report))
@@ -228,9 +348,14 @@ async fn enqueue_schema_metadata<S: ObjectStore>(
 fn enqueue_immutable_paths(
     state: &mut DrMirrorState,
     immutable_paths: Vec<ObjectPath>,
+    use_resume_cursor: bool,
     batch: &mut InFlightBatch,
 ) -> Result<()> {
-    let resume_after = state.immutable_resume_after.clone();
+    let resume_after = if use_resume_cursor {
+        state.immutable_resume_after.clone()
+    } else {
+        None
+    };
     for path in immutable_paths {
         if resume_after
             .as_ref()
@@ -258,7 +383,11 @@ fn enqueue_immutable_paths(
     Ok(())
 }
 
-fn confirm_flushed_items(state: &mut DrMirrorState, batch: InFlightBatch) {
+fn confirm_flushed_items(
+    state: &mut DrMirrorState,
+    batch: InFlightBatch,
+    update_resume_cursor: bool,
+) {
     for (pid, rev, mirror_key) in batch.heads {
         if !state.mirror.is_pending(&mirror_key) {
             let entry = state.mirrored_heads.entry(pid).or_insert(0);
@@ -281,11 +410,13 @@ fn confirm_flushed_items(state: &mut DrMirrorState, batch: InFlightBatch) {
             state.confirmed_immutable.insert(raw);
         }
     }
-    state.immutable_resume_after = if batch.hit_queue_full {
-        batch.last_immutable_cursor
-    } else {
-        None
-    };
+    if update_resume_cursor {
+        state.immutable_resume_after = if batch.hit_queue_full {
+            batch.last_immutable_cursor
+        } else {
+            None
+        };
+    }
 }
 
 fn accept_enqueue(res: Result<bool, DrError>) -> Result<bool> {

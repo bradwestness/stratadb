@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
 use super::auth::{GrpcPeerInfo, extract_grpc_peer_info};
+use super::data_service::replica_ops::ensure_not_read_replica;
 use super::{
     ServerContext, map_coord_error, map_proto_error, upgrade_active_ctx, wait_for_shutdown,
 };
@@ -61,6 +62,9 @@ async fn auth_ks(
         .filter(|s| !s.is_empty())
         .unwrap_or(strata_proto::validate::DEFAULT_NAMESPACE);
     ctx.authorize_grpc(meta, peer, ns, None, level).await?;
+    if level != AccessLevel::Read {
+        ensure_not_read_replica(ctx)?;
+    }
     Ok(())
 }
 
@@ -77,6 +81,9 @@ async fn auth_ns(
         namespace
     };
     ctx.authorize_grpc(meta, peer, ns, None, level).await?;
+    if level != AccessLevel::Read {
+        ensure_not_read_replica(ctx)?;
+    }
     Ok(())
 }
 
@@ -325,6 +332,7 @@ impl StrataAdmin for StrataAdminService {
             AccessLevel::Read,
         )
         .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = ensure_consumer_op(&tracked.ctx, req, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -381,6 +389,7 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = drain_node_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -397,6 +406,7 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = scrub_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -413,6 +423,7 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp =
             restore_to_point_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
@@ -430,6 +441,7 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = restore_cluster_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -446,6 +458,7 @@ impl StrataAdmin for StrataAdminService {
             .ctx
             .authorize_grpc_cluster_admin(&meta, &peer)
             .await?;
+        ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = Box::pin(unsafe_recover_op(
             &tracked.ctx,

@@ -19,6 +19,8 @@ fn empty_start_args() -> StartArgs {
         advertise_addr: None,
         peers: Vec::new(),
         partition_id: None,
+        dr_role: None,
+        active_region_endpoint: None,
     }
 }
 

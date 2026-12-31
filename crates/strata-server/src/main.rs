@@ -13,8 +13,9 @@ use strata_node::{NodeConfig, TierProfile};
 use strata_server::healthcheck::{default_readyz_url, probe_ready, wait_for_shutdown_signal};
 use strata_server::observability::{LogFormat, OtlpConfig, init_tracing};
 use strata_server::{
-    CliLogAdapter, CliTierProfile, LogAdapterKind, LogDeviceConfig, NetworkConfig, RunningNode,
-    ServerConfig, SubstrateSection, WebUiMode, dev_config, parse_peer_arg, parse_store_url,
+    CliLogAdapter, CliTierProfile, DrConfig, DrRole, LogAdapterKind, LogDeviceConfig,
+    NetworkConfig, RunningNode, ServerConfig, SubstrateSection, WebUiMode, dev_config,
+    parse_peer_arg, parse_store_url,
 };
 use strata_substrate::{Env, ObjectStore};
 use uuid::Uuid;
@@ -141,6 +142,14 @@ struct StartArgs {
     /// Partition identifier hosted by this node.
     #[arg(long, env = "STRATA_PARTITION_ID")]
     partition_id: Option<String>,
+
+    /// Disaster-recovery role (`active` or `read-replica`).
+    #[arg(long, env = "STRATA_DR_ROLE", value_enum)]
+    dr_role: Option<DrRole>,
+
+    /// Active-region gRPC endpoint hint advertised by read-only replicas.
+    #[arg(long, env = "STRATA_ACTIVE_REGION_ENDPOINT")]
+    active_region_endpoint: Option<String>,
 }
 
 fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
@@ -174,6 +183,7 @@ fn resolve_start_config(args: StartArgs) -> Result<ServerConfig> {
                 log: None,
             },
             network: NetworkConfig::default(),
+            dr: DrConfig::default(),
         }
     };
 
@@ -229,6 +239,12 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, args: StartArgs) -> Result<()> {
     for raw_peer in args.peers {
         let (id, addr) = parse_peer_arg(&raw_peer)?;
         cfg.network.peers.insert(id, addr);
+    }
+    if let Some(role) = args.dr_role {
+        cfg.dr.role = role;
+    }
+    if let Some(endpoint) = args.active_region_endpoint {
+        cfg.dr.active_region_endpoint = Some(endpoint);
     }
     Ok(())
 }
