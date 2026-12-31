@@ -59,10 +59,13 @@ pub(super) async fn run_subscribe_loop(
     tx: mpsc::Sender<Result<v1::SubscribeItem, Status>>,
 ) {
     let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-    if cfg.partition_id == tracked.ctx.partition_id
-        && cfg.namespace == tracked.ctx.namespace
-        && cfg.keyspace == tracked.ctx.keyspace
-        && let Some(stateless) = tracked.ctx.stateless.read().await.clone()
+    if let Some(stateless) = super::feed_proto::resolve_stateless_for_stream(
+        &tracked.ctx,
+        &cfg.namespace,
+        &cfg.keyspace,
+        &cfg.partition_id,
+    )
+    .await
     {
         super::data_service::oblog::feed::run_oblog_subscribe_loop(
             &tracked.ctx,
@@ -205,16 +208,17 @@ async fn init_subscribe_state(
         .await;
         return None;
     }
-    let local_replica = if let Some(ref part) = dynamic_part {
-        Some(Arc::clone(&part.replica))
-    } else if cfg.partition_id == ctx.partition_id
-        && cfg.namespace == ctx.namespace
-        && cfg.keyspace == ctx.keyspace
-    {
-        ctx.replica.clone()
-    } else {
-        None
-    };
+    let local_replica =
+        if let Some((_, replica, _)) = dynamic_part.as_ref().and_then(|p| p.as_full()) {
+            Some(Arc::clone(replica))
+        } else if cfg.partition_id == ctx.partition_id
+            && cfg.namespace == ctx.namespace
+            && cfg.keyspace == ctx.keyspace
+        {
+            ctx.replica.clone()
+        } else {
+            None
+        };
 
     let head = tokio::select! {
         biased;
@@ -350,9 +354,9 @@ async fn read_next_batch(
         max_entries: cfg.max_batch_size,
         feed_images: cfg.feed_images,
     };
-    if let Some(ref part) = st.dynamic_part {
+    if let Some((env, _, _)) = st.dynamic_part.as_ref().and_then(|p| p.as_full()) {
         read_feed_batch(
-            part.env.as_ref(),
+            env.as_ref(),
             st.head.as_ref(),
             st.local_replica.as_deref(),
             &req,

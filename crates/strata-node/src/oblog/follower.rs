@@ -6,15 +6,22 @@
 //! write quorums or serving uncommitted entries.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use bytes::Bytes;
-use strata_substrate::{Epoch, LogPosition};
+use strata_substrate::{Env, Epoch, LogPosition};
 
 use crate::archive::ArchivePartition;
 use crate::coord::{LivenessRecord, PartitionHead};
 use crate::doc::{DocLogRecord, DocumentExpiry};
 use crate::repl::{StleKind, decode_stle};
+use crate::sst::{BaseSnapshot, manifest::ManifestScope};
 
+use super::cache::{
+    DEFAULT_OBLOG_MAX_CACHED_BYTES, DEFAULT_OBLOG_MAX_COMMITTED_FRAMES, OblogLruCache,
+    OblogOverlayEntry,
+};
+use super::storage::record_to_warm;
 use super::{CommittedOblogFrame, OblogError, OblogOwner};
 
 /// Default warm follower count for `memory-object` partitions (`specs/protocol.md` §6).
@@ -37,34 +44,58 @@ pub struct WarmDocument {
 ///
 /// Guarantees:
 /// - Applies strictly committed frames (`position <= commit_index`) in contiguous order.
+/// - Retains unfolded mutations (`position > base_applied_position`) in `overlay` so LRU
+///   eviction of cold SST cache entries can never regress reads back to stale SST versions.
+/// - Prunes `overlay` entries once the SST base manifest advances past their position.
 /// - Rejects uncommitted frames, gaps, epoch regressions, wrong-partition frames, and bad CRCs.
-/// - Never participates in write quorums or acknowledges writes.
 #[derive(Clone, Debug)]
 pub struct OblogFollower {
     partition_id: String,
     partition_frame_id: u64,
     applied_epoch: Epoch,
     applied_position: LogPosition,
+    base_applied_position: LogPosition,
     commit_index: LogPosition,
-    hot_docs: BTreeMap<Bytes, WarmDocument>,
+    overlay: BTreeMap<Bytes, OblogOverlayEntry>,
+    read_cache: OblogLruCache,
+    max_committed_frames: usize,
     committed: Vec<CommittedOblogFrame>,
 }
 
 impl OblogFollower {
-    /// Creates an empty warm follower for `partition_id`.
+    /// Creates an empty warm follower for `partition_id` starting at `LogPosition(0)`.
     pub fn new(partition_id: impl Into<String>) -> Result<Self, OblogError> {
+        Self::new_at_base(partition_id, Epoch(0), LogPosition(0))
+    }
+
+    /// Creates a warm follower anchored at an existing folded SST base (`base_applied_position`),
+    /// allowing catch-up to start at `base_applied_position + 1` after SST folding, splits, or
+    /// profile switches without hitting a log-position gap.
+    pub fn new_at_base(
+        partition_id: impl Into<String>,
+        base_epoch: Epoch,
+        base_applied_position: LogPosition,
+    ) -> Result<Self, OblogError> {
         let partition_id = partition_id.into();
         let partition = ArchivePartition::parse(&partition_id)
             .ok_or_else(|| OblogError::InvalidPartition(partition_id.clone()))?;
         Ok(Self {
             partition_id,
             partition_frame_id: partition.frame_id(),
-            applied_epoch: Epoch(0),
-            applied_position: LogPosition(0),
-            commit_index: LogPosition(0),
-            hot_docs: BTreeMap::new(),
+            applied_epoch: base_epoch,
+            applied_position: base_applied_position,
+            base_applied_position,
+            commit_index: base_applied_position,
+            overlay: BTreeMap::new(),
+            read_cache: OblogLruCache::new(DEFAULT_OBLOG_MAX_CACHED_BYTES),
+            max_committed_frames: DEFAULT_OBLOG_MAX_COMMITTED_FRAMES,
             committed: Vec::new(),
         })
+    }
+
+    /// Configures the bounded LRU byte budget for this warm follower's cold SST read cache.
+    pub fn set_max_cached_bytes(&mut self, max_bytes: usize) {
+        self.read_cache.set_max_bytes(max_bytes);
     }
 
     /// Returns the partition ID tailed by this warm follower.
@@ -97,16 +128,92 @@ impl OblogFollower {
         LogPosition(self.applied_position.0.saturating_add(1))
     }
 
-    /// Serves a sub-millisecond in-memory `EVENTUAL` read directly from the warm cache (`O2`).
+    /// Serves a sub-millisecond in-memory `EVENTUAL` read directly from overlay or warm cache (`O2`).
     #[must_use]
     pub fn get_eventual(&self, key: &[u8]) -> Option<&WarmDocument> {
-        self.hot_docs.get(key)
+        if let Some(entry) = self.overlay.get(key) {
+            return match entry {
+                OblogOverlayEntry::Put(doc) => Some(doc),
+                OblogOverlayEntry::Delete { .. } => None,
+            };
+        }
+        self.read_cache.peek(key)
     }
 
-    /// Returns all warm cached documents in key order.
+    /// Serves an `EVENTUAL` read checking the unfolded overlay first, then the bounded LRU read
+    /// cache, and finally the folded SST base on a cold cache miss (`O2`).
+    ///
+    /// Advances `base_applied_position` and prunes folded overlay entries/tombstones whenever the
+    /// loaded SST manifest covers newer positions.
+    pub async fn get_eventual_merged<E: Env>(
+        &mut self,
+        env: &E,
+        generation: NonZeroU64,
+        key: &[u8],
+    ) -> Result<Option<WarmDocument>, OblogError> {
+        if let Some(entry) = self.overlay.get(key) {
+            return Ok(match entry {
+                OblogOverlayEntry::Put(doc) => Some(doc.clone()),
+                OblogOverlayEntry::Delete { .. } => None,
+            });
+        }
+        if let Some(doc) = self.read_cache.get(key) {
+            return Ok(Some(doc.clone()));
+        }
+        let scope = ManifestScope::new(generation, &self.partition_id)
+            .map_err(crate::doc::FoldError::Manifest)?;
+        let snapshot = BaseSnapshot::load(env, scope)
+            .await
+            .map_err(crate::doc::FoldError::Objects)?;
+        self.advance_base(snapshot.applied_position());
+        let Some(rec) = snapshot
+            .get(key)
+            .await
+            .map_err(crate::doc::FoldError::Objects)?
+        else {
+            return Ok(None);
+        };
+        let Some(warm) = record_to_warm(&rec) else {
+            return Ok(None);
+        };
+        self.read_cache
+            .insert(Bytes::copy_from_slice(key), warm.clone());
+        Ok(Some(warm))
+    }
+
+    /// Advances the known folded SST base position and prunes overlay entries & tombstones now
+    /// durably covered by SSTs, keeping follower memory bounded.
+    pub fn advance_base(&mut self, sst_applied_position: LogPosition) {
+        if sst_applied_position <= self.base_applied_position {
+            return;
+        }
+        self.base_applied_position = sst_applied_position;
+        self.overlay.retain(|_, entry| match entry {
+            OblogOverlayEntry::Put(doc) => doc.position > sst_applied_position,
+            OblogOverlayEntry::Delete { position, .. } => *position > sst_applied_position,
+        });
+        self.read_cache.clear();
+    }
+
+    /// Returns a snapshot of currently resident warm documents (cache merged with overlay) in key order.
     #[must_use]
-    pub const fn documents(&self) -> &BTreeMap<Bytes, WarmDocument> {
-        &self.hot_docs
+    pub fn documents(&self) -> BTreeMap<Bytes, WarmDocument> {
+        let mut docs: BTreeMap<Bytes, WarmDocument> = self
+            .read_cache
+            .iter()
+            .map(|(k, d)| (k.clone(), d.clone()))
+            .collect();
+        for (k, entry) in &self.overlay {
+            match entry {
+                OblogOverlayEntry::Put(doc) => {
+                    docs.insert(k.clone(), doc.clone());
+                }
+                OblogOverlayEntry::Delete { .. } => {
+                    docs.remove(k);
+                }
+            }
+        }
+        docs
     }
 
     /// Returns all applied committed frames in ascending position order.
@@ -116,10 +223,6 @@ impl OblogFollower {
     }
 
     /// Validates and applies one committed `STLE` frame received over a `Follow` stream (`O2`).
-    ///
-    /// Returns `Ok(true)` if the frame advanced `applied_position`, `Ok(false)` if it was an
-    /// already-applied duplicate (`position <= applied_position`), or `Err` on any safety
-    /// violation (uncommitted frame, gap, epoch regression, wrong partition, or corrupt CRC).
     pub fn apply_committed_stle(
         &mut self,
         raw_stle: Bytes,
@@ -179,11 +282,31 @@ impl OblogFollower {
             payload: frame.payload,
             raw_stle,
         });
+        if self.committed.len() > self.max_committed_frames {
+            let excess = self
+                .committed
+                .len()
+                .saturating_sub(self.max_committed_frames);
+            self.committed.drain(0..excess);
+        }
         Ok(true)
     }
 
     /// Catches up synchronously from an in-process [`OblogOwner`]'s committed history.
+    ///
+    /// Automatically advances the follower's SST base whenever the owner has folded past
+    /// `self.base_applied_position` (keeping memory bounded and preventing catch-up gaps after
+    /// owner tail trimming).
     pub fn catch_up_from_owner(&mut self, owner: &OblogOwner) -> Result<usize, OblogError> {
+        let owner_base = owner.base_applied_position();
+        if owner.has_sst_base() && owner_base > self.base_applied_position {
+            self.advance_base(owner_base);
+            if self.applied_position < owner_base {
+                self.applied_position = owner_base;
+                self.commit_index = self.commit_index.max(owner_base);
+                self.committed.clear();
+            }
+        }
         let commit_index = owner.commit_index();
         let mut applied = 0usize;
         for frame in owner.committed_frames_from(self.next_follow_position()) {
@@ -200,19 +323,27 @@ impl OblogFollower {
             .iter()
             .filter_map(crate::doc::CommittedMutation::effect_with_expiry)
         {
+            self.read_cache.remove(key);
             if let Some((json, expiry)) = value {
-                self.hot_docs.insert(
+                self.overlay.insert(
                     key.clone(),
-                    WarmDocument {
+                    OblogOverlayEntry::Put(WarmDocument {
                         json: json.clone(),
                         epoch,
                         position,
                         updated_at_micros: record.updated_at_micros,
                         expiry,
-                    },
+                    }),
                 );
             } else {
-                self.hot_docs.remove(key);
+                self.overlay.insert(
+                    key.clone(),
+                    OblogOverlayEntry::Delete {
+                        epoch,
+                        position,
+                        updated_at_micros: record.updated_at_micros,
+                    },
+                );
             }
         }
     }

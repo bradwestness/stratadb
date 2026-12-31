@@ -30,18 +30,82 @@ pub(crate) async fn ensure_local_partition_owner(
     key: &DispatcherKey,
 ) -> Result<LocalPartitionMeta, Status> {
     if let Some(part) = ctx.partitions.find_by_id(&key.partition_id).await {
-        if part.namespace != key.namespace || part.keyspace != key.keyspace {
+        return check_dynamic_partition_owner(&part, key).await;
+    }
+    if key.partition_id == ctx.partition_id
+        && key.namespace == ctx.namespace
+        && key.keyspace == ctx.keyspace
+    {
+        return check_primary_partition_owner(ctx, key).await;
+    }
+    Err(not_owner_status(
+        String::new(),
+        Vec::new(),
+        format!(
+            "partition {:?} ({}/{}) is not owned by this node",
+            key.partition_id, key.namespace, key.keyspace
+        ),
+    ))
+}
+
+async fn check_dynamic_partition_owner(
+    part: &crate::grpc::partitions::MountedPartition,
+    key: &DispatcherKey,
+) -> Result<LocalPartitionMeta, Status> {
+    if part.namespace != key.namespace || part.keyspace != key.keyspace {
+        return Err(not_owner_status(
+            String::new(),
+            Vec::new(),
+            format!(
+                "partition {:?} does not belong to {}/{}",
+                key.partition_id, key.namespace, key.keyspace
+            ),
+        ));
+    }
+    if let Some(stateless) = part.as_stateless() {
+        let guard = stateless.owner.lock().await;
+        if guard.is_stepped_down() {
             return Err(not_owner_status(
                 String::new(),
                 Vec::new(),
-                format!(
-                    "partition {:?} does not belong to {}/{}",
-                    key.partition_id, key.namespace, key.keyspace
-                ),
+                format!("stateless partition {:?} owner fenced", key.partition_id),
             ));
         }
+        return Ok(LocalPartitionMeta {
+            epoch: guard.head().epoch.0,
+            tip: guard.commit_index(),
+        });
+    }
+    let Some((_, replica, store)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
+    let (stepped_down, epoch) = {
+        let guard = store.lock().await;
+        (
+            guard.owner().is_stepped_down(),
+            guard.owner().head().epoch.0,
+        )
+    };
+    if stepped_down {
+        return Err(not_owner_status(
+            String::new(),
+            Vec::new(),
+            format!("partition {:?} owner stepped down", key.partition_id),
+        ));
+    }
+    Ok(LocalPartitionMeta {
+        epoch,
+        tip: replica.commit_index().await,
+    })
+}
+
+async fn check_primary_partition_owner(
+    ctx: &ServerContext,
+    key: &DispatcherKey,
+) -> Result<LocalPartitionMeta, Status> {
+    if let Some(store_arc) = ctx.owner_store().await {
         let (stepped_down, epoch) = {
-            let guard = part.store.lock().await;
+            let guard = store_arc.lock().await;
             (
                 guard.owner().is_stepped_down(),
                 guard.owner().head().epoch.0,
@@ -54,51 +118,26 @@ pub(crate) async fn ensure_local_partition_owner(
                 format!("partition {:?} owner stepped down", key.partition_id),
             ));
         }
-        let tip = part.replica.commit_index().await;
+        let tip = match ctx.replica.as_deref() {
+            Some(r) => r.commit_index().await,
+            None => LogPosition(0),
+        };
         return Ok(LocalPartitionMeta { epoch, tip });
     }
-
-    if key.partition_id == ctx.partition_id
-        && key.namespace == ctx.namespace
-        && key.keyspace == ctx.keyspace
-    {
-        if let Some(store_arc) = ctx.owner_store().await {
-            let (stepped_down, epoch) = {
-                let guard = store_arc.lock().await;
-                (
-                    guard.owner().is_stepped_down(),
-                    guard.owner().head().epoch.0,
-                )
-            };
-            if stepped_down {
-                return Err(not_owner_status(
-                    String::new(),
-                    Vec::new(),
-                    format!("partition {:?} owner stepped down", key.partition_id),
-                ));
-            }
-            let tip = match ctx.replica.as_deref() {
-                Some(r) => r.commit_index().await,
-                None => LogPosition(0),
-            };
-            return Ok(LocalPartitionMeta { epoch, tip });
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        let guard = stateless.owner.lock().await;
+        if guard.is_stepped_down() {
+            return Err(not_owner_status(
+                String::new(),
+                Vec::new(),
+                format!("stateless partition {:?} owner fenced", key.partition_id),
+            ));
         }
-        if let Some(stateless) = ctx.stateless.read().await.clone() {
-            let guard = stateless.owner.lock().await;
-            if guard.is_stepped_down() {
-                return Err(not_owner_status(
-                    String::new(),
-                    Vec::new(),
-                    format!("stateless partition {:?} owner fenced", key.partition_id),
-                ));
-            }
-            return Ok(LocalPartitionMeta {
-                epoch: guard.head().epoch.0,
-                tip: guard.commit_index(),
-            });
-        }
+        return Ok(LocalPartitionMeta {
+            epoch: guard.head().epoch.0,
+            tip: guard.commit_index(),
+        });
     }
-
     Err(not_owner_status(
         String::new(),
         Vec::new(),
@@ -182,8 +221,14 @@ async fn ingest_dynamic_partition(
             ),
         ));
     }
+    if let Some(stateless) = part.as_stateless() {
+        return ingest_stateless_oblog_partition(key, stateless, disp).await;
+    }
+    let Some((env, replica, store)) = part.as_full() else {
+        return Err(Status::internal("unexpected dynamic partition backend"));
+    };
     let head: PartitionHead = {
-        let guard = part.store.lock().await;
+        let guard = store.lock().await;
         if guard.owner().is_stepped_down() {
             return Err(not_owner_status(
                 String::new(),
@@ -194,10 +239,10 @@ async fn ingest_dynamic_partition(
         guard.owner().head().clone()
     };
     let _ = disp
-        .ingest_from_log(part.env.as_ref(), Some(&head), Some(part.replica.as_ref()))
+        .ingest_from_log(env.as_ref(), Some(&head), Some(replica.as_ref()))
         .await
         .map_err(|e| map_feed_error(&e))?;
-    let tip = part.replica.commit_index().await;
+    let tip = replica.commit_index().await;
     Ok(LocalPartitionMeta {
         epoch: head.epoch.0,
         tip,
@@ -310,9 +355,11 @@ pub(crate) async fn persist_dead_letter_record(
         .partitions
         .list_for_keyspace(&key.namespace, &dlq_ks)
         .await;
-    if let Some(part) = mounted.into_iter().next() {
-        let mut store = part.store.lock().await;
-        match write_dead_letter(part.env.as_ref(), &mut store, &dl.change.key, &poison_doc).await {
+    if let Some(part) = mounted.into_iter().next()
+        && let Some((env, _, store_arc)) = part.as_full()
+    {
+        let mut store = store_arc.lock().await;
+        match write_dead_letter(env.as_ref(), &mut store, &dl.change.key, &poison_doc).await {
             Ok(_) | Err(DocError::IdempotencyConflict { .. }) => return Ok(()),
             Err(e) => return Err(map_doc_error(&e)),
         }
@@ -373,10 +420,8 @@ pub(crate) fn live_partition_tip_nonblocking(
         }
     }
     for part in ctx.partitions.list_all_active_nonblocking() {
-        if part.partition_id == partition_id
-            && let Ok(guard) = part.store.try_lock()
-        {
-            return Some(guard.last_mutation_position().0);
+        if part.partition_id == partition_id {
+            return part.live_tip_nonblocking();
         }
     }
     None

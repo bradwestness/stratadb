@@ -33,6 +33,8 @@ pub(super) async fn emit_initial_snapshot(
 ) -> Option<LogPosition> {
     let cut_pos = if let Some(cut) = initial_cut {
         emit_cut_for_partition(tracked, dynamic_part, cut, cfg, shutdown_rx, tx).await?
+    } else if let Some(stateless) = dynamic_part.and_then(|p| p.as_stateless().cloned()) {
+        emit_oblog_initial(tracked, &stateless, cfg, shutdown_rx, tx).await?
     } else if dynamic_part.is_none()
         && let Some(stateless) = tracked.ctx.stateless.read().await.clone()
     {
@@ -64,9 +66,8 @@ async fn emit_cut_for_partition(
     shutdown_rx: &mut watch::Receiver<bool>,
     tx: &mpsc::Sender<Result<v1::WatchItem, Status>>,
 ) -> Option<LogPosition> {
-    if let Some(part) = dynamic_part {
-        emit_store_initial_from_cut(&tracked.ctx, part.env.as_ref(), &cut, cfg, shutdown_rx, tx)
-            .await
+    if let Some((env, _, _)) = dynamic_part.and_then(|p| p.as_full()) {
+        emit_store_initial_from_cut(&tracked.ctx, env.as_ref(), &cut, cfg, shutdown_rx, tx).await
     } else {
         emit_store_initial_from_cut(
             &tracked.ctx,
@@ -155,8 +156,18 @@ async fn emit_oblog_initial(
         if guard.is_stepped_down() {
             None
         } else {
-            let list: Vec<StoredDocument> = guard
-                .documents()
+            let merged = match guard
+                .scan_range_docs_merged(tracked.ctx.env.as_ref(), &[], &[])
+                .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    drop(guard);
+                    send_watch_error(tx, map_oblog_error(&err), shutdown_rx).await;
+                    return None;
+                }
+            };
+            let list: Vec<StoredDocument> = merged
                 .iter()
                 .filter(|(k, w)| {
                     !w.expiry.is_expired(now_us)

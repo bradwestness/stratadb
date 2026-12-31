@@ -30,7 +30,7 @@ mod history;
 mod index_scan;
 mod index_write;
 mod mutation;
-pub(super) mod oblog;
+pub(crate) mod oblog;
 mod reads;
 pub(crate) mod replica_ops;
 pub(crate) mod routing_guard;

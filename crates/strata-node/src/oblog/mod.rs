@@ -7,17 +7,28 @@
 //! - Strict contiguous `seq` prefix commit visibility (gaps never hide acknowledged writes)
 //! - First-gap `STFN` create-only fencing on takeover so deposed owners stop immediately (`I1`–`I4`).
 
+mod cache;
 mod follower;
 mod owner;
+mod owner_frames;
 mod read_index;
+mod scan;
+mod storage;
 mod takeover;
 
+pub use cache::{
+    DEFAULT_OBLOG_FOLD_THRESHOLD_BYTES, DEFAULT_OBLOG_FOLD_THRESHOLD_ENTRIES,
+    DEFAULT_OBLOG_MAX_CACHED_BYTES, DEFAULT_OBLOG_MAX_COMMITTED_FRAMES, OblogLruCache,
+    OblogMemoryPolicy, OblogOverlayEntry,
+};
 pub use follower::{
     DEFAULT_MEMORY_OBJECT_FOLLOWERS, MAX_MEMORY_OBJECT_FOLLOWERS, OblogFollower, WarmDocument,
     select_oblog_takeover_order,
 };
-pub use owner::{OblogOwner, PendingOblogCommit};
+pub use owner::OblogOwner;
+pub use owner_frames::PendingOblogCommit;
 pub use read_index::CoalescedNodeEpochChecker;
+pub use storage::OblogExpirySweepReport;
 pub use takeover::{OblogTakeoverOutcome, takeover_oblog_partition};
 
 use std::num::NonZeroU64;
@@ -152,6 +163,8 @@ pub enum OblogError {
     Repl(#[from] ReplError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Fold(#[from] crate::doc::FoldError),
 }
 
 pub(super) fn require_stateless_profile(profile: TierProfile) -> Result<(), OblogError> {

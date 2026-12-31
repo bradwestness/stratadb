@@ -134,6 +134,12 @@ impl ServerContext {
         expiry_runtime::sweep_all_once(self).await
     }
 
+    /// Folds dirty stateless `oblog` overlays into SST manifests across all mounted stateless
+    /// partitions on this node, returning the number of partitions folded.
+    pub async fn run_stateless_fold_once(&self, force: bool) -> Result<usize> {
+        crate::runtime::oblog_runtime::fold_all_stateless_once(self, force).await
+    }
+
     /// Runs idle consumer cleanup across all active catalog keyspaces using the default
     /// `DEFAULT_CONSUMER_GROUP_TTL_MS`, unmounting internal lease/dead-letter keyspaces for
     /// dropped groups and returning the total number of dropped consumer groups.
@@ -225,8 +231,22 @@ impl ServerContext {
             if part.partition_id == self.partition_id {
                 continue;
             }
-            if let Some(snap) = sample_store_nonblocking(part.partition_id.clone(), &part.store) {
+            if let Some((_, _, store_arc)) = part.as_full()
+                && let Some(snap) = sample_store_nonblocking(part.partition_id.clone(), store_arc)
+            {
                 out.push(snap);
+            } else if let Some(rt) = part.as_stateless()
+                && let Ok(owner) = rt.owner.try_lock()
+            {
+                let head = owner.head();
+                out.push(PartitionMetricsSnapshot {
+                    partition_id: part.partition_id.clone(),
+                    degraded: head.degraded,
+                    epoch: head.epoch.0,
+                    replicas: u64::try_from(head.replicas.len()).unwrap_or(1),
+                    memtable_bytes: owner.overlay_bytes() as u64,
+                    fold_lag_entries: owner.overlay_len() as u64,
+                });
             }
         }
         out
@@ -252,15 +272,22 @@ impl ServerContext {
         {
             let head = owner.head();
             let replicas = u64::try_from(head.replicas.len()).unwrap_or(1);
-            self.metrics
-                .update_primary_partition(head.degraded, head.epoch.0, replicas, 0);
+            let overlay_bytes = owner.overlay_bytes() as u64;
+            let overlay_len = owner.overlay_len() as u64;
+            self.record_memtable_bytes(overlay_bytes);
+            self.metrics.update_primary_partition(
+                head.degraded,
+                head.epoch.0,
+                replicas,
+                overlay_len,
+            );
             return PartitionMetricsSnapshot {
                 partition_id: self.partition_id.clone(),
                 degraded: head.degraded,
                 epoch: head.epoch.0,
                 replicas,
-                memtable_bytes: self.memtable_bytes_nonblocking(),
-                fold_lag_entries: 0,
+                memtable_bytes: overlay_bytes,
+                fold_lag_entries: overlay_len,
             };
         }
         let (degraded, epoch, replicas, fold_lag_entries) = self.metrics.primary_partition_cached();

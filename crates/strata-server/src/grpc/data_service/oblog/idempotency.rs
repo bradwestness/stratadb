@@ -88,6 +88,16 @@ impl OblogCachedOutcome {
     }
 }
 
+fn is_internal_local_index_mutation(m: &CommittedMutation) -> bool {
+    let key = match m {
+        CommittedMutation::Put { key, .. }
+        | CommittedMutation::Patch { key, .. }
+        | CommittedMutation::Delete { key, .. }
+        | CommittedMutation::NoopDelete { key } => key,
+    };
+    strata_node::index::is_local_index_key(key)
+}
+
 /// Cached idempotent commit result for stateless `object`/`memory-object` requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OblogIdemRecord {
@@ -108,6 +118,7 @@ impl OblogIdemRecord {
             outcomes: rec
                 .mutations
                 .iter()
+                .filter(|m| !is_internal_local_index_mutation(m))
                 .map(OblogCachedOutcome::from_committed)
                 .collect(),
         }
@@ -202,8 +213,9 @@ impl OblogIdemRecord {
         return_previous_flags: &[bool],
         return_patch_docs: &[bool],
     ) -> Result<v1::BatchResponse, Status> {
-        let mut results = Vec::with_capacity(self.outcomes.len());
-        for (idx, outcome) in self.outcomes.iter().enumerate() {
+        let count = self.outcomes.len().min(return_previous_flags.len());
+        let mut results = Vec::with_capacity(count);
+        for (idx, outcome) in self.outcomes.iter().take(count).enumerate() {
             let want_prev = return_previous_flags.get(idx).copied().unwrap_or(false);
             let want_doc = return_patch_docs.get(idx).copied().unwrap_or(false);
             results.push(v1::BatchOpResult {
@@ -461,31 +473,17 @@ mod tests {
             position: LogPosition(p),
         };
         let t0 = 1_000_000_000;
-        // Insert "zzz" first, then "mmm", then "000" (lexicographically smallest!).
         cache.record_from_log(ver(1), &put_record("zzz", t0, 1), t0);
         cache.record_from_log(ver(2), &put_record("mmm", t0 + 1, 2), t0 + 1);
         cache.record_from_log(ver(3), &put_record("000", t0 + 2, 3), t0 + 2);
-
-        // Oldest ("zzz") must be evicted; newest ("000") must be retained!
         assert_eq!(cache.len(), 2);
+        let zzz = cache.lookup("zzz", DocRecordKind::Put, 1, t0 + 2).unwrap();
+        let zero = cache.lookup("000", DocRecordKind::Put, 3, t0 + 2).unwrap();
+        assert!(zzz.is_none() && zero.is_some());
+        let exp = t0 + OBLOG_IDEMPOTENCY_WINDOW_US + 100;
         assert!(
             cache
-                .lookup("zzz", DocRecordKind::Put, 1, t0 + 2)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            cache
-                .lookup("000", DocRecordKind::Put, 3, t0 + 2)
-                .unwrap()
-                .is_some()
-        );
-
-        // After 5-minute TTL expires, lookup returns None.
-        let expired_now = t0 + OBLOG_IDEMPOTENCY_WINDOW_US + 100;
-        assert!(
-            cache
-                .lookup("000", DocRecordKind::Put, 3, expired_now)
+                .lookup("000", DocRecordKind::Put, 3, exp)
                 .unwrap()
                 .is_none()
         );

@@ -223,35 +223,31 @@ impl RunningNode {
             bootstrap_archive_task,
         };
         if is_stateless {
-            return running
-                .complete_stateless_startup(node_cfg.default_profile, incarnation)
-                .await;
+            return Box::pin(
+                running.complete_stateless_startup(node_cfg.default_profile, incarnation),
+            )
+            .await;
         }
-        running
-            .complete_startup(partition_head, takeover, cfg.network.group_depth)
-            .await
+        Box::pin(running.complete_startup(partition_head, takeover, cfg.network.group_depth)).await
     }
 
     async fn complete_stateless_startup(
-        mut self,
+        self,
         profile: TierProfile,
         incarnation: std::num::NonZeroU64,
     ) -> Result<Self> {
-        let task = match oblog_runtime::start_stateless(
-            &self.ctx,
-            profile,
-            incarnation,
-            OblogConfig::default(),
-        )
-        .await
+        if let Err(err) =
+            oblog_runtime::start_stateless(&self.ctx, profile, incarnation, OblogConfig::default())
+                .await
         {
-            Ok(task) => task,
-            Err(err) => {
-                let _ = self.shutdown().await;
-                return Err(err);
-            }
-        };
-        self.partition_task = Some(task);
+            let _ = self.shutdown().await;
+            return Err(err);
+        }
+        if let Err(err) = Box::pin(self.ctx.partitions.mount_catalog_on_startup(&self.ctx)).await {
+            let _ = self.shutdown().await;
+            return Err(err);
+        }
+        oblog_runtime::sync_oblog_owned_liveness(&self.ctx).await;
         Ok(self)
     }
 }
@@ -344,7 +340,6 @@ impl RunningNode {
     pub async fn shutdown(mut self) -> Result<()> {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
-        *self.ctx.stateless.write().await = None;
         if let Some(gateway) = self.http_gateway.take() {
             gateway.shutdown().await;
         }
@@ -392,6 +387,9 @@ impl RunningNode {
         self.ctx.trigger_force_cancel();
         self.ctx.drain_rpcs().await;
         let _ = self.ctx.dispatchers.flush_all(&self.ctx).await;
+        *self.ctx.stateless.write().await = None;
+        self.ctx.partitions.unmount_all_on_shutdown().await;
+        self.ctx.oblog_uploaders.shutdown_all().await;
         // Drained mutations can advance the commit index after the periodic sender stops.
         replica_reads::flush_final_commit(&self.ctx).await;
         bootstrap_result?;
@@ -408,6 +406,7 @@ impl Drop for RunningNode {
         self.ctx.set_ready(false);
         self.ctx.trigger_shutdown();
         self.ctx.trigger_force_cancel();
+        self.ctx.oblog_uploaders.abort_all_sync();
         for task in self.bg_tasks.drain(..) {
             task.abort();
         }

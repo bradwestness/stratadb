@@ -84,10 +84,10 @@ pub(super) async fn snapshot_op(
 
     let initial_resume = (!req.resume_after.is_empty()).then_some(req.resume_after);
     let batch_size = req.batch_size as usize;
-    let maybe_stateless = if dynamic_part.is_none() {
-        tracked.ctx.stateless.read().await.clone()
+    let maybe_stateless = if let Some(ref part) = dynamic_part {
+        part.as_stateless().cloned()
     } else {
-        None
+        tracked.ctx.stateless.read().await.clone()
     };
     if let Some(stateless) = maybe_stateless {
         return super::oblog::queries::oblog_snapshot(
@@ -159,12 +159,18 @@ pub(in crate::grpc) async fn capture_cut(
         if *shutdown_rx.borrow() {
             return Err(Status::unavailable("server shutting down"));
         }
+        let Some((env, _, store_arc)) = part.as_full() else {
+            return Err(Status::internal(format!(
+                "partition {} is stateless, expected Full snapshot store",
+                part.partition_id
+            )));
+        };
         let mut guard = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
                 return Err(Status::unavailable("server shutting down"));
             }
-            guard = part.store.lock() => guard,
+            guard = store_arc.lock() => guard,
         };
         if tracked.ctx.is_shutting_down() {
             return Err(Status::unavailable("server shutting down"));
@@ -185,7 +191,7 @@ pub(in crate::grpc) async fn capture_cut(
             () = wait_for_shutdown(shutdown_rx) => {
                 return Err(Status::unavailable("server shutting down"));
             }
-            res = guard.capture_snapshot_cut(part.env.as_ref()) => {
+            res = guard.capture_snapshot_cut(env.as_ref()) => {
                 res.map_err(|e| map_doc_error(&e))?
             }
         };

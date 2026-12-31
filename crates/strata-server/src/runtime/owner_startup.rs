@@ -9,6 +9,7 @@ use strata_node::repl::{PartitionOwner, ReplError, ReplicaState};
 use strata_substrate::{Env, Epoch, StoreError, VersionToken};
 use tokio::task::JoinHandle;
 
+use super::oblog_runtime::roll_forward_primary_full_profile_seal_if_needed;
 use crate::archive_runtime::{self, ProofCancelled, ProofUnavailable};
 use crate::grpc::{ServerContext, wait_for_shutdown};
 use crate::protected_takeover::{self, TakeoverPolicy};
@@ -103,25 +104,15 @@ pub(super) async fn activate_starting_owner(
     if head.owner != ctx.node_id {
         return recover_starting_replica(ctx, replica, head.epoch).await;
     }
-    if head.state != strata_node::coord::PartitionState::Active {
+    if head.state != strata_node::coord::PartitionState::Active
+        || Box::pin(roll_forward_primary_full_profile_seal_if_needed(
+            ctx, replica, &head,
+        ))
+        .await?
+    {
         return Ok(Startup::Ready);
     }
-    if head.shared_a5_since_epoch.is_some() {
-        anyhow::ensure!(
-            ctx.staged_a5
-                .as_ref()
-                .is_some_and(|streams| streams.includes(&head)),
-            "shared A5 requires staged uploads and matching protected archive settings"
-        );
-    }
-    if let Some(policy) = takeover
-        && policy
-            .recovers_on_startup(ctx, &head, &token, replica)
-            .await?
-    {
-        if !head.uses_shared_a5() && (!head.sealed_recovery_required || ctx.shared_only_a5) {
-            require_complete_recovery_journal(ctx).await?;
-        }
+    if check_starting_owner_protected_takeover(ctx, &head, &token, replica, takeover).await? {
         return Ok(Startup::RecoverProtected);
     }
     let owner = PartitionOwner::new(ctx.node_id.clone(), head, token, Arc::clone(replica))
@@ -130,6 +121,32 @@ pub(super) async fn activate_starting_owner(
     let mut owner = Box::new(owner);
     let activation = try_activate(ctx, &mut owner, takeover).await?;
     finish_activation(ctx, owner, group_depth, activation).await
+}
+
+async fn check_starting_owner_protected_takeover(
+    ctx: &ServerContext,
+    head: &PartitionHead,
+    token: &VersionToken,
+    replica: &ReplicaState,
+    takeover: Option<&TakeoverPolicy>,
+) -> Result<bool> {
+    if head.shared_a5_since_epoch.is_some() {
+        anyhow::ensure!(
+            ctx.staged_a5.as_ref().is_some_and(|s| s.includes(head)),
+            "shared A5 requires staged uploads and matching protected archive settings"
+        );
+    }
+    if let Some(policy) = takeover
+        && policy
+            .recovers_on_startup(ctx, head, token, replica)
+            .await?
+    {
+        if !head.uses_shared_a5() && (!head.sealed_recovery_required || ctx.shared_only_a5) {
+            require_complete_recovery_journal(ctx).await?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn recover_starting_replica(

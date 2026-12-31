@@ -1,4 +1,17 @@
-//! Stateless `object` and `memory-object` partition startup and uploader lifecycle.
+//! Stateless `object` and `memory-object` partition startup, dynamic mounting, and uploader lifecycle.
+
+mod fold;
+mod pool;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use fold::{
+    fold_all_stateless_once, roll_forward_full_profile_seal_if_needed,
+    roll_forward_primary_full_profile_seal_if_needed,
+    roll_forward_stateless_profile_seal_if_needed, spawn_oblog_fold_task,
+    sync_oblog_owned_liveness,
+};
+pub(crate) use pool::OblogUploaderPool;
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -9,12 +22,13 @@ use strata_node::TierProfile;
 use strata_node::coord::{CoordError, PartitionHead, RetentionClass, create_head, load_head};
 use strata_node::doc::{DocLogRecord, DocumentVersion};
 use strata_node::oblog::{
-    CoalescedNodeEpochChecker, OblogConfig, OblogFollower, OblogOwner, takeover_oblog_partition,
+    CoalescedNodeEpochChecker, OblogConfig, OblogFollower, OblogMemoryPolicy, OblogOwner,
+    takeover_oblog_partition,
 };
 use strata_node::repl::StleKind;
-use strata_substrate::{Clock, Env};
+use strata_node::sst::manifest::{ManifestScope, ManifestStore};
+use strata_substrate::{Clock, Env, LogPosition, VersionToken};
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 
 use crate::grpc::{OblogIdempotencyCache, ServerContext, StatelessRuntime};
 use crate::observability::FailoverKind;
@@ -29,38 +43,154 @@ pub(crate) async fn activate_stateless_on_context(
         .env
         .local_node_epoch(&ctx.node_id)
         .unwrap_or(NonZeroU64::MIN);
-    let _task = start_stateless(ctx, profile, incarnation, OblogConfig::default()).await?;
+    start_stateless(ctx, profile, incarnation, OblogConfig::default()).await?;
+    sync_oblog_owned_liveness(ctx).await;
     Ok(())
 }
 
-/// Bootstraps or takes over a stateless `object`/`memory-object` partition on `ctx`,
-/// spawns its unified Phase 2.1 segment uploader, installs the active `OblogOwner` and
-/// coalesced node-wide read-index checker, and returns the uploader background task.
+/// Outcome of opening a dynamic stateless partition, signaling whether an interrupted
+/// `ProfileSeal` was rolled forward so the registry should remount under the target profile.
+pub(crate) enum OpenStatelessOutcome {
+    Mounted { runtime: StatelessRuntime },
+    ProfileRolledForward(Box<PartitionHead>),
+}
+
+/// Opens and activates (or takes over) a single stateless `object`/`memory-object` partition
+/// for dynamic mounting inside [`crate::grpc::partitions::PartitionRegistry`].
+pub(crate) async fn open_stateless_partition(
+    ctx: &ServerContext,
+    head: PartitionHead,
+    token: VersionToken,
+    config: OblogConfig,
+) -> Result<OpenStatelessOutcome> {
+    let incarnation = ctx
+        .env
+        .local_node_epoch(&ctx.node_id)
+        .unwrap_or(NonZeroU64::MIN);
+    let partition_id = head.partition_id.clone();
+    let pre_takeover_epoch = head.epoch;
+    let generation = NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation);
+    let effective_cfg = OblogConfig {
+        retention_class: head.retention_class,
+        ..config
+    };
+    let handle = ctx
+        .oblog_uploaders
+        .acquire(ctx, generation, incarnation, &partition_id, effective_cfg)
+        .await?;
+
+    let mut owner = if !head.activated
+        && head.owner == ctx.node_id
+        && head.owner_node_epoch == incarnation.get()
+    {
+        let (has_base, base_pos) = load_manifest_base(ctx, generation, &partition_id).await?;
+        let mut owner = OblogOwner::new_with_base(
+            ctx.node_id.clone(),
+            incarnation,
+            head,
+            token,
+            handle,
+            Vec::new(),
+            has_base,
+            base_pos,
+            OblogMemoryPolicy::default(),
+        )
+        .with_context(|| format!("open fresh stateless owner for {partition_id}"))?;
+        owner
+            .activate(ctx.env.as_ref())
+            .await
+            .with_context(|| format!("activate stateless owner for {partition_id}"))?;
+        owner
+    } else {
+        let (owner, _) = takeover_oblog_partition(
+            ctx.env.as_ref(),
+            ctx.node_id.clone(),
+            incarnation,
+            &partition_id,
+            handle,
+        )
+        .await
+        .with_context(|| format!("take over stateless partition {partition_id}"))?;
+        ctx.metrics.record_failover(FailoverKind::Stateless);
+        owner
+    };
+
+    if let Some(updated_head) =
+        roll_forward_stateless_profile_seal_if_needed(ctx, &mut owner, pre_takeover_epoch).await?
+    {
+        return Ok(OpenStatelessOutcome::ProfileRolledForward(Box::new(
+            updated_head,
+        )));
+    }
+
+    let profile = owner.head().tier_profile;
+    let runtime = build_stateless_runtime(ctx, owner, profile, incarnation)?;
+    Ok(OpenStatelessOutcome::Mounted { runtime })
+}
+
+/// Bootstraps or takes over the primary stateless `object`/`memory-object` partition on `ctx`,
+/// acquiring its pooled Phase 2.1 segment uploader, installing the active `OblogOwner` and
+/// coalesced node-wide read-index checker.
 pub(super) async fn start_stateless(
     ctx: &ServerContext,
     profile: TierProfile,
     incarnation: NonZeroU64,
     config: OblogConfig,
-) -> Result<JoinHandle<Result<()>>> {
-    let existing_head = load_head(ctx.env.primary_store(), &ctx.partition_id).await;
-    let generation = match &existing_head {
-        Ok((head, _)) => NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation),
-        Err(CoordError::HeadNotFound(_)) => ctx.dr_config.generation,
-        Err(err) => return Err(anyhow::anyhow!("{err}")).context("load stateless partition head"),
+) -> Result<()> {
+    let (head, token, created_fresh) =
+        ensure_primary_stateless_head(ctx, profile, incarnation).await?;
+    let pre_takeover_epoch = head.epoch;
+    let generation = NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation);
+    let effective_cfg = OblogConfig {
+        retention_class: head.retention_class,
+        ..config
     };
-    let (handle, uploader) = config
-        .spawn_uploader(
-            Arc::clone(&ctx.env),
+    let handle = ctx
+        .oblog_uploaders
+        .acquire(
+            ctx,
             generation,
-            ctx.node_id.clone(),
             incarnation,
-            Some(&ctx.partition_id),
+            &ctx.partition_id,
+            effective_cfg,
         )
-        .context("spawn stateless oblog segment uploader")?;
-    let uploader_task =
-        tokio::spawn(async move { uploader.run().await.map_err(anyhow::Error::from) });
+        .await?;
 
-    let owner = match existing_head {
+    let mut owner =
+        open_or_takeover_primary(ctx, head, token, created_fresh, incarnation, handle).await?;
+
+    if let Some(updated_head) =
+        roll_forward_stateless_profile_seal_if_needed(ctx, &mut owner, pre_takeover_epoch).await?
+    {
+        if matches!(
+            updated_head.tier_profile,
+            TierProfile::Object | TierProfile::MemoryObject
+        ) && updated_head.owner == ctx.node_id
+        {
+            let (fresh_head, fresh_tok) = load_head(ctx.env.primary_store(), &ctx.partition_id)
+                .await
+                .context("reload head after stateless ProfileSeal roll-forward")?;
+            return remount_primary_after_rollforward(ctx, fresh_head, fresh_tok, config).await;
+        }
+        // Partition rolled forward to Full or transferred to a remote owner: do not install
+        // the fenced stateless owner into ctx.stateless.
+        *ctx.stateless.write().await = None;
+        return Ok(());
+    }
+
+    let eff_profile = owner.head().tier_profile;
+    let rt = build_stateless_runtime(ctx, owner, eff_profile, incarnation)?;
+    *ctx.stateless.write().await = Some(rt);
+    ctx.set_ready(true);
+    Ok(())
+}
+
+async fn ensure_primary_stateless_head(
+    ctx: &ServerContext,
+    profile: TierProfile,
+    incarnation: NonZeroU64,
+) -> Result<(PartitionHead, VersionToken, bool)> {
+    match load_head(ctx.env.primary_store(), &ctx.partition_id).await {
         Err(CoordError::HeadNotFound(_)) => {
             let nonce = ctx.env.with_rng(RngCore::next_u64);
             let mut head = PartitionHead::initial_stateless(
@@ -73,64 +203,140 @@ pub(super) async fn start_stateless(
                 nonce,
             )
             .context("construct initial stateless partition head")?;
-            head.generation = generation.get();
+            head.generation = ctx.dr_config.generation.get();
             let token = create_head(ctx.env.primary_store(), &head)
                 .await
                 .context("create initial stateless partition head")?;
-            let mut owner = OblogOwner::new(
-                ctx.node_id.clone(),
-                incarnation,
-                head,
-                token,
-                handle,
-                Vec::new(),
-            )
-            .context("open initial stateless oblog owner")?;
-            owner
-                .activate(ctx.env.as_ref())
-                .await
-                .context("activate initial stateless oblog owner")?;
-            owner
+            Ok((head, token, true))
         }
-        Ok(_) => {
-            let (owner, _) = takeover_oblog_partition(
-                ctx.env.as_ref(),
-                ctx.node_id.clone(),
-                incarnation,
-                &ctx.partition_id,
-                handle,
-            )
-            .await
-            .context("take over existing stateless oblog partition")?;
-            ctx.metrics.record_failover(FailoverKind::Stateless);
-            owner
-        }
-        Err(err) => return Err(err).context("load stateless partition head"),
-    };
+        Ok((head, token)) => Ok((head, token, false)),
+        Err(err) => Err(err).context("load stateless partition head"),
+    }
+}
 
+async fn open_or_takeover_primary(
+    ctx: &ServerContext,
+    head: PartitionHead,
+    token: VersionToken,
+    created_fresh: bool,
+    incarnation: NonZeroU64,
+    handle: strata_node::archive::UploadHandle,
+) -> Result<OblogOwner> {
+    if created_fresh
+        || (!head.activated
+            && head.owner == ctx.node_id
+            && head.owner_node_epoch == incarnation.get())
+    {
+        let generation = NonZeroU64::new(head.generation).unwrap_or(ctx.dr_config.generation);
+        let (has_base, base_pos) = if created_fresh {
+            (false, LogPosition(0))
+        } else {
+            load_manifest_base(ctx, generation, &ctx.partition_id).await?
+        };
+        let mut owner = OblogOwner::new_with_base(
+            ctx.node_id.clone(),
+            incarnation,
+            head,
+            token,
+            handle,
+            Vec::new(),
+            has_base,
+            base_pos,
+            OblogMemoryPolicy::default(),
+        )
+        .context("open initial stateless oblog owner")?;
+        owner
+            .activate(ctx.env.as_ref())
+            .await
+            .context("activate initial stateless oblog owner")?;
+        return Ok(owner);
+    }
+    let (owner, _) = takeover_oblog_partition(
+        ctx.env.as_ref(),
+        ctx.node_id.clone(),
+        incarnation,
+        &ctx.partition_id,
+        handle,
+    )
+    .await
+    .context("take over existing stateless oblog partition")?;
+    ctx.metrics.record_failover(FailoverKind::Stateless);
+    Ok(owner)
+}
+
+async fn remount_primary_after_rollforward(
+    ctx: &ServerContext,
+    head: PartitionHead,
+    token: VersionToken,
+    config: OblogConfig,
+) -> Result<()> {
+    match open_stateless_partition(ctx, head, token, config).await? {
+        OpenStatelessOutcome::Mounted { runtime } => {
+            *ctx.stateless.write().await = Some(runtime);
+            ctx.set_ready(true);
+            Ok(())
+        }
+        OpenStatelessOutcome::ProfileRolledForward(head) => {
+            anyhow::bail!(
+                "primary stateless partition rolled forward to {:?} twice",
+                head.tier_profile
+            );
+        }
+    }
+}
+
+fn build_stateless_runtime(
+    ctx: &ServerContext,
+    owner: OblogOwner,
+    profile: TierProfile,
+    incarnation: NonZeroU64,
+) -> Result<StatelessRuntime> {
     let now_us = i64::try_from(ctx.env.clock().wall().0).unwrap_or(i64::MAX);
     let idempotency = rehydrate_oblog_idempotency(&owner, now_us);
     let follower = if profile == TierProfile::MemoryObject {
-        let mut warm = OblogFollower::new(&ctx.partition_id)
-            .context("construct warm memory-object follower cache")?;
-        let _ = warm.catch_up_from_owner(&owner);
+        let mut warm = OblogFollower::new_at_base(
+            &owner.head().partition_id,
+            strata_substrate::Epoch(0),
+            owner.base_applied_position(),
+        )
+        .context("construct warm memory-object follower cache")?;
+        warm.catch_up_from_owner(&owner)
+            .context("catch up warm memory-object follower cache")?;
         Some(Arc::new(Mutex::new(warm)))
     } else {
         None
     };
-
     let epoch_checker = Arc::new(CoalescedNodeEpochChecker::new(
         ctx.node_id.clone(),
         incarnation,
     ));
-    *ctx.stateless.write().await = Some(StatelessRuntime {
+    Ok(StatelessRuntime {
         owner: Arc::new(Mutex::new(owner)),
         follower,
         epoch_checker,
         idempotency: Arc::new(Mutex::new(idempotency)),
-    });
-    ctx.set_ready(true);
-    Ok(uploader_task)
+    })
+}
+
+async fn load_manifest_base(
+    ctx: &ServerContext,
+    generation: NonZeroU64,
+    partition_id: &str,
+) -> Result<(bool, LogPosition)> {
+    let scope = ManifestScope::new(generation, partition_id)
+        .with_context(|| format!("build manifest scope for {partition_id}"))?;
+    let store = ManifestStore::new(ctx.env.as_ref(), scope)
+        .with_context(|| format!("open manifest store for {partition_id}"))?;
+    match store.load().await? {
+        Some(snap) => {
+            let has_base = snap.manifest.is_some();
+            let pos = snap
+                .manifest
+                .map_or(snap.current.applied_position, |m| m.applied_position);
+            Ok((has_base, pos))
+        }
+        None => Ok((false, LogPosition(0))),
+    }
 }
 
 fn rehydrate_oblog_idempotency(owner: &OblogOwner, now_us: i64) -> OblogIdempotencyCache {
@@ -155,159 +361,4 @@ fn rehydrate_oblog_idempotency(owner: &OblogOwner, now_us: i64) -> OblogIdempote
         }
     }
     idempotency
-}
-
-#[cfg(test)]
-mod tests {
-    use strata_node::NodeConfig;
-    use strata_node::coord::{DEFAULT_LIVENESS_EXPIRY, LivenessTracker};
-    use strata_proto::v1;
-    use strata_proto::v1::strata_data_client::StrataDataClient;
-    use strata_substrate::Env;
-
-    use crate::config::{
-        FilesystemConfig, FilesystemTag, NetworkConfig, PrimaryStoreConfig, ServerConfig,
-        SubstrateSection,
-    };
-    use crate::runtime::RunningNode;
-
-    fn stateless_config(dir: &std::path::Path, node_id: &str) -> ServerConfig {
-        ServerConfig {
-            node: NodeConfig {
-                node_id: node_id.to_owned(),
-                zone: "az-a".to_owned(),
-                multi_zone: false,
-                allow_volatile_log: false,
-                default_profile: strata_node::TierProfile::MemoryObject,
-            },
-            substrate: SubstrateSection {
-                primary: PrimaryStoreConfig::Filesystem(FilesystemConfig {
-                    adapter: FilesystemTag::Filesystem,
-                    path: dir.join("store"),
-                }),
-                secondary: None,
-                log: None,
-            },
-            network: NetworkConfig {
-                listen_addr: "127.0.0.1:0".to_owned(),
-                partition_id: "0000000000000001".to_owned(),
-                ..NetworkConfig::default()
-            },
-            dr: crate::config::DrConfig::default(),
-        }
-    }
-
-    fn key(name: &str) -> v1::TupleKey {
-        v1::TupleKey {
-            components: vec![v1::KeyValue {
-                value: Some(v1::key_value::Value::StringValue(name.to_owned())),
-            }],
-        }
-    }
-
-    fn ks() -> v1::KeyspaceRef {
-        v1::KeyspaceRef {
-            namespace: "default".into(),
-            keyspace: "default".into(),
-        }
-    }
-
-    #[tokio::test]
-    async fn stateless_memory_object_node_serves_crud_and_recovers_after_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = RunningNode::start(stateless_config(dir.path(), "stateless-1"))
-            .await
-            .unwrap();
-        assert!(node.context().is_ready());
-        assert!(node.env().log_device().is_none());
-
-        // Verify liveness advertises log_device = "none" and oblog_owned = [partition_id].
-        let mut tracker = LivenessTracker::new(DEFAULT_LIVENESS_EXPIRY);
-        tracker
-            .poll_node(
-                node.env().primary_store(),
-                "stateless-1",
-                node.env().clock(),
-            )
-            .await
-            .unwrap();
-        let rec = &tracker.peer("stateless-1").unwrap().record;
-        assert_eq!(rec.capabilities.log_device, "none");
-        assert_eq!(rec.oblog_owned, vec!["0000000000000001".to_owned()]);
-
-        let mut client = StrataDataClient::connect(node.endpoint_uri())
-            .await
-            .unwrap();
-        let put = client
-            .put(v1::PutRequest {
-                keyspace: Some(ks()),
-                key: Some(key("item")),
-                json: bytes::Bytes::from_static(br#"{"count":42}"#),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(put.achieved_durability, v1::Durability::Archived as i32);
-
-        // Linearizable OWNER read (uses CoalescedNodeEpochChecker) and EVENTUAL read both see {"count":42}.
-        for consistency in [
-            v1::ReadConsistency::Linearizable,
-            v1::ReadConsistency::Eventual,
-        ] {
-            let got = client
-                .get(v1::GetRequest {
-                    keyspace: Some(ks()),
-                    key: Some(key("item")),
-                    consistency: consistency as i32,
-                    as_of_micros: None,
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(
-                got.document.unwrap().json,
-                bytes::Bytes::from_static(br#"{"count":42}"#)
-            );
-        }
-        node.shutdown().await.unwrap();
-
-        // Restart as a new stateless node: takes over with STFN first-gap fence & replays item!
-        let node2 = RunningNode::start(stateless_config(dir.path(), "stateless-2"))
-            .await
-            .unwrap();
-        let mut client2 = StrataDataClient::connect(node2.endpoint_uri())
-            .await
-            .unwrap();
-        let recovered = client2
-            .get(v1::GetRequest {
-                keyspace: Some(ks()),
-                key: Some(key("item")),
-                consistency: v1::ReadConsistency::Linearizable as i32,
-                as_of_micros: None,
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(
-            recovered.document.unwrap().json,
-            bytes::Bytes::from_static(br#"{"count":42}"#)
-        );
-
-        let del = client2
-            .delete(v1::DeleteRequest {
-                keyspace: Some(ks()),
-                key: Some(key("item")),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(del.deleted);
-        assert_eq!(
-            del.previous.unwrap().json,
-            bytes::Bytes::from_static(br#"{"count":42}"#)
-        );
-        node2.shutdown().await.unwrap();
-    }
 }

@@ -1,6 +1,7 @@
 //! Global secondary index online builder (`Building` -> snapshot backfill -> feed tail ->
 //! `Active`) and `Dropping` cleanup orchestration (`X1`).
 
+mod oblog_ops;
 mod sync;
 
 use std::sync::Arc;
@@ -40,10 +41,10 @@ impl SealedSourceHandle {
         }
     }
 
-    pub(super) fn replica(&self) -> &Arc<ReplicaState> {
+    pub(super) fn replica(&self) -> Option<&Arc<ReplicaState>> {
         match self {
-            Self::Primary { replica, .. } => replica,
-            Self::Dynamic(part) => &part.replica,
+            Self::Primary { replica, .. } => Some(replica),
+            Self::Dynamic(part) => part.as_full().map(|(_, r, _)| r),
         }
     }
 }

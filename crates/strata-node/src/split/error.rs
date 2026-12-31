@@ -40,4 +40,6 @@ pub enum SplitError {
     Sst(#[from] SstStoreError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Oblog(#[from] crate::oblog::OblogError),
 }

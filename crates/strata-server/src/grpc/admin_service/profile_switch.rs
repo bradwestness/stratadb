@@ -187,19 +187,7 @@ async fn run_partition_switch(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Status> {
     if let Some(part) = ctx.partitions.find_by_id(partition_id).await {
-        {
-            let mut store = part.store.lock().await;
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(shutdown_rx) => return Err(Status::unavailable("server shutting down")),
-                res = execute_profile_switch(part.env.as_ref(), &mut store, plan, crash_hook) => {
-                    res.map_err(|e| map_dr_error(&e))?;
-                }
-            }
-            store.owner_mut().step_down();
-        }
-        let _ = ctx.partitions.remove_partition(partition_id).await;
-        return Ok(());
+        return run_dynamic_partition_switch(ctx, &part, plan, crash_hook, shutdown_rx).await;
     }
     if partition_id == ctx.partition_id {
         return run_primary_partition_switch(ctx, plan, crash_hook, shutdown_rx).await;
@@ -218,6 +206,86 @@ async fn run_partition_switch(
     Ok(())
 }
 
+async fn run_dynamic_partition_switch(
+    ctx: &ServerContext,
+    part: &crate::grpc::partitions::MountedPartition,
+    plan: &ProfileSwitchPlan,
+    crash_hook: Option<ProfileSwitchCrashPoint>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), Status> {
+    if let Some((env, _, store_arc)) = part.as_full() {
+        let mut store = store_arc.lock().await;
+        let res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return Err(Status::unavailable("server shutting down")),
+            res = execute_profile_switch(env.as_ref(), &mut store, plan, crash_hook) => res,
+        };
+        store.owner_mut().step_down();
+        res.map_err(|e| map_dr_error(&e))?;
+    } else if let Some(stateless) = part.as_stateless() {
+        let mut owner = stateless.owner.lock().await;
+        let res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return Err(Status::unavailable("server shutting down")),
+            res = execute_stateless_profile_switch(ctx.env.as_ref(), &mut owner, plan, crash_hook) => res,
+        };
+        owner.mark_fenced();
+        res.map_err(|e| map_dr_error(&e))?;
+    }
+    let _ = ctx.partitions.remove_partition(&part.partition_id).await;
+    crate::runtime::oblog_runtime::sync_oblog_owned_liveness(ctx).await;
+    remount_switched_dynamic_partition(
+        ctx,
+        &part.namespace,
+        &part.keyspace,
+        &part.partition_id,
+        plan,
+    )
+    .await
+}
+
+async fn remount_switched_dynamic_partition(
+    ctx: &ServerContext,
+    ns: &str,
+    ks: &str,
+    partition_id: &str,
+    plan: &ProfileSwitchPlan,
+) -> Result<(), Status> {
+    if plan.target_owner != ctx.node_id {
+        return Ok(());
+    }
+    let (fresh_head, fresh_tok) = load_head(ctx.env.primary_store(), partition_id)
+        .await
+        .map_err(|e| {
+            Status::unavailable(format!(
+                "reload dynamic partition {partition_id} head after profile switch: {e}"
+            ))
+        })?;
+    if fresh_head.tier_profile == TierProfile::Full && ctx.env.log_device().is_none() {
+        return Ok(());
+    }
+    let doc_cfg =
+        ctx.index_schemas
+            .get(ns, ks)
+            .map_or_else(strata_node::doc::DocStoreConfig::default, |s| {
+                strata_node::doc::DocStoreConfig {
+                    group_depth: (s.group_depth > 0).then_some(s.group_depth as usize),
+                    default_ttl_s: s.default_ttl_s,
+                    max_group_bytes: s.max_group_bytes,
+                    ..strata_node::doc::DocStoreConfig::default()
+                }
+            });
+    ctx.partitions
+        .mount_partition(ctx, ns, ks, fresh_head, fresh_tok, doc_cfg)
+        .await
+        .map_err(|e| {
+            Status::internal(format!(
+                "remount dynamic partition {partition_id} after profile switch: {e}"
+            ))
+        })?;
+    Ok(())
+}
+
 async fn run_primary_partition_switch(
     ctx: &ServerContext,
     plan: &ProfileSwitchPlan,
@@ -228,14 +296,13 @@ async fn run_primary_partition_switch(
     if let Some(store_arc) = ctx.owner_store().await {
         {
             let mut store = store_arc.lock().await;
-            tokio::select! {
+            let res = tokio::select! {
                 biased;
                 () = wait_for_shutdown(shutdown_rx) => return Err(Status::unavailable("server shutting down")),
-                res = execute_profile_switch(ctx.env.as_ref(), &mut store, plan, crash_hook) => {
-                    res.map_err(|e| map_dr_error(&e))?;
-                }
-            }
+                res = execute_profile_switch(ctx.env.as_ref(), &mut store, plan, crash_hook) => res,
+            };
             store.owner_mut().step_down();
+            res.map_err(|e| map_dr_error(&e))?;
         }
         ctx.clear_owner_store().await;
         return activate_target_primary_runtime(ctx, plan).await;
@@ -243,14 +310,13 @@ async fn run_primary_partition_switch(
     if let Some(stateless) = ctx.stateless.read().await.clone() {
         {
             let mut owner = stateless.owner.lock().await;
-            tokio::select! {
+            let res = tokio::select! {
                 biased;
                 () = wait_for_shutdown(shutdown_rx) => return Err(Status::unavailable("server shutting down")),
-                res = execute_stateless_profile_switch(ctx.env.as_ref(), &mut owner, plan, crash_hook) => {
-                    res.map_err(|e| map_dr_error(&e))?;
-                }
-            }
+                res = execute_stateless_profile_switch(ctx.env.as_ref(), &mut owner, plan, crash_hook) => res,
+            };
             owner.mark_fenced();
+            res.map_err(|e| map_dr_error(&e))?;
         }
         *ctx.stateless.write().await = None;
         return activate_target_primary_runtime(ctx, plan).await;
