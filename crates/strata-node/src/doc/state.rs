@@ -38,6 +38,7 @@ trait DocumentBase: Any + Send + Sync {
     fn scan_expiring(&self, now_us: u64) -> BaseExpiryScan<'_>;
     fn scan_range_with_stats<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> BaseRangeScan<'a>;
     fn seek_ge<'a>(&'a self, seek_key: &'a [u8], end: &'a [u8]) -> BaseSeek<'a>;
+    fn seek_lt<'a>(&'a self, start: &'a [u8], seek_end: &'a [u8]) -> BaseSeek<'a>;
 }
 
 impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
@@ -66,6 +67,10 @@ impl<S: ObjectStore + 'static> DocumentBase for BaseSnapshot<'static, S> {
 
     fn seek_ge<'a>(&'a self, seek_key: &'a [u8], end: &'a [u8]) -> BaseSeek<'a> {
         Box::pin(async move { Ok(self.seek_ge(seek_key, end).await?) })
+    }
+
+    fn seek_lt<'a>(&'a self, start: &'a [u8], seek_end: &'a [u8]) -> BaseSeek<'a> {
+        Box::pin(async move { Ok(self.seek_lt(start, seek_end).await?) })
     }
 }
 
@@ -273,6 +278,17 @@ impl DocumentState {
             return Ok((None, SstScanStats::default()));
         };
         base.seek_ge(seek_key, end).await
+    }
+
+    pub(super) async fn seek_base_lt(
+        &self,
+        start: &[u8],
+        seek_end: &[u8],
+    ) -> Result<(Option<SstRecord>, SstScanStats), DocError> {
+        let Some(base) = &self.base else {
+            return Ok((None, SstScanStats::default()));
+        };
+        base.seek_lt(start, seek_end).await
     }
 
     pub(super) fn resident_document_count(&self) -> usize {

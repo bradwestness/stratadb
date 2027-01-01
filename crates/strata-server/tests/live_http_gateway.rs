@@ -337,6 +337,36 @@ async fn live_http_gateway_get_routing_ignores_host_header_and_rejects_duplicate
         "default CORS must not emit wildcard ACAO: {csrf_head}"
     );
 
+    // Multi-byte UTF-8 in hex fields (page_token / $encoded_key) must return 400 without panicking.
+    let (utf8_st, utf8_err) = post_json(
+        addr,
+        "/strata.v1.StrataData/Scan",
+        &json!({
+            "keyspace": {"namespace": "default", "keyspace": "default"},
+            "pattern": ["*"],
+            "page_token": "éé"
+        }),
+    )
+    .await;
+    assert_eq!(
+        utf8_st, 400,
+        "multi-byte UTF-8 page_token must return 400: {utf8_err}"
+    );
+
+    let (utf8_key_st, _) = post_json(
+        addr,
+        "/strata.v1.StrataData/Get",
+        &json!({
+            "keyspace": {"namespace": "default", "keyspace": "default"},
+            "key": {"$encoded_key": "🔥🔥"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        utf8_key_st, 400,
+        "multi-byte UTF-8 $encoded_key must return 400"
+    );
+
     gw.shutdown().await;
     node.shutdown().await.expect("shutdown");
 }

@@ -22,7 +22,7 @@ use super::rpc_admin::dispatch_admin_or_feed;
 use super::rpc_query_ext::{handle_aggregate, handle_history};
 use super::rpc_range::{handle_delete_range, handle_explain};
 use super::rpc_snapshot::handle_snapshot;
-use super::{HttpAuth, HttpResponse};
+use super::{HttpAuth, HttpResponse, MAX_HTTP_RESPONSE_BYTES};
 
 pub(super) fn handle_healthz(ctx: &Arc<ServerContext>) -> HttpResponse {
     let draining = ctx.is_draining();
@@ -175,10 +175,22 @@ async fn handle_get_many(
     let mut stream = full.into_inner();
     let mut items = Vec::new();
     let mut counted_errors = 0_u64;
+    let mut approx_bytes = 0_usize;
     while let Some(res) = stream.next().await {
         let item = res?;
         if item.filter_error {
             counted_errors = counted_errors.saturating_add(1);
+        }
+        let est = item
+            .document
+            .as_ref()
+            .map_or(0, |d| d.json.len().saturating_add(d.encoded_key.len() * 2))
+            .saturating_add(128);
+        approx_bytes = approx_bytes.saturating_add(est);
+        if approx_bytes > MAX_HTTP_RESPONSE_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "GetMany HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
         }
         items.push(json!({
             "request_index": item.request_index,
@@ -414,9 +426,29 @@ async fn handle_scan(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let resp = full.into_inner();
-    let docs: Vec<Value> = resp.documents.iter().map(doc_to_json).collect();
-    let next_page_token =
-        (!resp.next_page_token.is_empty()).then(|| encode_hex(&resp.next_page_token));
+    let mut docs: Vec<Value> = Vec::with_capacity(resp.documents.len());
+    let mut approx_bytes = 0_usize;
+    let mut truncated_cursor: Option<&[u8]> = None;
+    let mut last_encoded_key: Option<&[u8]> = None;
+    for d in &resp.documents {
+        let est = d
+            .json
+            .len()
+            .saturating_add(d.encoded_key.len() * 2)
+            .saturating_add(128);
+        if !docs.is_empty() && approx_bytes.saturating_add(est) > MAX_HTTP_RESPONSE_BYTES {
+            truncated_cursor = last_encoded_key;
+            break;
+        }
+        approx_bytes = approx_bytes.saturating_add(est);
+        last_encoded_key = Some(d.encoded_key.as_ref());
+        docs.push(doc_to_json(d));
+    }
+    let next_page_token = if let Some(cursor) = truncated_cursor {
+        Some(encode_hex(cursor))
+    } else {
+        (!resp.next_page_token.is_empty()).then(|| encode_hex(&resp.next_page_token))
+    };
     Ok((
         json!({
             "documents": docs,

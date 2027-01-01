@@ -4,9 +4,6 @@
 
 mod skip;
 
-use std::collections::BTreeMap;
-use std::ops::Bound;
-
 use bytes::Bytes;
 use strata_keys::{
     KeyElement, KeyPattern, KeyTuple, PatternElem, RangePlan, decode_tuple, encode_tuple,
@@ -403,18 +400,23 @@ pub(super) async fn scan_sequential(
     if !eff_end.is_empty() && eff_start.as_ref() >= eff_end.as_ref() {
         return Ok((Vec::new(), false));
     }
-    let merged = collect_merged_range(state, &eff_start, &eff_end, now_us, metrics).await?;
     let mut results = Vec::with_capacity(limit.min(128) + 1);
     let mut has_more = false;
     if req.reverse {
-        for (_, doc) in merged.into_iter().rev() {
+        let mut cursor_end = eff_end;
+        while let Some(doc) =
+            skip::prev_live_lt(state, &eff_start, &cursor_end, now_us, metrics).await?
+        {
+            cursor_end = doc.key.clone();
             if push_if_matches(&doc, &req.pattern, filter, limit, &mut results, metrics)? {
                 has_more = true;
                 break;
             }
         }
     } else {
-        for (_, doc) in merged {
+        let mut cursor = eff_start;
+        while let Some(doc) = skip::next_live_ge(state, &cursor, &eff_end, now_us, metrics).await? {
+            cursor = key_successor(&doc.key);
             if push_if_matches(&doc, &req.pattern, filter, limit, &mut results, metrics)? {
                 has_more = true;
                 break;
@@ -422,55 +424,6 @@ pub(super) async fn scan_sequential(
         }
     }
     Ok((results, has_more))
-}
-
-pub(super) async fn collect_merged_range(
-    state: &DocumentState,
-    start: &Bytes,
-    end: &Bytes,
-    now_us: u64,
-    metrics: &mut ScanMetrics,
-) -> Result<BTreeMap<Bytes, StoredDocument>, DocError> {
-    let (base_rows, base_stats) = state.scan_base_range_with_stats(start, end).await?;
-    metrics.sst_blocks_read += base_stats.blocks_read;
-    metrics.seeks += base_stats.seeks;
-
-    let tombstones = state.tombstones();
-    let mut merged = BTreeMap::new();
-    for (key, rec) in base_rows {
-        if tombstones.contains_key(&key) {
-            continue;
-        }
-        if let Some(json) = rec.value
-            && !rec.expiry.is_expired(now_us)
-        {
-            merged.insert(
-                key.clone(),
-                StoredDocument {
-                    key,
-                    json,
-                    version: rec.version,
-                    updated_at_micros: rec.updated_at_micros,
-                    expiry: rec.expiry,
-                },
-            );
-        }
-    }
-
-    let start_bound = Bound::Included(start.clone());
-    let end_bound = if end.is_empty() {
-        Bound::Unbounded
-    } else {
-        Bound::Excluded(end.clone())
-    };
-    for (key, doc) in state.live_documents().range((start_bound, end_bound)) {
-        if doc.is_expired(now_us) {
-            merged.remove(key);
-        } else {
-            merged.insert(key.clone(), doc.clone());
-        }
-    }
-    Ok(merged)
 }
 
 fn push_if_matches(
@@ -496,5 +449,5 @@ fn push_if_matches(
 }
 
 pub(crate) use skip::compile_optional_filter;
-pub(super) use skip::key_successor;
 use skip::{component_matches, effective_bounds, normalize_limit};
+pub(super) use skip::{key_successor, next_live_ge};

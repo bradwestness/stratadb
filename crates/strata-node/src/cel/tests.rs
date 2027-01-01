@@ -104,3 +104,21 @@ fn cel_compares_large_signed_and_unsigned_integers_without_precision_loss() {
     let ne = CelProgram::compile("doc.u == key[0]").unwrap();
     assert_eq!(ne.eval_bool(doc.as_bytes(), &key), CelMatch::NotMatched);
 }
+
+#[test]
+fn cel_borrows_doc_without_cloning_and_enforces_list_and_step_budgets() {
+    let big_doc = format!(r#"{{"pad":"{}","flag":true}}"#, "a".repeat(256 * 1024));
+    let key = KeyTuple(vec![KeyElement::str("k")]);
+    // Referencing `doc` 200 times in a list must not clone the 256 KiB document 200 times.
+    let refs = std::iter::repeat_n("doc", 200)
+        .collect::<Vec<_>>()
+        .join(",");
+    let expr = format!("size([{refs}]) == 200 && doc.flag == true");
+    let prog = CelProgram::compile(&expr).expect("compile");
+    assert_eq!(prog.eval_bool(big_doc.as_bytes(), &key), CelMatch::Matched);
+
+    // List exceeding MAX_LIST_LEN (256) fails closed with RuntimeError.
+    let too_many = std::iter::repeat_n("1", 300).collect::<Vec<_>>().join(",");
+    let over_prog = CelProgram::compile(&format!("size([{too_many}]) == 300")).expect("compile");
+    assert_eq!(over_prog.eval_bool(b"{}", &key), CelMatch::RuntimeError);
+}

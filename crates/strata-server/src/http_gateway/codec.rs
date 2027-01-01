@@ -358,19 +358,38 @@ pub(super) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Maximum decoded byte length accepted for hex-encoded tokens/keys in HTTP-JSON requests.
+const MAX_GATEWAY_HEX_BYTES: usize = 64 * 1024;
+
 pub(super) fn decode_hex(raw: &str) -> Result<Vec<u8>, Status> {
     let s = raw
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
         .unwrap_or(raw);
-    if !s.len().is_multiple_of(2) {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err(Status::invalid_argument("hex string must have even length"));
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for idx in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[idx..idx + 2], 16)
-            .map_err(|_| Status::invalid_argument("invalid hex byte"))?;
-        out.push(byte);
+    let decoded_len = bytes.len() / 2;
+    if decoded_len > MAX_GATEWAY_HEX_BYTES {
+        return Err(Status::invalid_argument(format!(
+            "hex value exceeds {MAX_GATEWAY_HEX_BYTES} bytes"
+        )));
+    }
+    let mut out = Vec::with_capacity(decoded_len);
+    for [hi, lo] in bytes.as_chunks::<2>().0 {
+        let h = hex_nibble(*hi)?;
+        let l = hex_nibble(*lo)?;
+        out.push((h << 4) | l);
     }
     Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, Status> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Status::invalid_argument("invalid hex byte")),
+    }
 }

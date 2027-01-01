@@ -13,14 +13,15 @@ use tonic::Status;
 use crate::grpc::ServerContext;
 use crate::grpc::data_service::StrataDataService;
 
-use super::HttpAuth;
 use super::codec::{
     decode_hex, doc_to_json, encode_hex, parse_ks_ref, request_with_auth, version_to_json,
 };
 use super::rpc_feed::{PartitionTarget, resolve_partition_targets};
+use super::{HttpAuth, MAX_HTTP_RESPONSE_BYTES};
 
 struct SnapshotAccum {
     documents: Vec<Value>,
+    approx_bytes: usize,
     snapshot_position: Option<Value>,
     next_resume: String,
     remaining_batches: u64,
@@ -58,6 +59,7 @@ pub(super) async fn handle_snapshot(
 
     let mut acc = SnapshotAccum {
         documents: Vec::new(),
+        approx_bytes: 0,
         snapshot_position: None,
         next_resume: String::new(),
         remaining_batches: max_batches,
@@ -134,11 +136,9 @@ async fn snapshot_one_partition(
         let batch = res?;
         acc.snapshot_position = batch.snapshot_position.map(version_to_json);
         let had_docs = !batch.documents.is_empty();
-        for d in &batch.documents {
-            acc.documents.push(doc_to_json(d));
-        }
-        if !batch.resume_after.is_empty() {
-            acc.next_resume = encode_hex(&batch.resume_after);
+        if !append_snapshot_batch_bounded(acc, &batch.documents, &batch.resume_after) {
+            part_done = false;
+            break;
         }
         part_done = batch.done;
         if had_docs || !part_done {
@@ -152,4 +152,32 @@ async fn snapshot_one_partition(
         acc.done = false;
     }
     Ok(())
+}
+
+fn append_snapshot_batch_bounded(
+    acc: &mut SnapshotAccum,
+    docs: &[v1::Document],
+    batch_resume_after: &[u8],
+) -> bool {
+    for d in docs {
+        let est = d
+            .json
+            .len()
+            .saturating_add(d.encoded_key.len() * 2)
+            .saturating_add(128);
+        if !acc.documents.is_empty()
+            && acc.approx_bytes.saturating_add(est) > MAX_HTTP_RESPONSE_BYTES
+        {
+            return false;
+        }
+        acc.approx_bytes = acc.approx_bytes.saturating_add(est);
+        if !d.encoded_key.is_empty() {
+            acc.next_resume = encode_hex(&d.encoded_key);
+        }
+        acc.documents.push(doc_to_json(d));
+    }
+    if !batch_resume_after.is_empty() {
+        acc.next_resume = encode_hex(batch_resume_after);
+    }
+    true
 }
