@@ -2,6 +2,7 @@ package stratadb
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -10,6 +11,16 @@ import (
 type AccessToken struct {
 	Token     string
 	ExpiresAt time.Time
+}
+
+// String redacts the raw bearer token so accidental %s/%v logging never exposes credentials.
+func (t AccessToken) String() string {
+	return fmt.Sprintf("AccessToken{Token:<redacted>, ExpiresAt:%s}", t.ExpiresAt.Format(time.RFC3339))
+}
+
+// GoString redacts the raw bearer token for %#v formatting.
+func (t AccessToken) GoString() string {
+	return t.String()
 }
 
 // TokenProvider acquires or refreshes bearer tokens. When forceRefresh is true,

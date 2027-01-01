@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .errors import StrataError
@@ -12,7 +12,7 @@ from .errors import StrataError
 
 @dataclass(frozen=True)
 class AccessToken:
-    token: str
+    token: str = field(repr=False)
     expires_at: float | None = None  # Unix timestamp in seconds
 
 

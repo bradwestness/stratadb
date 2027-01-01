@@ -11,10 +11,19 @@ use tokio::sync::Mutex;
 use crate::error::ClientError;
 
 /// Bearer access token returned by a [`TokenProvider`] with optional expiration timestamp.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccessToken {
     pub token: String,
     pub expires_at: Option<SystemTime>,
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl AccessToken {

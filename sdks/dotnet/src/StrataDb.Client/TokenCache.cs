@@ -1,7 +1,10 @@
 namespace StrataDb.Client;
 
 /// <summary>Bearer access token returned by a <see cref="TokenProvider"/> with optional expiry.</summary>
-public readonly record struct AccessToken(string Token, DateTimeOffset? ExpiresAt = null);
+public readonly record struct AccessToken(string Token, DateTimeOffset? ExpiresAt = null)
+{
+    public override string ToString() => $"AccessToken {{ Token = <redacted>, ExpiresAt = {ExpiresAt} }}";
+}
 
 /// <summary>
 /// Async delegate invoked by <see cref="StrataClient"/> to acquire or refresh bearer tokens.

@@ -323,9 +323,9 @@ public sealed class StrataClient : IDisposable
                 {
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", usedToken);
                 }
-                using var resp = await _http.SendAsync(req, attemptCts.Token);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, attemptCts.Token);
                 var status = (int)resp.StatusCode;
-                var raw = await resp.Content.ReadAsStringAsync(attemptCts.Token);
+                var raw = await EndpointPolicy.ReadBoundedResponseAsync(resp, attempts, attemptCts.Token);
                 var parsed = TryParseJson(raw);
 
                 if (status == 200)

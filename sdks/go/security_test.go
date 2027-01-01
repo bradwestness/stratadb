@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -51,5 +52,14 @@ func TestClientDoesNotFollowHTTP3xxRedirects(t *testing.T) {
 	}
 	if stolen {
 		t.Fatal("HTTP 3xx redirect was followed and leaked request to sink")
+	}
+
+	tok := AccessToken{Token: "super-secret-go-jwt"}
+	if strings.Contains(tok.String(), "super-secret-go-jwt") {
+		t.Fatalf("AccessToken.String leaked secret: %s", tok.String())
+	}
+	cfg := ClientConfig{BaseURL: "https://db.internal:8080", BearerToken: "super-secret-go-jwt"}
+	if strings.Contains(cfg.String(), "super-secret-go-jwt") {
+		t.Fatalf("ClientConfig.String leaked secret: %s", cfg.String())
 	}
 }

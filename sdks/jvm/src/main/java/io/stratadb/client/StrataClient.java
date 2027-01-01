@@ -1,6 +1,7 @@
 package io.stratadb.client;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -35,21 +36,13 @@ public final class StrataClient implements AutoCloseable {
             Duration tokenRefreshAhead) {
         public static ClientOptions of(String baseUrl) {
             return new ClientOptions(
-                    baseUrl,
-                    List.of(),
-                    null,
-                    "default",
-                    "default",
-                    49,
-                    Duration.ofSeconds(30),
-                    Duration.ofSeconds(5),
-                    Duration.ofMinutes(4),
-                    false,
-                    List.of(),
-                    null,
-                    null,
-                    Duration.ofMinutes(5));
+                    baseUrl, List.of(), null, "default", "default", 49,
+                    Duration.ofSeconds(30), Duration.ofSeconds(5), Duration.ofMinutes(4),
+                    false, List.of(), null, null, Duration.ofMinutes(5));
         }
+
+        @Override
+        public String toString() { return "ClientOptions[baseUrl=" + baseUrl + ", bearerToken=" + (bearerToken == null ? "null" : "<redacted>") + "]"; }
     }
 
     private final String baseUrl;
@@ -393,9 +386,12 @@ public final class StrataClient implements AutoCloseable {
             hasPendingToken = false;
             pendingToken = null;
             HttpRequest request = StrataRouting.buildHttpRequest(endpoint, path, bodyText, token, attemptTimeout, attempts);
-            HttpResponse<String> resp;
+            int status;
+            String raw;
             try {
-                resp = http.send(request, HttpResponse.BodyHandlers.ofString());
+                HttpResponse<InputStream> resp = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                status = resp.statusCode();
+                raw = EndpointPolicy.readBoundedBody(resp, attempts);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 throw new StrataException(
@@ -422,8 +418,6 @@ public final class StrataClient implements AutoCloseable {
                         "Timeout", lastErr, "TIMEOUT", isWrite && ambiguousWrite, attempts, null);
             }
 
-            int status = resp.statusCode();
-            String raw = resp.body();
             if (status == 401 && tokens.canRefresh() && !authRefreshed) {
                 authRefreshed = true;
                 pendingToken = tokens.refreshIfMatches(token);

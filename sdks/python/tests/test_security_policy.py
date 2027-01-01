@@ -6,7 +6,7 @@ import http.server
 import threading
 import unittest
 
-from stratadb import StrataClient, StrataError
+from stratadb import AccessToken, FieldEncryptor, StrataClient, StrataError
 from stratadb.routing import RoutingState
 
 
@@ -49,6 +49,14 @@ class SecurityRedirectPolicyTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_access_token_and_field_encryptor_redact_secrets_in_repr(self) -> None:
+        tok = AccessToken("secret-jwt-value-xyz", 9999999999.0)
+        self.assertNotIn("secret-jwt-value-xyz", repr(tok))
+        enc = FieldEncryptor("k1", b"K" * 32)
+        self.assertNotIn("KKKK", repr(enc))
+        env = enc.encrypt_value({"ssn": "123-45-6789"}, "tenant-1")
+        self.assertEqual(enc.decrypt_value(env, "tenant-1"), {"ssn": "123-45-6789"})
 
 
 if __name__ == "__main__":

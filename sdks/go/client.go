@@ -35,6 +35,15 @@ type ClientConfig struct {
 	TokenRefreshAhead      time.Duration
 }
 
+// String redacts BearerToken so logging ClientConfig never leaks credentials.
+func (c ClientConfig) String() string {
+	tok := ""
+	if c.BearerToken != "" {
+		tok = "<redacted>"
+	}
+	return fmt.Sprintf("ClientConfig{BaseURL:%q, Namespace:%q, Keyspace:%q, BearerToken:%q}", c.BaseURL, c.Namespace, c.Keyspace, tok)
+}
+
 // CallResult wraps a decoded RPC response along with the SDK attempt count.
 type CallResult struct {
 	Value    map[string]any
