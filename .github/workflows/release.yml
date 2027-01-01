@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -240,7 +242,7 @@ jobs:
       - name: Build and verify sdist and wheel
         working-directory: sdks/python
         run: |
-          python3 -m pip install --upgrade build twine
+          python3 -m pip install build==1.2.2.post1 twine==6.1.0
           python3 -m build
           python3 -m twine check --strict dist/*
           python3 -m venv "$RUNNER_TEMP/pypi-smoke"
@@ -929,6 +931,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Download release binary archives
         uses: actions/download-artifact@v4
         with:

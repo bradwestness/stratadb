@@ -140,6 +140,10 @@ public final class StrataSourceTask extends SourceTask {
         if (stopped.get() || c == null || partitions.isEmpty()) {
             return null;
         }
+        if (ackTracker.isBackpressured()) {
+            sleepInterruptibly(cfg.pollIntervalMs());
+            return null;
+        }
         int total = partitions.size();
         for (int i = 0; i < total; i++) {
             if (stopped.get()) {

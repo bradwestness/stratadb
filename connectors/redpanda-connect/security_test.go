@@ -49,4 +49,27 @@ bearer_token_env: "STRATA_TEST_TOKEN"
 	if cfg.bearerToken != "strata-jwt-123" {
 		t.Fatalf("expected loaded token, got %q", cfg.bearerToken)
 	}
+
+	// Oversized batch_size and sub-10ms spin-loop poll_interval must be rejected.
+	badBatch, err := spec.ParseYAML(`
+endpoint: "http://127.0.0.1:8080"
+batch_size: 5000
+`, nil)
+	if err != nil {
+		t.Fatalf("parse yaml: %v", err)
+	}
+	if _, err := newStrataInput(badBatch, nil); err == nil {
+		t.Fatal("expected batch_size > 1000 to be rejected")
+	}
+
+	badPoll, err := spec.ParseYAML(`
+endpoint: "http://127.0.0.1:8080"
+poll_interval: "0s"
+`, nil)
+	if err != nil {
+		t.Fatalf("parse yaml: %v", err)
+	}
+	if _, err := newStrataInput(badPoll, nil); err == nil {
+		t.Fatal("expected poll_interval < 10ms to be rejected")
+	}
 }
