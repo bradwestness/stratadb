@@ -1,6 +1,7 @@
 //! Transparent KMS chunked `AES-256-GCM` envelope-encryption wrapper around any non-recursive
 //! [`ObjectStore`] (`[network.security.kms]`, `specs/formats.md` §3.5).
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -53,16 +54,33 @@ impl EncryptedObjectStore {
         Self::from_arc(inner, key_id, Arc::new(kms))
     }
 
-    /// Wraps `inner` with a dynamically dispatched [`KeyManagementService`] provider.
+    /// Wraps `inner` with a dynamically dispatched [`KeyManagementService`] provider,
+    /// restricting decryption to `key_id` by default.
     #[must_use]
     pub fn from_arc(
         inner: PlainObjectStore,
         key_id: String,
         kms: Arc<dyn KeyManagementService>,
     ) -> Self {
+        let allowed = BTreeSet::from([key_id.clone()]);
+        Self::from_arc_with_allowed_key_ids(inner, key_id, kms, allowed)
+    }
+
+    /// Wraps `inner` with a dynamically dispatched [`KeyManagementService`] provider and an
+    /// explicit trusted `allowed_decrypt_key_ids` set (always including `key_id`).
+    #[must_use]
+    pub fn from_arc_with_allowed_key_ids(
+        inner: PlainObjectStore,
+        key_id: String,
+        kms: Arc<dyn KeyManagementService>,
+        mut allowed_decrypt_key_ids: BTreeSet<String>,
+    ) -> Self {
+        allowed_decrypt_key_ids.insert(key_id.clone());
         Self {
             inner,
-            cipher: Arc::new(EnvelopeCipher::new(kms)),
+            cipher: Arc::new(
+                EnvelopeCipher::new(kms).with_allowed_decrypt_key_ids(allowed_decrypt_key_ids),
+            ),
             key_id,
             rng: Arc::new(SystemRandom::new()),
         }

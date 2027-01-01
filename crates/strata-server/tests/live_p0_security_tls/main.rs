@@ -313,9 +313,9 @@ fn build_mtls_security(paths: &TlsPaths, client_sub: &str) -> Box<SecurityConfig
             server_name: Some("localhost".to_owned()),
         },
         peer_tls: TlsConfig {
-            cert_path: Some(paths.cli_crt.clone()),
-            key_path: Some(paths.cli_key.clone()),
-            client_ca_path: Some(paths.ca.clone()),
+            cert_path: Some(paths.peer_crt.clone()),
+            key_path: Some(paths.peer_key.clone()),
+            client_ca_path: Some(paths.peer_ca.clone()),
             require_client_cert: true,
             server_name: Some("localhost".to_owned()),
         },

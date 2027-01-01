@@ -2,7 +2,7 @@
 //! (including decrypt-only rotated KEKs) as well as AWS KMS, GCP Cloud KMS, Azure Key Vault,
 //! and `HashiCorp` Vault Transit via `strata-kms` with automatic cloud credential refresh.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +63,10 @@ pub struct KmsConfig {
     /// Optional retired local KEK file paths (`key_id -> path`) permitted for decryption only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decrypt_local_key_paths: BTreeMap<String, PathBuf>,
+    /// Optional additional trusted `key_id`s permitted for envelope decryption (e.g. retired
+    /// cloud KMS keys during rotation). The active `key_id` is always allowed automatically.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allowed_decrypt_key_ids: BTreeSet<String>,
     /// Optional KMS endpoint URL (required for `azure` and `vault`; optional override for `aws`/`gcp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -120,6 +124,7 @@ impl fmt::Debug for KmsConfig {
                 &self.decrypt_local_keys.keys().collect::<Vec<_>>(),
             )
             .field("decrypt_local_key_paths", &self.decrypt_local_key_paths)
+            .field("allowed_decrypt_key_ids", &self.allowed_decrypt_key_ids)
             .field("endpoint", &self.endpoint)
             .field("region", &self.region)
             .field("access_key_id", &self.access_key_id)
@@ -156,6 +161,7 @@ impl Default for KmsConfig {
             local_key_path: None,
             decrypt_local_keys: BTreeMap::new(),
             decrypt_local_key_paths: BTreeMap::new(),
+            allowed_decrypt_key_ids: BTreeSet::new(),
             endpoint: None,
             region: None,
             access_key_id: None,
@@ -174,6 +180,21 @@ impl Default for KmsConfig {
 }
 
 impl KmsConfig {
+    /// Returns the complete trusted set of `key_id`s permitted when unwrapping stored `STEN`
+    /// envelopes (active `key_id` plus any configured retired/rotation decrypt keys).
+    #[must_use]
+    pub fn effective_allowed_decrypt_key_ids(&self) -> BTreeSet<String> {
+        let mut allowed = self.allowed_decrypt_key_ids.clone();
+        if let Some(active) = &self.key_id
+            && !active.trim().is_empty()
+        {
+            allowed.insert(active.clone());
+        }
+        allowed.extend(self.decrypt_local_keys.keys().cloned());
+        allowed.extend(self.decrypt_local_key_paths.keys().cloned());
+        allowed
+    }
+
     /// Validates KMS configuration and provider-specific requirements when enabled.
     pub fn validate(&self) -> Result<()> {
         if !self.enabled {
@@ -299,6 +320,7 @@ impl KmsConfig {
             cfg.credential_provider = Some(default_aws_credential_provider(region));
         }
         cfg.encryption_context.clone_from(&self.encryption_context);
+        cfg.allowed_decrypt_key_ids = self.effective_allowed_decrypt_key_ids();
         cfg.allow_http = self.allow_http;
         AwsKms::new(cfg).context("initialize AWS KMS adapter")
     }
@@ -313,6 +335,7 @@ impl KmsConfig {
             endpoint: self.endpoint.clone(),
             access_token: self.access_token.clone().map(KmsSecret::new),
             token_provider,
+            allowed_decrypt_key_ids: self.effective_allowed_decrypt_key_ids(),
             allow_http: self.allow_http,
             ..GcpKmsConfig::default()
         };
@@ -326,6 +349,7 @@ impl KmsConfig {
         if cfg.access_token.is_none() {
             cfg.token_provider = Some(azure_imds_token_provider());
         }
+        cfg.allowed_decrypt_key_ids = self.effective_allowed_decrypt_key_ids();
         cfg.allow_http = self.allow_http;
         AzureKeyVaultKms::new(cfg).context("initialize Azure Key Vault KMS adapter")
     }
@@ -340,6 +364,7 @@ impl KmsConfig {
         if cfg.token.is_none() {
             cfg.token_provider = Some(vault_file_token_provider(self.vault_token_path.clone()));
         }
+        cfg.allowed_decrypt_key_ids = self.effective_allowed_decrypt_key_ids();
         cfg.allow_http = self.allow_http;
         HashiCorpVaultKms::new(cfg).context("initialize HashiCorp Vault Transit KMS adapter")
     }

@@ -1,7 +1,7 @@
 //! AWS KMS adapter (`TrentService.Encrypt` / `TrentService.Decrypt`) signed with AWS Signature
 //! Version 4 (`AWS4-HMAC-SHA256`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,10 @@ use crate::codec::{
     base64_decode, base64_encode, decode_exact_dek, hex_lower, hmac_sha256, sha256_hex,
 };
 use crate::credentials::AwsCredentialProvider;
-use crate::http::{DEFAULT_KMS_TIMEOUT, KmsHttpClient, provider_http_error, validate_kms_endpoint};
+use crate::http::{
+    DEFAULT_KMS_TIMEOUT, KmsHttpClient, check_allowed_decrypt_key_id, provider_http_error,
+    validate_kms_endpoint,
+};
 use crate::{KmsError, KmsSecret};
 
 const AWS_KMS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
@@ -37,6 +40,8 @@ pub struct AwsKmsConfig {
     pub credential_provider: Option<AwsCredentialProvider>,
     /// Optional AWS KMS encryption context authenticated on both Encrypt and Decrypt.
     pub encryption_context: BTreeMap<String, String>,
+    /// Optional trusted `key_id` allowlist enforced on `unwrap_dek` (empty allows any `key_id`).
+    pub allowed_decrypt_key_ids: BTreeSet<String>,
     /// Outbound HTTP timeout (defaults to 10 seconds).
     pub timeout: Duration,
     /// Allow plain `http://` endpoints (strictly for local emulators/tests).
@@ -56,6 +61,7 @@ impl fmt::Debug for AwsKmsConfig {
                 &self.credential_provider.is_some(),
             )
             .field("encryption_context", &self.encryption_context)
+            .field("allowed_decrypt_key_ids", &self.allowed_decrypt_key_ids)
             .field("timeout", &self.timeout)
             .field("allow_http", &self.allow_http)
             .finish()
@@ -74,6 +80,7 @@ impl AwsKmsConfig {
             session_token: None,
             credential_provider: None,
             encryption_context: BTreeMap::new(),
+            allowed_decrypt_key_ids: BTreeSet::new(),
             timeout: DEFAULT_KMS_TIMEOUT,
             allow_http: false,
         }
@@ -91,6 +98,7 @@ pub struct AwsKms {
     session_token: Option<KmsSecret>,
     credential_provider: Option<AwsCredentialProvider>,
     encryption_context: BTreeMap<String, String>,
+    allowed_decrypt_key_ids: BTreeSet<String>,
     http: KmsHttpClient,
 }
 
@@ -124,6 +132,7 @@ impl AwsKms {
             session_token: cfg.session_token,
             credential_provider: cfg.credential_provider,
             encryption_context: cfg.encryption_context,
+            allowed_decrypt_key_ids: cfg.allowed_decrypt_key_ids,
             http,
         })
     }
@@ -237,6 +246,7 @@ impl KeyManagementService for AwsKms {
         if wrapped.wrapped_key.is_empty() {
             return Err(KmsError::Config("wrapped DEK must be non-empty".to_owned()).into());
         }
+        check_allowed_decrypt_key_id(&self.allowed_decrypt_key_ids, &wrapped.key_id, "AWS KMS")?;
         let mut payload = json!({
             "KeyId": wrapped.key_id,
             "CiphertextBlob": base64_encode(&wrapped.wrapped_key),
@@ -249,6 +259,17 @@ impl KeyManagementService for AwsKms {
         let raw = self.invoke("TrentService.Decrypt", body)?;
         let resp: AwsDecryptResponse = serde_json::from_slice(&raw)
             .map_err(|e| KmsError::Response(format!("decode AWS Decrypt response: {e}")))?;
+        if !self.allowed_decrypt_key_ids.is_empty()
+            && !wrapped.key_id.starts_with("alias/")
+            && let Some(ref returned_key_id) = resp.key_id
+            && !returned_key_id.is_empty()
+            && !self.allowed_decrypt_key_ids.contains(returned_key_id)
+        {
+            return Err(KmsError::Response(format!(
+                "AWS KMS Decrypt returned unexpected KeyId {returned_key_id:?}"
+            ))
+            .into());
+        }
         let plain = base64_decode(&resp.plaintext)?;
         Ok(decode_exact_dek(&plain, "AWS KMS")?)
     }
@@ -262,6 +283,8 @@ struct AwsEncryptResponse {
 
 #[derive(Deserialize)]
 struct AwsDecryptResponse {
+    #[serde(default, rename = "KeyId")]
+    key_id: Option<String>,
     #[serde(rename = "Plaintext")]
     plaintext: String,
 }

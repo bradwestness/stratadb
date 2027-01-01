@@ -319,6 +319,24 @@ async fn live_http_gateway_get_routing_ignores_host_header_and_rejects_duplicate
     let (dup_st, _, _) = http_call(addr, &dup_req).await;
     assert_eq!(dup_st, 400, "duplicate Host headers must return 400");
 
+    // Non-JSON Content-Type (CORS-safelisted text/plain) and missing Content-Type must return 415.
+    let csrf_req = format!(
+        "POST /strata.v1.StrataAdmin/GetRouting HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Origin: https://evil.example\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (csrf_st, csrf_head, _) = http_call(addr, &csrf_req).await;
+    assert_eq!(csrf_st, 415, "text/plain POST RPC must return 415");
+    assert!(
+        !csrf_head.contains("Access-Control-Allow-Origin:"),
+        "default CORS must not emit wildcard ACAO: {csrf_head}"
+    );
+
     gw.shutdown().await;
     node.shutdown().await.expect("shutdown");
 }

@@ -23,6 +23,7 @@ pub type FieldEncryptor = AesGcmFieldEncryptor;
 
 /// Canonical cross-SDK AES-256-GCM encrypted field payload (`specs/client-behavior.md`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedFieldPayload {
     pub alg: String,
     pub key_id: String,
@@ -33,6 +34,7 @@ pub struct EncryptedFieldPayload {
 /// Canonical cross-SDK `$strata_enc` JSON envelope interoperable across Rust, TypeScript,
 /// Python, Go, .NET, JVM, and Terrane SDKs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedFieldEnvelope {
     #[serde(rename = "$strata_enc")]
     pub strata_enc: EncryptedFieldPayload,
@@ -163,7 +165,12 @@ impl AesGcmFieldEncryptor {
                 message: format!("invalid JSON for field encryption: {e}"),
             })?;
         let Some(obj) = root.as_object_mut() else {
-            return Ok(Bytes::copy_from_slice(json_bytes));
+            if fields.is_empty() {
+                return Ok(Bytes::copy_from_slice(json_bytes));
+            }
+            return Err(ClientError::InvalidRequest {
+                message: "field encryption requires a JSON object document".to_owned(),
+            });
         };
         for &field in fields {
             if let Some(val) = obj.get(field) {
@@ -184,24 +191,62 @@ impl AesGcmFieldEncryptor {
 
     /// Decrypts designated top-level `$strata_enc` fields in a UTF-8 JSON object document,
     /// verifying per-field AAD `"{aad}:{field}"`.
+    ///
+    /// Fails closed if the JSON root is not an object or if any present configured field is
+    /// missing a valid `$strata_enc` envelope (preventing plaintext-downgrade attacks). Use
+    /// [`Self::decrypt_document_fields_lenient`] only during explicit migration of legacy
+    /// unencrypted documents.
     pub fn decrypt_document_fields(
         &self,
         aad: &str,
         fields: &[&str],
         json_bytes: &[u8],
     ) -> Result<Bytes, ClientError> {
+        self.decrypt_document_fields_inner(aad, fields, json_bytes, true)
+    }
+
+    /// Lenient migration variant of [`Self::decrypt_document_fields`] that leaves present
+    /// configured fields untouched if they do not contain a `$strata_enc` envelope.
+    pub fn decrypt_document_fields_lenient(
+        &self,
+        aad: &str,
+        fields: &[&str],
+        json_bytes: &[u8],
+    ) -> Result<Bytes, ClientError> {
+        self.decrypt_document_fields_inner(aad, fields, json_bytes, false)
+    }
+
+    fn decrypt_document_fields_inner(
+        &self,
+        aad: &str,
+        fields: &[&str],
+        json_bytes: &[u8],
+        strict: bool,
+    ) -> Result<Bytes, ClientError> {
         let mut root: Value =
             serde_json::from_slice(json_bytes).map_err(|e| ClientError::Deserialization {
                 message: format!("invalid JSON for field decryption: {e}"),
             })?;
         let Some(obj) = root.as_object_mut() else {
-            return Ok(Bytes::copy_from_slice(json_bytes));
+            if !strict || fields.is_empty() {
+                return Ok(Bytes::copy_from_slice(json_bytes));
+            }
+            return Err(ClientError::Deserialization {
+                message: "field decryption requires a JSON object document".to_owned(),
+            });
         };
         for &field in fields {
             let Some(raw) = obj.get(field) else {
                 continue;
             };
             if raw.get("$strata_enc").is_none() {
+                if strict {
+                    return Err(ClientError::Deserialization {
+                        message: format!(
+                            "configured encrypted field {field:?} is not a $strata_enc envelope"
+                        ),
+                    });
+                }
                 continue;
             }
             let env: EncryptedFieldEnvelope =
@@ -248,5 +293,55 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(format!("invalid hex character {:?}", b as char)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_encryption_fails_closed_on_plaintext_downgrade_non_object_and_unknown_fields() {
+        let enc = AesGcmFieldEncryptor::new("k1", &[0x22_u8; 32]).expect("enc");
+
+        // Plaintext downgrade on a configured encrypted field must fail closed.
+        let forged_plain = br#"{"name":"Alice","ssn":"123-45-6789"}"#;
+        assert!(
+            enc.decrypt_document_fields("users/u1", &["ssn"], forged_plain)
+                .is_err(),
+            "plaintext downgrade on configured encrypted field must fail closed"
+        );
+
+        // Explicit lenient variant remains available for legacy migration.
+        let lenient = enc
+            .decrypt_document_fields_lenient("users/u1", &["ssn"], forged_plain)
+            .expect("lenient migration");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&lenient).unwrap()["ssn"],
+            "123-45-6789"
+        );
+
+        // Non-object JSON roots fail closed for both encrypt and decrypt when fields are configured.
+        assert!(
+            enc.encrypt_document_fields("users/u1", &["ssn"], b"[1,2,3]")
+                .is_err()
+        );
+        assert!(
+            enc.decrypt_document_fields("users/u1", &["ssn"], b"[1,2,3]")
+                .is_err()
+        );
+
+        // Extra unknown fields in $strata_enc envelope or payload are rejected.
+        let sealed = enc
+            .encrypt_document_fields("users/u1", &["ssn"], forged_plain)
+            .expect("seal");
+        let mut val: Value = serde_json::from_slice(&sealed).expect("json");
+        val["ssn"]["extra"] = serde_json::json!(true);
+        let tampered = serde_json::to_vec(&val).expect("vec");
+        assert!(
+            enc.decrypt_document_fields("users/u1", &["ssn"], &tampered)
+                .is_err(),
+            "unknown field in envelope must be rejected"
+        );
     }
 }

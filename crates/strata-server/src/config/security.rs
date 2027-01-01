@@ -161,6 +161,14 @@ impl SecurityConfig {
                 "security.peer_tls requires security.tls to be enabled on the shared gRPC listener"
             );
         }
+        if self.tls.require_client_cert
+            && self.peer_tls.require_client_cert
+            && self.peer_tls.client_ca_path == self.tls.client_ca_path
+        {
+            bail!(
+                "security.peer_tls.client_ca_path must be distinct from security.tls.client_ca_path when both client and peer mTLS are enabled"
+            );
+        }
         self.auth.validate(&self.tls)?;
         self.kms.validate()
     }

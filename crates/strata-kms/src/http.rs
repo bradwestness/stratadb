@@ -5,6 +5,7 @@
 //! synchronous [`strata_node::security::KeyManagementService`] calls never deadlock or serialize,
 //! and retries transient transport / HTTP `429` / `5xx` responses with bounded backoff.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -81,21 +82,84 @@ pub(crate) fn validate_kms_endpoint(raw: &str, allow_http: bool) -> Result<Url, 
     Ok(url)
 }
 
-/// Validates a path segment or resource path against query/fragment/traversal injection.
-#[cfg(any(feature = "gcp", feature = "azure", feature = "vault"))]
-pub(crate) fn validate_key_resource_path(value: &str, label: &str) -> Result<(), KmsError> {
-    if value.trim().is_empty() {
-        return Err(KmsError::Config(format!("{label} must be non-empty")));
-    }
-    if value.contains("..")
-        || value.contains('?')
-        || value.contains('#')
-        || value.contains('\\')
-        || value.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
+/// Verifies `key_id` against an optional configured allowlist before issuing any KMS decrypt call.
+pub(crate) fn check_allowed_decrypt_key_id(
+    allowed: &BTreeSet<String>,
+    key_id: &str,
+    provider: &str,
+) -> Result<(), KmsError> {
+    if !allowed.is_empty() && !allowed.contains(key_id) {
         return Err(KmsError::Config(format!(
-            "{label} contains disallowed path characters"
+            "{provider} decrypt key_id {key_id:?} is not in allowed_decrypt_key_ids"
         )));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gcp", feature = "azure", feature = "vault"))]
+fn is_valid_kms_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 128
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validates a GCP Cloud KMS resource path strictly matching
+/// `projects/{project}/locations/{location}/keyRings/{ring}/cryptoKeys/{key}`.
+#[cfg(feature = "gcp")]
+pub(crate) fn validate_gcp_key_resource(key_id: &str) -> Result<(), KmsError> {
+    let parts: Vec<&str> = key_id.split('/').collect();
+    if parts.len() != 8
+        || parts[0] != "projects"
+        || parts[2] != "locations"
+        || parts[4] != "keyRings"
+        || parts[6] != "cryptoKeys"
+        || !is_valid_kms_segment(parts[1])
+        || !is_valid_kms_segment(parts[3])
+        || !is_valid_kms_segment(parts[5])
+        || !is_valid_kms_segment(parts[7])
+    {
+        return Err(KmsError::Config(
+            "GCP KMS key_id must match projects/{project}/locations/{location}/keyRings/{ring}/cryptoKeys/{key}".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an Azure Key Vault key identifier (`{key_name}` or `{key_name}/{key_version}`).
+#[cfg(feature = "azure")]
+pub(crate) fn validate_azure_key_id(key_id: &str) -> Result<(), KmsError> {
+    let parts: Vec<&str> = key_id.split('/').collect();
+    if !(1..=2).contains(&parts.len()) || !parts.iter().all(|s| is_valid_kms_segment(s)) {
+        return Err(KmsError::Config(
+            "Azure Key Vault key_id must match {key_name} or {key_name}/{key_version}".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `HashiCorp` Vault Transit mount path (1..=4 safe segments).
+#[cfg(feature = "vault")]
+pub(crate) fn validate_vault_mount(mount: &str) -> Result<(), KmsError> {
+    let parts: Vec<&str> = mount.split('/').collect();
+    if !(1..=4).contains(&parts.len()) || !parts.iter().all(|s| is_valid_kms_segment(s)) {
+        return Err(KmsError::Config(
+            "Vault transit mount contains disallowed path characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `HashiCorp` Vault Transit single-segment key name.
+#[cfg(feature = "vault")]
+pub(crate) fn validate_vault_key_id(key_id: &str) -> Result<(), KmsError> {
+    if !is_valid_kms_segment(key_id) {
+        return Err(KmsError::Config(
+            "Vault transit key_id must be a single safe key segment".to_owned(),
+        ));
     }
     Ok(())
 }

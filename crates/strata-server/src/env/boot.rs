@@ -113,8 +113,9 @@ fn wrap_store_with_kms(
             unreachable!("from_config only produces Filesystem/Memory/Cloud")
         }
     };
+    let allowed = sec.kms.effective_allowed_decrypt_key_ids();
     Ok(ConfiguredObjectStore::Encrypted(Box::new(
-        EncryptedObjectStore::from_arc(plain, key_id, kms),
+        EncryptedObjectStore::from_arc_with_allowed_key_ids(plain, key_id, kms, allowed),
     )))
 }
 
