@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Expanded Multi-Cloud Substrate Certification Matrix & HTTP Fault-Proxy Suite (`crates/strata-cloud/tests/emulator_fault_proxy.rs`, `scripts/certify-emulators*`, `docs/substrates.md`):**
+  - Added digest-pinned certification targets for **RustFS** (`OS1`–`OS11` 64 MiB pass + live `strata-node` stateless cold-start RPO 0 E2E), **SeaweedFS** (`OS1`–`OS11` 64 MiB pass), and **Garage v2.2.0** (verifying fail-fast `OS1` rejection when `If-None-Match: *` is not enforced), plus live `strata-node` stateless `memory-object` cold-start RPO 0 E2E over **Azurite**.
+  - Added an end-to-end loopback HTTP/1.1 fault-injecting reverse proxy (`crates/strata-cloud/tests/emulator_fault_proxy.rs`) exercised against live VersityGW, RustFS, SeaweedFS, and Azurite containers to verify post-commit TCP drop / `500` `StoreError::Indeterminate` zero-retry semantics on conditional `Create`/`Update`, transparent `503` retries on `GET`/`HEAD`, and mid-body ranged `GET` truncation rejection.
+
 ## [1.0.0-rc.1] - 2027-01-01
 
 ### Added

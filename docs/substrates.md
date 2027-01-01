@@ -136,22 +136,25 @@ cargo run -p stratadb-cli --features gcs -- check-substrate \
 
 ### Automated Local & CI Emulator Certification
 
-Run the full multi-cloud emulator suite locally with Docker or Podman (also executed by CI's `substrate-emulators` job):
+Run the full multi-cloud & S3-compatible emulator suite locally with Docker or Podman (also executed by CI's `substrate-emulators` job):
 
 ```bash
-# Certify all adapters (VersityGW s3-compatible, Azurite azure-blob, and GCS)
+# Certify all targets (VersityGW, RustFS, SeaweedFS, Garage OS1-gap check, Azurite, and GCS)
 ./scripts/certify-emulators.sh
 
 # Or run a subset
-./scripts/certify-emulators.sh s3 azure
+./scripts/certify-emulators.sh s3 rustfs azure
 ```
 
-What `./scripts/certify-emulators.sh` certifies:
+What `./scripts/certify-emulators.sh` certifies (all container images pinned by immutable SHA-256 digest):
 
-| Target | Emulator / Harness | Coverage |
-|---|---|---|
-| `s3-compatible` | **VersityGW** (`ghcr.io/versity/versitygw`, digest-pinned `v1.12.0`, POSIX `flock`) | Full 64 MiB `OS1`–`OS11` via `strata-cli check-substrate --full-size`, `strata-cli init`, and `emulator_live` |
-| `azure-blob` | **Azurite** (`mcr.microsoft.com/azure-storage/azurite`, digest-pinned `3.38.0`) | Full 64 MiB `OS1`–`OS11` via `strata-cli check-substrate --full-size`, `strata-cli init`, and `emulator_live` |
-| `gcs` | **GCS XML wire emulator** + **`tustvold/fake-gcs-server`** (digest-pinned) | Full 64 MiB `OS1`–`OS11` over HTTP/1.1 GCS XML (`x-goog-if-generation-match` / `x-goog-generation` / `ETag` / `list-type=2`), plus real `fake-gcs-server` 64 MiB object I/O smoke and fail-fast `OS1` precondition-gap detection |
+| Target | Emulator / Server | `OS1`–`OS11` (64 MiB) | Fault-Proxy & Live Node Coverage |
+|---|---|---|---|
+| `s3` | **VersityGW** (`v1.12.0`, POSIX `flock`) | **Pass** (`OS1`–`OS11`) | `strata-cli init`, `emulator_live`, HTTP fault-proxy (`Indeterminate` post-commit drops/500s, transient 503 retries, truncated ranges), and 6 server journal-reclamation tests |
+| `rustfs` | **RustFS** (Apache-2.0 Rust S3 server) | **Pass** (`OS1`–`OS11`) | `strata-cli init`, `emulator_live`, HTTP fault-proxy recovery, and live `strata-node` stateless `memory-object` cold-start RPO 0 E2E |
+| `seaweedfs` | **SeaweedFS** (S3 gateway) | **Pass** (`OS1`–`OS11`) | `strata-cli init`, `emulator_live`, and HTTP fault-proxy recovery |
+| `garage` | **Garage** (`v2.2.0`) | **Rejected at `OS1`** | Proves StrataDB's certification gate rejects S3 clones that ignore `If-None-Match: *` |
+| `azure` | **Azurite** (`3.38.0`) | **Pass** (`OS1`–`OS11`) | `strata-cli init`, `emulator_live`, HTTP fault-proxy recovery, and live `strata-node` stateless `memory-object` cold-start RPO 0 E2E |
+| `gcs` | **GCS XML wire emulator** + **`fake-gcs-server`** | **Pass** (wire) / **Rejected at `OS1`** (`fake-gcs-server`) | Full 64 MiB `OS1`–`OS11` over HTTP/1.1 GCS XML (`x-goog-if-generation-match` / `x-goog-generation` / `ETag` / `list-type=2`), plus real `fake-gcs-server` 64 MiB object I/O smoke and fail-fast `OS1` precondition-gap detection |
 
-> **Note on GCS container emulators:** Apache Arrow's `object_store` GCS client speaks the GCS XML API (`x-goog-if-generation-match` + `x-goog-generation` + `ETag` + `list-type=2`). Third-party containers such as `fake-gcs-server` do not currently enforce XML `x-goog-if-generation-match` (`fsouza/fake-gcs-server#994`), so `strata-cli check-substrate` intentionally rejects them at `OS1`. Full conditional `OS1`–`OS11` certification for `gcs` is exercised by our loopback GCS XML wire emulator in CI and against real GCS buckets via `strata-cli check-substrate --store gs://<bucket> --full-size`.
+> **Note on S3 clones & GCS emulators:** Conditional create (`If-None-Match: *`, `OS1`) and conditional update (`If-Match`, `OS2`) support varies across self-hosted S3 servers and emulators — for example, Garage `v2.2.0` and `fake-gcs-server` (`fsouza/fake-gcs-server#994`) do not enforce conditional create preconditions, so `strata-cli check-substrate` intentionally rejects them at `OS1`. Always run `strata-cli check-substrate --store <url> --full-size` against any new bucket or self-hosted S3 deployment before using it in production.
