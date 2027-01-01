@@ -53,8 +53,8 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
     let ready = u8::from(ctx.is_ready());
     let draining = u8::from(ctx.is_draining());
     let auth_enabled = u8::from(ctx.is_auth_enabled_fast());
-    let (upload_lag_ms, retained_journal_bytes) = ctx.backpressure_gauges();
-    let upload_lag_secs = (upload_lag_ms as f64) / 1000.0;
+    let (_, retained_journal_bytes) = ctx.backpressure_gauges();
+    let primary_upload_lag_ms = ctx.backpressure.partition_upload_lag_ms(&ctx.partition_id);
     let pid = escape_prom_label(&ctx.partition_id);
 
     write_header(
@@ -102,7 +102,7 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
         m.in_flight_rpcs()
     );
 
-    render_upload_lag_gauges(out, ctx, &node_id, &pid, upload_lag_ms, upload_lag_secs);
+    render_upload_lag_gauges(out, ctx, &node_id, &pid, primary_upload_lag_ms);
 
     write_header(
         out,
@@ -128,30 +128,35 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
     );
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn render_upload_lag_gauges(
     out: &mut String,
     ctx: &ServerContext,
     node_id: &str,
     pid: &str,
-    upload_lag_ms: u64,
-    upload_lag_secs: f64,
+    primary_upload_lag_ms: u64,
 ) {
+    let mut entries = vec![(pid.to_owned(), primary_upload_lag_ms)];
+    for p in ctx.snapshot_partition_metrics_nonblocking() {
+        if p.partition_id == ctx.partition_id {
+            continue;
+        }
+        let dyn_pid = escape_prom_label(&p.partition_id);
+        let dyn_lag = ctx.backpressure.partition_upload_lag_ms(&p.partition_id);
+        entries.push((dyn_pid, dyn_lag));
+    }
+
     write_header(
         out,
         "strata_upload_lag_ms",
         "gauge",
         "Archive upload lag in milliseconds.",
     );
-    let _ = writeln!(
-        out,
-        "strata_upload_lag_ms{{partition_id=\"{pid}\"}} {upload_lag_ms}"
-    );
-    for p in ctx.snapshot_partition_metrics_nonblocking() {
-        if p.partition_id == ctx.partition_id {
-            continue;
-        }
-        let dyn_pid = escape_prom_label(&p.partition_id);
-        let _ = writeln!(out, "strata_upload_lag_ms{{partition_id=\"{dyn_pid}\"}} 0");
+    for (part_id, lag_ms) in &entries {
+        let _ = writeln!(
+            out,
+            "strata_upload_lag_ms{{partition_id=\"{part_id}\"}} {lag_ms}"
+        );
     }
 
     write_header(
@@ -160,10 +165,13 @@ fn render_upload_lag_gauges(
         "gauge",
         "Archive upload lag in seconds.",
     );
-    let _ = writeln!(
-        out,
-        "strata_archive_upload_lag_seconds{{node_id=\"{node_id}\",partition_id=\"{pid}\"}} {upload_lag_secs:.6}"
-    );
+    for (part_id, lag_ms) in &entries {
+        let lag_secs = (*lag_ms as f64) / 1000.0;
+        let _ = writeln!(
+            out,
+            "strata_archive_upload_lag_seconds{{node_id=\"{node_id}\",partition_id=\"{part_id}\"}} {lag_secs:.6}"
+        );
+    }
 }
 
 fn render_partition_gauges(out: &mut String, ctx: &ServerContext) {

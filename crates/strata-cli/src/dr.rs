@@ -11,6 +11,10 @@ use serde_json::json;
 use strata_proto::v1;
 use strata_proto::v1::strata_admin_client::StrataAdminClient;
 
+use crate::rpc_client::{ConnectionAuthArgs, authed_request, connect_admin};
+
+const STANDBY_POLL_STEP: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Args)]
 pub(crate) struct DrArgs {
     #[command(subcommand)]
@@ -19,7 +23,7 @@ pub(crate) struct DrArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct PromoteCliArgs {
-    #[arg(long, default_value = "http://127.0.0.1:7000")]
+    #[arg(long, default_value = "127.0.0.1:7000")]
     endpoint: String,
     #[arg(long, default_value = "")]
     region_id: String,
@@ -58,6 +62,9 @@ pub(crate) struct SwitchoverCliArgs {
     /// Maximum seconds to wait for standby replica lag to stabilize before promoting.
     #[arg(long, default_value_t = 30)]
     converge_timeout_secs: u64,
+    /// Required unchanged standby duration (ms) before switchover promotes.
+    #[arg(long, default_value_t = 2_500)]
+    settle_window_ms: u64,
     /// Plan switchover without freezing or promoting.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -67,19 +74,19 @@ pub(crate) struct SwitchoverCliArgs {
 pub(crate) enum DrAction {
     /// Prints a node's DR role, generation, freeze status, mirror backlog, and replica lag.
     Status {
-        #[arg(long, default_value = "http://127.0.0.1:7000")]
+        #[arg(long, default_value = "127.0.0.1:7000")]
         endpoint: String,
     },
     /// Freezes an active region against new writes and optionally flushes pending DR mirrors.
     Freeze {
-        #[arg(long, default_value = "http://127.0.0.1:7000")]
+        #[arg(long, default_value = "127.0.0.1:7000")]
         endpoint: String,
         #[arg(long, default_value = "")]
         region_id: String,
         #[arg(long)]
         reason: String,
         /// Flush pending DR secondary mirrors synchronously after freezing (RPO-0).
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         flush_mirror: bool,
     },
     /// Promotes a standby region from generation `g` to `g + 1`.
@@ -88,26 +95,24 @@ pub(crate) enum DrAction {
     Switchover(SwitchoverCliArgs),
 }
 
-pub(crate) async fn run_dr(args: DrArgs) -> Result<()> {
+pub(crate) async fn run_dr(args: DrArgs, auth: &ConnectionAuthArgs) -> Result<()> {
     match args.action {
-        DrAction::Status { endpoint } => run_status(&endpoint).await,
+        DrAction::Status { endpoint } => run_status(&endpoint, auth).await,
         DrAction::Freeze {
             endpoint,
             region_id,
             reason,
             flush_mirror,
-        } => run_freeze(&endpoint, region_id, reason, flush_mirror).await,
-        DrAction::Promote(opts) => run_promote(opts).await,
-        DrAction::Switchover(opts) => run_switchover(opts).await,
+        } => run_freeze(&endpoint, region_id, reason, flush_mirror, auth).await,
+        DrAction::Promote(opts) => run_promote(opts, auth).await,
+        DrAction::Switchover(opts) => run_switchover(opts, auth).await,
     }
 }
 
-async fn run_status(endpoint: &str) -> Result<()> {
-    let mut client = StrataAdminClient::connect(endpoint.to_owned())
-        .await
-        .with_context(|| format!("connect StrataAdmin at {endpoint}"))?;
+async fn run_status(endpoint: &str, auth: &ConnectionAuthArgs) -> Result<()> {
+    let mut client = connect_admin(endpoint, auth).await?;
     let resp = client
-        .get_dr_status(v1::GetDrStatusRequest {})
+        .get_dr_status(authed_request(v1::GetDrStatusRequest {}, auth)?)
         .await
         .context("GetDrStatus RPC failed")?
         .into_inner();
@@ -132,16 +137,18 @@ async fn run_freeze(
     region_id: String,
     reason: String,
     flush_mirror: bool,
+    auth: &ConnectionAuthArgs,
 ) -> Result<()> {
-    let mut client = StrataAdminClient::connect(endpoint.to_owned())
-        .await
-        .with_context(|| format!("connect StrataAdmin at {endpoint}"))?;
+    let mut client = connect_admin(endpoint, auth).await?;
     let resp = client
-        .freeze_region(v1::FreezeRegionRequest {
-            region_id,
-            reason,
-            flush_mirror,
-        })
+        .freeze_region(authed_request(
+            v1::FreezeRegionRequest {
+                region_id,
+                reason,
+                flush_mirror,
+            },
+            auth,
+        )?)
         .await
         .context("FreezeRegion RPC failed")?
         .into_inner();
@@ -159,19 +166,20 @@ async fn run_freeze(
     Ok(())
 }
 
-async fn run_promote(opts: PromoteCliArgs) -> Result<()> {
-    let mut client = StrataAdminClient::connect(opts.endpoint.clone())
-        .await
-        .with_context(|| format!("connect StrataAdmin at {}", opts.endpoint))?;
+async fn run_promote(opts: PromoteCliArgs, auth: &ConnectionAuthArgs) -> Result<()> {
+    let mut client = connect_admin(&opts.endpoint, auth).await?;
     let resp = client
-        .promote_region(v1::PromoteRegionRequest {
-            region_id: opts.region_id,
-            target_owner_node_id: opts.new_owner,
-            new_replicas: opts.replicas,
-            active_region_endpoint: opts.active_region_endpoint,
-            reason: opts.reason,
-            dry_run: opts.dry_run,
-        })
+        .promote_region(authed_request(
+            v1::PromoteRegionRequest {
+                region_id: opts.region_id,
+                target_owner_node_id: opts.new_owner,
+                new_replicas: opts.replicas,
+                active_region_endpoint: opts.active_region_endpoint,
+                reason: opts.reason,
+                dry_run: opts.dry_run,
+            },
+            auth,
+        )?)
         .await
         .context("PromoteRegion RPC failed")?
         .into_inner();
@@ -192,21 +200,17 @@ async fn run_promote(opts: PromoteCliArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_switchover(opts: SwitchoverCliArgs) -> Result<()> {
-    let mut primary = StrataAdminClient::connect(opts.primary_endpoint.clone())
-        .await
-        .with_context(|| format!("connect primary StrataAdmin at {}", opts.primary_endpoint))?;
-    let mut standby = StrataAdminClient::connect(opts.standby_endpoint.clone())
-        .await
-        .with_context(|| format!("connect standby StrataAdmin at {}", opts.standby_endpoint))?;
+async fn run_switchover(opts: SwitchoverCliArgs, auth: &ConnectionAuthArgs) -> Result<()> {
+    let mut primary = connect_admin(&opts.primary_endpoint, auth).await?;
+    let mut standby = connect_admin(&opts.standby_endpoint, auth).await?;
 
     let p_status = primary
-        .get_dr_status(v1::GetDrStatusRequest {})
+        .get_dr_status(authed_request(v1::GetDrStatusRequest {}, auth)?)
         .await
         .context("query primary DR status")?
         .into_inner();
     let s_status = standby
-        .get_dr_status(v1::GetDrStatusRequest {})
+        .get_dr_status(authed_request(v1::GetDrStatusRequest {}, auth)?)
         .await
         .context("query standby DR status")?
         .into_inner();
@@ -229,27 +233,39 @@ async fn run_switchover(opts: SwitchoverCliArgs) -> Result<()> {
         None
     } else {
         let resp = primary
-            .freeze_region(v1::FreezeRegionRequest {
-                region_id: opts.old_region_id,
-                reason: opts.reason.clone(),
-                flush_mirror: true,
-            })
+            .freeze_region(authed_request(
+                v1::FreezeRegionRequest {
+                    region_id: opts.old_region_id,
+                    reason: opts.reason.clone(),
+                    flush_mirror: true,
+                },
+                auth,
+            )?)
             .await
             .context("freeze primary region")?
             .into_inner();
-        wait_for_standby_settle(&mut standby, opts.converge_timeout_secs).await?;
+        wait_for_standby_settle(
+            &mut standby,
+            auth,
+            opts.converge_timeout_secs,
+            Duration::from_millis(opts.settle_window_ms.max(500)),
+        )
+        .await?;
         Some(resp)
     };
 
     let promo = standby
-        .promote_region(v1::PromoteRegionRequest {
-            region_id: opts.new_region_id,
-            target_owner_node_id: opts.new_owner,
-            new_replicas: opts.replicas,
-            active_region_endpoint: Some(opts.standby_endpoint),
-            reason: opts.reason,
-            dry_run: opts.dry_run,
-        })
+        .promote_region(authed_request(
+            v1::PromoteRegionRequest {
+                region_id: opts.new_region_id,
+                target_owner_node_id: opts.new_owner,
+                new_replicas: opts.replicas,
+                active_region_endpoint: Some(opts.standby_endpoint),
+                reason: opts.reason,
+                dry_run: opts.dry_run,
+            },
+            auth,
+        )?)
         .await
         .context("promote standby region")?
         .into_inner();
@@ -281,29 +297,34 @@ async fn run_switchover(opts: SwitchoverCliArgs) -> Result<()> {
 
 async fn wait_for_standby_settle(
     standby: &mut StrataAdminClient<tonic::transport::Channel>,
+    auth: &ConnectionAuthArgs,
     timeout_secs: u64,
+    settle_window: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let mut last_pos = None;
-    let mut stable_ticks = 0_u8;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(3));
+    let mut last_pos: Option<u64> = None;
+    let mut stable_since: Option<Instant> = None;
     while Instant::now() < deadline {
         let st = standby
-            .get_dr_status(v1::GetDrStatusRequest {})
+            .get_dr_status(authed_request(v1::GetDrStatusRequest {}, auth)?)
             .await
             .context("poll standby DR status during switchover")?
             .into_inner();
+        let now = Instant::now();
         if last_pos == Some(st.replica_applied_position) {
-            stable_ticks += 1;
-            if stable_ticks >= 2 {
+            let since = *stable_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= settle_window {
                 return Ok(());
             }
         } else {
             last_pos = Some(st.replica_applied_position);
-            stable_ticks = 0;
+            stable_since = Some(now);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(STANDBY_POLL_STEP).await;
     }
-    Ok(())
+    bail!(
+        "standby replica did not settle within {timeout_secs}s (last applied position: {last_pos:?})"
+    )
 }
 
 #[cfg(test)]

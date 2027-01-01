@@ -158,6 +158,47 @@ impl ServerContext {
             .await
     }
 
+    /// Verifies caller authentication for HTTP endpoints that require a valid authenticated
+    /// principal (with JWKS unknown-`kid` refresh retry) without scoping to a single namespace.
+    pub async fn verify_http_caller(
+        &self,
+        auth_header: Option<&str>,
+        peer_cert_subject: Option<&str>,
+    ) -> Result<Option<VerifiedCaller>, Status> {
+        let creds = CallerCredentials {
+            auth_header,
+            peer_cert_subject,
+            peer_cert_chain: None,
+        };
+        let now_secs = self.now_unix_secs();
+        let (first, refresher) = {
+            let mut guard = self.auth.lock().await;
+            let res = guard.verify_caller_only_inner(creds, now_secs);
+            (res, guard.jwks_refresher())
+        };
+        match first {
+            Ok(caller) => Ok(caller),
+            Err(SecurityError::UnknownKid(_)) => {
+                if let Some(ref r) = refresher {
+                    let _ = r.refresh_on_unknown_kid(self).await;
+                    let mut guard = self.auth.lock().await;
+                    let res = guard.verify_caller(creds, self.now_unix_secs());
+                    if let Err(ref status) = res {
+                        record_auth_status_denial(self, status);
+                    }
+                    return res;
+                }
+                self.metrics.record_auth_denied(AuthDenyReason::UnknownKid);
+                Err(unauthenticated_status("unknown JWT kid"))
+            }
+            Err(err) => {
+                self.metrics
+                    .record_auth_denied(AuthDenyReason::Unauthenticated);
+                Err(map_security_error(&err))
+            }
+        }
+    }
+
     async fn authorize_with_jwks_retry(
         &self,
         creds: CallerCredentials<'_>,

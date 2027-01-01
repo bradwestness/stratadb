@@ -154,7 +154,7 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ks(
+        let caller = auth_ks(
             &tracked.ctx,
             &meta,
             &peer,
@@ -163,7 +163,7 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drop_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = drop_keyspace_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -174,7 +174,7 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ks(
+        let caller = auth_ks(
             &tracked.ctx,
             &meta,
             &peer,
@@ -183,7 +183,7 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = undrop_keyspace_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = undrop_keyspace_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -214,7 +214,7 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ks(
+        let caller = auth_ks(
             &tracked.ctx,
             &meta,
             &peer,
@@ -223,7 +223,7 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = split_partition_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = split_partition_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -275,7 +275,7 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ks(
+        let caller = auth_ks(
             &tracked.ctx,
             &meta,
             &peer,
@@ -284,7 +284,7 @@ impl StrataAdmin for StrataAdminService {
         )
         .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = drop_consumer_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = drop_consumer_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 
@@ -405,7 +405,10 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, _) = request.into_parts();
-        auth_ns(&tracked.ctx, &meta, &peer, "", AccessLevel::Read).await?;
+        tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
         let resp = get_upgrade_gate_op(&tracked.ctx, &mut shutdown_rx).await?;
         Ok(Response::new(resp))
@@ -431,7 +434,10 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, _) = request.into_parts();
-        auth_ns(&tracked.ctx, &meta, &peer, "", AccessLevel::Read).await?;
+        tracked
+            .ctx
+            .authorize_grpc_cluster_admin(&meta, &peer)
+            .await?;
         let resp = get_dr_status_op(&tracked.ctx).await?;
         Ok(Response::new(resp))
     }

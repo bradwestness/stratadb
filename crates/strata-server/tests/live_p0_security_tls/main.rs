@@ -3,6 +3,7 @@
 
 mod certs;
 mod hardening;
+mod v1_hardening;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

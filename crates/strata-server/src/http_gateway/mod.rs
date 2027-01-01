@@ -40,7 +40,8 @@ use crate::grpc::{ServerContext, wait_for_shutdown};
 use self::rpc_query_ext::serve_watch_sse;
 use self::sse::{serve_sse_events, serve_subscribe_sse};
 use self::wire::{
-    HTTP_READ_TIMEOUT, HttpRequest, read_http_request, write_cors_preflight, write_http_response,
+    HTTP_READ_TIMEOUT, HttpReadError, HttpRequest, read_http_request, write_cors_preflight,
+    write_http_response,
 };
 
 /// Maximum number of concurrent HTTP/HTTPS connections admitted by the gateway.
@@ -278,14 +279,14 @@ async fn accept_and_serve(
 async fn read_request_with_shutdown<S: AsyncRead + Unpin>(
     reader: &mut BufReader<S>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<std::result::Result<HttpRequest, String>> {
+) -> Option<std::result::Result<HttpRequest, HttpReadError>> {
     tokio::select! {
         biased;
         () = wait_for_shutdown(shutdown_rx) => None,
         res = tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(reader)) => match res {
             Ok(Ok(Some(req))) => Some(Ok(req)),
             Ok(Ok(None)) | Err(_) => None,
-            Ok(Err(msg)) => Some(Err(msg)),
+            Ok(Err(err)) => Some(Err(err)),
         }
     }
 }
@@ -301,28 +302,42 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let req = match read_request_with_shutdown(&mut reader, &mut shutdown_rx).await {
         Some(Ok(req)) => req,
         None => return Ok(()),
-        Some(Err(msg)) => {
+        Some(Err(err)) => {
             let mut stream = reader.into_inner();
             let resp = HttpResponse::json(
-                400,
-                "Bad Request",
+                err.status,
+                err.reason,
                 &serde_json::json!({
-                    "code": "INVALID_ARGUMENT",
+                    "code": err.code,
                     "reason": "BAD_HTTP_REQUEST",
-                    "message": msg,
+                    "message": err.message,
                 }),
             );
-            return write_http_response(&mut stream, &resp, &mut shutdown_rx).await;
+            return write_http_response(
+                &mut stream,
+                &resp,
+                &ctx.cors_allowed_origins,
+                None,
+                &mut shutdown_rx,
+            )
+            .await;
         }
     };
     let mut stream = reader.into_inner();
+    let req_origin = req.origin_header.as_deref();
     let auth = HttpAuth {
         auth_header: req.auth_header.as_deref(),
         peer_cert: mtls_subject.as_deref(),
     };
 
     if req.method == "OPTIONS" {
-        return write_cors_preflight(&mut stream, &mut shutdown_rx).await;
+        return write_cors_preflight(
+            &mut stream,
+            &ctx.cors_allowed_origins,
+            req_origin,
+            &mut shutdown_rx,
+        )
+        .await;
     }
     if let Some(res) =
         try_serve_sse_route(&mut stream, &ctx, &req, auth, &sse_limit, &mut shutdown_rx).await
@@ -335,7 +350,14 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
         resp = route_request(&ctx, &req, auth) => resp,
     };
-    write_http_response(&mut stream, &resp, &mut shutdown_rx).await
+    write_http_response(
+        &mut stream,
+        &resp,
+        &ctx.cors_allowed_origins,
+        req_origin,
+        &mut shutdown_rx,
+    )
+    .await
 }
 
 async fn try_serve_sse_route<S: AsyncWrite + Unpin>(
@@ -360,19 +382,25 @@ async fn try_serve_sse_route<S: AsyncWrite + Unpin>(
     } else {
         return None;
     };
+    let req_origin = req.origin_header.as_deref();
     let Ok(_sse_permit) = Arc::clone(sse_limit).try_acquire_owned() else {
-        return Some(write_sse_limit_exceeded(stream, shutdown_rx).await);
+        return Some(
+            write_sse_limit_exceeded(stream, &ctx.cors_allowed_origins, req_origin, shutdown_rx)
+                .await,
+        );
     };
     let res = match route {
         0 => serve_sse_events(stream, ctx, req, auth, shutdown_rx).await,
-        1 => serve_subscribe_sse(stream, ctx, auth, &req.body, shutdown_rx).await,
-        _ => serve_watch_sse(stream, ctx, auth, &req.body, shutdown_rx).await,
+        1 => serve_subscribe_sse(stream, ctx, auth, req_origin, &req.body, shutdown_rx).await,
+        _ => serve_watch_sse(stream, ctx, auth, req_origin, &req.body, shutdown_rx).await,
     };
     Some(res)
 }
 
 async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(
     stream: &mut S,
+    allowed_origins: &[String],
+    request_origin: Option<&str>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let resp = HttpResponse::json(
@@ -384,7 +412,7 @@ async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(
             "message": "maximum concurrent SSE stream limit reached",
         }),
     );
-    write_http_response(stream, &resp, shutdown_rx).await
+    write_http_response(stream, &resp, allowed_origins, request_origin, shutdown_rx).await
 }
 
 async fn route_request(
@@ -397,7 +425,7 @@ async fn route_request(
         ("GET", "/" | "/index.html") => inspector::handle_console(ctx),
         ("GET", "/assets/icon.png" | "/favicon.ico") => inspector::handle_icon(ctx),
         ("GET", "/v1/console/catalog") => inspector::handle_catalog(ctx, auth).await,
-        ("GET", "/v1/console/cluster") => inspector::handle_cluster(ctx, auth),
+        ("GET", "/v1/console/cluster") => inspector::handle_cluster(ctx, auth).await,
         ("GET", "/healthz") => rpc::handle_healthz(ctx),
         ("HEAD", "/healthz") => head_only(rpc::handle_healthz(ctx)),
         ("GET", "/readyz") => metrics::handle_readyz(ctx),

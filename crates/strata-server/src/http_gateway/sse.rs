@@ -21,7 +21,7 @@ use super::rpc_feed::{
     explicit_subscribe_partition, parse_subscribe_start, resolve_partition_targets,
     subscribe_item_to_json,
 };
-use super::wire::{HttpRequest, run_timed_write, write_http_response};
+use super::wire::{HttpRequest, append_cors_headers, run_timed_write, write_http_response};
 use super::{HttpAuth, HttpResponse};
 
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,6 +41,23 @@ fn parse_query_params(path: &str) -> BTreeMap<String, String> {
     out
 }
 
+async fn write_sse_status<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    ctx: &ServerContext,
+    req_origin: Option<&str>,
+    status: &tonic::Status,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    write_http_response(
+        stream,
+        &status_to_http(status),
+        &ctx.cors_allowed_origins,
+        req_origin,
+        shutdown_rx,
+    )
+    .await
+}
+
 pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
@@ -54,7 +71,7 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
         || query.contains_key("namespace")
         || query.contains_key("keyspace")
         || query.contains_key("partition_id");
-
+    let req_origin = req.origin_header.as_deref();
     if !continuous {
         if let Err(status) = ctx
             .authorize_http_header(
@@ -66,11 +83,10 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
             )
             .await
         {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            return write_sse_status(stream, ctx, req_origin, &status, shutdown_rx).await;
         }
-        return write_one_shot_heartbeat_sse(stream, ctx, shutdown_rx).await;
+        return write_one_shot_heartbeat_sse(stream, ctx, req_origin, shutdown_rx).await;
     }
-
     let ns = query
         .get("namespace")
         .filter(|s| !s.is_empty())
@@ -91,7 +107,7 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
         )
         .await
     {
-        return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+        return write_sse_status(stream, ctx, req_origin, &status, shutdown_rx).await;
     }
     let ks_ref = v1::KeyspaceRef {
         namespace: ns,
@@ -107,7 +123,7 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
     {
         Ok(t) => t,
         Err(status) => {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            return write_sse_status(stream, ctx, req_origin, &status, shutdown_rx).await;
         }
     };
     let start_from = if query
@@ -137,13 +153,23 @@ pub(super) async fn serve_sse_events<S: AsyncWrite + Unpin>(
             max_batch_size: 100,
         })
         .collect();
-    stream_feed_over_sse(stream, ctx, auth, sub_reqs, max_events, shutdown_rx).await
+    stream_feed_over_sse(
+        stream,
+        ctx,
+        auth,
+        req_origin,
+        sub_reqs,
+        max_events,
+        shutdown_rx,
+    )
+    .await
 }
 
 pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
     auth: HttpAuth<'_>,
+    req_origin: Option<&str>,
     body_bytes: &[u8],
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -155,7 +181,14 @@ pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
                 "Bad Request",
                 &serde_json::json!({ "code": "InvalidArgument", "message": err.to_string() }),
             );
-            return write_http_response(stream, &resp, shutdown_rx).await;
+            return write_http_response(
+                stream,
+                &resp,
+                &ctx.cors_allowed_origins,
+                req_origin,
+                shutdown_rx,
+            )
+            .await;
         }
     };
     let ks = parse_ks_ref(&body);
@@ -169,7 +202,14 @@ pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
     {
         Ok(t) => t,
         Err(status) => {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            return write_http_response(
+                stream,
+                &status_to_http(&status),
+                &ctx.cors_allowed_origins,
+                req_origin,
+                shutdown_rx,
+            )
+            .await;
         }
     };
     let max_events = body
@@ -192,7 +232,14 @@ pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
             Ok(s) => s,
             Err(status) => {
                 let resp = status_to_http(&status);
-                return write_http_response(stream, &resp, shutdown_rx).await;
+                return write_http_response(
+                    stream,
+                    &resp,
+                    &ctx.cors_allowed_origins,
+                    req_origin,
+                    shutdown_rx,
+                )
+                .await;
             }
         };
         reqs.push(v1::SubscribeRequest {
@@ -203,15 +250,16 @@ pub(super) async fn serve_subscribe_sse<S: AsyncWrite + Unpin>(
             max_batch_size,
         });
     }
-    stream_feed_over_sse(stream, ctx, auth, reqs, max_events, shutdown_rx).await
+    stream_feed_over_sse(stream, ctx, auth, req_origin, reqs, max_events, shutdown_rx).await
 }
 
 async fn write_one_shot_heartbeat_sse<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
+    req_origin: Option<&str>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let header = sse_headers();
+    let header = sse_headers(&ctx.cors_allowed_origins, req_origin);
     let payload = heartbeat_payload(ctx);
     let frame = format!("event: heartbeat\ndata: {payload}\n\n");
     run_timed_write(shutdown_rx, async {
@@ -228,6 +276,7 @@ async fn stream_feed_over_sse<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
     auth: HttpAuth<'_>,
+    req_origin: Option<&str>,
     reqs: Vec<v1::SubscribeRequest>,
     max_events: Option<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -239,19 +288,33 @@ async fn stream_feed_over_sse<S: AsyncWrite + Unpin>(
         let tonic_req = match request_with_auth(req, auth) {
             Ok(r) => r,
             Err(status) => {
-                return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+                return write_http_response(
+                    stream,
+                    &status_to_http(&status),
+                    &ctx.cors_allowed_origins,
+                    req_origin,
+                    shutdown_rx,
+                )
+                .await;
             }
         };
         match svc.subscribe(tonic_req).await {
             Ok(resp) => feed_streams.push(resp.into_inner()),
             Err(status) => {
-                return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+                return write_http_response(
+                    stream,
+                    &status_to_http(&status),
+                    &ctx.cors_allowed_origins,
+                    req_origin,
+                    shutdown_rx,
+                )
+                .await;
             }
         }
     }
     let mut feed_stream = futures::stream::select_all(feed_streams);
 
-    let header = sse_headers();
+    let header = sse_headers(&ctx.cors_allowed_origins, req_origin);
     let init_frame = format!("event: heartbeat\ndata: {}\n\n", heartbeat_payload(ctx));
     run_timed_write(shutdown_rx, async {
         stream.write_all(header.as_bytes()).await?;
@@ -358,14 +421,15 @@ async fn write_sse_item_result<S: AsyncWrite + Unpin>(
     }
 }
 
-pub(super) const fn sse_headers() -> &'static str {
-    concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Connection: close\r\n\r\n"
-    )
+pub(super) fn sse_headers(allowed_origins: &[String], req_origin: Option<&str>) -> String {
+    let mut out = String::from(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n",
+    );
+    append_cors_headers(&mut out, allowed_origins, req_origin);
+    out.push_str("Connection: close\r\n\r\n");
+    out
 }
 
 pub(super) fn heartbeat_payload(ctx: &ServerContext) -> Value {

@@ -5,11 +5,36 @@ metadata:
 data:
   strata-node.toml: |
     [node]
+    node_id = "pod-placeholder"
+    zone = "{{ .Values.zone }}"
     default_profile = "{{ .Values.tierProfile }}"
     multi_zone = true
 
+    # Overridden at container startup by STRATA_STORE_URL (Values.store.url).
+    [substrate.primary]
+    adapter = "memory"
+    redundancy = "multi-zone"
+    {{- if .Values.persistence.enabled }}
+
+    [substrate.log]
+    adapter = "{{ .Values.persistence.adapter }}"
+    path = "/var/lib/stratadb/journal"
+    {{- end }}
+
     [network]
     listen_addr = "0.0.0.0:{{ .Values.service.grpcPort }}"
+    http_listen_addr = "0.0.0.0:{{ .Values.service.httpPort }}"
+    enable_auto_membership = true
 
     [network.security.auth]
     mode = "{{ .Values.security.authMode }}"
+    {{- if .Values.security.tlsEnabled }}
+
+    [network.security.tls]
+    cert_path = "/etc/stratadb/tls/tls.crt"
+    key_path = "/etc/stratadb/tls/tls.key"
+    {{- if .Values.security.requireClientCert }}
+    client_ca_path = "/etc/stratadb/tls/ca.crt"
+    require_client_cert = true
+    {{- end }}
+    {{- end }}

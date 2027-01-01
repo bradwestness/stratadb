@@ -95,6 +95,7 @@ pub(super) async fn apply_schema_op(
         params,
         &switch_plans,
         planned_access.as_ref(),
+        caller,
         shutdown_rx,
     )
     .await
@@ -106,6 +107,7 @@ async fn commit_schema_and_access(
     params: ApplySchemaParams,
     switch_plans: &[super::profile_switch::PlannedPartitionSwitch],
     planned_access: Option<&(strata_node::security::NamespaceAccess, v1::SchemaChange)>,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::ApplySchemaResponse, Status> {
     super::profile_switch::execute_planned_profile_switches(ctx, switch_plans, shutdown_rx).await?;
@@ -126,6 +128,22 @@ async fn commit_schema_and_access(
         )
         .await??;
         access_applied = change.action != "UNCHANGED";
+        if access_applied {
+            let mut details = BTreeMap::new();
+            details.insert("read_roles".to_owned(), access.read.len().to_string());
+            details.insert("write_roles".to_owned(), access.write.len().to_string());
+            details.insert("admin_roles".to_owned(), access.admin.len().to_string());
+            super::helpers::emit_admin_audit(
+                ctx,
+                caller,
+                strata_node::ops::AuditAction::ApplySchema,
+                format!("{namespace}.access"),
+                "declarative RBAC update via ApplySchema.access".to_owned(),
+                "applied".to_owned(),
+                details,
+            )
+            .await;
+        }
     }
     Ok(apply_report_to_proto(
         report,
@@ -253,6 +271,7 @@ async fn hot_reload_hosted_schema_limits(ctx: &ServerContext, namespace: &str) {
 pub(super) async fn drop_keyspace_op(
     ctx: &ServerContext,
     req: v1::DropKeyspaceRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::DropKeyspaceResponse, Status> {
     let (namespace, keyspace) =
@@ -285,6 +304,23 @@ pub(super) async fn drop_keyspace_op(
             Some(schema.purge_after_ms.unwrap_or(0)),
         )
         .await;
+    if dropped {
+        let mut details = BTreeMap::new();
+        details.insert(
+            "purge_after_ms".to_owned(),
+            schema.purge_after_ms.unwrap_or(0).to_string(),
+        );
+        super::helpers::emit_admin_audit(
+            ctx,
+            caller,
+            strata_node::ops::AuditAction::DropKeyspace,
+            format!("{namespace}/{keyspace}"),
+            "soft-drop keyspace".to_owned(),
+            "dropped".to_owned(),
+            details,
+        )
+        .await;
+    }
     Ok(v1::DropKeyspaceResponse {
         dropped,
         purge_after_ms: schema.purge_after_ms.unwrap_or(0),
@@ -294,6 +330,7 @@ pub(super) async fn drop_keyspace_op(
 pub(super) async fn undrop_keyspace_op(
     ctx: &ServerContext,
     req: v1::UndropKeyspaceRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::UndropKeyspaceResponse, Status> {
     let (namespace, keyspace) =
@@ -313,6 +350,18 @@ pub(super) async fn undrop_keyspace_op(
     ctx.partitions
         .set_keyspace_dropped(namespace, keyspace, None)
         .await;
+    if restored {
+        super::helpers::emit_admin_audit(
+            ctx,
+            caller,
+            strata_node::ops::AuditAction::UndropKeyspace,
+            format!("{namespace}/{keyspace}"),
+            "restore soft-dropped keyspace".to_owned(),
+            "restored".to_owned(),
+            BTreeMap::new(),
+        )
+        .await;
+    }
     Ok(v1::UndropKeyspaceResponse { restored })
 }
 

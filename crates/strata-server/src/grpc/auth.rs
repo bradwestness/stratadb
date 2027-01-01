@@ -45,6 +45,7 @@ pub struct CallerCredentials<'a> {
 pub struct ServerAuth {
     verifier: Option<JwtVerifier>,
     static_keys: BTreeMap<String, VerificationKey>,
+    baseline_namespaces: BTreeMap<String, NamespaceAccess>,
     policy: RbacPolicy,
     mtls_subject_roles: BTreeMap<String, BTreeSet<String>>,
     client_cert_verifier: Option<CertChainVerifier>,
@@ -62,11 +63,13 @@ impl ServerAuth {
     /// Creates an OIDC/JWT + RBAC authenticator enforcing `verifier` and `policy`.
     /// Forces `policy.mode = AuthMode::Oidc` so callers cannot accidentally fail open.
     #[must_use]
-    pub const fn oidc(verifier: JwtVerifier, mut policy: RbacPolicy) -> Self {
+    pub fn oidc(verifier: JwtVerifier, mut policy: RbacPolicy) -> Self {
         policy.mode = AuthMode::Oidc;
+        let baseline_namespaces = policy.namespaces.clone();
         Self {
             verifier: Some(verifier),
             static_keys: BTreeMap::new(),
+            baseline_namespaces,
             policy,
             mtls_subject_roles: BTreeMap::new(),
             client_cert_verifier: None,
@@ -77,11 +80,13 @@ impl ServerAuth {
 
     /// Creates a mutual-TLS authenticator enforcing client TLS certificates and `policy`.
     #[must_use]
-    pub const fn mtls(mut policy: RbacPolicy) -> Self {
+    pub fn mtls(mut policy: RbacPolicy) -> Self {
         policy.mode = AuthMode::Mtls;
+        let baseline_namespaces = policy.namespaces.clone();
         Self {
             verifier: None,
             static_keys: BTreeMap::new(),
+            baseline_namespaces,
             policy,
             mtls_subject_roles: BTreeMap::new(),
             client_cert_verifier: None,
@@ -253,6 +258,32 @@ impl ServerAuth {
             .map_err(|e| map_security_error(&e))
     }
 
+    /// Verifies caller identity only (without namespace RBAC) for authenticated read-only
+    /// metadata endpoints such as `/v1/console/cluster`.
+    pub fn verify_caller(
+        &mut self,
+        creds: CallerCredentials<'_>,
+        now_secs: u64,
+    ) -> Result<Option<VerifiedCaller>, Status> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        self.verify_caller_inner(creds, now_secs)
+            .map(Some)
+            .map_err(|e| map_security_error(&e))
+    }
+
+    pub(crate) fn verify_caller_only_inner(
+        &mut self,
+        creds: CallerCredentials<'_>,
+        now_secs: u64,
+    ) -> Result<Option<VerifiedCaller>, SecurityError> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        self.verify_caller_inner(creds, now_secs).map(Some)
+    }
+
     /// Returns the currently configured RBAC grant set for `namespace`, if any.
     #[must_use]
     pub fn namespace_access(&self, namespace: &str) -> Option<&NamespaceAccess> {
@@ -262,6 +293,15 @@ impl ServerAuth {
     /// Dynamically installs or replaces the RBAC grant set for `namespace` (from `ApplySchema`).
     pub fn set_namespace_access(&mut self, namespace: &str, access: NamespaceAccess) {
         self.policy.namespaces.insert(namespace.to_owned(), access);
+    }
+
+    /// Reconciles live namespace RBAC grants against the authoritative persisted `_access.json`
+    /// snapshot in object storage, preserving static config baseline grants for namespaces that
+    /// have no persisted override and propagating both additions and revocations cleanly.
+    pub fn reconcile_persisted_namespaces(&mut self, persisted: BTreeMap<String, NamespaceAccess>) {
+        let mut merged = self.baseline_namespaces.clone();
+        merged.extend(persisted);
+        self.policy.namespaces = merged;
     }
 
     fn verify_caller_inner(

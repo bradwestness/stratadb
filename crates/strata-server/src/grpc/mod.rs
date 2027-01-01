@@ -29,7 +29,7 @@ pub(crate) use rpc_guard::{TrackedRpcContext, upgrade_active_ctx, wait_for_shutd
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use strata_node::backpressure::{
@@ -101,9 +101,11 @@ pub struct ServerContext {
     pub(crate) owner_lifecycle: Mutex<()>,
     pub(crate) enable_auto_membership: bool,
     pub web_ui: crate::config::WebUiMode,
+    pub cors_allowed_origins: Vec<String>,
     pub(crate) configured_group_depth: Option<usize>,
     pub(crate) auth: Arc<Mutex<auth::ServerAuth>>,
     pub(crate) auth_enabled: AtomicBool,
+    pub(crate) rbac_generation: AtomicU64,
     read_rounds: data_service::ReadRounds,
     owner_route: watch::Sender<Option<Arc<OwnerRoute>>>,
     pub(crate) replica_documents: Option<ReplicaDocumentView>,
@@ -174,9 +176,11 @@ impl ServerContext {
             owner_lifecycle: Mutex::new(()),
             enable_auto_membership: false,
             web_ui: crate::config::WebUiMode::Observability,
+            cors_allowed_origins: Vec::new(),
             configured_group_depth: None,
             auth: Arc::new(Mutex::new(auth::ServerAuth::disabled())),
             auth_enabled: AtomicBool::new(false),
+            rbac_generation: AtomicU64::new(0),
             read_rounds: data_service::ReadRounds::default(),
             owner_route: watch::Sender::new(None),
             replica_documents: None,
@@ -474,27 +478,5 @@ impl ServerContext {
             });
         }
         self.push_external_wall_to_owners(wall_us, now);
-    }
-
-    fn push_external_wall_to_owners(&self, wall_us: u64, now: MonoTime) {
-        if let Ok(store_guard) = self.store.try_read()
-            && let Some(owner_store) = store_guard.as_ref()
-            && let Ok(mut store) = owner_store.try_lock()
-        {
-            self.flush_pending_external_wall(&mut store);
-        }
-        if let Ok(stateless_guard) = self.stateless.try_read()
-            && let Some(rt) = stateless_guard.as_ref()
-            && let Ok(mut owner) = rt.owner.try_lock()
-        {
-            owner.observe_external_wall(wall_us, now);
-        }
-        for part in self.partitions.list_all_active_nonblocking() {
-            if let Some(rt) = part.as_stateless()
-                && let Ok(mut owner) = rt.owner.try_lock()
-            {
-                owner.observe_external_wall(wall_us, now);
-            }
-        }
     }
 }

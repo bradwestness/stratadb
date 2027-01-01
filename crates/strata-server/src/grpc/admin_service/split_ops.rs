@@ -1,6 +1,8 @@
 //! `StrataAdmin::SplitPartition` RPC handler backed by `strata_node::split`, immediately
 //! mounting and activating the resulting child partitions live on the owning node.
 
+use std::collections::BTreeMap;
+
 use strata_node::catalog::{CatalogError, KeyspaceSchema, KeyspaceState, load_keyspace_schema};
 use strata_node::split::{SplitRequest, execute_metadata_only_split, execute_stateless_split};
 use strata_proto::v1;
@@ -9,6 +11,7 @@ use strata_substrate::Env;
 use tokio::sync::watch;
 use tonic::Status;
 
+use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{
     ServerContext, map_catalog_error, map_proto_error, map_split_error, not_owner_status,
     wait_for_shutdown,
@@ -17,6 +20,7 @@ use crate::grpc::{
 pub(super) async fn split_partition_op(
     ctx: &ServerContext,
     req: v1::SplitPartitionRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::SplitPartitionResponse, Status> {
     validate_split_partition_request(&req).map_err(|e| map_proto_error(&e))?;
@@ -57,6 +61,24 @@ pub(super) async fn split_partition_op(
         .mount_split_children(ctx, namespace, keyspace, schema.as_ref(), &outcome)
         .await
         .map_err(|err| Status::internal(format!("mount split child partitions: {err}")))?;
+
+    let mut details = BTreeMap::new();
+    details.insert("left_child_id".to_owned(), outcome.left_child_id.clone());
+    details.insert("right_child_id".to_owned(), outcome.right_child_id.clone());
+    details.insert(
+        "routing_version".to_owned(),
+        outcome.routing_version.get().to_string(),
+    );
+    super::helpers::emit_admin_audit(
+        ctx,
+        caller,
+        strata_node::ops::AuditAction::SplitPartition,
+        format!("{namespace}/{keyspace}/{}", outcome.parent_partition_id),
+        "partition split".to_owned(),
+        "split".to_owned(),
+        details,
+    )
+    .await;
 
     Ok(v1::SplitPartitionResponse {
         parent_partition_id: outcome.parent_partition_id,

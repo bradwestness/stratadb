@@ -13,7 +13,7 @@ use stratadb_client::{
     BatchMutation, KeyspaceRef, PatchOp, PatchOptions, PutOptions, ReadMode, StrataClient,
 };
 
-use crate::metrics::{BenchReport, LatencyHistogram, scrape_server_metrics};
+use crate::metrics::{BenchReport, LatencyHistogram};
 use crate::target::BenchTarget;
 use crate::task_group::TaskGroupGuard;
 use crate::workload::{KeyDistribution, ZipfSampler, build_catalog_doc, catalog_key};
@@ -84,10 +84,7 @@ impl WorkerTallies {
 /// Runs the OLTP benchmark against `target` and returns a structured [`BenchReport`].
 pub async fn run(target: &BenchTarget, args: &OltpArgs) -> Result<BenchReport> {
     preload_keys(&target.client, &target.keyspace, args).await?;
-    let before = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let before = target.scrape_metrics().await;
 
     let zipf = Arc::new(ZipfSampler::new(args.keys.max(1), 0.99));
     let stop = Arc::new(AtomicBool::new(false));
@@ -128,10 +125,7 @@ pub async fn run(target: &BenchTarget, args: &OltpArgs) -> Result<BenchReport> {
     for part in handles.join_all().await? {
         merged.merge(&part);
     }
-    let after = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let after = target.scrape_metrics().await;
 
     let ops = build_oltp_ops(&merged, elapsed);
 

@@ -7,19 +7,23 @@ image:
 
 service:
   grpcPort: 7000
-  metricsPort: 9090
+  httpPort: 8080
 
 store:
   url: "s3://stratadb-prod?region=us-east-1"
 
 tierProfile: "full"
+zone: "default"
 
 security:
   authMode: "disabled"
   tlsEnabled: false
+  tlsSecretName: ""
+  requireClientCert: false
 
 persistence:
   enabled: true
+  adapter: "volume-file"
   size: 50Gi
   storageClassName: ""
 

@@ -90,6 +90,7 @@ impl StrataClient {
             &config.endpoint,
             &config.additional_endpoints,
             config.attempt_timeout,
+            config.tls.clone(),
         )
         .await?;
         let tokens = Arc::new(TokenCache::new(

@@ -10,7 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use strata_node::{NodeConfig, TierProfile};
-use strata_server::healthcheck::{default_readyz_url, probe_ready, wait_for_shutdown_signal};
+use strata_server::healthcheck::{
+    HealthcheckTlsConfig, default_readyz_url_with_scheme, probe_ready_with_tls,
+    wait_for_shutdown_signal,
+};
 use strata_server::observability::{LogFormat, OtlpConfig, init_tracing};
 use strata_server::{
     CliLogAdapter, CliTierProfile, DrConfig, DrRole, LogAdapterKind, LogDeviceConfig,
@@ -60,6 +63,18 @@ struct HealthcheckArgs {
     /// Probe timeout in milliseconds.
     #[arg(long, default_value_t = 2_000)]
     timeout_ms: u64,
+
+    /// Optional PEM CA certificate bundle for verifying HTTPS `/readyz`.
+    #[arg(long, env = "STRATA_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+
+    /// Optional PEM client certificate for mTLS `/readyz` probes.
+    #[arg(long, env = "STRATA_CLIENT_CERT")]
+    client_cert: Option<PathBuf>,
+
+    /// Optional PEM client private key for mTLS `/readyz` probes.
+    #[arg(long, env = "STRATA_CLIENT_KEY")]
+    client_key: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -256,10 +271,19 @@ async fn main() -> Result<()> {
 
     let mut cfg = match cli.command {
         Command::Healthcheck(args) => {
+            let tls = HealthcheckTlsConfig {
+                ca_cert_path: args.ca_cert,
+                client_cert_path: args.client_cert,
+                client_key_path: args.client_key,
+            };
             let url = args.url.unwrap_or_else(|| {
-                default_readyz_url(std::env::var("STRATA_HTTP_ADDR").ok().as_deref())
+                default_readyz_url_with_scheme(
+                    std::env::var("STRATA_HTTP_ADDR").ok().as_deref(),
+                    tls.is_tls_enabled(),
+                )
             });
-            return probe_ready(&url, Duration::from_millis(args.timeout_ms.max(1))).await;
+            return probe_ready_with_tls(&url, Duration::from_millis(args.timeout_ms.max(1)), &tls)
+                .await;
         }
         Command::Dev(args) => {
             let mut cfg = dev_config(args.node_id, args.zone, &args.data_dir, args.in_memory);

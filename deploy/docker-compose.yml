@@ -8,27 +8,56 @@ services:
     ports:
       - "9000:9000"
       - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     volumes:
       - minio-data:/data
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-02-21T16-00-46Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 stratadb stratadb-dev-password &&
+      mc mb --ignore-existing local/stratadb
+      "
 
   strata-node-1:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     depends_on:
-      - minio
+      minio-init:
+        condition: service_completed_successfully
     environment:
       STRATA_STORE_URL: "s3://stratadb?endpoint=http://minio:9000&region=us-east-1&allow_http=true"
+      STRATA_HTTP_ADDR: "0.0.0.0:8080"
       AWS_ACCESS_KEY_ID: stratadb
       AWS_SECRET_ACCESS_KEY: stratadb-dev-password
       RUST_LOG: info
     command:
+      - "start"
       - "--node-id=node-1"
       - "--zone=az-a"
-      - "--listen=0.0.0.0:7000"
-      - "--advertise=strata-node-1:7000"
+      - "--profile=full"
+      - "--log-dir=/var/lib/strata/journal"
+      - "--listen-addr=0.0.0.0:7000"
+      - "--http-addr=0.0.0.0:8080"
+      - "--advertise-addr=http://strata-node-1:7000"
+      - "--peer=node-2=http://strata-node-2:7000"
     ports:
       - "7000:7000"
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/strata-node", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     volumes:
       - node1-journal:/var/lib/strata/journal
 
@@ -37,19 +66,32 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     depends_on:
-      - minio
+      minio-init:
+        condition: service_completed_successfully
     environment:
       STRATA_STORE_URL: "s3://stratadb?endpoint=http://minio:9000&region=us-east-1&allow_http=true"
+      STRATA_HTTP_ADDR: "0.0.0.0:8080"
       AWS_ACCESS_KEY_ID: stratadb
       AWS_SECRET_ACCESS_KEY: stratadb-dev-password
       RUST_LOG: info
     command:
+      - "start"
       - "--node-id=node-2"
       - "--zone=az-b"
-      - "--listen=0.0.0.0:7000"
-      - "--advertise=strata-node-2:7000"
+      - "--profile=full"
+      - "--log-dir=/var/lib/strata/journal"
+      - "--listen-addr=0.0.0.0:7000"
+      - "--http-addr=0.0.0.0:8080"
+      - "--advertise-addr=http://strata-node-2:7000"
+      - "--peer=node-1=http://strata-node-1:7000"
     ports:
       - "7001:7000"
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/strata-node", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     volumes:
       - node2-journal:/var/lib/strata/journal
 

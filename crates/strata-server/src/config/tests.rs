@@ -121,13 +121,14 @@ fn security_config_rejects_incomplete_tls_mtls_and_oidc_configs() {
     peer_without_server_tls.peer_tls.key_path = Some(PathBuf::from("/tmp/peer.key"));
     assert!(peer_without_server_tls.validate().is_err());
 
-    // peer_tls requiring client certs while shared tls listener does not must be rejected.
-    let mut peer_mtls_without_server_mtls = SecurityConfig::default();
-    peer_mtls_without_server_mtls.tls.cert_path = Some(PathBuf::from("/tmp/server.crt"));
-    peer_mtls_without_server_mtls.tls.key_path = Some(PathBuf::from("/tmp/server.key"));
-    peer_mtls_without_server_mtls.peer_tls.cert_path = Some(PathBuf::from("/tmp/peer.crt"));
-    peer_mtls_without_server_mtls.peer_tls.key_path = Some(PathBuf::from("/tmp/peer.key"));
-    peer_mtls_without_server_mtls.peer_tls.client_ca_path = Some(PathBuf::from("/tmp/ca.crt"));
-    peer_mtls_without_server_mtls.peer_tls.require_client_cert = true;
-    assert!(peer_mtls_without_server_mtls.validate().is_err());
+    // peer_tls requiring client certs while shared tls listener uses optional client auth
+    // (e.g. OIDC + peer mTLS on one port) must be accepted.
+    let mut peer_mtls_with_server_tls = SecurityConfig::default();
+    peer_mtls_with_server_tls.tls.cert_path = Some(PathBuf::from("/tmp/server.crt"));
+    peer_mtls_with_server_tls.tls.key_path = Some(PathBuf::from("/tmp/server.key"));
+    peer_mtls_with_server_tls.peer_tls.cert_path = Some(PathBuf::from("/tmp/peer.crt"));
+    peer_mtls_with_server_tls.peer_tls.key_path = Some(PathBuf::from("/tmp/peer.key"));
+    peer_mtls_with_server_tls.peer_tls.client_ca_path = Some(PathBuf::from("/tmp/ca.crt"));
+    peer_mtls_with_server_tls.peer_tls.require_client_cert = true;
+    assert!(peer_mtls_with_server_tls.validate().is_ok());
 }

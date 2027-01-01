@@ -1,4 +1,7 @@
-//! One-command local multi-node cluster orchestration (`strata-cli local up/status/down`).
+//! Local multi-node cluster configuration generator (`strata-cli local up/status/down`).
+//!
+//! `local up` provisions a shared filesystem store, per-node journals, ready-to-run TOML
+//! configs, and exact `strata-node start --config ...` commands in `cluster.json`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,8 +57,10 @@ pub(crate) struct LocalNodeEntry {
     pub(crate) node_id: String,
     pub(crate) zone: String,
     pub(crate) listen_addr: String,
+    pub(crate) http_listen_addr: String,
     pub(crate) config_path: PathBuf,
     pub(crate) journal_dir: PathBuf,
+    pub(crate) start_command: String,
 }
 
 pub(crate) fn run_local(args: LocalArgs) -> Result<()> {
@@ -90,6 +95,8 @@ fn run_local_up(args: &LocalUpArgs) -> Result<()> {
         let node_id = format!("node-{idx}");
         let zone = format!("zone-{}", (b'a' + (idx - 1)) as char);
         let listen_addr = peer_map[&node_id].clone();
+        let http_port = args.base_port.saturating_add(100 + u16::from(idx - 1));
+        let http_listen_addr = format!("127.0.0.1:{http_port}");
         let journal_dir = root.join(format!("journal-{node_id}"));
         std::fs::create_dir_all(&journal_dir)?;
         let config_path = root.join(format!("{node_id}.toml"));
@@ -97,18 +104,22 @@ fn run_local_up(args: &LocalUpArgs) -> Result<()> {
             &node_id,
             &zone,
             &listen_addr,
+            &http_listen_addr,
             &store_dir,
             &journal_dir,
             &replica_ids,
             &peer_map,
         );
         std::fs::write(&config_path, toml_body)?;
+        let start_command = format!("strata-node start --config {}", config_path.display());
         entries.push(LocalNodeEntry {
             node_id,
             zone,
             listen_addr,
+            http_listen_addr,
             config_path,
             journal_dir,
+            start_command,
         });
     }
 
@@ -142,10 +153,12 @@ fn run_local_down(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node_toml(
     node_id: &str,
     zone: &str,
     listen_addr: &str,
+    http_listen_addr: &str,
     store_dir: &Path,
     journal_dir: &Path,
     replicas: &[String],
@@ -176,6 +189,8 @@ fn render_node_toml(
          path = {:?}\n\n\
          [network]\n\
          listen_addr = {listen_addr:?}\n\
+         http_listen_addr = {http_listen_addr:?}\n\
+         advertise_addr = \"http://{listen_addr}\"\n\
          partition_id = \"p0\"\n\
          namespace = \"default\"\n\
          keyspace = \"default\"\n\

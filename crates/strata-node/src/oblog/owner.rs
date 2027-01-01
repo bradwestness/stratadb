@@ -179,6 +179,9 @@ impl OblogOwner {
     pub const fn is_stepped_down(&self) -> bool {
         self.stepped_down
     }
+    pub const fn step_down(&mut self) {
+        self.stepped_down = true;
+    }
     #[must_use]
     pub const fn hlc(&self) -> &BoundedHlc {
         &self.hlc
@@ -190,21 +193,17 @@ impl OblogOwner {
     /// Returns the latest in-memory document at `key` (overlay or LRU cache) without object-store I/O.
     #[must_use]
     pub fn get_document(&self, key: &[u8]) -> Option<&WarmDocument> {
-        if let Some(entry) = self.overlay.get(key) {
-            return match entry {
-                OblogOverlayEntry::Put(doc) => Some(doc),
-                OblogOverlayEntry::Delete { .. } => None,
-            };
+        match self.overlay.get(key) {
+            Some(OblogOverlayEntry::Put(doc)) => Some(doc),
+            Some(OblogOverlayEntry::Delete { .. }) => None,
+            None => self.read_cache.peek(key),
         }
-        self.read_cache.peek(key)
     }
-
     /// Returns all committed frames retained in memory in ascending position order.
     #[must_use]
     pub fn committed_frames(&self) -> &[CommittedOblogFrame] {
         &self.committed
     }
-
     /// Returns committed frames starting at `from_position` for `Follow` stream catch-up (`O2`).
     #[must_use]
     pub fn committed_frames_from(&self, from_position: LogPosition) -> Vec<CommittedOblogFrame> {
@@ -214,7 +213,6 @@ impl OblogOwner {
             .cloned()
             .collect()
     }
-
     /// Scans retained committed frames at or above `base_applied_position` for the latest
     /// `ProfileSeal` control record, returning `(seal_epoch, position, from, to)`.
     #[must_use]
@@ -223,13 +221,11 @@ impl OblogOwner {
     ) -> Option<(Epoch, LogPosition, crate::TierProfile, crate::TierProfile)> {
         scan_profile_seal(&self.committed, self.base_applied_position)
     }
-
     /// Scans retained committed frames for a `Seal` split control record.
     #[must_use]
     pub fn find_split_seal(&self) -> Option<(LogPosition, LogRecord)> {
         scan_split_seal(&self.committed)
     }
-
     /// Subscribes to newly committed `STLE` frames for `memory-object` warm follower streaming.
     #[must_use]
     pub fn subscribe_committed(&self) -> broadcast::Receiver<CommittedOblogFrame> {
@@ -475,18 +471,18 @@ impl OblogOwner {
     }
 
     async fn upload_and_wait_single(&mut self, raw_stle: Bytes) -> Result<(), OblogError> {
-        let receipt = match self.upload.queue(self.head.epoch, raw_stle).await {
-            Ok(receipt) => receipt,
-            Err(err) => {
+        let receipt = self
+            .upload
+            .queue(self.head.epoch, raw_stle)
+            .await
+            .map_err(|err| {
                 self.stepped_down = true;
-                return Err(map_upload_error(err));
-            }
-        };
-        if let Err(err) = receipt.wait().await {
+                map_upload_error(err)
+            })?;
+        receipt.wait().await.map(|_| ()).map_err(|err| {
             self.stepped_down = true;
-            return Err(map_upload_error(err));
-        }
-        Ok(())
+            map_upload_error(err)
+        })
     }
 
     fn record_committed_frame(&mut self, frame: CommittedOblogFrame) {

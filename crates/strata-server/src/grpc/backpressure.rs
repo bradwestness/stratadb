@@ -92,6 +92,17 @@ impl BackpressureState {
         self.memtable_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns the currently tracked upload lag in milliseconds for `partition_id` (`0` if idle).
+    #[must_use]
+    pub(crate) fn partition_upload_lag_ms(&self, partition_id: &str) -> u64 {
+        self.partition_upload_lags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(partition_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn snapshot_gauges(&self) -> (u64, u64) {
         (
             self.upload_lag_ms.load(Ordering::Relaxed),

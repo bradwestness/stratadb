@@ -13,7 +13,7 @@ use stratadb_client::{
     KeyspaceRef, PutOptions, ReadMode, ScanOptions, StrataClient,
 };
 
-use crate::metrics::{BenchReport, LatencyHistogram, scrape_server_metrics};
+use crate::metrics::{BenchReport, LatencyHistogram};
 use crate::target::BenchTarget;
 use crate::task_group::TaskGroupGuard;
 use crate::workload::{build_catalog_doc, catalog_key};
@@ -73,10 +73,7 @@ impl QueryTallies {
 /// Executes the `query` benchmark and returns a structured [`BenchReport`].
 pub async fn run(target: &BenchTarget, args: &QueryBenchArgs) -> Result<BenchReport> {
     let as_of_ts = preload_dataset(&target.client, &target.keyspace, args).await?;
-    let before = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let before = target.scrape_metrics().await;
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = TaskGroupGuard::new(Arc::clone(&stop));
@@ -99,10 +96,7 @@ pub async fn run(target: &BenchTarget, args: &QueryBenchArgs) -> Result<BenchRep
     for part in handles.join_all().await? {
         merged.merge(&part);
     }
-    let after = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let after = target.scrape_metrics().await;
 
     let operations = vec![
         merged

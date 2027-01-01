@@ -1,5 +1,7 @@
 //! `StrataAdmin` consumer-group RPC handlers (`EnsureConsumer`, `ListConsumers`, `DropConsumer`).
 
+use std::collections::BTreeMap;
+
 use strata_node::catalog::{
     DEFAULT_CONSUMER_GROUP_TTL_MS, EnsureConsumerParams, drop_consumer, ensure_consumer,
     list_consumers,
@@ -13,6 +15,7 @@ use strata_substrate::{Clock, Env};
 use tokio::sync::watch;
 use tonic::Status;
 
+use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
 pub(super) async fn ensure_consumer_op(
@@ -126,6 +129,7 @@ pub(super) async fn list_consumers_op(
 pub(super) async fn drop_consumer_op(
     ctx: &ServerContext,
     req: v1::DropConsumerRequest,
+    caller: Option<&VerifiedCaller>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<v1::DropConsumerResponse, Status> {
     validate_drop_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
@@ -154,6 +158,20 @@ pub(super) async fn drop_consumer_op(
         .await;
     ctx.unmount_internal_keyspace(namespace, &report.deadletter_keyspace)
         .await;
+    if report.dropped {
+        let mut details = BTreeMap::new();
+        details.insert("force".to_owned(), req.force.to_string());
+        super::helpers::emit_admin_audit(
+            ctx,
+            caller,
+            strata_node::ops::AuditAction::DropConsumer,
+            format!("{namespace}/{keyspace}/{}", req.consumer_group),
+            "drop consumer group".to_owned(),
+            "dropped".to_owned(),
+            details,
+        )
+        .await;
+    }
     Ok(v1::DropConsumerResponse {
         dropped: report.dropped,
     })

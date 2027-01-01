@@ -7,9 +7,7 @@ fn parse_check_args(tokens: &[&str]) -> Result<CheckSubstrateArgs, clap::Error> 
     let cli = Cli::try_parse_from(tokens)?;
     match cli.command {
         Command::CheckSubstrate(parsed) => Ok(parsed),
-        Command::Init(_) | Command::Local(_) | Command::Inspect(_) | Command::Dr(_) => {
-            panic!("expected CheckSubstrate")
-        }
+        _ => panic!("expected CheckSubstrate"),
     }
 }
 
@@ -236,4 +234,143 @@ fn check_substrate_explicit_adapter_overrides_env_and_rejects_conflicts() {
     ])
     .expect("parse gcs allow_http without endpoint");
     assert!(resolve_check_target(&bad_gcs, None).is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parses_global_auth_tls_flags_and_all_admin_subcommands() {
+    let drain = Cli::try_parse_from([
+        "strata-cli",
+        "--bearer-token",
+        "tok-123",
+        "--ca-cert",
+        "/tmp/ca.pem",
+        "--client-cert",
+        "/tmp/cli.pem",
+        "--client-key",
+        "/tmp/cli.key",
+        "--tls-domain",
+        "localhost",
+        "drain",
+        "node-1",
+        "--endpoint",
+        "https://127.0.0.1:7000",
+        "--reason",
+        "maintenance",
+    ])
+    .expect("parse drain with auth/tls");
+    assert_eq!(drain.auth.bearer_token.as_deref(), Some("tok-123"));
+    assert_eq!(drain.auth.tls_domain.as_deref(), Some("localhost"));
+    assert!(matches!(drain.command, Command::Drain(_)));
+
+    let cmds: &[&[&str]] = &[
+        &["strata-cli", "drain"],
+        &["strata-cli", "upgrade-gate", "get"],
+        &[
+            "strata-cli",
+            "upgrade-gate",
+            "set",
+            "--paused=true",
+            "--target-version",
+            "1.0.0",
+        ],
+        &["strata-cli", "upgrade-gate", "set", "--paused=false"],
+        &[
+            "strata-cli",
+            "dr",
+            "freeze",
+            "--reason",
+            "emergency",
+            "--flush-mirror=false",
+        ],
+        &["strata-cli", "scrub", "--partition-id", "p0"],
+        &[
+            "strata-cli",
+            "restore-to-point",
+            "--target-timestamp-us",
+            "1700000000000000",
+        ],
+        &["strata-cli", "restore-cluster", "--dry-run"],
+        &[
+            "strata-cli",
+            "unsafe-recover",
+            "--partition-id",
+            "p0",
+            "--new-owner",
+            "node-2",
+            "--reason",
+            "disk loss",
+        ],
+        &[
+            "strata-cli",
+            "split",
+            "--keyspace",
+            "default/orders",
+            "--partition-id",
+            "p0",
+            "--left-child-id",
+            "p1",
+            "--right-child-id",
+            "p2",
+        ],
+        &[
+            "strata-cli",
+            "schema",
+            "apply",
+            "--file",
+            "schema.json",
+            "--dry-run",
+        ],
+        &["strata-cli", "keyspace", "list", "--namespace", "default"],
+        &[
+            "strata-cli",
+            "keyspace",
+            "describe",
+            "--keyspace",
+            "default/orders",
+        ],
+        &[
+            "strata-cli",
+            "keyspace",
+            "drop",
+            "--keyspace",
+            "default/orders",
+        ],
+        &[
+            "strata-cli",
+            "keyspace",
+            "undrop",
+            "--keyspace",
+            "default/orders",
+        ],
+        &[
+            "strata-cli",
+            "consumer",
+            "list",
+            "--keyspace",
+            "default/orders",
+        ],
+        &[
+            "strata-cli",
+            "consumer",
+            "drop",
+            "--keyspace",
+            "default/orders",
+            "--consumer-group",
+            "workers",
+            "--force",
+        ],
+    ];
+    for argv in cmds {
+        Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+    }
+
+    // Omitting --paused on upgrade-gate set must fail closed instead of silently unpausing.
+    assert!(
+        Cli::try_parse_from(["strata-cli", "upgrade-gate", "set", "--reason", "oops"]).is_err()
+    );
+
+    // Unknown fields in declarative schema JSON must be rejected.
+    let bad_schema = r#"{"namespace":"default","keyspaces":[{"name":"orders","ttl_seconds":60}]}"#;
+    assert!(serde_json::from_str::<crate::schema_file::SchemaFile>(bad_schema).is_err());
 }

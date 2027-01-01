@@ -1,6 +1,7 @@
 //! Container health-check probe and OS shutdown-signal helpers for `strata-node`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -8,43 +9,108 @@ use anyhow::{Context, Result, bail};
 /// Default HTTP readiness probe endpoint when neither `--url` nor `STRATA_HTTP_ADDR` is set.
 pub const DEFAULT_READYZ_URL: &str = "http://127.0.0.1:8080/readyz";
 
+/// Optional TLS / mTLS certificate paths for probing an HTTPS `/readyz` endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HealthcheckTlsConfig {
+    /// PEM CA bundle used to verify the server TLS certificate.
+    pub ca_cert_path: Option<PathBuf>,
+    /// PEM client certificate chain for mTLS healthchecks.
+    pub client_cert_path: Option<PathBuf>,
+    /// PEM client private key for mTLS healthchecks.
+    pub client_key_path: Option<PathBuf>,
+}
+
+impl HealthcheckTlsConfig {
+    /// Returns `true` when any TLS option is configured.
+    #[must_use]
+    pub const fn is_tls_enabled(&self) -> bool {
+        self.ca_cert_path.is_some()
+            || self.client_cert_path.is_some()
+            || self.client_key_path.is_some()
+    }
+}
+
 /// Derives a loopback `/readyz` probe URL from an optional `STRATA_HTTP_ADDR` bind address.
 ///
 /// Wildcard bind addresses (`0.0.0.0` and `[::]`) are rewritten to their loopback equivalents
 /// (`127.0.0.1` and `[::1]`) so container-local health checks work out of the box.
 #[must_use]
 pub fn default_readyz_url(http_addr: Option<&str>) -> String {
+    default_readyz_url_with_scheme(http_addr, false)
+}
+
+/// Like [`default_readyz_url`], selecting `https://` when `use_https` is `true` and the bind
+/// address does not already include an explicit scheme.
+#[must_use]
+pub fn default_readyz_url_with_scheme(http_addr: Option<&str>, use_https: bool) -> String {
+    let scheme = if use_https { "https" } else { "http" };
     let Some(raw) = http_addr.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_READYZ_URL.to_owned();
+        return format!("{scheme}://127.0.0.1:8080/readyz");
     };
     if let Ok(addr) = raw.parse::<SocketAddr>() {
         return match addr {
             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-                format!("http://127.0.0.1:{}/readyz", v4.port())
+                format!("{scheme}://127.0.0.1:{}/readyz", v4.port())
             }
-            SocketAddr::V4(v4) => format!("http://{v4}/readyz"),
+            SocketAddr::V4(v4) => format!("{scheme}://{v4}/readyz"),
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-                format!("http://[::1]:{}/readyz", v6.port())
+                format!("{scheme}://[::1]:{}/readyz", v6.port())
             }
-            SocketAddr::V6(v6) => format!("http://{v6}/readyz"),
+            SocketAddr::V6(v6) => format!("{scheme}://{v6}/readyz"),
         };
     }
     let normalized = raw.trim_end_matches('/');
     if normalized.starts_with("http://") || normalized.starts_with("https://") {
         format!("{normalized}/readyz")
     } else {
-        format!("http://{normalized}/readyz")
+        format!("{scheme}://{normalized}/readyz")
     }
 }
 
 /// Probes an HTTP readiness URL (such as `/readyz`) and succeeds iff it returns HTTP 2xx.
 pub async fn probe_ready(url: &str, timeout: Duration) -> Result<()> {
+    probe_ready_with_tls(url, timeout, &HealthcheckTlsConfig::default()).await
+}
+
+/// Probes an HTTP or HTTPS readiness URL with optional custom CA and mTLS client identity.
+pub async fn probe_ready_with_tls(
+    url: &str,
+    timeout: Duration,
+    tls: &HealthcheckTlsConfig,
+) -> Result<()> {
     crate::security::ensure_crypto_provider();
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build healthcheck HTTP client")?;
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ca_path) = &tls.ca_cert_path {
+        let ca_pem = std::fs::read(ca_path)
+            .with_context(|| format!("read healthcheck CA cert {}", ca_path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&ca_pem)
+            .with_context(|| format!("parse healthcheck CA cert {}", ca_path.display()))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    match (&tls.client_cert_path, &tls.client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let mut combined = std::fs::read(cert_path)
+                .with_context(|| format!("read healthcheck client cert {}", cert_path.display()))?;
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            let key_pem = std::fs::read(key_path)
+                .with_context(|| format!("read healthcheck client key {}", key_path.display()))?;
+            combined.extend_from_slice(&key_pem);
+            let identity = reqwest::Identity::from_pem(&combined)
+                .context("parse healthcheck client cert/key PEM identity")?;
+            builder = builder.identity(identity);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("both --client-cert and --client-key must be supplied together");
+        }
+        (None, None) => {}
+    }
+    let client = builder.build().context("build healthcheck HTTP client")?;
     let response = client
         .get(url)
         .send()
