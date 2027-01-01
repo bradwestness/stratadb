@@ -275,7 +275,7 @@ impl ServerContext {
                     replicas: u64::try_from(head.replicas.len()).unwrap_or(1),
                     memtable_bytes: owner.overlay_bytes() as u64,
                     fold_lag_entries: owner.overlay_len() as u64,
-                    clock_skew_clamps: 0,
+                    clock_skew_clamps: owner.hlc().skew_clamps(),
                 });
             }
         }
@@ -306,6 +306,7 @@ impl ServerContext {
             let replicas = u64::try_from(head.replicas.len()).unwrap_or(1);
             let overlay_bytes = owner.overlay_bytes() as u64;
             let overlay_len = owner.overlay_len() as u64;
+            let clamps = owner.hlc().skew_clamps();
             self.record_memtable_bytes(overlay_bytes);
             self.metrics.update_primary_partition(
                 head.degraded,
@@ -313,6 +314,7 @@ impl ServerContext {
                 replicas,
                 overlay_len,
             );
+            self.metrics.set_primary_clock_skew_clamps(clamps);
             return PartitionMetricsSnapshot {
                 partition_id: self.partition_id.clone(),
                 degraded: head.degraded,
@@ -320,7 +322,7 @@ impl ServerContext {
                 replicas,
                 memtable_bytes: overlay_bytes,
                 fold_lag_entries: overlay_len,
-                clock_skew_clamps: 0,
+                clock_skew_clamps: clamps,
             };
         }
         let (degraded, epoch, replicas, fold_lag_entries) = self.metrics.primary_partition_cached();
@@ -355,6 +357,20 @@ impl ServerContext {
         };
         if let Some((wall_us, now)) = sample {
             store.observe_external_wall_at(wall_us, now);
+        }
+    }
+
+    /// Applies the latest external wall-clock sample (if any) to a stateless `OblogOwner`'s HLC.
+    pub(crate) fn observe_pending_external_wall_on_oblog(
+        &self,
+        owner: &mut strata_node::oblog::OblogOwner,
+    ) {
+        let sample = *self
+            .pending_external_wall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((wall_us, now)) = sample {
+            owner.observe_external_wall(wall_us, now);
         }
     }
 

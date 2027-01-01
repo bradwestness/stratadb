@@ -89,6 +89,7 @@ pub struct RollForwardPlan {
     pub parent_owner: String,
     pub right_child_owner: String,
     pub tier_profile: crate::TierProfile,
+    pub retention_class: crate::coord::RetentionClass,
     pub split_key: Bytes,
     pub left_child_id: String,
     pub right_child_id: String,
@@ -215,6 +216,7 @@ async fn seal_parent_for_split<E: SharedPrimaryStore>(
             .clone()
             .unwrap_or_else(|| head.owner.clone()),
         tier_profile: head.tier_profile,
+        retention_class: head.retention_class,
         split_key,
         left_child_id: req.left_child_id.clone(),
         right_child_id: req.right_child_id.clone(),

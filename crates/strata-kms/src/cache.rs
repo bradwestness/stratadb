@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use strata_node::security::{DEK_LEN, KeyManagementService, SecurityError, WrappedDek};
+use strata_node::security::{
+    DEK_LEN, KeyManagementService, SecurityError, WrappedDek, zeroize_bytes,
+};
 
 /// Default maximum cached unwrapped DEKs held in memory.
 pub const DEFAULT_CACHE_CAPACITY: usize = 4_096;
@@ -20,11 +22,17 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
+impl Drop for CacheEntry {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.dek);
+    }
+}
+
 /// Thread-safe, TTL-bounded DEK unwrap cache reducing round-trips to remote cloud KMS APIs.
 ///
-/// `wrap_dek` always forwards to the inner KMS (fresh random DEKs are never cached on wrap);
-/// `unwrap_dek` caches successful unwraps for `ttl` up to `max_entries`. Setting `ttl = ZERO`
-/// disables caching cleanly.
+/// `wrap_dek` always forwards to the inner KMS and caches the newly wrapped DEK for `ttl`;
+/// `unwrap_dek` serves cached entries for `ttl` up to `max_entries`. Setting `ttl = ZERO`
+/// disables caching cleanly. All cached plaintext DEKs are zeroized on eviction or drop.
 pub struct CachingKms<K> {
     inner: K,
     ttl: Duration,

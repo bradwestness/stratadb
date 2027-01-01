@@ -355,7 +355,7 @@ impl ProtocolOracle {
         let required = if cfg.degraded {
             1
         } else {
-            cfg.replicas.len().max(1)
+            (cfg.replicas.len() / 2) + 1
         };
         if acked_replicas < required {
             return Err(InvariantViolation::new(

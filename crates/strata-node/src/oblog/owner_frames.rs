@@ -35,6 +35,26 @@ impl PendingOblogCommit {
     }
 }
 
+pub(super) fn build_initial_overlay(
+    replayed: &[CommittedOblogFrame],
+    base_applied_position: LogPosition,
+) -> (
+    BTreeMap<Bytes, OblogOverlayEntry>,
+    usize,
+    crate::hlc::BoundedHlc,
+) {
+    let mut overlay = BTreeMap::new();
+    let mut overlay_bytes = 0usize;
+    let mut hlc = crate::hlc::BoundedHlc::default();
+    for frame in replayed {
+        hlc.observe_committed_hlc(frame.hlc_us);
+        if frame.position > base_applied_position {
+            apply_frame_to_overlay(&mut overlay, &mut overlay_bytes, frame);
+        }
+    }
+    (overlay, overlay_bytes, hlc)
+}
+
 pub(super) fn apply_frame_to_overlay(
     overlay: &mut BTreeMap<Bytes, OblogOverlayEntry>,
     overlay_bytes: &mut usize,

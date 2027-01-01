@@ -125,6 +125,7 @@ async fn seal_stateless_parent<E: Env>(
             .clone()
             .unwrap_or_else(|| head.owner.clone()),
         tier_profile: head.tier_profile,
+        retention_class: head.retention_class,
         split_key,
         left_child_id: req.left_child_id.clone(),
         right_child_id: req.right_child_id.clone(),

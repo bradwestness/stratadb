@@ -2,7 +2,7 @@
 //! Version 4 (`AWS4-HMAC-SHA256`).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use url::Url;
 use crate::codec::{
     base64_decode, base64_encode, decode_exact_dek, hex_lower, hmac_sha256, sha256_hex,
 };
+use crate::credentials::AwsCredentialProvider;
 use crate::http::{DEFAULT_KMS_TIMEOUT, KmsHttpClient, provider_http_error, validate_kms_endpoint};
 use crate::{KmsError, KmsSecret};
 
@@ -20,24 +21,45 @@ const AWS_KMS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const AWS_KMS_SERVICE: &str = "kms";
 
 /// Configuration for [`AwsKms`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AwsKmsConfig {
     /// AWS region (e.g. `"us-east-1"`).
     pub region: String,
     /// Optional custom endpoint URL (defaults to `https://kms.{region}.amazonaws.com`).
     pub endpoint: Option<String>,
-    /// Static AWS access key ID (falls back to `AWS_ACCESS_KEY_ID` when `None`).
+    /// Static AWS access key ID (falls back to `credential_provider` / `AWS_ACCESS_KEY_ID`).
     pub access_key_id: Option<String>,
-    /// Static AWS secret access key (falls back to `AWS_SECRET_ACCESS_KEY` when `None`).
+    /// Static AWS secret access key (falls back to `credential_provider` / `AWS_SECRET_ACCESS_KEY`).
     pub secret_access_key: Option<KmsSecret>,
-    /// Optional AWS STS session token (falls back to `AWS_SESSION_TOKEN` when `None`).
+    /// Optional AWS STS session token (falls back to `credential_provider` / `AWS_SESSION_TOKEN`).
     pub session_token: Option<KmsSecret>,
+    /// Optional dynamic AWS credential provider (e.g., IRSA / ECS / `IMDSv2` refresher).
+    pub credential_provider: Option<AwsCredentialProvider>,
     /// Optional AWS KMS encryption context authenticated on both Encrypt and Decrypt.
     pub encryption_context: BTreeMap<String, String>,
     /// Outbound HTTP timeout (defaults to 10 seconds).
     pub timeout: Duration,
     /// Allow plain `http://` endpoints (strictly for local emulators/tests).
     pub allow_http: bool,
+}
+
+impl fmt::Debug for AwsKmsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsKmsConfig")
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key)
+            .field("session_token", &self.session_token)
+            .field(
+                "has_credential_provider",
+                &self.credential_provider.is_some(),
+            )
+            .field("encryption_context", &self.encryption_context)
+            .field("timeout", &self.timeout)
+            .field("allow_http", &self.allow_http)
+            .finish()
+    }
 }
 
 impl AwsKmsConfig {
@@ -50,6 +72,7 @@ impl AwsKmsConfig {
             access_key_id: None,
             secret_access_key: None,
             session_token: None,
+            credential_provider: None,
             encryption_context: BTreeMap::new(),
             timeout: DEFAULT_KMS_TIMEOUT,
             allow_http: false,
@@ -66,6 +89,7 @@ pub struct AwsKms {
     access_key_id: Option<String>,
     secret_access_key: Option<KmsSecret>,
     session_token: Option<KmsSecret>,
+    credential_provider: Option<AwsCredentialProvider>,
     encryption_context: BTreeMap<String, String>,
     http: KmsHttpClient,
 }
@@ -98,12 +122,27 @@ impl AwsKms {
             access_key_id: cfg.access_key_id,
             secret_access_key: cfg.secret_access_key,
             session_token: cfg.session_token,
+            credential_provider: cfg.credential_provider,
             encryption_context: cfg.encryption_context,
             http,
         })
     }
 
     fn resolve_credentials(&self) -> Result<(String, KmsSecret, Option<KmsSecret>), KmsError> {
+        if let (Some(ak), Some(sk)) = (&self.access_key_id, &self.secret_access_key)
+            && !ak.trim().is_empty()
+            && !sk.is_empty()
+        {
+            return Ok((ak.clone(), sk.clone(), self.session_token.clone()));
+        }
+        if let Some(provider) = &self.credential_provider {
+            let creds = provider()?;
+            return Ok((
+                creds.access_key_id,
+                creds.secret_access_key,
+                creds.session_token,
+            ));
+        }
         let ak = self
             .access_key_id
             .clone()

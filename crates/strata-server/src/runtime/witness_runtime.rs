@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use strata_node::dr::{
-    WitnessLeaseConfig, WitnessLeaseGuard, WitnessRenewOutcome, WitnessTakeoverOutcome,
-    WitnessTakeoverRequest, load_witness_lease, try_takeover_expired_witness_lease,
+    WitnessLeaseConfig, WitnessLeaseGuard, WitnessRenewOutcome, WitnessStandbyObserver,
+    WitnessTakeoverOutcome, WitnessTakeoverRequest, load_witness_lease_snapshot,
 };
 use strata_node::ops::AuditActor;
 use strata_substrate::{Clock, Env};
@@ -166,11 +166,18 @@ async fn run_replica_witness_loop(
 ) {
     let interval = wcfg.renew_interval();
     let mut promoted_once = false;
+    let mut observer = WitnessStandbyObserver::new();
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        let step = poll_replica_witness_once(&ctx, &witness_store, &wcfg, &mut promoted_once);
+        let step = poll_replica_witness_once(
+            &ctx,
+            &witness_store,
+            &wcfg,
+            &mut observer,
+            &mut promoted_once,
+        );
         tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_rx) => break,
@@ -188,14 +195,26 @@ async fn poll_replica_witness_once(
     ctx: &ServerContext,
     witness_store: &ConfiguredObjectStore,
     wcfg: &DrWitnessConfig,
+    observer: &mut WitnessStandbyObserver,
     promoted_once: &mut bool,
 ) {
     let region_id = resolve_region_id(wcfg, ctx);
-    let now_wall_us = ctx.env.clock().wall().0;
-    match load_witness_lease(witness_store).await {
-        Ok(Some((lease, _))) => {
-            let owned_by_us = lease.active_region_id == region_id;
-            let rem_us = lease.expires_at_us.saturating_sub(now_wall_us);
+    let now_mono = ctx.env.clock().now();
+    match load_witness_lease_snapshot(witness_store).await {
+        Ok(Some(snap)) => {
+            let owned_by_us = snap.lease.active_region_id == region_id;
+            let rem_us = if owned_by_us {
+                snap.lease
+                    .expires_at_us
+                    .saturating_sub(ctx.env.clock().wall().0)
+            } else {
+                observer.observe_remaining_us(
+                    &snap,
+                    wcfg.lease_ttl_ms.saturating_mul(1_000),
+                    wcfg.takeover_grace_ms.saturating_mul(1_000),
+                    now_mono,
+                )
+            };
             ctx.metrics.dr.record_witness_status(owned_by_us, rem_us);
         }
         Ok(None) => {
@@ -225,14 +244,15 @@ async fn poll_replica_witness_once(
         reason: "automated 3rd-region witness lease expiry failover".to_owned(),
     };
     let actor = AuditActor::new(format!("witness-controller/{}", ctx.node_id), None);
-    match try_takeover_expired_witness_lease(
-        witness_store,
-        ctx.env.primary_store(),
-        ctx.env.clock(),
-        &req,
-        actor,
-    )
-    .await
+    match observer
+        .try_takeover(
+            witness_store,
+            ctx.env.primary_store(),
+            ctx.env.clock(),
+            &req,
+            actor,
+        )
+        .await
     {
         Ok(WitnessTakeoverOutcome::Promoted { lease, promotion }) => {
             *promoted_once = true;

@@ -6,14 +6,19 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use strata_substrate::{Clock, Env, ObjectPath, ObjectStore, PutMode, StoreError};
 
-use crate::coord::{ArchiveFenceRef, HeadCasOutcome, cas_update_head, load_head};
+use crate::coord::{
+    ArchiveFenceRef, HeadCasOutcome, cas_update_head, load_head, retire_node_incarnation,
+};
 use crate::sst::SstReader;
 use crate::sst::manifest::{ManifestScope, ManifestStore};
 
 use super::OpsError;
-use super::audit::{AuditAction, AuditActor, AuditRecord, write_audit_record};
+use super::audit::{
+    AuditAction, AuditActor, AuditRecord, MAX_AUDIT_RECORD_BYTES, write_audit_record,
+};
 
 /// Rolling-upgrade pause marker stored at `gen-{g}/cluster/upgrade_gate.json`.
 ///
@@ -53,7 +58,20 @@ pub async fn set_upgrade_gate<S: ObjectStore>(
         Err(StoreError::NotFound(_)) => PutMode::Create,
         Err(err) => return Err(OpsError::Store(err)),
     };
-    store.put(&path, Bytes::from(bytes), mode).await?;
+    let payload = Bytes::from(bytes);
+    match store.put(&path, payload.clone(), mode).await {
+        Ok(_) => {}
+        Err(err @ StoreError::Indeterminate(_)) => {
+            let obj = store
+                .get_for_readback(&path, Some(0..MAX_AUDIT_RECORD_BYTES as u64 + 1))
+                .await
+                .map_err(|_| OpsError::Store(err.clone()))?;
+            if obj.bytes != payload {
+                return Err(OpsError::Store(err));
+            }
+        }
+        Err(err) => return Err(OpsError::Store(err)),
+    }
     let mut details = BTreeMap::new();
     details.insert("paused".to_owned(), gate.paused.to_string());
     details.insert("target_version".to_owned(), gate.target_version.clone());
@@ -77,10 +95,20 @@ pub async fn load_upgrade_gate<S: ObjectStore>(
     generation: u64,
 ) -> Result<Option<UpgradeGate>, OpsError> {
     let path = upgrade_gate_path(generation)?;
-    match store.get(&path, None).await {
-        Ok(obj) => serde_json::from_slice(&obj.bytes)
-            .map(Some)
-            .map_err(|e| OpsError::Codec(format!("decode upgrade gate: {e}"))),
+    match store
+        .get(&path, Some(0..MAX_AUDIT_RECORD_BYTES as u64 + 1))
+        .await
+    {
+        Ok(obj) => {
+            if obj.bytes.len() > MAX_AUDIT_RECORD_BYTES {
+                return Err(OpsError::Codec(format!(
+                    "upgrade gate exceeds {MAX_AUDIT_RECORD_BYTES} bytes"
+                )));
+            }
+            serde_json::from_slice(&obj.bytes)
+                .map(Some)
+                .map_err(|e| OpsError::Codec(format!("decode upgrade gate: {e}")))
+        }
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(err) => Err(OpsError::Store(err)),
     }
@@ -134,6 +162,7 @@ pub async fn scrub_partition<E: Env>(
                 env.primary_store(),
                 &table.path,
                 table.size_bytes,
+                table.content_sha256.as_deref(),
                 &mut ssts_checked,
                 &mut bytes_checked,
                 &mut issues,
@@ -178,6 +207,7 @@ async fn verify_sst_table<S: ObjectStore>(
     store: &S,
     path: &ObjectPath,
     expected_size: u64,
+    expected_sha256: Option<&str>,
     ssts_checked: &mut u64,
     bytes_checked: &mut u64,
     issues: &mut Vec<String>,
@@ -196,6 +226,15 @@ async fn verify_sst_table<S: ObjectStore>(
         issues.push(format!(
             "{path}: size mismatch (manifest={expected_size}, actual={len})"
         ));
+    }
+    if let Some(expected_digest) = expected_sha256 {
+        let digest = Sha256::digest(&obj.bytes);
+        let actual_digest = crate::catalog::encode_hex(&digest);
+        if actual_digest != expected_digest {
+            issues.push(format!(
+                "{path}: content_sha256 mismatch (manifest={expected_digest}, actual={actual_digest})"
+            ));
+        }
     }
     match SstReader::open(obj.bytes) {
         Ok(reader) => {
@@ -248,6 +287,12 @@ pub async fn unsafe_recover_head<E: Env>(
         None
     };
     let next = head.next_takeover(new_owner, head.write_nonce.saturating_add(1), fence)?;
+    let retired_owner_epoch = if head.owner_node_epoch > 0 && head.owner != new_owner {
+        retire_node_incarnation(env.primary_store(), &head.owner, head.owner_node_epoch).await?;
+        Some(head.owner_node_epoch)
+    } else {
+        None
+    };
     let committed = match cas_update_head(env.primary_store(), &token, &next).await? {
         HeadCasOutcome::Committed { head, .. } => head,
         HeadCasOutcome::Conflict { .. } => {
@@ -259,6 +304,9 @@ pub async fn unsafe_recover_head<E: Env>(
     details.insert("previous_epoch".to_owned(), previous_epoch.to_string());
     details.insert("new_epoch".to_owned(), committed.epoch.0.to_string());
     details.insert("new_owner".to_owned(), committed.owner.clone());
+    if let Some(retired) = retired_owner_epoch {
+        details.insert("retired_owner_epoch".to_owned(), retired.to_string());
+    }
     let record = AuditRecord {
         record_id: AuditRecord::deterministic_id(now_us, 5),
         generation,

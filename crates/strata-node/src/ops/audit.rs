@@ -172,9 +172,20 @@ pub async fn write_audit_record<S: ObjectStore>(
                 "audit record exceeds {MAX_AUDIT_RECORD_BYTES} bytes"
             )));
         }
-        match store.put(&path, Bytes::from(bytes), PutMode::Create).await {
+        let payload = Bytes::from(bytes);
+        match store.put(&path, payload.clone(), PutMode::Create).await {
             Ok(_) => return Ok(path),
             Err(StoreError::AlreadyExists(_)) => {}
+            Err(err @ StoreError::Indeterminate(_)) => {
+                match store
+                    .get_for_readback(&path, Some(0..MAX_AUDIT_RECORD_BYTES as u64 + 1))
+                    .await
+                {
+                    Ok(obj) if obj.bytes == payload => return Ok(path),
+                    Ok(_) => {}
+                    Err(_) => return Err(OpsError::Store(err)),
+                }
+            }
             Err(err) => return Err(OpsError::Store(err)),
         }
     }
@@ -217,7 +228,15 @@ pub async fn list_audit_records<S: ObjectStore>(
         }
         let last_path = page.last().map(|m| m.path.clone());
         for meta in &page {
-            let obj = store.get(&meta.path, None).await?;
+            let obj = store
+                .get(&meta.path, Some(0..MAX_AUDIT_RECORD_BYTES as u64 + 1))
+                .await?;
+            if obj.bytes.len() > MAX_AUDIT_RECORD_BYTES {
+                return Err(OpsError::Codec(format!(
+                    "audit record {} exceeds {MAX_AUDIT_RECORD_BYTES} bytes",
+                    meta.path
+                )));
+            }
             let rec: AuditRecord = serde_json::from_slice(&obj.bytes)
                 .map_err(|e| OpsError::Codec(format!("decode audit record {}: {e}", meta.path)))?;
             records.push(rec);
