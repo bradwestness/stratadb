@@ -64,6 +64,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = "1.8"
 zstd = { version = "0.14", default-features = false }
 
 strata-substrate = { package = "stratadb-substrate", version = "1.0.0-rc.1", path = "crates/strata-substrate" }

@@ -114,9 +114,9 @@ impl ServerContext {
         };
         match first {
             Ok(caller) => Ok(caller),
-            Err(SecurityError::UnknownKid(_)) => {
+            Err(SecurityError::UnknownKid(ref kid)) => {
                 if let Some(ref r) = refresher {
-                    let _ = r.refresh_on_unknown_kid(self).await;
+                    let _ = r.refresh_on_unknown_kid(self, kid).await;
                     let mut guard = self.auth.lock().await;
                     let res = guard.authorize_cluster_admin(creds, self.now_unix_secs());
                     if let Err(ref status) = res {
@@ -138,6 +138,71 @@ impl ServerContext {
                 Err(map_security_error(&err))
             }
         }
+    }
+
+    /// Authorizes an HTTP request as a cluster super-admin (`Strata.Cluster.Admin`).
+    pub async fn authorize_http_cluster_admin(
+        &self,
+        auth_header: Option<&str>,
+        peer_cert_subject: Option<&str>,
+    ) -> Result<Option<VerifiedCaller>, Status> {
+        let creds = CallerCredentials {
+            auth_header,
+            peer_cert_subject,
+            peer_cert_chain: None,
+        };
+        let now_secs = self.now_unix_secs();
+        let (first, refresher) = {
+            let mut guard = self.auth.lock().await;
+            let res = guard.authorize_cluster_admin_inner(creds, now_secs);
+            (res, guard.jwks_refresher())
+        };
+        match first {
+            Ok(caller) => Ok(caller),
+            Err(SecurityError::UnknownKid(ref kid)) => {
+                if let Some(ref r) = refresher {
+                    let _ = r.refresh_on_unknown_kid(self, kid).await;
+                    let mut guard = self.auth.lock().await;
+                    let res = guard.authorize_cluster_admin(creds, self.now_unix_secs());
+                    if let Err(ref status) = res {
+                        record_auth_status_denial(self, status);
+                    }
+                    return res;
+                }
+                self.metrics.record_auth_denied(AuthDenyReason::UnknownKid);
+                Err(unauthenticated_status("unknown JWT kid"))
+            }
+            Err(SecurityError::PermissionDenied { .. }) => {
+                self.metrics
+                    .record_auth_denied(AuthDenyReason::PermissionDenied);
+                Err(permission_denied_status("*", AccessLevel::Admin))
+            }
+            Err(err) => {
+                self.metrics
+                    .record_auth_denied(AuthDenyReason::Unauthenticated);
+                Err(map_security_error(&err))
+            }
+        }
+    }
+
+    /// Checks whether an already-verified caller has `required` access to each `(namespace, keyspace)`
+    /// pair in a single auth-lock acquisition (preventing per-schema JWT verification amplification).
+    pub async fn check_verified_caller_access(
+        &self,
+        caller: &VerifiedCaller,
+        targets: &[(String, Option<String>)],
+        required: AccessLevel,
+    ) -> Vec<bool> {
+        let guard = self.auth.lock().await;
+        targets
+            .iter()
+            .map(|(ns, _ks)| {
+                guard
+                    .policy
+                    .authorize(Some(&caller.identity), ns, required)
+                    .is_ok()
+            })
+            .collect()
     }
 
     /// Authorizes an HTTP request with separate `Authorization` header and TLS peer cert subject.
@@ -178,9 +243,9 @@ impl ServerContext {
         };
         match first {
             Ok(caller) => Ok(caller),
-            Err(SecurityError::UnknownKid(_)) => {
+            Err(SecurityError::UnknownKid(ref kid)) => {
                 if let Some(ref r) = refresher {
-                    let _ = r.refresh_on_unknown_kid(self).await;
+                    let _ = r.refresh_on_unknown_kid(self, kid).await;
                     let mut guard = self.auth.lock().await;
                     let res = guard.verify_caller(creds, self.now_unix_secs());
                     if let Err(ref status) = res {
@@ -215,9 +280,9 @@ impl ServerContext {
         };
         match first {
             Ok(caller) => Ok(caller),
-            Err(SecurityError::UnknownKid(_)) => {
+            Err(SecurityError::UnknownKid(ref kid)) => {
                 if let Some(ref r) = refresher {
-                    let _ = r.refresh_on_unknown_kid(self).await;
+                    let _ = r.refresh_on_unknown_kid(self, kid).await;
                     let mut guard = self.auth.lock().await;
                     let res = guard.authorize_credentials(
                         creds,

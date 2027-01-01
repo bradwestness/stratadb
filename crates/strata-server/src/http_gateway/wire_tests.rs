@@ -1,3 +1,6 @@
+use tokio::sync::watch;
+
+use super::response::{resolve_cors_origin, run_timed_write_with_timeout};
 use super::*;
 
 #[tokio::test]
@@ -75,4 +78,24 @@ fn resolve_cors_origin_enforces_allowlist_and_denies_by_default() {
         None
     );
     assert_eq!(resolve_cors_origin(&allow, None), None);
+}
+
+#[tokio::test]
+async fn read_http_request_rejects_signed_content_length_premature_eof_duplicate_origin_and_bad_line()
+ {
+    for raw in [
+        b"POST /healthz HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello".as_slice(),
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1".as_slice(),
+        b"GET /healthz HTTP/1.1\r\nOrigin: https://a.example\r\nOrigin: https://b.example\r\n\r\n"
+            .as_slice(),
+        b"get /healthz HTTP/1.1\r\n\r\n".as_slice(),
+        b"GET relative-path HTTP/1.1\r\n\r\n".as_slice(),
+        b"GET /healthz HTTP/2.0\r\n\r\n".as_slice(),
+    ] {
+        let mut reader = BufReader::new(raw);
+        let err = read_http_request(&mut reader)
+            .await
+            .expect_err("malformed HTTP request must be rejected");
+        assert_eq!(err.status, 400);
+    }
 }

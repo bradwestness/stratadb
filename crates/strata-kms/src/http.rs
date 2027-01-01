@@ -74,12 +74,56 @@ pub(crate) fn validate_kms_endpoint(raw: &str, allow_http: bool) -> Result<Url, 
             )));
         }
     }
-    if url.host_str().is_none() {
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
         return Err(KmsError::Config(format!(
-            "KMS endpoint URL {raw:?} is missing a host"
+            "KMS endpoint URL {raw:?} must have a host and no userinfo"
         )));
     }
     Ok(url)
+}
+
+/// Validates a cloud credential/metadata endpoint URL, requiring either `https://` or `http://`
+/// strictly to loopback (`localhost`, `127.0.0.1`, `::1`) or an explicitly allowlisted link-local
+/// metadata host (e.g. `169.254.169.254`, `169.254.170.2`, `metadata.google.internal`).
+#[cfg(any(feature = "aws", feature = "gcp", feature = "azure"))]
+pub(crate) fn validate_metadata_url(
+    raw: &str,
+    allowed_http_hosts: &[&str],
+    label: &str,
+) -> Result<Url, KmsError> {
+    let url = Url::parse(raw)
+        .map_err(|e| KmsError::Credentials(format!("invalid {label} URL {raw:?}: {e}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(KmsError::Credentials(format!(
+            "{label} URL must not contain userinfo"
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| KmsError::Credentials(format!("{label} URL is missing a host")))?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let is_loopback = trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            let is_allowed = allowed_http_hosts
+                .iter()
+                .any(|h| trimmed.eq_ignore_ascii_case(h));
+            if is_loopback || is_allowed {
+                Ok(url)
+            } else {
+                Err(KmsError::Credentials(format!(
+                    "{label} refuses plaintext http:// to untrusted host {host:?}"
+                )))
+            }
+        }
+        other => Err(KmsError::Credentials(format!(
+            "{label} uses unsupported scheme {other:?}"
+        ))),
+    }
 }
 
 /// Verifies `key_id` against an optional configured allowlist before issuing any KMS decrypt call.
@@ -173,6 +217,17 @@ pub(crate) struct KmsHttpClient {
 impl KmsHttpClient {
     /// Starts the dedicated KMS HTTP transport worker with `timeout`.
     pub(crate) fn new(timeout: Duration) -> Result<Self, KmsError> {
+        Self::new_inner(timeout, false)
+    }
+
+    /// Creates a client that bypasses environment proxies (`no_proxy()`) for local/link-local
+    /// cloud metadata and credential endpoints so `HTTP_PROXY` cannot hijack IMDS/ECS/GCE tokens.
+    #[cfg(any(feature = "aws", feature = "gcp", feature = "azure"))]
+    pub(crate) fn new_no_proxy(timeout: Duration) -> Result<Self, KmsError> {
+        Self::new_inner(timeout, true)
+    }
+
+    fn new_inner(timeout: Duration, no_proxy: bool) -> Result<Self, KmsError> {
         CRYPTO_PROVIDER_INIT.call_once(|| {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -182,7 +237,7 @@ impl KmsHttpClient {
 
         let worker = thread::Builder::new()
             .name("strata-kms-http".to_owned())
-            .spawn(move || run_http_worker(timeout, rx, &init_tx))
+            .spawn(move || run_http_worker(timeout, no_proxy, rx, &init_tx))
             .map_err(|e| KmsError::Transport(format!("spawn KMS HTTP worker: {e}")))?;
 
         match init_rx.recv() {
@@ -280,6 +335,7 @@ pub(crate) fn provider_http_error(status: u16, body: &[u8]) -> KmsError {
 
 fn run_http_worker(
     timeout: Duration,
+    no_proxy: bool,
     mut rx: tokio_mpsc::UnboundedReceiver<HttpRequestMsg>,
     init_tx: &mpsc::SyncSender<Result<(), String>>,
 ) {
@@ -293,11 +349,13 @@ fn run_http_worker(
             return;
         }
     };
-    let client = match reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(err) => {
             let _ = init_tx.send(Err(format!("build KMS reqwest client: {err}")));

@@ -15,12 +15,10 @@ pub const DEK_LEN: usize = 32;
 
 const WRAP_TAG_LEN: usize = 32;
 
-/// Overwrites sensitive byte buffers with zeroes without using `unsafe`.
+/// Overwrites sensitive byte buffers with zeroes using `zeroize` (volatile write barrier,
+/// zero `unsafe` in this workspace).
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = 0;
-    }
-    std::hint::black_box(buf);
+    zeroize::Zeroize::zeroize(buf);
 }
 
 /// Opaque DEK wrapped under a KMS Key Encryption Key (`key_id`).

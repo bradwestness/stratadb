@@ -469,14 +469,15 @@ async fn route_request(
     let path_only = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path_only) {
         ("GET", "/" | "/index.html") => inspector::handle_console(ctx),
-        ("GET", "/assets/icon.png" | "/favicon.ico") => inspector::handle_icon(ctx),
+        ("GET", "/favicon.ico") => inspector::handle_icon(ctx),
+        ("GET", p) if p.starts_with("/assets/") => inspector::handle_static_asset(ctx, p),
         ("GET", "/v1/console/catalog") => inspector::handle_catalog(ctx, auth).await,
         ("GET", "/v1/console/cluster") => inspector::handle_cluster(ctx, auth).await,
         ("GET", "/healthz") => rpc::handle_healthz(ctx),
         ("HEAD", "/healthz") => head_only(rpc::handle_healthz(ctx)),
         ("GET", "/readyz") => metrics::handle_readyz(ctx),
         ("HEAD", "/readyz") => head_only(metrics::handle_readyz(ctx)),
-        ("GET", "/metrics") => metrics::handle_metrics(ctx),
+        ("GET", "/metrics") => metrics::handle_metrics(ctx, auth).await,
         ("POST", path) => rpc::dispatch_connect_json(ctx, path, auth, &req.body).await,
         _ => HttpResponse::json(
             404,

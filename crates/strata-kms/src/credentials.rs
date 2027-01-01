@@ -11,7 +11,7 @@ use serde::Deserialize;
 pub use crate::aws_credentials::{
     AwsCredentialProvider, AwsCredentials, default_aws_credential_provider,
 };
-use crate::http::{HttpMethod, KmsHttpClient, provider_http_error};
+use crate::http::{HttpMethod, KmsHttpClient, provider_http_error, validate_metadata_url};
 use crate::{KmsError, KmsSecret, TokenProvider};
 
 pub(crate) const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(300);
@@ -61,6 +61,11 @@ pub fn gcp_metadata_token_provider() -> TokenProvider {
             format!("http://{}", host.trim_end_matches('/'))
         };
         let url = format!("{base}/computeMetadata/v1/instance/service-accounts/default/token");
+        let _ = validate_metadata_url(
+            &url,
+            &["metadata.google.internal", "169.254.169.254"],
+            "GCE_METADATA_HOST",
+        )?;
         let resp = http.request_bytes(
             HttpMethod::Get,
             url,
@@ -112,6 +117,7 @@ pub fn azure_imds_token_provider() -> TokenProvider {
             "{}/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net",
             base.trim_end_matches('/')
         );
+        let _ = validate_metadata_url(&url, &["169.254.169.254"], "AZURE_IMDS_ENDPOINT")?;
         let resp = http.request_bytes(
             HttpMethod::Get,
             url,
@@ -184,7 +190,7 @@ pub(crate) fn get_or_init_http(
     if let Some(existing) = guard.as_ref() {
         return Ok(Arc::clone(existing));
     }
-    let client = Arc::new(KmsHttpClient::new(timeout)?);
+    let client = Arc::new(KmsHttpClient::new_no_proxy(timeout)?);
     *guard = Some(Arc::clone(&client));
     Ok(client)
 }
