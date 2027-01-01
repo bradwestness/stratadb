@@ -272,3 +272,80 @@ export class RoutingState {
     this.schemaCache.set(ksKey, { spec, fetchedAtMs: Date.now() });
   }
 }
+
+/** Validates index state in a cached `KeyspaceSpec` and returns its scope (`local` or `global`). */
+export function validateIndexSpec(
+  spec: Record<string, unknown>,
+  indexName: string,
+  allowPartial: boolean,
+): "local" | "global" {
+  const indexes = Array.isArray(spec.indexes) ? spec.indexes : [];
+  for (const idx of indexes) {
+    if (idx && typeof idx === "object") {
+      const obj = idx as Record<string, unknown>;
+      if (obj.name === indexName) {
+        const st = typeof obj.state === "number" ? obj.state : 0;
+        if (st === 2 || (st === 1 && allowPartial)) {
+          const sc = obj.scope;
+          return sc === 1 ||
+              (typeof sc === "string" && sc.toLowerCase() === "local")
+            ? "local"
+            : "global";
+        }
+        const label = st === 1 ? "BUILDING" : st === 3 ? "DROPPING" : "UNKNOWN";
+        throw new StrataError(
+          "IndexNotQueryable",
+          `index ${indexName} is ${label}`,
+          { reason: label },
+        );
+      }
+    }
+  }
+  throw new StrataError("IndexNotQueryable", `index ${indexName} not found`, {
+    reason: "MISSING",
+  });
+}
+
+export function isInternalIndexEntry(obj: Record<string, unknown>): boolean {
+  if (typeof obj.encoded_key === "string") {
+    const enc = obj.encoded_key.toLowerCase();
+    if (
+      enc.startsWith("fe") || (enc.length >= 10 && enc.slice(8, 10) === "fe")
+    ) {
+      return true;
+    }
+  }
+  if (Array.isArray(obj.key) && obj.key.length > 0) {
+    const first = obj.key[0];
+    if (typeof first === "string" && first.startsWith("\u0001idx:")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractExpectedSourceVersion(
+  body: Record<string, unknown>,
+): { epoch?: number; position: number } | undefined {
+  if (typeof body.sourcePosition === "number") {
+    return {
+      epoch: typeof body.sourceEpoch === "number"
+        ? body.sourceEpoch
+        : undefined,
+      position: body.sourcePosition,
+    };
+  }
+  if (typeof body.sourceVersion === "number") {
+    return { position: body.sourceVersion };
+  }
+  if (body.source_version && typeof body.source_version === "object") {
+    const sv = body.source_version as Record<string, unknown>;
+    if (typeof sv.position === "number") {
+      return {
+        epoch: typeof sv.epoch === "number" ? sv.epoch : undefined,
+        position: sv.position,
+      };
+    }
+  }
+  return undefined;
+}

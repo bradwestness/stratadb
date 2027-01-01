@@ -61,6 +61,7 @@ async fn handle_watch(client: &StrataClient, ks: &KeyspaceRef, args: &Value) -> 
                     WatchTransitionKind::Entered => "ENTERED",
                     WatchTransitionKind::Updated => "UPDATED",
                     WatchTransitionKind::Left => "LEFT",
+                    _ => "UNKNOWN",
                 };
                 items.push(json!({
                     "type": "event",
@@ -139,7 +140,7 @@ async fn handle_subscribe(client: &StrataClient, ks: &KeyspaceRef, args: &Value)
                     break;
                 }
             }
-            Ok(Ok(Some(FeedItemEvent::Lineage { .. }))) => {}
+            Ok(Ok(Some(FeedItemEvent::Lineage { .. } | _))) => {}
             Ok(Ok(None)) | Err(_) => break,
             Ok(Err(e)) => return map_client_error(&e, sub.open_attempts().max(1)),
         }

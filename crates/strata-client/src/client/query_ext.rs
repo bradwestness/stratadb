@@ -10,10 +10,12 @@ use strata_proto::v1::strata_data_client::StrataDataClient;
 use strata_proto::v1::strata_feed_client::StrataFeedClient;
 
 use crate::error::ClientError;
-use crate::types::{DocVersion, Document, KeyspaceRef, QueryMetricsSummary, ReadMode};
+use crate::types::{
+    ClientDeleteReason, DocVersion, Document, KeyspaceRef, QueryMetricsSummary, ReadMode,
+};
 use crate::wire::{
-    consistency_to_proto, doc_from_proto, key_elem_from_proto, ks_to_proto, metrics_from_proto,
-    pattern_to_proto, tuple_to_proto, version_from_proto,
+    consistency_to_proto, delete_reason_from_proto, doc_from_proto, key_elem_from_proto,
+    ks_to_proto, metrics_from_proto, pattern_to_proto, tuple_to_proto, version_from_proto,
 };
 
 use super::StrataClient;
@@ -30,6 +32,7 @@ pub struct HistoryOptions {
 }
 
 /// One historical committed version or tombstone returned by [`StrataClient::history`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub version: DocVersion,
@@ -37,10 +40,11 @@ pub struct HistoryEntry {
     pub deleted: bool,
     pub json: Option<Bytes>,
     pub expires_at_micros: Option<i64>,
-    pub delete_reason: u32,
+    pub delete_reason: Option<ClientDeleteReason>,
 }
 
 /// Result of [`StrataClient::history`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryPage {
     pub entries: Vec<HistoryEntry>,
@@ -48,6 +52,7 @@ pub struct HistoryPage {
 }
 
 /// Supported server-side aggregate operations.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggregateOp {
     Count,
@@ -76,6 +81,7 @@ pub struct AggregateOptions {
 }
 
 /// Scalar aggregate value inside an [`AggregateBucket`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AggregateScalar {
     Int(i64),
@@ -84,6 +90,7 @@ pub enum AggregateScalar {
 }
 
 /// One grouped aggregate bucket returned by [`StrataClient::aggregate`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggregateBucket {
     pub group_values: Vec<String>,
@@ -92,6 +99,7 @@ pub struct AggregateBucket {
 }
 
 /// Result of [`StrataClient::aggregate`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggregateResult {
     pub buckets: Vec<AggregateBucket>,
@@ -101,6 +109,7 @@ pub struct AggregateResult {
 }
 
 /// Live-query transition kind emitted by [`WatchStream`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchTransitionKind {
     Entered,
@@ -129,6 +138,7 @@ impl Default for WatchOptions {
 }
 
 /// One state-transition event emitted by [`WatchStream`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchChangeEvent {
     pub transition: WatchTransitionKind,
@@ -144,6 +154,7 @@ pub struct WatchChangeEvent {
 }
 
 /// One item yielded by [`WatchStream::next_item`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchItemEvent {
     Event(WatchChangeEvent),
@@ -260,7 +271,7 @@ impl StrataClient {
                 deleted: e.deleted,
                 json: e.json,
                 expires_at_micros: e.expires_at_micros,
-                delete_reason: e.delete_reason,
+                delete_reason: delete_reason_from_proto(e.delete_reason),
             })
             .collect();
         Ok(HistoryPage {

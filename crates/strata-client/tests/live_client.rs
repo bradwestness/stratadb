@@ -3,7 +3,6 @@
 //! `KeyPattern::parse`, `FieldNamingPolicy`, and RFC 9562 `UUIDv7` generation.
 
 use bytes::Bytes;
-use strata_node::security::LocalStaticKms;
 use strata_server::RunningNode;
 use strata_server::config::dev_config;
 use stratadb_client::{
@@ -156,13 +155,13 @@ async fn embedded_object_profile_client_and_field_encryption_round_trip() {
         .await
         .expect("open embedded");
 
-    let mut kms = LocalStaticKms::new();
-    kms.insert_key("client-kek-1", [0x55; 32]);
-    let encryptor = FieldEncryptor::new(kms, "client-kek-1", ["ssn".to_owned()]);
+    let encryptor = FieldEncryptor::new("client-kek-1", &[0x55; 32]).unwrap();
 
     let key = vec![KeyElement::str("customers"), KeyElement::str("c-1")];
     let plain = br#"{"name":"Alice","ssn":"123-45-6789"}"#;
-    let encrypted = encryptor.encrypt_document(b"customers/c-1", plain).unwrap();
+    let encrypted = encryptor
+        .encrypt_document_fields("customers/c-1", &["ssn"], plain)
+        .unwrap();
     assert!(
         !std::str::from_utf8(&encrypted)
             .unwrap()
@@ -176,7 +175,7 @@ async fn embedded_object_profile_client_and_field_encryption_round_trip() {
         .expect("embedded get")
         .expect("doc");
     let decrypted = encryptor
-        .decrypt_document(b"customers/c-1", &stored.json)
+        .decrypt_document_fields("customers/c-1", &["ssn"], &stored.json)
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&decrypted).unwrap();
     assert_eq!(v["ssn"], "123-45-6789");

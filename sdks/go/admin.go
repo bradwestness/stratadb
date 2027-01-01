@@ -80,3 +80,22 @@ func (c *Client) GetIndexAdvice(ctx context.Context, namespace, keyspace string)
 		"keyspace": c.ksRef(namespace, keyspace),
 	}, false)
 }
+
+// DeleteRange executes a bounded half-open range deletion via StrataData/DeleteRange.
+func (c *Client) DeleteRange(ctx context.Context, args map[string]any) (CallResult, error) {
+	return c.postRPCWithMode(ctx, "/strata.v1.StrataData/DeleteRange", c.withDefaults(args, false), true, false)
+}
+
+// SetUpgradeGate pauses or resumes automated background operations via StrataAdmin/SetUpgradeGate.
+func (c *Client) SetUpgradeGate(ctx context.Context, paused bool, targetVersion, reason string) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataAdmin/SetUpgradeGate", map[string]any{
+		"paused":         paused,
+		"target_version": targetVersion,
+		"reason":         reason,
+	}, false)
+}
+
+// GetUpgradeGate fetches the current cluster upgrade gate state via StrataAdmin/GetUpgradeGate.
+func (c *Client) GetUpgradeGate(ctx context.Context) (CallResult, error) {
+	return c.postRPC(ctx, "/strata.v1.StrataAdmin/GetUpgradeGate", map[string]any{}, false)
+}

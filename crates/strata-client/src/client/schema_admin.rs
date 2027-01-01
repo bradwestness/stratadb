@@ -99,6 +99,15 @@ impl StrataClient {
 
     /// Describes a single keyspace via `StrataAdmin::DescribeKeyspace`.
     pub async fn describe_keyspace(&self, ks: &KeyspaceRef) -> Result<KeyspaceSpec, ClientError> {
+        Ok(self.describe_keyspace_full(ks).await?.spec)
+    }
+
+    /// Describes a single keyspace including its `routing_version` and `schema_version`
+    /// (for optimistic `ApplySchemaRequest.expected_schema_versions` guards).
+    pub async fn describe_keyspace_full(
+        &self,
+        ks: &KeyspaceRef,
+    ) -> Result<super::schema_types::KeyspaceDescription, ClientError> {
         let req_proto = v1::DescribeKeyspaceRequest {
             keyspace: Some(ks_to_proto(ks)),
         };
@@ -118,7 +127,11 @@ impl StrataClient {
         let spec = resp.spec.ok_or_else(|| ClientError::Internal {
             message: "DescribeKeyspace response missing spec".to_owned(),
         })?;
-        Ok(keyspace_spec_from_proto(spec))
+        Ok(super::schema_types::KeyspaceDescription {
+            spec: keyspace_spec_from_proto(spec),
+            routing_version: resp.routing_version,
+            schema_version: resp.schema_version,
+        })
     }
 
     /// Lists keyspaces in `namespace` via `StrataAdmin::ListKeyspaces`.
@@ -316,7 +329,7 @@ impl StrataClient {
             configured: true,
             paused: resp.paused,
             target_version: resp.target_version,
-            updated_at_us: resp.updated_at_us,
+            updated_at_micros: resp.updated_at_micros,
             reason: resp.reason,
             audit_record_path: Some(resp.audit_record_path),
         })
@@ -341,7 +354,7 @@ impl StrataClient {
             configured: resp.configured,
             paused: resp.paused,
             target_version: resp.target_version,
-            updated_at_us: resp.updated_at_us,
+            updated_at_micros: resp.updated_at_micros,
             reason: resp.reason,
             audit_record_path: None,
         })

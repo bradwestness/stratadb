@@ -153,17 +153,22 @@ fn make_cursor_start(
 
 pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> FeedChangeEvent {
     let cur = ch.cursor.unwrap_or_default();
-    let (is_delete, old_json, new_json, version) = match ch.kind {
+    let (is_delete, delete_reason, old_json, new_json, version) = match ch.kind {
         Some(v1::change_event::Kind::Upsert(u)) => (
             false,
+            None,
             u.old_json,
             Some(u.new_json),
             version_from_proto(u.version),
         ),
-        Some(v1::change_event::Kind::Delete(d)) => {
-            (true, Some(d.old_json), None, version_from_proto(d.version))
-        }
-        None => (false, None, None, DocVersion::default()),
+        Some(v1::change_event::Kind::Delete(d)) => (
+            true,
+            crate::wire::delete_reason_from_proto(d.reason),
+            Some(d.old_json),
+            None,
+            version_from_proto(d.version),
+        ),
+        None => (false, None, None, None, DocVersion::default()),
     };
     let key = ch.key.map_or_default(|tk| {
         tk.components
@@ -180,6 +185,7 @@ pub(crate) fn change_event_from_proto(ch: v1::ChangeEvent, op_index: u32) -> Fee
         encoded_key: ch.encoded_key,
         committed_at_micros: ch.committed_at_micros,
         is_delete,
+        delete_reason,
         old_json,
         new_json,
         version,

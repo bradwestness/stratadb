@@ -69,6 +69,11 @@ Injects default keyspace + UUIDv7 idempotency key and calls `/strata.v1.StrataDa
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
 
+### `strata_delete_range(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Injects default keyspace and calls `/strata.v1.StrataData/DeleteRange` with `achieved_durability` verification.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
 ### `strata_batch(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
 Injects default keyspace + UUIDv7 idempotency key and calls `/strata.v1.StrataData/Batch`.
 - When `c.closed`, returns `not result.ok`
@@ -156,6 +161,16 @@ Calls `/strata.v1.StrataAdmin/DropConsumer`.
 
 ### `strata_get_index_advice(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
 Calls `/strata.v1.StrataAdmin/GetIndexAdvice`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_set_upgrade_gate(c: stratadb/transport::StrataClient, args_json: bytes) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataAdmin/SetUpgradeGate`.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
+
+### `strata_get_upgrade_gate(c: stratadb/transport::StrataClient) -> stratadb/transport::StrataResult`
+Calls `/strata.v1.StrataAdmin/GetUpgradeGate`.
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `live RPC over net effect; covered by 7-language conformance suite`
 

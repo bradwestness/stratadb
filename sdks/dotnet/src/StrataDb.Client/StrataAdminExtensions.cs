@@ -180,4 +180,29 @@ public static class StrataAdminExtensions
         };
         return client.PostRpcAsync("/strata.v1.StrataAdmin/GetIndexAdvice", payload, isWrite: false, ct);
     }
+
+    public static Task<CallResult> SetUpgradeGateAsync(
+        this StrataClient client,
+        bool paused,
+        string reason,
+        string targetVersion = "",
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        var payload = new JsonObject
+        {
+            ["paused"] = paused,
+            ["target_version"] = targetVersion,
+            ["reason"] = reason,
+        };
+        return client.PostRpcAsync("/strata.v1.StrataAdmin/SetUpgradeGate", payload, isWrite: false, ct);
+    }
+
+    public static Task<CallResult> GetUpgradeGateAsync(
+        this StrataClient client,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client.PostRpcAsync("/strata.v1.StrataAdmin/GetUpgradeGate", new JsonObject(), isWrite: false, ct);
+    }
 }

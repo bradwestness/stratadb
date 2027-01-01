@@ -26,6 +26,7 @@ use self::ops::{
 };
 
 /// Outcome of one [`crate::LiveFeedProcessor::rebalance_once`] cycle.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RebalanceReport {
     pub owned_partitions: BTreeSet<String>,

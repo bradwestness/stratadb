@@ -386,4 +386,101 @@ public final class StrataRouting {
                     null);
         }
     }
+
+    static String validateIndexSpec(
+            Map<String, Object> spec, String indexName, boolean allowPartial) {
+        if (spec.get("indexes") instanceof List<?> idxs) {
+            for (Object item : idxs) {
+                if (item instanceof Map<?, ?> idx && indexName.equals(idx.get("name"))) {
+                    int st = idx.get("state") instanceof Number n ? n.intValue() : 0;
+                    if (st == 2 || (st == 1 && allowPartial)) {
+                        Object sc = idx.get("scope");
+                        if ((sc instanceof Number n && n.intValue() == 1)
+                                || (sc instanceof String s && "local".equalsIgnoreCase(s))) {
+                            return "local";
+                        }
+                        return "global";
+                    }
+                    String label = st == 1 ? "BUILDING" : (st == 3 ? "DROPPING" : "UNKNOWN");
+                    throw new StrataException(
+                            "IndexNotQueryable",
+                            "index " + indexName + " is " + label,
+                            label,
+                            false,
+                            1,
+                            null);
+                }
+            }
+        }
+        throw new StrataException(
+                "IndexNotQueryable", "index " + indexName + " not found", "MISSING", false, 1, null);
+    }
+
+    static boolean isInternalIndexEntry(Map<?, ?> doc) {
+        if (doc.get("encoded_key") instanceof String enc) {
+            String low = enc.toLowerCase(java.util.Locale.ROOT);
+            if (low.startsWith("fe") || (low.length() >= 10 && "fe".equals(low.substring(8, 10)))) {
+                return true;
+            }
+        }
+        if (doc.get("key") instanceof List<?> key && !key.isEmpty()
+                && key.get(0) instanceof String first) {
+            return first.startsWith("\u0001idx:");
+        }
+        return false;
+    }
+
+    static Object extractIndexSourceKey(Map<?, ?> body, Object rawKey) {
+        if (body != null) {
+            if (body.get("source_key_hex") instanceof String hx && !hx.isEmpty()) {
+                return Map.of("$encoded_key", hx);
+            }
+            if (body.get("sourceKeyHex") instanceof String hx && !hx.isEmpty()) {
+                return Map.of("$encoded_key", hx);
+            }
+            if (body.get("sourceKey") instanceof List<?> sk && !sk.isEmpty()) {
+                return sk;
+            }
+        }
+        if (rawKey instanceof List<?> fk && !fk.isEmpty()) {
+            Object last = fk.get(fk.size() - 1);
+            if (last instanceof String s && (s.startsWith("0x") || s.startsWith("0X"))) {
+                return Map.of("$encoded_key", s.substring(2));
+            }
+            return fk;
+        }
+        return null;
+    }
+
+    /** Returns {@code [hasEpoch(0|1), epoch, position]} or {@code null} if absent. */
+    static long[] extractExpectedSourceVersion(Map<?, ?> body) {
+        if (body == null) return null;
+        if (body.get("sourcePosition") instanceof Number sp) {
+            if (body.get("sourceEpoch") instanceof Number se) {
+                return new long[] {1L, se.longValue(), sp.longValue()};
+            }
+            return new long[] {0L, 0L, sp.longValue()};
+        }
+        if (body.get("sourceVersion") instanceof Number sv) {
+            return new long[] {0L, 0L, sv.longValue()};
+        }
+        if (body.get("source_version") instanceof Map<?, ?> svObj
+                && svObj.get("position") instanceof Number pos) {
+            if (svObj.get("epoch") instanceof Number ep) {
+                return new long[] {1L, ep.longValue(), pos.longValue()};
+            }
+            return new long[] {0L, 0L, pos.longValue()};
+        }
+        return null;
+    }
+
+    static void validateBatchTtls(Map<String, Object> args) {
+        if (args.get("ops") instanceof List<?> ops) {
+            for (Object item : ops) {
+                if (item instanceof Map<?, ?> m && m.get("ttl_seconds") instanceof Number n) {
+                    validateTtlSeconds(n.longValue());
+                }
+            }
+        }
+    }
 }

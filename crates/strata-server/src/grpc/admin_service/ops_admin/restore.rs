@@ -103,13 +103,16 @@ pub(super) async fn execute_restore_to_point(
     let source = resolve_source_partition(ctx, &source_pid).await?;
     let target = resolve_or_mount_target_partition(ctx, &req.target_partition_id).await?;
 
+    let target_timestamp_us = u64::try_from(req.target_timestamp_micros).map_err(|_| {
+        Status::invalid_argument("RestoreToPoint target_timestamp_micros must be >= 0")
+    })?;
     let report = run_or_shutdown(
         shutdown_rx,
         run_restore_between_handles(
             ctx,
             &source,
             &target,
-            req.target_timestamp_us,
+            target_timestamp_us,
             actor,
             &req.reason,
         ),

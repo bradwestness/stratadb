@@ -286,7 +286,7 @@ async fn verify_restore_to_point(
         .restore_to_point(v1::RestoreToPointRequest {
             source_partition_id: String::new(),
             target_partition_id: target_pid,
-            target_timestamp_us: cutoff_us,
+            target_timestamp_micros: i64::try_from(cutoff_us).unwrap_or(i64::MAX),
             reason: "verify real pitr write".to_owned(),
         })
         .await

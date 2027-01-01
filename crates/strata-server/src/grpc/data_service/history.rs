@@ -455,9 +455,11 @@ fn oblog_mutation_to_history(
 }
 
 fn history_entry_to_proto(entry: HistoryVersionEntry) -> v1::HistoryEntry {
-    let delete_reason = entry.delete_reason.map_or(0, |r| {
-        u32::try_from(delete_reason_to_proto(r) as i32).unwrap_or(1)
-    });
+    let delete_reason = entry
+        .delete_reason
+        .map_or(v1::DeleteReason::Unspecified as i32, |r| {
+            delete_reason_to_proto(r) as i32
+        });
     v1::HistoryEntry {
         version: Some(version_to_proto(DocumentVersion {
             epoch: entry.epoch,

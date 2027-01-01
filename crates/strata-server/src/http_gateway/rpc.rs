@@ -55,7 +55,7 @@ pub(super) async fn dispatch_connect_json(
                     400,
                     "Bad Request",
                     &json!({
-                        "code": "INVALID_ARGUMENT",
+                        "code": "InvalidArgument",
                         "reason": "BAD_JSON",
                         "message": "request body must be a JSON object"
                     }),
@@ -66,7 +66,7 @@ pub(super) async fn dispatch_connect_json(
                     400,
                     "Bad Request",
                     &json!({
-                        "code": "INVALID_ARGUMENT",
+                        "code": "InvalidArgument",
                         "reason": "BAD_JSON",
                         "message": format!("invalid JSON request body: {e}")
                     }),

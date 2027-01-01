@@ -4,14 +4,6 @@ package strata.v1;
 
 import "strata/v1/types.proto";
 
-// Reason a document tombstone was emitted on the change feed.
-enum DeleteReason {
-  DELETE_REASON_UNSPECIFIED = 0;
-  DELETE_REASON_EXPLICIT = 1;
-  DELETE_REASON_EXPIRED = 2;
-  DELETE_REASON_EVICTED = 3;
-}
-
 // Durable partition-scoped position cursor for pull-model change-feed consumers.
 message FeedCursor {
   string partition_id = 1;

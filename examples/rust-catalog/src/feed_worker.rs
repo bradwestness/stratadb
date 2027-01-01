@@ -250,6 +250,7 @@ async fn handle_feed_item(
             }
             true
         }
+        _ => true,
     }
 }
 

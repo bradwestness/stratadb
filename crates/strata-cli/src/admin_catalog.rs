@@ -187,6 +187,7 @@ async fn run_keyspace_describe(
         "{}",
         json!({
             "routing_version": resp.routing_version,
+            "schema_version": resp.schema_version,
             "spec": resp.spec.as_ref().map(keyspace_spec_to_json),
         })
     );

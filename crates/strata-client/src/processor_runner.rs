@@ -4,7 +4,7 @@
 //! dead-letter replay (`specs/client-behavior.md` §6).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use strata_proto::validate::MAX_SUBSCRIBE_BATCH_SIZE;
 use strata_substrate::MonoTime;
@@ -131,8 +131,11 @@ impl LiveFeedProcessor {
 
     /// Runs one `{ks}.leases.{consumer}` heartbeat, monotonic 30s expiry check, lease renewal,
     /// deterministic 1-claim/1-steal rebalance cycle, and `("control", "replay")` check.
-    pub async fn rebalance_once(&mut self, now: MonoTime) -> Result<RebalanceReport, ClientError> {
-        self.leases.rebalance_and_renew(now).await
+    ///
+    /// `now` is a monotonic elapsed [`Duration`] since an arbitrary process-local origin.
+    pub async fn rebalance_once(&mut self, now: Duration) -> Result<RebalanceReport, ClientError> {
+        let now_ns = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        self.leases.rebalance_and_renew(MonoTime(now_ns)).await
     }
 
     /// Returns the set of partitions currently owned by this instance via `{ks}.leases.{consumer}`.

@@ -19,7 +19,7 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 - **Message size limits:** `6 MiB` server receive, `10 MiB` server send (fits an `8 MiB` `Batch` in a `ChangeBatch`), `16 MiB` client receive.
 - **`*_UNSPECIFIED = 0` on every `strata.v1` enum:**
   - Unset request fields (`0`) receive the server's default (`OWNER`, `REPLICATED`, `NEW_AND_OLD`, etc.); enums with no default reject `0` with `INVALID_ARGUMENT`.
-  - The server NEVER emits `0` in responses. Clients MUST fail closed on unknown or `0` reported enums (e.g., unknown `IndexState` → `IndexNotQueryable`; unknown `ChangeOperation` → poison `UnknownOperation`; unknown `ChangeReason` → `Unknown`).
+  - The server NEVER emits `0` in responses. Clients MUST fail closed on unknown or `0` reported enums (e.g., unknown `IndexState` → `IndexNotQueryable`; unknown `DeleteReason` → `Unspecified`/error).
 
 ---
 
@@ -44,8 +44,7 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 | `Consistency` | `CONSISTENCY_UNSPECIFIED = 0`, `CONSISTENCY_OWNER = 1`, `CONSISTENCY_EVENTUAL = 2` | `OWNER` |
 | `Durability` | `DURABILITY_UNSPECIFIED = 0`, `DURABILITY_REPLICATED = 1`, `DURABILITY_ARCHIVED = 2` | `REPLICATED` |
 | `FeedImages` | `FEED_IMAGES_UNSPECIFIED = 0`, `FEED_IMAGES_NEW = 1`, `FEED_IMAGES_NEW_AND_OLD = 2` | `NEW_AND_OLD` |
-| `ChangeOperation` | `CHANGE_OPERATION_UNSPECIFIED = 0`, `PUT = 1`, `PATCH = 2`, `DELETE = 3` | — |
-| `ChangeReason` | `CHANGE_REASON_UNSPECIFIED = 0`, `WRITE = 1`, `EXPIRED = 2` *(3 reserved for `EVICTED`)* | — |
+| `DeleteReason` | `DELETE_REASON_UNSPECIFIED = 0`, `DELETE_REASON_WRITE = 1`, `DELETE_REASON_EXPIRED = 2` | — |
 | `IndexState` | `INDEX_STATE_UNSPECIFIED = 0`, `BUILDING = 1`, `ACTIVE = 2`, `DROPPING = 3` | — |
 | `TierProfile` | `TIER_PROFILE_UNSPECIFIED = 0`, `OBJECT = 1`, `MEMORY_OBJECT = 2`, `FULL = 3` | Cluster default on create; unchanged on alter |
 
@@ -70,12 +69,12 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 | `Put` | Unary | Inserts or replaces a document. Supports `if_version`, `durability`, `idempotency_key`, `expiry`. Returns `WriteResponse(version, timestamp_us, existed)`. |
 | `Patch` | Unary | Applies an ordered list of JSON Patch ops (`SET`, `ADD`, `APPEND`, `REMOVE`, `REPLACE`, `INCREMENT`, `MOVE`) with optional CEL `condition` over `doc`. Missing document returns `NOT_FOUND` (`DOCUMENT_NOT_FOUND`). `INCREMENT` on an absent member starts from `0`. |
 | `Delete` | Unary | Deletes a key. Unconditional delete of a missing key succeeds with `existed = false` without writing a log entry. Deleting an existing key logs a tombstone with the full previous document (`I14`). |
-| `DeleteRange` | Unary | Bounded half-open range deletion over `[start_key, end_key)` (`max_deletes` default `256`, max `4096`). Atomically deletes matching live documents and their local secondary index entries (`I11`), confirms linearizable authority on empty ranges (`I5`), and returns `(deleted_count, has_more, next_start_key, committed_versions, achieved_durability)`. Non-idempotent (no `idempotency_key`). |
+| `DeleteRange` | Unary | Bounded half-open range deletion over `[start_key, end_key)` (or `start_key_encoded` bytes cursor from a prior page; `max_deletes` default `256`, max `4096`). Atomically deletes matching live documents and their local secondary index entries (`I11`), confirms linearizable authority on empty ranges (`I5`), and returns `(deleted_count, has_more, next_start_key, next_start_key_tuple, committed_versions, achieved_durability)`. Non-idempotent (no `idempotency_key`). |
 | `Batch` | Unary | Atomic multi-key mutation (`<= 100` ops, `<= 8 MiB`) restricted to keys sharing one `group_depth` transaction-group prefix. All preconditions and patches evaluate sequentially; any failure rolls back the entire batch. |
 | `Scan` | Server stream | Single-partition range or skip-scan over `(partition_id, pattern, filter, limit, consistency, populate_metrics, resume_after)`. Streams `DocumentBatch` frames (`<= 256` docs or `1 MiB` per batch), carrying `examined`, `filter_errors`, `last_key`, and (on the final batch when `populate_metrics = true`) `QueryMetrics`. |
 | `Explain` | Unary | Returns partition pruning, skip-scan level count, `index_hint` resolution, `reverse`, `skip_scan_fallback_threshold`, and routing version without executing a `Scan`. |
 | `Snapshot` | Server stream | Single-partition consistent cut at one `snapshot_position` served by the owner in key order (skipping expired documents), returning `snapshot_position` and `resume_after` for gap-free `Snapshot → Subscribe` handoff. |
-| `History` | Unary | Chronological committed versions and delete tombstones for an exact key (`since_micros`, `as_of_micros`, `limit`, `reverse`). |
+| `History` | Unary | Chronological committed versions and delete tombstones (with typed `DeleteReason`) for an exact key (`since_micros`, `as_of_micros`, `limit`, `reverse`). |
 | `Aggregate` | Unary | Server-side `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` pushdown with optional `group_by` (max `10,000` buckets), returning per-bucket `sample_counts` so multi-partition clients compute exact weighted `AVG`. |
 
 ### 3.1 CEL Filter Environment
@@ -124,8 +123,8 @@ Authoritative client-facing wire contract for StrataDB. Protobuf definitions liv
 |---|---|---|
 | `Health` | Open / Read | Returns node ID, zone, `node_epoch`, readiness, and partition health counts without calling external dependencies. |
 | `GetRouting` | Read | Returns routing table (`version`, `min_version` wait support, `version` lookup for `ChangeFeedStart.Beginning`, sorted partition bounds, `owner_addr`, `owner_zone`, `replica_addrs`, and `replica_zones` for same-zone `EVENTUAL` routing). |
-| `GetKeyspace` | Read | Returns `KeyspaceSpec`, `schema_version`, `state_version`, index states (`IndexStatus`), and per-partition `tier_profile` rollout progress. |
-| `CreateKeyspace` | Admin | Allocates `keyspace_id`, creates initial partition(s) (optionally pre-split via `split_points`), writes schema and routing v1. |
+| `DescribeKeyspace` | Read | Returns `KeyspaceSpec`, `routing_version`, and `schema_version` (bootstrap for `ApplySchemaRequest.expected_schema_versions`). |
+| `CreateKeyspace` | Admin | Allocates `keyspace_id`, creates initial partition(s), writes schema and routing v1, and returns `spec`, `routing_version`, `created`, and `schema_version`. |
 | `AlterKeyspace` | Admin | Mutates mutable settings (`retention_class`, `default_ttl_s`, `pitr_window_s`, `tier_profile`, index add/drop). For `tier_profile` changes, validates live node capabilities (at least one log-device node per `target_rf` zone for `full`; rejects unmet prerequisites with `PROFILE_PREREQUISITES`). |
 | `ApplySchema` | Admin | Declarative schema-as-code plan/apply (`dry_run`, `expected_schema_versions`, desired namespaces/keyspaces/indexes/drops/undrops, optional namespace `access` RBAC grants persisted at `gen-{g}/catalog/{ns}/_access.json`). Returns per-item actions (`CREATE`, `ALTER` with `ProfileChangePlan`, `DROP`, `UNDROP`, `UNCHANGED`, `REJECT`). Any `REJECT` blocks the entire apply; re-runs are idempotent. Rejects any `access` change removing the caller's own `admin` role (`AC-05`). |
 | `DropKeyspace` / `UndropKeyspace` | Admin | Soft-drops a keyspace (with configurable grace period `purge_after`) or restores it before purge. Data/feed requests on a soft-dropped keyspace fail with `NOT_FOUND` (`KEYSPACE_DROPPED`, `purge_after` metadata). |

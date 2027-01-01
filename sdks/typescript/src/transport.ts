@@ -48,6 +48,7 @@ export class RpcTransport {
     payload: Record<string, unknown>,
     isWrite: boolean,
     signal?: AbortSignal,
+    idempotent = true,
   ): Promise<CallResult<Record<string, unknown>>> {
     if (this.closed) {
       throw new StrataError("InvalidArgument", "StrataClient has been closed", {
@@ -134,6 +135,9 @@ export class RpcTransport {
               { reason: "UNSPECIFIED_ENUM", attempts },
             );
           }
+          if (isWrite) {
+            verifyAchievedDurability(payload.durability, parsed, attempts);
+          }
           return { value: parsed, attempts };
         }
 
@@ -205,6 +209,13 @@ export class RpcTransport {
           }
           continue;
         }
+        if (resp.status === 503 && isWrite && !idempotent) {
+          throw new StrataError("Unavailable", err.message, {
+            reason: err.reason,
+            outcomeUnknown: true,
+            attempts,
+          });
+        }
         if (
           (resp.status === 429 || resp.status === 503) && attempts < maxAttempts
         ) {
@@ -226,7 +237,11 @@ export class RpcTransport {
         if (this.cfg.routing.recordFailure(endpoint)) {
           endpoint = this.cfg.routing.nextAlternateSeed(endpoint);
         }
-        if (attempts < maxAttempts && Date.now() - startedAt < deadlineMs) {
+        if (
+          (!isWrite || idempotent) &&
+          attempts < maxAttempts &&
+          Date.now() - startedAt < deadlineMs
+        ) {
           await sleep(computeBackoffMs(attempts));
           continue;
         }
@@ -317,4 +332,32 @@ function tryParseJson(raw: string): Record<string, unknown> | null {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isArchivedDurability(val: unknown): boolean {
+  if (val === 2) return true;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    return lower === "archived" || lower === "durability_archived";
+  }
+  return false;
+}
+
+function verifyAchievedDurability(
+  requested: unknown,
+  parsed: Record<string, unknown>,
+  attempts: number,
+): void {
+  if (!isArchivedDurability(requested)) return;
+  if (!isArchivedDurability(parsed.achieved_durability)) {
+    throw new StrataError(
+      "Unavailable",
+      "server did not confirm requested ARCHIVED durability",
+      {
+        reason: "ARCHIVE_DURABILITY_UNCONFIRMED",
+        outcomeUnknown: true,
+        attempts,
+      },
+    );
+  }
 }

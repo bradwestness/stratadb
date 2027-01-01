@@ -105,6 +105,7 @@ jobs:
           mkdir -p /tmp/strata-jvm-out
           javac -d /tmp/strata-jvm-out sdks/jvm/src/main/java/io/stratadb/client/*.java sdks/jvm/src/test/java/io/stratadb/client/*.java
           java -cp /tmp/strata-jvm-out io.stratadb.client.StrataSdkTest
+          java -cp /tmp/strata-jvm-out io.stratadb.client.StrataCompetingTest
 
       - name: Verify & Test Terrane SDK Plate
         working-directory: sdks/terrane

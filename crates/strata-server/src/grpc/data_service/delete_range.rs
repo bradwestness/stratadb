@@ -74,13 +74,7 @@ fn parse_delete_range_request(
     } else {
         req.max_deletes as usize
     };
-    let start_key = match req.start_key.as_ref() {
-        Some(tk) => {
-            validate_tuple_key(Some(tk)).map_err(|e| map_proto_error(&e))?;
-            tuple_key_to_encoded_bytes(Some(tk))?
-        }
-        None => Bytes::new(),
-    };
+    let start_key = parse_delete_range_start_key(req)?;
     let end_key = match req.end_key.as_ref() {
         Some(tk) => {
             validate_tuple_key(Some(tk)).map_err(|e| map_proto_error(&e))?;
@@ -101,6 +95,29 @@ fn parse_delete_range_request(
             max_deletes,
         },
     ))
+}
+
+fn parse_delete_range_start_key(req: &v1::DeleteRangeRequest) -> Result<Bytes, Status> {
+    match (req.start_key.as_ref(), req.start_key_encoded.as_ref()) {
+        (Some(_), Some(_)) => Err(Status::invalid_argument(
+            "start_key and start_key_encoded are mutually exclusive",
+        )),
+        (Some(tk), None) => {
+            validate_tuple_key(Some(tk)).map_err(|e| map_proto_error(&e))?;
+            tuple_key_to_encoded_bytes(Some(tk))
+        }
+        (None, Some(encoded)) => {
+            if encoded.len() > strata_keys::MAX_ENCODED_KEY_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "start_key_encoded length {} exceeds maximum {}",
+                    encoded.len(),
+                    strata_keys::MAX_ENCODED_KEY_BYTES
+                )));
+            }
+            Ok(encoded.clone())
+        }
+        (None, None) => Ok(Bytes::new()),
+    }
 }
 
 fn head_range_bounds(head: &PartitionHead) -> Result<(Bytes, Bytes), ()> {
@@ -452,6 +469,11 @@ fn build_delete_range_proto(
     committed_versions: Vec<DocumentVersion>,
     achieved_durability: i32,
 ) -> v1::DeleteRangeResponse {
+    let next_start_key_tuple = if has_more && !next_start_key.is_empty() {
+        crate::grpc::convert::encoded_bytes_to_tuple_key(&next_start_key).ok()
+    } else {
+        None
+    };
     v1::DeleteRangeResponse {
         deleted_count: deleted_count as u64,
         has_more,
@@ -461,6 +483,7 @@ fn build_delete_range_proto(
             .map(version_to_proto)
             .collect(),
         achieved_durability,
+        next_start_key_tuple,
     }
 }
 

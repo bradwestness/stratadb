@@ -153,7 +153,7 @@ message DeleteResponse {
 // Bounded half-open range deletion request over encoded tuple keys [start_key, end_key).
 message DeleteRangeRequest {
   KeyspaceRef keyspace = 1;
-  // Optional inclusive start key (absent = partition start).
+  // Optional inclusive start key (absent = partition start). Mutually exclusive with start_key_encoded.
   optional TupleKey start_key = 2;
   // Optional exclusive end key (absent = partition end).
   optional TupleKey end_key = 3;
@@ -161,6 +161,8 @@ message DeleteRangeRequest {
   uint32 max_deletes = 4;
   // Defaults to REPLICATED.
   Durability durability = 5;
+  // Optional lossless encoded-key cursor copied verbatim from DeleteRangeResponse.next_start_key.
+  optional bytes start_key_encoded = 6;
 }
 
 // Result of one bounded DeleteRange execution.
@@ -171,6 +173,8 @@ message DeleteRangeResponse {
   bytes next_start_key = 3;
   repeated DocumentVersion committed_versions = 4;
   Durability achieved_durability = 5;
+  // Decoded TupleKey equivalent of next_start_key when has_more is true and decodable.
+  optional TupleKey next_start_key_tuple = 6;
 }
 
 // One mutation inside an atomic transaction-group BatchRequest.
@@ -318,8 +322,8 @@ message HistoryEntry {
   // Document JSON for upserts, or exact before-image JSON for deletes when available.
   optional bytes json = 4;
   optional int64 expires_at_micros = 5;
-  // 0 = upsert, 1 = explicit delete, 2 = expired, 3 = evicted.
-  uint32 delete_reason = 6;
+  // Unspecified for upserts; explicit / expired / evicted for tombstones.
+  DeleteReason delete_reason = 6;
 }
 
 // Ordered version history response for a document key.

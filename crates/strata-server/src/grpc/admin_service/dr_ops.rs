@@ -110,7 +110,7 @@ pub(super) async fn freeze_region_op(
     Ok(v1::FreezeRegionResponse {
         region_id: report.region_id,
         generation: report.generation,
-        frozen_at_us: report.frozen_at_us,
+        frozen_at_micros: i64::try_from(report.frozen_at_us).unwrap_or(i64::MAX),
         already_frozen: report.already_frozen,
         flushed_mirror_objects: flushed,
         audit_record_path: report.audit_path,

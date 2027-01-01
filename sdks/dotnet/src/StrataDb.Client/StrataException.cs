@@ -163,4 +163,52 @@ public sealed class StrataException : Exception
         }
         return null;
     }
+
+    internal static void VerifyAchievedDurability(System.Text.Json.Nodes.JsonNode? requested, JsonElement parsed, int attempts)
+    {
+        if (!IsArchivedNode(requested))
+        {
+            return;
+        }
+        if (parsed.ValueKind != JsonValueKind.Object ||
+            !parsed.TryGetProperty("achieved_durability", out var ach) ||
+            !IsArchivedElement(ach))
+        {
+            throw new StrataException(
+                "Unavailable",
+                "server did not confirm requested ARCHIVED durability",
+                "ARCHIVE_DURABILITY_UNCONFIRMED",
+                outcomeUnknown: true,
+                attempts: attempts);
+        }
+    }
+
+    private static bool IsArchivedNode(System.Text.Json.Nodes.JsonNode? node)
+    {
+        if (node is not System.Text.Json.Nodes.JsonValue val) return false;
+        if (val.TryGetValue<int>(out var i)) return i == 2;
+        if (val.TryGetValue<long>(out var l)) return l == 2L;
+        if (val.TryGetValue<uint>(out var u)) return u == 2U;
+        if (val.TryGetValue<ulong>(out var ul)) return ul == 2UL;
+        if (val.TryGetValue<JsonElement>(out var je)) return IsArchivedElement(je);
+        if (val.TryGetValue<string>(out var s))
+        {
+            var t = s.Trim();
+            return t.Equals("archived", StringComparison.OrdinalIgnoreCase) ||
+                   t.Equals("durability_archived", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private static bool IsArchivedElement(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var n)) return n == 2;
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            var t = (el.GetString() ?? "").Trim();
+            return t.Equals("archived", StringComparison.OrdinalIgnoreCase) ||
+                   t.Equals("durability_archived", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
 }

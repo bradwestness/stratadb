@@ -79,9 +79,17 @@ fn attach_error_detail(obj: &mut Map<String, Value>, detail: &v1::error_detail::
         }
         v1::error_detail::Detail::Unavailable(u) => {
             obj.insert("retry_after_ms".to_owned(), json!(u.retry_after_ms));
+            obj.insert(
+                "unavailable".to_owned(),
+                json!({ "reason": u.reason, "retry_after_ms": u.retry_after_ms }),
+            );
         }
         v1::error_detail::Detail::RetryAfter(r) => {
             obj.insert("retry_after_ms".to_owned(), json!(r.delay_ms));
+            obj.insert(
+                "retry_after".to_owned(),
+                json!({ "delay_ms": r.delay_ms, "signal": r.signal }),
+            );
         }
         v1::error_detail::Detail::LimitExceeded(le) => {
             obj.insert(

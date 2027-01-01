@@ -23,6 +23,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 128;
 const CMD_CHANNEL_CAPACITY: usize = 64;
 
 /// Dispatch ordering mode for [`CompetingFeedConsumer`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConsumeMode {
     /// Strict FIFO ordering per `group_depth` prefix (or per key), parallel across distinct groups.
@@ -84,6 +85,7 @@ impl CompetingConsumerConfig {
 }
 
 /// One leased change-feed event delivered by [`CompetingFeedConsumer`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeasedFeedEvent {
     pub partition_id: String,
@@ -95,6 +97,7 @@ pub struct LeasedFeedEvent {
 }
 
 /// Summary of one [`CompetingFeedConsumer::process_next`] batch execution.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompetingBatchOutcome {
     pub processed: usize,

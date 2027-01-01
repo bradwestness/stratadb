@@ -71,6 +71,19 @@ public final class StrataAdminClient {
                 false);
     }
 
+    public StrataClient.CallResult setUpgradeGate(
+            boolean paused, String targetVersion, String reason) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("paused", paused);
+        payload.put("target_version", targetVersion == null ? "" : targetVersion);
+        payload.put("reason", reason == null ? "" : reason);
+        return client.postRpc("/strata.v1.StrataAdmin/SetUpgradeGate", payload, false);
+    }
+
+    public StrataClient.CallResult getUpgradeGate() {
+        return client.postRpc("/strata.v1.StrataAdmin/GetUpgradeGate", Map.of(), false);
+    }
+
     private Map<String, String> ksRef(String namespace, String keyspace) {
         String ns = namespace == null || namespace.isEmpty() ? client.defaultNamespace() : namespace;
         String ks = keyspace == null || keyspace.isEmpty() ? client.defaultKeyspaceName() : keyspace;

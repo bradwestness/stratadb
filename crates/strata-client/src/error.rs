@@ -9,6 +9,7 @@ use thiserror::Error;
 use tonic::{Code, Status};
 
 /// Index lifecycle state surfaced on [`ClientError::IndexNotQueryable`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexQueryState {
     Building,
@@ -28,8 +29,9 @@ impl fmt::Display for IndexQueryState {
     }
 }
 
-/// Canonical error variants returned by all [`crate::StrataClient`] and [`crate::EmbeddedClient`]
-/// operations (`specs/client-behavior.md` §7).
+/// Canonical error variants returned by all [`crate::StrataClient`] operations
+/// (`specs/client-behavior.md` §7).
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("version conflict on key (exists={exists}, op_index={op_index:?})")]
@@ -83,6 +85,13 @@ pub enum ClientError {
         outcome_unknown: bool,
         last_error: String,
     },
+    #[error(
+        "requested durability was not confirmed (outcome_unknown={outcome_unknown}): {message}"
+    )]
+    DurabilityUnconfirmed {
+        message: String,
+        outcome_unknown: bool,
+    },
     #[error("unauthenticated: {message}")]
     Unauthenticated { message: String },
     #[error("permission denied on namespace {namespace:?} (requires {required_level:?})")]
@@ -113,6 +122,20 @@ pub(crate) enum WireFailure {
 }
 
 impl ClientError {
+    /// Returns `true` when the mutation may have committed despite the returned error.
+    #[must_use]
+    pub const fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Timeout {
+                outcome_unknown, ..
+            }
+            | Self::DurabilityUnconfirmed {
+                outcome_unknown, ..
+            } => *outcome_unknown,
+            _ => false,
+        }
+    }
+
     /// Returns `true` when this error indicates a dropped or missing keyspace.
     #[must_use]
     pub const fn is_keyspace_not_found(&self) -> bool {

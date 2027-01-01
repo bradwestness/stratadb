@@ -65,6 +65,8 @@ async fn handle_create_keyspace(
     Ok(json!({
         "created": resp.created,
         "routing_version": resp.routing_version,
+        "schema_version": resp.schema_version,
+        "spec": resp.spec.as_ref().map(super::rpc_admin::keyspace_spec_to_json),
     }))
 }
 
@@ -197,10 +199,15 @@ async fn handle_restore_to_point(
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataAdminService::new(Arc::downgrade(ctx));
+    let target_ts = match opt_u64_field(body, "target_timestamp_micros")? {
+        Some(v) => v,
+        None => opt_u64_field(body, "target_timestamp_us")?.unwrap_or(0),
+    };
     let req = v1::RestoreToPointRequest {
         source_partition_id: str_field(body, "source_partition_id")?,
         target_partition_id: str_field(body, "target_partition_id")?,
-        target_timestamp_us: opt_u64_field(body, "target_timestamp_us")?.unwrap_or(0),
+        target_timestamp_micros: i64::try_from(target_ts)
+            .map_err(|_| Status::invalid_argument("target_timestamp_micros exceeds i64::MAX"))?,
         reason: str_field(body, "reason")?,
     };
     let resp = svc
@@ -281,7 +288,8 @@ async fn handle_set_upgrade_gate(
     Ok(json!({
         "paused": resp.paused,
         "target_version": resp.target_version,
-        "updated_at_us": resp.updated_at_us,
+        "updated_at_micros": resp.updated_at_micros,
+        "updated_at_us": resp.updated_at_micros,
         "reason": resp.reason,
         "audit_record_path": resp.audit_record_path,
     }))
@@ -300,7 +308,8 @@ async fn handle_get_upgrade_gate(
         "configured": resp.configured,
         "paused": resp.paused,
         "target_version": resp.target_version,
-        "updated_at_us": resp.updated_at_us,
+        "updated_at_micros": resp.updated_at_micros,
+        "updated_at_us": resp.updated_at_micros,
         "reason": resp.reason,
     }))
 }
@@ -346,7 +355,8 @@ async fn handle_freeze_region(
     Ok(json!({
         "region_id": resp.region_id,
         "generation": resp.generation,
-        "frozen_at_us": resp.frozen_at_us,
+        "frozen_at_micros": resp.frozen_at_micros,
+        "frozen_at_us": resp.frozen_at_micros,
         "already_frozen": resp.already_frozen,
         "flushed_mirror_objects": resp.flushed_mirror_objects,
         "audit_record_path": resp.audit_record_path,

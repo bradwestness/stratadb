@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::error::ClientError;
 use crate::routing::{CachedRoutingTable, PartitionRouteEntry};
 use crate::types::{
-    BatchMutation, DocVersion, Document, KeyspaceRef, PatchOp, QueryMetricsSummary, ReadMode,
-    WriteDurability,
+    BatchMutation, ClientDeleteReason, DocVersion, Document, KeyspaceRef, PatchOp,
+    QueryMetricsSummary, ReadMode, WriteDurability,
 };
 
 pub(crate) fn ks_to_proto(ks: &KeyspaceRef) -> v1::KeyspaceRef {
@@ -46,6 +46,36 @@ pub(crate) fn durability_to_proto(dur: Option<WriteDurability>) -> i32 {
         None => v1::Durability::Unspecified as i32,
         Some(WriteDurability::Replicated) => v1::Durability::Replicated as i32,
         Some(WriteDurability::Archived) => v1::Durability::Archived as i32,
+    }
+}
+
+pub(crate) fn verify_achieved_durability(
+    requested: Option<WriteDurability>,
+    achieved_raw: i32,
+) -> Result<Option<WriteDurability>, ClientError> {
+    let achieved = match v1::Durability::try_from(achieved_raw) {
+        Ok(v1::Durability::Replicated) => Some(WriteDurability::Replicated),
+        Ok(v1::Durability::Archived) => Some(WriteDurability::Archived),
+        _ => None,
+    };
+    if requested == Some(WriteDurability::Archived) && achieved != Some(WriteDurability::Archived) {
+        return Err(ClientError::DurabilityUnconfirmed {
+            message: format!(
+                "requested ARCHIVED durability, but server reported achieved_durability={achieved_raw}"
+            ),
+            outcome_unknown: true,
+        });
+    }
+    Ok(achieved)
+}
+
+pub(crate) fn delete_reason_from_proto(raw: i32) -> Option<ClientDeleteReason> {
+    match v1::DeleteReason::try_from(raw) {
+        Ok(v1::DeleteReason::Unspecified) => None,
+        Ok(v1::DeleteReason::Explicit) => Some(ClientDeleteReason::Explicit),
+        Ok(v1::DeleteReason::Expired) => Some(ClientDeleteReason::Expired),
+        Ok(v1::DeleteReason::Evicted) => Some(ClientDeleteReason::Evicted),
+        Err(_) => Some(ClientDeleteReason::Unknown),
     }
 }
 

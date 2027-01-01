@@ -68,6 +68,13 @@ public final class StrataKeyspace<T> {
     public record PatchResult<T>(
             DocVersion version, StrataDocument<T> document, boolean deduplicated, int attempts) {}
 
+    public record DeleteOptions(
+            DocVersion ifVersion, String idempotencyKey, String durability) {
+        public static DeleteOptions defaults() {
+            return new DeleteOptions(null, null, null);
+        }
+    }
+
     public record DeleteResult<T>(
             boolean deleted,
             DocVersion version,
@@ -217,8 +224,18 @@ public final class StrataKeyspace<T> {
     }
 
     public DeleteResult<T> delete(StrataKey key) {
-        StrataClient.CallResult res =
-                client.delete(Map.of("keyspace", keyspaceRef, "key", key.components()));
+        return delete(key, DeleteOptions.defaults());
+    }
+
+    public DeleteResult<T> delete(StrataKey key, DeleteOptions opts) {
+        DeleteOptions o = opts == null ? DeleteOptions.defaults() : opts;
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("keyspace", keyspaceRef);
+        req.put("key", key.components());
+        if (o.ifVersion() != null) req.put("if_version", o.ifVersion().toMap());
+        if (o.idempotencyKey() != null) req.put("idempotency_key", o.idempotencyKey());
+        if (o.durability() != null) req.put("durability", o.durability());
+        StrataClient.CallResult res = client.delete(req);
         Object verRaw = res.value().get("version");
         return new DeleteResult<>(
                 Boolean.TRUE.equals(res.value().get("deleted")),
@@ -226,6 +243,27 @@ public final class StrataKeyspace<T> {
                 parseOptionalDoc(res.value().get("previous")),
                 Boolean.TRUE.equals(res.value().get("deduplicated")),
                 res.attempts());
+    }
+
+    public StrataClient.CallResult deleteRange(
+            StrataKey startKey, StrataKey endKey, Integer maxDeletes, String durability) {
+        return deleteRange(startKey, null, endKey, maxDeletes, durability);
+    }
+
+    public StrataClient.CallResult deleteRange(
+            StrataKey startKey,
+            String startKeyEncoded,
+            StrataKey endKey,
+            Integer maxDeletes,
+            String durability) {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("keyspace", keyspaceRef);
+        if (startKey != null) req.put("start_key", startKey.components());
+        if (startKeyEncoded != null && !startKeyEncoded.isEmpty()) req.put("start_key_encoded", startKeyEncoded);
+        if (endKey != null) req.put("end_key", endKey.components());
+        if (maxDeletes != null && maxDeletes > 0) req.put("max_deletes", maxDeletes);
+        if (durability != null && !durability.isEmpty()) req.put("durability", durability);
+        return client.deleteRange(req);
     }
 
     public StrataClient.CallResult batch(List<Map<String, Object>> ops) {
@@ -298,7 +336,7 @@ public final class StrataKeyspace<T> {
         return indexScan(indexName, pattern, limit, allowPartial, verifySourceVersion, null);
     }
 
-    /** Executes an indexed scan with optional {@code filterCel} pushdown and {@code sourceVersion} verify. */
+    /** Executes an indexed scan with optional {@code filterCel} pushdown and {@code (sourceEpoch, sourcePosition)} verify. */
     @SuppressWarnings("unchecked")
     public List<StrataDocument<T>> indexScan(
             String indexName,
@@ -307,39 +345,79 @@ public final class StrataKeyspace<T> {
             boolean allowPartial,
             boolean verifySourceVersion,
             String filterCel) {
-        client.checkIndexQueryable(namespace, keyspace, indexName, allowPartial);
-        DocumentCodec<Map<String, Object>> mapCodec =
-                new DocumentCodec<>() {
-                    @Override
-                    public Object toJson(Map<String, Object> v) {
-                        return v;
-                    }
-
-                    @Override
-                    public Map<String, Object> fromJson(Object raw) {
-                        return raw instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
-                    }
-                };
-        StrataKeyspace<Map<String, Object>> idxKs =
-                new StrataKeyspace<>(client, namespace, keyspace + "." + indexName, mapCodec);
-        ScanPage<Map<String, Object>> page = idxKs.scan(pattern, null, limit);
-        if (page.documents().isEmpty()) return List.of();
-        List<StrataKey> keys = new ArrayList<>(page.documents().size());
-        List<Long> expVersions = new ArrayList<>(page.documents().size());
-        for (StrataDocument<Map<String, Object>> idxDoc : page.documents()) {
-            Object sk = idxDoc.value().get("sourceKey");
-            keys.add(sk instanceof List<?> l ? new StrataKey((List<Object>) l) : idxDoc.key());
-            expVersions.add(
-                    idxDoc.value().get("sourceVersion") instanceof Number n ? n.longValue() : null);
+        String scope = client.resolveIndexScope(namespace, keyspace, indexName, allowPartial);
+        List<KeyPatternParser.PatternElement> parsedPat = KeyPatternParser.parseKeyPattern(pattern);
+        List<Object> segs = new ArrayList<>(parsedPat.size());
+        for (KeyPatternParser.PatternElement el : parsedPat) {
+            segs.add(patternElementToJson(el));
         }
-        List<Optional<StrataDocument<T>>> fetched = getMany(keys, filterCel);
+        if ("local".equals(scope)) {
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("keyspace", keyspaceRef);
+            req.put("pattern", segs);
+            req.put("limit", limit > 0 ? limit : 100);
+            req.put("index_hint", indexName);
+            if (filterCel != null && !filterCel.isEmpty()) req.put("filter_cel", filterCel);
+            StrataClient.CallResult localRes = client.scan(req);
+            List<StrataDocument<T>> localDocs = new ArrayList<>();
+            if (localRes.value().get("documents") instanceof List<?> arr) {
+                for (Object item : arr) localDocs.add(parseDoc(item));
+            }
+            return localDocs;
+        }
+        Map<String, Object> idxReq = new LinkedHashMap<>();
+        idxReq.put("keyspace", Map.of("namespace", namespace, "keyspace", keyspace + ".index." + indexName));
+        idxReq.put("pattern", segs);
+        idxReq.put("limit", limit > 0 ? limit : 100);
+        StrataClient.CallResult rawRes = client.scan(idxReq);
+        if (!(rawRes.value().get("documents") instanceof List<?> rawDocs) || rawDocs.isEmpty()) {
+            return List.of();
+        }
+        List<Object> wireKeys = new ArrayList<>(rawDocs.size());
+        List<long[]> expVersions = new ArrayList<>(rawDocs.size());
+        for (Object item : rawDocs) {
+            if (!(item instanceof Map<?, ?> docMap) || StrataRouting.isInternalIndexEntry(docMap)) {
+                continue;
+            }
+            Map<?, ?> body = docMap.get("json") instanceof Map<?, ?> b ? b : Map.of();
+            if (Boolean.TRUE.equals(body.get("dead"))) {
+                continue;
+            }
+            Object srcKey = StrataRouting.extractIndexSourceKey(body, docMap.get("key"));
+            if (srcKey == null) {
+                continue;
+            }
+            wireKeys.add(srcKey);
+            expVersions.add(StrataRouting.extractExpectedSourceVersion(body));
+        }
+        if (wireKeys.isEmpty()) return List.of();
+        Map<String, Object> gmReq = new LinkedHashMap<>();
+        gmReq.put("keyspace", keyspaceRef);
+        gmReq.put("keys", wireKeys);
+        if (filterCel != null && !filterCel.isEmpty()) gmReq.put("filter_cel", filterCel);
+        StrataClient.CallResult gmRes = client.getMany(gmReq);
+        List<Optional<StrataDocument<T>>> fetched = new ArrayList<>(wireKeys.size());
+        for (int i = 0; i < wireKeys.size(); i++) fetched.add(Optional.empty());
+        if (gmRes.value().get("items") instanceof List<?> items) {
+            for (int i = 0; i < items.size(); i++) {
+                if (items.get(i) instanceof Map<?, ?> m) {
+                    int idx = m.get("request_index") instanceof Number n ? n.intValue() : i;
+                    if (idx >= 0 && idx < fetched.size()) {
+                        fetched.set(idx, Optional.ofNullable(parseOptionalDoc(m.get("document"))));
+                    }
+                }
+            }
+        }
         List<StrataDocument<T>> out = new ArrayList<>();
         for (int i = 0; i < fetched.size(); i++) {
             Optional<StrataDocument<T>> opt = fetched.get(i);
             if (opt.isEmpty()) continue;
             StrataDocument<T> doc = opt.get();
-            Long exp = expVersions.get(i);
-            if (verifySourceVersion && exp != null && doc.version().position() != exp) continue;
+            long[] exp = expVersions.get(i);
+            if (verifySourceVersion && exp != null) {
+                if (doc.version().position() != exp[2]) continue;
+                if (exp[0] == 1L && doc.version().epoch() != exp[1]) continue;
+            }
             out.add(doc);
         }
         return out;

@@ -69,6 +69,7 @@ message CreateKeyspaceResponse {
   KeyspaceSpec spec = 1;
   uint64 routing_version = 2;
   bool created = 3;
+  uint64 schema_version = 4;
 }
 
 // Request to describe an existing keyspace.
@@ -80,6 +81,7 @@ message DescribeKeyspaceRequest {
 message DescribeKeyspaceResponse {
   KeyspaceSpec spec = 1;
   uint64 routing_version = 2;
+  uint64 schema_version = 3;
 }
 
 // Request to list keyspaces in a namespace (empty namespace lists "default").
@@ -269,11 +271,11 @@ message ScrubResponse {
   string audit_record_path = 5;
 }
 
-// Request to restore documents <= target_timestamp_us into a target partition.
+// Request to restore documents <= target_timestamp_micros into a target partition.
 message RestoreToPointRequest {
   string source_partition_id = 1;
   string target_partition_id = 2;
-  uint64 target_timestamp_us = 3;
+  int64 target_timestamp_micros = 3;
   string reason = 4;
 }
 
@@ -326,7 +328,7 @@ message SetUpgradeGateRequest {
 message SetUpgradeGateResponse {
   bool paused = 1;
   string target_version = 2;
-  uint64 updated_at_us = 3;
+  int64 updated_at_micros = 3;
   string reason = 4;
   string audit_record_path = 5;
 }
@@ -339,7 +341,7 @@ message GetUpgradeGateResponse {
   bool configured = 1;
   bool paused = 2;
   string target_version = 3;
-  uint64 updated_at_us = 4;
+  int64 updated_at_micros = 4;
   string reason = 5;
 }
 
@@ -380,7 +382,7 @@ message FreezeRegionRequest {
 message FreezeRegionResponse {
   string region_id = 1;
   uint64 generation = 2;
-  uint64 frozen_at_us = 3;
+  int64 frozen_at_micros = 3;
   bool already_frozen = 4;
   uint64 flushed_mirror_objects = 5;
   string audit_record_path = 6;
@@ -453,7 +455,7 @@ service StrataAdmin {
   // Verifies partition head, manifest, and SST integrity and writes an immutable audit record.
   rpc Scrub(ScrubRequest) returns (ScrubResponse);
 
-  // Point-in-time restores live documents <= target_timestamp_us into a target partition.
+  // Point-in-time restores live documents <= target_timestamp_micros into a target partition.
   rpc RestoreToPoint(RestoreToPointRequest) returns (RestoreToPointResponse);
 
   // Cold-restores cluster heads, schemas, and artifacts from a secondary DR object store.

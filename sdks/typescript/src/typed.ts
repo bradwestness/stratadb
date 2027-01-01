@@ -26,7 +26,11 @@ import {
   type StrataDocument,
 } from "./models.ts";
 import { parseKeyPattern } from "./pattern.ts";
-import { analyzeQuery } from "./routing.ts";
+import {
+  analyzeQuery,
+  extractExpectedSourceVersion,
+  isInternalIndexEntry,
+} from "./routing.ts";
 
 export {
   type BatchWriteOp,
@@ -184,6 +188,30 @@ export class Keyspace<T> {
     };
   }
 
+  /** Executes a bounded half-open range deletion (`StrataData/DeleteRange`). */
+  deleteRange(params: {
+    readonly startKey?: readonly unknown[];
+    readonly startKeyEncoded?: string;
+    readonly endKey?: readonly unknown[];
+    readonly maxDeletes?: number;
+    readonly durability?: WriteDurability;
+    readonly signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    return this.client.deleteRange({
+      keyspace: this.keyspaceRef,
+      start_key: params.startKey
+        ? normalizeKeyComponents(params.startKey)
+        : undefined,
+      start_key_encoded: params.startKeyEncoded,
+      end_key: params.endKey
+        ? normalizeKeyComponents(params.endKey)
+        : undefined,
+      max_deletes: params.maxDeletes,
+      durability: params.durability,
+      signal: params.signal,
+    });
+  }
+
   /** Executes an atomic multi-key batch write (`StrataData/Batch`). */
   batch(
     ops: readonly BatchWriteOp[],
@@ -283,50 +311,97 @@ export class Keyspace<T> {
     }
   }
 
-  /** Executes an indexed scan with 10 s cached schema check and `sourceVersion` verify (`IX-01`..`IX-06`). */
+  /** Executes an indexed scan with 10 s cached schema check and `(sourceEpoch, sourcePosition)` verify (`IX-01`..`IX-06`). */
   async indexScan(
     indexName: string,
     pattern: string | readonly unknown[],
     opts?: IndexScanOptions,
   ): Promise<readonly StrataDocument<T>[]> {
-    await this.client.checkIndexQueryable(indexName, {
+    const scope = await this.client.checkIndexQueryable(indexName, {
       allowPartial: opts?.allowPartial,
       keyspace: this.keyspaceRef,
       signal: opts?.signal,
     });
-    const idxKs = this.client.keyspace<Record<string, unknown>>(
-      `${this.keyspaceRef.keyspace}.${indexName}`,
-      { namespace: this.keyspaceRef.namespace },
-    );
-    const page = await idxKs.scan(pattern, {
+    if (scope === "local") {
+      const page = await this.scan(pattern, {
+        limit: opts?.limit,
+        filterCel: opts?.filterCel,
+        consistency: opts?.consistency,
+        indexHint: indexName,
+        signal: opts?.signal,
+      });
+      return page.documents;
+    }
+    const patArr = typeof pattern === "string"
+      ? parseKeyPattern(pattern).map((el) =>
+        el.kind === "any"
+          ? "*"
+          : ("value" in el.element ? el.element.value : "*")
+      )
+      : pattern;
+    const rawRes = await this.client.scan({
+      pattern: patArr,
+      keyspace: {
+        namespace: this.keyspaceRef.namespace,
+        keyspace: `${this.keyspaceRef.keyspace}.index.${indexName}`,
+      },
       limit: opts?.limit,
       consistency: opts?.consistency,
       signal: opts?.signal,
     });
-    if (page.documents.length === 0) {
+    const rawDocs = Array.isArray(rawRes.value.documents)
+      ? rawRes.value.documents
+      : [];
+    if (rawDocs.length === 0) {
       return [];
     }
-    const keys: (readonly unknown[])[] = [];
-    const expectedVersions: (number | undefined)[] = [];
-    for (const idxDoc of page.documents) {
-      const sk = idxDoc.value.sourceKey;
-      keys.push(Array.isArray(sk) ? sk : idxDoc.key);
-      const sv = idxDoc.value.sourceVersion;
-      expectedVersions.push(typeof sv === "number" ? sv : undefined);
+    const keys: unknown[] = [];
+    const expected: ({ epoch?: number; position: number } | undefined)[] = [];
+    for (const raw of rawDocs) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      if (isInternalIndexEntry(obj)) continue;
+      const body = (obj.json && typeof obj.json === "object")
+        ? (obj.json as Record<string, unknown>)
+        : {};
+      if (body.dead === true) continue;
+      const srcKey = extractIndexSourceKey(body, obj.key);
+      if (srcKey === undefined) continue;
+      keys.push(srcKey);
+      expected.push(extractExpectedSourceVersion(body));
     }
-    const fetched = await this.getMany(keys, {
-      filterCel: opts?.filterCel,
+    if (keys.length === 0) {
+      return [];
+    }
+    const gmRes = await this.client.getMany({
+      keys,
+      keyspace: this.keyspaceRef,
+      filter_cel: opts?.filterCel,
       consistency: opts?.consistency,
       signal: opts?.signal,
+    });
+    const fetched: (StrataDocument<T> | null)[] = new Array(keys.length).fill(
+      null,
+    );
+    const items = Array.isArray(gmRes.value.items) ? gmRes.value.items : [];
+    items.forEach((rawItem, idx) => {
+      const obj = rawItem as Record<string, unknown>;
+      const reqIdx = typeof obj.request_index === "number"
+        ? obj.request_index
+        : idx;
+      if (reqIdx >= 0 && reqIdx < fetched.length) {
+        fetched[reqIdx] = this.parseOptionalDoc(obj.document);
+      }
     });
     const verify = opts?.verifySourceVersion ?? true;
     const out: StrataDocument<T>[] = [];
     fetched.forEach((doc, i) => {
       if (!doc) return;
+      const exp = expected[i];
       if (
-        verify &&
-        expectedVersions[i] !== undefined &&
-        doc.version.position !== expectedVersions[i]!
+        verify && exp !== undefined &&
+        (doc.version.position !== exp.position ||
+          (exp.epoch !== undefined && doc.version.epoch !== exp.epoch))
       ) {
         return;
       }
@@ -372,4 +447,32 @@ function parseVersion(raw: unknown): DocVersion {
     epoch: Number(obj.epoch ?? 0),
     position: Number(obj.position ?? 0),
   };
+}
+
+function extractIndexSourceKey(
+  body: Record<string, unknown>,
+  rawKey: unknown,
+): unknown {
+  const hex = typeof body.source_key_hex === "string"
+    ? body.source_key_hex
+    : typeof body.sourceKeyHex === "string"
+    ? body.sourceKeyHex
+    : undefined;
+  if (hex && hex.length > 0) {
+    return { $encoded_key: hex };
+  }
+  if (Array.isArray(body.sourceKey)) {
+    return normalizeKeyComponents(body.sourceKey);
+  }
+  if (Array.isArray(rawKey) && rawKey.length > 0) {
+    const last = rawKey[rawKey.length - 1];
+    if (
+      typeof last === "string" &&
+      (last.startsWith("0x") || last.startsWith("0X"))
+    ) {
+      return { $encoded_key: last.slice(2) };
+    }
+    return normalizeKeyComponents(rawKey);
+  }
+  return undefined;
 }

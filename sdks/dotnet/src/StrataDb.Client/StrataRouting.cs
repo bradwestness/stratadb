@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace StrataDb.Client;
 
@@ -291,5 +292,143 @@ internal sealed class StrataRoutingState
                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             ? trimmed
             : "http://" + trimmed;
+    }
+
+    internal static string ValidateIndexSpec(JsonElement spec, string indexName, bool allowPartial)
+    {
+        if (!spec.TryGetProperty("indexes", out var idxs) || idxs.ValueKind != JsonValueKind.Array)
+        {
+            throw new StrataException("IndexNotQueryable", $"index {indexName} not found", "MISSING");
+        }
+        foreach (var idx in idxs.EnumerateArray())
+        {
+            if (idx.TryGetProperty("name", out var nameEl) && nameEl.GetString() == indexName)
+            {
+                var state = idx.TryGetProperty("state", out var stEl) && stEl.TryGetInt32(out var s) ? s : 0;
+                if (state == 2 || (state == 1 && allowPartial))
+                {
+                    if (idx.TryGetProperty("scope", out var scEl))
+                    {
+                        if (scEl.ValueKind == JsonValueKind.Number && scEl.TryGetInt32(out var sc) && sc == 1)
+                        {
+                            return "local";
+                        }
+                        if (scEl.ValueKind == JsonValueKind.String &&
+                            string.Equals(scEl.GetString(), "local", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "local";
+                        }
+                    }
+                    return "global";
+                }
+                var label = state switch { 1 => "BUILDING", 3 => "DROPPING", _ => "UNKNOWN" };
+                throw new StrataException("IndexNotQueryable", $"index {indexName} is {label}", label);
+            }
+        }
+        throw new StrataException("IndexNotQueryable", $"index {indexName} not found", "MISSING");
+    }
+
+    internal static bool IsInternalIndexEntry(JsonElement docEl)
+    {
+        if (docEl.TryGetProperty("encoded_key", out var enc) && enc.ValueKind == JsonValueKind.String)
+        {
+            var raw = enc.GetString() ?? "";
+            if (raw.StartsWith("fe", StringComparison.OrdinalIgnoreCase) ||
+                (raw.Length >= 10 && raw.AsSpan(8, 2).Equals("fe", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        if (docEl.TryGetProperty("key", out var keyEl) &&
+            keyEl.ValueKind == JsonValueKind.Array &&
+            keyEl.GetArrayLength() > 0 &&
+            keyEl[0].ValueKind == JsonValueKind.String)
+        {
+            return (keyEl[0].GetString() ?? "").StartsWith("\u0001idx:", StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    internal static (ulong? Epoch, ulong Position)? ExtractExpectedSourceVersion(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object) return null;
+        if (body.TryGetProperty("sourcePosition", out var spEl) && spEl.TryGetUInt64(out var sp))
+        {
+            ulong? ep = body.TryGetProperty("sourceEpoch", out var seEl) && seEl.TryGetUInt64(out var se) ? se : null;
+            return (ep, sp);
+        }
+        if (body.TryGetProperty("sourceVersion", out var svEl) && svEl.TryGetUInt64(out var sv))
+        {
+            return (null, sv);
+        }
+        if (body.TryGetProperty("source_version", out var objEl) &&
+            objEl.ValueKind == JsonValueKind.Object &&
+            objEl.TryGetProperty("position", out var posEl) &&
+            posEl.TryGetUInt64(out var pos))
+        {
+            ulong? ep = objEl.TryGetProperty("epoch", out var epEl) && epEl.TryGetUInt64(out var e) ? e : null;
+            return (ep, pos);
+        }
+        return null;
+    }
+
+    internal static (JsonArray Keys, List<(ulong? Epoch, ulong Position)?> Expected) CollectIndexCandidates(JsonElement rawScanValue)
+    {
+        var keys = new JsonArray();
+        var expected = new List<(ulong? Epoch, ulong Position)?>();
+        if (!rawScanValue.TryGetProperty("documents", out var rawDocs) || rawDocs.ValueKind != JsonValueKind.Array)
+        {
+            return (keys, expected);
+        }
+        foreach (var docEl in rawDocs.EnumerateArray())
+        {
+            if (IsInternalIndexEntry(docEl)) continue;
+            var body = docEl.TryGetProperty("json", out var j) && j.ValueKind == JsonValueKind.Object ? j : default;
+            if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("dead", out var deadEl) && deadEl.ValueKind == JsonValueKind.True) continue;
+            if (body.ValueKind == JsonValueKind.Object &&
+                ((body.TryGetProperty("source_key_hex", out var skh) && skh.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(skh.GetString())) ||
+                 (body.TryGetProperty("sourceKeyHex", out skh) && skh.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(skh.GetString()))))
+            {
+                keys.Add(new JsonObject { ["$encoded_key"] = skh.GetString() });
+            }
+            else if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("sourceKey", out var sk) && sk.ValueKind == JsonValueKind.Array)
+            {
+                keys.Add(JsonNode.Parse(sk.GetRawText()));
+            }
+            else if (docEl.TryGetProperty("key", out var fk) && fk.ValueKind == JsonValueKind.Array && fk.GetArrayLength() > 0)
+            {
+                var last = fk[fk.GetArrayLength() - 1];
+                if (last.ValueKind == JsonValueKind.String && (last.GetString() ?? "").StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    keys.Add(new JsonObject { ["$encoded_key"] = last.GetString()![2..] });
+                }
+                else
+                {
+                    keys.Add(JsonNode.Parse(fk.GetRawText()));
+                }
+            }
+            else
+            {
+                continue;
+            }
+            expected.Add(ExtractExpectedSourceVersion(body));
+        }
+        return (keys, expected);
+    }
+
+    internal static JsonNode? PatternElementToJsonNode(PatternElement el)
+    {
+        if (el.IsAny || el.Element is not { } elem) return JsonValue.Create("*");
+        return elem.Type switch
+        {
+            "bytes" => new JsonObject { ["$bytes"] = Convert.ToHexString(elem.BytesValue ?? []).ToLowerInvariant() },
+            "uuid" => new JsonObject { ["$uuid"] = elem.UuidValue.ToString() },
+            "int64" => JsonValue.Create(elem.Int64Value),
+            "uint64" => JsonValue.Create(elem.Uint64Value),
+            "float64" => JsonValue.Create(elem.Float64Value),
+            "bool" => JsonValue.Create(elem.BoolValue),
+            "timestamp" => new JsonObject { ["$ts"] = elem.Int64Value },
+            _ => JsonValue.Create(elem.StrValue ?? "*"),
+        };
     }
 }

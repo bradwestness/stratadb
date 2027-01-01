@@ -336,8 +336,21 @@
           (ret (call hc::client_send c5 "POST" path (call sb::str_buf_finish hdrs) body))))
       (ret (call hc::client_send c4 "POST" path (call sb::str_buf_finish hdrs) body))))
 
+  (fn is_archived_field
+    (params (ref json_bytes bytes) (ref field bytes))
+    (eff alloc)
+    (ret bool)
+    (body
+      (let s (call jp::get_string_or json_bytes field ""))
+      (if (or (call cur::bytes_eq s "archived")
+              (or (call cur::bytes_eq s "ARCHIVED")
+                  (call cur::bytes_eq s "DURABILITY_ARCHIVED")))
+        (then (ret true)))
+      (let n (call jp::get_i64_or json_bytes field 0))
+      (ret (eq n 2))))
+
   (fn handle_http_200
-    (params (ref raw_body bytes) (val attempts i64))
+    (params (ref raw_body bytes) (ref req_payload bytes) (val is_write bool) (val attempts i64))
     (eff alloc)
     (ret StrataResult)
     (body
@@ -347,10 +360,28 @@
       (let mode (call jp::get_string_or body "mode" ""))
       (if (call cur::bytes_eq mode "UNSPECIFIED")
         (then (ret (call r_err "Internal" "UNSPECIFIED_ENUM" "server returned UNSPECIFIED enum value" false attempts))))
+      (if (and is_write (call is_archived_field req_payload "durability"))
+        (then
+          (if (not (call is_archived_field body "achieved_durability"))
+            (then (ret (call r_err "Unavailable" "ARCHIVE_DURABILITY_UNCONFIRMED" "server did not confirm requested ARCHIVED durability" true attempts))))))
       (ret (call r_ok body attempts))))
 
   (fn strata_post_rpc
     (params (mut c StrataClient) (ref path bytes) (ref payload_json bytes) (val is_write bool))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret StrataResult)
+    (body (ret (call post_rpc_inner c path payload_json is_write true))))
+
+  (fn strata_post_rpc_non_idempotent
+    (params (mut c StrataClient) (ref path bytes) (ref payload_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret StrataResult)
+    (body (ret (call post_rpc_inner c path payload_json true false))))
+
+  (fn post_rpc_inner
+    (params (mut c StrataClient) (ref path bytes) (ref payload_json bytes) (val is_write bool) (val idempotent bool))
     (eff alloc clock fs net rng)
     (ens (or (not (get c closed)) (not (get result ok))))
     (ret StrataResult)
@@ -380,7 +411,7 @@
         (if (get res ok)
           (then
             (let st (get res status))
-            (if (eq st 200) (then (ret (call handle_http_200 (get res body) attempts))))
+            (if (eq st 200) (then (ret (call handle_http_200 (get res body) payload_json is_write attempts))))
             (if (and (eq st 401) (call has_refresh_tokens c) (not auth_refreshed))
               (then
                 (set auth_refreshed true)
@@ -398,6 +429,8 @@
                       (then (set redirects (add redirects 1)))
                       (else (do (call clk::sleep_ms (call compute_backoff_ms attempts (get e retry_after_ms)))))))
                   (else
+                    (if (and (eq st 503) (and is_write (not idempotent)))
+                      (then (ret (call r_err "Unavailable" (get e reason) (get e message) true attempts))))
                     (if (and (or (eq st 429) (eq st 503)) (lt attempts max_attempts))
                       (then
                         (set ambiguous (or ambiguous is_write))
@@ -408,7 +441,7 @@
           (else
             (set ambiguous (or ambiguous is_write))
             (set last_msg (call clone_bytes (get res err_msg)))
-            (if (lt attempts max_attempts)
+            (if (and (or (not is_write) idempotent) (lt attempts max_attempts))
               (then (do (call clk::sleep_ms (call compute_backoff_ms attempts -1))))
               (else (ret (call r_err "Timeout" "TIMEOUT" last_msg ambiguous attempts)))))))
       (ret (call r_err "Timeout" "TIMEOUT" last_msg ambiguous attempts))))

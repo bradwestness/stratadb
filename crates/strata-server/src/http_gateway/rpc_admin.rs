@@ -118,6 +118,7 @@ async fn handle_describe_keyspace(
     Ok(json!({
         "spec": resp.spec.as_ref().map(keyspace_spec_to_json),
         "routing_version": resp.routing_version,
+        "schema_version": resp.schema_version,
     }))
 }
 
@@ -284,9 +285,21 @@ async fn handle_get_index_advice(
         .recommendations
         .into_iter()
         .map(|r| {
+            let key_levels: Vec<Value> = r
+                .key_levels
+                .into_iter()
+                .map(|kl| {
+                    json!({
+                        "name": kl.name,
+                        "level_type": kl.level_type,
+                        "source_expr": kl.source_expr,
+                    })
+                })
+                .collect();
             json!({
                 "suggested_name": r.suggested_name,
                 "recommended_scope": r.recommended_scope,
+                "key_levels": key_levels,
                 "rationale": r.rationale,
                 "observed_scans": r.observed_scans,
             })
@@ -295,7 +308,7 @@ async fn handle_get_index_advice(
     Ok(json!({ "recommendations": recs }))
 }
 
-fn keyspace_spec_to_json(ks: &v1::KeyspaceSpec) -> Value {
+pub(super) fn keyspace_spec_to_json(ks: &v1::KeyspaceSpec) -> Value {
     let levels: Vec<Value> = ks
         .key_levels
         .iter()

@@ -115,3 +115,31 @@ def map_http_status_to_error(
             meta.get("required_level") if isinstance(meta.get("required_level"), str) else None
         ),
     )
+
+
+def _is_archived_durability(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if val == 2:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("archived", "durability_archived")
+    return False
+
+
+def verify_achieved_durability(
+    requested: Any,
+    parsed: dict[str, Any],
+    attempts: int,
+) -> None:
+    """Enforces that ARCHIVED write requests receive explicit ARCHIVED confirmation."""
+    if not _is_archived_durability(requested):
+        return
+    if not _is_archived_durability(parsed.get("achieved_durability")):
+        raise StrataError(
+            "Unavailable",
+            "server did not confirm requested ARCHIVED durability",
+            reason="ARCHIVE_DURABILITY_UNCONFIRMED",
+            outcome_unknown=True,
+            attempts=attempts,
+        )

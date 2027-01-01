@@ -407,7 +407,7 @@ async fn write_sse_limit_exceeded<S: AsyncWrite + Unpin>(
         503,
         "Service Unavailable",
         &serde_json::json!({
-            "code": "RESOURCE_EXHAUSTED",
+            "code": "ResourceExhausted",
             "reason": "SSE_CONNECTION_LIMIT",
             "message": "maximum concurrent SSE stream limit reached",
         }),
@@ -436,7 +436,7 @@ async fn route_request(
             404,
             "Not Found",
             &serde_json::json!({
-                "code": "NOT_FOUND",
+                "code": "NotFound",
                 "reason": "ROUTE_NOT_FOUND",
                 "message": format!("no route for {} {}", req.method, path_only)
             }),

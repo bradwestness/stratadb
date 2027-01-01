@@ -1,23 +1,25 @@
-//! Opt-in client-side field encryption backed by [`strata_node::security::EnvelopeCipher`].
+//! Canonical cross-SDK client-side AES-256-GCM field encryption (`$strata_enc`).
 //!
-//! Encrypts designated top-level JSON fields into `{"$strata_enc": "<hex-envelope>"}`
-//! objects before `Put` and transparently decrypts them on `Get`/`Scan`.
+//! Encrypts JSON values or designated top-level JSON document fields into the canonical
+//! cross-SDK `{"$strata_enc":{"alg":"AES-256-GCM","key_id":...,"nonce_hex":...,"ciphertext_hex":...}}`
+//! envelope interoperable across Rust, TypeScript, Python, Go, .NET, JVM, and Terrane SDKs.
 
-use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use bytes::Bytes;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService, NONCE_LEN};
-use uuid::Uuid;
+use serde_json::Value;
 
 use crate::error::ClientError;
 
-const ENC_WRAPPER_KEY: &str = "$strata_enc";
 const CANONICAL_ALG: &str = "AES-256-GCM";
+const NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
+
+/// Canonical alias for [`AesGcmFieldEncryptor`] matching the other 6 StrataDB SDKs.
+pub type FieldEncryptor = AesGcmFieldEncryptor;
 
 /// Canonical cross-SDK AES-256-GCM encrypted field payload (`specs/client-behavior.md`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,32 +149,15 @@ impl AesGcmFieldEncryptor {
             message: format!("decode decrypted field JSON: {e}"),
         })
     }
-}
 
-/// Client-side field encryptor wrapping any [`KeyManagementService`].
-pub struct FieldEncryptor<K: KeyManagementService> {
-    cipher: EnvelopeCipher<K>,
-    key_id: String,
-    encrypted_fields: BTreeSet<String>,
-}
-
-impl<K: KeyManagementService> FieldEncryptor<K> {
-    /// Creates a new [`FieldEncryptor`] encrypting `encrypted_fields` under `key_id`.
-    #[must_use]
-    pub fn new(
-        kms: K,
-        key_id: impl Into<String>,
-        encrypted_fields: impl IntoIterator<Item = String>,
-    ) -> Self {
-        Self {
-            cipher: EnvelopeCipher::new(kms),
-            key_id: key_id.into(),
-            encrypted_fields: encrypted_fields.into_iter().collect(),
-        }
-    }
-
-    /// Encrypts configured fields in UTF-8 JSON document bytes, binding `aad` (e.g. keyspace + key).
-    pub fn encrypt_document(&self, aad: &[u8], json_bytes: &[u8]) -> Result<Bytes, ClientError> {
+    /// Encrypts designated top-level fields of a UTF-8 JSON object document into canonical
+    /// `$strata_enc` envelopes, binding per-field AAD `"{aad}:{field}"`.
+    pub fn encrypt_document_fields(
+        &self,
+        aad: &str,
+        fields: &[&str],
+        json_bytes: &[u8],
+    ) -> Result<Bytes, ClientError> {
         let mut root: Value =
             serde_json::from_slice(json_bytes).map_err(|e| ClientError::InvalidRequest {
                 message: format!("invalid JSON for field encryption: {e}"),
@@ -180,32 +165,14 @@ impl<K: KeyManagementService> FieldEncryptor<K> {
         let Some(obj) = root.as_object_mut() else {
             return Ok(Bytes::copy_from_slice(json_bytes));
         };
-        for field in &self.encrypted_fields {
+        for &field in fields {
             if let Some(val) = obj.get(field) {
-                let plain = serde_json::to_vec(val).map_err(|e| ClientError::Internal {
-                    message: format!("encode field {field:?}: {e}"),
+                let field_aad = format!("{aad}:{field}");
+                let env = self.encrypt_value(val, &field_aad)?;
+                let encoded = serde_json::to_value(env).map_err(|e| ClientError::Internal {
+                    message: format!("encode encrypted envelope for {field:?}: {e}"),
                 })?;
-                let mut dek = [0_u8; DEK_LEN];
-                dek[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-                dek[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-                let mut nonce = [0_u8; NONCE_LEN];
-                nonce.copy_from_slice(&Uuid::new_v4().as_bytes()[..NONCE_LEN]);
-                let mut field_aad = Vec::with_capacity(aad.len() + field.len() + 1);
-                field_aad.extend_from_slice(aad);
-                field_aad.push(b':');
-                field_aad.extend_from_slice(field.as_bytes());
-                let sealed = self
-                    .cipher
-                    .encrypt(&self.key_id, &dek, &nonce, &field_aad, &plain)
-                    .map_err(|e| ClientError::Internal {
-                        message: e.to_string(),
-                    })?;
-                let mut wrapper = Map::new();
-                wrapper.insert(
-                    ENC_WRAPPER_KEY.to_owned(),
-                    Value::String(encode_hex(&sealed)),
-                );
-                obj.insert(field.clone(), Value::Object(wrapper));
+                obj.insert(field.to_owned(), encoded);
             }
         }
         serde_json::to_vec(&root)
@@ -215,8 +182,14 @@ impl<K: KeyManagementService> FieldEncryptor<K> {
             })
     }
 
-    /// Decrypts any encrypted fields in `json_bytes`, verifying `aad` authenticity.
-    pub fn decrypt_document(&self, aad: &[u8], json_bytes: &[u8]) -> Result<Bytes, ClientError> {
+    /// Decrypts designated top-level `$strata_enc` fields in a UTF-8 JSON object document,
+    /// verifying per-field AAD `"{aad}:{field}"`.
+    pub fn decrypt_document_fields(
+        &self,
+        aad: &str,
+        fields: &[&str],
+        json_bytes: &[u8],
+    ) -> Result<Bytes, ClientError> {
         let mut root: Value =
             serde_json::from_slice(json_bytes).map_err(|e| ClientError::Deserialization {
                 message: format!("invalid JSON for field decryption: {e}"),
@@ -224,30 +197,20 @@ impl<K: KeyManagementService> FieldEncryptor<K> {
         let Some(obj) = root.as_object_mut() else {
             return Ok(Bytes::copy_from_slice(json_bytes));
         };
-        for field in &self.encrypted_fields {
-            let Some(hex_str) = obj
-                .get(field)
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(ENC_WRAPPER_KEY))
-                .and_then(Value::as_str)
-            else {
+        for &field in fields {
+            let Some(raw) = obj.get(field) else {
                 continue;
             };
-            let sealed = decode_hex(hex_str)?;
-            let mut field_aad = Vec::with_capacity(aad.len() + field.len() + 1);
-            field_aad.extend_from_slice(aad);
-            field_aad.push(b':');
-            field_aad.extend_from_slice(field.as_bytes());
-            let (_, plain) = self.cipher.decrypt(&field_aad, &sealed).map_err(|e| {
-                ClientError::Deserialization {
-                    message: format!("decrypt field {field:?}: {e}"),
-                }
-            })?;
-            let decoded: Value =
-                serde_json::from_slice(&plain).map_err(|e| ClientError::Deserialization {
-                    message: format!("decode decrypted field {field:?}: {e}"),
+            if raw.get("$strata_enc").is_none() {
+                continue;
+            }
+            let env: EncryptedFieldEnvelope =
+                serde_json::from_value(raw.clone()).map_err(|e| ClientError::Deserialization {
+                    message: format!("invalid $strata_enc envelope on {field:?}: {e}"),
                 })?;
-            obj.insert(field.clone(), decoded);
+            let field_aad = format!("{aad}:{field}");
+            let plain = self.decrypt_value(&env, &field_aad)?;
+            obj.insert(field.to_owned(), plain);
         }
         serde_json::to_vec(&root)
             .map(Bytes::from)
@@ -258,37 +221,32 @@ impl<K: KeyManagementService> FieldEncryptor<K> {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
 
-fn decode_hex(s: &str) -> Result<Vec<u8>, ClientError> {
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
-        return Err(ClientError::Deserialization {
-            message: "odd-length encrypted field hex".to_owned(),
-        });
+        return Err("hex string must have even length".to_owned());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for [hi_b, lo_b] in s.as_bytes().as_chunks::<2>().0 {
-        let hi = from_hex(*hi_b)?;
-        let lo = from_hex(*lo_b)?;
+    let bytes = s.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
 }
 
-fn from_hex(b: u8) -> Result<u8, ClientError> {
+fn hex_nibble(b: u8) -> Result<u8, String> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(ClientError::Deserialization {
-            message: "invalid hex byte in encrypted field".to_owned(),
-        }),
+        _ => Err(format!("invalid hex character {:?}", b as char)),
     }
 }

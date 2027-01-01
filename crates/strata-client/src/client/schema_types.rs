@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use strata_proto::v1;
 
-use crate::types::{DocVersion, KeyspaceRef};
+use crate::types::{DocVersion, KeyspaceRef, WriteDurability};
 use crate::wire::ks_to_proto;
 
 /// Storage tier profile for a StrataDB keyspace.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientTierProfile {
     Object,
@@ -19,6 +20,7 @@ pub enum ClientTierProfile {
 }
 
 /// Declared type of one hierarchical key level.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientKeyLevelKind {
     #[default]
@@ -33,6 +35,7 @@ pub enum ClientKeyLevelKind {
 }
 
 /// Change-feed image payload policy.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientFeedImageMode {
     NewOnly,
@@ -41,6 +44,7 @@ pub enum ClientFeedImageMode {
 }
 
 /// Secondary index scope.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientIndexScope {
     #[default]
@@ -49,6 +53,7 @@ pub enum ClientIndexScope {
 }
 
 /// Secondary index online build state.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientIndexState {
     #[default]
@@ -114,7 +119,17 @@ pub struct ApplySchemaRequest {
     pub access: Option<NamespaceAccessSpec>,
 }
 
+/// Full metadata returned by [`super::StrataClient::describe_keyspace_full`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyspaceDescription {
+    pub spec: KeyspaceSpec,
+    pub routing_version: u64,
+    pub schema_version: u64,
+}
+
 /// One planned or applied schema change emitted by `ApplySchema`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaChange {
     pub target: String,
@@ -123,6 +138,7 @@ pub struct SchemaChange {
 }
 
 /// Result of `ApplySchema`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplySchemaResponse {
     pub applied: bool,
@@ -130,6 +146,7 @@ pub struct ApplySchemaResponse {
 }
 
 /// Result of `DropKeyspace`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DropKeyspaceOutcome {
     pub dropped: bool,
@@ -137,6 +154,7 @@ pub struct DropKeyspaceOutcome {
 }
 
 /// Registered consumer group summary returned by `ListConsumers`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerInfo {
     pub consumer_group: String,
@@ -151,6 +169,7 @@ pub struct ConsumerInfo {
 }
 
 /// One secondary index recommendation returned by `GetIndexAdvice` or local advice analysis.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexRecommendation {
     pub suggested_name: String,
@@ -161,17 +180,19 @@ pub struct IndexRecommendation {
 }
 
 /// Current cluster rolling-upgrade automation gate state.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpgradeGateStatus {
     pub configured: bool,
     pub paused: bool,
     pub target_version: String,
-    pub updated_at_us: u64,
+    pub updated_at_micros: i64,
     pub reason: String,
     pub audit_record_path: Option<String>,
 }
 
 /// Result of one bounded `DeleteRange` RPC.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteRangeOutcome {
     pub deleted_count: u64,
@@ -181,6 +202,7 @@ pub struct DeleteRangeOutcome {
     /// [`super::StrataClient::delete_range`] call when `has_more` is `true`.
     pub next_start_key_tuple: Option<Vec<strata_keys::KeyElement>>,
     pub committed_versions: Vec<DocVersion>,
+    pub achieved_durability: Option<WriteDurability>,
     pub attempts: u32,
 }
 

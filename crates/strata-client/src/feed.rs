@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::client::StrataClient;
 use crate::error::ClientError;
-use crate::types::{DocVersion, Document, KeyspaceRef};
+use crate::types::{ClientDeleteReason, DocVersion, Document, KeyspaceRef};
 
 use self::replay::PartitionStartSpec;
 pub(crate) use self::replay::change_event_from_proto;
@@ -34,6 +34,7 @@ pub const MAX_SUBSCRIBE_CONCURRENCY: usize = 16;
 const WORKER_CHANNEL_CAPACITY: usize = 128;
 
 /// Starting mode for [`StrataClient::subscribe`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedStartMode {
     /// Start at the current partition tip (`Subscribe(from_latest = true)`).
@@ -47,6 +48,7 @@ pub enum FeedStartMode {
 }
 
 /// Recovery policy when the server returns `OUT_OF_RANGE` (`POSITION_EXPIRED`, `PE-01`..`PE-06`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnPositionExpired {
     /// Stop the feed and surface [`ClientError::PositionExpired`] (default).
@@ -59,6 +61,7 @@ pub enum OnPositionExpired {
 }
 
 /// One change event delivered by [`FeedSubscription::next_event`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedChangeEvent {
     pub partition_id: String,
@@ -69,12 +72,14 @@ pub struct FeedChangeEvent {
     pub encoded_key: Bytes,
     pub committed_at_micros: i64,
     pub is_delete: bool,
+    pub delete_reason: Option<ClientDeleteReason>,
     pub old_json: Option<Bytes>,
     pub new_json: Option<Bytes>,
     pub version: DocVersion,
 }
 
 /// One item yielded by [`FeedSubscription::next_event`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedItemEvent {
     Change(FeedChangeEvent),
@@ -93,6 +98,7 @@ pub enum FeedItemEvent {
 
 /// Result of [`StrataClient::snapshot_with_handoff`]: full partition documents plus a portable
 /// `"v1.<base64url>"` [`CursorSet`] token ready for gap-free `Subscribe` handoff.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotHandoffResult {
     pub documents: Vec<Document>,

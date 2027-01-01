@@ -181,4 +181,30 @@ public final class StrataException extends RuntimeException {
         }
         return null;
     }
+
+    static void verifyAchievedDurability(Object requested, Map<String, Object> parsed, int attempts) {
+        if (!isArchivedDurability(requested)) {
+            return;
+        }
+        if (!isArchivedDurability(parsed.get("achieved_durability"))) {
+            throw new StrataException(
+                    "Unavailable",
+                    "server did not confirm requested ARCHIVED durability",
+                    "ARCHIVE_DURABILITY_UNCONFIRMED",
+                    true,
+                    attempts,
+                    null);
+        }
+    }
+
+    private static boolean isArchivedDurability(Object val) {
+        if (val instanceof Number n) {
+            return n.intValue() == 2;
+        }
+        if (val instanceof String s) {
+            String lower = s.trim().toLowerCase(java.util.Locale.ROOT);
+            return "archived".equals(lower) || "durability_archived".equals(lower);
+        }
+        return false;
+    }
 }

@@ -132,8 +132,8 @@ fn parse_agg_spec(raw: &Value) -> AggregateSpec {
 
 fn scalar_to_json(s: &AggregateScalar) -> Value {
     match s {
-        AggregateScalar::Null => Value::Null,
         AggregateScalar::Int(i) => json!(i),
         AggregateScalar::Float(f) => json!(f),
+        AggregateScalar::Null | _ => Value::Null,
     }
 }

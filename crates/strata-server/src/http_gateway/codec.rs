@@ -48,6 +48,16 @@ pub(super) fn parse_ks_ref(body: &Value) -> v1::KeyspaceRef {
 }
 
 pub(super) fn parse_tuple_key(val: Option<&Value>) -> Result<v1::TupleKey, Status> {
+    if let Some(hex) = val
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("$encoded_key"))
+        .and_then(Value::as_str)
+    {
+        let raw = decode_hex(hex)?;
+        return crate::grpc::convert::encoded_bytes_to_tuple_key(&raw).map_err(|e| {
+            Status::invalid_argument(format!("invalid $encoded_key: {}", e.message()))
+        });
+    }
     let arr = val
         .and_then(Value::as_array)
         .ok_or_else(|| Status::invalid_argument("key must be a JSON array of components"))?;

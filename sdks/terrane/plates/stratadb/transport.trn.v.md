@@ -65,7 +65,15 @@ JSON object payload while preserving all caller-supplied fields verbatim.
 
 ### `strata_post_rpc(c: StrataClient, path: bytes, payload_json: bytes, is_write: bool) -> StrataResult`
 Executes `POST <path>` against StrataDB with automatic 401 token refresh, redirect following,
-retry/backoff on transient 429/503/connection errors, and fail-closed `UNSPECIFIED` enum detection.
+retry/backoff on transient 429/503/connection errors, fail-closed `UNSPECIFIED` enum detection,
+and strict `achieved_durability` verification when `is_write` requests `ARCHIVED` durability.
+- When `c.closed`, returns `not result.ok`
+- Unchecked: `performs live HTTP/HTTPS RPC over net effect; verified by 7-language conformance suites`
+
+### `strata_post_rpc_non_idempotent(c: StrataClient, path: bytes, payload_json: bytes) -> StrataResult`
+Executes a non-idempotent write `POST <path>` (such as `DeleteRange`): follows pre-execution
+`401` refresh, redirects, and `429` backpressure, enforces `achieved_durability`, and fails
+immediately with `outcome_unknown = true` on ambiguous `503` or transport failures without retrying.
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `performs live HTTP/HTTPS RPC over net effect; verified by 7-language conformance suites`
 

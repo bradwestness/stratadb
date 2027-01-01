@@ -32,6 +32,7 @@ export class StrataAdminClient {
     expected_schema_versions?: Record<string, number>;
     drop_grace_seconds?: number;
     dry_run?: boolean;
+    access?: Record<string, unknown>;
     signal?: AbortSignal;
   }): Promise<CallResult<Record<string, unknown>>> {
     const { signal, ...rest } = params;
@@ -123,6 +124,35 @@ export class StrataAdminClient {
     return this.transport.postRpc(
       "/strata.v1.StrataAdmin/GetIndexAdvice",
       { keyspace: params?.keyspace ?? this.defaultKeyspace },
+      false,
+      params?.signal,
+    );
+  }
+
+  setUpgradeGate(params: {
+    paused: boolean;
+    target_version?: string;
+    reason: string;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    return this.transport.postRpc(
+      "/strata.v1.StrataAdmin/SetUpgradeGate",
+      {
+        paused: params.paused,
+        target_version: params.target_version ?? "",
+        reason: params.reason,
+      },
+      false,
+      params.signal,
+    );
+  }
+
+  getUpgradeGate(params?: {
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    return this.transport.postRpc(
+      "/strata.v1.StrataAdmin/GetUpgradeGate",
+      {},
       false,
       params?.signal,
     );

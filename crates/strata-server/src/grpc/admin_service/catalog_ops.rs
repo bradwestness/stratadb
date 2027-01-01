@@ -270,6 +270,7 @@ pub(super) async fn create_keyspace_op(
         spec: Some(schema_to_proto(&created.schema)),
         routing_version: created.routing.version.get(),
         created: created.created,
+        schema_version: created.schema.schema_version.get(),
     })
 }
 
@@ -329,6 +330,7 @@ pub(super) async fn describe_keyspace_op(
     Ok(v1::DescribeKeyspaceResponse {
         spec: Some(schema_to_proto(&schema)),
         routing_version: routing.version.get(),
+        schema_version: schema.schema_version.get(),
     })
 }
 

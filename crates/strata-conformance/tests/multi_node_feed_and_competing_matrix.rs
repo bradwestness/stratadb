@@ -19,7 +19,6 @@ use strata_server::config::{
 };
 use strata_server::grpc::test_control::{TestControlService, TestHooksState};
 use strata_server::runtime::RunningNode;
-use strata_substrate::MonoTime;
 use stratadb_client::{
     ClientConfig, ClientError, ClientFeedImageMode, ClientKeyLevelKind, ClientTierProfile,
     FeedItemEvent, FeedStartMode, KeyElement, KeyLevelSpec, KeyPattern, KeyspaceRef, KeyspaceSpec,
@@ -218,7 +217,7 @@ async fn ls_and_dl_multi_worker_leases_and_poison_dead_letter_isolation() {
     let _ = p1.start("conformance").await.expect("p1 start");
     let _ = p2.start("conformance").await.expect("p2 start");
 
-    let now = MonoTime(10_000_000_000);
+    let now = Duration::from_secs(10);
     let r1 = p1.rebalance_once(now).await.expect("p1 rebalance");
     let r2 = p2.rebalance_once(now).await.expect("p2 rebalance");
     assert!(
@@ -250,7 +249,7 @@ async fn ls_and_dl_multi_worker_leases_and_poison_dead_letter_isolation() {
 
     p1.stop().await.expect("p1 stop");
     let takeover = p2
-        .rebalance_once(MonoTime(11_000_000_000))
+        .rebalance_once(Duration::from_secs(11))
         .await
         .expect("p2 takeover");
     assert!(

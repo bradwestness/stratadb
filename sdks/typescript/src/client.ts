@@ -8,6 +8,7 @@ import { generateUuidV7 } from "./keys.ts";
 import {
   normalizeEndpointUrl,
   RoutingState,
+  validateIndexSpec,
   validateTtlSeconds,
 } from "./routing.ts";
 import {
@@ -178,7 +179,7 @@ export class StrataClient {
       readonly keyspace?: KeyspaceRef;
       readonly signal?: AbortSignal;
     },
-  ): Promise<void> {
+  ): Promise<"local" | "global"> {
     const ref = opts?.keyspace ?? this.defaultKeyspace;
     const cacheKey = `${ref.namespace}/${ref.keyspace}`;
     let spec = this.routing.getCachedSchema(cacheKey);
@@ -189,39 +190,13 @@ export class StrataClient {
         throw new StrataError(
           "IndexNotQueryable",
           `index ${indexName} missing`,
-          {
-            reason: "MISSING",
-          },
+          { reason: "MISSING" },
         );
       }
       spec = rawSpec as Record<string, unknown>;
       this.routing.putCachedSchema(cacheKey, spec);
     }
-    const indexes = Array.isArray(spec.indexes) ? spec.indexes : [];
-    for (const idx of indexes) {
-      if (idx && typeof idx === "object") {
-        const obj = idx as Record<string, unknown>;
-        if (obj.name === indexName) {
-          const st = typeof obj.state === "number" ? obj.state : 0;
-          if (st === 2 || (st === 1 && opts?.allowPartial)) {
-            return;
-          }
-          const label = st === 1
-            ? "BUILDING"
-            : st === 3
-            ? "DROPPING"
-            : "UNKNOWN";
-          throw new StrataError(
-            "IndexNotQueryable",
-            `index ${indexName} is ${label}`,
-            { reason: label },
-          );
-        }
-      }
-    }
-    throw new StrataError("IndexNotQueryable", `index ${indexName} not found`, {
-      reason: "MISSING",
-    });
+    return validateIndexSpec(spec, indexName, Boolean(opts?.allowPartial));
   }
 
   put(params: {
@@ -277,7 +252,7 @@ export class StrataClient {
   }
 
   getMany(params: {
-    keys: readonly (readonly unknown[])[];
+    keys: readonly unknown[];
     keyspace?: KeyspaceRef;
     filter_cel?: string;
     consistency?: string;
@@ -340,6 +315,25 @@ export class StrataClient {
     );
   }
 
+  deleteRange(params: {
+    start_key?: readonly unknown[];
+    start_key_encoded?: string;
+    end_key?: readonly unknown[];
+    max_deletes?: number;
+    durability?: WriteDurability;
+    keyspace?: KeyspaceRef;
+    signal?: AbortSignal;
+  }): Promise<CallResult<Record<string, unknown>>> {
+    const { signal, ...rest } = params;
+    return this.transport.postRpc(
+      "/strata.v1.StrataData/DeleteRange",
+      { ...rest, keyspace: rest.keyspace ?? this.defaultKeyspace },
+      true,
+      signal,
+      false,
+    );
+  }
+
   batch(params: {
     ops: readonly Record<string, unknown>[];
     keyspace?: KeyspaceRef;
@@ -347,6 +341,11 @@ export class StrataClient {
     durability?: WriteDurability;
     signal?: AbortSignal;
   }): Promise<CallResult<Record<string, unknown>>> {
+    for (const op of params.ops) {
+      if (op.ttl_seconds !== undefined) {
+        validateTtlSeconds(op.ttl_seconds as number);
+      }
+    }
     const { signal, ...rest } = params;
     return this.transport.postRpc(
       "/strata.v1.StrataData/Batch",

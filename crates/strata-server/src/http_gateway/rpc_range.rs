@@ -48,11 +48,24 @@ pub(super) async fn handle_delete_range(
     body: &Value,
 ) -> Result<Value, Status> {
     let svc = StrataDataService::new(Arc::downgrade(ctx));
-    let start_key = body
-        .get("start_key")
-        .filter(|v| !v.is_null())
-        .map(parse_range_bound)
-        .transpose()?;
+    let mut start_key = None;
+    let mut start_key_encoded = None;
+    if let Some(raw_enc_val) = body.get("start_key_encoded").filter(|v| !v.is_null()) {
+        let raw_enc = raw_enc_val
+            .as_str()
+            .ok_or_else(|| Status::invalid_argument("start_key_encoded must be a hex string"))?;
+        if !raw_enc.is_empty() {
+            start_key_encoded = Some(bytes::Bytes::from(decode_hex(raw_enc)?));
+        }
+    }
+    if let Some(val) = body.get("start_key").filter(|v| !v.is_null()) {
+        if start_key_encoded.is_some() {
+            return Err(Status::invalid_argument(
+                "start_key and start_key_encoded are mutually exclusive",
+            ));
+        }
+        start_key = Some(parse_range_bound(val)?);
+    }
     let end_key = body
         .get("end_key")
         .filter(|v| !v.is_null())
@@ -64,6 +77,7 @@ pub(super) async fn handle_delete_range(
         end_key,
         max_deletes: parse_max_deletes(body.get("max_deletes"))?,
         durability: parse_durability(body.get("durability"))?,
+        start_key_encoded,
     };
     let resp = svc
         .delete_range(request_with_auth(req, auth)?)
@@ -71,6 +85,10 @@ pub(super) async fn handle_delete_range(
         .into_inner();
     let next_start_key =
         (!resp.next_start_key.is_empty()).then(|| encode_hex(&resp.next_start_key));
+    let next_start_key_tuple = resp
+        .next_start_key_tuple
+        .as_ref()
+        .map(super::codec::tuple_key_to_json);
     let committed_versions: Vec<Value> = resp
         .committed_versions
         .into_iter()
@@ -80,6 +98,7 @@ pub(super) async fn handle_delete_range(
         "deleted_count": resp.deleted_count,
         "has_more": resp.has_more,
         "next_start_key": next_start_key,
+        "next_start_key_tuple": next_start_key_tuple,
         "committed_versions": committed_versions,
         "achieved_durability": resp.achieved_durability,
     }))
