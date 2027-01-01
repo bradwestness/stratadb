@@ -10,16 +10,16 @@
 
 [Website](https://stratadb.westness.cc) · [Rust API Docs](https://stratadb.westness.cc/api/) · [Wiki](https://github.com/bradwestness/stratadb/wiki) · [Deployment Guide](https://github.com/bradwestness/stratadb/wiki/deployment) · [Roadmap](https://github.com/bradwestness/stratadb/blob/main/ROADMAP.md) · [Changelog](https://github.com/bradwestness/stratadb/blob/main/CHANGELOG.md)
 
-StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: you do not need to maintain Raft or a monolithic cluster controller to get horizontal writes, millisecond commits, RPO 0 failover, and a Cosmos-style pull change feed. Instead, single-writer partitions replicate a fenced append-only log across two availability zones (or write directly to object storage in stateless profiles), while **any cloud's PaaS object storage** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory) acts as the configuration master, cold tier, and durable archive.
+StrataDB is a cloud-agnostic Rust database built around **opt-in storage layers** over **any PaaS object store** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory). Start with just a bucket — zero local disks, scale-to-zero, and **RPO 0** — then opt into warm memory caches or a two-zone replicated disk log **per keyspace** only where latency justifies it, without Raft, cluster controllers, or data migration.
 
 ## Highlights
 
 - **Hierarchical tuple keys, range-partitioned.** Keys are typed tuples such as `Department:Category:Brand:Model:Sku` (`electronics:audio:acoustix:pro-5:sku-4821`). A prefix (`electronics:audio:*`) is one contiguous range, hot prefixes split deeper automatically, and wildcard queries (`electronics:*:acoustix:*:*`) use skip-scan instead of full table scans.
 - **Pluggable PaaS object storage across every major cloud.** All storage sits behind four minimal traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`) with an executable conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `TR1`–`TR3`, `CK1`–`CK3`). Plug in AWS S3 / S3 Express One Zone, Azure Blob Storage (Hot/Premium ZRS), Google Cloud Storage, Cloudflare R2, MinIO / Ceph RGW / VersityGW, or zero-container local `filesystem` storage.
-- **Composable tier profiles (`object`, `memory-object`, `full`).** Choose the latency/cost tradeoff per keyspace:
-  - `object` — stateless compute over object storage only (no local disks, tens-of-ms commits, RPO 0).
-  - `memory-object` — adds in-memory read caches, warm followers, and low-latency feed tailing while keeping nodes stateless.
-  - `full` — adds a two-zone replicated log (RF 2 on NVMe or persistent block volumes) for ~1–3 ms commits; if one replica or zone fails, the surviving owner shrinks to RF 1 via one conditional object-store write and switches to upload-before-acknowledge so **RPO stays 0**.
+- **Opt-in storage layers (`object` → `memory-object` → `full`).** Start on object storage alone and stack faster layers per keyspace only when latency justifies the cost — all with the exact same API, **RPO 0**, and live promotion/demotion via `ApplySchema` with zero migration:
+  - **Base layer (`object`):** Just a bucket + stateless compute (or embedded in-process via `EmbeddedClient`). Zero disks, `$0` scale-to-zero, ~25–60 ms commits.
+  - **+ Layer 1 (`memory-object`):** Opt into in-memory SST caches and stateless warm followers for sub-ms reads and low-latency feed tailing — still zero local disks.
+  - **+ Layer 2 (`full`):** Opt into a two-zone RF-2 replicated disk log (NVMe or block volumes) for ~1–3 ms writes; if a replica or zone fails, the surviving owner shrinks to RF 1 via one conditional object-store CAS write and falls back to upload-before-ack so **RPO stays 0**.
 - **The commit log *is* the change feed.** Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead, or scale out `N >> partitions` via brokerless competing consumers (`StrataFeed::Consume` + KEDA) with key-sticky FIFO or unordered dispatch. Partition splits are transparent to consumers via log lineage, and **every delete of an existing document emits a tombstone with the previous document**.
 - **Atomic JSON Patch & TTL.** Partial updates (`set`, `add`, `remove`, `replace`, `increment`, `move`) with optional CEL preconditions apply in log order on the partition owner without read-modify-write contention. Per-keyspace and per-write TTL hides expired docs immediately and sweeps them into the change feed (`reason = EXPIRED`).
 - **Engine-maintained secondary indexes & query advice.** Synchronous local indexes inside a transaction group, async feed-driven global indexes with online backfill, CEL filter pushdown, and opt-in query metrics that surface concrete index advice without creating indexes behind your back.
@@ -37,18 +37,37 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 | **Replication & ops** | Streaming / Patroni | Managed cloud-only | Raft consensus (3+ nodes) | Object-store-coordinated RF-2 log (no Raft/controller), or stateless `object` profile |
 | **Cloud portability** | Self-host anywhere | Locked to Azure / AWS | Multi-cloud | Any PaaS object store (S3, Azure Blob, GCS, R2, MinIO, local FS) |
 
-## Architecture
+## Architecture — Start with a Bucket, Stack Layers for Speed
+
+One StrataDB cluster can mix profiles per keyspace over the exact same object-store foundation (and promote or demote any keyspace live via `ApplySchema`):
 
 ```mermaid
-flowchart LR
-    Apps["Applications<br/>(Rust, TypeScript, Go, Python, C#, JVM, Terrane SDKs & CLI)"] -->|gRPC / Connect| Cluster
-    subgraph Cluster["StrataDB Cluster (Equal Nodes, No Controller)"]
-        direction TB
-        L1["L1 Memory<br/>group commit, pending view, memtable"] --> L2["L2 Durable Log<br/>RF-2 local NVMe / block volume<br/>(or object-store log in stateless profiles)"]
+flowchart TB
+    API["Same SDK & API (Put · Patch · Scan · Watch · Consume · ApplySchema)"]
+    API --> KS1
+    API --> KS2
+    API --> KS3
+
+    subgraph KS1["audit_events · profile: object"]
+        O0["Stateless compute only<br/>Zero disks · $0 scale-to-zero<br/>~25-60 ms writes · RPO 0"]
     end
-    L2 -->|"batched segments (1 s / 4 MiB)<br/>or upload-before-ack while degraded"| L3[("L3 Primary Object Store<br/>AWS S3 · Azure Blob · GCS · R2 · MinIO · Local FS<br/>heads, segments, SSTs, manifests, routing")]
-    L3 -.->|"opt-in dual upload"| DR[("Secondary Object Store<br/>paired region or second cloud")]
-    Cluster -->|"pull change feed<br/>(per-consumer cursors)"| Consumers["Alerting · Search · Analytics · Warehouses"]
+
+    subgraph KS2["catalog · profile: memory-object"]
+        M1["+ Layer 1: Warm Memory & Followers<br/>Zero disks · sub-ms reads<br/>~25-60 ms writes · RPO 0"]
+    end
+
+    subgraph KS3["orders · profile: full"]
+        F2["+ Layer 2: 2-Zone RF-2 Disk Log<br/>~1-3 ms writes · RPO 0"]
+        F1["+ Layer 1: Warm Memory & Memtable<br/>sub-ms reads · group commit"]
+        F2 --> F1
+    end
+
+    O0 --> L3
+    M1 --> L3
+    F1 --> L3
+
+    L3[("Base Layer (Always On): Any PaaS Object Store (L3)<br/>AWS S3 · Azure Blob · GCS · R2 · MinIO · Local FS<br/>heads · routing · segments · SSTs · manifests")]
+    L3 -.->|"opt-in DR layer"| DR[("Secondary Object Store<br/>paired region or second cloud")]
 ```
 
 ## Workspace layout

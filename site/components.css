@@ -62,10 +62,58 @@
   background: var(--glacier-soft);
   color: var(--glacier);
   border: 1px solid var(--glacier-border);
+  white-space: nowrap;
 }
 .tier-badge-ochre { background: var(--ochre-soft); color: var(--ochre); border-color: var(--ochre-border); }
 .tier-badge-accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
-.tier-meta { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); }
+.tier-meta { font-family: var(--font-mono); font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
+
+/* Opt-in storage layers SVG diagram */
+.strata-diagram-card {
+  margin: 0 0 24px;
+  padding: 18px 18px 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  overflow-x: auto;
+}
+.strata-diagram {
+  display: block;
+  width: 100%;
+  min-width: 680px;
+  height: auto;
+  font-family: var(--font-sans);
+}
+.strata-diagram .sd-mono { font-family: var(--font-mono); }
+.strata-diagram .sd-bold { font-weight: 700; }
+.strata-diagram .sd-small { font-size: 13px; }
+.strata-diagram .sd-xs { font-size: 11px; }
+.strata-diagram .sd-muted { fill: var(--muted); }
+.strata-diagram .sd-glacier { fill: var(--glacier); }
+.strata-diagram .sd-ochre { fill: var(--ochre); }
+.strata-diagram .sd-accent { fill: var(--accent); }
+.strata-diagram .sd-api-box { fill: var(--surface-subtle); stroke: var(--border-strong); stroke-width: 1.2; }
+.strata-diagram .sd-api-title { fill: var(--text-strong); font-size: 13.5px; font-weight: 700; }
+.strata-diagram .sd-title { fill: var(--text-strong); font-size: 14px; font-weight: 700; }
+.strata-diagram .sd-flow-line { stroke: var(--border-strong); stroke-width: 1.4; stroke-dasharray: 3 3; }
+.strata-diagram .sd-col-hdr { fill: var(--surface-subtle); stroke-width: 1.2; }
+.strata-diagram .sd-col-glacier { stroke: var(--glacier-border); }
+.strata-diagram .sd-col-ochre { stroke: var(--ochre-border); }
+.strata-diagram .sd-col-accent { stroke: var(--accent-border); }
+.strata-diagram .sd-slot-empty { fill: transparent; stroke: var(--border); stroke-width: 1.2; stroke-dasharray: 5 5; }
+.strata-diagram .sd-layer-glacier { fill: var(--glacier-soft); stroke: var(--glacier-border); stroke-width: 1.5; }
+.strata-diagram .sd-layer-ochre { fill: var(--ochre-soft); stroke: var(--ochre-border); stroke-width: 1.5; }
+.strata-diagram .sd-layer-accent { fill: var(--accent-soft); stroke: var(--accent-border); stroke-width: 1.5; }
+.strata-diagram .sd-dr-bar { fill: var(--surface-subtle); stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 4; }
+.strata-diagram .sd-promo-arrow { stroke: var(--border-strong); stroke-width: 1.5; fill: none; }
+.strata-diagram .sd-promo-head { fill: var(--muted); }
+.strata-diagram-caption {
+  margin: 12px 6px 0;
+  font-size: 0.86rem;
+  color: var(--muted);
+  text-align: center;
+}
 
 .card-list {
   margin: 16px 0 0;

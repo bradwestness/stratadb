@@ -15,7 +15,7 @@
   (const JSON_LD_TAG bytes "<script type=\"application/ld+json\">\n  {\"@context\":\"https://schema.org\",\"@type\":\"SoftwareSourceCode\",\"name\":\"StrataDB\",\"url\":\"https://stratadb.westness.cc/\",\"image\":\"https://stratadb.westness.cc/og-image.png\",\"codeRepository\":\"https://github.com/bradwestness/stratadb\",\"programmingLanguage\":\"Rust\",\"license\":\"https://opensource.org/licenses/MIT\",\"description\":\"Cloud-agnostic, horizontally scaling hierarchical-key document database built on pluggable object storage whose per-partition commit log is also its change feed.\",\"author\":{\"@type\":\"Person\",\"name\":\"Brad Westness\",\"url\":\"https://brad.westness.cc/about/\"}}\n  </script>")
   (const ROOT_PAGES_NL bytes "Home\nindex\nvideos\napi\n")
   (const VIDEOS_PAGES_NL bytes "Home\n..\n../api\nvideos\napi\n")
-  (const API_PAGES_NL bytes "Home\n..\n../videos\nstrata_substrate/index\nstrata_keys/index\nstrata_node/index\nstrata_host/index\nstrata_cloud/index\nstrata_sim/index\n")
+  (const API_PAGES_NL bytes "Home\n..\n../videos\nstrata_substrate/index\nstrata_keys/index\nstrata_node/index\nstrata_host/index\nstrata_cloud/index\nstrata_proto/index\nstrata_kms/index\nstrata_server/index\nstratadb_client/index\nstrata_sim/index\n")
 
   (fn join_path
     (params (ref a bytes) (ref b bytes))

@@ -39,9 +39,9 @@
 
     <h1>Hierarchical-key document database on any object store</h1>
     <p class="subtitle">
-      Horizontal writes, millisecond commits, <strong>RPO 0</strong> failover, and a Cosmos-style pull change feed
-      without Raft or a cluster controller. Single-writer partitions replicate a fenced log across availability zones,
-      while <strong>any PaaS object store</strong> serves as configuration master, cold tier, and durable archive.
+      Start with <strong>any PaaS object store</strong>&mdash;zero disks, scale-to-zero, and <strong>RPO 0</strong>.
+      Opt into warm memory caches or a two-zone replicated log <strong>per keyspace</strong> only when you need
+      millisecond latency, with a built-in change feed and zero Raft or cluster controllers.
     </p>
 
     <div class="install-bar">
