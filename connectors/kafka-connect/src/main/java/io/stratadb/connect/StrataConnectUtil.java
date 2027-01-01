@@ -177,33 +177,43 @@ final class StrataConnectUtil {
         return connectValueToJson(raw);
     }
 
+    static final int MAX_NESTING_DEPTH = 128;
+
     /**
      * Converts a Kafka Connect value ({@link Struct}, {@link Map}, {@link Collection}, logical
      * {@link Date}, binary {@code byte[]}/{@link ByteBuffer}, primitives) to JSON-ready objects
      * while preserving nested {@link String} values verbatim.
      */
     static Object connectValueToJson(Object raw) {
+        return connectValueToJson(raw, 0);
+    }
+
+    private static Object connectValueToJson(Object raw, int depth) {
+        if (depth > MAX_NESTING_DEPTH) {
+            throw new IllegalArgumentException(
+                    "Kafka record value exceeds maximum nesting depth of " + MAX_NESTING_DEPTH);
+        }
         if (raw == null) {
             return null;
         }
         if (raw instanceof Struct struct) {
             Map<String, Object> map = new LinkedHashMap<>();
             for (Field field : struct.schema().fields()) {
-                map.put(field.name(), connectValueToJson(struct.get(field)));
+                map.put(field.name(), connectValueToJson(struct.get(field), depth + 1));
             }
             return map;
         }
         if (raw instanceof Map<?, ?> m) {
             Map<String, Object> out = new LinkedHashMap<>();
             for (Map.Entry<?, ?> e : m.entrySet()) {
-                out.put(String.valueOf(e.getKey()), connectValueToJson(e.getValue()));
+                out.put(String.valueOf(e.getKey()), connectValueToJson(e.getValue(), depth + 1));
             }
             return out;
         }
         if (raw instanceof Collection<?> col) {
             List<Object> out = new ArrayList<>(col.size());
             for (Object item : col) {
-                out.add(connectValueToJson(item));
+                out.add(connectValueToJson(item, depth + 1));
             }
             return out;
         }

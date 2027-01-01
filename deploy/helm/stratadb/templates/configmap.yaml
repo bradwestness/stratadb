@@ -1,3 +1,11 @@
+{{- if and (eq .Values.security.authMode "disabled") (not .Values.security.allowInsecureDev) }}
+{{- fail "Refusing to render StrataDB Helm chart with security.authMode=disabled unless security.allowInsecureDev=true is explicitly set. Configure security.authMode=oidc or mtls for production." }}
+{{- end }}
+{{- if eq .Values.security.authMode "oidc" }}
+{{- if or (not .Values.security.oidc.issuer) (not .Values.security.oidc.audience) }}
+{{- fail "security.authMode=oidc requires security.oidc.issuer and security.oidc.audience (or set security.authMode=disabled with security.allowInsecureDev=true for local development)." }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,8 +14,8 @@ data:
   strata-node.toml: |
     [node]
     node_id = "pod-placeholder"
-    zone = "{{ .Values.zone }}"
-    default_profile = "{{ .Values.tierProfile }}"
+    zone = {{ .Values.zone | quote }}
+    default_profile = {{ .Values.tierProfile | quote }}
     multi_zone = true
 
     # Overridden at container startup by STRATA_STORE_URL (Values.store.url).
@@ -17,7 +25,7 @@ data:
     {{- if .Values.persistence.enabled }}
 
     [substrate.log]
-    adapter = "{{ .Values.persistence.adapter }}"
+    adapter = {{ .Values.persistence.adapter | quote }}
     path = "/var/lib/stratadb/journal"
     {{- end }}
 
@@ -25,9 +33,22 @@ data:
     listen_addr = "0.0.0.0:{{ .Values.service.grpcPort }}"
     http_listen_addr = "0.0.0.0:{{ .Values.service.httpPort }}"
     enable_auto_membership = true
+    {{- if .Values.security.corsAllowedOrigins }}
+    cors_allowed_origins = [{{- range $i, $origin := .Values.security.corsAllowedOrigins }}{{ if $i }}, {{ end }}{{ $origin | quote }}{{- end }}]
+    {{- end }}
 
     [network.security.auth]
-    mode = "{{ .Values.security.authMode }}"
+    mode = {{ .Values.security.authMode | quote }}
+    {{- if eq .Values.security.authMode "oidc" }}
+    issuer = {{ .Values.security.oidc.issuer | quote }}
+    audience = {{ .Values.security.oidc.audience | quote }}
+    {{- if .Values.security.oidc.jwksUri }}
+    jwks_uri = {{ .Values.security.oidc.jwksUri | quote }}
+    {{- end }}
+    {{- if .Values.security.oidc.clusterAdminRole }}
+    cluster_admin_role = {{ .Values.security.oidc.clusterAdminRole | quote }}
+    {{- end }}
+    {{- end }}
     {{- if .Values.security.tlsEnabled }}
 
     [network.security.tls]
@@ -36,5 +57,18 @@ data:
     {{- if .Values.security.requireClientCert }}
     client_ca_path = "/etc/stratadb/tls/ca.crt"
     require_client_cert = true
+    {{- end }}
+    {{- end }}
+    {{- if .Values.security.peerTls.enabled }}
+
+    [network.security.peer_tls]
+    cert_path = "/etc/stratadb/peer-tls/tls.crt"
+    key_path = "/etc/stratadb/peer-tls/tls.key"
+    {{- if .Values.security.peerTls.requireClientCert }}
+    client_ca_path = "/etc/stratadb/peer-tls/ca.crt"
+    require_client_cert = true
+    {{- end }}
+    {{- if .Values.security.peerTls.serverName }}
+    server_name = {{ .Values.security.peerTls.serverName | quote }}
     {{- end }}
     {{- end }}

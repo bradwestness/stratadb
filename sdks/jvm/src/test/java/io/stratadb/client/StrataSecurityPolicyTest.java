@@ -64,6 +64,24 @@ final class StrataSecurityPolicyTest {
             redirector.stop(0);
             target.stop(0);
         }
+
+        // Verify MiniJson rejects excessive nesting depth without StackOverflowError.
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 200; i++) {
+            deep.append('[');
+        }
+        for (int i = 0; i < 200; i++) {
+            deep.append(']');
+        }
+        expectInvalid(() -> MiniJson.parse(deep.toString()), "deep JSON parse");
+        expectInvalid(() -> MiniJson.parse("\"\\u12\""), "truncated unicode escape");
+
+        List<Object> deepList = List.of("leaf");
+        for (int i = 0; i < 200; i++) {
+            deepList = List.of(deepList);
+        }
+        final List<Object> nestedToSerialize = deepList;
+        expectInvalid(() -> MiniJson.stringify(nestedToSerialize), "deep JSON stringify");
     }
 
     private static void expectInvalid(Runnable fn, String label) {

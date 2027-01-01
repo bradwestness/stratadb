@@ -16,10 +16,22 @@ tierProfile: "full"
 zone: "default"
 
 security:
-  authMode: "disabled"
+  authMode: "oidc"
+  allowInsecureDev: false
   tlsEnabled: false
   tlsSecretName: ""
   requireClientCert: false
+  corsAllowedOrigins: []
+  oidc:
+    issuer: ""
+    audience: ""
+    jwksUri: ""
+    clusterAdminRole: "strata-admin"
+  peerTls:
+    enabled: false
+    secretName: ""
+    requireClientCert: false
+    serverName: ""
 
 persistence:
   enabled: true

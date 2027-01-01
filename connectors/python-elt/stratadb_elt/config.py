@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 from stratadb import StrataClient
+from stratadb.errors import StrataError
+from stratadb.routing import normalize_endpoint_url
 
 from .codec import MAX_SNAPSHOT_BATCH_SIZE
 
@@ -21,7 +24,7 @@ class StrataSourceConfig:
     namespace: str = "default"
     keyspace: str = "default"
     additional_endpoints: Sequence[str] = ()
-    bearer_token: str | None = None
+    bearer_token: str | None = field(default=None, repr=False)
     consumer_group: str = "python_elt"
     principal: str = "python_elt"
     batch_size: int = 250
@@ -35,6 +38,15 @@ class StrataSourceConfig:
     def __post_init__(self) -> None:
         if not self.endpoint or not self.endpoint.strip():
             raise ValueError("endpoint must be non-empty")
+        try:
+            normalize_endpoint_url(self.endpoint)
+            for ep in self.additional_endpoints:
+                if ep and ep.strip():
+                    normalize_endpoint_url(ep)
+        except StrataError as exc:
+            raise ValueError(str(exc)) from None
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite number > 0")
         if not _CATALOG_ID_RE.match(self.consumer_group):
             raise ValueError(
                 f"consumer_group {self.consumer_group!r} must match [a-z][a-z0-9_]{{0,62}}"

@@ -882,10 +882,20 @@ jobs:
 
       - name: Install Z3 & Terrane
         env:
-          TERRANE_VERSION: "1.2.0"
+          TERRANE_VERSION: "1.2.1"
+          TERRANE_SHA256: "fc33b868b997b70ed43e24c714e406c5220a705e0e9b9eb74f137b2a1ff051ae"
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq z3
-          curl -fsSL https://raw.githubusercontent.com/bradwestness/terrane/main/install.sh | sh
+          archive="terrane-native-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/bradwestness/terrane/releases/download/v${TERRANE_VERSION}/${archive}" -o "/tmp/${archive}"
+          printf '%s  %s\n' "${TERRANE_SHA256}" "/tmp/${archive}" | sha256sum -c -
+          dest_bin="$HOME/.terrane/toolchains/${TERRANE_VERSION}/bin"
+          mkdir -p "$dest_bin" "$HOME/.terrane/bin"
+          tar -xzf "/tmp/${archive}" -C "$dest_bin"
+          rm -f "/tmp/${archive}"
+          chmod +x "$dest_bin"/terrane*
+          cp "$dest_bin/terrane" "$HOME/.terrane/bin/terrane"
+          printf '%s\n' "${TERRANE_VERSION}" > "$HOME/.terrane/current"
           echo "$HOME/.terrane/bin" >> "$GITHUB_PATH"
           "$HOME/.terrane/bin/terrane" --version
 

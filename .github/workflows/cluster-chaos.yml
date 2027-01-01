@@ -41,12 +41,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run multi-node S3 integration, failover, cold-start, and chaos suite
+        env:
+          CHAOS_MODE: ${{ inputs.mode || 'process' }}
+          CHAOS_BENCH_SECS: ${{ inputs.bench_secs || '5' }}
+          CHAOS_SECS: ${{ inputs.chaos_secs || '15' }}
+          CHAOS_SCENARIOS: ${{ inputs.scenarios || 'all' }}
         run: |
           ./scripts/run-cluster-integration.sh \
-            --mode "${{ inputs.mode || 'process' }}" \
-            --bench-secs "${{ inputs.bench_secs || '5' }}" \
-            --chaos-secs "${{ inputs.chaos_secs || '15' }}" \
-            --scenarios "${{ inputs.scenarios || 'all' }}" \
+            --mode "$CHAOS_MODE" \
+            --bench-secs "$CHAOS_BENCH_SECS" \
+            --chaos-secs "$CHAOS_SECS" \
+            --scenarios "$CHAOS_SCENARIOS" \
             --reports-dir ./cluster-bench-reports
       - name: Upload benchmark & chaos JSON reports
         if: always()
