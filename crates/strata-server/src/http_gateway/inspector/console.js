@@ -244,7 +244,7 @@
 
     const wHist = parsed.histograms.strata_write_duration_seconds;
     const rHist = parsed.histograms.strata_read_duration_seconds;
-    const uploadMs = sumMetric(parsed, 'strata_upload_lag_ms');
+    const uploadMs = (parsed.gauges.strata_upload_lag_ms || []).reduce((max, s) => Math.max(max, s.val), 0);
     const journalBytes = sumMetric(parsed, 'strata_retained_journal_bytes');
     const drPending = sumMetric(parsed, 'strata_dr_mirror_pending_items');
     const inFlight = sumMetric(parsed, 'strata_in_flight_rpcs');
@@ -377,6 +377,11 @@
     const body = document.getElementById('clusterBody');
     const summary = document.getElementById('clusterSummary');
     if (!body || !summary) return;
+    if (data && data.auth_required) {
+      summary.textContent = 'auth required';
+      body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">Sign in with a Bearer token to inspect cluster nodes.</td></tr>';
+      return;
+    }
     const nodes = (data && data.nodes) || [];
     const liveCount = nodes.filter((n) => n.live).length;
     const zones = new Set(nodes.map((n) => n.zone).filter(Boolean)).size;

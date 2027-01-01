@@ -16,6 +16,12 @@ spec:
         app.kubernetes.io/name: stratadb
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
       topologySpreadConstraints:
         - maxSkew: {{ .Values.topologySpread.maxSkew }}
           topologyKey: {{ .Values.topologySpread.topologyKey }}
@@ -31,25 +37,83 @@ spec:
           env:
             - name: STRATA_STORE_URL
               value: "{{ .Values.store.url }}"
+            - name: STRATA_HTTP_ADDR
+              value: "0.0.0.0:{{ .Values.service.httpPort }}"
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
           args:
+            - "start"
             - "--config=/etc/stratadb/strata-node.toml"
             - "--node-id=$(POD_NAME)"
-            - "--advertise=$(POD_NAME).{{ .Release.Name }}-headless:{{ .Values.service.grpcPort }}"
+            - "--advertise-addr={{ if .Values.security.tlsEnabled }}https{{ else }}http{{ end }}://$(POD_NAME).{{ .Release.Name }}-headless:{{ .Values.service.grpcPort }}"
           ports:
             - name: grpc
               containerPort: {{ .Values.service.grpcPort }}
-            - name: metrics
-              containerPort: {{ .Values.service.metricsPort }}
+            - name: http
+              containerPort: {{ .Values.service.httpPort }}
+          livenessProbe:
+            {{- if .Values.security.tlsEnabled }}
+            exec:
+              command:
+                - "/usr/local/bin/strata-node"
+                - "healthcheck"
+                - "--url=https://127.0.0.1:{{ .Values.service.httpPort }}/healthz"
+                - "--ca-cert=/etc/stratadb/tls/ca.crt"
+                {{- if .Values.security.requireClientCert }}
+                - "--client-cert=/etc/stratadb/tls/tls.crt"
+                - "--client-key=/etc/stratadb/tls/tls.key"
+                {{- end }}
+            {{- else }}
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
+            {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            {{- if .Values.security.tlsEnabled }}
+            exec:
+              command:
+                - "/usr/local/bin/strata-node"
+                - "healthcheck"
+                - "--url=https://127.0.0.1:{{ .Values.service.httpPort }}/readyz"
+                - "--ca-cert=/etc/stratadb/tls/ca.crt"
+                {{- if .Values.security.requireClientCert }}
+                - "--client-cert=/etc/stratadb/tls/tls.crt"
+                - "--client-key=/etc/stratadb/tls/tls.key"
+                {{- end }}
+            {{- else }}
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: HTTP
+            {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          {{- if and (eq .Values.security.authMode "disabled") (not .Values.security.tlsEnabled) }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - "/usr/local/bin/strata-cli"
+                  - "drain"
+                  - "--endpoint=http://127.0.0.1:{{ .Values.service.grpcPort }}"
+                  - "--reason=kubernetes preStop"
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/stratadb
               readOnly: true
+            {{- if and .Values.security.tlsEnabled .Values.security.tlsSecretName }}
+            - name: tls
+              mountPath: /etc/stratadb/tls
+              readOnly: true
+            {{- end }}
             {{- if .Values.persistence.enabled }}
             - name: journal
               mountPath: /var/lib/stratadb/journal
@@ -58,6 +122,11 @@ spec:
         - name: config
           configMap:
             name: {{ .Release.Name }}-config
+        {{- if and .Values.security.tlsEnabled .Values.security.tlsSecretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.security.tlsSecretName }}
+        {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:

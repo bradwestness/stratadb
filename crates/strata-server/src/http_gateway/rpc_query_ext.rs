@@ -218,6 +218,7 @@ pub(super) async fn serve_watch_sse<S: AsyncWrite + Unpin>(
     stream: &mut S,
     ctx: &Arc<ServerContext>,
     auth: HttpAuth<'_>,
+    req_origin: Option<&str>,
     body_bytes: &[u8],
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -229,7 +230,14 @@ pub(super) async fn serve_watch_sse<S: AsyncWrite + Unpin>(
                 "Bad Request",
                 &json!({ "code": "InvalidArgument", "message": err.to_string() }),
             );
-            return write_http_response(stream, &resp, shutdown_rx).await;
+            return write_http_response(
+                stream,
+                &resp,
+                &ctx.cors_allowed_origins,
+                req_origin,
+                shutdown_rx,
+            )
+            .await;
         }
     };
     let max_events = body
@@ -239,10 +247,17 @@ pub(super) async fn serve_watch_sse<S: AsyncWrite + Unpin>(
     let mut merged = match open_watch_streams(ctx, auth, &body).await {
         Ok(s) => s,
         Err(status) => {
-            return write_http_response(stream, &status_to_http(&status), shutdown_rx).await;
+            return write_http_response(
+                stream,
+                &status_to_http(&status),
+                &ctx.cors_allowed_origins,
+                req_origin,
+                shutdown_rx,
+            )
+            .await;
         }
     };
-    let header = sse_headers();
+    let header = sse_headers(&ctx.cors_allowed_origins, req_origin);
     let init_frame = format!("event: heartbeat\ndata: {}\n\n", heartbeat_payload(ctx));
     run_timed_write(shutdown_rx, async {
         stream.write_all(header.as_bytes()).await?;

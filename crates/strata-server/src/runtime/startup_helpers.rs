@@ -41,6 +41,10 @@ pub(super) fn spawn_background_tasks(
         spawn_discovery_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_oblog_fold_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
         spawn_elasticity_task(Arc::clone(ctx), ctx.subscribe_shutdown()),
+        crate::grpc::admin_service::access_ops::spawn_rbac_sync_task(
+            Arc::clone(ctx),
+            ctx.subscribe_shutdown(),
+        ),
     ];
     if ctx.replica.is_none() {
         bg_tasks.push(spawn_stateless_expiry_task(
@@ -105,6 +109,8 @@ pub(super) fn build_server_context(
     ctx.require_degraded_archive = network.require_degraded_archive;
     ctx.enable_auto_membership = network.enable_auto_membership;
     ctx.web_ui = network.web_ui;
+    ctx.cors_allowed_origins
+        .clone_from(&network.cors_allowed_origins);
     ctx.configured_group_depth = network.group_depth;
     ctx.shared_only_a5 = network.shared_only_a5;
     ctx.staged_a5_journal_reclaim = network.staged_a5_journal_reclaim;

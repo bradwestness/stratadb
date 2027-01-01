@@ -12,8 +12,8 @@ COPY proto ./proto
 COPY scripts/code-quality ./scripts/code-quality
 RUN cargo build --release --locked -p stratadb-server --bin strata-node --features all-clouds \
     && cargo build --release --locked -p stratadb-cli --bin strata-cli --features all-clouds \
-    && mkdir -p /var/lib/strata \
-    && chown 65532:65532 /var/lib/strata
+    && mkdir -p /var/lib/strata/journal \
+    && chown -R 65532:65532 /var/lib/strata
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.title="StrataDB" \

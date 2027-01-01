@@ -249,6 +249,32 @@ impl ServerContext {
         self.partitions.purge_expired_keyspaces(self).await
     }
 
+    pub(super) fn push_external_wall_to_owners(
+        &self,
+        wall_us: u64,
+        now: strata_substrate::MonoTime,
+    ) {
+        if let Ok(store_guard) = self.store.try_read()
+            && let Some(owner_store) = store_guard.as_ref()
+            && let Ok(mut store) = owner_store.try_lock()
+        {
+            self.flush_pending_external_wall(&mut store);
+        }
+        if let Ok(stateless_guard) = self.stateless.try_read()
+            && let Some(rt) = stateless_guard.as_ref()
+            && let Ok(mut owner) = rt.owner.try_lock()
+        {
+            owner.observe_external_wall(wall_us, now);
+        }
+        for part in self.partitions.list_all_active_nonblocking() {
+            if let Some(rt) = part.as_stateless()
+                && let Ok(mut owner) = rt.owner.try_lock()
+            {
+                owner.observe_external_wall(wall_us, now);
+            }
+        }
+    }
+
     /// Captures non-blocking runtime gauges for the bootstrap partition and every dynamically
     /// mounted catalog/split partition without ever blocking on a data-plane store mutex.
     #[must_use]

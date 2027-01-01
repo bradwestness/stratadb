@@ -1,13 +1,14 @@
 //! JSON-lines (`NDJSON`) cluster and document inspection subcommands (`strata-cli inspect`).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use strata_keys::encode_tuple;
 use stratadb_client::{
-    ClientConfig, KeyElement, KeyspaceRef, PatternElem, ScanOptions, StrataClient,
-    parse_key_pattern_string,
+    KeyElement, KeyspaceRef, PatternElem, ScanOptions, parse_key_pattern_string,
 };
+
+use crate::rpc_client::{ConnectionAuthArgs, connect_strata_client};
 
 #[derive(Debug, Args)]
 pub(crate) struct InspectArgs {
@@ -19,12 +20,12 @@ pub(crate) struct InspectArgs {
 pub(crate) enum InspectAction {
     /// Prints node health as a single JSON line.
     Health {
-        #[arg(long, default_value = "http://127.0.0.1:7000")]
+        #[arg(long, default_value = "127.0.0.1:7000")]
         endpoint: String,
     },
     /// Point-fetches a document by colon-separated key (`a:b`) and prints one JSON line.
     Get {
-        #[arg(long, default_value = "http://127.0.0.1:7000")]
+        #[arg(long, default_value = "127.0.0.1:7000")]
         endpoint: String,
         #[arg(long, default_value = "default/default")]
         keyspace: String,
@@ -33,7 +34,7 @@ pub(crate) enum InspectAction {
     },
     /// Scans matching documents and prints one NDJSON line per document.
     Scan {
-        #[arg(long, default_value = "http://127.0.0.1:7000")]
+        #[arg(long, default_value = "127.0.0.1:7000")]
         endpoint: String,
         #[arg(long, default_value = "default/default")]
         keyspace: String,
@@ -51,29 +52,27 @@ pub(crate) enum InspectAction {
     },
 }
 
-pub(crate) async fn run_inspect(args: InspectArgs) -> Result<()> {
+pub(crate) async fn run_inspect(args: InspectArgs, auth: &ConnectionAuthArgs) -> Result<()> {
     match args.action {
-        InspectAction::Health { endpoint } => run_health(endpoint).await,
+        InspectAction::Health { endpoint } => run_health(&endpoint, auth).await,
         InspectAction::Get {
             endpoint,
             keyspace,
             key,
-        } => run_get(endpoint, keyspace, key).await,
+        } => run_get(&endpoint, &keyspace, &key, auth).await,
         InspectAction::Scan {
             endpoint,
             keyspace,
             pattern,
             filter_cel,
             limit,
-        } => run_scan(endpoint, keyspace, pattern, filter_cel, limit).await,
+        } => run_scan(&endpoint, &keyspace, &pattern, filter_cel, limit, auth).await,
         InspectAction::EncodeKey { key } => run_encode_key(&key),
     }
 }
 
-async fn run_health(endpoint: String) -> Result<()> {
-    let client = StrataClient::connect(ClientConfig::new(endpoint))
-        .await
-        .context("connect to strata-node")?;
+async fn run_health(endpoint: &str, auth: &ConnectionAuthArgs) -> Result<()> {
+    let client = connect_strata_client(endpoint, auth).await?;
     let h = client.health().await?;
     println!(
         "{}",
@@ -87,10 +86,15 @@ async fn run_health(endpoint: String) -> Result<()> {
     Ok(())
 }
 
-async fn run_get(endpoint: String, keyspace: String, key: String) -> Result<()> {
-    let client = StrataClient::connect(ClientConfig::new(endpoint)).await?;
-    let ks = KeyspaceRef::resolve(&keyspace, "default");
-    let elems = exact_key_from_pattern(&key)?;
+async fn run_get(
+    endpoint: &str,
+    keyspace: &str,
+    key: &str,
+    auth: &ConnectionAuthArgs,
+) -> Result<()> {
+    let client = connect_strata_client(endpoint, auth).await?;
+    let ks = KeyspaceRef::resolve(keyspace, "default");
+    let elems = exact_key_from_pattern(key)?;
     let doc = client.get(&ks, &elems, None).await?;
     let out = doc.map_or_else(
         || json!({"found": false}),
@@ -108,15 +112,16 @@ async fn run_get(endpoint: String, keyspace: String, key: String) -> Result<()> 
 }
 
 async fn run_scan(
-    endpoint: String,
-    keyspace: String,
-    pattern: String,
+    endpoint: &str,
+    keyspace: &str,
+    pattern: &str,
     filter_cel: Option<String>,
     limit: u32,
+    auth: &ConnectionAuthArgs,
 ) -> Result<()> {
-    let client = StrataClient::connect(ClientConfig::new(endpoint)).await?;
-    let ks = KeyspaceRef::resolve(&keyspace, "default");
-    let pat = parse_key_pattern_string(&pattern)?;
+    let client = connect_strata_client(endpoint, auth).await?;
+    let ks = KeyspaceRef::resolve(keyspace, "default");
+    let pat = parse_key_pattern_string(pattern)?;
     let page = client
         .scan(
             &ks,

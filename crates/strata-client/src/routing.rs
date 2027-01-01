@@ -18,6 +18,30 @@ pub const MAX_IMMEDIATE_REDIRECTS: u32 = 3;
 /// Consecutive transport failures on one node before refreshing routing (`specs/client-behavior.md` §1).
 pub const NODE_FAILURES_BEFORE_REFRESH: u32 = 2;
 
+/// Optional TLS / mTLS transport settings for [`ClientConfig`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ClientTlsConfig {
+    /// PEM-encoded CA certificate bundle for verifying server certificates.
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// PEM-encoded client certificate chain for mTLS.
+    pub client_cert_pem: Option<Vec<u8>>,
+    /// PEM-encoded client private key for mTLS.
+    pub client_key_pem: Option<Vec<u8>>,
+    /// Optional TLS SNI / server certificate domain override.
+    pub domain_name: Option<String>,
+}
+
+impl fmt::Debug for ClientTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTlsConfig")
+            .field("has_ca_cert", &self.ca_cert_pem.is_some())
+            .field("has_client_cert", &self.client_cert_pem.is_some())
+            .field("has_client_key", &self.client_key_pem.is_some())
+            .field("domain_name", &self.domain_name)
+            .finish()
+    }
+}
+
 /// Configuration for [`crate::StrataClient`].
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -35,6 +59,7 @@ pub struct ClientConfig {
     pub token_provider: Option<Arc<dyn TokenProvider>>,
     pub token_refresh_ahead: Duration,
     pub field_naming: FieldNamingPolicy,
+    pub tls: Option<ClientTlsConfig>,
 }
 
 impl fmt::Debug for ClientConfig {
@@ -51,6 +76,7 @@ impl fmt::Debug for ClientConfig {
             .field("has_token_provider", &self.token_provider.is_some())
             .field("token_refresh_ahead", &self.token_refresh_ahead)
             .field("field_naming", &self.field_naming)
+            .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
 }
@@ -74,6 +100,7 @@ impl ClientConfig {
             token_provider: None,
             token_refresh_ahead: Duration::from_secs(300),
             field_naming: FieldNamingPolicy::CamelCase,
+            tls: None,
         }
     }
 }

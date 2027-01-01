@@ -10,7 +10,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use stratadb_client::{DeleteOptions, KeyspaceRef, PutOptions, ReadMode, StrataClient};
 
-use crate::metrics::{BenchReport, LatencyHistogram, scrape_server_metrics};
+use crate::metrics::{BenchReport, LatencyHistogram};
 use crate::target::BenchTarget;
 use crate::task_group::TaskGroupGuard;
 use crate::workload::{build_catalog_doc, catalog_key};
@@ -43,10 +43,7 @@ pub struct SoakArgs {
 
 /// Runs the sustained soak workload and returns a [`BenchReport`] with periodic interval notes.
 pub async fn run(target: &BenchTarget, args: &SoakArgs) -> Result<BenchReport> {
-    let before = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let before = target.scrape_metrics().await;
 
     let stop = Arc::new(AtomicBool::new(false));
     let interval_ops = Arc::new(AtomicU64::new(0));
@@ -73,12 +70,7 @@ pub async fn run(target: &BenchTarget, args: &SoakArgs) -> Result<BenchReport> {
         tokio::time::sleep(rem.min(report_interval)).await;
         let ops = interval_ops.swap(0, Ordering::Relaxed);
         let errs = interval_errs.swap(0, Ordering::Relaxed);
-        let mem = match &target.metrics_url {
-            Some(url) => scrape_server_metrics(url)
-                .await
-                .and_then(|s| s.memtable_bytes),
-            None => None,
-        };
+        let mem = target.scrape_metrics().await.and_then(|s| s.memtable_bytes);
         let msg = format!(
             "t={:.1}s interval_ops={ops} interval_errs={errs} memtable_bytes={mem:?}",
             started.elapsed().as_secs_f64()
@@ -105,10 +97,7 @@ pub async fn run(target: &BenchTarget, args: &SoakArgs) -> Result<BenchReport> {
         del_err = del_err.saturating_add(de);
     }
 
-    let after = match &target.metrics_url {
-        Some(url) => scrape_server_metrics(url).await,
-        None => None,
-    };
+    let after = target.scrape_metrics().await;
 
     Ok(BenchReport {
         workload: format!(

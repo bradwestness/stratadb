@@ -160,20 +160,22 @@ pub(super) async fn restore_cluster_op(
     })
 }
 
-async fn step_down_stale_local_owner_after_restore(ctx: &ServerContext) {
-    let Ok((fresh_head, _)) =
-        strata_node::coord::load_head(ctx.env.primary_store(), &ctx.partition_id).await
-    else {
-        return;
-    };
+fn head_differs(
+    cur: &strata_node::coord::PartitionHead,
+    fresh: &strata_node::coord::PartitionHead,
+) -> bool {
+    cur.epoch != fresh.epoch || cur.revision != fresh.revision || cur.owner != fresh.owner
+}
+
+async fn step_down_bootstrap_owners(
+    ctx: &ServerContext,
+    fresh_head: &strata_node::coord::PartitionHead,
+) {
     let _lifecycle = ctx.owner_lifecycle.lock().await;
     if let Some(store_arc) = ctx.owner_store().await {
         let stale = {
             let mut guard = store_arc.lock().await;
-            let cur = guard.owner().head();
-            let changed = cur.epoch != fresh_head.epoch
-                || cur.revision != fresh_head.revision
-                || cur.owner != fresh_head.owner;
+            let changed = head_differs(guard.owner().head(), fresh_head);
             if changed {
                 guard.owner_mut().step_down();
             }
@@ -181,6 +183,61 @@ async fn step_down_stale_local_owner_after_restore(ctx: &ServerContext) {
         };
         if stale {
             ctx.clear_owner_store().await;
+        }
+    }
+    if let Some(stateless) = ctx.stateless.read().await.clone() {
+        let stale = {
+            let mut guard = stateless.owner.lock().await;
+            let changed = head_differs(guard.head(), fresh_head);
+            if changed {
+                guard.step_down();
+            }
+            changed
+        };
+        if stale {
+            *ctx.stateless.write().await = None;
+        }
+    }
+}
+
+async fn step_down_dynamic_partition(
+    part: &crate::grpc::partitions::MountedPartition,
+    fresh_head: &strata_node::coord::PartitionHead,
+) -> bool {
+    if let Some((_, _, store_arc)) = part.as_full() {
+        let mut guard = store_arc.lock().await;
+        let changed = head_differs(guard.owner().head(), fresh_head);
+        if changed {
+            guard.owner_mut().step_down();
+        }
+        return changed;
+    }
+    if let Some(stateless) = part.as_stateless() {
+        let mut guard = stateless.owner.lock().await;
+        let changed = head_differs(guard.head(), fresh_head);
+        if changed {
+            guard.step_down();
+        }
+        return changed;
+    }
+    false
+}
+
+async fn step_down_stale_local_owner_after_restore(ctx: &ServerContext) {
+    let store = ctx.env.primary_store();
+    if let Ok((fresh_head, _)) = strata_node::coord::load_head(store, &ctx.partition_id).await {
+        step_down_bootstrap_owners(ctx, &fresh_head).await;
+    }
+    for part in ctx.partitions.list_all_active().await {
+        if let Ok((fresh_head, _)) = strata_node::coord::load_head(store, &part.partition_id).await
+            && step_down_dynamic_partition(&part, &fresh_head).await
+        {
+            ctx.partitions
+                .deactivate_in_keyspace(&part.namespace, &part.keyspace, &part.partition_id)
+                .await;
+            ctx.backpressure
+                .evict_partition_upload_lag(&part.partition_id);
+            ctx.dispatchers.evict_partition(&part.partition_id).await;
         }
     }
 }

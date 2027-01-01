@@ -52,8 +52,8 @@ pub use processor::{
 pub use processor_leases::RebalanceReport;
 pub use processor_runner::LiveFeedProcessor;
 pub use routing::{
-    CachedRoutingTable, ClientConfig, MAX_IMMEDIATE_REDIRECTS, NODE_FAILURES_BEFORE_REFRESH,
-    PartitionRouteEntry, RoutingCache, compute_backoff,
+    CachedRoutingTable, ClientConfig, ClientTlsConfig, MAX_IMMEDIATE_REDIRECTS,
+    NODE_FAILURES_BEFORE_REFRESH, PartitionRouteEntry, RoutingCache, compute_backoff,
 };
 pub use strata_keys::{KeyElement, KeyPattern, PatternElem};
 pub use typed::{TypedDocument, TypedKeyspace, TypedScanPage};

@@ -1,7 +1,7 @@
 //! Configuration and `STRATA_STORE_URL` parsing for `strata-node`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,6 @@ use strata_host::{
     FilesystemObjectStore, FormattedJournal, JournalConfig, JournalDurability, PartitionJournal,
 };
 use strata_node::archive::ArchivePartition;
-use strata_node::coord::RetentionClass;
 use strata_node::{NodeConfig, TierProfile};
 use strata_substrate::Redundancy;
 use strata_substrate::memory::{MemoryLogDevice, MemoryObjectStore};
@@ -32,9 +31,9 @@ pub use dr::{
     DEFAULT_WITNESS_RENEW_INTERVAL_MS, DEFAULT_WITNESS_SAFETY_MARGIN_MS,
     DEFAULT_WITNESS_TAKEOVER_GRACE_MS, DrConfig, DrRole, DrWitnessConfig,
 };
-pub use journal_reclaim::JournalReclaim;
 pub use journal_reclaim::JournalReclaim as CloudJournalReclaim;
 pub(crate) use journal_reclaim::default_cloud_journal_reclaim_authority_timeout_secs;
+pub use journal_reclaim::{HistoricalArchiveConfig, JournalReclaim, ProtectedArchiveConfig};
 pub use security::{
     AuthConfig, DEFAULT_JWKS_REFRESH_INTERVAL_SECS, DEFAULT_KMS_CACHE_TTL_SECS, KmsConfig,
     KmsProviderKind, SecurityConfig, TlsConfig,
@@ -182,24 +181,9 @@ pub struct NetworkConfig {
     /// Built-in Web Console mode served at `GET /` (`observability`, `full`, or `disabled`).
     #[serde(default)]
     pub web_ui: WebUiMode,
-}
-
-/// Operator-verified protection for full-profile archives in one generation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProtectedArchiveConfig {
-    pub generation: NonZeroU64,
-    pub retention_classes: BTreeSet<RetentionClass>,
+    /// Optional CORS `Access-Control-Allow-Origin` allowlist (empty defaults to `*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub historical: Vec<HistoricalArchiveConfig>,
-}
-
-/// An explicit retention class assignment for a historical activation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct HistoricalArchiveConfig {
-    pub epoch: NonZeroU64,
-    pub retention_classes: BTreeSet<RetentionClass>,
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Default for NetworkConfig {
@@ -226,6 +210,7 @@ impl Default for NetworkConfig {
             security: None,
             enable_auto_membership: false,
             web_ui: WebUiMode::Observability,
+            cors_allowed_origins: Vec::new(),
         }
     }
 }
@@ -250,6 +235,12 @@ impl NetworkConfig {
             strata_proto::peer_codec::validate_identifier("replicas", replica)
                 .context("invalid network.replicas entry")?;
         }
+        for origin in &self.cors_allowed_origins {
+            anyhow::ensure!(
+                !origin.contains('\r') && !origin.contains('\n'),
+                "network.cors_allowed_origins entries must not contain CR/LF"
+            );
+        }
         Ok(())
     }
 }
@@ -257,15 +248,12 @@ impl NetworkConfig {
 fn default_listen_addr() -> String {
     DEFAULT_LISTEN_ADDR.to_owned()
 }
-
 fn default_partition_id() -> String {
     DEFAULT_PARTITION_ID.to_owned()
 }
-
 fn default_namespace() -> String {
     DEFAULT_NAMESPACE.to_owned()
 }
-
 fn default_keyspace() -> String {
     DEFAULT_KEYSPACE.to_owned()
 }

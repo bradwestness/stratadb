@@ -340,6 +340,7 @@ async fn console_catalog_lists_multi_namespace_schemas_and_respects_rbac() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn console_cluster_exposes_discovered_sibling_nodes_and_redacts_addresses_under_auth() {
     strata_server::security::ensure_crypto_provider();
     let shared_dir = TempDir::new().unwrap();
@@ -415,7 +416,8 @@ async fn console_cluster_exposes_discovered_sibling_nodes_and_redacts_addresses_
         .unwrap();
     assert!(metrics.contains("strata_cluster_live_nodes{node_id=\"node-1\"} 2"));
 
-    // Enable OIDC auth: unauthenticated /v1/console/cluster redacts advertise_addr.
+    // Enable OIDC auth: unauthenticated /v1/console/cluster hides topology (`auth_required: true`),
+    // and invalid bearer tokens are rejected with 401 Unauthorized.
     let verifier = JwtVerifier::new(OidcVerifierConfig {
         issuer: "https://issuer.example".to_owned(),
         audience: "stratadb".to_owned(),
@@ -433,7 +435,7 @@ async fn console_cluster_exposes_discovered_sibling_nodes_and_redacts_addresses_
             },
         ))
         .await;
-    let redacted = parse_json(
+    let unauth = parse_json(
         client
             .get(format!("{base1}/v1/console/cluster"))
             .send()
@@ -441,9 +443,17 @@ async fn console_cluster_exposes_discovered_sibling_nodes_and_redacts_addresses_
             .unwrap(),
     )
     .await;
-    for n in redacted["nodes"].as_array().unwrap() {
-        assert_eq!(n["advertise_addr"], "");
-    }
+    assert_eq!(unauth["auth_required"], true);
+    assert_eq!(unauth["self_node_id"], "");
+    assert_eq!(unauth["nodes"].as_array().unwrap().len(), 0);
+
+    let bogus_resp = client
+        .get(format!("{base1}/v1/console/cluster"))
+        .header("authorization", "Bearer not-a-valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bogus_resp.status().as_u16(), 401);
 
     node2.shutdown().await.unwrap();
     node1.shutdown().await.unwrap();

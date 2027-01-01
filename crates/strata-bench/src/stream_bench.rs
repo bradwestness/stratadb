@@ -11,7 +11,7 @@ use stratadb_client::{
     KeyElement, KeyPattern, KeyspaceRef, PutOptions, StrataClient, WatchItemEvent, WatchOptions,
 };
 
-use crate::metrics::{BenchReport, LatencyHistogram, ServerMetricsSnapshot, scrape_server_metrics};
+use crate::metrics::{BenchReport, LatencyHistogram};
 use crate::target::BenchTarget;
 use crate::task_group::TaskGroupGuard;
 
@@ -50,7 +50,7 @@ async fn run_with_sync_timeout(
     args: &StreamBenchArgs,
     sync_timeout: Duration,
 ) -> Result<BenchReport> {
-    let before = scrape_optional_metrics(target.metrics_url.as_deref()).await;
+    let before = target.scrape_metrics().await;
 
     // Seed one matching doc so include_initial exercises initial snapshot cut handoff.
     target
@@ -115,7 +115,7 @@ async fn run_with_sync_timeout(
     let sub_results = sub_handles.join_all().await?;
     let (e2e_hist, sub_err) = merge_worker_results(sub_results);
 
-    let after = scrape_optional_metrics(target.metrics_url.as_deref()).await;
+    let after = target.scrape_metrics().await;
 
     Ok(BenchReport {
         workload: format!(
@@ -136,13 +136,6 @@ async fn run_with_sync_timeout(
             e2e_hist.count()
         )],
     })
-}
-
-async fn scrape_optional_metrics(url: Option<&str>) -> Option<ServerMetricsSnapshot> {
-    match url {
-        Some(u) => scrape_server_metrics(u).await,
-        None => None,
-    }
 }
 
 fn merge_worker_results(results: Vec<(LatencyHistogram, u64)>) -> (LatencyHistogram, u64) {

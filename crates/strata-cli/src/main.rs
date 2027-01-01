@@ -1,8 +1,12 @@
-//! StrataDB operator CLI (`check-substrate`, `init`, `local`, `inspect`, and `dr`).
+//! StrataDB operator CLI (`check-substrate`, `init`, `local`, `inspect`, `dr`, and admin ops).
 
+mod admin;
+mod admin_catalog;
 mod dr;
 mod inspect;
 mod local;
+mod rpc_client;
+mod schema_file;
 mod target;
 
 use std::path::PathBuf;
@@ -26,6 +30,8 @@ use crate::target::{
 #[derive(Debug, Parser)]
 #[command(name = "strata-cli", about = "StrataDB operator and substrate tool")]
 struct Cli {
+    #[command(flatten)]
+    auth: rpc_client::ConnectionAuthArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,12 +42,32 @@ enum Command {
     CheckSubstrate(CheckSubstrateArgs),
     /// Certifies a store, writes the initial cluster generation marker, and generates `strata.toml`.
     Init(InitArgs),
-    /// One-command local multi-node cluster orchestration (`local up/status/down`).
+    /// Generates local multi-node cluster configs and manifests (`local up/status/down`).
     Local(local::LocalArgs),
     /// JSON-lines (`NDJSON`) health, document, scan, and key-encoding inspector.
     Inspect(inspect::InspectArgs),
     /// Cross-region DR status, freeze, promote, and planned RPO-0 switchover orchestration.
     Dr(dr::DrArgs),
+    /// Marks a node as draining (or resumes normal placement) with an audit record.
+    Drain(admin::DrainArgs),
+    /// Reads or updates the cluster rolling-upgrade automation gate.
+    UpgradeGate(admin::UpgradeGateArgs),
+    /// Verifies head, manifest, and SST SHA-256 integrity for a partition.
+    Scrub(admin::ScrubArgs),
+    /// Restores documents up to a point-in-time microsecond timestamp (`RestoreToPoint`).
+    RestoreToPoint(admin::RestoreToPointArgs),
+    /// Cold-restores cluster artifacts from a secondary DR object store (`RestoreCluster`).
+    RestoreCluster(admin::RestoreClusterArgs),
+    /// Break-glass operator partition head epoch bump and ownership transfer (`UnsafeRecover`).
+    UnsafeRecover(admin::UnsafeRecoverArgs),
+    /// Triggers a live metadata-only partition split (`SplitPartition`).
+    Split(admin::SplitArgs),
+    /// Declarative schema-as-code plan and apply (`schema apply`).
+    Schema(admin_catalog::SchemaArgs),
+    /// Keyspace lifecycle administration (`keyspace list|describe|drop|undrop`).
+    Keyspace(admin_catalog::KeyspaceArgs),
+    /// Consumer-group administration (`consumer list|drop`).
+    Consumer(admin_catalog::ConsumerArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -160,12 +186,23 @@ pub(crate) struct InitArgs {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let auth = cli.auth;
     match cli.command {
         Command::CheckSubstrate(args) => run_check_substrate(args).await,
         Command::Init(args) => run_init(args).await,
         Command::Local(args) => local::run_local(args),
-        Command::Inspect(args) => inspect::run_inspect(args).await,
-        Command::Dr(args) => dr::run_dr(args).await,
+        Command::Inspect(args) => inspect::run_inspect(args, &auth).await,
+        Command::Dr(args) => dr::run_dr(args, &auth).await,
+        Command::Drain(args) => admin::run_drain(args, &auth).await,
+        Command::UpgradeGate(args) => admin::run_upgrade_gate(args, &auth).await,
+        Command::Scrub(args) => admin::run_scrub(args, &auth).await,
+        Command::RestoreToPoint(args) => admin::run_restore_to_point(args, &auth).await,
+        Command::RestoreCluster(args) => admin::run_restore_cluster(args, &auth).await,
+        Command::UnsafeRecover(args) => admin::run_unsafe_recover(args, &auth).await,
+        Command::Split(args) => admin::run_split(args, &auth).await,
+        Command::Schema(args) => admin_catalog::run_schema(args, &auth).await,
+        Command::Keyspace(args) => admin_catalog::run_keyspace(args, &auth).await,
+        Command::Consumer(args) => admin_catalog::run_consumer(args, &auth).await,
     }
 }
 

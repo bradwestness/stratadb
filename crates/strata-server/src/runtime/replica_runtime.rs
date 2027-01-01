@@ -62,6 +62,8 @@ pub(super) async fn start_read_replica(
         None,
     );
     ctx.web_ui = cfg.network.web_ui;
+    ctx.cors_allowed_origins
+        .clone_from(&cfg.network.cors_allowed_origins);
     ctx.dr_config = cfg.dr.clone();
     ctx.read_replica = Some(replica);
     ctx.metrics.dr.set_role(DrRole::ReadReplica);
@@ -84,6 +86,12 @@ pub(super) async fn start_read_replica(
         Arc::clone(&ctx),
         ctx.subscribe_shutdown(),
     ));
+    bg_tasks.push(
+        crate::grpc::admin_service::access_ops::spawn_rbac_sync_task(
+            Arc::clone(&ctx),
+            ctx.subscribe_shutdown(),
+        ),
+    );
     if let Some(witness_task) = super::witness_runtime::start_replica_witness_task(
         &ctx,
         cfg.network.security.as_deref(),

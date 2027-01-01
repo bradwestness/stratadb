@@ -23,6 +23,7 @@ use super::{HttpAuth, HttpResponse};
 
 const CONSOLE_CSS: &str = include_str!("inspector/console.css");
 const CONSOLE_JS: &str = include_str!("inspector/console.js");
+const CONSOLE_SHELL_HTML: &str = include_str!("inspector/console_shell.html");
 const EXPLORER_CEL_JS: &str = include_str!("inspector/console_explorer_cel.js");
 const EXPLORER_JS: &str = include_str!("inspector/console_explorer.js");
 const BRAND_ICON_PNG: &[u8] = include_bytes!("inspector/icon.png");
@@ -177,7 +178,7 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
 
 /// Serves `GET /v1/console/cluster` from the node's in-memory zero-seed peer discovery cache
 /// without issuing any extra object-store calls or inter-node RPCs.
-pub(super) fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> HttpResponse {
+pub(super) async fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> HttpResponse {
     if ctx.web_ui == WebUiMode::Disabled {
         return HttpResponse::json(
             404,
@@ -189,8 +190,25 @@ pub(super) fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> Ht
             }),
         );
     }
-    let redact_addrs =
-        ctx.is_auth_enabled_fast() && auth.auth_header.is_none() && auth.peer_cert.is_none();
+    if ctx.is_auth_enabled_fast() {
+        if auth.auth_header.is_none() && auth.peer_cert.is_none() {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "self_node_id": "",
+                    "nodes": [],
+                    "auth_required": true
+                }),
+            );
+        }
+        if let Err(status) = ctx
+            .verify_http_caller(auth.auth_header, auth.peer_cert)
+            .await
+        {
+            return super::codec::status_to_http(&status);
+        }
+    }
     let mut peers = ctx.peer_discovery.snapshot();
     peers.sort_by(|a, b| {
         (b.node_id == ctx.node_id)
@@ -211,7 +229,7 @@ pub(super) fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> Ht
                 "node_id": p.node_id,
                 "is_self": is_self,
                 "zone": p.zone,
-                "advertise_addr": if redact_addrs { "" } else { p.advertise_addr.as_str() },
+                "advertise_addr": p.advertise_addr.as_str(),
                 "live": p.live,
                 "draining": p.capabilities.draining,
                 "profiles": profiles,
@@ -227,7 +245,7 @@ pub(super) fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>) -> Ht
             "node_id": ctx.node_id,
             "is_self": true,
             "zone": ctx.zone,
-            "advertise_addr": if redact_addrs { "" } else { ctx.advertise_addr.as_str() },
+            "advertise_addr": ctx.advertise_addr.as_str(),
             "live": ctx.is_ready(),
             "draining": ctx.is_draining(),
             "profiles": [],
@@ -282,161 +300,6 @@ fn render_console_html(mode: WebUiMode) -> String {
         .replace("__CONSOLE_JS__", CONSOLE_JS)
         .replace("__EXPLORER_SCRIPT__", &explorer_script)
 }
-
-const CONSOLE_SHELL_HTML: &str = r#"<!doctype html>
-<html lang="en" data-theme="dark">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>StrataDB Inspector &amp; Observability Console</title>
-<link rel="icon" href="/assets/icon.png" type="image/png" />
-<style>__CONSOLE_CSS__</style>
-</head>
-<body data-mode="__MODE_ATTR__">
-<header class="topbar">
-  <div class="brand-group">
-    <div class="brand">
-      <img class="brand-mark" src="/assets/icon.png" alt="StrataDB" width="28" height="28" />
-      <span>StrataDB</span>
-    </div>
-    <span class="pill glacier">__MODE_BADGE__</span>
-    <nav class="tabs" aria-label="Console Views">
-      <button class="tab-btn active" data-view="view-obs"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>Observability</button>
-      __EXPLORER_TAB__
-    </nav>
-  </div>
-  <div class="controls">
-    <span id="nodeMeta" class="card-meta">connecting...</span>
-    <span id="statusPill" class="pill"><span class="dot"></span>CONNECTING</span>
-    <button id="authBtn" class="btn" style="display:none"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Auth</button>
-    <label id="refreshWrap" class="refresh-wrap live" title="Auto-refresh interval (pauses automatically when tab is hidden)">
-      <span class="live-dot"></span>
-      <select id="refreshSelect" class="refresh-select" aria-label="Auto-refresh interval">
-        <option value="2000" selected>Live 2s</option>
-        <option value="5000">Live 5s</option>
-        <option value="15000">Live 15s</option>
-        <option value="0">Paused</option>
-      </select>
-    </label>
-    <button id="refreshBtn" class="btn" aria-label="Refresh"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>
-    <button id="themeBtn" class="btn" aria-label="Toggle theme"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
-  </div>
-</header>
-<div id="authDrawer" class="auth-drawer">
-  <span class="card-meta">Bearer JWT (kept in memory only):</span>
-  <input id="tokenInput" class="input" type="password" placeholder="paste JWT token..." style="flex:1;max-width:460px" />
-  <button id="applyTokenBtn" class="btn primary">Apply</button>
-</div>
-<main class="shell">
-  <section id="view-obs" class="view active">
-    <div class="kpi-grid">
-      <div class="kpi"><div class="kpi-label"><span>Partitions</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></div><div id="kpiStatus" class="kpi-val">0</div><div id="kpiStatusSub" class="kpi-sub">in-flight RPCs: 0</div></div>
-      <div class="kpi"><div class="kpi-label"><span>Write p99</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></div><div id="kpiWrite" class="kpi-val">n/a</div><div id="kpiWriteSub" class="kpi-sub">0 writes</div></div>
-      <div class="kpi"><div class="kpi-label"><span>Read p99</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div><div id="kpiRead" class="kpi-val">n/a</div><div id="kpiReadSub" class="kpi-sub">0 reads</div></div>
-      <div class="kpi"><div class="kpi-label"><span>Archive Upload Lag</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg></div><div id="kpiLag" class="kpi-val">0 ms</div><div id="kpiLagSub" class="kpi-sub">fold lag 0 · DR queue 0</div></div>
-      <div class="kpi"><div class="kpi-label"><span>Memtable &amp; Journal</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div><div id="kpiMem" class="kpi-val">0 B</div><div id="kpiMemSub" class="kpi-sub">journal 0 B</div></div>
-    </div>
-
-    <div class="resource-grid">
-      <div class="res-card">
-        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>CPU</span><span id="resCpuVal" class="res-val">n/a</span></div>
-        <div class="res-bar-track"><div id="resCpuBar" class="res-bar-fill" style="width:0%"></div></div>
-        <div id="resCpuSub" class="res-sub">proc n/a · 0 cores</div>
-      </div>
-      <div class="res-card">
-        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 19v-3"/><path d="M10 19v-3"/><path d="M14 19v-3"/><path d="M18 19v-3"/><path d="M8 11V9"/><path d="M16 11V9"/><path d="M12 11V9"/><path d="M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z"/></svg>Memory</span><span id="resMemVal" class="res-val">n/a</span></div>
-        <div class="res-bar-track"><div id="resMemBar" class="res-bar-fill" style="width:0%"></div></div>
-        <div id="resMemSub" class="res-sub">node RSS n/a</div>
-      </div>
-      <div class="res-card">
-        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>Data Volume</span><span id="resDiskVal" class="res-val">n/a</span></div>
-        <div class="res-bar-track"><div id="resDiskBar" class="res-bar-fill" style="width:0%"></div></div>
-        <div id="resDiskSub" class="res-sub">free n/a</div>
-      </div>
-      <div class="res-card">
-        <div class="res-top"><span class="res-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Process Uptime</span><span id="resUptimeVal" class="res-val">0s</span></div>
-        <div class="res-bar-track"><div class="res-bar-fill" style="width:100%;opacity:0.45"></div></div>
-        <div id="resUptimeSub" class="res-sub">2s cached /metrics sampler</div>
-      </div>
-    </div>
-
-    <div class="grid-wide">
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><rect width="4" height="7" x="7" y="10" rx="1"/><rect width="4" height="12" x="15" y="5" rx="1"/></svg>Latency Distribution</h2>
-          <span id="lastUpdated" class="card-meta">live</span>
-        </div>
-        <div class="hist-split">
-          <div><div class="hist-head"><span class="hist-name">Writes</span><span id="writeHistStats" class="hist-stats">--</span></div><div id="writeHist"></div></div>
-          <div><div class="hist-head"><span class="hist-name">Reads &amp; Queries</span><span id="readHistStats" class="hist-stats">--</span></div><div id="readHist"></div></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/></svg>RPC Throughput &amp; Reliability</h2>
-          <a href="/metrics" target="_blank" class="card-meta" style="color:var(--glacier);text-decoration:none">/metrics</a>
-        </div>
-        <table><thead><tr><th>Method</th><th class="num">OK</th><th class="num">Error</th></tr></thead><tbody id="rpcBody"></tbody></table>
-        <div class="signal-grid">
-          <div class="signal-box"><div class="signal-lbl">Failovers</div><div id="sigFailovers" class="signal-val">0</div></div>
-          <div class="signal-box"><div class="signal-lbl">Shrink / Regrow</div><div id="sigMembership" class="signal-val">0</div></div>
-          <div class="signal-box"><div class="signal-lbl">Backpressure</div><div id="sigBackpressure" class="signal-val">0</div></div>
-          <div class="signal-box"><div class="signal-lbl">MOVED Redirects</div><div id="sigMoved" class="signal-val">0</div></div>
-          <div class="signal-box"><div class="signal-lbl">Auth Denials</div><div id="sigAuthDenied" class="signal-val">0</div></div>
-          <div class="signal-box"><div class="signal-lbl">Object Store</div><div id="sigStoreOps" class="signal-val">0 / 0 err</div></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="grid-wide">
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>Hosted Partitions</h2>
-          <span id="catalogSummary" class="card-meta">0 namespace(s)</span>
-        </div>
-        <table><thead><tr><th>Partition</th><th>State</th><th class="num">Epoch</th><th class="num">Replication</th><th class="num">Memtable</th><th class="num">Fold Lag</th></tr></thead><tbody id="partBody"></tbody></table>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>Index Advice</h2>
-          <span class="card-meta">GetIndexAdvice</span>
-        </div>
-        <div id="adviceList"><div class="empty-state">Loading recommendations...</div></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>Disaster Recovery &amp; Cross-Region Replication</h2>
-        <span id="drSummary" class="card-meta">active</span>
-      </div>
-      <div class="signal-grid">
-        <div class="signal-box"><div class="signal-lbl">DR Role</div><div id="drRoleVal" class="signal-val">Active</div></div>
-        <div class="signal-box"><div class="signal-lbl">Write Gate</div><div id="drGateVal" class="signal-val">Open</div></div>
-        <div class="signal-box"><div class="signal-lbl">Mirror Queue / Flushes</div><div id="drMirrorVal" class="signal-val">0 pending</div></div>
-        <div class="signal-box"><div class="signal-lbl">Replica Lag</div><div id="drLagVal" class="signal-val">n/a</div></div>
-        <div class="signal-box"><div class="signal-lbl">Witness Lease</div><div id="drWitnessVal" class="signal-val">Not configured</div></div>
-        <div class="signal-box"><div class="signal-lbl">Auto-Promotions</div><div id="drPromoVal" class="signal-val">0</div></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>Cluster Nodes</h2>
-        <span id="clusterSummary" class="card-meta">discovering...</span>
-      </div>
-      <table><thead><tr><th>Node</th><th>Zone</th><th>State</th><th>Profiles</th><th class="num">Incarnation / HB</th><th>Address</th></tr></thead><tbody id="clusterBody"></tbody></table>
-    </div>
-  </section>
-  __EXPLORER_VIEW__
-</main>
-<script>__CONSOLE_JS__</script>
-__EXPLORER_SCRIPT__
-</body>
-</html>
-"#;
 
 const EXPLORER_VIEW_HTML: &str = r#"
   <section id="view-explorer" class="view">

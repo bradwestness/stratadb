@@ -143,23 +143,32 @@ pub fn ensure_crypto_provider() {
 
 /// Builds a `tonic` [`ServerTlsConfig`] from a validated [`TlsConfig`] (supporting TLS & mTLS).
 pub fn build_tonic_server_tls(cfg: &TlsConfig) -> Result<Option<ServerTlsConfig>> {
-    build_tonic_server_tls_with_extra_ca(cfg, None)
+    build_tonic_server_tls_with_ca(cfg, None, false)
 }
 
 fn build_tonic_server_tls_for_security(sec: &SecurityConfig) -> Result<Option<ServerTlsConfig>> {
-    let extra_peer_ca = if sec.tls.require_client_cert
-        && sec.peer_tls.client_ca_path.as_deref() != sec.tls.client_ca_path.as_deref()
-    {
-        sec.peer_tls.client_ca_path.as_deref()
+    if sec.tls.require_client_cert {
+        let extra_peer_ca =
+            if sec.peer_tls.client_ca_path.as_deref() == sec.tls.client_ca_path.as_deref() {
+                None
+            } else {
+                sec.peer_tls.client_ca_path.as_deref()
+            };
+        build_tonic_server_tls_with_ca(&sec.tls, extra_peer_ca, false)
+    } else if sec.peer_tls.require_client_cert {
+        // OIDC + peer mTLS on shared gRPC listener: accept optional client certificates signed
+        // by `peer_tls.client_ca_path` so external OIDC clients connect without a client cert
+        // while `authorize_peer_grpc` strictly enforces peer mTLS on `PeerReplication` RPCs.
+        build_tonic_server_tls_with_ca(&sec.tls, sec.peer_tls.client_ca_path.as_deref(), true)
     } else {
-        None
-    };
-    build_tonic_server_tls_with_extra_ca(&sec.tls, extra_peer_ca)
+        build_tonic_server_tls_with_ca(&sec.tls, None, false)
+    }
 }
 
-fn build_tonic_server_tls_with_extra_ca(
+fn build_tonic_server_tls_with_ca(
     cfg: &TlsConfig,
-    extra_ca_path: Option<&Path>,
+    peer_ca_path: Option<&Path>,
+    client_auth_optional: bool,
 ) -> Result<Option<ServerTlsConfig>> {
     if !cfg.is_enabled() {
         return Ok(None);
@@ -172,7 +181,16 @@ fn build_tonic_server_tls_with_extra_ca(
         .with_context(|| format!("read TLS cert {}", cert_path.display()))?;
     let key_pem =
         std::fs::read(key_path).with_context(|| format!("read TLS key {}", key_path.display()))?;
-    let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem));
+    let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem));
+    attach_server_client_ca(tls, cfg, peer_ca_path, client_auth_optional).map(Some)
+}
+
+fn attach_server_client_ca(
+    tls: ServerTlsConfig,
+    cfg: &TlsConfig,
+    peer_ca_path: Option<&Path>,
+    client_auth_optional: bool,
+) -> Result<ServerTlsConfig> {
     if cfg.require_client_cert {
         let ca_path = cfg
             .client_ca_path
@@ -180,7 +198,7 @@ fn build_tonic_server_tls_with_extra_ca(
             .context("missing tls.client_ca_path for mTLS")?;
         let mut ca_pem = std::fs::read(ca_path)
             .with_context(|| format!("read TLS client CA {}", ca_path.display()))?;
-        if let Some(extra_path) = extra_ca_path {
+        if let Some(extra_path) = peer_ca_path {
             let extra_pem = std::fs::read(extra_path)
                 .with_context(|| format!("read peer TLS client CA {}", extra_path.display()))?;
             if !ca_pem.ends_with(b"\n") {
@@ -188,9 +206,17 @@ fn build_tonic_server_tls_with_extra_ca(
             }
             ca_pem.extend_from_slice(&extra_pem);
         }
-        tls = tls.client_ca_root(Certificate::from_pem(ca_pem));
+        return Ok(tls.client_ca_root(Certificate::from_pem(ca_pem)));
     }
-    Ok(Some(tls))
+    if client_auth_optional {
+        let ca_path = peer_ca_path.context("missing peer_tls.client_ca_path for peer mTLS")?;
+        let ca_pem = std::fs::read(ca_path)
+            .with_context(|| format!("read peer TLS client CA {}", ca_path.display()))?;
+        return Ok(tls
+            .client_ca_root(Certificate::from_pem(ca_pem))
+            .client_auth_optional(true));
+    }
+    Ok(tls)
 }
 
 /// Builds a [`PeerClientTlsConfig`] from `[network.security.peer_tls]` (or falls back to

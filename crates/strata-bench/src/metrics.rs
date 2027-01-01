@@ -248,11 +248,34 @@ fn us_to_ms(us: u64) -> f64 {
 
 /// Scrapes `GET <metrics_url>` (e.g. `http://127.0.0.1:8080/metrics`) for StrataDB server gauges.
 pub async fn scrape_server_metrics(metrics_url: &str) -> Option<ServerMetricsSnapshot> {
+    scrape_server_metrics_with_tls(metrics_url, None).await
+}
+
+/// Scrapes `GET <metrics_url>` with optional custom CA / mTLS client identity.
+pub async fn scrape_server_metrics_with_tls(
+    metrics_url: &str,
+    tls: Option<&stratadb_client::ClientTlsConfig>,
+) -> Option<ServerMetricsSnapshot> {
     strata_server::security::ensure_crypto_provider();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    if let Some(cfg) = tls {
+        if let Some(ca_pem) = &cfg.ca_cert_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(ca_pem).ok()?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        if let (Some(cert_pem), Some(key_pem)) = (&cfg.client_cert_pem, &cfg.client_key_pem) {
+            let mut combined = cert_pem.clone();
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(key_pem);
+            let identity = reqwest::Identity::from_pem(&combined).ok()?;
+            builder = builder.identity(identity);
+        }
+    }
+    let client = builder.build().ok()?;
     let body = client
         .get(metrics_url)
         .send()
