@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use crate::credentials::{DEFAULT_TOKEN_TTL, METADATA_TIMEOUT, REFRESH_SKEW, get_or_init_http};
-use crate::http::{DEFAULT_KMS_TIMEOUT, HttpMethod, KmsHttpClient, provider_http_error};
+use crate::http::{
+    DEFAULT_KMS_TIMEOUT, HttpMethod, KmsHttpClient, provider_http_error, validate_metadata_url,
+};
 use crate::{KmsError, KmsSecret};
 
 /// Resolved AWS `SigV4` credential tuple (`access_key_id`, `secret_access_key`, optional session token).
@@ -117,6 +119,7 @@ fn fetch_aws_irsa(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com/"));
+    let _ = validate_metadata_url(&sts_endpoint, &[], "AWS_STS_ENDPOINT")?;
     let session_name = std::env::var("AWS_ROLE_SESSION_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -178,6 +181,11 @@ fn resolve_ecs_credentials_url() -> Option<String> {
 }
 
 fn fetch_aws_ecs(http: &KmsHttpClient, url: &str) -> Result<(AwsCredentials, Duration), KmsError> {
+    let _ = validate_metadata_url(
+        url,
+        &["169.254.170.2", "169.254.170.23"],
+        "AWS_CONTAINER_CREDENTIALS",
+    )?;
     let mut headers = Vec::new();
     if let Ok(auth) = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN")
         && !auth.trim().is_empty()
@@ -197,6 +205,11 @@ fn fetch_aws_imdsv2(http: &KmsHttpClient) -> Result<(AwsCredentials, Duration), 
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "http://169.254.169.254".to_owned());
     let base = base.trim_end_matches('/');
+    let _ = validate_metadata_url(
+        base,
+        &["169.254.169.254", "fd00:ec2::254"],
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    )?;
     let tok_resp = http.request_bytes(
         HttpMethod::Put,
         format!("{base}/latest/api/token"),
@@ -225,9 +238,16 @@ fn fetch_aws_imdsv2(http: &KmsHttpClient) -> Result<(AwsCredentials, Duration), 
         .next()
         .map_or_default(str::trim)
         .to_owned();
-    if role.is_empty() {
+    if role.is_empty()
+        || role.contains('/')
+        || role.contains('\\')
+        || role.contains('?')
+        || role.contains('#')
+        || role == "."
+        || role == ".."
+    {
         return Err(KmsError::Credentials(
-            "AWS IMDSv2 returned empty IAM role".to_owned(),
+            "AWS IMDSv2 returned invalid or empty IAM role".to_owned(),
         ));
     }
     let cred_resp = http.request_bytes(

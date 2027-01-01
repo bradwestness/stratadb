@@ -46,9 +46,60 @@ pub(super) fn handle_console(ctx: &Arc<ServerContext>) -> HttpResponse {
         .push(("X-Content-Type-Options".to_owned(), "nosniff".to_owned()));
     resp.extra_headers.push((
         "Content-Security-Policy".to_owned(),
-        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'".to_owned(),
+        "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'".to_owned(),
     ));
     resp
+}
+
+/// Serves embedded console stylesheet and JS bundles under `/assets/*` with strict `nosniff`
+/// headers so the web console CSP can enforce `script-src 'self'` without `'unsafe-inline'`.
+pub(super) fn handle_static_asset(ctx: &Arc<ServerContext>, path: &str) -> HttpResponse {
+    if path == "/assets/icon.png" {
+        return handle_icon(ctx);
+    }
+    if ctx.web_ui == WebUiMode::Disabled {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            &json!({
+                "code": "NotFound",
+                "reason": "WEB_UI_DISABLED",
+                "message": "built-in web console is disabled on this node"
+            }),
+        );
+    }
+    let show_explorer = matches!(ctx.web_ui, WebUiMode::ReadOnly | WebUiMode::Full);
+    let (content_type, body): (&'static str, &'static str) = match path {
+        "/assets/console.css" => ("text/css; charset=utf-8", CONSOLE_CSS),
+        "/assets/console.js" => ("application/javascript; charset=utf-8", CONSOLE_JS),
+        "/assets/console_explorer_cel.js" if show_explorer => {
+            ("application/javascript; charset=utf-8", EXPLORER_CEL_JS)
+        }
+        "/assets/console_explorer.js" if show_explorer => {
+            ("application/javascript; charset=utf-8", EXPLORER_JS)
+        }
+        _ => {
+            return HttpResponse::json(
+                404,
+                "Not Found",
+                &json!({
+                    "code": "NotFound",
+                    "reason": "ASSET_NOT_FOUND",
+                    "message": format!("console asset {path} is not enabled")
+                }),
+            );
+        }
+    };
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type,
+        extra_headers: vec![
+            ("Cache-Control".to_owned(), "public, max-age=300".to_owned()),
+            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ],
+        body: body.as_bytes().to_vec(),
+    }
 }
 
 /// Serves the embedded StrataDB brand icon at `GET /assets/icon.png` and `GET /favicon.ico`.
@@ -104,26 +155,48 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
         );
     }
     let auth_enabled = ctx.is_auth_enabled_fast();
-    if auth_enabled && auth.auth_header.is_none() && auth.peer_cert.is_none() {
-        return HttpResponse::json(
-            200,
-            "OK",
-            &json!({ "namespaces": [], "auth_required": true }),
-        );
-    }
-    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let bootstrap_allowed = !auth_enabled
-        || ctx
-            .authorize_http_header(
-                auth.auth_header,
-                auth.peer_cert,
-                &ctx.namespace,
-                Some(&ctx.keyspace),
-                AccessLevel::Read,
-            )
+    let verified_caller = if auth_enabled {
+        if auth.auth_header.is_none() && auth.peer_cert.is_none() {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({ "namespaces": [], "auth_required": true }),
+            );
+        }
+        match ctx
+            .verify_http_caller(auth.auth_header, auth.peer_cert)
             .await
-            .is_ok();
-    if bootstrap_allowed {
+        {
+            Ok(caller) => caller,
+            Err(status) => return super::codec::status_to_http(&status),
+        }
+    } else {
+        None
+    };
+
+    let active_schemas: Vec<_> =
+        match list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation()).await {
+            Ok(schemas) => schemas
+                .into_iter()
+                .filter(|s| s.state == KeyspaceState::Active)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+    let mut targets = Vec::with_capacity(1 + active_schemas.len());
+    targets.push((ctx.namespace.clone(), Some(ctx.keyspace.clone())));
+    for s in &active_schemas {
+        targets.push((s.namespace.clone(), Some(s.keyspace.clone())));
+    }
+    let allowed = if let Some(ref caller) = verified_caller {
+        ctx.check_verified_caller_access(caller, &targets, AccessLevel::Read)
+            .await
+    } else {
+        vec![true; targets.len()]
+    };
+
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if allowed.first().copied().unwrap_or(false) {
         grouped
             .entry(ctx.namespace.clone())
             .or_default()
@@ -134,40 +207,23 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
                 "indexes": 0,
             }));
     }
-    if let Ok(schemas) = list_all_keyspace_schemas(ctx.env.primary_store(), ctx.generation()).await
-    {
-        for schema in schemas {
-            if schema.state != KeyspaceState::Active {
-                continue;
-            }
-            if auth_enabled
-                && ctx
-                    .authorize_http_header(
-                        auth.auth_header,
-                        auth.peer_cert,
-                        &schema.namespace,
-                        Some(&schema.keyspace),
-                        AccessLevel::Read,
-                    )
-                    .await
-                    .is_err()
-            {
-                continue;
-            }
-            let levels: Vec<Value> = schema
-                .key_levels
-                .iter()
-                .map(|l| json!({ "name": l.name, "level_type": format!("{:?}", l.level_type) }))
-                .collect();
-            let entry = grouped.entry(schema.namespace.clone()).or_default();
-            entry.retain(|item| item["name"] != schema.keyspace);
-            entry.push(json!({
-                "name": schema.keyspace,
-                "tier_profile": format!("{:?}", schema.tier_profile),
-                "key_levels": levels,
-                "indexes": schema.indexes.len(),
-            }));
+    for (idx, schema) in active_schemas.into_iter().enumerate() {
+        if !allowed.get(idx + 1).copied().unwrap_or(false) {
+            continue;
         }
+        let levels: Vec<Value> = schema
+            .key_levels
+            .iter()
+            .map(|l| json!({ "name": l.name, "level_type": format!("{:?}", l.level_type) }))
+            .collect();
+        let entry = grouped.entry(schema.namespace.clone()).or_default();
+        entry.retain(|item| item["name"] != schema.keyspace);
+        entry.push(json!({
+            "name": schema.keyspace,
+            "tier_profile": format!("{:?}", schema.tier_profile),
+            "key_levels": levels,
+            "indexes": schema.indexes.len(),
+        }));
     }
     let namespaces: Vec<Value> = grouped
         .into_iter()
@@ -203,7 +259,7 @@ pub(super) async fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
             );
         }
         if let Err(status) = ctx
-            .verify_http_caller(auth.auth_header, auth.peer_cert)
+            .authorize_http_cluster_admin(auth.auth_header, auth.peer_cert)
             .await
         {
             return super::codec::status_to_http(&status);
@@ -286,19 +342,17 @@ fn render_console_html(mode: WebUiMode) -> String {
         String::new()
     };
     let explorer_script = if show_explorer {
-        format!("<script>{EXPLORER_CEL_JS}</script>\n<script>{EXPLORER_JS}</script>")
+        "<script defer src=\"/assets/console_explorer_cel.js\"></script>\n<script defer src=\"/assets/console_explorer.js\"></script>"
     } else {
-        String::new()
+        ""
     };
 
     CONSOLE_SHELL_HTML
-        .replace("__CONSOLE_CSS__", CONSOLE_CSS)
         .replace("__MODE_ATTR__", mode_attr)
         .replace("__MODE_BADGE__", mode_badge)
         .replace("__EXPLORER_TAB__", explorer_tab)
         .replace("__EXPLORER_VIEW__", &explorer_view)
-        .replace("__CONSOLE_JS__", CONSOLE_JS)
-        .replace("__EXPLORER_SCRIPT__", &explorer_script)
+        .replace("__EXPLORER_SCRIPT__", explorer_script)
 }
 
 const EXPLORER_VIEW_HTML: &str = r#"

@@ -60,6 +60,7 @@ pub async fn ensure_consumer<E: Env>(
     )?;
 
     let recreated = has_live_drop_marker(store, &drop_path, now_ms).await?;
+    enforce_consumer_group_limit(store, &rec_path, &params).await?;
     let (record, created) = upsert_consumer_record(store, &rec_path, &params, now_ms).await?;
 
     provision_internal_keyspace(env, &params, &lease_ks, lease_key_levels()).await?;
@@ -73,6 +74,32 @@ pub async fn ensure_consumer<E: Env>(
         created,
         recreated: created && recreated,
     })
+}
+
+const MAX_CONSUMERS_PER_KEYSPACE: usize = 64;
+
+async fn enforce_consumer_group_limit<S: ObjectStore>(
+    store: &S,
+    rec_path: &ObjectPath,
+    params: &EnsureConsumerParams,
+) -> Result<(), CatalogError> {
+    if !matches!(store.head(rec_path).await, Err(StoreError::NotFound(_))) {
+        return Ok(());
+    }
+    let prefix = consumers_prefix(params.generation, &params.namespace, &params.keyspace)?;
+    let existing = store
+        .list(Some(&prefix), None)
+        .await?
+        .into_iter()
+        .filter(|m| is_direct_child_with_suffix(&prefix, &m.path, ".json"))
+        .count();
+    if existing >= MAX_CONSUMERS_PER_KEYSPACE {
+        return Err(CatalogError::InvalidSchema(format!(
+            "consumer group limit ({MAX_CONSUMERS_PER_KEYSPACE}) exceeded for {}/{}",
+            params.namespace, params.keyspace
+        )));
+    }
+    Ok(())
 }
 
 /// Lists all active consumer groups for `(namespace, keyspace)` with computed idle-drop metadata.

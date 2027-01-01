@@ -2,16 +2,16 @@
 //! reading, configurable CORS response headers, and timed response writing for the
 //! `strata-server` HTTP/JSON + Connect + SSE gateway.
 
-use std::fmt::Write as _;
 use std::time::Duration;
 
-use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
-use crate::grpc::wait_for_shutdown;
+#[path = "wire_response.rs"]
+mod response;
 
-use super::HttpResponse;
+pub(super) use response::{
+    append_cors_headers, run_timed_write, write_cors_preflight, write_http_response,
+};
 
 /// Maximum accepted HTTP request body size (`4 MiB`).
 pub(super) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -23,6 +23,7 @@ const HTTP_BODY_CHUNK_BYTES: usize = 8 * 1024;
 pub(super) const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug)]
 pub(super) struct HttpRequest {
     pub(super) method: String,
     pub(super) path: String,
@@ -170,6 +171,9 @@ fn apply_parsed_header(
             Ok(())
         }
         "origin" => {
+            if headers.origin_header.is_some() {
+                return Err(HttpReadError::bad_request("duplicate Origin header"));
+            }
             headers.origin_header = Some(val.to_owned());
             Ok(())
         }
@@ -193,11 +197,34 @@ fn apply_content_length(
             "duplicate Content-Length header",
         ));
     }
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpReadError::bad_request("invalid Content-Length header"));
+    }
     let parsed = val
         .parse::<usize>()
         .map_err(|_| HttpReadError::bad_request("invalid Content-Length header"))?;
     headers.content_length = Some(parsed);
     Ok(())
+}
+
+fn parse_request_line(line: &str) -> std::result::Result<(String, String), HttpReadError> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.split_ascii_whitespace();
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HttpReadError::bad_request("malformed HTTP request line"));
+    };
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(HttpReadError::bad_request("invalid HTTP method"));
+    }
+    if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(HttpReadError::bad_request("invalid HTTP request target"));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpReadError::bad_request("unsupported HTTP version"));
+    }
+    Ok((method.to_owned(), path.to_owned()))
 }
 
 pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
@@ -206,15 +233,15 @@ pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
     let Some(request_line) = read_line_bounded(reader, MAX_HTTP_HEADER_BYTES).await? else {
         return Ok(None);
     };
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("/").to_owned();
+    let (method, path) = parse_request_line(&request_line)?;
 
     let mut headers = ParsedHeaders::default();
     let mut remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(request_line.len());
     loop {
         let Some(line) = read_line_bounded(reader, remaining.max(1)).await? else {
-            break;
+            return Err(HttpReadError::bad_request(
+                "incomplete HTTP headers: unexpected EOF",
+            ));
         };
         if line == "\r\n" || line == "\n" {
             break;
@@ -349,146 +376,6 @@ async fn read_body_incremental<S: AsyncRead + Unpin>(
         body.extend_from_slice(&chunk[..n]);
     }
     Ok(body)
-}
-
-/// Resolves the `Access-Control-Allow-Origin` header value against `allowed_origins`.
-///
-/// An empty allowlist defaults to same-origin (no `Access-Control-Allow-Origin` header emitted).
-/// When an explicit allowlist is configured, only matching origins (or `*` if explicitly listed)
-/// are emitted.
-pub(super) fn resolve_cors_origin<'a>(
-    allowed_origins: &[String],
-    request_origin: Option<&'a str>,
-) -> Option<&'a str> {
-    if allowed_origins.is_empty() {
-        return None;
-    }
-    if allowed_origins.iter().any(|o| o == "*") {
-        return Some("*");
-    }
-    let origin = request_origin.map(str::trim).filter(|s| !s.is_empty())?;
-    allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-        .then_some(origin)
-}
-
-pub(super) fn append_cors_headers(
-    header: &mut String,
-    allowed_origins: &[String],
-    request_origin: Option<&str>,
-) {
-    if let Some(origin) = resolve_cors_origin(allowed_origins, request_origin) {
-        let _ = write!(header, "Access-Control-Allow-Origin: {origin}\r\n");
-        if origin != "*" {
-            header.push_str("Vary: Origin\r\n");
-        }
-    }
-}
-
-pub(super) async fn run_timed_write<F: Future<Output = std::io::Result<()>>>(
-    shutdown_rx: &mut watch::Receiver<bool>,
-    op: F,
-) -> Result<()> {
-    run_timed_write_with_timeout(shutdown_rx, HTTP_WRITE_TIMEOUT, op).await
-}
-
-pub(super) async fn run_timed_write_with_timeout<F: Future<Output = std::io::Result<()>>>(
-    shutdown_rx: &mut watch::Receiver<bool>,
-    timeout: Duration,
-    op: F,
-) -> Result<()> {
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => anyhow::bail!("HTTP gateway shutting down"),
-        res = tokio::time::timeout(timeout, op) => match res {
-            Ok(io_res) => {
-                io_res?;
-                Ok(())
-            }
-            Err(_) => anyhow::bail!("HTTP write timed out"),
-        }
-    }
-}
-
-pub(super) async fn write_cors_preflight<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    allowed_origins: &[String],
-    request_origin: Option<&str>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    let mut raw = String::from("HTTP/1.1 204 No Content\r\n");
-    append_cors_headers(&mut raw, allowed_origins, request_origin);
-    raw.push_str(
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Connect-Protocol-Version, X-Grpc-Web\r\n\
-         Content-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-    );
-    run_timed_write(shutdown_rx, async {
-        stream.write_all(raw.as_bytes()).await?;
-        stream.flush().await
-    })
-    .await
-}
-
-pub(super) async fn write_http_response<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    resp: &HttpResponse,
-    allowed_origins: &[String],
-    request_origin: Option<&str>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len()
-    );
-    append_cors_headers(&mut header, allowed_origins, request_origin);
-    header.push_str("Access-Control-Expose-Headers: Strata-Filter-Errors\r\n");
-    for (k, v) in &resp.extra_headers {
-        header.push_str(k);
-        header.push_str(": ");
-        header.push_str(v);
-        header.push_str("\r\n");
-    }
-    header.push_str("Connection: close\r\n\r\n");
-    run_timed_write(shutdown_rx, async {
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&resp.body).await?;
-        stream.flush().await
-    })
-    .await
-}
-
-impl HttpResponse {
-    pub(super) fn unsupported_media_type() -> Self {
-        Self::json(
-            415,
-            "Unsupported Media Type",
-            &serde_json::json!({
-                "code": "InvalidArgument",
-                "reason": "UNSUPPORTED_MEDIA_TYPE",
-                "message": "POST RPCs require Content-Type: application/json",
-            }),
-        )
-    }
-
-    pub(super) fn gateway_timeout() -> Self {
-        Self::json(
-            504,
-            "Gateway Timeout",
-            &serde_json::json!({
-                "code": "DeadlineExceeded",
-                "reason": "GATEWAY_TIMEOUT",
-                "message": "HTTP gateway RPC exceeded execution timeout",
-            }),
-        )
-    }
 }
 
 #[cfg(test)]

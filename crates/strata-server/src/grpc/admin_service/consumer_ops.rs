@@ -18,28 +18,48 @@ use tonic::Status;
 use crate::grpc::auth::VerifiedCaller;
 use crate::grpc::{ServerContext, map_catalog_error, map_proto_error, wait_for_shutdown};
 
-pub(super) async fn ensure_consumer_op(
+async fn resolve_consumer_profile(
     ctx: &ServerContext,
-    req: v1::EnsureConsumerRequest,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<v1::EnsureConsumerResponse, Status> {
-    validate_ensure_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
-    let (namespace, keyspace) =
-        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
-    let generation = ctx.generation();
-    let principal = if req.principal.is_empty() {
-        "anonymous".to_owned()
-    } else {
-        req.principal
-    };
-    let consumer_profile = strata_node::catalog::load_keyspace_schema(
+    generation: std::num::NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+) -> Result<strata_node::TierProfile, Status> {
+    match strata_node::catalog::load_keyspace_schema(
         ctx.env.primary_store(),
         generation,
         namespace,
         keyspace,
     )
     .await
-    .map_or(strata_node::TierProfile::Full, |(s, _)| s.tier_profile);
+    {
+        Ok((schema, _)) if schema.state == strata_node::catalog::KeyspaceState::Active => {
+            Ok(schema.tier_profile)
+        }
+        Ok(_) => Err(Status::not_found(format!(
+            "keyspace {namespace}/{keyspace} is not active"
+        ))),
+        Err(_) => Ok(strata_node::TierProfile::Full),
+    }
+}
+
+pub(super) async fn ensure_consumer_op(
+    ctx: &ServerContext,
+    req: v1::EnsureConsumerRequest,
+    caller: Option<&VerifiedCaller>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<v1::EnsureConsumerResponse, Status> {
+    validate_ensure_consumer_request(&req).map_err(|e| map_proto_error(&e))?;
+    let (namespace, keyspace) =
+        validate_keyspace_ref(req.keyspace.as_ref()).map_err(|e| map_proto_error(&e))?;
+    let generation = ctx.generation();
+    let principal = if let Some(verified) = caller {
+        verified.identity.sub.clone()
+    } else if req.principal.is_empty() {
+        "anonymous".to_owned()
+    } else {
+        req.principal
+    };
+    let consumer_profile = resolve_consumer_profile(ctx, generation, namespace, keyspace).await?;
     let (owner_node_id, replica_node_ids) =
         super::placement::plan_dynamic_keyspace_placement(ctx, consumer_profile, true).await?;
     let params = EnsureConsumerParams {

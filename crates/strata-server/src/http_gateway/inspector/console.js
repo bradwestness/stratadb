@@ -410,7 +410,7 @@
       const [hRes, rRes, mRes, cRes] = await Promise.all([
         fetch('/healthz'),
         fetch('/readyz'),
-        fetch('/metrics'),
+        fetch('/metrics', { headers: window.StrataConsole.getAuthHeaders() }),
         fetch('/v1/console/cluster', { headers: window.StrataConsole.getAuthHeaders() }),
       ]);
       state.health = await hRes.json();

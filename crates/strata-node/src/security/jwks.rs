@@ -2,6 +2,7 @@
 //! [`super::JwtVerifier`]. Pure deterministic verification with zero ambient clocks or RNG.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use super::SecurityError;
 use super::jwt::{b64url_decode, ct_eq, hmac_sha256};
+use super::kms::zeroize_bytes;
 
 /// Maximum accepted JWKS JSON document size (`1 MiB`).
 pub const MAX_JWKS_JSON_BYTES: usize = 1024 * 1024;
@@ -17,8 +19,11 @@ pub const MAX_JWKS_JSON_BYTES: usize = 1024 * 1024;
 /// Maximum number of verification keys retained from a single JWKS document.
 pub const MAX_JWKS_KEYS: usize = 256;
 
+/// Minimum symmetric secret length for `HS256` (`oct`) JWKs (256 bits per RFC 7518 §3.2).
+pub const MIN_HS256_SECRET_BYTES: usize = 32;
+
 /// Cryptographic key material used to verify a JWT signature (`HS256`, `RS256`, or `ES256`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum VerificationKey {
     /// Symmetric HMAC-SHA256 shared secret (`alg = "HS256"`).
     Hs256(Vec<u8>),
@@ -26,6 +31,35 @@ pub enum VerificationKey {
     Rs256 { n: Vec<u8>, e: Vec<u8> },
     /// P-256 ECDSA public key coordinates (`x`, `y`), each 32 bytes big-endian (`alg = "ES256"`).
     Es256 { x: Vec<u8>, y: Vec<u8> },
+}
+
+impl fmt::Debug for VerificationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hs256(secret) => f
+                .debug_tuple("Hs256")
+                .field(&format!("<redacted:{}B>", secret.len()))
+                .finish(),
+            Self::Rs256 { n, e } => f
+                .debug_struct("Rs256")
+                .field("n_bytes", &n.len())
+                .field("e_bytes", &e.len())
+                .finish(),
+            Self::Es256 { x, y } => f
+                .debug_struct("Es256")
+                .field("x_bytes", &x.len())
+                .field("y_bytes", &y.len())
+                .finish(),
+        }
+    }
+}
+
+impl Drop for VerificationKey {
+    fn drop(&mut self) {
+        if let Self::Hs256(secret) = self {
+            zeroize_bytes(secret);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,10 +177,10 @@ fn parse_oct_jwk(entry: &JwkEntry) -> Result<Option<VerificationKey>, SecurityEr
         ));
     };
     let secret = b64url_decode(k_b64)?;
-    if secret.is_empty() {
-        return Err(SecurityError::InvalidConfig(
-            "oct JWK secret must be non-empty".to_owned(),
-        ));
+    if secret.len() < MIN_HS256_SECRET_BYTES {
+        return Err(SecurityError::InvalidConfig(format!(
+            "oct JWK secret must be at least {MIN_HS256_SECRET_BYTES} bytes"
+        )));
     }
     Ok(Some(VerificationKey::Hs256(secret)))
 }
@@ -200,5 +234,23 @@ pub(super) fn verify_jws_signature(
         _ => Err(SecurityError::Unauthenticated(format!(
             "unsupported JWT algorithm {alg:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hs256_debug_redacts_secret_and_oct_jwk_enforces_minimum_length() {
+        let key = VerificationKey::Hs256(b"super-secret-32-byte-hmac-key!!!".to_vec());
+        let dbg = format!("{key:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(dbg.contains("<redacted:32B>"));
+
+        // Short 4-byte oct JWK must be rejected.
+        let short_jwks =
+            r#"{"keys":[{"kty":"oct","kid":"k1","use":"sig","alg":"HS256","k":"c2hvcnQ"}]}"#;
+        assert!(parse_jwks_json(short_jwks).is_err());
     }
 }

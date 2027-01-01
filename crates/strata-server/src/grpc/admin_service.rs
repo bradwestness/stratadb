@@ -234,17 +234,17 @@ impl StrataAdmin for StrataAdminService {
         let tracked = upgrade_active_ctx(&self.ctx)?;
         let peer = extract_grpc_peer_info(&request);
         let (meta, _, req) = request.into_parts();
-        auth_ks(
+        let caller = auth_ks(
             &tracked.ctx,
             &meta,
             &peer,
             req.keyspace.as_ref(),
-            AccessLevel::Read,
+            AccessLevel::Write,
         )
         .await?;
         ensure_not_read_replica(&tracked.ctx)?;
         let mut shutdown_rx = tracked.ctx.subscribe_shutdown();
-        let resp = ensure_consumer_op(&tracked.ctx, req, &mut shutdown_rx).await?;
+        let resp = ensure_consumer_op(&tracked.ctx, req, caller.as_ref(), &mut shutdown_rx).await?;
         Ok(Response::new(resp))
     }
 

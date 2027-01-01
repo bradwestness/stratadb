@@ -174,7 +174,7 @@ impl AesGcmFieldEncryptor {
         };
         for &field in fields {
             if let Some(val) = obj.get(field) {
-                let field_aad = format!("{aad}:{field}");
+                let field_aad = format_field_aad(aad, field);
                 let env = self.encrypt_value(val, &field_aad)?;
                 let encoded = serde_json::to_value(env).map_err(|e| ClientError::Internal {
                     message: format!("encode encrypted envelope for {field:?}: {e}"),
@@ -253,7 +253,7 @@ impl AesGcmFieldEncryptor {
                 serde_json::from_value(raw.clone()).map_err(|e| ClientError::Deserialization {
                     message: format!("invalid $strata_enc envelope on {field:?}: {e}"),
                 })?;
-            let field_aad = format!("{aad}:{field}");
+            let field_aad = format_field_aad(aad, field);
             let plain = self.decrypt_value(&env, &field_aad)?;
             obj.insert(field.to_owned(), plain);
         }
@@ -263,6 +263,12 @@ impl AesGcmFieldEncryptor {
                 message: e.to_string(),
             })
     }
+}
+
+/// Unambiguously frames `(aad, field)` with byte-length prefixes so `("a:b", "c")` and
+/// `("a", "b:c")` can never collide and permit cross-document/cross-field ciphertext substitution.
+fn format_field_aad(aad: &str, field: &str) -> String {
+    format!("{}:{aad}:{}:{field}", aad.len(), field.len())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -342,6 +348,19 @@ mod tests {
             enc.decrypt_document_fields("users/u1", &["ssn"], &tampered)
                 .is_err(),
             "unknown field in envelope must be rejected"
+        );
+
+        // Length-prefixed AAD prevents ("a:b", "c") -> ("a", "b:c") ciphertext substitution.
+        let doc1 = br#"{"c":"secret"}"#;
+        let sealed1 = enc
+            .encrypt_document_fields("a:b", &["c"], doc1)
+            .expect("seal1");
+        let env1: Value = serde_json::from_slice(&sealed1).expect("json1");
+        let swapped = serde_json::to_vec(&serde_json::json!({ "b:c": env1["c"] })).expect("swap");
+        assert!(
+            enc.decrypt_document_fields("a", &["b:c"], &swapped)
+                .is_err(),
+            "cross-field AAD boundary confusion must be rejected"
         );
     }
 }

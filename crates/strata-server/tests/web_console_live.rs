@@ -86,7 +86,9 @@ async fn web_ui_observability_omits_explorer_and_write_controls() {
         resp.headers()
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("frame-ancestors 'none'"))
+            .is_some_and(|v| v.contains("frame-ancestors 'none'")
+                && v.contains("script-src 'self'")
+                && !v.contains("script-src 'unsafe-inline'"))
     );
     let html = resp.text().await.unwrap();
     let icon = reqwest::Client::new()
@@ -162,7 +164,9 @@ async fn web_ui_read_only_serves_explorer_tree_without_write_controls() {
         resp.headers()
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("frame-ancestors 'none'"))
+            .is_some_and(|v| v.contains("frame-ancestors 'none'")
+                && v.contains("script-src 'self'")
+                && !v.contains("script-src 'unsafe-inline'"))
     );
     let html = resp.text().await.unwrap();
     let icon = reqwest::Client::new()
@@ -186,7 +190,14 @@ async fn web_ui_read_only_serves_explorer_tree_without_write_controls() {
     assert!(html.contains(r#"id="crumbBar""#));
     assert!(html.contains(r#"id="celField""#));
     assert!(html.contains(r#"id="copyJsonBtn""#));
-    assert!(html.contains("highlightJson"));
+    assert!(html.contains(r#"src="/assets/console_explorer.js""#));
+    let explorer_js = reqwest::Client::new()
+        .get(format!("{base}/assets/console_explorer.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explorer_js.status().as_u16(), 200);
+    assert!(explorer_js.text().await.unwrap().contains("highlightJson"));
     assert!(!html.contains(r#"id="putSaveBtn""#));
     assert!(!html.contains(r#"id="putKey""#));
     assert!(!html.contains(r#"id="putJson""#));
@@ -213,7 +224,9 @@ async fn web_ui_full_serves_explorer_and_put_editor() {
         resp.headers()
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("frame-ancestors 'none'"))
+            .is_some_and(|v| v.contains("frame-ancestors 'none'")
+                && v.contains("script-src 'self'")
+                && !v.contains("script-src 'unsafe-inline'"))
     );
     let html = resp.text().await.unwrap();
     let icon = reqwest::Client::new()

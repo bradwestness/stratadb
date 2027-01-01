@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,12 @@ use crate::grpc::{ServerContext, wait_for_shutdown};
 /// Minimum interval between forced on-demand JWKS refreshes triggered by unknown `kid`s.
 pub const UNKNOWN_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 
+/// Maximum number of negatively cached unknown `kid`s retained in memory.
+const MAX_NEGATIVE_KIDS: usize = 256;
+
+/// Maximum accepted length of a JWT `kid` header before skipping remote JWKS refresh.
+const MAX_KID_LEN: usize = 128;
+
 /// HTTP timeout for OIDC discovery and JWKS fetches.
 const JWKS_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,13 +32,20 @@ const MAX_DISCOVERY_JSON_BYTES: usize = 128 * 1024;
 /// Maximum upfront buffer capacity before growing incrementally while streaming responses.
 const INITIAL_BODY_CAP: usize = 64 * 1024;
 
+#[derive(Debug, Default)]
+struct CooldownState {
+    last_refresh: Option<Instant>,
+    negative_kids: BTreeMap<String, Instant>,
+}
+
 /// Live JWKS fetcher handle stored inside [`ServerContext`] to serve single-flight rate-limited
 /// unknown-`kid` refreshes alongside the background periodic refresher.
 #[derive(Clone, Debug)]
 pub struct JwksRefresher {
     jwks_uri: String,
     client: reqwest::Client,
-    refresh_lock: Arc<AsyncMutex<Option<Instant>>>,
+    cooldown: Arc<StdMutex<CooldownState>>,
+    refresh_lock: Arc<AsyncMutex<()>>,
 }
 
 impl JwksRefresher {
@@ -43,7 +56,8 @@ impl JwksRefresher {
         Ok(Self {
             jwks_uri,
             client,
-            refresh_lock: Arc::new(AsyncMutex::new(None)),
+            cooldown: Arc::new(StdMutex::new(CooldownState::default())),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
         })
     }
 
@@ -75,7 +89,8 @@ impl JwksRefresher {
         Ok(Some(Self {
             jwks_uri,
             client,
-            refresh_lock: Arc::new(AsyncMutex::new(None)),
+            cooldown: Arc::new(StdMutex::new(CooldownState::default())),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
         }))
     }
 
@@ -113,20 +128,73 @@ impl JwksRefresher {
     /// Triggers a single-flight, rate-limited on-demand JWKS refresh on unknown `kid` and installs
     /// any non-empty remote keyset into `ctx` before releasing the lock so concurrent waiters see
     /// the refreshed keys immediately.
-    pub async fn refresh_on_unknown_kid(&self, ctx: &ServerContext) -> Result<bool> {
-        let mut last_refresh = self.refresh_lock.lock().await;
-        let now = Instant::now();
-        if last_refresh.is_some_and(|prev| now.duration_since(prev) < UNKNOWN_KID_REFRESH_COOLDOWN)
-        {
+    ///
+    /// Invalid `kid`s, negatively cached `kid`s, and calls within [`UNKNOWN_KID_REFRESH_COOLDOWN`]
+    /// return `Ok(false)` immediately without contending on the outbound HTTP refresh lock.
+    pub async fn refresh_on_unknown_kid(&self, ctx: &ServerContext, kid: &str) -> Result<bool> {
+        if !is_valid_kid(kid) || self.is_cooldown_active(kid, Instant::now()) {
             return Ok(false);
         }
-        *last_refresh = Some(now);
-        let keys = self.fetch_keys().await?;
+        let _guard = self.refresh_lock.lock().await;
+        if self.is_cooldown_active(kid, Instant::now()) {
+            return Ok(false);
+        }
+        let fetched = self.fetch_keys().await;
+        let finished_at = Instant::now();
+        self.record_refresh_attempt(finished_at);
+        let keys = fetched?;
+        let found = keys.contains_key(kid);
         if !keys.is_empty() {
             ctx.replace_jwt_keys(keys).await;
         }
+        if !found {
+            self.record_negative_kid(kid, finished_at);
+        }
         Ok(true)
     }
+
+    fn is_cooldown_active(&self, kid: &str, now: Instant) -> bool {
+        let state = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .last_refresh
+            .is_some_and(|prev| now.duration_since(prev) < UNKNOWN_KID_REFRESH_COOLDOWN)
+        {
+            return true;
+        }
+        state
+            .negative_kids
+            .get(kid)
+            .is_some_and(|prev| now.duration_since(*prev) < UNKNOWN_KID_REFRESH_COOLDOWN)
+    }
+
+    fn record_refresh_attempt(&self, now: Instant) {
+        let mut state = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_refresh = Some(now);
+        state
+            .negative_kids
+            .retain(|_, ts| now.duration_since(*ts) < UNKNOWN_KID_REFRESH_COOLDOWN);
+    }
+
+    fn record_negative_kid(&self, kid: &str, now: Instant) {
+        let mut state = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.negative_kids.len() >= MAX_NEGATIVE_KIDS {
+            let _ = state.negative_kids.pop_first();
+        }
+        state.negative_kids.insert(kid.to_owned(), now);
+    }
+}
+
+fn is_valid_kid(kid: &str) -> bool {
+    !kid.is_empty() && kid.len() <= MAX_KID_LEN && kid.bytes().all(|b| b.is_ascii_graphic())
 }
 
 fn build_jwks_http_client() -> Result<reqwest::Client> {

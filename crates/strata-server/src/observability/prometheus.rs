@@ -13,9 +13,17 @@ use super::metrics::{
 /// metrics in Prometheus text exposition format (`0.0.4`) without blocking on any data-plane lock.
 #[must_use]
 pub fn render_prometheus(ctx: &ServerContext) -> String {
+    render_prometheus_scoped(ctx, true)
+}
+
+/// Renders Prometheus metrics with optional tenant/DR redaction (`include_sensitive = false`
+/// omits multi-tenant consumer/namespace/partition labels and ClusterAdmin-only DR state while
+/// keeping aggregate node health, latency, RPC, and host gauges non-blocking).
+#[must_use]
+pub fn render_prometheus_scoped(ctx: &ServerContext, include_sensitive: bool) -> String {
     let mut out = String::with_capacity(4096);
-    render_node_gauges(&mut out, ctx);
-    render_partition_gauges(&mut out, ctx);
+    render_node_gauges(&mut out, ctx, include_sensitive);
+    render_partition_gauges(&mut out, ctx, include_sensitive);
     render_rpc_metrics(&mut out, ctx);
     render_reliability_metrics(&mut out, ctx);
     render_object_store_metrics(&mut out, ctx);
@@ -39,14 +47,16 @@ pub fn render_prometheus(ctx: &ServerContext) -> String {
     );
     let host_snap = ctx.metrics.host_stats.snapshot();
     super::host_stats::render_host_metrics(&mut out, &node_id, &host_snap);
-    super::dr_metrics::render_dr_metrics(&mut out, &node_id, &ctx.metrics.dr.snapshot());
-    super::consumer_metrics::render_consumer_prometheus(&mut out, ctx);
-    super::partition_load::render_host_elasticity_prometheus(&mut out, ctx);
+    if include_sensitive {
+        super::dr_metrics::render_dr_metrics(&mut out, &node_id, &ctx.metrics.dr.snapshot());
+        super::consumer_metrics::render_consumer_prometheus(&mut out, ctx);
+        super::partition_load::render_host_elasticity_prometheus(&mut out, ctx);
+    }
     out
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
+fn render_node_gauges(out: &mut String, ctx: &ServerContext, include_sensitive: bool) {
     let node_id = escape_prom_label(&ctx.node_id);
     let zone = escape_prom_label(&ctx.zone);
     let m = &ctx.metrics;
@@ -102,7 +112,9 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
         m.in_flight_rpcs()
     );
 
-    render_upload_lag_gauges(out, ctx, &node_id, &pid, primary_upload_lag_ms);
+    if include_sensitive {
+        render_upload_lag_gauges(out, ctx, &node_id, &pid, primary_upload_lag_ms);
+    }
 
     write_header(
         out,
@@ -110,22 +122,29 @@ fn render_node_gauges(out: &mut String, ctx: &ServerContext) {
         "gauge",
         "Retained local journal bytes.",
     );
+    let journal_pid = if include_sensitive {
+        pid.as_str()
+    } else {
+        "all"
+    };
     let _ = writeln!(
         out,
-        "strata_retained_journal_bytes{{partition_id=\"{pid}\"}} {retained_journal_bytes}"
+        "strata_retained_journal_bytes{{partition_id=\"{journal_pid}\"}} {retained_journal_bytes}"
     );
 
-    write_header(
-        out,
-        "strata_dr_mirror_pending_items",
-        "gauge",
-        "Pending items in the secondary DR object-store mirror queue.",
-    );
-    let _ = writeln!(
-        out,
-        "strata_dr_mirror_pending_items{{node_id=\"{node_id}\"}} {}",
-        m.dr_mirror_pending()
-    );
+    if include_sensitive {
+        write_header(
+            out,
+            "strata_dr_mirror_pending_items",
+            "gauge",
+            "Pending items in the secondary DR object-store mirror queue.",
+        );
+        let _ = writeln!(
+            out,
+            "strata_dr_mirror_pending_items{{node_id=\"{node_id}\"}} {}",
+            m.dr_mirror_pending()
+        );
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -174,7 +193,7 @@ fn render_upload_lag_gauges(
     }
 }
 
-fn render_partition_gauges(out: &mut String, ctx: &ServerContext) {
+fn render_partition_gauges(out: &mut String, ctx: &ServerContext, include_sensitive: bool) {
     let partitions = ctx.snapshot_partition_metrics_nonblocking();
 
     write_header(
@@ -183,6 +202,19 @@ fn render_partition_gauges(out: &mut String, ctx: &ServerContext) {
         "gauge",
         "Active owner memtable bytes.",
     );
+    if !include_sensitive {
+        let total_mem: u64 = partitions.iter().map(|p| p.memtable_bytes).sum();
+        let any_deg = u8::from(partitions.iter().any(|p| p.degraded));
+        let _ = writeln!(
+            out,
+            "strata_memtable_bytes{{partition_id=\"all\"}} {total_mem}"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE strata_partition_degraded gauge\nstrata_partition_degraded{{partition_id=\"all\"}} {any_deg}"
+        );
+        return;
+    }
     for p in &partitions {
         let pid = escape_prom_label(&p.partition_id);
         let _ = writeln!(

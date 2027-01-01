@@ -23,7 +23,7 @@ pub use metrics::{
     MembershipAction, ObjectStoreOp, PartitionMetricsSnapshot, RpcMethod, ServerMetrics,
 };
 pub use otlp::{OtlpConfig, OtlpHandle};
-pub use prometheus::render_prometheus;
+pub use prometheus::{render_prometheus, render_prometheus_scoped};
 
 /// Structured log output format for `strata-node` (`stderr`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
