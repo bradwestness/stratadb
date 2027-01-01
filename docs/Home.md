@@ -2,13 +2,13 @@
 
 **A horizontally scaling, hierarchical-key document database built on pluggable cloud object storage — whose per-partition commit log is also its change feed.**
 
-StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: you do not need to maintain Raft or a monolithic cluster controller to get horizontal writes, millisecond commits, RPO 0 failover, and a Cosmos-style pull change feed. Single-writer partitions replicate a fenced append-only log across two availability zones (or write directly to object storage in stateless profiles), while **any cloud's PaaS object storage** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory) acts as the configuration master, cold tier, and durable archive.
+StrataDB is a cloud-agnostic Rust database built around **opt-in storage layers** over **any PaaS object store** (AWS S3, Azure Blob Storage, Google Cloud Storage, Cloudflare R2, MinIO/S3-compatible, or a local directory). Start with just a bucket — zero local disks, scale-to-zero, and **RPO 0** — then opt into warm memory caches or a two-zone replicated disk log **per keyspace** only where latency justifies it, without Raft, cluster controllers, or data migration.
 
 ## Key Capabilities
 
 - **Hierarchical tuple keys, range-partitioned:** Arbitrary-depth ordered keys (`Department:Category:Brand:Model:Sku`) with contiguous prefix scans, automatic hot-prefix splits, and wildcard skip-scan.
 - **Pluggable PaaS object storage:** Four minimal seam traits (`ObjectStore`, `LogDevice`, `Transport`, `Clock`) certified by an executable conformance suite (`OS1`–`OS11`, `LD1`–`LD4`, `CK1`–`CK3`).
-- **Composable tier profiles:** Choose `object` (stateless, zero local disk), `memory-object` (stateless + in-memory cache/warm followers), or `full` (two-zone RF-2 replicated log for ~1–3 ms commits with RPO 0 failover).
+- **Opt-in storage layers (`object` → `memory-object` → `full`):** Start on object storage alone (`object`, zero disks, scale-to-zero), opt into warm memory (`memory-object`, sub-ms reads, still stateless), or opt into a two-zone RF-2 replicated disk log (`full`, ~1–3 ms writes) per keyspace — all RPO 0 and live-switchable via `ApplySchema`.
 - **The commit log *is* the change feed:** Unlimited pull consumers with zero per-consumer server state, transparent split lineage, and every delete emitting a tombstone with the previous document.
 - **Atomic JSON Patch & TTL:** Guarded partial updates with optional CEL preconditions applied in log order, plus immediate TTL expiry swept into the change feed.
 - **Deterministic simulation from day one:** Engine crates are generic over `Env` with zero ambient clocks or OS randomness for exact bit-for-bit fault replay in `strata-sim`.

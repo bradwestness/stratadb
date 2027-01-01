@@ -24,30 +24,45 @@ flowchart LR
     Cluster -->|"pull change feed"| Consumers["Alerting · Search · Analytics · Warehouses"]
 ```
 
-## Storage Tiers & Composable Tier Profiles
+## Opt-In Storage Layers (Per Keyspace)
 
-Every keyspace selects a tier profile matching its latency and cost target. One cluster can host mixed profiles.
+Every keyspace starts on the same durable **Base Layer** (your PaaS object store) with **RPO 0** and the exact same SDK/API. You only stack faster layers on the keyspaces whose latency justifies them — and you can promote or demote any keyspace live via `ApplySchema` with zero data migration or application code changes. One cluster can freely mix all three profiles side by side:
 
 ```mermaid
 flowchart TB
-    subgraph Profiles["Tier Profiles per Keyspace"]
-        direction LR
-        P1["object<br/>Stateless compute<br/>L3 object-store log only<br/>~25-60 ms commits, RPO 0"]
-        P2["memory-object<br/>Stateless compute + RAM cache<br/>Fast reads & warm followers<br/>~25-60 ms commits, RPO 0"]
-        P3["full<br/>L1 RAM + L2 RF-2 disk log + L3 store<br/>~1-3 ms commits, RPO 0"]
+    API["Same SDK & API (Put · Patch · Scan · Watch · Consume · ApplySchema)"]
+    API --> KS1
+    API --> KS2
+    API --> KS3
+
+    subgraph KS1["audit_events · Base Only (object)"]
+        O0["Stateless compute · zero local disks<br/>Direct CAS writes to bucket<br/>~25-60 ms commits · $0 scale-to-zero"]
     end
 
-    subgraph Seams["Pluggable Storage Seams"]
-        L1["L1: Process Memory<br/>group commit, pending view, memtable"]
-        L2A["L2 (full): LogDevice + Transport<br/>local NVMe or block volume (EBS / Hyperdisk / SSD v2)"]
-        L2B["L2 (object profiles): ObjectStore (log_objects)<br/>S3 Express / S3 / Premium Blob / GCS / R2"]
-        L3["L3 (all profiles): ObjectStore (primary)<br/>multi-AZ object storage"]
+    subgraph KS2["catalog · + Layer 1 (memory-object)"]
+        M1["+ Layer 1: Warm Memory & Followers<br/>Still stateless · zero local disks<br/>sub-ms reads · ~25-60 ms commits"]
     end
 
-    P3 --> L1 --> L2A --> L3
-    P2 --> L1 --> L2B --> L3
-    P1 --> L2B --> L3
+    subgraph KS3["orders · + Layer 1 + Layer 2 (full)"]
+        F2["+ Layer 2: 2-Zone RF-2 Disk Log<br/>NVMe / block PVC journal<br/>~1-3 ms commits (falls back to L3 on zone loss)"]
+        F1["+ Layer 1: Warm Memory & Memtable<br/>sub-ms reads · group commit"]
+        F2 --> F1
+    end
+
+    O0 --> L3
+    M1 --> L3
+    F1 --> L3
+
+    L3[("Base Layer (Always On): Any PaaS Object Store (L3)<br/>AWS S3 · Azure Blob · GCS · R2 · MinIO · Local FS<br/>Configuration master · CAS fencing · SSTs · Commit-log archive")]
+    L3 -.->|"opt-in DR layer"| DR[("Secondary Object Store<br/>Paired region or second cloud")]
 ```
+
+| Layer / Profile | What You Add | What You Unlock | Still Stateless? | RPO |
+|---|---|---|---|---|
+| **Base (`object`)** | Just an object-store bucket (+ stateless compute or `EmbeddedClient`) | Zero disks, `$0` scale-to-zero, ~25–60 ms commits | **Yes** | `0` |
+| **+ Layer 1 (`memory-object`)** | In-memory SST cache + stateless warm followers | Sub-ms same-zone reads & low-latency feed tailing | **Yes** | `0` |
+| **+ Layer 2 (`full`)** | Two-zone RF-2 NVMe / block-volume journal | ~1–3 ms writes (automatic L3 fallback on zone loss) | No (2-zone PVCs) | `0` |
+| **+ DR Layer** *(optional)* | Secondary bucket in another region or cloud | Dual-upload + automated active-passive failover | Matches keyspace | `0` |
 
 ## Write Path (Full Profile, RF 2)
 
