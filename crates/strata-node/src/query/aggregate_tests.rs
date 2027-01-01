@@ -86,3 +86,38 @@ fn avg_sample_count_excludes_missing_null_and_non_numeric_values() {
     assert_eq!(buckets[0].values["avg_price"], AggregateValue::Float(200.0));
     assert_eq!(buckets[0].sample_counts["avg_price"], 2);
 }
+
+#[test]
+fn rejects_duplicate_non_scalar_and_oversized_group_by_keys() {
+    let metric = || {
+        vec![AggregateMetricSpec {
+            alias: "n".into(),
+            op: AggregateOp::Count,
+            field_path: String::new(),
+        }]
+    };
+
+    // Duplicate group_by pointers (even via different spellings) are rejected.
+    assert!(matches!(
+        AggregateAccumulator::new(&["doc.cat".to_owned(), "/cat".to_owned()], metric()),
+        Err(AggregateError::InvalidGroupBy(_))
+    ));
+
+    let k = KeyTuple::new(vec![KeyElement::str("k1")]);
+
+    // Non-scalar JSON object/array group_by values are rejected.
+    let mut acc_obj = AggregateAccumulator::new(&["/nested".to_owned()], metric()).unwrap();
+    assert!(matches!(
+        acc_obj.observe(&k, br#"{"nested":{"a":1}}"#),
+        Err(AggregateError::InvalidGroupBy(_))
+    ));
+
+    // Oversized (> 1 KiB) scalar group_by key string is rejected.
+    let mut acc_big = AggregateAccumulator::new(&["/tag".to_owned()], metric()).unwrap();
+    let big_tag = "x".repeat(MAX_GROUP_KEY_FIELD_BYTES + 1);
+    let doc = serde_json::json!({ "tag": big_tag }).to_string();
+    assert!(matches!(
+        acc_big.observe(&k, doc.as_bytes()),
+        Err(AggregateError::GroupKeyTooLarge)
+    ));
+}

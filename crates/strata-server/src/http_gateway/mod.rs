@@ -44,6 +44,12 @@ use self::wire::{
     write_http_response,
 };
 
+/// Maximum cumulative HTTP-JSON response payload budget (`8 MiB`, matching `MAX_DATA_MESSAGE_BYTES`).
+pub(super) const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum wall-clock execution time for a single unary HTTP-JSON RPC before returning `504`.
+const HTTP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum number of concurrent HTTP/HTTPS connections admitted by the gateway.
 const MAX_HTTP_CONNECTIONS: usize = 512;
 
@@ -368,18 +374,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
     if req.method == "POST" && !req.has_json_content_type() {
-        let resp = HttpResponse::json(
-            415,
-            "Unsupported Media Type",
-            &serde_json::json!({
-                "code": "InvalidArgument",
-                "reason": "UNSUPPORTED_MEDIA_TYPE",
-                "message": "POST RPCs require Content-Type: application/json",
-            }),
-        );
         return write_http_response(
             &mut stream,
-            &resp,
+            &HttpResponse::unsupported_media_type(),
             &ctx.cors_allowed_origins,
             req_origin,
             &mut shutdown_rx,
@@ -395,7 +392,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let resp = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
-        resp = route_request(&ctx, &req, auth) => resp,
+        timed = tokio::time::timeout(HTTP_RPC_TIMEOUT, route_request(&ctx, &req, auth)) => {
+            timed.unwrap_or_else(|_| HttpResponse::gateway_timeout())
+        }
     };
     write_http_response(
         &mut stream,

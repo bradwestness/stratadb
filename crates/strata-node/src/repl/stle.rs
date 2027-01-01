@@ -73,6 +73,8 @@ fn compress_stle_payload(payload: &[u8]) -> Result<Vec<u8>, ReplError> {
 }
 
 fn decompress_stle_payload(compressed: &[u8]) -> Result<Bytes, ReplError> {
+    use std::io::Read as _;
+
     let frame_len = zstd::zstd_safe::find_frame_compressed_size(compressed)
         .map_err(|_| ReplError::Codec("invalid STLE zstd frame".to_owned()))?;
     if frame_len != compressed.len() {
@@ -80,15 +82,17 @@ fn decompress_stle_payload(compressed: &[u8]) -> Result<Bytes, ReplError> {
             "trailing bytes after STLE zstd frame".to_owned(),
         ));
     }
-    let mut decompressor = zstd::bulk::Decompressor::new()
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)
         .map_err(|e| ReplError::Codec(format!("init STLE zstd decompressor: {e}")))?;
-    decompressor
-        .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
-            STLE_ZSTD_WINDOW_LOG_MAX,
-        ))
+    decoder
+        .window_log_max(STLE_ZSTD_WINDOW_LOG_MAX)
         .map_err(|e| ReplError::Codec(format!("configure STLE zstd window: {e}")))?;
-    let raw = decompressor
-        .decompress(compressed, MAX_LOG_RECORD_BYTES)
+    let initial_cap = compressed.len().saturating_mul(2).min(64 * 1024);
+    let mut raw = Vec::with_capacity(initial_cap);
+    let limit = (MAX_LOG_RECORD_BYTES as u64).saturating_add(1);
+    decoder
+        .take(limit)
+        .read_to_end(&mut raw)
         .map_err(|e| ReplError::Codec(format!("STLE zstd decompress failed: {e}")))?;
     if raw.len() > MAX_LOG_RECORD_BYTES {
         return Err(ReplError::Codec(format!(
@@ -96,6 +100,7 @@ fn decompress_stle_payload(compressed: &[u8]) -> Result<Bytes, ReplError> {
             raw.len()
         )));
     }
+    raw.shrink_to_fit();
     Ok(Bytes::from(raw))
 }
 

@@ -12,7 +12,7 @@ use crate::doc::types::StoredDocument;
 
 use super::{
     CompiledScanPlan, DEFAULT_SCAN_LIMIT, MAX_SCAN_LIMIT, SKIP_SCAN_FALLBACK_EMPTY_SEEKS,
-    ScanMetrics, ScanRequest, collect_merged_range,
+    ScanMetrics, ScanRequest,
 };
 
 pub(in crate::doc) fn key_successor(key: &[u8]) -> Bytes {
@@ -173,11 +173,12 @@ async fn finish_sequential_tail(
     results: &mut Vec<StoredDocument>,
     metrics: &mut ScanMetrics,
 ) -> Result<bool, DocError> {
-    if !end.is_empty() && tail_start.as_ref() >= end.as_ref() {
-        return Ok(false);
-    }
-    let merged = collect_merged_range(state, tail_start, end, now_us, metrics).await?;
-    for (_, doc) in merged {
+    let mut cursor = tail_start.clone();
+    while end.is_empty() || cursor.as_ref() < end.as_ref() {
+        let Some(doc) = next_live_ge(state, &cursor, end, now_us, metrics).await? else {
+            return Ok(false);
+        };
+        cursor = key_successor(&doc.key);
         metrics.keys_examined += 1;
         let tuple = decode_tuple(&doc.key)?;
         if !req.pattern.matches_tuple(&tuple)
@@ -193,7 +194,7 @@ async fn finish_sequential_tail(
     Ok(false)
 }
 
-async fn next_live_ge(
+pub(in crate::doc) async fn next_live_ge(
     state: &DocumentState,
     start: &Bytes,
     end: &Bytes,
@@ -239,6 +240,51 @@ async fn next_live_ge(
     }
 }
 
+pub(in crate::doc) async fn prev_live_lt(
+    state: &DocumentState,
+    start: &Bytes,
+    end: &Bytes,
+    now_us: u64,
+    metrics: &mut ScanMetrics,
+) -> Result<Option<StoredDocument>, DocError> {
+    let mut cursor_end = end.clone();
+    loop {
+        if !cursor_end.is_empty() && cursor_end.as_ref() <= start.as_ref() {
+            return Ok(None);
+        }
+        let mem_candidate = prev_mem_live_lt(state, start, &cursor_end, now_us);
+        let base_start = match &mem_candidate {
+            Some(mem) => key_successor(&mem.key),
+            None => start.clone(),
+        };
+        let (base_rec, seek_stats) = state.seek_base_lt(&base_start, &cursor_end).await?;
+        metrics.seeks += seek_stats.seeks.max(1);
+        metrics.sst_blocks_read += seek_stats.blocks_read;
+
+        let Some(rec) = base_rec else {
+            return Ok(mem_candidate);
+        };
+        if state.tombstones().contains_key(&rec.key)
+            || state.live_documents().contains_key(&rec.key)
+        {
+            cursor_end = rec.key;
+            continue;
+        }
+        if let Some(json) = rec.value
+            && !rec.expiry.is_expired(now_us)
+        {
+            return Ok(Some(StoredDocument {
+                key: rec.key,
+                json,
+                version: rec.version,
+                updated_at_micros: rec.updated_at_micros,
+                expiry: rec.expiry,
+            }));
+        }
+        cursor_end = rec.key;
+    }
+}
+
 pub(super) fn component_matches(comp: &super::ScanComponent, actual: &KeyElement) -> bool {
     match comp {
         super::ScanComponent::Exact(expected) => actual == expected,
@@ -272,6 +318,26 @@ fn next_mem_live_ge(
         Bound::Excluded(end.clone())
     };
     for (_, doc) in state.live_documents().range((start_bound, end_bound)) {
+        if !doc.is_expired(now_us) {
+            return Some(doc.clone());
+        }
+    }
+    None
+}
+
+fn prev_mem_live_lt(
+    state: &DocumentState,
+    start: &Bytes,
+    end: &Bytes,
+    now_us: u64,
+) -> Option<StoredDocument> {
+    let start_bound = Bound::Included(start.clone());
+    let end_bound = if end.is_empty() {
+        Bound::Unbounded
+    } else {
+        Bound::Excluded(end.clone())
+    };
+    for (_, doc) in state.live_documents().range((start_bound, end_bound)).rev() {
         if !doc.is_expired(now_us) {
             return Some(doc.clone());
         }

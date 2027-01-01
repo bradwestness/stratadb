@@ -1,7 +1,5 @@
 //! Bounded half-open range deletion (`DeleteRange`) across memtable and SST v2 base (`I14`).
 
-use std::collections::BTreeMap;
-
 use bytes::Bytes;
 use strata_substrate::Env;
 
@@ -12,6 +10,7 @@ use crate::repl::PartitionOwner;
 use super::error::DocError;
 use super::expiry_sweeper::pack_delete_group_chunks;
 use super::record::{CommittedMutation, DocLogRecord, DocRecordKind};
+use super::scan::{ScanMetrics, key_successor, next_live_ge};
 use super::store::PartitionDocumentStore;
 use super::ttl::DeleteReason;
 use super::types::{DocumentVersion, StoredDocument};
@@ -82,24 +81,14 @@ impl PartitionDocumentStore {
         self.prepare_mutation(env).await?;
         let now_us = self.effective_expiry_now_us(env);
 
-        let merged = self
-            .collect_live_range(&req.start_key, &req.end_key, now_us)
+        let (to_delete, next_start_key) = self
+            .collect_bounded_live_range(&req.start_key, &req.end_key, req.max_deletes, now_us)
             .await?;
-        if merged.is_empty() {
+        if to_delete.is_empty() {
             self.confirm_read_authority(env).await?;
             return Ok(DeleteRangeResult::default());
         }
 
-        let mut to_delete = Vec::with_capacity(req.max_deletes.min(merged.len()));
-        let mut next_start_key = None;
-        for (key, doc) in merged {
-            if to_delete.len() < req.max_deletes {
-                to_delete.push(doc);
-            } else {
-                next_start_key = Some(key);
-                break;
-            }
-        }
         let has_more = next_start_key.is_some();
         let deleted_previous = to_delete.clone();
         let groups = self.build_atomic_delete_groups(to_delete, schema).await?;
@@ -141,45 +130,27 @@ impl PartitionDocumentStore {
         })
     }
 
-    async fn collect_live_range(
+    async fn collect_bounded_live_range(
         &self,
-        start: &[u8],
-        end: &[u8],
+        start: &Bytes,
+        end: &Bytes,
+        max_deletes: usize,
         now_us: u64,
-    ) -> Result<BTreeMap<Bytes, StoredDocument>, DocError> {
-        let base_rows = self.state.scan_base_range(start, end).await?;
-        let mut live = BTreeMap::new();
-        for (key, record) in base_rows {
-            if self.state.tombstones().contains_key(&key) || is_local_index_key(&key) {
+    ) -> Result<(Vec<StoredDocument>, Option<Bytes>), DocError> {
+        let mut to_delete = Vec::with_capacity(max_deletes.min(256));
+        let mut cursor = start.clone();
+        let mut metrics = ScanMetrics::default();
+        while let Some(doc) = next_live_ge(&self.state, &cursor, end, now_us, &mut metrics).await? {
+            cursor = key_successor(&doc.key);
+            if is_local_index_key(&doc.key) {
                 continue;
             }
-            if let Some(json) = record.value {
-                let doc = StoredDocument {
-                    key: record.key,
-                    json,
-                    version: record.version,
-                    updated_at_micros: record.updated_at_micros,
-                    expiry: record.expiry,
-                };
-                if !doc.is_expired(now_us) {
-                    live.insert(key, doc);
-                }
+            if to_delete.len() == max_deletes {
+                return Ok((to_delete, Some(doc.key)));
             }
+            to_delete.push(doc);
         }
-        for (key, doc) in self.state.live_documents() {
-            if key.as_ref() < start
-                || (!end.is_empty() && key.as_ref() >= end)
-                || is_local_index_key(key)
-            {
-                continue;
-            }
-            if doc.is_expired(now_us) {
-                live.remove(key);
-            } else {
-                live.insert(key.clone(), doc.clone());
-            }
-        }
-        Ok(live)
+        Ok((to_delete, None))
     }
 }
 

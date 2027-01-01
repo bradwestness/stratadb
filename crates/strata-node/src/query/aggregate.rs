@@ -13,6 +13,10 @@ pub const MAX_AGGREGATE_GROUPS: usize = 10_000;
 pub const MAX_GROUP_BY_FIELDS: usize = 8;
 /// Maximum metric specs per query.
 pub const MAX_AGGREGATE_METRICS: usize = 16;
+/// Maximum byte length of a single scalar `GROUP BY` dimension value (`1 KiB`).
+pub const MAX_GROUP_KEY_FIELD_BYTES: usize = 1024;
+/// Maximum cumulative byte budget for all stored `GROUP BY` keys across buckets (`16 MiB`).
+pub const MAX_GROUP_KEYS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Supported aggregate pushdown functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,9 +68,11 @@ pub enum AggregateError {
     InvalidGroupBy(String),
     #[error("aggregate query exceeded {MAX_AGGREGATE_GROUPS} distinct groups limit")]
     TooManyGroups,
+    #[error("aggregate group_by key exceeds size limit")]
+    GroupKeyTooLarge,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupExtractor {
     KeyIndex(usize),
     DocPointer(String),
@@ -280,6 +286,7 @@ pub struct AggregateAccumulator {
     group_extractors: Vec<GroupExtractor>,
     metrics: Vec<(AggregateMetricSpec, Option<String>)>,
     groups: BTreeMap<Vec<String>, GroupState>,
+    group_key_bytes: usize,
     total_matched_docs: u64,
 }
 
@@ -295,10 +302,17 @@ impl AggregateAccumulator {
         if group_by.len() > MAX_GROUP_BY_FIELDS {
             return Err(AggregateError::TooManyGroupBy(group_by.len()));
         }
-        let group_extractors = group_by
-            .iter()
-            .map(|raw| parse_group_extractor(raw))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen_groups = std::collections::BTreeSet::new();
+        let mut group_extractors = Vec::with_capacity(group_by.len());
+        for raw in group_by {
+            let ext = parse_group_extractor(raw)?;
+            if !seen_groups.insert(ext.clone()) {
+                return Err(AggregateError::InvalidGroupBy(format!(
+                    "duplicate group_by field {raw:?}"
+                )));
+            }
+            group_extractors.push(ext);
+        }
 
         let mut seen_aliases = std::collections::BTreeSet::new();
         let mut parsed_metrics = Vec::with_capacity(metrics.len());
@@ -320,6 +334,7 @@ impl AggregateAccumulator {
             group_extractors,
             metrics: parsed_metrics,
             groups: BTreeMap::new(),
+            group_key_bytes: 0,
             total_matched_docs: 0,
         })
     }
@@ -331,10 +346,18 @@ impl AggregateAccumulator {
             .group_extractors
             .iter()
             .map(|ext| extract_group_value(ext, key, &doc))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
-        if !self.groups.contains_key(&group_key) && self.groups.len() >= MAX_AGGREGATE_GROUPS {
-            return Err(AggregateError::TooManyGroups);
+        if !self.groups.contains_key(&group_key) {
+            if self.groups.len() >= MAX_AGGREGATE_GROUPS {
+                return Err(AggregateError::TooManyGroups);
+            }
+            let key_bytes: usize = group_key.iter().map(String::len).sum();
+            let next_bytes = self.group_key_bytes.saturating_add(key_bytes);
+            if next_bytes > MAX_GROUP_KEYS_TOTAL_BYTES {
+                return Err(AggregateError::GroupKeyTooLarge);
+            }
+            self.group_key_bytes = next_bytes;
         }
 
         let state = self.groups.entry(group_key).or_insert_with(|| GroupState {
@@ -421,8 +444,12 @@ fn normalize_json_pointer(raw: &str) -> String {
     out
 }
 
-fn extract_group_value(ext: &GroupExtractor, key: &KeyTuple, doc: &Value) -> String {
-    match ext {
+fn extract_group_value(
+    ext: &GroupExtractor,
+    key: &KeyTuple,
+    doc: &Value,
+) -> Result<String, AggregateError> {
+    let val = match ext {
         GroupExtractor::KeyIndex(idx) => key
             .0
             .get(*idx)
@@ -430,9 +457,19 @@ fn extract_group_value(ext: &GroupExtractor, key: &KeyTuple, doc: &Value) -> Str
         GroupExtractor::DocPointer(ptr) => match doc.pointer(ptr) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => "null".to_owned(),
-            Some(other) => other.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Object(_) | Value::Array(_)) => {
+                return Err(AggregateError::InvalidGroupBy(format!(
+                    "group_by field {ptr:?} must evaluate to a JSON scalar"
+                )));
+            }
         },
+    };
+    if val.len() > MAX_GROUP_KEY_FIELD_BYTES {
+        return Err(AggregateError::GroupKeyTooLarge);
     }
+    Ok(val)
 }
 
 fn format_key_element(el: &KeyElement) -> String {
@@ -445,17 +482,16 @@ fn format_key_element(el: &KeyElement) -> String {
         KeyElement::Bool(b) => b.to_string(),
         KeyElement::Uuid(u) => format!("{u:02x?}"),
         KeyElement::Timestamp(ts) => ts.to_string(),
-        KeyElement::Bytes(b) => format!("0x{}", hex_bytes(b)),
+        KeyElement::Bytes(b) => {
+            use std::fmt::Write as _;
+            let mut s = String::with_capacity(2 + b.len() * 2);
+            s.push_str("0x");
+            for byte in b {
+                let _ = write!(s, "{byte:02x}");
+            }
+            s
+        }
     }
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 #[cfg(test)]

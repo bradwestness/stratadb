@@ -12,9 +12,24 @@ use serde_json::Value;
 use strata_proto::v1;
 use tonic::Status;
 
+use super::MAX_HTTP_RESPONSE_BYTES;
 use super::rpc_feed::subscribe_item_to_json;
 
 const TAIL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn estimate_change_bytes(ch: &v1::ChangeEvent) -> usize {
+    let body_bytes = match ch.kind.as_ref() {
+        Some(v1::change_event::Kind::Upsert(u)) => u
+            .new_json
+            .len()
+            .saturating_add(u.old_json.as_ref().map_or(0, bytes::Bytes::len)),
+        Some(v1::change_event::Kind::Delete(d)) => d.old_json.len(),
+        None => 0,
+    };
+    body_bytes
+        .saturating_add(ch.encoded_key.len() * 2)
+        .saturating_add(192)
+}
 
 pub(super) struct CollectedSubscribe {
     pub(super) items: Vec<Value>,
@@ -25,6 +40,7 @@ struct PendingPosition {
     epoch: u64,
     position: u64,
     items: Vec<Value>,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -34,13 +50,17 @@ struct CollectState {
     safe_cursors: BTreeMap<String, (u64, u64)>,
     completed_changes: usize,
     pending_changes: usize,
+    completed_bytes: usize,
+    pending_bytes: usize,
 }
 
 impl CollectState {
     fn flush_partition(&mut self, pid: &str) {
         if let Some(pend) = self.pending.remove(pid) {
             self.pending_changes = self.pending_changes.saturating_sub(pend.items.len());
+            self.pending_bytes = self.pending_bytes.saturating_sub(pend.bytes);
             self.completed_changes = self.completed_changes.saturating_add(pend.items.len());
+            self.completed_bytes = self.completed_bytes.saturating_add(pend.bytes);
             self.completed.extend(pend.items);
             let norm_epoch = if pend.position == 0 {
                 0
@@ -55,16 +75,20 @@ impl CollectState {
     fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_changes = 0;
+        self.pending_bytes = 0;
     }
 
     fn on_change(&mut self, ch: v1::ChangeEvent, max_items: usize) -> bool {
+        let est_bytes = estimate_change_bytes(&ch);
         let (pid, epoch, pos) = ch.cursor.as_ref().map_or_else(
             || (String::new(), 0_u64, 0_u64),
             |c| (c.partition_id.clone(), c.epoch, c.position),
         );
         if self.pending.get(&pid).is_some_and(|p| pos > p.position) {
             self.flush_partition(&pid);
-            if self.completed_changes >= max_items {
+            if self.completed_changes >= max_items
+                || self.completed_bytes >= MAX_HTTP_RESPONSE_BYTES
+            {
                 self.clear_pending();
                 return true;
             }
@@ -76,13 +100,19 @@ impl CollectState {
             epoch,
             position: pos,
             items: Vec::new(),
+            bytes: 0,
         });
         entry.epoch = epoch;
         entry.position = pos;
+        entry.bytes = entry.bytes.saturating_add(est_bytes);
         entry.items.push(val);
         self.pending_changes = self.pending_changes.saturating_add(1);
+        self.pending_bytes = self.pending_bytes.saturating_add(est_bytes);
 
-        if self.completed_changes > 0 && self.completed_changes + self.pending_changes > max_items {
+        let over_items = self.completed_changes + self.pending_changes > max_items;
+        let over_bytes =
+            self.completed_bytes.saturating_add(self.pending_bytes) > MAX_HTTP_RESPONSE_BYTES;
+        if self.completed_changes > 0 && (over_items || over_bytes) {
             self.clear_pending();
             return true;
         }
@@ -124,10 +154,13 @@ impl CollectState {
                     return;
                 };
                 if pos == entry.position {
+                    let est = estimate_change_bytes(&ch);
+                    entry.bytes = entry.bytes.saturating_add(est);
                     entry.items.push(subscribe_item_to_json(v1::SubscribeItem {
                         item: Some(v1::subscribe_item::Item::Change(ch)),
                     }));
                     self.pending_changes = self.pending_changes.saturating_add(1);
+                    self.pending_bytes = self.pending_bytes.saturating_add(est);
                 } else if pos > entry.position {
                     self.flush_partition(&pid);
                 }
@@ -307,6 +340,49 @@ mod tests {
             .await
             .expect("collect");
         assert_eq!(collected.items.len(), 5);
+        assert_eq!(collected.safe_cursors.get("p0"), Some(&(1, 1)));
+    }
+
+    #[tokio::test]
+    async fn stops_collecting_when_cumulative_response_byte_budget_exceeded() {
+        let big = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(5 * 1024 * 1024)));
+        let make_big = |pos: u64, key: &str| v1::SubscribeItem {
+            item: Some(v1::subscribe_item::Item::Change(v1::ChangeEvent {
+                cursor: Some(v1::FeedCursor {
+                    partition_id: "p0".to_owned(),
+                    epoch: 1,
+                    position: pos,
+                }),
+                key: Some(v1::TupleKey {
+                    components: vec![v1::KeyValue {
+                        value: Some(v1::key_value::Value::StringValue(key.to_owned())),
+                    }],
+                }),
+                encoded_key: Bytes::from(key.as_bytes().to_vec()),
+                committed_at_micros: 1,
+                kind: Some(v1::change_event::Kind::Upsert(v1::UpsertEvent {
+                    old_json: None,
+                    new_json: big.clone(),
+                    version: Some(v1::DocumentVersion {
+                        epoch: 1,
+                        position: pos,
+                    }),
+                })),
+            })),
+        };
+        let mut s = stream::iter(
+            [
+                make_big(1, "k1"),
+                make_big(2, "k2"),
+                heartbeat_item("p0", 1, 2),
+            ]
+            .into_iter()
+            .map(Ok),
+        );
+        let collected = collect_subscribe_items(&mut s, 100, 200, true)
+            .await
+            .expect("collect");
+        assert_eq!(collected.items.len(), 1);
         assert_eq!(collected.safe_cursors.get("p0"), Some(&(1, 1)));
     }
 }

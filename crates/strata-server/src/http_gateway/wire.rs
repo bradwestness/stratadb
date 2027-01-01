@@ -465,6 +465,32 @@ pub(super) async fn write_http_response<S: AsyncWrite + Unpin>(
     .await
 }
 
+impl HttpResponse {
+    pub(super) fn unsupported_media_type() -> Self {
+        Self::json(
+            415,
+            "Unsupported Media Type",
+            &serde_json::json!({
+                "code": "InvalidArgument",
+                "reason": "UNSUPPORTED_MEDIA_TYPE",
+                "message": "POST RPCs require Content-Type: application/json",
+            }),
+        )
+    }
+
+    pub(super) fn gateway_timeout() -> Self {
+        Self::json(
+            504,
+            "Gateway Timeout",
+            &serde_json::json!({
+                "code": "DeadlineExceeded",
+                "reason": "GATEWAY_TIMEOUT",
+                "message": "HTTP gateway RPC exceeded execution timeout",
+            }),
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 mod tests;
