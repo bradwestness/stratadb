@@ -248,5 +248,6 @@ const fn tier_profile_str(profile: ClientTierProfile) -> &'static str {
         ClientTierProfile::Object => "object",
         ClientTierProfile::MemoryObject => "memory-object",
         ClientTierProfile::Full => "full",
+        _ => "unknown",
     }
 }

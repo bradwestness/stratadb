@@ -64,6 +64,43 @@ final class StrataAdminTest {
                     || !Boolean.TRUE.equals(bodies.get(6).get("force"))) {
                 throw new AssertionError("Unexpected admin payloads: " + bodies);
             }
+
+            admin.setUpgradeGate(true, "1.0.0-rc.1", "rollout");
+            admin.getUpgradeGate();
+            DocumentCodec<Map<String, Object>> mapCodec = new DocumentCodec<>() {
+                @Override
+                public Object toJson(Map<String, Object> v) {
+                    return v;
+                }
+
+                @Override
+                @SuppressWarnings("unchecked")
+                public Map<String, Object> fromJson(Object raw) {
+                    return raw instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+                }
+            };
+            var ks = client.keyspace("products", mapCodec);
+            ks.deleteRange(StrataKeyspace.StrataKey.of("a"), StrataKeyspace.StrataKey.of("z"), 50, null);
+            List<String> tail = paths.subList(paths.size() - 3, paths.size());
+            if (!tail.equals(List.of(
+                    "/strata.v1.StrataAdmin/SetUpgradeGate",
+                    "/strata.v1.StrataAdmin/GetUpgradeGate",
+                    "/strata.v1.StrataData/DeleteRange"))) {
+                throw new AssertionError("Unexpected tail paths: " + tail);
+            }
+
+            boolean unconfirmed = false;
+            try {
+                ks.put(
+                        StrataKeyspace.StrataKey.of("k"),
+                        Map.of("v", 1),
+                        new StrataKeyspace.PutOptions(null, false, "legacy", null, false, false, "archived"));
+            } catch (StrataException ex) {
+                unconfirmed = "ARCHIVE_DURABILITY_UNCONFIRMED".equals(ex.reason()) && ex.outcomeUnknown();
+            }
+            if (!unconfirmed) {
+                throw new AssertionError("expected ARCHIVE_DURABILITY_UNCONFIRMED rejection");
+            }
         } finally {
             server.stop(0);
         }

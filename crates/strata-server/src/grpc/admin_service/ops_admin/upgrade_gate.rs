@@ -43,7 +43,7 @@ pub(in crate::grpc::admin_service) async fn set_upgrade_gate_op(
     Ok(v1::SetUpgradeGateResponse {
         paused: gate.paused,
         target_version: gate.target_version,
-        updated_at_us: gate.updated_at_us,
+        updated_at_micros: i64::try_from(gate.updated_at_us).unwrap_or(i64::MAX),
         reason: gate.reason,
         audit_record_path: audit_path.as_str().to_owned(),
     })
@@ -64,14 +64,14 @@ pub(in crate::grpc::admin_service) async fn get_upgrade_gate_op(
             configured: true,
             paused: g.paused,
             target_version: g.target_version,
-            updated_at_us: g.updated_at_us,
+            updated_at_micros: i64::try_from(g.updated_at_us).unwrap_or(i64::MAX),
             reason: g.reason,
         },
         None => v1::GetUpgradeGateResponse {
             configured: false,
             paused: false,
             target_version: String::new(),
-            updated_at_us: 0,
+            updated_at_micros: 0,
             reason: String::new(),
         },
     })

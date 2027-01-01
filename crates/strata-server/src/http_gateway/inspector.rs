@@ -35,7 +35,7 @@ pub(super) fn handle_console(ctx: &Arc<ServerContext>) -> HttpResponse {
             404,
             "Not Found",
             &json!({
-                "code": "NOT_FOUND",
+                "code": "NotFound",
                 "reason": "WEB_UI_DISABLED",
                 "message": "built-in web console is disabled on this node"
             }),
@@ -58,7 +58,7 @@ pub(super) fn handle_icon(ctx: &Arc<ServerContext>) -> HttpResponse {
             404,
             "Not Found",
             &json!({
-                "code": "NOT_FOUND",
+                "code": "NotFound",
                 "reason": "WEB_UI_DISABLED",
                 "message": "built-in web console is disabled on this node"
             }),
@@ -97,7 +97,7 @@ pub(super) async fn handle_catalog(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
             404,
             "Not Found",
             &json!({
-                "code": "NOT_FOUND",
+                "code": "NotFound",
                 "reason": "WEB_UI_DISABLED",
                 "message": "built-in web console is disabled on this node"
             }),
@@ -184,7 +184,7 @@ pub(super) async fn handle_cluster(ctx: &Arc<ServerContext>, auth: HttpAuth<'_>)
             404,
             "Not Found",
             &json!({
-                "code": "NOT_FOUND",
+                "code": "NotFound",
                 "reason": "WEB_UI_DISABLED",
                 "message": "built-in web console is disabled on this node"
             }),

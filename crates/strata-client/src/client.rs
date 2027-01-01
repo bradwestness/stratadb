@@ -37,7 +37,8 @@ use crate::types::{
 };
 use crate::wire::{
     batch_op_to_proto, consistency_to_proto, doc_from_proto, durability_to_proto, ks_to_proto,
-    patch_op_to_proto, tuple_to_proto, version_from_proto, version_to_proto,
+    patch_op_to_proto, tuple_to_proto, verify_achieved_durability, version_from_proto,
+    version_to_proto,
 };
 
 use self::index::IndexSchemaCache;
@@ -45,6 +46,7 @@ use self::pool::ChannelPool;
 use self::retry::{RpcError, authorized_req};
 
 /// Result of a `Health` check.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthStatus {
     pub node_id: String,
@@ -54,6 +56,7 @@ pub struct HealthStatus {
 }
 
 /// Result of `Explain`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExplainPlan {
     pub mode: String,
@@ -63,6 +66,7 @@ pub struct ExplainPlan {
 }
 
 /// Result of `EnsureConsumer`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerRegistration {
     pub consumer_group: String,
@@ -196,6 +200,7 @@ impl StrataClient {
         validate_ttl_seconds(options.ttl_seconds)?;
         let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
+        let requested_durability = options.durability;
         let req_proto = v1::PutRequest {
             keyspace: Some(ks_to_proto(ks)),
             key: Some(tuple_to_proto(key)?),
@@ -205,7 +210,7 @@ impl StrataClient {
             idempotency_key,
             ttl_seconds: options.ttl_seconds,
             return_previous: options.return_previous,
-            durability: durability_to_proto(options.durability),
+            durability: durability_to_proto(requested_durability),
             never_expire: options.never_expire,
         };
         let (resp, attempts) = self
@@ -220,10 +225,13 @@ impl StrataClient {
                 }
             })
             .await?;
+        let achieved_durability =
+            verify_achieved_durability(requested_durability, resp.achieved_durability)?;
         Ok(PutOutcome {
             version: version_from_proto(resp.version),
             previous: resp.previous.map(doc_from_proto).transpose()?,
             deduplicated: resp.deduplicated,
+            achieved_durability,
             attempts,
         })
     }
@@ -239,6 +247,7 @@ impl StrataClient {
         validate_ttl_seconds(options.ttl_seconds)?;
         let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
+        let requested_durability = options.durability;
         let req_proto = v1::PatchRequest {
             keyspace: Some(ks_to_proto(ks)),
             key: Some(tuple_to_proto(key)?),
@@ -248,7 +257,7 @@ impl StrataClient {
             idempotency_key,
             ttl_seconds: options.ttl_seconds,
             return_document: options.return_document,
-            durability: durability_to_proto(options.durability),
+            durability: durability_to_proto(requested_durability),
             never_expire: options.never_expire,
         };
         let (resp, attempts) = self
@@ -263,10 +272,13 @@ impl StrataClient {
                 }
             })
             .await?;
+        let achieved_durability =
+            verify_achieved_durability(requested_durability, resp.achieved_durability)?;
         Ok(PatchOutcome {
             version: version_from_proto(resp.version),
             document: resp.document.map(doc_from_proto).transpose()?,
             deduplicated: resp.deduplicated,
+            achieved_durability,
             attempts,
         })
     }
@@ -280,12 +292,13 @@ impl StrataClient {
     ) -> Result<DeleteOutcome, ClientError> {
         let encoded_hint = strata_keys::encode_tuple(key).ok();
         let idempotency_key = options.idempotency_key.unwrap_or_else(generate_uuidv7);
+        let requested_durability = options.durability;
         let req_proto = v1::DeleteRequest {
             keyspace: Some(ks_to_proto(ks)),
             key: Some(tuple_to_proto(key)?),
             if_version: options.if_version.map(version_to_proto),
             idempotency_key,
-            durability: durability_to_proto(options.durability),
+            durability: durability_to_proto(requested_durability),
         };
         let (resp, attempts) = self
             .execute_with_retry_routed(ks, encoded_hint.as_deref(), None, true, |chan, token| {
@@ -299,6 +312,8 @@ impl StrataClient {
                 }
             })
             .await?;
+        let achieved_durability =
+            verify_achieved_durability(requested_durability, resp.achieved_durability)?;
         Ok(DeleteOutcome {
             deleted: resp.deleted,
             version: resp.version.map(|v| DocVersion {
@@ -307,6 +322,7 @@ impl StrataClient {
             }),
             previous: resp.previous.map(doc_from_proto).transpose()?,
             deduplicated: resp.deduplicated,
+            achieved_durability,
             attempts,
         })
     }
@@ -332,7 +348,40 @@ impl StrataClient {
             end_key: end_key.map(tuple_to_proto).transpose()?,
             max_deletes,
             durability: durability_to_proto(durability),
+            start_key_encoded: None,
         };
+        self.execute_delete_range_proto(ks, encoded_hint, durability, req_proto)
+            .await
+    }
+
+    /// Resumes a bounded range deletion from a lossless `DeleteRangeOutcome.next_start_key` cursor.
+    pub async fn delete_range_from_cursor(
+        &self,
+        ks: &KeyspaceRef,
+        start_key_encoded: Bytes,
+        end_key: Option<&[KeyElement]>,
+        max_deletes: u32,
+        durability: Option<WriteDurability>,
+    ) -> Result<schema_types::DeleteRangeOutcome, ClientError> {
+        let req_proto = v1::DeleteRangeRequest {
+            keyspace: Some(ks_to_proto(ks)),
+            start_key: None,
+            end_key: end_key.map(tuple_to_proto).transpose()?,
+            max_deletes,
+            durability: durability_to_proto(durability),
+            start_key_encoded: (!start_key_encoded.is_empty()).then_some(start_key_encoded.clone()),
+        };
+        self.execute_delete_range_proto(ks, start_key_encoded, durability, req_proto)
+            .await
+    }
+
+    async fn execute_delete_range_proto(
+        &self,
+        ks: &KeyspaceRef,
+        encoded_hint: Bytes,
+        durability: Option<WriteDurability>,
+        req_proto: v1::DeleteRangeRequest,
+    ) -> Result<schema_types::DeleteRangeOutcome, ClientError> {
         let (resp, attempts) = self
             .execute_non_idempotent_write(ks, Some(encoded_hint.as_ref()), |chan, token| {
                 let req = req_proto.clone();
@@ -345,6 +394,7 @@ impl StrataClient {
                 }
             })
             .await?;
+        let achieved_durability = verify_achieved_durability(durability, resp.achieved_durability)?;
         let next_start_key_tuple = (!resp.next_start_key.is_empty())
             .then(|| {
                 strata_keys::decode_tuple(&resp.next_start_key)
@@ -365,6 +415,7 @@ impl StrataClient {
                     position: v.position,
                 })
                 .collect(),
+            achieved_durability,
             attempts,
         })
     }
@@ -382,8 +433,15 @@ impl StrataClient {
             .and_then(|m| strata_keys::encode_tuple(batch_mutation_key(m)).ok());
         let mut ops = Vec::with_capacity(mutations.len());
         for m in mutations {
-            if let BatchMutation::Put { json, .. } = m {
-                validate_doc_size(json.len())?;
+            match m {
+                BatchMutation::Put { json, options, .. } => {
+                    validate_doc_size(json.len())?;
+                    validate_ttl_seconds(options.ttl_seconds)?;
+                }
+                BatchMutation::Patch { options, .. } => {
+                    validate_ttl_seconds(options.ttl_seconds)?;
+                }
+                BatchMutation::Delete { .. } => {}
             }
             ops.push(batch_op_to_proto(ks, m)?);
         }
@@ -405,10 +463,12 @@ impl StrataClient {
                 }
             })
             .await?;
+        let achieved_durability = verify_achieved_durability(durability, resp.achieved_durability)?;
         Ok(BatchOutcome {
             version: version_from_proto(resp.version),
             deduplicated: resp.deduplicated,
             result_count: resp.results.len(),
+            achieved_durability,
             attempts,
         })
     }

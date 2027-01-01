@@ -165,8 +165,20 @@ public sealed class StrataClient : IDisposable
     public Task<CallResult> DeleteAsync(JsonObject args, CancellationToken ct = default) =>
         PostRpcAsync("/strata.v1.StrataData/Delete", WithDefaults(args, true), isWrite: true, ct);
 
-    public Task<CallResult> BatchAsync(JsonObject args, CancellationToken ct = default) =>
-        PostRpcAsync("/strata.v1.StrataData/Batch", WithDefaults(args, true), isWrite: true, ct);
+    public Task<CallResult> DeleteRangeAsync(JsonObject args, CancellationToken ct = default) =>
+        PostRpcAsync("/strata.v1.StrataData/DeleteRange", WithDefaults(args, false), isWrite: true, ct, idempotent: false);
+
+    public Task<CallResult> BatchAsync(JsonObject args, CancellationToken ct = default)
+    {
+        if (args["ops"] is JsonArray opsArr)
+        {
+            foreach (var node in opsArr)
+            {
+                if (node is JsonObject opObj) ValidateRawTtl(opObj);
+            }
+        }
+        return PostRpcAsync("/strata.v1.StrataData/Batch", WithDefaults(args, true), isWrite: true, ct);
+    }
 
     public Task<CallResult> ScanAsync(JsonObject args, CancellationToken ct = default) =>
         PostRpcAsync("/strata.v1.StrataData/Scan", WithDefaults(args, false), isWrite: false, ct);
@@ -205,7 +217,10 @@ public sealed class StrataClient : IDisposable
     }
 
     /// <summary>Checks index queryability via 10 s cached <c>DescribeKeyspace</c> (<c>IX-01</c>..<c>IX-06</c>).</summary>
-    public async Task CheckIndexQueryableAsync(string indexName, bool allowPartial = false, string? @namespace = null, string? keyspace = null, CancellationToken ct = default)
+    public async Task CheckIndexQueryableAsync(string indexName, bool allowPartial = false, string? @namespace = null, string? keyspace = null, CancellationToken ct = default) =>
+        _ = await ResolveIndexScopeAsync(indexName, allowPartial, @namespace, keyspace, ct);
+
+    internal async Task<string> ResolveIndexScopeAsync(string indexName, bool allowPartial = false, string? @namespace = null, string? keyspace = null, CancellationToken ct = default)
     {
         var ns = @namespace ?? _namespace;
         var ks = keyspace ?? _keyspace;
@@ -223,29 +238,7 @@ public sealed class StrataClient : IDisposable
                 throw new StrataException("IndexNotQueryable", $"index {indexName} missing", "MISSING");
             }
         }
-        ValidateIndexState(spec, indexName, allowPartial);
-    }
-
-    private static void ValidateIndexState(JsonElement spec, string indexName, bool allowPartial)
-    {
-        if (!spec.TryGetProperty("indexes", out var idxs) || idxs.ValueKind != JsonValueKind.Array)
-        {
-            throw new StrataException("IndexNotQueryable", $"index {indexName} not found", "MISSING");
-        }
-        foreach (var idx in idxs.EnumerateArray())
-        {
-            if (idx.TryGetProperty("name", out var nameEl) && nameEl.GetString() == indexName)
-            {
-                var state = idx.TryGetProperty("state", out var stEl) && stEl.TryGetInt32(out var s) ? s : 0;
-                if (state == 2 || (state == 1 && allowPartial))
-                {
-                    return;
-                }
-                var label = state switch { 1 => "BUILDING", 3 => "DROPPING", _ => "UNKNOWN" };
-                throw new StrataException("IndexNotQueryable", $"index {indexName} is {label}", label);
-            }
-        }
-        throw new StrataException("IndexNotQueryable", $"index {indexName} not found", "MISSING");
+        return StrataRoutingState.ValidateIndexSpec(spec, indexName, allowPartial);
     }
 
     private static void ValidateRawTtl(JsonObject args)
@@ -279,7 +272,7 @@ public sealed class StrataClient : IDisposable
         return copy;
     }
 
-    internal async Task<CallResult> PostRpcAsync(string path, JsonObject payload, bool isWrite, CancellationToken ct)
+    internal async Task<CallResult> PostRpcAsync(string path, JsonObject payload, bool isWrite, CancellationToken ct, bool idempotent = true)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -340,6 +333,10 @@ public sealed class StrataClient : IDisposable
                         throw new StrataException("Deserialization", "HTTP 200 response was not valid JSON", "BAD_JSON", false, attempts);
                     }
                     ValidateNoUnspecifiedEnum(parsed.Value, attempts);
+                    if (isWrite)
+                    {
+                        StrataException.VerifyAchievedDurability(payload["durability"], parsed.Value, attempts);
+                    }
                     return new CallResult(parsed.Value, attempts);
                 }
 
@@ -393,6 +390,10 @@ public sealed class StrataClient : IDisposable
                     continue;
                 }
 
+                if (status == 503 && isWrite && !idempotent)
+                {
+                    throw new StrataException("Unavailable", err.Message, err.Reason, outcomeUnknown: true, attempts: attempts);
+                }
                 if (status is 429 or 503 && attempts < _maxAttempts)
                 {
                     ambiguousWrite |= isWrite;
@@ -422,7 +423,7 @@ public sealed class StrataClient : IDisposable
                 {
                     endpoint = _routing.NextAlternateSeed(endpoint);
                 }
-                if (attempts < _maxAttempts && sw.Elapsed < deadline)
+                if ((!isWrite || idempotent) && attempts < _maxAttempts && sw.Elapsed < deadline)
                 {
                     await Task.Delay(StrataRoutingState.ComputeBackoffMs(attempts, null), ct);
                     continue;

@@ -213,7 +213,7 @@ macro_rules! impl_mock_strata_admin {
                 Ok(Response::new(v1::GetRoutingResponse { routing_version: 3, ..Default::default() }))
             }
             async fn create_keyspace(&self, req: Request<v1::CreateKeyspaceRequest>) -> Result<Response<v1::CreateKeyspaceResponse>, Status> {
-                Ok(Response::new(v1::CreateKeyspaceResponse { spec: req.into_inner().spec, routing_version: 1, created: true }))
+                Ok(Response::new(v1::CreateKeyspaceResponse { spec: req.into_inner().spec, routing_version: 1, created: true, schema_version: 1 }))
             }
             async fn describe_keyspace(&self, _: Request<v1::DescribeKeyspaceRequest>) -> Result<Response<v1::DescribeKeyspaceResponse>, Status> {
                 Ok(Response::new(v1::DescribeKeyspaceResponse { routing_version: 1, ..Default::default() }))

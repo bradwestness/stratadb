@@ -159,51 +159,6 @@ func (c *Client) DescribeKeyspace(ctx context.Context, namespace, keyspace strin
 	}, false)
 }
 
-// CheckIndexQueryable validates an index is Active (or Building with allowPartial) using a 10 s cache.
-func (c *Client) CheckIndexQueryable(ctx context.Context, namespace, keyspace, indexName string, allowPartial bool) error {
-	if namespace == "" {
-		namespace = c.defaultKeyspace["namespace"]
-	}
-	if keyspace == "" {
-		keyspace = c.defaultKeyspace["keyspace"]
-	}
-	cacheKey := namespace + "/" + keyspace
-	spec, ok := c.routing.getCachedSchema(cacheKey)
-	if !ok {
-		res, err := c.DescribeKeyspace(ctx, namespace, keyspace)
-		if err != nil {
-			return err
-		}
-		rawSpec, ok := res.Value["spec"].(map[string]any)
-		if !ok {
-			return &StrataError{Kind: "IndexNotQueryable", Reason: "MISSING", Message: "index " + indexName + " missing", Attempts: 1}
-		}
-		spec = rawSpec
-		c.routing.putCachedSchema(cacheKey, spec)
-	}
-	indexes, _ := spec["indexes"].([]any)
-	for _, raw := range indexes {
-		idx, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, _ := idx["name"].(string); name == indexName {
-			st := int(toUint64(idx["state"]))
-			if st == 2 || (st == 1 && allowPartial) {
-				return nil
-			}
-			label := "UNKNOWN"
-			if st == 1 {
-				label = "BUILDING"
-			} else if st == 3 {
-				label = "DROPPING"
-			}
-			return &StrataError{Kind: "IndexNotQueryable", Reason: label, Message: "index " + indexName + " is " + label, Attempts: 1}
-		}
-	}
-	return &StrataError{Kind: "IndexNotQueryable", Reason: "MISSING", Message: "index " + indexName + " not found", Attempts: 1}
-}
-
 func (c *Client) Put(ctx context.Context, args map[string]any) (CallResult, error) {
 	if err := validateRawTTL(args); err != nil {
 		return CallResult{}, err
@@ -243,6 +198,21 @@ func (c *Client) Delete(ctx context.Context, args map[string]any) (CallResult, e
 }
 
 func (c *Client) Batch(ctx context.Context, args map[string]any) (CallResult, error) {
+	if ops, ok := args["ops"].([]map[string]any); ok {
+		for _, op := range ops {
+			if err := validateRawTTL(op); err != nil {
+				return CallResult{}, err
+			}
+		}
+	} else if opsAny, ok := args["ops"].([]any); ok {
+		for _, raw := range opsAny {
+			if op, ok := raw.(map[string]any); ok {
+				if err := validateRawTTL(op); err != nil {
+					return CallResult{}, err
+				}
+			}
+		}
+	}
 	return c.postRPC(ctx, "/strata.v1.StrataData/Batch", c.withDefaults(args, true), true)
 }
 
@@ -339,6 +309,10 @@ func validateRawTTL(args map[string]any) error {
 }
 
 func (c *Client) postRPC(ctx context.Context, path string, payload map[string]any, isWrite bool) (CallResult, error) {
+	return c.postRPCWithMode(ctx, path, payload, isWrite, true)
+}
+
+func (c *Client) postRPCWithMode(ctx context.Context, path string, payload map[string]any, isWrite, idempotent bool) (CallResult, error) {
 	if c.closed.Load() {
 		return CallResult{}, &StrataError{Kind: "InvalidArgument", Reason: "CLIENT_CLOSED", Message: "StrataDB client has been closed", Attempts: 0}
 	}
@@ -400,7 +374,7 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 			if c.routing.recordFailure(endpoint) {
 				endpoint = c.routing.nextAlternateSeed(endpoint)
 			}
-			if attempts < maxAttempts && time.Since(started) < deadline {
+			if (!isWrite || idempotent) && attempts < maxAttempts && time.Since(started) < deadline {
 				if err := sleepCtx(ctx, computeBackoff(attempts, 0)); err != nil {
 					return CallResult{}, err
 				}
@@ -429,6 +403,11 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 			}
 			if mode, _ := parsed["mode"].(string); mode == "UNSPECIFIED" {
 				return CallResult{}, &StrataError{Kind: "Internal", Reason: "UNSPECIFIED_ENUM", Message: "server returned UNSPECIFIED enum value", Attempts: attempts}
+			}
+			if isWrite {
+				if durErr := verifyAchievedDurability(payload["durability"], parsed, attempts); durErr != nil {
+					return CallResult{}, durErr
+				}
 			}
 			return CallResult{Value: parsed, Attempts: attempts}, nil
 		}
@@ -471,6 +450,9 @@ func (c *Client) postRPC(ctx context.Context, path string, payload map[string]an
 				return CallResult{}, err
 			}
 			continue
+		}
+		if resp.StatusCode == 503 && isWrite && !idempotent {
+			return CallResult{}, &StrataError{Kind: "Unavailable", Reason: se.Reason, Message: se.Message, OutcomeUnknown: true, Attempts: attempts}
 		}
 		if (resp.StatusCode == 429 || resp.StatusCode == 503) && attempts < maxAttempts {
 			ambiguousWrite = ambiguousWrite || isWrite

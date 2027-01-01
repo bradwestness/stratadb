@@ -152,7 +152,7 @@ async fn restore_to_point_resurrects_overwritten_and_deleted_docs_with_catalog_r
         .restore_to_point(v1::RestoreToPointRequest {
             source_partition_id: String::new(),
             target_partition_id: "pitr_target_1".to_owned(),
-            target_timestamp_us: cut_ts,
+            target_timestamp_micros: i64::try_from(cut_ts).unwrap_or(i64::MAX),
             reason: "recover accidental overwrite and delete".to_owned(),
         })
         .await
@@ -214,7 +214,7 @@ async fn restore_to_point_works_from_stateless_object_profile_source() {
         .restore_to_point(v1::RestoreToPointRequest {
             source_partition_id: String::new(),
             target_partition_id: "oblog_pitr_1".to_owned(),
-            target_timestamp_us: cut_ts,
+            target_timestamp_micros: i64::try_from(cut_ts).unwrap_or(i64::MAX),
             reason: "stateless pitr".to_owned(),
         })
         .await

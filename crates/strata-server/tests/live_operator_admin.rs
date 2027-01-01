@@ -28,7 +28,7 @@ async fn verify_restore_and_unsafe_recover(admin: &mut StrataAdminClient<Channel
         .restore_to_point(v1::RestoreToPointRequest {
             source_partition_id: String::new(),
             target_partition_id: "p-restore".to_owned(),
-            target_timestamp_us: u64::MAX,
+            target_timestamp_micros: i64::MAX,
             reason: String::new(),
         })
         .await
@@ -39,7 +39,7 @@ async fn verify_restore_and_unsafe_recover(admin: &mut StrataAdminClient<Channel
         .restore_to_point(v1::RestoreToPointRequest {
             source_partition_id: String::new(),
             target_partition_id: "p-restore".to_owned(),
-            target_timestamp_us: u64::MAX,
+            target_timestamp_micros: i64::MAX,
             reason: "verify pitr cutoff".to_owned(),
         })
         .await

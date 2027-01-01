@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
-	"strconv"
 	"time"
 )
 
@@ -212,7 +211,7 @@ func (ks *Keyspace[T]) getManyWithArgs(ctx context.Context, keys [][]any, filter
 			continue
 		}
 		idx := i
-		if ri, ok := m["request_index"].(float64); ok {
+		if ri, ok := toInt64OK(m["request_index"]); ok {
 			idx = int(ri)
 		}
 		if idx >= 0 && idx < len(out) {
@@ -430,9 +429,8 @@ func (ks *Keyspace[T]) parseDoc(raw any) (Document[T], error) {
 	}
 	keySlice, _ := m["key"].([]any)
 	var expPtr *int64
-	if exp, ok := m["expires_at_micros"].(float64); ok {
-		v := int64(exp)
-		expPtr = &v
+	if exp, ok := toInt64OK(m["expires_at_micros"]); ok {
+		expPtr = &exp
 	}
 	return Document[T]{
 		Key:             keySlice,
@@ -449,27 +447,4 @@ func parseDocVersion(raw any) DocVersion {
 		return DocVersion{}
 	}
 	return DocVersion{Epoch: toUint64(m["epoch"]), Position: toUint64(m["position"])}
-}
-
-func toUint64(raw any) uint64 {
-	switch v := raw.(type) {
-	case json.Number:
-		if n, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
-			return n
-		}
-		if f, err := v.Float64(); err == nil && f >= 0 {
-			return uint64(f)
-		}
-	case float64:
-		if v >= 0 {
-			return uint64(v)
-		}
-	case int64:
-		if v >= 0 {
-			return uint64(v)
-		}
-	case uint64:
-		return v
-	}
-	return 0
 }

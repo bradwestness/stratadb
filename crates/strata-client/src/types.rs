@@ -51,6 +51,7 @@ pub struct DocVersion {
 }
 
 /// Stored JSON document returned by `Get`, `GetMany`, `Scan`, and `Snapshot`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     pub key: Vec<KeyElement>,
@@ -71,6 +72,7 @@ impl Document {
 }
 
 /// Read consistency mode (omits `UNSPECIFIED`; `None` lets the server choose default).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadMode {
     Linearizable,
@@ -78,6 +80,7 @@ pub enum ReadMode {
 }
 
 /// Write durability mode (omits `UNSPECIFIED`; `None` lets the server choose default).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteDurability {
     Replicated,
@@ -126,16 +129,29 @@ impl PutOptions {
     }
 }
 
+/// Reason a document tombstone was recorded on a change feed or in version history.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientDeleteReason {
+    Explicit,
+    Expired,
+    Evicted,
+    Unknown,
+}
+
 /// Outcome of a committed `Put`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutOutcome {
     pub version: DocVersion,
     pub previous: Option<Document>,
     pub deduplicated: bool,
+    pub achieved_durability: Option<WriteDurability>,
     pub attempts: u32,
 }
 
 /// Atomic JSON-path patch operation (`I13`).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PatchOp {
     Set { path: String, json_value: Bytes },
@@ -168,11 +184,13 @@ impl PatchOptions {
 }
 
 /// Outcome of a committed `Patch`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatchOutcome {
     pub version: DocVersion,
     pub document: Option<Document>,
     pub deduplicated: bool,
+    pub achieved_durability: Option<WriteDurability>,
     pub attempts: u32,
 }
 
@@ -185,16 +203,19 @@ pub struct DeleteOptions {
 }
 
 /// Outcome of a `Delete`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteOutcome {
     pub deleted: bool,
     pub version: Option<DocVersion>,
     pub previous: Option<Document>,
     pub deduplicated: bool,
+    pub achieved_durability: Option<WriteDurability>,
     pub attempts: u32,
 }
 
 /// One mutation inside an atomic transaction-group `Batch`.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum BatchMutation {
     Put {
@@ -214,11 +235,13 @@ pub enum BatchMutation {
 }
 
 /// Outcome of a committed `Batch`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchOutcome {
     pub version: DocVersion,
     pub deduplicated: bool,
     pub result_count: usize,
+    pub achieved_durability: Option<WriteDurability>,
     pub attempts: u32,
 }
 
@@ -235,6 +258,7 @@ pub struct ScanOptions {
 }
 
 /// Aggregated query telemetry returned when `populate_metrics = true`.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryMetricsSummary {
     pub keys_examined: u64,
@@ -245,6 +269,7 @@ pub struct QueryMetricsSummary {
 }
 
 /// One page returned by [`crate::StrataClient::scan`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanPage {
     pub documents: Vec<Document>,
@@ -255,6 +280,7 @@ pub struct ScanPage {
 }
 
 /// Keyspace JSON field naming policy (`specs/client-behavior.md` §3).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldNamingPolicy {
     #[default]

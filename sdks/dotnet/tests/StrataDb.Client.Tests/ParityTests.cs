@@ -172,6 +172,25 @@ internal static class ParityTests
                 throw new Exception($"expected 1 verified index doc (stale dropped), got {idxDocs.Count}");
             }
 
+            // DeleteAsync forwards DeleteOptions.Durability and enforces achieved_durability!
+            await ks.DeleteAsync(StrataKey.Of("a"), new DeleteOptions { Durability = WriteDurability.Archived, IdempotencyKey = "confirmed" });
+            var unconfirmedRejected = false;
+            try
+            {
+                await ks.DeleteAsync(StrataKey.Of("a"), new DeleteOptions { Durability = WriteDurability.Archived, IdempotencyKey = "legacy" });
+            }
+            catch (StrataException ex) when (ex.Reason == "ARCHIVE_DURABILITY_UNCONFIRMED" && ex.OutcomeUnknown)
+            {
+                unconfirmedRejected = true;
+            }
+            if (!unconfirmedRejected)
+            {
+                throw new Exception("expected unconfirmed ARCHIVED DeleteAsync to throw ARCHIVE_DURABILITY_UNCONFIRMED");
+            }
+            await ks.DeleteRangeAsync(StrataKey.Of("a"), StrataKey.Of("z"), 10);
+            await client.SetUpgradeGateAsync(true, "rollout", "1.0.0-rc.1");
+            await client.GetUpgradeGateAsync();
+
             // LiveChangeFeedProcessor EnsureConsumer + Subscribe + Checkpoint
             var liveProc = new LiveChangeFeedProcessor(client, "cg_dotnet", "default", "products");
             await liveProc.StartAsync();
@@ -201,10 +220,15 @@ internal static class ParityTests
             "/strata.v1.StrataAdmin/DescribeKeyspace" => (200, """{"spec":{"indexes":[{"name":"by_brand","state":2}]},"routing_version":1}"""),
             "/strata.v1.StrataAdmin/EnsureConsumer" => (200, """{"consumer_group":"cg_dotnet","lease_keyspace":"products.leases.cg_dotnet","deadletter_keyspace":"products.deadletter.cg_dotnet","created":true,"recreated":false}"""),
             "/strata.v1.StrataData/Batch" => (200, """{"version":{"epoch":1,"position":5},"results":[{"op":"put"},{"op":"delete"}],"deduplicated":false}"""),
-            "/strata.v1.StrataData/Scan" when body.Contains("products.by_brand") => (200, """{"documents":[{"key":["sony","1"],"json":{"sourceKey":["a"],"sourceVersion":5},"version":{"epoch":1,"position":1}},{"key":["sony","2"],"json":{"sourceKey":["stale"],"sourceVersion":99},"version":{"epoch":1,"position":2}}]}"""),
+            "/strata.v1.StrataData/Scan" when body.Contains("products.index.by_brand") => (200, """{"documents":[{"key":["sony","1"],"json":{"sourceKey":["a"],"sourceEpoch":1,"sourcePosition":5},"version":{"epoch":1,"position":1}},{"key":["sony","2"],"json":{"sourceKey":["stale"],"sourceEpoch":1,"sourcePosition":99},"version":{"epoch":1,"position":2}},{"key":["sony","3"],"json":{"sourceKey":["dead"],"dead":true,"sourceEpoch":1,"sourcePosition":1},"version":{"epoch":1,"position":3}}]}"""),
             "/strata.v1.StrataData/Scan" when body.Contains("tok-page-2") => (200, """{"documents":[{"key":["k2"],"json":{"n":2},"version":{"epoch":1,"position":2}}],"next_page_token":null}"""),
             "/strata.v1.StrataData/Scan" => (200, """{"documents":[{"key":["k1"],"json":{"n":1},"version":{"epoch":1,"position":1}}],"next_page_token":"tok-page-2"}"""),
             "/strata.v1.StrataData/GetMany" => (200, """{"items":[{"request_index":0,"document":{"key":["a"],"json":{"ok":true},"version":{"epoch":1,"position":5}}},{"request_index":1,"document":{"key":["stale"],"json":{"ok":false},"version":{"epoch":1,"position":3}}}]}"""),
+            "/strata.v1.StrataData/Delete" when body.Contains("\"durability\":\"archived\"") && body.Contains("confirmed") => (200, """{"deleted":true,"version":{"epoch":1,"position":6},"achieved_durability":2}"""),
+            "/strata.v1.StrataData/Delete" => (200, """{"deleted":true,"version":{"epoch":1,"position":6},"achieved_durability":1}"""),
+            "/strata.v1.StrataData/DeleteRange" => (200, """{"deleted_count":1,"has_more":false,"achieved_durability":1}"""),
+            "/strata.v1.StrataAdmin/SetUpgradeGate" => (200, """{"paused":true,"target_version":"1.0.0-rc.1","updated_at_micros":10,"reason":"rollout"}"""),
+            "/strata.v1.StrataAdmin/GetUpgradeGate" => (200, """{"configured":true,"paused":true,"target_version":"1.0.0-rc.1","updated_at_micros":10,"reason":"rollout"}"""),
             "/strata.v1.StrataFeed/Subscribe" => (200, """{"items":[{"type":"change","cursor":{"partition_id":"p0","epoch":1,"position":7},"key":["a"],"kind":"upsert","payload":{"new_json":{"ok":true}}}]}"""),
             "/strata.v1.StrataFeed/Checkpoint" => HandleCheckpoint(ref checkpoints),
             _ => (404, """{"reason":"ROUTE_NOT_FOUND","message":"not found"}"""),

@@ -157,7 +157,7 @@ async fn run_freeze(
         json!({
             "region_id": resp.region_id,
             "generation": resp.generation,
-            "frozen_at_us": resp.frozen_at_us,
+            "frozen_at_micros": resp.frozen_at_micros,
             "already_frozen": resp.already_frozen,
             "flushed_mirror_objects": resp.flushed_mirror_objects,
             "audit_record_path": resp.audit_record_path,

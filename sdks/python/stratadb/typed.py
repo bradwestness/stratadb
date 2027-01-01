@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any, Callable, Generic, Iterator, Sequence, Ty
 
 from .errors import StrataError
 from .pattern import parse_key_pattern
-from .routing import QueryRecommendation, analyze_query, normalize_key_components, validate_ttl_seconds
+from .routing import (
+    QueryRecommendation,
+    analyze_query,
+    collect_index_candidates,
+    normalize_key_components,
+    validate_ttl_seconds,
+)
 
 if TYPE_CHECKING:
     from .client import CallResult, StrataClient
@@ -90,28 +96,17 @@ class PatchOp:
     """Factory helpers for atomic JSON Patch operations."""
 
     @staticmethod
-    def set(path: str, value: Any) -> dict[str, Any]:
-        return {"op": "set", "path": path, "value": value}
-
+    def set(path: str, value: Any) -> dict[str, Any]: return {"op": "set", "path": path, "value": value}
     @staticmethod
-    def add(path: str, value: Any) -> dict[str, Any]:
-        return {"op": "add", "path": path, "value": value}
-
+    def add(path: str, value: Any) -> dict[str, Any]: return {"op": "add", "path": path, "value": value}
     @staticmethod
-    def replace(path: str, value: Any) -> dict[str, Any]:
-        return {"op": "replace", "path": path, "value": value}
-
+    def replace(path: str, value: Any) -> dict[str, Any]: return {"op": "replace", "path": path, "value": value}
     @staticmethod
-    def remove(path: str) -> dict[str, Any]:
-        return {"op": "remove", "path": path}
-
+    def remove(path: str) -> dict[str, Any]: return {"op": "remove", "path": path}
     @staticmethod
-    def increment(path: str, delta: int | float) -> dict[str, Any]:
-        return {"op": "increment", "path": path, "delta": delta}
-
+    def increment(path: str, delta: int | float) -> dict[str, Any]: return {"op": "increment", "path": path, "delta": delta}
     @staticmethod
-    def move(from_path: str, to_path: str) -> dict[str, Any]:
-        return {"op": "move", "from_path": from_path, "path": to_path}
+    def move(from_path: str, to_path: str) -> dict[str, Any]: return {"op": "move", "from_path": from_path, "path": to_path}
 
 
 class Keyspace(Generic[T]):
@@ -187,20 +182,13 @@ class Keyspace(Generic[T]):
             "key": normalize_key_components(key),
             "json": self._serialize(document),
         }
-        if if_version is not None:
-            args["if_version"] = if_version.to_dict()
-        if if_not_exists:
-            args["if_not_exists"] = True
-        if idempotency_key is not None:
-            args["idempotency_key"] = idempotency_key
-        if ttl_seconds is not None:
-            args["ttl_seconds"] = validate_ttl_seconds(ttl_seconds)
-        if never_expire:
-            args["never_expire"] = True
-        if return_previous:
-            args["return_previous"] = True
-        if durability is not None:
-            args["durability"] = durability
+        if if_version is not None: args["if_version"] = if_version.to_dict()
+        if if_not_exists: args["if_not_exists"] = True
+        if idempotency_key is not None: args["idempotency_key"] = idempotency_key
+        if ttl_seconds is not None: args["ttl_seconds"] = validate_ttl_seconds(ttl_seconds)
+        if never_expire: args["never_expire"] = True
+        if return_previous: args["return_previous"] = True
+        if durability is not None: args["durability"] = durability
         res = self._client.put(args)
         return PutResult(
             version=DocVersion.from_dict(res.value.get("version")),
@@ -272,6 +260,24 @@ class Keyspace(Generic[T]):
             deduplicated=bool(res.value.get("deduplicated", False)),
             attempts=res.attempts,
         )
+
+    def delete_range(
+        self,
+        *,
+        start_key: Sequence[Any] | None = None,
+        start_key_encoded: str | None = None,
+        end_key: Sequence[Any] | None = None,
+        max_deletes: int | None = None,
+        durability: str | None = None,
+    ) -> CallResult:
+        """Executes a bounded half-open range deletion (`StrataData/DeleteRange`)."""
+        args: dict[str, Any] = {"keyspace": self._keyspace_ref}
+        if start_key is not None: args["start_key"] = normalize_key_components(start_key)
+        if start_key_encoded is not None: args["start_key_encoded"] = start_key_encoded
+        if end_key is not None: args["end_key"] = normalize_key_components(end_key)
+        if max_deletes is not None: args["max_deletes"] = max_deletes
+        if durability is not None: args["durability"] = durability
+        return self._client.delete_range(args)
 
     def batch(
         self,
@@ -402,39 +408,56 @@ class Keyspace(Generic[T]):
         filter_cel: str | None = None,
         consistency: str | None = None,
     ) -> list[StrataDocument[T]]:
-        """Executes an indexed scan with 10 s cached schema check and `sourceVersion` verify."""
-        self._client.check_index_queryable(
+        """Executes an indexed scan with 10 s cached schema check and `(sourceEpoch, sourcePosition)` verify."""
+        scope = self._client.check_index_queryable(
             index_name,
             allow_partial=allow_partial,
             namespace=self._keyspace_ref["namespace"],
             keyspace=self._keyspace_ref["keyspace"],
         )
-        idx_ks: Keyspace[dict[str, Any]] = self._client.keyspace(
-            f"{self._keyspace_ref['keyspace']}.{index_name}",
-            namespace=self._keyspace_ref["namespace"],
+        if scope == "local":
+            return self.scan(
+                pattern, filter_cel=filter_cel, limit=limit, consistency=consistency, index_hint=index_name
+            ).documents
+        pat_arr = (
+            ["*" if el.get("kind") == "any" else el.get("value", "*") for el in parse_key_pattern(pattern)]
+            if isinstance(pattern, str)
+            else list(pattern)
         )
-        page = idx_ks.scan(pattern, limit=limit, consistency=consistency)
-        if not page.documents:
+        scan_args: dict[str, Any] = {
+            "keyspace": {
+                "namespace": self._keyspace_ref["namespace"],
+                "keyspace": f"{self._keyspace_ref['keyspace']}.index.{index_name}",
+            },
+            "pattern": pat_arr,
+            "limit": limit,
+        }
+        if consistency is not None:
+            scan_args["consistency"] = consistency
+        raw_docs = self._client.scan(scan_args).value.get("documents") or []
+        keys, expected = collect_index_candidates(raw_docs)
+        if not keys:
             return []
-        keys: list[list[Any]] = []
-        expected_versions: list[int | None] = []
-        for idx_doc in page.documents:
-            val = idx_doc.value if isinstance(idx_doc.value, dict) else {}
-            sk = val.get("sourceKey")
-            keys.append(list(sk) if isinstance(sk, list) else list(idx_doc.key))
-            sv = val.get("sourceVersion")
-            expected_versions.append(
-                int(sv) if isinstance(sv, int) and not isinstance(sv, bool) else None
+        gm_args: dict[str, Any] = {"keyspace": self._keyspace_ref, "keys": keys}
+        if filter_cel is not None:
+            gm_args["filter_cel"] = filter_cel
+        if consistency is not None:
+            gm_args["consistency"] = consistency
+        fetched: list[StrataDocument[T] | None] = [None] * len(keys)
+        for idx, item in enumerate(self._client.get_many(gm_args).value.get("items") or []):
+            req_idx = int(item.get("request_index", idx))
+            if 0 <= req_idx < len(fetched):
+                fetched[req_idx] = self._parse_optional_doc(item.get("document"))
+        return [
+            doc
+            for doc, exp in zip(fetched, expected)
+            if doc is not None
+            and (
+                not verify_source_version
+                or exp is None
+                or (doc.version.position == exp[1] and (exp[0] is None or doc.version.epoch == exp[0]))
             )
-        fetched = self.get_many(keys, filter_cel=filter_cel, consistency=consistency)
-        out: list[StrataDocument[T]] = []
-        for doc, exp_v in zip(fetched, expected_versions):
-            if doc is None:
-                continue
-            if verify_source_version and exp_v is not None and doc.version.position != exp_v:
-                continue
-            out.append(doc)
-        return out
+        ]
 
     def _serialize(self, document: T) -> Any:
         if self._serializer is not None:

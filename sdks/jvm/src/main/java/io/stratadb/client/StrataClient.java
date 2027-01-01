@@ -212,8 +212,13 @@ public final class StrataClient implements AutoCloseable {
     }
 
     /** Validates index queryability via 10 s cached {@code DescribeKeyspace} ({@code IX-01}..{@code IX-06}). */
-    @SuppressWarnings("unchecked")
     public void checkIndexQueryable(
+            String namespace, String keyspace, String indexName, boolean allowPartial) {
+        resolveIndexScope(namespace, keyspace, indexName, allowPartial);
+    }
+
+    @SuppressWarnings("unchecked")
+    String resolveIndexScope(
             String namespace, String keyspace, String indexName, boolean allowPartial) {
         String ns = namespace == null || namespace.isEmpty() ? defaultNamespace : namespace;
         String ks = keyspace == null || keyspace.isEmpty() ? defaultKeyspaceName : keyspace;
@@ -229,21 +234,7 @@ public final class StrataClient implements AutoCloseable {
             spec = (Map<String, Object>) m;
             routing.putCachedSchema(cacheKey, spec);
         }
-        if (spec.get("indexes") instanceof List<?> idxs) {
-            for (Object item : idxs) {
-                if (item instanceof Map<?, ?> idx && indexName.equals(idx.get("name"))) {
-                    int st = idx.get("state") instanceof Number n ? n.intValue() : 0;
-                    if (st == 2 || (st == 1 && allowPartial)) {
-                        return;
-                    }
-                    String label = st == 1 ? "BUILDING" : (st == 3 ? "DROPPING" : "UNKNOWN");
-                    throw new StrataException(
-                            "IndexNotQueryable", "index " + indexName + " is " + label, label, false, 1, null);
-                }
-            }
-        }
-        throw new StrataException(
-                "IndexNotQueryable", "index " + indexName + " not found", "MISSING", false, 1, null);
+        return StrataRouting.validateIndexSpec(spec, indexName, allowPartial);
     }
 
     public CallResult put(Map<String, Object> args) {
@@ -278,7 +269,12 @@ public final class StrataClient implements AutoCloseable {
         return postRpc("/strata.v1.StrataData/Delete", withDefaults(args, true), true);
     }
 
+    public CallResult deleteRange(Map<String, Object> args) {
+        return postRpc("/strata.v1.StrataData/DeleteRange", withDefaults(args, false), true, false);
+    }
+
     public CallResult batch(Map<String, Object> args) {
+        StrataRouting.validateBatchTtls(args);
         return postRpc("/strata.v1.StrataData/Batch", withDefaults(args, true), true);
     }
 
@@ -359,6 +355,10 @@ public final class StrataClient implements AutoCloseable {
     }
 
     CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite) {
+        return postRpc(path, payload, isWrite, true);
+    }
+
+    CallResult postRpc(String path, Map<String, Object> payload, boolean isWrite, boolean idempotent) {
         String bodyText = MiniJson.stringify(payload);
         String ksKey = extractKsKey(payload);
         String partitionId = payload.get("partition_id") instanceof String s && !s.isEmpty() ? s : null;
@@ -410,7 +410,8 @@ public final class StrataClient implements AutoCloseable {
                 if (routing.recordFailure(endpoint)) {
                     endpoint = routing.nextAlternateSeed(endpoint);
                 }
-                if (attempts < maxAttempts
+                if ((!isWrite || idempotent)
+                        && attempts < maxAttempts
                         && !closed.get()
                         && (System.nanoTime() - started) < deadlineNanos) {
                     StrataRouting.sleepOrThrow(StrataRouting.computeBackoffMs(attempts, null), attempts, isWrite && ambiguousWrite);
@@ -434,6 +435,9 @@ public final class StrataClient implements AutoCloseable {
                 if ("UNSPECIFIED".equals(parsed.get("mode"))) {
                     throw new StrataException(
                             "Internal", "server returned UNSPECIFIED enum value", "UNSPECIFIED_ENUM", false, attempts, null);
+                }
+                if (isWrite) {
+                    StrataException.verifyAchievedDurability(payload.get("durability"), parsed, attempts);
                 }
                 return new CallResult(parsed, attempts);
             }
@@ -463,6 +467,9 @@ public final class StrataClient implements AutoCloseable {
                     StrataRouting.sleepOrThrow(StrataRouting.computeBackoffMs(attempts, err.retryAfterMs()), attempts, isWrite && ambiguousWrite);
                 }
                 continue;
+            }
+            if (status == 503 && isWrite && !idempotent) {
+                throw new StrataException("Unavailable", err.getMessage(), err.reason(), true, attempts, null);
             }
             if ((status == 429 || status == 503) && attempts < maxAttempts && !closed.get()) {
                 ambiguousWrite |= isWrite;

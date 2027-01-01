@@ -71,8 +71,8 @@ pub(crate) struct RestoreToPointArgs {
     #[arg(long, default_value = "")]
     pub(crate) target_partition_id: String,
     /// Inclusive UTC Unix timestamp in microseconds to restore up to.
-    #[arg(long)]
-    pub(crate) target_timestamp_us: u64,
+    #[arg(long, alias = "target-timestamp-us")]
+    pub(crate) target_timestamp_micros: i64,
     #[arg(long, default_value = "point-in-time recovery")]
     pub(crate) reason: String,
 }
@@ -161,7 +161,7 @@ pub(crate) async fn run_upgrade_gate(
                     "configured": resp.configured,
                     "paused": resp.paused,
                     "target_version": resp.target_version,
-                    "updated_at_us": resp.updated_at_us,
+                    "updated_at_micros": resp.updated_at_micros,
                     "reason": resp.reason,
                 })
             );
@@ -190,7 +190,7 @@ pub(crate) async fn run_upgrade_gate(
                 json!({
                     "paused": resp.paused,
                     "target_version": resp.target_version,
-                    "updated_at_us": resp.updated_at_us,
+                    "updated_at_micros": resp.updated_at_micros,
                     "reason": resp.reason,
                     "audit_record_path": resp.audit_record_path,
                 })
@@ -236,7 +236,7 @@ pub(crate) async fn run_restore_to_point(
             v1::RestoreToPointRequest {
                 source_partition_id: args.source_partition_id,
                 target_partition_id: args.target_partition_id,
-                target_timestamp_us: args.target_timestamp_us,
+                target_timestamp_micros: args.target_timestamp_micros,
                 reason: args.reason,
             },
             auth,

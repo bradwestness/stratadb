@@ -75,6 +75,15 @@
     (ret tr::StrataResult)
     (body (ret (call call_ks c "/strata.v1.StrataData/Delete" args_json true))))
 
+  (fn strata_delete_range
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body
+      (let body (call tr::strata_enrich_payload args_json (get c namespace) (get c keyspace) true false false false))
+      (ret (call tr::strata_post_rpc_non_idempotent c "/strata.v1.StrataData/DeleteRange" body))))
+
   (fn strata_batch
     (params (mut c tr::StrataClient) (ref args_json bytes))
     (eff alloc clock fs net rng)
@@ -204,6 +213,20 @@
     (ens (or (not (get c closed)) (not (get result ok))))
     (ret tr::StrataResult)
     (body (ret (call call_ks c "/strata.v1.StrataAdmin/GetIndexAdvice" args_json false))))
+
+  (fn strata_set_upgrade_gate
+    (params (mut c tr::StrataClient) (ref args_json bytes))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/SetUpgradeGate" args_json false))))
+
+  (fn strata_get_upgrade_gate
+    (params (mut c tr::StrataClient))
+    (eff alloc clock fs net rng)
+    (ens (or (not (get c closed)) (not (get result ok))))
+    (ret tr::StrataResult)
+    (body (ret (call tr::strata_post_rpc c "/strata.v1.StrataAdmin/GetUpgradeGate" "{}" false))))
 
   (fn strata_consume_pull
     (params (mut c tr::StrataClient) (ref args_json bytes))

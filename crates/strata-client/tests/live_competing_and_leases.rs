@@ -11,7 +11,6 @@ use bytes::Bytes;
 use strata_node::feed::LeaseDoc;
 use strata_server::RunningNode;
 use strata_server::config::dev_config;
-use strata_substrate::MonoTime;
 use stratadb_client::{
     ClientConfig, CompetingConsumerConfig, ConsumeMode, FeedStartMode, KeyElement, KeyspaceRef,
     LiveFeedProcessor, OnPositionExpired, PoisonPolicy, PutOptions, StrataClient,
@@ -225,7 +224,7 @@ async fn live_feed_processor_wires_leases_balancer_stop_replay_and_gaps() {
 
     // 1. Instance 1 claims the unowned partition lease at t = 1s.
     let r1 = p1
-        .rebalance_once(MonoTime(1_000_000_000))
+        .rebalance_once(Duration::from_secs(1))
         .await
         .expect("p1 rebalance");
     assert_eq!(r1.claimed_or_stolen.as_deref(), Some(pid.as_str()));
@@ -233,7 +232,7 @@ async fn live_feed_processor_wires_leases_balancer_stop_replay_and_gaps() {
 
     // 2. Instance 2 observes inst-1's lease at t = 1s -> does NOT steal while inst-1 is live.
     let r2_live = p2
-        .rebalance_once(MonoTime(1_000_000_000))
+        .rebalance_once(Duration::from_secs(1))
         .await
         .expect("p2 observe");
     assert!(r2_live.claimed_or_stolen.is_none());
@@ -241,7 +240,7 @@ async fn live_feed_processor_wires_leases_balancer_stop_replay_and_gaps() {
     // 2b. Self-eviction regression (H3): after a 35s stall while still sole owner, renewing
     //     must update liveness & versions BEFORE planning so inst-1 keeps ownership!
     let r1_after_pause = p1
-        .rebalance_once(MonoTime(36_000_000_000))
+        .rebalance_once(Duration::from_secs(36))
         .await
         .expect("p1 renew after pause");
     assert!(
@@ -268,19 +267,19 @@ async fn live_feed_processor_wires_leases_balancer_stop_replay_and_gaps() {
     let released = p1.stop().await.expect("p1 stop");
     assert_eq!(released, 1);
     let r2_takeover = p2
-        .rebalance_once(MonoTime(2_000_000_000))
+        .rebalance_once(Duration::from_secs(2))
         .await
         .expect("p2 instant takeover");
     assert_eq!(r2_takeover.claimed_or_stolen.as_deref(), Some(pid.as_str()));
 
     // 7. Simulated crash of p2: p1 observes p2 at t = 10s, then at t = 45s (> 30s expiry) reclaims!
     let _ = p1
-        .rebalance_once(MonoTime(10_000_000_000))
+        .rebalance_once(Duration::from_secs(10))
         .await
         .expect("p1 observe p2");
     assert!(p1.owned_lease_partitions().is_empty());
     let r1_reclaim = p1
-        .rebalance_once(MonoTime(45_000_000_000))
+        .rebalance_once(Duration::from_secs(45))
         .await
         .expect("p1 monotonic expiry takeover");
     assert_eq!(r1_reclaim.claimed_or_stolen.as_deref(), Some(pid.as_str()));

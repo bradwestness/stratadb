@@ -10,15 +10,15 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TypeVar
 
 from .auth import TokenCache, TokenProvider
-from .errors import StrataError, map_http_status_to_error
+from .errors import StrataError, map_http_status_to_error, verify_achieved_durability
 from .query import StrataQueryClient
 from .keys import generate_uuidv7
 from .routing import (
     MAX_IMMEDIATE_REDIRECTS,
     RoutingState,
     compute_backoff_seconds,
-    is_http_endpoint,
     normalize_endpoint_url,
+    validate_index_spec,
     validate_ttl_seconds,
 )
 from .typed import Keyspace
@@ -155,8 +155,8 @@ class StrataClient:
         allow_partial: bool = False,
         namespace: str | None = None,
         keyspace: str | None = None,
-    ) -> None:
-        """Checks index queryability via 10 s cached `DescribeKeyspace` (`IX-01`..`IX-06`)."""
+    ) -> str:
+        """Checks index queryability via 10 s cached `DescribeKeyspace` and returns index scope."""
         ns = namespace or self.default_keyspace["namespace"]
         ks = keyspace or self.default_keyspace["keyspace"]
         cache_key = f"{ns}/{ks}"
@@ -168,15 +168,7 @@ class StrataClient:
                 raise StrataError("IndexNotQueryable", f"index {index_name} missing", reason="MISSING")
             spec = raw_spec
             self._routing.put_cached_schema(cache_key, spec)
-        indexes = spec.get("indexes") or []
-        for idx in indexes:
-            if isinstance(idx, dict) and idx.get("name") == index_name:
-                st = int(idx.get("state", 0))
-                if st == 2 or (st == 1 and allow_partial):
-                    return
-                label = "BUILDING" if st == 1 else ("DROPPING" if st == 3 else "UNKNOWN")
-                raise StrataError("IndexNotQueryable", f"index {index_name} is {label}", reason=label)
-        raise StrataError("IndexNotQueryable", f"index {index_name} not found", reason="MISSING")
+        return validate_index_spec(spec, index_name, allow_partial)
 
     def put(self, args: dict[str, Any]) -> CallResult:
         if "ttl_seconds" in args and args["ttl_seconds"] is not None:
@@ -218,8 +210,16 @@ class StrataClient:
         payload.setdefault("idempotency_key", generate_uuidv7())
         return self._post_rpc("/strata.v1.StrataData/Delete", payload, is_write=True)
 
+    def delete_range(self, args: dict[str, Any]) -> CallResult:
+        payload = dict(args)
+        payload.setdefault("keyspace", self.default_keyspace)
+        return self._post_rpc("/strata.v1.StrataData/DeleteRange", payload, is_write=True, idempotent=False)
+
     def batch(self, args: dict[str, Any]) -> CallResult:
         payload = dict(args)
+        for op in payload.get("ops") or ():
+            if isinstance(op, dict) and op.get("ttl_seconds") is not None:
+                op["ttl_seconds"] = validate_ttl_seconds(op["ttl_seconds"])
         payload.setdefault("keyspace", self.default_keyspace)
         payload.setdefault("idempotency_key", generate_uuidv7())
         return self._post_rpc("/strata.v1.StrataData/Batch", payload, is_write=True)
@@ -274,61 +274,37 @@ class StrataClient:
         return self._post_rpc("/strata.v1.StrataAdmin/ListKeyspaces", {"namespace": ns}, is_write=False)
 
     def drop_keyspace(
-        self,
-        *,
-        namespace: str | None = None,
-        keyspace: str | None = None,
-        grace_period_seconds: int | None = None,
+        self, *, namespace: str | None = None, keyspace: str | None = None, grace_period_seconds: int | None = None
     ) -> CallResult:
         payload: dict[str, Any] = {"keyspace": self._ks_ref(namespace, keyspace)}
         if grace_period_seconds is not None:
             payload["grace_period_seconds"] = grace_period_seconds
         return self._post_rpc("/strata.v1.StrataAdmin/DropKeyspace", payload, is_write=False)
 
-    def undrop_keyspace(
-        self, *, namespace: str | None = None, keyspace: str | None = None
-    ) -> CallResult:
-        return self._post_rpc(
-            "/strata.v1.StrataAdmin/UndropKeyspace",
-            {"keyspace": self._ks_ref(namespace, keyspace)},
-            is_write=False,
-        )
+    def undrop_keyspace(self, *, namespace: str | None = None, keyspace: str | None = None) -> CallResult:
+        return self._post_rpc("/strata.v1.StrataAdmin/UndropKeyspace", {"keyspace": self._ks_ref(namespace, keyspace)}, is_write=False)
 
-    def list_consumers(
-        self, *, namespace: str | None = None, keyspace: str | None = None
-    ) -> CallResult:
-        return self._post_rpc(
-            "/strata.v1.StrataAdmin/ListConsumers",
-            {"keyspace": self._ks_ref(namespace, keyspace)},
-            is_write=False,
-        )
+    def list_consumers(self, *, namespace: str | None = None, keyspace: str | None = None) -> CallResult:
+        return self._post_rpc("/strata.v1.StrataAdmin/ListConsumers", {"keyspace": self._ks_ref(namespace, keyspace)}, is_write=False)
 
     def drop_consumer(
-        self,
-        consumer_group: str,
-        *,
-        force: bool = False,
-        namespace: str | None = None,
-        keyspace: str | None = None,
+        self, consumer_group: str, *, force: bool = False, namespace: str | None = None, keyspace: str | None = None
     ) -> CallResult:
+        payload = {"keyspace": self._ks_ref(namespace, keyspace), "consumer_group": consumer_group, "force": force}
+        return self._post_rpc("/strata.v1.StrataAdmin/DropConsumer", payload, is_write=False)
+
+    def get_index_advice(self, *, namespace: str | None = None, keyspace: str | None = None) -> CallResult:
+        return self._post_rpc("/strata.v1.StrataAdmin/GetIndexAdvice", {"keyspace": self._ks_ref(namespace, keyspace)}, is_write=False)
+
+    def set_upgrade_gate(self, paused: bool, reason: str, *, target_version: str = "") -> CallResult:
         return self._post_rpc(
-            "/strata.v1.StrataAdmin/DropConsumer",
-            {
-                "keyspace": self._ks_ref(namespace, keyspace),
-                "consumer_group": consumer_group,
-                "force": force,
-            },
+            "/strata.v1.StrataAdmin/SetUpgradeGate",
+            {"paused": paused, "target_version": target_version, "reason": reason},
             is_write=False,
         )
 
-    def get_index_advice(
-        self, *, namespace: str | None = None, keyspace: str | None = None
-    ) -> CallResult:
-        return self._post_rpc(
-            "/strata.v1.StrataAdmin/GetIndexAdvice",
-            {"keyspace": self._ks_ref(namespace, keyspace)},
-            is_write=False,
-        )
+    def get_upgrade_gate(self) -> CallResult:
+        return self._post_rpc("/strata.v1.StrataAdmin/GetUpgradeGate", {}, is_write=False)
 
     def _ks_ref(self, namespace: str | None, keyspace: str | None) -> dict[str, str]:
         return {
@@ -363,7 +339,9 @@ class StrataClient:
             is_write=False,
         )
 
-    def _post_rpc(self, path: str, payload: dict[str, Any], *, is_write: bool) -> CallResult:
+    def _post_rpc(
+        self, path: str, payload: dict[str, Any], *, is_write: bool, idempotent: bool = True
+    ) -> CallResult:
         if self._closed:
             raise StrataError("InvalidArgument", "StrataClient has been closed", reason="CLIENT_CLOSED")
         body = json.dumps(payload).encode("utf-8")
@@ -419,6 +397,8 @@ class StrataClient:
                         reason="UNSPECIFIED_ENUM",
                         attempts=attempts,
                     )
+                if is_write:
+                    verify_achieved_durability(payload.get("durability"), parsed, attempts)
                 return CallResult(value=parsed, attempts=attempts)
             except urllib.error.HTTPError as exc:
                 try:
@@ -455,6 +435,10 @@ class StrataClient:
                     else:
                         time.sleep(compute_backoff_seconds(attempts, err.retry_after_ms))
                     continue
+                if exc.code == 503 and is_write and not idempotent:
+                    raise StrataError(
+                        "Unavailable", err.message, reason=err.reason, outcome_unknown=True, attempts=attempts
+                    ) from None
                 if exc.code in (429, 503) and attempts < max_attempts:
                     ambiguous_write = ambiguous_write or is_write
                     last_error = err.message
@@ -470,7 +454,7 @@ class StrataClient:
                 last_error = str(exc)
                 if self._routing.record_failure(endpoint):
                     endpoint = self._routing.next_alternate_seed(endpoint)
-                if attempts < max_attempts and (time.monotonic() - started) < deadline:
+                if (not is_write or idempotent) and attempts < max_attempts and (time.monotonic() - started) < deadline:
                     time.sleep(compute_backoff_seconds(attempts))
                     continue
                 raise StrataError(

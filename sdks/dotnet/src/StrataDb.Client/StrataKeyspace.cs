@@ -94,35 +94,13 @@ public sealed class StrataKeyspace<T>
         var req = BaseRequest();
         req["key"] = key.ToJsonArray();
         req["json"] = SerializeDocument(document);
-        if (opts.IfVersion is { } ver)
-        {
-            req["if_version"] = ver.ToJsonObject();
-        }
-        if (opts.IfNotExists)
-        {
-            req["if_not_exists"] = true;
-        }
-        if (!string.IsNullOrEmpty(opts.IdempotencyKey))
-        {
-            req["idempotency_key"] = opts.IdempotencyKey;
-        }
-        var ttl = opts.ResolveValidatedTtlSeconds();
-        if (ttl is { } ttlVal)
-        {
-            req["ttl_seconds"] = ttlVal;
-        }
-        if (opts.Durability is { } dur)
-        {
-            req["durability"] = dur == WriteDurability.Archived ? "archived" : "replicated";
-        }
-        if (opts.NeverExpire)
-        {
-            req["never_expire"] = true;
-        }
-        if (opts.ReturnPrevious)
-        {
-            req["return_previous"] = true;
-        }
+        if (opts.IfVersion is { } ver) req["if_version"] = ver.ToJsonObject();
+        if (opts.IfNotExists) req["if_not_exists"] = true;
+        if (!string.IsNullOrEmpty(opts.IdempotencyKey)) req["idempotency_key"] = opts.IdempotencyKey;
+        if (opts.ResolveValidatedTtlSeconds() is { } ttlVal) req["ttl_seconds"] = ttlVal;
+        if (opts.Durability is { } dur) req["durability"] = dur == WriteDurability.Archived ? "archived" : "replicated";
+        if (opts.NeverExpire) req["never_expire"] = true;
+        if (opts.ReturnPrevious) req["return_previous"] = true;
 
         var res = await _client.PutAsync(req, ct);
         var version = ParseVersion(res.Value);
@@ -196,6 +174,10 @@ public sealed class StrataKeyspace<T>
         {
             req["idempotency_key"] = opts.IdempotencyKey;
         }
+        if (opts.Durability is { } dur)
+        {
+            req["durability"] = dur == WriteDurability.Archived ? "archived" : "replicated";
+        }
 
         var res = await _client.DeleteAsync(req, ct);
         var deleted = res.Value.TryGetProperty("deleted", out var del) && del.ValueKind == JsonValueKind.True;
@@ -205,6 +187,23 @@ public sealed class StrataKeyspace<T>
         var prev = ParseOptionalDocument(res.Value, "previous");
         var dedup = res.Value.TryGetProperty("deduplicated", out var d) && d.ValueKind == JsonValueKind.True;
         return new DeleteResult<T>(deleted, verOut, prev, dedup, res.Attempts);
+    }
+
+    public Task<CallResult> DeleteRangeAsync(
+        StrataKey? startKey = null,
+        StrataKey? endKey = null,
+        uint? maxDeletes = null,
+        WriteDurability? durability = null,
+        string? startKeyEncoded = null,
+        CancellationToken ct = default)
+    {
+        var req = BaseRequest();
+        if (startKey is not null) req["start_key"] = startKey.ToJsonArray();
+        if (!string.IsNullOrEmpty(startKeyEncoded)) req["start_key_encoded"] = startKeyEncoded;
+        if (endKey is not null) req["end_key"] = endKey.ToJsonArray();
+        if (maxDeletes is { } md) req["max_deletes"] = md;
+        if (durability is { } dur) req["durability"] = dur == WriteDurability.Archived ? "archived" : "replicated";
+        return _client.DeleteRangeAsync(req, ct);
     }
 
     public Task<ScanPage<T>> ScanAsync(
@@ -354,7 +353,7 @@ public sealed class StrataKeyspace<T>
         return await _client.BatchAsync(req, ct);
     }
 
-    /// <summary>Executes an indexed scan (<c>Index(name).Scan</c>) with 10 s cached schema check and <c>sourceVersion</c> verify.</summary>
+    /// <summary>Executes an indexed scan (<c>Index(name).Scan</c>) with 10 s cached schema check and <c>(sourceEpoch, sourcePosition)</c> verify.</summary>
     public async Task<IReadOnlyList<StrataDocument<T>>> IndexScanAsync(
         string indexName,
         string pattern,
@@ -362,34 +361,34 @@ public sealed class StrataKeyspace<T>
         CancellationToken ct = default)
     {
         var opts = options ?? new IndexScanOptions();
-        await _client.CheckIndexQueryableAsync(indexName, opts.AllowPartial, _namespace, _keyspace, ct);
-        var idxKs = new StrataKeyspace<JsonElement>(_client, _namespace, $"{_keyspace}.{indexName}", _serializerOptions, null);
-        var page = await idxKs.ScanAsync(pattern, new ScanOptions { Limit = opts.Limit, Consistency = opts.Consistency }, ct);
-        var keys = new JsonArray();
-        var expectedVersions = new List<ulong?>();
-        foreach (var idxDoc in page.Documents)
+        var scope = await _client.ResolveIndexScopeAsync(indexName, opts.AllowPartial, _namespace, _keyspace, ct);
+        if (scope == "local")
         {
-            if (idxDoc.Value.TryGetProperty("sourceKey", out var sk) && sk.ValueKind == JsonValueKind.Array)
+            var localPage = await ScanAsync(pattern, new ScanOptions
             {
-                keys.Add(JsonNode.Parse(sk.GetRawText()));
-            }
-            else
-            {
-                keys.Add(idxDoc.Key.ToJsonArray());
-            }
-            ulong? sv = idxDoc.Value.TryGetProperty("sourceVersion", out var svEl) && svEl.TryGetUInt64(out var v) ? v : null;
-            expectedVersions.Add(sv);
+                Limit = opts.Limit,
+                FilterCel = opts.FilterCel,
+                Consistency = opts.Consistency,
+                IndexHint = indexName,
+            }, ct);
+            return localPage.Documents;
         }
-        if (keys.Count == 0)
+        var parsedPat = KeyPatternParser.ParseKeyPattern(pattern);
+        var patArr = new JsonArray();
+        foreach (var seg in parsedPat) patArr.Add(StrataRoutingState.PatternElementToJsonNode(seg));
+        var idxReq = new JsonObject
         {
-            return [];
-        }
+            ["keyspace"] = new JsonObject { ["namespace"] = _namespace, ["keyspace"] = $"{_keyspace}.index.{indexName}" },
+            ["pattern"] = patArr,
+            ["limit"] = opts.Limit,
+        };
+        ApplyConsistency(idxReq, opts.Consistency);
+        var rawRes = await _client.ScanAsync(idxReq, ct);
+        var (keys, expectedVersions) = StrataRoutingState.CollectIndexCandidates(rawRes.Value);
+        if (keys.Count == 0) return [];
         var getManyReq = BaseRequest();
         getManyReq["keys"] = keys;
-        if (!string.IsNullOrWhiteSpace(opts.FilterCel))
-        {
-            getManyReq["filter_cel"] = opts.FilterCel;
-        }
+        if (!string.IsNullOrWhiteSpace(opts.FilterCel)) getManyReq["filter_cel"] = opts.FilterCel;
         ApplyConsistency(getManyReq, opts.Consistency);
         var fetched = await _client.GetManyAsync(getManyReq, ct);
         var results = new List<StrataDocument<T>>();
@@ -398,12 +397,10 @@ public sealed class StrataKeyspace<T>
             foreach (var item in items.EnumerateArray())
             {
                 var idx = item.TryGetProperty("request_index", out var ri) && ri.TryGetInt32(out var i) ? i : -1;
-                if (!item.TryGetProperty("document", out var docEl) || docEl.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
+                if (!item.TryGetProperty("document", out var docEl) || docEl.ValueKind != JsonValueKind.Object) continue;
                 var parsed = ParseDocument(docEl);
-                if (opts.Verify && idx >= 0 && idx < expectedVersions.Count && expectedVersions[idx] is { } exp && parsed.Version.Position != exp)
+                if (opts.Verify && idx >= 0 && idx < expectedVersions.Count && expectedVersions[idx] is { } exp &&
+                    (parsed.Version.Position != exp.Position || (exp.Epoch is { } ep && parsed.Version.Epoch != ep)))
                 {
                     continue;
                 }

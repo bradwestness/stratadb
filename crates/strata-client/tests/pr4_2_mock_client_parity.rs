@@ -67,6 +67,7 @@ macro_rules! impl_parity_admin {
                         ..Default::default()
                     }),
                     routing_version: 1,
+                    schema_version: 1,
                 }))
             }
             async fn health(

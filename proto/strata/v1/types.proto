@@ -99,11 +99,12 @@ enum Durability {
   DURABILITY_ARCHIVED = 2;
 }
 
-// Reason a change record was emitted on a keyspace's change feed.
-enum ChangeReason {
-  CHANGE_REASON_UNSPECIFIED = 0;
-  CHANGE_REASON_WRITE = 1;
-  CHANGE_REASON_EXPIRED = 2;
+// Reason a document tombstone was emitted on a change feed or recorded in key history.
+enum DeleteReason {
+  DELETE_REASON_UNSPECIFIED = 0;
+  DELETE_REASON_EXPLICIT = 1;
+  DELETE_REASON_EXPIRED = 2;
+  DELETE_REASON_EVICTED = 3;
 }
 
 // Storage tier profile selected per keyspace.
@@ -155,12 +156,6 @@ message PartitionRoute {
   string owner_zone = 10;
   // Zones corresponding positionally to replica_addrs (may be empty if unknown).
   repeated string replica_zones = 11;
-}
-
-// Structured redirection detail returned when a client contacts a non-owner or stale route.
-message RoutingRedirect {
-  uint64 routing_version = 1;
-  PartitionRoute target = 2;
 }
 
 // Opt-in execution telemetry returned by Scan for tuning selectivity and secondary indexes.

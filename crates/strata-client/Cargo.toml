@@ -11,6 +11,10 @@ description = "First-class Rust client SDK and embedded object-profile engine fo
 keywords = ["database", "stratadb", "client", "sdk", "document-store"]
 categories = ["database", "api-bindings"]
 
+[features]
+default = ["embedded"]
+embedded = ["dep:strata-host"]
+
 [dependencies]
 bytes.workspace = true
 futures.workspace = true
@@ -18,7 +22,7 @@ rand.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-strata-host.workspace = true
+strata-host = { workspace = true, optional = true }
 strata-keys.workspace = true
 strata-node.workspace = true
 strata-proto.workspace = true

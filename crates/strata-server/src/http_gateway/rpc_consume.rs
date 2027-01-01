@@ -386,6 +386,7 @@ fn leased_proto_to_json(ev: &v1::LeasedChangeEvent) -> Value {
                 "position": cur.position,
             })),
             "key": c.key.as_ref().map(tuple_key_to_json),
+            "encoded_key": encode_hex(&c.encoded_key),
             "encoded_key_hex": encode_hex(&c.encoded_key),
             "committed_at_micros": c.committed_at_micros,
             "kind": kind,

@@ -106,6 +106,7 @@ impl ClientConfig {
 }
 
 /// Cached route entry for a single partition.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionRouteEntry {
     pub partition_id: String,
@@ -152,6 +153,7 @@ impl PartitionRouteEntry {
 }
 
 /// Cached keyspace routing table snapshot.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CachedRoutingTable {
     pub routing_version: u64,

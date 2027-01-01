@@ -53,7 +53,7 @@ impl HttpReadError {
         Self {
             status: 400,
             reason: "Bad Request",
-            code: "INVALID_ARGUMENT",
+            code: "InvalidArgument",
             message: msg.into(),
         }
     }
@@ -62,7 +62,7 @@ impl HttpReadError {
         Self {
             status: 413,
             reason: "Payload Too Large",
-            code: "INVALID_ARGUMENT",
+            code: "InvalidArgument",
             message: msg.into(),
         }
     }
@@ -71,7 +71,7 @@ impl HttpReadError {
         Self {
             status: 501,
             reason: "Not Implemented",
-            code: "UNIMPLEMENTED",
+            code: "Unimplemented",
             message: msg.into(),
         }
     }

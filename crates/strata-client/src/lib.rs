@@ -6,6 +6,7 @@ pub mod auth;
 pub mod client;
 pub mod competing;
 pub mod crypto;
+#[cfg(feature = "embedded")]
 pub mod embedded;
 pub mod error;
 pub mod feed;
@@ -30,7 +31,7 @@ pub use client::schema_types::{
     ApplySchemaRequest, ApplySchemaResponse, ClientFeedImageMode, ClientIndexScope,
     ClientIndexState, ClientKeyLevelKind, ClientTierProfile, ConsumerInfo, DeleteRangeOutcome,
     DropKeyspaceOutcome, IndexKeyLevelSpec, IndexRecommendation, IndexSpec, KeyLevelSpec,
-    KeyspaceSpec, NamespaceAccessSpec, SchemaChange, UpgradeGateStatus,
+    KeyspaceDescription, KeyspaceSpec, NamespaceAccessSpec, SchemaChange, UpgradeGateStatus,
 };
 pub use client::{ConsumerRegistration, ExplainPlan, HealthStatus, StrataClient};
 pub use competing::{
@@ -40,6 +41,7 @@ pub use competing::{
 pub use crypto::{
     AesGcmFieldEncryptor, EncryptedFieldEnvelope, EncryptedFieldPayload, FieldEncryptor,
 };
+#[cfg(feature = "embedded")]
 pub use embedded::EmbeddedClient;
 pub use error::{ClientError, IndexQueryState};
 pub use feed::{
@@ -58,9 +60,9 @@ pub use routing::{
 pub use strata_keys::{KeyElement, KeyPattern, PatternElem};
 pub use typed::{TypedDocument, TypedKeyspace, TypedScanPage};
 pub use types::{
-    BatchMutation, BatchOutcome, DeleteOptions, DeleteOutcome, DocVersion, Document,
-    FieldNamingPolicy, KeyspaceRef, MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions, PatchOutcome,
-    PutOptions, PutOutcome, QueryMetricsSummary, ReadMode, ScanOptions, ScanPage, WriteDurability,
-    build_uuidv7, generate_uuidv7, parse_key_pattern_string, translate_field_name,
+    BatchMutation, BatchOutcome, ClientDeleteReason, DeleteOptions, DeleteOutcome, DocVersion,
+    Document, FieldNamingPolicy, KeyspaceRef, MAX_CLIENT_DOC_BYTES, PatchOp, PatchOptions,
+    PatchOutcome, PutOptions, PutOutcome, QueryMetricsSummary, ReadMode, ScanOptions, ScanPage,
+    WriteDurability, build_uuidv7, generate_uuidv7, parse_key_pattern_string, translate_field_name,
     validate_ttl_duration, validate_ttl_seconds,
 };

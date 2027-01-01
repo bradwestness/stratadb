@@ -285,3 +285,81 @@ class RoutingState:
     def put_cached_schema(self, ks_key: str, spec: dict[str, Any]) -> None:
         with self._lock:
             self._schemas[ks_key] = (spec, time.monotonic())
+
+
+def validate_index_spec(spec: dict[str, Any], index_name: str, allow_partial: bool) -> str:
+    """Validates index state in a cached KeyspaceSpec and returns 'local' or 'global'."""
+    for idx in spec.get("indexes") or []:
+        if isinstance(idx, dict) and idx.get("name") == index_name:
+            st = int(idx.get("state", 0))
+            if st == 2 or (st == 1 and allow_partial):
+                sc = idx.get("scope")
+                if sc == 1 or (isinstance(sc, str) and sc.lower() == "local"):
+                    return "local"
+                return "global"
+            label = "BUILDING" if st == 1 else ("DROPPING" if st == 3 else "UNKNOWN")
+            raise StrataError("IndexNotQueryable", f"index {index_name} is {label}", reason=label)
+    raise StrataError("IndexNotQueryable", f"index {index_name} not found", reason="MISSING")
+
+
+def is_internal_index_entry(raw: dict[str, Any]) -> bool:
+    enc = raw.get("encoded_key")
+    if isinstance(enc, str):
+        low = enc.lower()
+        if low.startswith("fe") or (len(low) >= 10 and low[8:10] == "fe"):
+            return True
+    key = raw.get("key")
+    if isinstance(key, list) and key:
+        first = key[0]
+        if isinstance(first, str) and first.startswith("\x01idx:"):
+            return True
+    return False
+
+
+def extract_expected_source_version(body: dict[str, Any]) -> tuple[int | None, int] | None:
+    sp = body.get("sourcePosition")
+    if isinstance(sp, int) and not isinstance(sp, bool):
+        se = body.get("sourceEpoch")
+        ep = int(se) if isinstance(se, int) and not isinstance(se, bool) else None
+        return (ep, int(sp))
+    sv = body.get("sourceVersion")
+    if isinstance(sv, int) and not isinstance(sv, bool):
+        return (None, int(sv))
+    sv_obj = body.get("source_version")
+    if isinstance(sv_obj, dict):
+        pos = sv_obj.get("position")
+        if isinstance(pos, int) and not isinstance(pos, bool):
+            ep_raw = sv_obj.get("epoch")
+            ep = int(ep_raw) if isinstance(ep_raw, int) and not isinstance(ep_raw, bool) else None
+            return (ep, int(pos))
+    return None
+
+
+def collect_index_candidates(
+    raw_docs: list[Any],
+) -> tuple[list[Any], list[tuple[int | None, int] | None]]:
+    keys: list[Any] = []
+    expected: list[tuple[int | None, int] | None] = []
+    for raw in raw_docs:
+        if not isinstance(raw, dict) or is_internal_index_entry(raw):
+            continue
+        val = raw.get("json") if isinstance(raw.get("json"), dict) else {}
+        if val.get("dead") is True:
+            continue
+        src_hex = val.get("source_key_hex") or val.get("sourceKeyHex")
+        if isinstance(src_hex, str) and src_hex:
+            keys.append({"$encoded_key": src_hex})
+        elif isinstance(val.get("sourceKey"), list):
+            keys.append(normalize_key_components(val["sourceKey"]))
+        else:
+            raw_key = raw.get("key")
+            if isinstance(raw_key, list) and raw_key:
+                last = raw_key[-1]
+                if isinstance(last, str) and last.lower().startswith("0x"):
+                    keys.append({"$encoded_key": last[2:]})
+                else:
+                    keys.append(normalize_key_components(raw_key))
+            else:
+                continue
+        expected.append(extract_expected_source_version(val))
+    return keys, expected
