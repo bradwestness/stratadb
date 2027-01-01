@@ -1,0 +1,38 @@
+[package]
+name = "stratadb-lakehouse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Zero-egress pure-Rust Apache Parquet and Apache Iceberg v2 lakehouse exporter for StrataDB"
+keywords = ["database", "stratadb", "parquet", "iceberg", "lakehouse"]
+categories = ["database", "encoding"]
+
+[lib]
+name = "strata_lakehouse"
+
+[dependencies]
+apache-avro.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-keys.workspace = true
+strata-substrate.workspace = true
+stratadb-client = { workspace = true, default-features = false }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
