@@ -7,6 +7,7 @@ members = [
     "crates/strata-host",
     "crates/strata-cloud",
     "crates/strata-kms",
+    "crates/strata-lakehouse",
     "crates/strata-node",
     "crates/strata-sim",
     "crates/strata-server",
@@ -29,11 +30,15 @@ readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0"
+apache-avro = { version = "0.23", default-features = false }
+arrow-array = { version = "60.3", default-features = false }
+arrow-schema = { version = "60.3", default-features = false }
 bytes = { version = "1.10", features = ["serde"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures = "0.3"
 object_store = { version = "0.14", default-features = false }
+parquet = { version = "60.3", default-features = false, features = ["arrow", "zstd"] }
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
