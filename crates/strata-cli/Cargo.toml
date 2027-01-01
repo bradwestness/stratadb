@@ -29,10 +29,12 @@ bytes.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 stratadb-client.workspace = true
 strata-cloud.workspace = true
 strata-host = { workspace = true, default-features = false }
 strata-keys.workspace = true
+strata-lakehouse.workspace = true
 strata-proto.workspace = true
 strata-substrate.workspace = true
 tokio.workspace = true
@@ -42,6 +44,8 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+arrow-array.workspace = true
+parquet.workspace = true
 strata-server.workspace = true
 tempfile.workspace = true
 

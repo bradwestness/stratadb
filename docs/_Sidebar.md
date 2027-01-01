@@ -5,6 +5,7 @@
 - [[Architecture|architecture]]
 - [[Design|design]]
 - [[Querying, Patch & Feed|querying]]
+- [[Zero-Egress Lakehouse Export|lakehouse-export]]
 - [[Pluggable Substrates|substrates]]
 - [[Operations Guide|operations]]
 - [[Deterministic Simulation|simulation]]

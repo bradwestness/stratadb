@@ -72,6 +72,7 @@ strata-proto = { package = "stratadb-proto", version = "1.0.0-rc.1", path = "cra
 strata-host = { package = "stratadb-host", version = "1.0.0-rc.1", path = "crates/strata-host" }
 strata-cloud = { package = "stratadb-cloud", version = "1.0.0-rc.1", path = "crates/strata-cloud" }
 strata-kms = { package = "stratadb-kms", version = "1.0.0-rc.1", path = "crates/strata-kms" }
+strata-lakehouse = { package = "stratadb-lakehouse", version = "1.0.0-rc.1", path = "crates/strata-lakehouse" }
 strata-node = { package = "stratadb-node", version = "1.0.0-rc.1", path = "crates/strata-node" }
 strata-server = { package = "stratadb-server", version = "1.0.0-rc.1", path = "crates/strata-server" }
 stratadb-client = { version = "1.0.0-rc.1", path = "crates/strata-client" }

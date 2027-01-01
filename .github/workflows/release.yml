@@ -99,6 +99,7 @@ jobs:
             stratadb-cloud
             stratadb-server
             stratadb-client
+            stratadb-lakehouse
             stratadb-cli
           )
           wait_for_index() {
