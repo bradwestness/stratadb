@@ -265,12 +265,24 @@ async fn assert_consumer_rbac(
         "consumer_group": "cg_ac",
         "principal": "r1"
     });
+    // T1-07: EnsureConsumer provisions durable lease/deadletter keyspaces and requires Write access.
     assert_eq!(
         post_json_auth(
             addr,
             "/strata.v1.StrataAdmin/EnsureConsumer",
             &ensure_body,
             Some(reader_role),
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        post_json_auth(
+            addr,
+            "/strata.v1.StrataAdmin/EnsureConsumer",
+            &ensure_body,
+            Some(writer_scp),
         )
         .await
         .0,
