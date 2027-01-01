@@ -7,6 +7,9 @@ import java.util.Map;
 
 /** Zero-dependency RFC 8259 JSON parser and serializer for the standalone JVM SDK. */
 public final class MiniJson {
+    static final int MAX_DEPTH = 128;
+    static final int MAX_INPUT_CHARS = 16 * 1024 * 1024;
+
     private final String src;
     private int pos;
 
@@ -15,8 +18,16 @@ public final class MiniJson {
     }
 
     public static Object parse(String json) {
+        if (json == null) {
+            throw new StrataException("InvalidArgument", "JSON input must not be null");
+        }
+        if (json.length() > MAX_INPUT_CHARS) {
+            throw new StrataException(
+                    "InvalidArgument",
+                    "JSON input exceeds maximum size of " + MAX_INPUT_CHARS + " characters");
+        }
         MiniJson p = new MiniJson(json);
-        Object val = p.parseValue();
+        Object val = p.parseValue(0);
         p.skipWs();
         if (p.pos != p.src.length()) {
             throw new StrataException("InvalidArgument", "trailing characters in JSON");
@@ -26,19 +37,23 @@ public final class MiniJson {
 
     public static String stringify(Object val) {
         StringBuilder sb = new StringBuilder();
-        writeJson(sb, val);
+        writeJson(sb, val, 0);
         return sb.toString();
     }
 
-    private Object parseValue() {
+    private Object parseValue(int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new StrataException(
+                    "InvalidArgument", "JSON nesting depth exceeds maximum of " + MAX_DEPTH);
+        }
         skipWs();
         if (pos >= src.length()) {
             throw new StrataException("InvalidArgument", "unexpected end of JSON");
         }
         char ch = src.charAt(pos);
         return switch (ch) {
-            case '{' -> parseObject();
-            case '[' -> parseArray();
+            case '{' -> parseObject(depth + 1);
+            case '[' -> parseArray(depth + 1);
             case '"' -> parseString();
             case 't' -> parseLiteral("true", Boolean.TRUE);
             case 'f' -> parseLiteral("false", Boolean.FALSE);
@@ -47,7 +62,11 @@ public final class MiniJson {
         };
     }
 
-    private Map<String, Object> parseObject() {
+    private Map<String, Object> parseObject(int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new StrataException(
+                    "InvalidArgument", "JSON nesting depth exceeds maximum of " + MAX_DEPTH);
+        }
         pos++;
         Map<String, Object> map = new LinkedHashMap<>();
         skipWs();
@@ -60,7 +79,7 @@ public final class MiniJson {
             String key = parseString();
             skipWs();
             expect(':');
-            Object val = parseValue();
+            Object val = parseValue(depth);
             map.put(key, val);
             skipWs();
             if (pos < src.length() && src.charAt(pos) == ',') {
@@ -72,7 +91,11 @@ public final class MiniJson {
         }
     }
 
-    private List<Object> parseArray() {
+    private List<Object> parseArray(int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new StrataException(
+                    "InvalidArgument", "JSON nesting depth exceeds maximum of " + MAX_DEPTH);
+        }
         pos++;
         List<Object> list = new ArrayList<>();
         skipWs();
@@ -81,7 +104,7 @@ public final class MiniJson {
             return list;
         }
         while (true) {
-            list.add(parseValue());
+            list.add(parseValue(depth));
             skipWs();
             if (pos < src.length() && src.charAt(pos) == ',') {
                 pos++;
@@ -113,8 +136,15 @@ public final class MiniJson {
                     case 'r' -> sb.append('\r');
                     case 't' -> sb.append('\t');
                     case 'u' -> {
+                        if (pos + 4 > src.length()) {
+                            throw new StrataException("InvalidArgument", "truncated unicode escape");
+                        }
                         String hex = src.substring(pos, pos + 4);
-                        sb.append((char) Integer.parseInt(hex, 16));
+                        try {
+                            sb.append((char) Integer.parseInt(hex, 16));
+                        } catch (NumberFormatException ex) {
+                            throw new StrataException("InvalidArgument", "invalid unicode escape \\u" + hex);
+                        }
                         pos += 4;
                     }
                     default -> throw new StrataException("InvalidArgument", "bad escape \\" + esc);
@@ -178,7 +208,11 @@ public final class MiniJson {
         pos++;
     }
 
-    private static void writeJson(StringBuilder sb, Object val) {
+    private static void writeJson(StringBuilder sb, Object val, int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new StrataException(
+                    "InvalidArgument", "JSON serialization depth exceeds maximum of " + MAX_DEPTH);
+        }
         if (val == null) {
             sb.append("null");
         } else if (val instanceof Boolean b) {
@@ -191,7 +225,7 @@ public final class MiniJson {
             sb.append('[');
             for (int i = 0; i < list.size(); i++) {
                 if (i > 0) sb.append(',');
-                writeJson(sb, list.get(i));
+                writeJson(sb, list.get(i), depth + 1);
             }
             sb.append(']');
         } else if (val instanceof Map<?, ?> map) {
@@ -202,7 +236,7 @@ public final class MiniJson {
                 first = false;
                 writeString(sb, String.valueOf(e.getKey()));
                 sb.append(':');
-                writeJson(sb, e.getValue());
+                writeJson(sb, e.getValue(), depth + 1);
             }
             sb.append('}');
         } else {

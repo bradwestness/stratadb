@@ -8,7 +8,9 @@ package stratadbconnect
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +21,10 @@ import (
 	stratadb "github.com/bradwestness/stratadb/sdks/go"
 )
 
-var registerOnce sync.Once
+var (
+	registerOnce      sync.Once
+	validTokenEnvName = regexp.MustCompile(`^STRATA_[A-Z0-9_]+$`)
+)
 
 func init() {
 	if err := RegisterAll(); err != nil {
@@ -70,7 +75,7 @@ func commonClientFields() []*service.ConfigField {
 			Secret().
 			Default(""),
 		service.NewStringField("bearer_token_env").
-			Description("Optional environment variable holding the OIDC/JWT bearer token.").
+			Description("Optional STRATA_* environment variable holding the OIDC/JWT bearer token (for other variables use Benthos ${VAR} interpolation).").
 			Default(""),
 		service.NewDurationField("timeout").
 			Description("Per-operation timeout for StrataDB RPCs.").
@@ -116,8 +121,16 @@ func parseBaseClientConfig(conf *service.ParsedConfig) (baseClientConfig, error)
 	if err != nil {
 		return baseClientConfig{}, err
 	}
-	if strings.TrimSpace(token) == "" && strings.TrimSpace(tokenEnv) != "" {
-		token = os.Getenv(strings.TrimSpace(tokenEnv))
+	if trimmedEnv := strings.TrimSpace(tokenEnv); trimmedEnv != "" {
+		if !validTokenEnvName.MatchString(trimmedEnv) {
+			return baseClientConfig{}, fmt.Errorf(
+				"bearer_token_env %q must match ^STRATA_[A-Z0-9_]+$ (use Benthos ${VAR} interpolation for other environment variables)",
+				trimmedEnv,
+			)
+		}
+		if strings.TrimSpace(token) == "" {
+			token = os.Getenv(trimmedEnv)
+		}
 	}
 	timeout, err := conf.FieldDuration("timeout")
 	if err != nil {
@@ -127,8 +140,16 @@ func parseBaseClientConfig(conf *service.ParsedConfig) (baseClientConfig, error)
 	if err != nil {
 		return baseClientConfig{}, err
 	}
-	if strings.TrimSpace(endpoint) == "" {
-		return baseClientConfig{}, fmt.Errorf("stratadb endpoint must be non-empty")
+	if err := validateEndpointOrigin(endpoint); err != nil {
+		return baseClientConfig{}, fmt.Errorf("invalid stratadb endpoint: %w", err)
+	}
+	for _, ep := range additional {
+		if strings.TrimSpace(ep) == "" {
+			continue
+		}
+		if err := validateEndpointOrigin(ep); err != nil {
+			return baseClientConfig{}, fmt.Errorf("invalid stratadb additional_endpoint: %w", err)
+		}
 	}
 	return baseClientConfig{
 		endpoint:            endpoint,
@@ -139,6 +160,30 @@ func parseBaseClientConfig(conf *service.ParsedConfig) (baseClientConfig, error)
 		timeout:             timeout,
 		maxRetries:          maxRetries,
 	}, nil
+}
+
+func validateEndpointOrigin(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("endpoint must be non-empty")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("endpoint contains whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported scheme %q; expected http or https", u.Scheme)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.Hostname() == "" {
+		return fmt.Errorf("endpoint must be an http/https origin without userinfo, path, query, or fragment")
+	}
+	return nil
 }
 
 func (c baseClientConfig) newClient() *stratadb.Client {

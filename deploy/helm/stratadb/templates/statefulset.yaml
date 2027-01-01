@@ -114,6 +114,11 @@ spec:
               mountPath: /etc/stratadb/tls
               readOnly: true
             {{- end }}
+            {{- if and .Values.security.peerTls.enabled .Values.security.peerTls.secretName }}
+            - name: peer-tls
+              mountPath: /etc/stratadb/peer-tls
+              readOnly: true
+            {{- end }}
             {{- if .Values.persistence.enabled }}
             - name: journal
               mountPath: /var/lib/stratadb/journal
@@ -126,6 +131,11 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.security.tlsSecretName }}
+        {{- end }}
+        {{- if and .Values.security.peerTls.enabled .Values.security.peerTls.secretName }}
+        - name: peer-tls
+          secret:
+            secretName: {{ .Values.security.peerTls.secretName }}
         {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:

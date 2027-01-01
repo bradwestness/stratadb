@@ -112,21 +112,24 @@ class AirbyteSource:
                     return _connection_status("FAILED", "StrataDB node reported ready=false")
             return _connection_status("SUCCEEDED")
         except Exception as exc:  # noqa: BLE001
-            msg = str(exc)
-            if token:
-                msg = msg.replace(token, "[REDACTED]")
-            return _connection_status("FAILED", msg)
+            return _connection_status("FAILED", _redact_secret(str(exc), token))
 
     def discover(self, config: dict[str, Any]) -> dict[str, Any]:
+        token = str(config.get("bearer_token") or "")
         ns = str(config.get("namespace") or "default")
         explicit = config.get("keyspaces")
         if isinstance(explicit, list) and explicit:
             keyspaces = [str(k) for k in explicit if str(k).strip()]
         else:
-            cfg = self._source_config(config, keyspace="default")
-            with cfg.new_client() as client:
-                res = client.list_keyspaces(namespace=ns)
-            keyspaces = _extract_keyspace_names(res.value)
+            try:
+                cfg = self._source_config(config, keyspace="default")
+                with cfg.new_client() as client:
+                    res = client.list_keyspaces(namespace=ns)
+                keyspaces = _extract_keyspace_names(res.value)
+            except Exception as exc:  # noqa: BLE001
+                if token and token in str(exc):
+                    raise RuntimeError(_redact_secret(str(exc), token)) from None
+                raise
 
         streams = [
             {
@@ -148,37 +151,43 @@ class AirbyteSource:
         catalog: dict[str, Any],
         state: list[dict[str, Any]] | dict[str, Any] | None = None,
     ) -> Iterator[dict[str, Any]]:
+        token = str(config.get("bearer_token") or "")
         default_ns = str(config.get("namespace") or "default")
         stream_states = _parse_airbyte_state(state, default_ns)
         configured_streams = catalog.get("streams") if isinstance(catalog, dict) else []
 
-        for entry in configured_streams or ():
-            if not isinstance(entry, dict):
-                continue
-            stream_def = entry.get("stream") if isinstance(entry.get("stream"), dict) else {}
-            stream_name = str(stream_def.get("name") or "")
-            if not stream_name:
-                continue
-            stream_ns = str(stream_def.get("namespace") or default_ns)
-            sync_mode = str(entry.get("sync_mode") or "incremental").lower()
+        try:
+            for entry in configured_streams or ():
+                if not isinstance(entry, dict):
+                    continue
+                stream_def = entry.get("stream") if isinstance(entry.get("stream"), dict) else {}
+                stream_name = str(stream_def.get("name") or "")
+                if not stream_name:
+                    continue
+                stream_ns = str(stream_def.get("namespace") or default_ns)
+                sync_mode = str(entry.get("sync_mode") or "incremental").lower()
 
-            cfg = self._source_config(config, namespace=stream_ns, keyspace=stream_name)
-            reader = StrataIncrementalReader(cfg)
+                cfg = self._source_config(config, namespace=stream_ns, keyspace=stream_name)
+                reader = StrataIncrementalReader(cfg)
 
-            with cfg.new_client() as client:
-                if sync_mode == "full_refresh":
-                    for rec in reader.read_full_refresh(client):
-                        yield _record_msg(stream_name, stream_ns, rec)
-                else:
-                    prior = stream_states.get((stream_ns, stream_name))
-                    for kind, payload in reader.read_incremental_events(
-                        client,
-                        prior if prior is not None else {},
-                    ):
-                        if kind == "record":
-                            yield _record_msg(stream_name, stream_ns, payload)
-                        elif kind == "state":
-                            yield _state_msg(stream_name, stream_ns, payload)
+                with cfg.new_client() as client:
+                    if sync_mode == "full_refresh":
+                        for rec in reader.read_full_refresh(client):
+                            yield _record_msg(stream_name, stream_ns, rec)
+                    else:
+                        prior = stream_states.get((stream_ns, stream_name))
+                        for kind, payload in reader.read_incremental_events(
+                            client,
+                            prior if prior is not None else {},
+                        ):
+                            if kind == "record":
+                                yield _record_msg(stream_name, stream_ns, payload)
+                            elif kind == "state":
+                                yield _state_msg(stream_name, stream_ns, payload)
+        except Exception as exc:  # noqa: BLE001
+            if token and token in str(exc):
+                raise RuntimeError(_redact_secret(str(exc), token)) from None
+            raise
 
     def _source_config(
         self,
@@ -215,6 +224,10 @@ class AirbyteSource:
             emit_envelope=bool(config.get("emit_envelope", False)),
             commit_checkpoints=bool(config.get("commit_checkpoints", False)),
         )
+
+
+def _redact_secret(message: str, secret: str) -> str:
+    return message.replace(secret, "[REDACTED]") if secret else message
 
 
 def _connection_status(status: str, message: str | None = None) -> dict[str, Any]:

@@ -38,6 +38,7 @@ final class StrataKafkaConnectSinkRegressionTest {
         testSinkTransientVsPermanentExceptionWrapping();
         testBinaryKeysAndStrictUtf8Payloads();
         testSmtMultiTopicRoutingPreservesOriginalIdempotencyKey();
+        testExcessiveNestingDepthRejectedCleanly();
     }
 
     @SuppressWarnings("unchecked")
@@ -455,6 +456,17 @@ final class StrataKafkaConnectSinkRegressionTest {
         } finally {
             srv.stop(0);
         }
+    }
+
+    private static void testExcessiveNestingDepthRejectedCleanly() {
+        Map<String, Object> nested = Map.of("leaf", 1);
+        for (int i = 0; i < StrataConnectUtil.MAX_NESTING_DEPTH + 10; i++) {
+            nested = Map.of("next", nested);
+        }
+        final Map<String, Object> deep = nested;
+        assertThrowsIllegalArg(
+                () -> StrataConnectUtil.connectValueToJson(deep),
+                "deeply nested map must be rejected without StackOverflowError");
     }
 
     private static void assertThrowsIllegalArg(Runnable action, String msg) {
