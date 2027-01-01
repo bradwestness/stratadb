@@ -30,8 +30,9 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use self::io::{
     INTERNAL_PREFIX, LockMode, collect_files, content_token, ensure_lock_file_not_symlink,
-    hash_file, list_direct_child_page, map_io_err, now_wall_time, publish_create, publish_replace,
-    read_and_hash_range, stage_temp_file, sync_created_dirs, sync_dir, try_open_and_lock,
+    hash_file, list_direct_child_page, map_io_err, now_wall_time, open_regular_file_checked,
+    publish_create, publish_replace, read_and_hash_range, stage_temp_file, sync_created_dirs,
+    sync_dir, try_open_and_lock,
 };
 
 const LOCK_FILE_NAME: &str = ".strata-export.lock";
@@ -153,7 +154,7 @@ impl RawFsInner {
         let full = self.require_regular_file(path)?;
         self.sync_ancestor_dirs(&full)
             .map_err(|e| StoreError::Unavailable(format!("confirm directory durability: {e}")))?;
-        let mut file = File::open(&full).map_err(|e| map_io_err(path, &e))?;
+        let mut file = open_regular_file_checked(&full).map_err(|e| map_io_err(path, &e))?;
         let (bytes, token) =
             read_and_hash_range(&mut file, range).map_err(|e| map_io_err(path, &e))?;
         Ok(Object {

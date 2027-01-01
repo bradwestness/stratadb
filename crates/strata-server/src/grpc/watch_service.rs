@@ -112,8 +112,14 @@ pub(super) async fn start_watch_stream(
         emit_batch_boundary_heartbeat,
     };
 
+    let Ok(stream_permit) = Arc::clone(&tracked.ctx.feed_streams).try_acquire_owned() else {
+        return Err(Status::resource_exhausted(
+            "maximum concurrent feed stream limit reached",
+        ));
+    };
     let (tx, rx) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
     tokio::spawn(async move {
+        let _permit = stream_permit;
         run_watch_loop(tracked, cfg, dynamic_part, initial_cut, tx).await;
     });
     Ok(Response::new(Box::pin(ReceiverStream::new(rx))))

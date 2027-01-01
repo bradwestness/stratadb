@@ -101,8 +101,14 @@ pub(super) async fn snapshot_op(
         )
         .await;
     }
+    let Ok(stream_permit) = Arc::clone(&tracked.ctx.snapshot_streams).try_acquire_owned() else {
+        return Err(Status::resource_exhausted(
+            "maximum concurrent snapshot stream limit reached",
+        ));
+    };
     let (tx, rx) = mpsc::channel(SNAPSHOT_CHANNEL_CAPACITY);
     tokio::spawn(async move {
+        let _permit = stream_permit;
         stream_snapshot_pages(
             tracked,
             ns,

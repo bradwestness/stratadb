@@ -122,6 +122,13 @@ impl StrataFeedService {
         let start = resolve_request_start(&tracked.ctx, ns, ks, &req).await?;
         let feed_images = resolve_feed_images(&tracked.ctx, ns, ks).await;
 
+        let Ok(stream_permit) =
+            std::sync::Arc::clone(&tracked.ctx.feed_streams).try_acquire_owned()
+        else {
+            return Err(Status::resource_exhausted(
+                "maximum concurrent feed stream limit reached",
+            ));
+        };
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let principal = verified
             .as_ref()
@@ -139,6 +146,7 @@ impl StrataFeedService {
             emit_batch_boundary_heartbeat,
         };
         tokio::spawn(async move {
+            let _permit = stream_permit;
             run_subscribe_loop(tracked, cfg, tx).await;
         });
 
