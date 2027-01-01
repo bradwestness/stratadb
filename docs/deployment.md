@@ -136,7 +136,7 @@ Because `object` and `memory-object` keyspaces require **no local disk**, nodes 
 
 StrataDB supports **two independent KEDA autoscaling loops** with zero external broker and zero partition-count ceiling (see [architecture.md](architecture.md#consumer-modes--trade-offs-zero-external-broker) for full mode & profile trade-offs):
 
-1. **Consumer Worker Fleet (`CompetingFeedConsumer`):** Scale workers `0 -> N -> 0` on `strata_consumer_lag_entries` regardless of how many physical partitions exist. `KEY_STICKY` (default) preserves strict per-key ordering while distributing distinct keys across every replica; `Drain` on `SIGTERM` releases leases immediately with delivery-attempt refund.
+1. **Consumer Worker Fleet (`CompetingFeedConsumer`):** Scale workers `0 -> N -> 0` on `strata_consumer_lag_entries` regardless of how many physical partitions exist. Strict per-key ordering (`KEY_STICKY`) is built in by default while distinct keys fan out across every replica; `Drain` on `SIGTERM` releases leases immediately with delivery-attempt refund.
 2. **Stateless `strata-node` Host Fleet (`memory-object` / `object`):** Scale host pods on `strata_partition_write_qps` and `strata_upload_lag_ms`. New `memory-object` pods attach as remote warm followers (`Follow`) to absorb same-zone `EVENTUAL` read spikes immediately, while sustained hot partitions (`>= 2,000` writes/s for `30 s`) auto-split and rebalance onto new pods. On scale-in, calling `StrataAdmin/DrainNode` before termination executes a `~50 ms` zero-fence cooperative handoff (or clean SST fold on scale-to-zero), while `SIGTERM` cleanly flushes dispatchers and oblog uploaders.
 
 #### 1. Stateless `strata-node` Deployment + `DrainNode` + KEDA `ScaledObject`
@@ -240,9 +240,8 @@ spec:
               value: "http://strata-stateless.default.svc:7000"
             - name: STRATA_CONSUMER_GROUP
               value: "fulfillment-workers"
-            - name: STRATA_CONSUME_MODE
-              value: "key_sticky" # or "unordered" for maximum hot-key concurrency
-          # Handler calls consumer.drain() on SIGTERM so in-flight leases release with attempt refund.
+          # Uses default per-key ordering (KEY_STICKY). Handler calls consumer.drain() on SIGTERM
+          # so in-flight leases release immediately with delivery-attempt refund.
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject

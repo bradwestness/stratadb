@@ -121,14 +121,16 @@ sequenceDiagram
 
 ## Consumer Modes & Trade-Offs (Zero External Broker)
 
-StrataDB decouples horizontal consumer concurrency from physical partition count without running Kafka, RabbitMQ, or Service Bus. Choose the mode matching your ordering and latency needs:
+StrataDB decouples horizontal consumer concurrency from physical partition count without running Kafka, RabbitMQ, or Service Bus.
 
-| Mode | Ordering Guarantee | Max Parallel Workers | Hot-Key Behavior | Rebalance / Lease Contention | Scale-to-Zero (`0 -> N -> 0`) | Best For |
-|---|---|---|---|---|---|---|
-| **`Consume(KEY_STICKY)`** *(default competing)* | **Strict per-key** (at most 1 in-flight record per key across all workers) | **Unlimited** (`N >> P`, decoupled from physical partitions) | Serializes updates to the same hot key; distinct keys fan out freely | **None** — server-side credit pull + bounded ack bitmap (`4,096` window) | **Yes** (KEDA on `strata_consumer_lag_entries`; `Drain` refunds attempts) | General event-driven workers, KEDA autoscaling, projections, webhooks |
-| **`Consume(UNORDERED)`** | None (at-least-once) | **Unlimited** (`N >> P` even on a single hot key) | Maximum concurrency across repeated writes to the same key | **None** — credit pull + bounded ack bitmap | **Yes** (KEDA on `strata_consumer_lag_entries`) | Idempotent/commutative workloads (search indexing, cache busting, fan-out notifications) |
-| **`Subscribe` + `LiveFeedProcessor`** | **Strict per-partition** (cross-key commit order within a partition) | `<= P` (1 active owner per partition via `{ks}.leases.{consumer}`) | Same as partition limit | Low (`10 s` renew, max 1 steal/tick, instant release on `stop()`) | Possible with `minReplicaCount: 0` (scales up to `P`) | Cross-key transactional projections, ordered ledgers, CDC sinks requiring partition order |
-| **`Watch`** | Live state transitions (`ENTERED` / `UPDATED` / `LEFT`) | Per-subscriber (independent) | Coalesced into live state transitions | None (stateless subscription) | Client-managed | Live UI queries, cache sync, alerting on CEL predicate membership |
+**Default rule of thumb:** Use **`CompetingFeedConsumer` (`Consume`)** for background workers — its built-in `KEY_STICKY` dispatch gives you strict per-key FIFO ordering, unlimited KEDA worker scaling (`N >> P`), and zero rebalance overhead without tuning modes. Use **`Watch`** for live UI/cache queries. Reach for the lower-level escape hatches (`Subscribe` or `UNORDERED`) only when you specifically need cross-key partition commit order, external offset management (CDC/connectors), or parallel execution on a single hot key.
+
+| Surface | Role | Ordering Guarantee | Max Parallel Workers | Coordination & Scale-to-Zero |
+|---|---|---|---|---|
+| **`Consume`** *(default `KEY_STICKY`)* | **Default worker fleet** (webhooks, projections, KEDA jobs) | **Strict per-key** (or `group_depth` prefix; at most 1 in-flight per key) | **Unlimited (`N >> P`)** across distinct keys | None (credit pull + `4,096`-record ack bitmap); native KEDA `0 -> N -> 0` with `Drain` attempt refund |
+| **`Watch`** | **Live queries** (UI sync, cache invalidation, CEL alerts) | Live membership transitions (`ENTERED` / `UPDATED` / `LEFT`) | Independent per subscriber | Stateless subscription; client-managed |
+| **`Subscribe`** *(+ `LiveFeedProcessor`)* | *Escape hatch:* CDC connectors, log replay, cross-key ledgers | **Strict per-partition** (cross-key commit order) | `<= P` (1 owner per partition via `{ks}.leases.{consumer}`) | Partition leases (`10 s` renew) or external client cursors |
+| **`Consume(UNORDERED)`** | *Escape hatch:* single hot-key bottleneck with idempotent handler | None (at-least-once) | **Unlimited (`N >> P`)** even on one key | Same credit pull + ack bitmap + KEDA `0 -> N -> 0` |
 
 ## Host Scaling Profiles & Trade-Offs (`strata-node` Compute)
 
