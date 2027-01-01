@@ -1,0 +1,9 @@
+*
+!sdks/python/pyproject.toml
+!sdks/python/README.md
+!sdks/python/stratadb/**
+!connectors/python-elt/pyproject.toml
+!connectors/python-elt/README.md
+!connectors/python-elt/stratadb_elt/**
+**/__pycache__/
+**/*.pyc

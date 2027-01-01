@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.0.0-rc.1] - 2027-01-01
 
 ### Added
+- **Direct Connector Release Pipeline (`connectors/*`, `.github/workflows/release.yml`, `.github/workflows/connectors.yml`):**
+  - Added Confluent Hub / Strimzi plugin archive packaging (`connectors/kafka-connect/manifest.json` + `stratadb-kafka-connect-<version>.zip` on GitHub Releases + `cc.westness:stratadb-kafka-connect` Maven deploy to GitHub Packages).
+  - Added PyPI Trusted Publishing for `stratadb-elt` (`connectors/python-elt/`) and multi-arch (`amd64`/`arm64`) non-root OCI container releases for Airbyte (`ghcr.io/bradwestness/airbyte-source-stratadb`) and Redpanda Connect (`ghcr.io/bradwestness/stratadb-connect`), plus cross-compiled `stratadb-connect` static release binaries (`linux`/`darwin`, `amd64`/`arm64`) with `SHA256SUMS.txt`.
+  - Consolidated `aarch64-apple-darwin` and `x86_64-apple-darwin` binary builds onto a single `macos-15` runner with `fail-fast: false` to avoid concurrent macOS runner acquisition contention.
 - **Zero-Egress Lakehouse CLI, Live E2E & Docs (`strata-cli export`, `docs/lakehouse-export.md`, `.github/workflows/release.yml`):**
   - Wired `strata-cli export` supporting one-shot catch-up syncs and `--continuous` SIGINT/SIGTERM streaming to `file://`, `s3://`, `s3c://`, `gs://`, `az://`, and `memory://` targets with repeatable `--column <name>:<type>:<path>` projections, `--format iceberg|parquet`, automatic Iceberg base URI derivation, JSON status output, live `RunningNode` E2E test (`crates/strata-cli/tests/lakehouse_e2e.rs`), DuckDB/Spark/PyIceberg user guide (`docs/lakehouse-export.md`), and `stratadb-lakehouse` crates.io release ordering.
 - **Zero-Egress Lakehouse Exporter Core (`crates/strata-lakehouse`, `stratadb-lakehouse`):**
