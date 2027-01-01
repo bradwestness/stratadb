@@ -295,10 +295,18 @@ async fn partial_startup_failure_does_not_leak_grpc_port_or_journal_lock() {
     let occupied_http = TcpListener::bind("127.0.0.1:0").await.expect("bind busy");
     let busy_addr = occupied_http.local_addr().expect("busy addr").to_string();
 
-    // Reserve a concrete gRPC port, release it, and configure the failing node to bind it.
-    let probe = TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
-    let grpc_addr = probe.local_addr().expect("probe addr").to_string();
-    drop(probe);
+    // Pick a free port outside the OS ephemeral range (32768..=60999) so parallel sibling tests
+    // calling bind("127.0.0.1:0") cannot race and steal the port between drop and restart.
+    let mut grpc_addr = None;
+    for port in 19_400..19_500 {
+        let candidate = format!("127.0.0.1:{port}");
+        if let Ok(probe) = TcpListener::bind(&candidate).await {
+            drop(probe);
+            grpc_addr = Some(candidate);
+            break;
+        }
+    }
+    let grpc_addr = grpc_addr.expect("find free non-ephemeral test port");
 
     let mut failing_cfg = dev_config("leak-1".into(), "local".into(), dir.path(), false);
     failing_cfg.network.listen_addr.clone_from(&grpc_addr);
