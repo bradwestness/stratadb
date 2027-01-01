@@ -169,7 +169,13 @@ impl Parser<'_> {
 
     fn parse_or(&mut self) -> Result<Expr, CelError> {
         let mut left = self.parse_and()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::OrOr)) {
+            self.count_node()?;
+            chain += 1;
+            if self.depth + chain > MAX_CEL_DEPTH {
+                return Err(CelError::TooDeep);
+            }
             self.bump();
             let right = self.parse_and()?;
             left = Expr::Binary {
@@ -183,7 +189,13 @@ impl Parser<'_> {
 
     fn parse_and(&mut self) -> Result<Expr, CelError> {
         let mut left = self.parse_relation()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::AndAnd)) {
+            self.count_node()?;
+            chain += 1;
+            if self.depth + chain > MAX_CEL_DEPTH {
+                return Err(CelError::TooDeep);
+            }
             self.bump();
             let right = self.parse_relation()?;
             left = Expr::Binary {
@@ -197,6 +209,7 @@ impl Parser<'_> {
 
     fn parse_relation(&mut self) -> Result<Expr, CelError> {
         let mut left = self.parse_additive()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::EqEq) => BinOp::Eq,
@@ -208,6 +221,11 @@ impl Parser<'_> {
                 Some(Token::In) => BinOp::In,
                 _ => break,
             };
+            self.count_node()?;
+            chain += 1;
+            if self.depth + chain > MAX_CEL_DEPTH {
+                return Err(CelError::TooDeep);
+            }
             self.bump();
             let right = self.parse_additive()?;
             left = Expr::Binary {
@@ -221,12 +239,18 @@ impl Parser<'_> {
 
     fn parse_additive(&mut self) -> Result<Expr, CelError> {
         let mut left = self.parse_multiplicative()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Plus) => BinOp::Add,
                 Some(Token::Minus) => BinOp::Sub,
                 _ => break,
             };
+            self.count_node()?;
+            chain += 1;
+            if self.depth + chain > MAX_CEL_DEPTH {
+                return Err(CelError::TooDeep);
+            }
             self.bump();
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
@@ -240,6 +264,7 @@ impl Parser<'_> {
 
     fn parse_multiplicative(&mut self) -> Result<Expr, CelError> {
         let mut left = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Star) => BinOp::Mul,
@@ -247,6 +272,11 @@ impl Parser<'_> {
                 Some(Token::Percent) => BinOp::Rem,
                 _ => break,
             };
+            self.count_node()?;
+            chain += 1;
+            if self.depth + chain > MAX_CEL_DEPTH {
+                return Err(CelError::TooDeep);
+            }
             self.bump();
             let right = self.parse_unary()?;
             left = Expr::Binary {

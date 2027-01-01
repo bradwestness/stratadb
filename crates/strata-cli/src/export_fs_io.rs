@@ -19,6 +19,42 @@ use uuid::Uuid;
 
 pub(super) const INTERNAL_PREFIX: &str = ".strata-export";
 const HASH_BUF_LEN: usize = 64 * 1024;
+const MAX_EXPORT_DIR_DEPTH: usize = 32;
+const MAX_EXPORT_LIST_ENTRIES: usize = 100_000;
+
+/// Opens a regular file without following symlinks and verifies that the open file descriptor
+/// still matches the pre-open `symlink_metadata` identity (preventing TOCTOU symlink swaps).
+pub(super) fn open_regular_file_checked(path: &Path) -> io::Result<File> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to open non-regular or symlink path: {}",
+                path.display()
+            ),
+        ));
+    }
+    let file = File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("opened path is not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("TOCTOU file swap detected on {}", path.display()),
+            ));
+        }
+    }
+    Ok(file)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum LockMode {
@@ -201,11 +237,25 @@ pub(super) fn collect_files(
     dir: &Path,
     out: &mut Vec<ObjectMeta>,
 ) -> Result<(), StoreError> {
+    collect_files_bounded(root, dir, out, 0)
+}
+
+fn collect_files_bounded(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<ObjectMeta>,
+    depth: usize,
+) -> Result<(), StoreError> {
+    if depth > MAX_EXPORT_DIR_DEPTH {
+        return Err(StoreError::Invalid(format!(
+            "export directory nesting exceeds maximum depth of {MAX_EXPORT_DIR_DEPTH}"
+        )));
+    }
     let Some(entries) = open_dir_if_present(dir)? else {
         return Ok(());
     };
     for entry in entries {
-        collect_entry(root, entry, out)?;
+        collect_entry(root, entry, out, depth)?;
     }
     Ok(())
 }
@@ -214,6 +264,7 @@ fn collect_entry(
     root: &Path,
     entry: io::Result<fs::DirEntry>,
     out: &mut Vec<ObjectMeta>,
+    depth: usize,
 ) -> Result<(), StoreError> {
     let entry = entry.map_err(|e| StoreError::Unavailable(e.to_string()))?;
     if is_internal_name(&entry.file_name()) {
@@ -224,14 +275,22 @@ fn collect_entry(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(StoreError::Unavailable(e.to_string())),
     };
+    if ft.is_symlink() {
+        return Ok(());
+    }
     let path = entry.path();
     if ft.is_dir() {
-        return collect_files(root, &path, out);
+        return collect_files_bounded(root, &path, out, depth + 1);
     }
-    if ft.is_file()
-        && let Some(meta) = object_meta_for_file(root, &path)?
-    {
-        out.push(meta);
+    if ft.is_file() {
+        if out.len() >= MAX_EXPORT_LIST_ENTRIES {
+            return Err(StoreError::Invalid(format!(
+                "export directory exceeds {MAX_EXPORT_LIST_ENTRIES} files"
+            )));
+        }
+        if let Some(meta) = object_meta_for_file(root, &path)? {
+            out.push(meta);
+        }
     }
     Ok(())
 }
@@ -296,7 +355,7 @@ fn append_range_slice(out: &mut Vec<u8>, chunk: &[u8], offset: u64, range: Optio
 }
 
 pub(super) fn hash_file(path: &Path) -> io::Result<(u64, VersionToken)> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_checked(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; HASH_BUF_LEN];
     let mut total = 0_u64;

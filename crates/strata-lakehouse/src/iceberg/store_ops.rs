@@ -105,6 +105,11 @@ impl<O: ObjectStore> IcebergStoreOps<O> {
             Err(StoreError::NotFound(_)) => return Ok((0, None)),
             Err(err) => return Err(err.into()),
         };
+        if hint_obj.bytes.len() > MAX_VERSION_HINT_BYTES {
+            return Err(LakehouseError::InvalidConfig(format!(
+                "version-hint.text exceeds {MAX_VERSION_HINT_BYTES} bytes"
+            )));
+        }
         let version_str = std::str::from_utf8(&hint_obj.bytes)
             .map_err(|e| {
                 LakehouseError::InvalidConfig(format!("invalid UTF-8 in version-hint.text: {e}"))
@@ -122,7 +127,7 @@ impl<O: ObjectStore> IcebergStoreOps<O> {
     ) -> Result<TableMetadata, LakehouseError> {
         let meta_path = self.obj_path(&format!("metadata/v{version}.metadata.json"))?;
         let meta_obj = self.store.get(&meta_path, None).await?;
-        Ok(serde_json::from_slice(&meta_obj.bytes)?)
+        parse_bounded_table_metadata(&meta_obj.bytes)
     }
 
     pub(crate) async fn try_read_metadata_version(
@@ -131,7 +136,7 @@ impl<O: ObjectStore> IcebergStoreOps<O> {
     ) -> Result<Option<TableMetadata>, LakehouseError> {
         let meta_path = self.obj_path(&format!("metadata/v{version}.metadata.json"))?;
         match self.store.get(&meta_path, None).await {
-            Ok(obj) => Ok(Some(serde_json::from_slice(&obj.bytes)?)),
+            Ok(obj) => Ok(Some(parse_bounded_table_metadata(&obj.bytes)?)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -296,6 +301,18 @@ impl<O: ObjectStore> IcebergStoreOps<O> {
             }
         }
     }
+}
+
+const MAX_VERSION_HINT_BYTES: usize = 1024;
+const MAX_TABLE_METADATA_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+fn parse_bounded_table_metadata(bytes: &[u8]) -> Result<TableMetadata, LakehouseError> {
+    if bytes.len() > MAX_TABLE_METADATA_JSON_BYTES {
+        return Err(LakehouseError::InvalidConfig(format!(
+            "Iceberg TableMetadata JSON exceeds {MAX_TABLE_METADATA_JSON_BYTES} bytes"
+        )));
+    }
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 fn parse_metadata_version_path(meta_prefix: &ObjectPath, path: &ObjectPath) -> Option<u64> {

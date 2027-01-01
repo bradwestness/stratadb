@@ -189,8 +189,16 @@ pub(in crate::grpc::data_service) async fn oblog_snapshot(
     } else {
         batch_size.min(1_000)
     };
+    let Ok(stream_permit) =
+        std::sync::Arc::clone(&tracked.ctx.snapshot_streams).try_acquire_owned()
+    else {
+        return Err(Status::resource_exhausted(
+            "maximum concurrent snapshot stream limit reached",
+        ));
+    };
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
+        let _permit = stream_permit;
         stream_oblog_snapshot_chunks(
             tracked,
             stateless,

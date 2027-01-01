@@ -122,3 +122,13 @@ fn cel_borrows_doc_without_cloning_and_enforces_list_and_step_budgets() {
     let over_prog = CelProgram::compile(&format!("size([{too_many}]) == 300")).expect("compile");
     assert_eq!(over_prog.eval_bool(b"{}", &key), CelMatch::RuntimeError);
 }
+
+#[test]
+fn left_associative_binary_chain_respects_max_cel_depth() {
+    let chain = (0..100)
+        .map(|i| format!("{i}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let err = CelProgram::compile(&chain).unwrap_err();
+    assert!(matches!(err, CelError::TooDeep));
+}

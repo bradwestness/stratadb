@@ -25,6 +25,8 @@ use super::wire::{HttpRequest, append_cors_headers, run_timed_write, write_http_
 use super::{HttpAuth, HttpResponse};
 
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum number of partitions a single SSE fan-out stream may subscribe to concurrently.
+const MAX_SSE_FANOUT_PARTITIONS: usize = 32;
 
 fn parse_query_params(path: &str) -> BTreeMap<String, String> {
     let Some((_, query)) = path.split_once('?') else {
@@ -281,6 +283,12 @@ async fn stream_feed_over_sse<S: AsyncWrite + Unpin>(
     max_events: Option<u64>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
+    if reqs.len() > MAX_SSE_FANOUT_PARTITIONS {
+        let status = tonic::Status::resource_exhausted(format!(
+            "SSE fan-out exceeds maximum of {MAX_SSE_FANOUT_PARTITIONS} partitions; specify partition_id"
+        ));
+        return write_sse_status(stream, ctx, req_origin, &status, shutdown_rx).await;
+    }
     let svc = StrataFeedService::new(Arc::downgrade(ctx));
     let single_partition = reqs.len() == 1;
     let mut feed_streams = Vec::with_capacity(reqs.len());
