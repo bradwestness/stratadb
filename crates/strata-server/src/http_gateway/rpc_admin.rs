@@ -1,6 +1,7 @@
 //! Admin (`StrataAdmin`) Connect/HTTP-JSON RPC handlers with full `Authorization` header
 //! forwarding, delegating `StrataFeed/*` routes to [`super::rpc_feed`].
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -94,12 +95,104 @@ async fn handle_get_routing(
         .get_routing(request_with_auth(req, auth)?)
         .await?
         .into_inner();
-    let partitions: Vec<Value> = resp.partitions.iter().map(route_to_json).collect();
+    let partitions: Vec<Value> = resp
+        .partitions
+        .iter()
+        .map(|p| route_to_http_json(p, &ctx.node_id, auth.gateway_url))
+        .collect();
     Ok(json!({
         "routing_version": resp.routing_version,
         "unchanged": resp.unchanged,
         "partitions": partitions,
     }))
+}
+
+pub(super) fn build_gateway_url(
+    scheme: &str,
+    local_addr: SocketAddr,
+    advertise_addr: &str,
+) -> String {
+    let port = local_addr.port();
+    if let Some(host) = extract_advertised_host(advertise_addr) {
+        return format!("{scheme}://{host}:{port}");
+    }
+    if !local_addr.ip().is_unspecified() {
+        return format!("{scheme}://{local_addr}");
+    }
+    match local_addr.ip() {
+        IpAddr::V4(_) => format!("{scheme}://127.0.0.1:{port}"),
+        IpAddr::V6(_) => format!("{scheme}://[::1]:{port}"),
+    }
+}
+
+fn extract_advertised_host(advertise_addr: &str) -> Option<String> {
+    let trimmed = advertise_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\\' | b'@'))
+    {
+        return None;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        &authority[..=end + 1]
+    } else if authority.matches(':').count() == 1 {
+        authority.split(':').next()?
+    } else {
+        authority
+    };
+    normalize_advertised_host(host)
+}
+
+fn normalize_advertised_host(host: &str) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if ip.is_unspecified() {
+            return None;
+        }
+        return Some(match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        });
+    }
+    if host.contains(':') || host.contains('[') || host.contains(']') {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+fn route_to_http_json(
+    p: &v1::PartitionRoute,
+    local_node_id: &str,
+    gateway_url: Option<&str>,
+) -> Value {
+    let Some(http_url) = gateway_url.filter(|_| p.owner_node_id == local_node_id) else {
+        return route_to_json(p);
+    };
+    let mut rewritten = p.clone();
+    let orig_owner = rewritten.owner_addr.clone();
+    http_url.clone_into(&mut rewritten.owner_addr);
+    for addr in &mut rewritten.replica_addrs {
+        if *addr == orig_owner {
+            http_url.clone_into(addr);
+        }
+    }
+    route_to_json(&rewritten)
 }
 
 async fn handle_describe_keyspace(
@@ -341,4 +434,65 @@ pub(super) fn keyspace_spec_to_json(ks: &v1::KeyspaceSpec) -> Value {
         "key_levels": levels,
         "indexes": indexes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_gateway_url_and_route_rewrite_are_server_controlled() {
+        let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let any4: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let any6: SocketAddr = "[::]:8443".parse().unwrap();
+        assert_eq!(
+            build_gateway_url("http", v4, "http://127.0.0.1:7000"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            build_gateway_url("http", any4, "http://strata-node-1:7000"),
+            "http://strata-node-1:8080"
+        );
+        assert_eq!(
+            build_gateway_url("https", v4, "https://localhost:7000"),
+            "https://localhost:8080"
+        );
+        assert_eq!(
+            build_gateway_url("http", any4, "http://0.0.0.0:7000"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            build_gateway_url("https", any6, "https://[::]:7000"),
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            build_gateway_url("http", v4, "http://evil@host:7000"),
+            "http://127.0.0.1:8080"
+        );
+
+        let local = v1::PartitionRoute {
+            partition_id: "p0".to_owned(),
+            owner_node_id: "n1".to_owned(),
+            owner_addr: "http://127.0.0.1:7000".to_owned(),
+            replica_addrs: vec![
+                "http://127.0.0.1:7000".to_owned(),
+                "http://n2:7000".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let rw = route_to_http_json(&local, "n1", Some("http://127.0.0.1:8080"));
+        assert_eq!(rw["owner_addr"], "http://127.0.0.1:8080");
+        assert_eq!(rw["replica_addrs"][0], "http://127.0.0.1:8080");
+        assert_eq!(rw["replica_addrs"][1], "http://n2:7000");
+
+        let remote = v1::PartitionRoute {
+            owner_node_id: "n2".to_owned(),
+            owner_addr: "http://n2:7000".to_owned(),
+            ..local
+        };
+        assert_eq!(
+            route_to_http_json(&remote, "n1", Some("http://127.0.0.1:8080"))["owner_addr"],
+            "http://n2:7000"
+        );
+    }
 }

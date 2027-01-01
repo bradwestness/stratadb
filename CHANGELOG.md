@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Redpanda Connect (Benthos v4) Plugin (`connectors/redpanda-connect/`, `.github/workflows/connectors.yml`):**
+  - Added the Go `stratadb` `BatchInput` (multi-partition `GetRouting` discovery, gap-free `snapshot_handoff` committing page-1 snapshot cut position, single-anchor `latest` mode, per-partition in-flight ordering with generation-fenced acks, durable `Checkpoint` honoring explicit `safe_cursors`, optional `emit_envelope`) and `BatchOutput` (Bloblang-interpolated tuple keys, `auto`/`put`/`delete` dispatch, TTLs, UUIDv7/explicit idempotency keys, atomic `Batch` writes), plus standalone `cmd/stratadb-connect` binary, YAML pipeline examples, and CI workflow.
+
+### Fixed
+- **HTTP Gateway `GetRouting` Self-Address Rewrite & Go SDK Fallback (`crates/strata-server/src/http_gateway/`, `sdks/go/routing.go`):**
+  - Rewrote local-owner `owner_addr` / `replica_addrs` in Connect/HTTP-JSON `StrataAdmin/GetRouting` responses to the server-controlled HTTP gateway URL (derived from server scheme, advertised host, and bound local HTTP port, rejecting duplicate `Host` headers with `400 Bad Request`) instead of the internal gRPC listen address, so HTTP-JSON SDKs and connectors seamlessly follow partition routes on live nodes.
+  - Fixed Go SDK `routingState.nextAlternateSeed` and `recordFailure` to evict failing cached route endpoints and fall back cleanly to the configured seed URL even in single-seed configurations.
+
 ## [1.0.0-rc.1] - 2026-12-31
 
 ### Changed
