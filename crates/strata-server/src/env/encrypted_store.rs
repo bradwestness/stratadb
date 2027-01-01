@@ -1,235 +1,40 @@
-//! Transparent KMS envelope-encryption wrapper around any non-recursive [`ObjectStore`]
-//! (`[network.security.kms]`, `docs/security.md`).
+//! Transparent KMS chunked `AES-256-GCM` envelope-encryption wrapper around any non-recursive
+//! [`ObjectStore`] (`[network.security.kms]`, `specs/formats.md` §3.5).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
-use strata_cloud::CloudObjectStore;
-use strata_host::FilesystemObjectStore;
-use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService, NONCE_LEN};
-use strata_substrate::memory::MemoryObjectStore;
+use strata_node::security::{
+    DEFAULT_CHUNK_SIZE, DEK_LEN, EnvelopeCipher, EnvelopeHeader, KeyManagementService,
+    MAX_ENVELOPE_HEADER_BYTES, NONCE_LEN, SecurityError, TAG_LEN, zeroize_bytes,
+};
 use strata_substrate::{
     ByteRange, ChildObjectListing, ChildObjectPage, ChildPrefixPage, Object, ObjectMeta,
     ObjectPath, ObjectStore, PutAdmission, PutMode, Redundancy, StoreError, Stored,
 };
 
-/// Non-recursive concrete backing store wrapped by [`EncryptedObjectStore`].
-pub enum PlainObjectStore {
-    Filesystem(FilesystemObjectStore),
-    Memory(MemoryObjectStore),
-    Cloud(CloudObjectStore),
-}
+pub use super::plain_store::PlainObjectStore;
 
-impl PlainObjectStore {
-    /// Returns the underlying local filesystem store if backed by local filesystem storage.
-    #[must_use]
-    pub(crate) const fn as_filesystem(&self) -> Option<&FilesystemObjectStore> {
-        match self {
-            Self::Filesystem(s) => Some(s),
-            Self::Memory(_) | Self::Cloud(_) => None,
-        }
-    }
+/// Upper bound on an encrypted object fetched in a single whole-object read (`68 MiB`, covering
+/// the `64 MiB` max SST plus `STEN` header and per-chunk GCM tags).
+const MAX_ENCRYPTED_OBJECT_BYTES: u64 = 68 * 1024 * 1024;
 
-    /// Returns `true` if backed directly by a cloud object store adapter.
-    #[must_use]
-    pub(crate) const fn is_cloud(&self) -> bool {
-        matches!(self, Self::Cloud(_))
-    }
-}
+/// Initial prefix fetched on ranged reads (`64 KiB + 512 B` so any `<= 64 KiB` object completes
+/// in a single backing-store GET while large SST range reads avoid downloading the full table).
+const INITIAL_RANGE_READ_BYTES: u64 = (DEFAULT_CHUNK_SIZE as u64) + 512;
 
-impl ObjectStore for PlainObjectStore {
-    fn redundancy(&self) -> Redundancy {
-        match self {
-            Self::Filesystem(s) => s.redundancy(),
-            Self::Memory(s) => s.redundancy(),
-            Self::Cloud(s) => s.redundancy(),
-        }
-    }
-
-    async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.get(path, range).await,
-            Self::Memory(s) => s.get(path, range).await,
-            Self::Cloud(s) => s.get(path, range).await,
-        }
-    }
-
-    async fn get_for_readback(
-        &self,
-        path: &ObjectPath,
-        range: Option<ByteRange>,
-    ) -> Result<Object, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.get_for_readback(path, range).await,
-            Self::Memory(s) => s.get_for_readback(path, range).await,
-            Self::Cloud(s) => s.get_for_readback(path, range).await,
-        }
-    }
-
-    async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.head(path).await,
-            Self::Memory(s) => s.head(path).await,
-            Self::Cloud(s) => s.head(path).await,
-        }
-    }
-
-    async fn put(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-    ) -> Result<Stored, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.put(path, body, mode).await,
-            Self::Memory(s) => s.put(path, body, mode).await,
-            Self::Cloud(s) => s.put(path, body, mode).await,
-        }
-    }
-
-    async fn put_admitted<A: PutAdmission>(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-        admission: A,
-    ) -> Result<Stored, A::Error> {
-        match self {
-            Self::Filesystem(s) => s.put_admitted(path, body, mode, admission).await,
-            Self::Memory(s) => s.put_admitted(path, body, mode, admission).await,
-            Self::Cloud(s) => s.put_admitted(path, body, mode, admission).await,
-        }
-    }
-
-    async fn put_background(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-    ) -> Result<Stored, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.put_background(path, body, mode).await,
-            _ => self.put(path, body, mode).await,
-        }
-    }
-
-    async fn put_admitted_background<A: PutAdmission>(
-        &self,
-        path: &ObjectPath,
-        body: Bytes,
-        mode: PutMode,
-        admission: A,
-    ) -> Result<Stored, A::Error> {
-        match self {
-            Self::Filesystem(s) => s.put_admitted_background(path, body, mode, admission).await,
-            _ => self.put_admitted(path, body, mode, admission).await,
-        }
-    }
-
-    async fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-        start_after: Option<&ObjectPath>,
-    ) -> Result<Vec<ObjectMeta>, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.list(prefix, start_after).await,
-            Self::Memory(s) => s.list(prefix, start_after).await,
-            Self::Cloud(s) => s.list(prefix, start_after).await,
-        }
-    }
-
-    async fn list_for_readback(
-        &self,
-        prefix: Option<&ObjectPath>,
-        start_after: Option<&ObjectPath>,
-    ) -> Result<Vec<ObjectMeta>, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.list_for_readback(prefix, start_after).await,
-            _ => self.list(prefix, start_after).await,
-        }
-    }
-
-    async fn list_child_objects_page(
-        &self,
-        prefix: &ObjectPath,
-        continuation: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> Result<ChildObjectPage, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.list_child_objects_page(prefix, continuation, limit).await,
-            Self::Memory(s) => s.list_child_objects_page(prefix, continuation, limit).await,
-            Self::Cloud(s) => s.list_child_objects_page(prefix, continuation, limit).await,
-        }
-    }
-
-    async fn list_child_objects_page_for_readback(
-        &self,
-        prefix: &ObjectPath,
-        continuation: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> Result<ChildObjectPage, StoreError> {
-        match self {
-            Self::Filesystem(s) => {
-                s.list_child_objects_page_for_readback(prefix, continuation, limit)
-                    .await
-            }
-            _ => {
-                self.list_child_objects_page(prefix, continuation, limit)
-                    .await
-            }
-        }
-    }
-
-    fn child_object_listing(
-        &self,
-        prefix: &ObjectPath,
-        limit: NonZeroUsize,
-        for_readback: bool,
-    ) -> Box<dyn ChildObjectListing + '_> {
-        match self {
-            Self::Filesystem(s) => s.child_object_listing(prefix, limit, for_readback),
-            Self::Memory(s) => s.child_object_listing(prefix, limit, for_readback),
-            Self::Cloud(s) => s.child_object_listing(prefix, limit, for_readback),
-        }
-    }
-
-    async fn list_child_prefixes(
-        &self,
-        prefix: &ObjectPath,
-    ) -> Result<Vec<ObjectPath>, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.list_child_prefixes(prefix).await,
-            Self::Memory(s) => s.list_child_prefixes(prefix).await,
-            Self::Cloud(s) => s.list_child_prefixes(prefix).await,
-        }
-    }
-
-    async fn list_child_prefixes_page(
-        &self,
-        prefix: &ObjectPath,
-        continuation: Option<&str>,
-    ) -> Result<ChildPrefixPage, StoreError> {
-        match self {
-            Self::Filesystem(s) => s.list_child_prefixes_page(prefix, continuation).await,
-            Self::Memory(s) => s.list_child_prefixes_page(prefix, continuation).await,
-            Self::Cloud(s) => s.list_child_prefixes_page(prefix, continuation).await,
-        }
-    }
-
-    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
-        match self {
-            Self::Filesystem(s) => s.delete(path).await,
-            Self::Memory(s) => s.delete(path).await,
-            Self::Cloud(s) => s.delete(path).await,
-        }
-    }
-}
+/// Initial prefix fetched on `head()` to read exact `plaintext_len` from the `STEN` header.
+const INITIAL_HEAD_READ_BYTES: u64 = 512;
 
 /// Object-store decorator encrypting every written object with a fresh per-object 256-bit DEK
 /// wrapped by any [`KeyManagementService`] (local static or cloud KMS) and authenticated with
 /// the object path as AAD.
+///
+/// - `get(path, Some(range))` decrypts only the overlapping `STEN` chunks (`O(range)` I/O).
+/// - `head(path)` reads the `STEN` header and reports exact plaintext byte length in `ObjectMeta.size`.
+/// - `list*()` delegates directly to the backing store's listing API and reports stored object sizes.
 pub struct EncryptedObjectStore {
     inner: PlainObjectStore,
     cipher: Arc<EnvelopeCipher<Arc<dyn KeyManagementService>>>,
@@ -286,63 +91,216 @@ impl EncryptedObjectStore {
             rng.fill(&mut dek)
                 .map_err(|_| StoreError::Unavailable("CSPRNG failed generating DEK".to_owned()))?;
             rng.fill(&mut nonce).map_err(|_| {
+                zeroize_bytes(&mut dek);
                 StoreError::Unavailable("CSPRNG failed generating nonce".to_owned())
             })?;
-            cipher
-                .encrypt(&key_id, &dek, &nonce, &aad, &plaintext)
-                .map_err(|e| StoreError::Invalid(format!("KMS envelope encrypt failed: {e}")))
+            let res = cipher.encrypt(&key_id, &dek, &nonce, &aad, &plaintext);
+            zeroize_bytes(&mut dek);
+            res.map_err(map_encrypt_error)
         })
         .await
         .map_err(|e| StoreError::Unavailable(format!("KMS encrypt task failed: {e}")))?
     }
 
-    async fn decrypt_object(
+    async fn inner_get(
         &self,
         path: &ObjectPath,
-        mut obj: Object,
-        requested_range: Option<ByteRange>,
+        range: Option<ByteRange>,
+        for_readback: bool,
     ) -> Result<Object, StoreError> {
+        if for_readback {
+            self.inner.get_for_readback(path, range).await
+        } else {
+            self.inner.get(path, range).await
+        }
+    }
+
+    async fn get_full(&self, path: &ObjectPath, for_readback: bool) -> Result<Object, StoreError> {
+        let obj = self
+            .inner_get(path, Some(0..MAX_ENCRYPTED_OBJECT_BYTES + 1), for_readback)
+            .await?;
+        if obj.bytes.len() as u64 > MAX_ENCRYPTED_OBJECT_BYTES {
+            return Err(StoreError::Corrupt {
+                path: path.clone(),
+                reason: format!(
+                    "encrypted object exceeds {MAX_ENCRYPTED_OBJECT_BYTES} byte safety bound"
+                ),
+            });
+        }
         let cipher = Arc::clone(&self.cipher);
         let aad = path.as_str().as_bytes().to_vec();
         let path_clone = path.clone();
         let ciphertext = obj.bytes;
         let plain = tokio::task::spawn_blocking(move || {
-            let (_key_id, plain) =
-                cipher
-                    .decrypt(&aad, &ciphertext)
-                    .map_err(|e| StoreError::Corrupt {
-                        path: path_clone,
-                        reason: format!("KMS envelope decrypt failed: {e}"),
-                    })?;
+            let (_key_id, plain) = cipher
+                .decrypt(&aad, &ciphertext)
+                .map_err(|e| map_decrypt_error(&path_clone, e))?;
             Ok::<Bytes, StoreError>(plain)
         })
         .await
         .map_err(|e| StoreError::Unavailable(format!("KMS decrypt task failed: {e}")))??;
-        obj.bytes = apply_byte_range(path, plain, requested_range)?;
-        Ok(obj)
+        Ok(Object {
+            bytes: plain,
+            token: obj.token,
+            server_time: obj.server_time,
+        })
+    }
+
+    async fn load_header_prefix(
+        &self,
+        path: &ObjectPath,
+        initial_bytes: u64,
+        fallback_bytes: u64,
+        for_readback: bool,
+    ) -> Result<(Object, EnvelopeHeader), StoreError> {
+        let mut obj = self
+            .inner_get(path, Some(0..initial_bytes), for_readback)
+            .await?;
+        let header = match EnvelopeHeader::parse(&obj.bytes) {
+            Ok(h) => h,
+            Err(_)
+                if fallback_bytes > initial_bytes && (obj.bytes.len() as u64) == initial_bytes =>
+            {
+                obj = self
+                    .inner_get(path, Some(0..fallback_bytes), for_readback)
+                    .await?;
+                EnvelopeHeader::parse(&obj.bytes).map_err(|e| map_decrypt_error(path, e))?
+            }
+            Err(e) => return Err(map_decrypt_error(path, e)),
+        };
+        Ok((obj, header))
+    }
+
+    async fn get_ranged(
+        &self,
+        path: &ObjectPath,
+        range: ByteRange,
+        for_readback: bool,
+    ) -> Result<Object, StoreError> {
+        for _attempt in 0..2_u8 {
+            let (prefix_obj, header) = self
+                .load_header_prefix(
+                    path,
+                    INITIAL_RANGE_READ_BYTES,
+                    MAX_ENVELOPE_HEADER_BYTES as u64 + TAG_LEN as u64,
+                    for_readback,
+                )
+                .await?;
+            let (chunk_range, enc_byte_range) = header
+                .chunk_range_for_plaintext(range.start, range.end)
+                .map_err(|e| map_decrypt_error(path, e))?;
+            let enc_span = enc_byte_range.end.saturating_sub(enc_byte_range.start);
+            if enc_span > MAX_ENCRYPTED_OBJECT_BYTES {
+                return Err(StoreError::Invalid(format!(
+                    "ranged read span {enc_span} exceeds {MAX_ENCRYPTED_OBJECT_BYTES} bytes"
+                )));
+            }
+            let header_bytes = prefix_obj.bytes.slice(0..header.header_len);
+            let Some(encoded_chunks) = self
+                .fetch_encoded_chunks(path, &prefix_obj, enc_byte_range, for_readback)
+                .await?
+            else {
+                continue;
+            };
+            let cipher = Arc::clone(&self.cipher);
+            let aad = path.as_str().as_bytes().to_vec();
+            let path_clone = path.clone();
+            let header_clone = header.clone();
+            let first_chunk_plain_start = chunk_range.start * u64::from(header.chunk_size);
+            let chunk_plain = tokio::task::spawn_blocking(move || {
+                cipher
+                    .decrypt_chunks(
+                        &header_clone,
+                        &header_bytes,
+                        &aad,
+                        chunk_range,
+                        &encoded_chunks,
+                    )
+                    .map_err(|e| map_decrypt_error(&path_clone, e))
+            })
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("KMS decrypt task failed: {e}")))??;
+            let sliced = slice_decrypted_chunks(
+                &chunk_plain,
+                first_chunk_plain_start,
+                header.plaintext_len,
+                range,
+            );
+            return Ok(Object {
+                bytes: sliced,
+                token: prefix_obj.token,
+                server_time: prefix_obj.server_time,
+            });
+        }
+        Err(StoreError::Unavailable(format!(
+            "concurrent object overwrite during ranged encrypted read of {}",
+            path.as_str()
+        )))
+    }
+
+    async fn fetch_encoded_chunks(
+        &self,
+        path: &ObjectPath,
+        prefix_obj: &Object,
+        enc_byte_range: ByteRange,
+        for_readback: bool,
+    ) -> Result<Option<Bytes>, StoreError> {
+        if enc_byte_range.end <= prefix_obj.bytes.len() as u64 {
+            let start = usize::try_from(enc_byte_range.start)
+                .map_err(|_| StoreError::Invalid("encrypted range start overflow".to_owned()))?;
+            let end = usize::try_from(enc_byte_range.end)
+                .map_err(|_| StoreError::Invalid("encrypted range end overflow".to_owned()))?;
+            return Ok(Some(prefix_obj.bytes.slice(start..end)));
+        }
+        let fetched = self
+            .inner_get(path, Some(enc_byte_range), for_readback)
+            .await?;
+        if fetched.token != prefix_obj.token {
+            return Ok(None);
+        }
+        Ok(Some(fetched.bytes))
     }
 }
 
-fn apply_byte_range(
-    path: &ObjectPath,
-    body: Bytes,
-    range: Option<ByteRange>,
-) -> Result<Bytes, StoreError> {
-    let Some(range) = range else {
-        return Ok(body);
-    };
-    let len = body.len();
-    let start = usize::try_from(range.start).unwrap_or(len);
-    let end = usize::try_from(range.end).unwrap_or(len).min(len);
-    if start > end || start > len {
-        return Err(StoreError::Invalid(format!(
-            "byte range {}..{} out of bounds for {} (len {len})",
-            range.start,
-            range.end,
-            path.as_str()
-        )));
+fn slice_decrypted_chunks(
+    chunk_plain: &Bytes,
+    first_chunk_plain_start: u64,
+    total_plain_len: u64,
+    range: ByteRange,
+) -> Bytes {
+    let clipped_start = range.start.min(total_plain_len);
+    let clipped_end = range.end.min(total_plain_len);
+    if clipped_start >= clipped_end {
+        return Bytes::new();
     }
-    Ok(body.slice(start..end))
+    let rel_start = usize::try_from(clipped_start.saturating_sub(first_chunk_plain_start))
+        .unwrap_or(chunk_plain.len())
+        .min(chunk_plain.len());
+    let rel_end = usize::try_from(clipped_end.saturating_sub(first_chunk_plain_start))
+        .unwrap_or(chunk_plain.len())
+        .min(chunk_plain.len());
+    if rel_start >= rel_end {
+        Bytes::new()
+    } else {
+        chunk_plain.slice(rel_start..rel_end)
+    }
+}
+
+fn map_encrypt_error(err: SecurityError) -> StoreError {
+    match err {
+        SecurityError::Transient(msg) => StoreError::Unavailable(msg),
+        other => StoreError::Invalid(format!("KMS envelope encrypt failed: {other}")),
+    }
+}
+
+fn map_decrypt_error(path: &ObjectPath, err: SecurityError) -> StoreError {
+    match err {
+        SecurityError::Transient(msg) => StoreError::Unavailable(msg),
+        other => StoreError::Corrupt {
+            path: path.clone(),
+            reason: format!("KMS envelope decrypt failed: {other}"),
+        },
+    }
 }
 
 impl ObjectStore for EncryptedObjectStore {
@@ -351,8 +309,10 @@ impl ObjectStore for EncryptedObjectStore {
     }
 
     async fn get(&self, path: &ObjectPath, range: Option<ByteRange>) -> Result<Object, StoreError> {
-        let obj = self.inner.get(path, None).await?;
-        self.decrypt_object(path, obj, range).await
+        match range {
+            None => self.get_full(path, false).await,
+            Some(r) => self.get_ranged(path, r, false).await,
+        }
     }
 
     async fn get_for_readback(
@@ -360,12 +320,27 @@ impl ObjectStore for EncryptedObjectStore {
         path: &ObjectPath,
         range: Option<ByteRange>,
     ) -> Result<Object, StoreError> {
-        let obj = self.inner.get_for_readback(path, None).await?;
-        self.decrypt_object(path, obj, range).await
+        match range {
+            None => self.get_full(path, true).await,
+            Some(r) => self.get_ranged(path, r, true).await,
+        }
     }
 
     async fn head(&self, path: &ObjectPath) -> Result<ObjectMeta, StoreError> {
-        self.inner.head(path).await
+        let (obj, header) = self
+            .load_header_prefix(
+                path,
+                INITIAL_HEAD_READ_BYTES,
+                MAX_ENVELOPE_HEADER_BYTES as u64,
+                false,
+            )
+            .await?;
+        Ok(ObjectMeta {
+            path: path.clone(),
+            size: header.plaintext_len,
+            token: obj.token,
+            server_time: obj.server_time,
+        })
     }
 
     async fn put(

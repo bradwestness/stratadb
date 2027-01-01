@@ -38,6 +38,7 @@ pub use liveness::{
     DEFAULT_LIVENESS_EXPIRY, LivenessRecord, LivenessRenewer, LivenessTracker, ObservedPeer,
     liveness_path, read_previous_liveness_incarnation,
 };
+pub(crate) use liveness_state::retire_node_incarnation;
 pub(crate) use liveness_tracker::BootRetirement;
 pub use metadata::{
     A5ArchiveMode, FreshMember, KeyRangeHex, MAX_FOLLOWERS, MAX_OWNED_LIST_LEN, NodeCapabilities,

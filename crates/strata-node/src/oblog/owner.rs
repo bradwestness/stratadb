@@ -5,18 +5,19 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use rand::RngCore;
-use strata_substrate::{Clock, Env, Epoch, LogPosition, VersionToken};
+use strata_substrate::{Clock, Env, Epoch, LogPosition, MonoTime, VersionToken};
 use tokio::sync::broadcast;
 
 use crate::archive::{ArchivePartition, UploadHandle};
 use crate::coord::{A5ArchiveMode, HeadCasOutcome, PartitionHead, cas_update_head, head_path};
+use crate::hlc::BoundedHlc;
 use crate::repl::{LogRecord, StleKind};
 
 use super::cache::{OblogLruCache, OblogMemoryPolicy, OblogOverlayEntry};
 use super::owner_frames::{
-    PendingOblogCommit, apply_frame_to_overlay, encode_stle_frame, invalidate_read_cache_for_frame,
-    map_upload_error, prepare_write_frames, scan_profile_seal, scan_split_seal,
-    trim_committed_tail,
+    PendingOblogCommit, apply_frame_to_overlay, build_initial_overlay, encode_stle_frame,
+    invalidate_read_cache_for_frame, map_upload_error, prepare_write_frames, scan_profile_seal,
+    scan_split_seal, trim_committed_tail,
 };
 use super::{CommittedOblogFrame, OblogError, WarmDocument, require_stateless_profile};
 
@@ -41,6 +42,7 @@ pub struct OblogOwner {
     pub(super) overlay: BTreeMap<Bytes, OblogOverlayEntry>,
     pub(super) overlay_bytes: usize,
     pub(super) read_cache: OblogLruCache,
+    hlc: BoundedHlc,
     follower_tx: broadcast::Sender<CommittedOblogFrame>,
     pub(super) stepped_down: bool,
 }
@@ -99,13 +101,7 @@ impl OblogOwner {
             .map_or((LogPosition(0), Epoch(0)), |f| (f.position, f.epoch));
         let last_pos = last_replayed_pos.max(base_applied_position);
         let stepped_down = scan_split_seal(&replayed).is_some();
-        let mut overlay = BTreeMap::new();
-        let mut overlay_bytes = 0usize;
-        for frame in &replayed {
-            if frame.position > base_applied_position {
-                apply_frame_to_overlay(&mut overlay, &mut overlay_bytes, frame);
-            }
-        }
+        let (overlay, overlay_bytes, hlc) = build_initial_overlay(&replayed, base_applied_position);
         let (follower_tx, _) = broadcast::channel(FOLLOWER_BROADCAST_CAPACITY);
         let mut owner = Self {
             node_id,
@@ -124,6 +120,7 @@ impl OblogOwner {
             overlay,
             overlay_bytes,
             read_cache: OblogLruCache::new(policy.max_cached_bytes),
+            hlc,
             follower_tx,
             stepped_down,
         };
@@ -138,7 +135,6 @@ impl OblogOwner {
         self.trim_committed_frames();
     }
 
-    /// Returns the `OblogOverlay` / memory statistics getters.
     #[must_use]
     pub const fn head(&self) -> &PartitionHead {
         &self.head
@@ -147,7 +143,6 @@ impl OblogOwner {
     pub const fn head_token(&self) -> &VersionToken {
         &self.head_token
     }
-    /// Updates the owner's cached head & token after an authoritative head CAS (e.g. split intent).
     pub fn adopt_head_update(&mut self, head: PartitionHead, token: VersionToken) {
         self.head = head;
         self.head_token = token;
@@ -183,6 +178,13 @@ impl OblogOwner {
     #[must_use]
     pub const fn is_stepped_down(&self) -> bool {
         self.stepped_down
+    }
+    #[must_use]
+    pub const fn hlc(&self) -> &BoundedHlc {
+        &self.hlc
+    }
+    pub fn observe_external_wall(&mut self, wall_us: u64, now: MonoTime) {
+        self.hlc.observe_external_wall(wall_us, now);
     }
 
     /// Returns the latest in-memory document at `key` (overlay or LRU cache) without object-store I/O.
@@ -244,7 +246,7 @@ impl OblogOwner {
             return Ok(self.commit_index);
         }
         let barrier_pos = self.next_position;
-        let hlc_us = env.clock().wall().0;
+        let hlc_us = self.hlc.tick(env.clock().wall().0, env.clock().now());
         let raw_stle = encode_stle_frame(
             self.partition_frame_id,
             self.head.epoch,
@@ -301,14 +303,13 @@ impl OblogOwner {
                 "oblog commit requires at least one payload".into(),
             )));
         }
-        // Pre-encode and validate every frame before queueing any segment so an invalid
-        // payload cannot orphan earlier queued frames while leaving the owner active.
+        let hlc_us = self.hlc.tick(env.clock().wall().0, env.clock().now());
         let (prepared, cursor_pos, cursor_prev_epoch) = prepare_write_frames(
             self.partition_frame_id,
             self.head.epoch,
             self.prev_epoch,
             self.next_position,
-            env.clock().wall().0,
+            hlc_us,
             payloads,
         )?;
         let mut last_receipt = None;
@@ -449,7 +450,7 @@ impl OblogOwner {
         payload: Bytes,
     ) -> Result<LogPosition, OblogError> {
         let pos = self.next_position;
-        let hlc_us = env.clock().wall().0;
+        let hlc_us = self.hlc.tick(env.clock().wall().0, env.clock().now());
         let raw_stle = encode_stle_frame(
             self.partition_frame_id,
             self.head.epoch,

@@ -337,6 +337,7 @@ async fn active_primary_self_fences_immediately_when_witness_lease_is_superseded
         lease_epoch: 99,
         renewed_at_us: u64::MAX / 2,
         expires_at_us: u64::MAX / 2 + 30_000_000,
+        ttl_us: 30_000_000,
         active_region_endpoint: None,
     };
     let _ = fs_w

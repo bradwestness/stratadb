@@ -402,6 +402,7 @@ async fn pre_seal_crash_aborts_cleanly_and_post_seal_crash_rolls_forward_idempot
         parent_owner: p_head.owner.clone(),
         right_child_owner: p_head.owner,
         tier_profile: p_head.tier_profile,
+        retention_class: p_head.retention_class,
         split_key,
         left_child_id,
         right_child_id,

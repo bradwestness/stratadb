@@ -195,11 +195,25 @@ pub async fn load_routing_version(
     keyspace: &str,
     version: NonZeroU64,
 ) -> Result<RoutingTable, CatalogError> {
+    load_routing_version_inner(store, generation, namespace, keyspace, version, false).await
+}
+
+async fn load_routing_version_inner(
+    store: &impl ObjectStore,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    version: NonZeroU64,
+    for_readback: bool,
+) -> Result<RoutingTable, CatalogError> {
     let path = routing_version_path(generation, namespace, keyspace, version)?;
-    let obj = match store
-        .get(&path, Some(0..MAX_CATALOG_JSON_BYTES as u64 + 1))
-        .await
-    {
+    let range = Some(0..MAX_CATALOG_JSON_BYTES as u64 + 1);
+    let res = if for_readback {
+        store.get_for_readback(&path, range).await
+    } else {
+        store.get(&path, range).await
+    };
+    let obj = match res {
         Ok(obj) => obj,
         Err(StoreError::NotFound(_)) => {
             return Err(CatalogError::RoutingNotFound {
@@ -244,7 +258,8 @@ pub async fn load_latest_routing(
         .await
     {
         Ok(obj) => {
-            let ptr: RoutingPointer = serde_json::from_slice(&obj.bytes)?;
+            let ptr =
+                decode_routing_pointer(&obj.bytes, &current_path, generation, namespace, keyspace)?;
             (Some(ptr.version), Some(obj.token))
         }
         Err(StoreError::NotFound(_)) => (None, None),
@@ -287,6 +302,27 @@ pub async fn load_latest_routing(
     Ok((latest, pointer_token))
 }
 
+fn decode_routing_pointer(
+    bytes: &[u8],
+    path: &ObjectPath,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+) -> Result<RoutingPointer, CatalogError> {
+    if bytes.len() > MAX_CATALOG_JSON_BYTES {
+        return Err(CatalogError::InvalidRouting(format!(
+            "routing pointer at {path} exceeds {MAX_CATALOG_JSON_BYTES} bytes"
+        )));
+    }
+    let ptr: RoutingPointer = serde_json::from_slice(bytes)?;
+    if ptr.generation != generation || ptr.namespace != namespace || ptr.keyspace != keyspace {
+        return Err(CatalogError::InvalidRouting(format!(
+            "routing pointer scope mismatch at {path}"
+        )));
+    }
+    Ok(ptr)
+}
+
 /// Publishes a new immutable routing version `v-{ver:012}.json` and advances `routing/current`.
 ///
 /// Idempotent on retries: if the exact `table` bytes already exist at `v-{ver:012}.json`,
@@ -311,19 +347,37 @@ pub async fn publish_routing_version(
     }
     match store.put(&ver_path, body, PutMode::Create).await {
         Ok(_) => {}
-        Err(
-            StoreError::AlreadyExists(_)
-            | StoreError::Precondition(_)
-            | StoreError::Indeterminate(_),
-        ) => {
-            let existing = load_routing_version(
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {
+            let existing = load_routing_version_inner(
                 store,
                 table.generation,
                 &table.namespace,
                 &table.keyspace,
                 table.version,
+                true,
             )
             .await?;
+            if &existing != table {
+                return Err(CatalogError::VersionConflict {
+                    expected: table.version.get(),
+                    actual: existing.version.get(),
+                });
+            }
+        }
+        Err(err @ StoreError::Indeterminate(_)) => {
+            let existing = load_routing_version_inner(
+                store,
+                table.generation,
+                &table.namespace,
+                &table.keyspace,
+                table.version,
+                true,
+            )
+            .await
+            .map_err(|read_err| match read_err {
+                CatalogError::RoutingNotFound { .. } | CatalogError::Store(_) => err.clone().into(),
+                other => other,
+            })?;
             if &existing != table {
                 return Err(CatalogError::VersionConflict {
                     expected: table.version.get(),
@@ -358,25 +412,47 @@ async fn update_routing_pointer(
     };
     match store.put(current_path, body, mode).await {
         Ok(stored) => Ok(stored.token),
-        Err(
-            StoreError::AlreadyExists(_)
-            | StoreError::Precondition(_)
-            | StoreError::Indeterminate(_),
-        ) => {
-            let obj = store
-                .get_for_readback(current_path, Some(0..MAX_CATALOG_JSON_BYTES as u64 + 1))
-                .await?;
-            let current: RoutingPointer = serde_json::from_slice(&obj.bytes)?;
-            if current.version >= ptr.version {
-                Ok(obj.token)
-            } else {
-                Err(CatalogError::VersionConflict {
-                    expected: ptr.version.get(),
-                    actual: current.version.get(),
-                })
-            }
+        Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {
+            confirm_routing_pointer_after_conflict(store, current_path, ptr, None).await
+        }
+        Err(err @ StoreError::Indeterminate(_)) => {
+            confirm_routing_pointer_after_conflict(store, current_path, ptr, Some(err)).await
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+async fn confirm_routing_pointer_after_conflict(
+    store: &impl ObjectStore,
+    current_path: &ObjectPath,
+    ptr: &RoutingPointer,
+    indeterminate: Option<StoreError>,
+) -> Result<VersionToken, CatalogError> {
+    let obj = match store
+        .get_for_readback(current_path, Some(0..MAX_CATALOG_JSON_BYTES as u64 + 1))
+        .await
+    {
+        Ok(obj) => obj,
+        Err(read_err) => {
+            return Err(indeterminate.unwrap_or(read_err).into());
+        }
+    };
+    let current = decode_routing_pointer(
+        &obj.bytes,
+        current_path,
+        ptr.generation,
+        &ptr.namespace,
+        &ptr.keyspace,
+    )?;
+    if current.version >= ptr.version {
+        Ok(obj.token)
+    } else if let Some(indet) = indeterminate {
+        Err(indet.into())
+    } else {
+        Err(CatalogError::VersionConflict {
+            expected: ptr.version.get(),
+            actual: current.version.get(),
+        })
     }
 }
 

@@ -23,7 +23,6 @@ pub(super) struct Heartbeat {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Retirement {
     node_id: String,
     retired_through: u64,
@@ -41,8 +40,35 @@ pub(super) enum LivenessState {
 impl LivenessState {
     pub fn decode(node_id: &str, bytes: &[u8]) -> Result<Self, CoordError> {
         check_size(bytes.len())?;
-        let state: Self = serde_json::from_slice(bytes)
+        let raw: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|err| CoordError::Codec(format!("decode liveness state: {err}")))?;
+        let is_heartbeat = raw.as_object().is_some_and(|map| {
+            [
+                "zone",
+                "advertise_addr",
+                "heartbeat_seq",
+                "incarnation",
+                "node_epoch",
+                "write_nonce",
+                "wall_us",
+                "renewed_at_ms",
+                "capabilities",
+                "degraded_owned",
+                "oblog_owned",
+                "warm_following",
+            ]
+            .iter()
+            .any(|key| map.contains_key(*key))
+        });
+        let state = if is_heartbeat {
+            let heartbeat: Heartbeat = serde_json::from_value(raw)
+                .map_err(|err| CoordError::Codec(format!("decode liveness heartbeat: {err}")))?;
+            Self::Heartbeat(Box::new(heartbeat))
+        } else {
+            let retirement: Retirement = serde_json::from_value(raw)
+                .map_err(|err| CoordError::Codec(format!("decode liveness retirement: {err}")))?;
+            Self::Retired(retirement)
+        };
         let stored_node = match &state {
             Self::Heartbeat(heartbeat) => {
                 heartbeat
@@ -188,6 +214,53 @@ pub(super) async fn read_with_mode(
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Persists a liveness retirement floor for `(node_id, incarnation)` via CAS (`specs/protocol.md` §2.3).
+///
+/// Idempotent: returns `Ok(true)` if the incarnation was newly retired or already superseded.
+pub(crate) async fn retire_node_incarnation<S: ObjectStore>(
+    store: &S,
+    node_id: &str,
+    incarnation: u64,
+) -> Result<bool, CoordError> {
+    if incarnation == 0 {
+        return Ok(false);
+    }
+    let path = super::liveness::liveness_path(node_id)?;
+    for _ in 0..8_u8 {
+        let current = read(store, node_id, &path).await?;
+        let (state, mode) = match current {
+            Some((existing, _)) if existing.supersedes(incarnation) => return Ok(true),
+            Some((existing, token)) => (
+                LivenessState::retire(Some(existing), node_id, incarnation),
+                strata_substrate::PutMode::Update(token),
+            ),
+            None => (
+                LivenessState::retire(None, node_id, incarnation),
+                strata_substrate::PutMode::Create,
+            ),
+        };
+        let mut next = state;
+        let bytes = next.encode()?;
+        match store.put(&path, bytes, mode).await {
+            Ok(_) => return Ok(true),
+            Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {}
+            Err(StoreError::Indeterminate(msg)) => {
+                if let Some((after, _)) =
+                    read_with_mode(store, node_id, &path, MetadataIo::Background).await?
+                    && after.supersedes(incarnation)
+                {
+                    return Ok(true);
+                }
+                return Err(CoordError::AmbiguousWrite(msg));
+            }
+            Err(err) => return Err(CoordError::Store(err)),
+        }
+    }
+    Err(CoordError::AmbiguousWrite(format!(
+        "liveness retirement CAS contention persisted for {node_id}"
+    )))
 }
 
 fn check_size(len: usize) -> Result<(), CoordError> {

@@ -96,7 +96,10 @@ pub(in crate::grpc::data_service) async fn lock_oblog_owner_or_cancel<'a>(
     stateless: &'a StatelessRuntime,
 ) -> Result<tokio::sync::MutexGuard<'a, OblogOwner>, Status> {
     let mut force_cancel = ctx.subscribe_force_cancel();
-    super::super::run_store_op_or_cancel(&mut force_cancel, stateless.owner.lock()).await
+    let mut guard =
+        super::super::run_store_op_or_cancel(&mut force_cancel, stateless.owner.lock()).await?;
+    ctx.observe_pending_external_wall_on_oblog(&mut guard);
+    Ok(guard)
 }
 
 pub(in crate::grpc::data_service) async fn confirm_oblog_authority(

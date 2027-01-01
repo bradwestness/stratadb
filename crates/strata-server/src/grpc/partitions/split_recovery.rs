@@ -219,6 +219,7 @@ async fn build_roll_forward_plan(
         parent_owner: head.owner.clone(),
         right_child_owner,
         tier_profile: head.tier_profile,
+        retention_class: head.retention_class,
         split_key,
         left_child_id: left_child_id.to_owned(),
         right_child_id: right_child_id.to_owned(),

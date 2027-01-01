@@ -60,7 +60,10 @@ pub async fn load_region_dr_state<S: ObjectStore>(
     store: &S,
 ) -> Result<Option<(RegionDrState, VersionToken)>, DrError> {
     let path = ObjectPath::parse(DR_STATE_PATH).map_err(|e| DrError::InvalidPath(e.to_string()))?;
-    let obj = match store.get(&path, None).await {
+    let obj = match store
+        .get(&path, Some(0..MAX_DR_STATE_BYTES as u64 + 1))
+        .await
+    {
         Ok(obj) => obj,
         Err(StoreError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(DrError::Store(err)),
@@ -89,8 +92,22 @@ pub async fn save_region_dr_state_cas<S: ObjectStore>(
         Some(tok) => PutMode::Update(tok.clone()),
         None => PutMode::Create,
     };
-    let stored = store.put(&path, Bytes::from(raw), mode).await?;
-    Ok(stored.token)
+    let payload = Bytes::from(raw);
+    match store.put(&path, payload.clone(), mode).await {
+        Ok(stored) => Ok(stored.token),
+        Err(err @ StoreError::Indeterminate(_)) => {
+            let obj = store
+                .get_for_readback(&path, Some(0..MAX_DR_STATE_BYTES as u64 + 1))
+                .await
+                .map_err(|_| DrError::Store(err.clone()))?;
+            if obj.bytes == payload {
+                Ok(obj.token)
+            } else {
+                Err(DrError::Store(err))
+            }
+        }
+        Err(err) => Err(DrError::Store(err)),
+    }
 }
 
 /// Loads `cluster/generation.json`, returning `Ok(None)` if absent.
@@ -99,7 +116,10 @@ pub async fn load_cluster_generation<S: ObjectStore>(
 ) -> Result<Option<(ClusterGenerationMarker, VersionToken)>, DrError> {
     let path = ObjectPath::parse(CLUSTER_GENERATION_PATH)
         .map_err(|e| DrError::InvalidPath(e.to_string()))?;
-    let obj = match store.get(&path, None).await {
+    let obj = match store
+        .get(&path, Some(0..MAX_DR_STATE_BYTES as u64 + 1))
+        .await
+    {
         Ok(obj) => obj,
         Err(StoreError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(DrError::Store(err)),
@@ -151,6 +171,20 @@ pub async fn advance_cluster_generation<S: ObjectStore>(
     let raw = serde_json::to_vec(&next).map_err(|e| {
         DrError::InvalidOrchestration(format!("encode {CLUSTER_GENERATION_PATH}: {e}"))
     })?;
-    let _ = store.put(&path, Bytes::from(raw), mode).await?;
-    Ok(())
+    let payload = Bytes::from(raw);
+    match store.put(&path, payload.clone(), mode).await {
+        Ok(_) => Ok(()),
+        Err(err @ StoreError::Indeterminate(_)) => {
+            let obj = store
+                .get_for_readback(&path, Some(0..MAX_DR_STATE_BYTES as u64 + 1))
+                .await
+                .map_err(|_| DrError::Store(err.clone()))?;
+            if obj.bytes == payload {
+                Ok(())
+            } else {
+                Err(DrError::Store(err))
+            }
+        }
+        Err(err) => Err(DrError::Store(err)),
+    }
 }

@@ -6,7 +6,9 @@ use strata_substrate::Epoch;
 
 use crate::coord::error::CoordError;
 use crate::coord::head::PartitionHead;
-use crate::coord::metadata::{KeyRangeHex, OwnerHistoryEntry, PartitionState, TierProfile};
+use crate::coord::metadata::{
+    KeyRangeHex, OwnerHistoryEntry, PartitionState, RetentionClass, TierProfile,
+};
 use crate::coord::split_meta::{SplitIntent, SplitLineage, SplitResultMeta};
 
 use super::next_revision;
@@ -23,6 +25,7 @@ impl PartitionHead {
         owner: impl Into<String>,
         replicas: BTreeSet<String>,
         tier_profile: TierProfile,
+        retention_class: RetentionClass,
         range: KeyRangeHex,
         lineage: SplitLineage,
         write_nonce: u64,
@@ -53,7 +56,7 @@ impl PartitionHead {
             sealed_recovery_anchor: None,
             archived_journal_cut: None,
             tier_profile,
-            retention_class: crate::coord::RetentionClass::default(),
+            retention_class,
             state: PartitionState::Active,
             standby: BTreeSet::new(),
             fresh_members: Vec::new(),

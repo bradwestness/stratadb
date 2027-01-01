@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use strata_kms::{
     AwsKms, AwsKmsConfig, AzureKeyVaultConfig, AzureKeyVaultKms, AzureWrapAlgorithm, CachingKms,
     GcpKms, GcpKmsConfig, HashiCorpVaultConfig, HashiCorpVaultKms, KmsSecret,
+    vault_file_token_provider,
 };
-use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService};
-use stratadb_client::FieldEncryptor;
+use strata_node::security::{DEK_LEN, EnvelopeCipher, KeyManagementService, SecurityError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -203,19 +203,137 @@ async fn gcp_kms_encrypt_decrypt_roundtrip_and_field_encryptor() {
     .expect("gcp kms");
 
     let key_id = "projects/p/locations/us/keyRings/r/cryptoKeys/k";
-    let fe = FieldEncryptor::new(kms, key_id, ["ssn".to_owned()]);
-    let doc = br#"{"ssn":"123-45-6789","public":"ok"}"#;
-    let encrypted = fe
-        .encrypt_document(b"acme/users/1", doc)
-        .expect("encrypt fields");
-    let enc_val: Value = serde_json::from_slice(&encrypted).expect("json");
-    assert_ne!(enc_val["ssn"], "123-45-6789");
-    let decrypted = fe
-        .decrypt_document(b"acme/users/1", &encrypted)
-        .expect("decrypt fields");
-    let dec_val: Value = serde_json::from_slice(&decrypted).expect("json");
-    assert_eq!(dec_val["ssn"], "123-45-6789");
-    assert_eq!(dec_val["public"], "ok");
+    assert_envelope_and_field_roundtrip(kms, key_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kms_http_retries_transient_503_and_maps_persistent_503_to_security_transient() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_h = Arc::clone(&attempts);
+    let (url, _) = spawn_mock_http(move |req| {
+        let n = attempts_h.fetch_add(1, Ordering::SeqCst);
+        let body: Value = serde_json::from_str(&req.body).expect("json");
+        if n < 2 {
+            return (503, json!({ "error": "temporarily overloaded" }));
+        }
+        if req.path.ends_with(":encrypt") {
+            (200, json!({ "ciphertext": body["plaintext"] }))
+        } else {
+            (200, json!({ "plaintext": body["ciphertext"] }))
+        }
+    })
+    .await;
+
+    let kms = GcpKms::new(GcpKmsConfig {
+        endpoint: Some(url),
+        access_token: Some(KmsSecret::new("gcp-tok")),
+        allow_http: true,
+        ..GcpKmsConfig::default()
+    })
+    .expect("gcp kms");
+
+    let dek = [0x33_u8; DEK_LEN];
+    let wrapped = kms
+        .wrap_dek("projects/p/locations/us/keyRings/r/cryptoKeys/k", &dek)
+        .expect("should succeed on 3rd attempt after two 503s");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(kms.unwrap_dek(&wrapped).expect("unwrap"), dek);
+
+    // Persistent 429 maps to SecurityError::Transient (retryable), never Crypto/Corrupt.
+    let (url_429, _) = spawn_mock_http(|_| (429, json!({ "error": "rate limited" }))).await;
+    let throttled = GcpKms::new(GcpKmsConfig {
+        endpoint: Some(url_429),
+        access_token: Some(KmsSecret::new("gcp-tok")),
+        allow_http: true,
+        ..GcpKmsConfig::default()
+    })
+    .expect("gcp kms");
+    assert!(matches!(
+        throttled.wrap_dek("projects/p/locations/us/keyRings/r/cryptoKeys/k", &dek),
+        Err(SecurityError::Transient(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kms_http_executes_requests_concurrently_without_serializing() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let in_flight_bg = Arc::clone(&in_flight);
+    let peak_bg = Arc::clone(&peak);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let barrier_bg = Arc::clone(&barrier);
+
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let inf = Arc::clone(&in_flight_bg);
+            let pk = Arc::clone(&peak_bg);
+            let bar = Arc::clone(&barrier_bg);
+            tokio::spawn(async move {
+                let Some(req) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(cur, Ordering::SeqCst);
+                // Both requests MUST arrive concurrently to pass the barrier!
+                bar.wait().await;
+                inf.fetch_sub(1, Ordering::SeqCst);
+                let body_val: Value = serde_json::from_str(&req.body).expect("json");
+                let resp = serde_json::to_vec(&json!({ "ciphertext": body_val["plaintext"] }))
+                    .expect("json");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+
+    let kms = Arc::new(
+        GcpKms::new(GcpKmsConfig {
+            endpoint: Some(format!("http://{addr}")),
+            access_token: Some(KmsSecret::new("tok")),
+            allow_http: true,
+            ..GcpKmsConfig::default()
+        })
+        .expect("gcp kms"),
+    );
+    let k1 = Arc::clone(&kms);
+    let k2 = Arc::clone(&kms);
+    let h1 = tokio::task::spawn_blocking(move || {
+        k1.wrap_dek(
+            "projects/p/locations/us/keyRings/r/cryptoKeys/k",
+            &[1_u8; DEK_LEN],
+        )
+    });
+    let h2 = tokio::task::spawn_blocking(move || {
+        k2.wrap_dek(
+            "projects/p/locations/us/keyRings/r/cryptoKeys/k",
+            &[2_u8; DEK_LEN],
+        )
+    });
+    h1.await.unwrap().expect("req 1");
+    h2.await.unwrap().expect("req 2");
+    assert!(peak.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_file_token_provider_reloads_rotated_tokens() {
+    let dir = std::env::temp_dir().join(format!("strata-kms-vault-tok-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let tok_file = dir.join("vault-token");
+    std::fs::write(&tok_file, "hvs.tok-v1\n").expect("write v1");
+
+    let provider = vault_file_token_provider(Some(tok_file.clone()));
+    assert_eq!(provider().expect("v1"), "hvs.tok-v1");
+
+    std::fs::write(&tok_file, "hvs.tok-v2\n").expect("write v2");
+    assert_eq!(provider().expect("v2"), "hvs.tok-v2");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

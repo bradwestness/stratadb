@@ -2191,7 +2191,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "stratadb-client",
  "stratadb-node",
  "thiserror",
  "tokio",

@@ -220,6 +220,27 @@ pub async fn load_consumer_window_state<S: ObjectStore>(
     consumer_group: &str,
     partition_id: &str,
 ) -> Result<Option<(ConsumerWindowState, VersionToken)>, FeedError> {
+    load_consumer_window_state_inner(
+        store,
+        generation,
+        namespace,
+        keyspace,
+        consumer_group,
+        partition_id,
+        false,
+    )
+    .await
+}
+
+async fn load_consumer_window_state_inner<S: ObjectStore>(
+    store: &S,
+    generation: NonZeroU64,
+    namespace: &str,
+    keyspace: &str,
+    consumer_group: &str,
+    partition_id: &str,
+    for_readback: bool,
+) -> Result<Option<(ConsumerWindowState, VersionToken)>, FeedError> {
     let path = ConsumerWindowState::object_path(
         generation,
         namespace,
@@ -227,7 +248,13 @@ pub async fn load_consumer_window_state<S: ObjectStore>(
         consumer_group,
         partition_id,
     )?;
-    match store.get(&path, None).await {
+    let range = Some(0..MAX_DISPATCH_STATE_BYTES as u64 + 1);
+    let res = if for_readback {
+        store.get_for_readback(&path, range).await
+    } else {
+        store.get(&path, range).await
+    };
+    match res {
         Ok(obj) => {
             if obj.bytes.len() > MAX_DISPATCH_STATE_BYTES {
                 return Err(FeedError::Codec(format!(
@@ -275,21 +302,44 @@ pub async fn save_consumer_window_state<S: ObjectStore>(
         match store.put(&path, body, mode).await {
             Ok(stored) => return Ok((candidate, stored.token)),
             Err(StoreError::AlreadyExists(_) | StoreError::Precondition(_)) => {
-                let Some((remote, remote_tok)) = load_consumer_window_state(
+                let Some((remote, remote_tok)) = load_consumer_window_state_inner(
                     store,
                     generation,
                     namespace,
                     keyspace,
                     consumer_group,
                     &state.partition_id,
+                    true,
                 )
                 .await?
                 else {
                     expected_token = None;
                     continue;
                 };
+                if remote == candidate {
+                    return Ok((remote, remote_tok));
+                }
                 candidate.merge_from(&remote)?;
                 expected_token = Some(remote_tok);
+            }
+            Err(err @ StoreError::Indeterminate(_)) => {
+                let read = load_consumer_window_state_inner(
+                    store,
+                    generation,
+                    namespace,
+                    keyspace,
+                    consumer_group,
+                    &state.partition_id,
+                    true,
+                )
+                .await
+                .map_err(|_| FeedError::from(err.clone()))?;
+                if let Some((remote, remote_tok)) = read
+                    && remote == candidate
+                {
+                    return Ok((remote, remote_tok));
+                }
+                return Err(err.into());
             }
             Err(err) => return Err(err.into()),
         }

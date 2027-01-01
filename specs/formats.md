@@ -128,7 +128,7 @@ The header and checksums use the same layout as v1, with `version = 3`. The flag
 - **Barrier (`kind = 2`)** carries tag `0x01` followed by the eight-byte big-endian activation epoch, equal to the frame epoch. Its frame `hlc_us` is zero.
 - **Write (`kind = 1`)** carries tag `0x02` followed by the encoded `DocLogRecord`. The frame `hlc_us` equals the record's update timestamp in microseconds.
 
-A `DocLogRecord` starts with `record_version: u8 = 1`, `request_kind: u8` (1=Put, 2=Patch, 3=Delete, 4=Batch), `updated_at_micros: i64`, `request_fingerprint: u64`, an optional idempotency key (`u16` byte length followed by UTF-8 bytes, length zero when absent), and `mutation_count: u16`. The mutations follow in request order. Each starts with the mutation kind (`u8`) and stored key (`u16` length followed by key bytes):
+A `DocLogRecord` starts with `record_version: u8` (`1` = standard; `2` = adds per-mutation `delete_reason` and `expiry` TTL metadata), `request_kind: u8` (1=Put, 2=Patch, 3=Delete, 4=Batch), `updated_at_micros: i64`, `request_fingerprint: u64`, an optional idempotency key (`u16` byte length followed by UTF-8 bytes, length zero when absent), and `mutation_count: u16`. The mutations follow in request order. Each starts with the mutation kind (`u8`) and stored key (`u16` length followed by key bytes):
 
 | Kind | Fields after stored key |
 | --- | --- |
@@ -431,6 +431,32 @@ Catalog paths use the same portable node-ID encoding as segments. Catalog spans 
 - Discovery reads at most 64 immediate catalog paths per listing page for one uploader incarnation and validates one catalog body per step. The cursor retains its place on transient failures and reports missing or invalid bodies so discovery can continue past them.
 - On restart, the live full-profile owner can reuse positions that match both catalog replay and its committed, applied journal. A resumed stream publishes its verified suffix spans without a standalone `archived_hwm`. A later restart verifies the prior streams again and uploads from the first position for which it lacks proof.
 
+### 3.5 Envelope-Encrypted Object Framing (`STEN`)
+
+When client-managed KMS envelope encryption (`[network.security.kms]`) is enabled, `EncryptedObjectStore` wraps every object written to primary object storage in a self-describing chunked `AES-256-GCM` `STEN` v1 envelope. Each object uses a fresh 256-bit CSPRNG Data Encryption Key (DEK) wrapped by the configured `KeyManagementService` (local static KEK, AWS KMS, GCP Cloud KMS, Azure Key Vault, or HashiCorp Vault Transit).
+
+```text
+Header (variable length, big-endian integers):
+  0..4     magic             "STEN" (0x53 0x54 0x45 0x4E)
+  4        version           1 (chunked AES-256-GCM)
+  5..9     chunk_size        u32 BE (plaintext bytes per chunk; default 65_536; 1..=16_777_216)
+  9..17    plaintext_len     u64 BE (exact unencrypted byte length)
+  17..19   key_id_len        u16 BE (1..=256)
+  ..       key_id            UTF-8 KMS key identifier
+  ..+2     wrapped_dek_len   u16 BE (1..=4096)
+  ..       wrapped_dek       opaque KMS-wrapped 256-bit DEK
+  ..+12    base_nonce        12 bytes (96-bit CSPRNG base nonce)
+
+Body (chunk_count = max(1, ceil(plaintext_len / chunk_size)) chunks):
+  For chunk i in 0..chunk_count:
+    ciphertext_i             len = chunk_size (last chunk = remainder; 0 for empty plaintext)
+    gcm_tag_i                16 bytes (AES-256-GCM authentication tag)
+```
+
+- **Per-chunk nonce derivation:** `nonce_i[0..4] = base_nonce[0..4]`, `nonce_i[4..12] = base_nonce[4..12] XOR be_u64(i)`.
+- **Per-chunk AAD:** `be_u64(header.len()) || header_bytes || be_u64(aad.len()) || aad || be_u64(i) || u8(is_final)`, where `aad` is the UTF-8 object path. Binding the full header, path, chunk index, and finality flag prevents path substitution, chunk reordering, truncation, and header tampering.
+- **Ranged reads and `head()`:** Ranged reads fetch only the overlapping chunks (`O(range)` I/O) and authenticate each chunk against the full header and path AAD. `head()` reads the `STEN` header and returns exact `plaintext_len` in `ObjectMeta.size`.
+
 ---
 
 ## 4. Base Store SSTables & Manifests
@@ -493,8 +519,8 @@ All cluster objects live beneath `gen-{cluster_generation}/`.
 
 | Path | Mode | Purpose |
 |---|---|---|
-| `cluster/generation.json` | CAS | Active `cluster_generation` pointer (`{"generation": 1, "updated_at_ms": ...}`). |
-| `gen-{g}/cluster/nodes/{node_id}.json` | CAS | Per-node liveness, `node_epoch`, `advertise_addr`, capabilities, and owned RF-1/oblog partitions. |
+| `cluster/generation.json` | CAS | Active `cluster_generation` pointer (`{"generation": 1, "cluster_id": ..., "promoted_region": ..., "promoted_at_us": ...}`). |
+| `cluster/nodes/{node_id}` | CAS | Per-node liveness, `incarnation` (`node_epoch`), `advertise_addr`, capabilities, and owned RF-1/oblog partitions. |
 | `cluster/node-incarnations/{node_id}` | CAS | Runtime boot-incarnation high-water mark, retained across liveness repair. |
 | `gen-{g}/cluster/leases/{lease_name}.json` | CAS | Named cluster leases (`schema`, `consumer-cleanup`, `rebalancer`, `upgrade-gate`), `30 s` TTL, `10 s` renew, monotonic `fencing_token`. |
 | `gen-{g}/namespaces/{ns}.json` | CAS | Namespace metadata: `access` (`read`/`write`/`admin` role lists, `null` = cluster admins only) and `consumer_group_ttl_s` (default `604800`, `0` = never). |
@@ -502,7 +528,7 @@ All cluster objects live beneath `gen-{cluster_generation}/`.
 | `gen-{g}/keyspaces/{ns}/{ks}/schema.json` | CAS | Authoritative keyspace schema, indexes, TTL, PITR window, `tier_profile`, `state` (`active`/`dropped`), `purge_after_ms`, `schema_version`, `state_version`. |
 | `gen-{g}/keyspaces/{ns}/{ks}/routing/v-{ver:012}.json` | Create | Immutable routing table version (sorted partition ranges `[min_key, max_key)`). |
 | `gen-{g}/keyspaces/{ns}/{ks}/routing/current` | CAS | Hint pointer to latest routing version; readers probe forward `v+1` if a crash occurred between create and pointer update. |
-| `gen-{g}/partitions/{pid}/head.json` | CAS | Authoritative partition head record (epoch, owner, replicas, `joint_replicas`, `standby`, `fresh_members`, `followers`, `owner_history`, `history_checkpoint`, `tier_profile`, `retention_class`, `state`). |
+| `partitions/{pid}/head` | CAS | Authoritative partition head record (epoch, owner, replicas, `joint_replicas`, `standby`, `fresh_members`, `followers`, `owner_history`, `history_checkpoint`, `tier_profile`, `retention_class`, `state`). |
 | `gen-{g}/partitions/{pid}/history/e-{max_epoch:012}.json` | Create | Immutable spilled `owner_history` checkpoint preserving activated `(partition_epoch, node_id, node_epoch, first_position, last_position)` entries past `head.json`'s inline cap for cold archive and PITR reads. |
 | `gen-{g}/consumers/{ns}/{ks}/{consumer}.json` | CAS | Consumer group registry (updated at most every `60 s`): `created_by`, `recent_principals` (newest 10), `last_active_at_ms`, `lag`, `dead_letter_count`, `dropping`. |
 | `gen-{g}/consumers/{ns}/{ks}/{consumer}.dropped` | Create | 30-day drop marker so `EnsureConsumer` reports `recreated = true` when a dropped group restarts. |
@@ -510,7 +536,7 @@ All cluster objects live beneath `gen-{cluster_generation}/`.
 | `gen-{g}/audit/{YYYYMMDD}/{ulid}.json` | Create | Immutable audit records for schema applies, drops, consumer drops, restores, and unsafe recovery. |
 | `gen-{g}/pitr/{YYYYMMDDTHH}/checkpoint.json` | Create | Hourly PITR checkpoint metadata (`7 d` default window). |
 
-### 5.1 Node Liveness Record (`cluster/nodes/{node_id}.json`)
+### 5.1 Node Liveness Record (`cluster/nodes/{node_id}`)
 
 Checked stream fencing records a `retired_through` incarnation floor at the heartbeat key. An older published heartbeat can carry the floor and continue renewing. Renewal preserves the floor and rejects incarnations at or below it, except for the exact heartbeat still present. Keep this state while a retired boot can still renew. Cancelling a retirement intent adds or increments `fence_cancellations` to consume the pending heartbeat CAS token without recording a renewal. If the cancellation wins a create race at a missing heartbeat key, the new object contains `node_id`, a zero `retired_through`, and the cancellation counter. Keep heartbeat keys while a pending retirement may use their CAS tokens.
 
@@ -538,7 +564,7 @@ Checked stream fencing records a `retired_through` incarnation floor at the hear
 - `capabilities.log_device` is `"none"`, `"local-file"`, or `"volume-file"`. Stateless pods (`"none"`) advertise `["object", "memory-object"]` only.
 - Before publishing liveness or using its local identity, a boot must confirm a CAS reservation of a strictly newer `node_epoch`. Keep the reservation for as long as the node ID can be reused. The record stores `node_epoch` and an unsigned `checksum_crc32c` over the UTF-8 bytes of the node ID, a literal `:`, and the decimal `node_epoch`. On first reservation, the runtime uses the maximum of the available liveness hint and the retained incarnation stamps in authoritative heads (`partitions/{pid}/head`) and their checkpoint chains. If a listed head or referenced checkpoint cannot be read and validated, boot fails. Upgrade every process that can boot with the same node ID before using its reservation. A boot with an indeterminate reservation ends without using the attempted incarnation.
 
-### 5.2 Partition Head Record (`partitions/{pid}/head.json`)
+### 5.2 Partition Head Record (`partitions/{pid}/head`)
 
 ```json
 {
@@ -611,27 +637,27 @@ Key invariants on the head record:
 
 ```json
 {
+  "generation": 1,
+  "keyspace_id": 1,
+  "namespace": "storefront",
+  "keyspace": "products",
   "schema_version": 3,
   "state_version": 5,
-  "namespace": "storefront",
-  "name": "products",
-  "keyspace_id": 1,
   "state": "active",
   "purge_after_ms": null,
-  "levels": [
-    { "name": "department", "type": "string", "nullable": false },
-    { "name": "category", "type": "string", "nullable": false },
-    { "name": "brand", "type": "string", "nullable": false },
-    { "name": "model", "type": "string", "nullable": false },
-    { "name": "sku", "type": "string", "nullable": false }
+  "tier_profile": "full",
+  "retention_class": "standard",
+  "key_levels": [
+    { "name": "department", "level_type": "string" },
+    { "name": "category", "level_type": "string" },
+    { "name": "brand", "level_type": "string" },
+    { "name": "model", "level_type": "string" },
+    { "name": "sku", "level_type": "string" }
   ],
   "group_depth": 2,
-  "field_naming": "camelCase",
-  "feed_images": "NEW_AND_OLD",
-  "retention_class": "standard",
-  "tier_profile": "full",
-  "default_ttl_s": 0,
-  "pitr_window_s": 604800,
+  "max_group_bytes": null,
+  "feed_images": "new-and-old",
+  "default_ttl_s": null,
   "indexes": [
     {
       "name": "by_brand",
@@ -649,4 +675,4 @@ Key invariants on the head record:
 
 ### 5.4 Secondary-Store Dual Upload Mirroring (Opt-In Seam)
 
-The `ObjectStore` role seam (`primary` + optional `secondary`) is preserved for future opt-in cross-region / cross-cloud DR. When enabled, nodes mirror immutable objects (`segments/`, `history/`, `sst/`, `manifests/m-*`, `routing/v-*`, `pitr/`, `audit/`) plus versioned copies of mutable records (`head/v-{head_version}.json`, `schema/v-{schema_version}-{state_version}.json`) to the secondary `ObjectStore`. Liveness records, named leases, and consumer registries are NOT mirrored (they are meaningless in a restored cluster).
+The `ObjectStore` role seam (`primary` + optional `secondary`) is preserved for future opt-in cross-region / cross-cloud DR. When enabled, nodes mirror immutable objects (`segments/`, `history/`, `sst/`, `manifests/m-*`, `manifests/cuts/`, `journal-cuts/`, `catalogs/`, `keyspace_ids/`, `routing/v-*`, `pitr/`, `audit/`, `degraded/`) plus versioned copies of mutable records (`head/v-{head_version}.json`, `schema/v-{schema_version}-{state_version}.json`) to the secondary `ObjectStore`. Liveness records, named leases, and consumer registries are NOT mirrored (they are meaningless in a restored cluster).

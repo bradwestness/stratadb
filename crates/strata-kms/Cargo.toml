@@ -35,7 +35,6 @@ url.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-stratadb-client.workspace = true
 
 [lints]
 workspace = true

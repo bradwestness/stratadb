@@ -18,6 +18,7 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 pub mod witness;
+mod witness_takeover;
 #[cfg(test)]
 mod witness_tests;
 
@@ -56,7 +57,8 @@ pub use state::{
 };
 pub use witness::{
     DR_WITNESS_LEASE_PATH, WitnessLease, WitnessLeaseConfig, WitnessLeaseGuard,
-    WitnessRenewOutcome, WitnessTakeoverOutcome, WitnessTakeoverRequest, load_witness_lease,
+    WitnessLeaseSnapshot, WitnessRenewOutcome, WitnessStandbyObserver, WitnessTakeoverOutcome,
+    WitnessTakeoverRequest, load_witness_lease, load_witness_lease_snapshot,
     try_takeover_expired_witness_lease,
 };
 

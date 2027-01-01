@@ -19,7 +19,6 @@ const MAX_RECORD_BYTES: u64 = 4096;
 
 /// The content-bound reference to an immutable cut record in a partition namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ArchivedJournalCutRef {
     head_revision: NonZeroU64,
     digest: [u8; 32],
@@ -73,7 +72,6 @@ pub enum ArchivedJournalCutError {
 /// The exact replay context, owner, and predecessor for a proposed journal cut.
 /// Publishing this evidence does not grant authority to reclaim the local journal.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ArchivedJournalCut {
     version: u8,
     generation: NonZeroU64,

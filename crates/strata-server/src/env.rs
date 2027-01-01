@@ -17,6 +17,7 @@ mod encrypted_store;
 mod journal;
 mod mirror_observer;
 mod partition_env;
+mod plain_store;
 mod server_env;
 pub use boot::{boot_node, build_primary_store};
 pub use encrypted_store::{EncryptedObjectStore, PlainObjectStore};

@@ -91,6 +91,7 @@ async fn run_post_seal_crash_case(seed: u64, crash_point: SplitCrashPoint) {
         parent_owner: OWNER.into(),
         right_child_owner: OWNER.into(),
         tier_profile: TierProfile::Full,
+        retention_class: strata_node::coord::RetentionClass::default(),
         split_key: split_key.clone(),
         left_child_id,
         right_child_id,

@@ -60,6 +60,9 @@ pub fn map_security_error(err: &SecurityError) -> Status {
         SecurityError::InvalidConfig(_) => {
             status_with_detail(Code::InvalidArgument, err.to_string(), "BAD_REQUEST", None)
         }
+        SecurityError::Transient(_) => {
+            status_with_detail(Code::Unavailable, err.to_string(), "UNAVAILABLE", None)
+        }
         SecurityError::UnknownKeyId(_) | SecurityError::Crypto(_) => {
             status_with_detail(Code::Internal, err.to_string(), "INTERNAL", None)
         }

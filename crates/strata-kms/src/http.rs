@@ -1,20 +1,21 @@
-//! Dedicated single-thread HTTP/TLS transport worker for cloud KMS adapters.
+//! Dedicated concurrent HTTP/TLS transport worker for cloud KMS adapters and credential refreshers.
 //!
 //! Enforces HTTPS by default (unless `allow_http = true`), disables redirects, bounds responses
-//! to 64 KiB, and runs `reqwest::Client` on a dedicated `current_thread` Tokio worker so
-//! synchronous [`strata_node::security::KeyManagementService`] calls never panic or starve
-//! callers running inside another Tokio runtime.
+//! to 64 KiB, runs up to 32 concurrent outbound HTTP calls on a dedicated Tokio worker so
+//! synchronous [`strata_node::security::KeyManagementService`] calls never deadlock or serialize,
+//! and retries transient transport / HTTP `429` / `5xx` responses with bounded backoff.
 
-use std::sync::{Mutex, Once, mpsc};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-static CRYPTO_PROVIDER_INIT: Once = Once::new();
-
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 use url::Url;
 
 use crate::KmsError;
+
+static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 /// Default outbound HTTP request timeout for KMS API calls (10 seconds).
 pub const DEFAULT_KMS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,14 +26,35 @@ const MAX_KMS_RESPONSE_BYTES: usize = 64 * 1024;
 /// Maximum truncated provider error body included in diagnostics (256 bytes).
 const MAX_ERROR_SNIPPET_BYTES: usize = 256;
 
+/// Maximum concurrent in-flight outbound HTTP calls per [`KmsHttpClient`].
+const MAX_CONCURRENT_REQUESTS: usize = 32;
+
+/// Maximum attempts per outbound HTTP request on transient errors (`1` initial + `2` retries).
+const MAX_ATTEMPTS: usize = 3;
+
+/// Base backoff duration for transient HTTP retries (`50 ms`, doubling per attempt).
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Maximum Retry-After / backoff cap per retry attempt (`2 s`).
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Outbound HTTP method supported by [`KmsHttpClient`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpMethod {
+    Get,
+    Post,
+    Put,
+}
+
 struct HttpRequestMsg {
+    method: HttpMethod,
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     reply: mpsc::SyncSender<Result<HttpResponseData, KmsError>>,
 }
 
-/// Bounded HTTP response returned by [`KmsHttpClient::post_json`].
+/// Bounded HTTP response returned by [`KmsHttpClient`].
 pub(crate) struct HttpResponseData {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
@@ -78,9 +100,9 @@ pub(crate) fn validate_key_resource_path(value: &str, label: &str) -> Result<(),
     Ok(())
 }
 
-/// Thread-safe synchronous HTTP client backed by a dedicated single-thread Tokio worker.
+/// Thread-safe synchronous HTTP client backed by a dedicated concurrent Tokio worker.
 pub(crate) struct KmsHttpClient {
-    tx: Mutex<Option<mpsc::Sender<HttpRequestMsg>>>,
+    tx: Mutex<Option<tokio_mpsc::UnboundedSender<HttpRequestMsg>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -91,12 +113,12 @@ impl KmsHttpClient {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
-        let (tx, rx) = mpsc::channel::<HttpRequestMsg>();
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<HttpRequestMsg>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let worker = thread::Builder::new()
             .name("strata-kms-http".to_owned())
-            .spawn(move || run_http_worker(timeout, &rx, &init_tx))
+            .spawn(move || run_http_worker(timeout, rx, &init_tx))
             .map_err(|e| KmsError::Transport(format!("spawn KMS HTTP worker: {e}")))?;
 
         match init_rx.recv() {
@@ -117,15 +139,27 @@ impl KmsHttpClient {
         }
     }
 
-    /// Sends a bounded HTTP POST request and returns `(status, body)` with strict size caps.
+    /// Sends a bounded HTTP POST request and returns `(status, body)` with retries on `429`/`5xx`.
     pub(crate) fn post_bytes(
         &self,
         url: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<HttpResponseData, KmsError> {
+        self.request_bytes(HttpMethod::Post, url, headers, body)
+    }
+
+    /// Sends a bounded HTTP GET/POST/PUT request with automatic retries on transient failures.
+    pub(crate) fn request_bytes(
+        &self,
+        method: HttpMethod,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponseData, KmsError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let msg = HttpRequestMsg {
+            method,
             url,
             headers,
             body,
@@ -182,7 +216,7 @@ pub(crate) fn provider_http_error(status: u16, body: &[u8]) -> KmsError {
 
 fn run_http_worker(
     timeout: Duration,
-    rx: &mpsc::Receiver<HttpRequestMsg>,
+    mut rx: tokio_mpsc::UnboundedReceiver<HttpRequestMsg>,
     init_tx: &mpsc::SyncSender<Result<(), String>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -208,35 +242,103 @@ fn run_http_worker(
     };
     let _ = init_tx.send(Ok(()));
 
-    while let Ok(req) = rx.recv() {
-        let res = rt.block_on(execute_post(&client, req.url, req.headers, req.body));
-        let _ = req.reply.send(res);
-    }
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    rt.block_on(async move {
+        while let Some(req) = rx.recv().await {
+            let client = client.clone();
+            let sem = Arc::clone(&sem);
+            tokio::spawn(async move {
+                let res = match sem.acquire_owned().await {
+                    Ok(_permit) => {
+                        execute_with_retries(&client, req.method, &req.url, &req.headers, &req.body)
+                            .await
+                    }
+                    Err(_) => Err(KmsError::Transport("KMS HTTP worker shut down".to_owned())),
+                };
+                let _ = req.reply.send(res);
+            });
+        }
+    });
 }
 
-async fn execute_post(
-    client: &reqwest::Client,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-) -> Result<HttpResponseData, KmsError> {
+fn build_header_map(headers: &[(String, String)]) -> Result<HeaderMap, KmsError> {
     let mut header_map = HeaderMap::new();
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| KmsError::Config(format!("invalid HTTP header {k:?}: {e}")))?;
-        let val = HeaderValue::from_str(&v)
+        let val = HeaderValue::from_str(v)
             .map_err(|e| KmsError::Config(format!("invalid header value for {k:?}: {e}")))?;
         header_map.insert(name, val);
     }
+    Ok(header_map)
+}
 
-    let mut resp = client
-        .post(&url)
+const fn is_retryable_status(status: u16) -> bool {
+    status == 429 || matches!(status, 500 | 502 | 503 | 504)
+}
+
+async fn execute_with_retries(
+    client: &reqwest::Client,
+    method: HttpMethod,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HttpResponseData, KmsError> {
+    let header_map = build_header_map(headers)?;
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = execute_once(client, method, url, header_map.clone(), body).await;
+        let retry_delay = match &res {
+            Ok((data, retry_after)) if is_retryable_status(data.status) => {
+                Some(compute_backoff(attempt, *retry_after))
+            }
+            Ok((data, _)) => {
+                return Ok(HttpResponseData {
+                    status: data.status,
+                    body: data.body.clone(),
+                });
+            }
+            Err(KmsError::Transport(_)) => Some(compute_backoff(attempt, None)),
+            Err(_) => return res.map(|(d, _)| d),
+        };
+        if attempt + 1 >= MAX_ATTEMPTS {
+            return res.map(|(d, _)| d);
+        }
+        if let Some(delay) = retry_delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    Err(KmsError::Transport("KMS HTTP retries exhausted".to_owned()))
+}
+
+fn compute_backoff(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    let exp = RETRY_BASE_DELAY.saturating_mul(1_u32 << attempt.min(4));
+    retry_after.unwrap_or(exp).min(MAX_RETRY_DELAY)
+}
+
+async fn execute_once(
+    client: &reqwest::Client,
+    method: HttpMethod,
+    url: &str,
+    header_map: HeaderMap,
+    body: &[u8],
+) -> Result<(HttpResponseData, Option<Duration>), KmsError> {
+    let builder = match method {
+        HttpMethod::Get => client.get(url),
+        HttpMethod::Post => client.post(url).body(body.to_vec()),
+        HttpMethod::Put => client.put(url).body(body.to_vec()),
+    };
+    let mut resp = builder
         .headers(header_map)
-        .body(body)
         .send()
         .await
-        .map_err(|e| KmsError::Transport(format!("HTTP POST failed: {e}")))?;
+        .map_err(|e| KmsError::Transport(format!("HTTP {method:?} failed: {e}")))?;
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -250,5 +352,5 @@ async fn execute_post(
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(HttpResponseData { status, body: buf })
+    Ok((HttpResponseData { status, body: buf }, retry_after))
 }

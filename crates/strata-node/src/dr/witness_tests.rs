@@ -247,6 +247,7 @@ async fn witness_takeover_resumes_promotion_if_standby_already_won_lease_before_
         lease_epoch: 2,
         renewed_at_us: 200_000_000,
         expires_at_us: 230_000_000,
+        ttl_us: 30_000_000,
         active_region_endpoint: None,
     };
     witness

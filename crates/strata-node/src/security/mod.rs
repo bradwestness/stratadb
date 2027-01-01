@@ -1,9 +1,11 @@
 //! Cloud-neutral security primitives: OIDC/JWT bearer verification, namespace-scoped RBAC,
-//! anti-self-lockout validation, and KMS-agnostic envelope encryption (`docs/security.md`).
+//! anti-self-lockout validation, and KMS-agnostic `AES-256-GCM` envelope encryption
+//! (`specs/formats.md` §3.5).
 
 pub mod envelope;
 pub mod jwks;
 pub mod jwt;
+pub mod kms;
 pub mod rbac;
 #[cfg(test)]
 mod tests;
@@ -11,8 +13,9 @@ mod tests;
 use thiserror::Error;
 
 pub use envelope::{
-    DEK_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, EnvelopeCipher, KeyManagementService,
-    LocalStaticKms, NONCE_LEN, WrappedDek,
+    DEFAULT_CHUNK_SIZE, DEK_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION, EnvelopeCipher, EnvelopeHeader,
+    KeyManagementService, LocalStaticKms, MAX_ENVELOPE_HEADER_BYTES, NONCE_LEN, TAG_LEN,
+    WrappedDek, zeroize_bytes,
 };
 pub use jwks::{MAX_JWKS_JSON_BYTES, MAX_JWKS_KEYS, VerificationKey, parse_jwks_json};
 pub use jwt::{
@@ -41,6 +44,8 @@ pub enum SecurityError {
     InvalidConfig(String),
     #[error("unknown KMS key_id {0:?}")]
     UnknownKeyId(String),
+    #[error("transient KMS failure: {0}")]
+    Transient(String),
     #[error("envelope encryption/decryption failed: {0}")]
     Crypto(String),
 }
