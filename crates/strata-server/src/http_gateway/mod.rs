@@ -66,6 +66,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 pub(super) struct HttpAuth<'a> {
     pub(super) auth_header: Option<&'a str>,
     pub(super) peer_cert: Option<&'a str>,
+    pub(super) gateway_url: Option<&'a str>,
 }
 
 /// Handle to a running HTTP/JSON + Connect + SSE gateway bound to a [`ServerContext`].
@@ -104,7 +105,7 @@ impl HttpGatewayHandle {
     ) -> Self {
         let tls_enabled = tls.is_some();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(run_accept_loop(listener, ctx, tls, shutdown_rx));
+        let task = tokio::spawn(run_accept_loop(listener, local_addr, ctx, tls, shutdown_rx));
         Self {
             local_addr,
             tls_enabled,
@@ -147,6 +148,7 @@ impl Drop for HttpGatewayHandle {
 
 async fn run_accept_loop(
     listener: TcpListener,
+    local_addr: SocketAddr,
     ctx: Arc<ServerContext>,
     tls: Option<TlsAcceptor>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -154,6 +156,12 @@ async fn run_accept_loop(
     let conn_limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
     let sse_limit = Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS));
     let mut connections: JoinSet<()> = JoinSet::new();
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let gateway_url: Arc<str> = Arc::from(rpc_admin::build_gateway_url(
+        scheme,
+        local_addr,
+        &ctx.advertise_addr,
+    ));
 
     loop {
         while connections.try_join_next().is_some() {}
@@ -186,9 +194,18 @@ async fn run_accept_loop(
         let conn_rx = shutdown_rx.clone();
         let conn_tls = tls.clone();
         let conn_sse = Arc::clone(&sse_limit);
+        let conn_gateway_url = Arc::clone(&gateway_url);
         connections.spawn(async move {
             let _permit = permit;
-            let _ = accept_and_serve(stream, conn_tls, conn_ctx, conn_sse, conn_rx).await;
+            let _ = accept_and_serve(
+                stream,
+                conn_tls,
+                conn_gateway_url,
+                conn_ctx,
+                conn_sse,
+                conn_rx,
+            )
+            .await;
         });
     }
 
@@ -248,6 +265,7 @@ impl HttpResponse {
 async fn accept_and_serve(
     stream: tokio::net::TcpStream,
     tls: Option<TlsAcceptor>,
+    gateway_url: Arc<str>,
     ctx: Arc<ServerContext>,
     sse_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -270,9 +288,17 @@ async fn accept_and_serve(
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| mtls_subject_from_der(cert.as_ref()));
-        handle_connection(tls_stream, mtls_subject, ctx, sse_limit, shutdown_rx).await
+        handle_connection(
+            tls_stream,
+            mtls_subject,
+            &gateway_url,
+            ctx,
+            sse_limit,
+            shutdown_rx,
+        )
+        .await
     } else {
-        handle_connection(stream, None, ctx, sse_limit, shutdown_rx).await
+        handle_connection(stream, None, &gateway_url, ctx, sse_limit, shutdown_rx).await
     }
 }
 
@@ -294,6 +320,7 @@ async fn read_request_with_shutdown<S: AsyncRead + Unpin>(
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     mtls_subject: Option<String>,
+    gateway_url: &str,
     ctx: Arc<ServerContext>,
     sse_limit: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -328,6 +355,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let auth = HttpAuth {
         auth_header: req.auth_header.as_deref(),
         peer_cert: mtls_subject.as_deref(),
+        gateway_url: Some(gateway_url),
     };
 
     if req.method == "OPTIONS" {

@@ -84,6 +84,7 @@ struct ParsedHeaders {
     auth_header: Option<String>,
     accept_header: Option<String>,
     origin_header: Option<String>,
+    seen_host: bool,
 }
 
 async fn read_line_bounded<S: AsyncRead + Unpin>(
@@ -148,6 +149,11 @@ fn apply_header_line(
         headers.accept_header = Some(val.to_owned());
     } else if key.eq_ignore_ascii_case("origin") {
         headers.origin_header = Some(val.to_owned());
+    } else if key.eq_ignore_ascii_case("host") {
+        if headers.seen_host {
+            return Err(HttpReadError::bad_request("duplicate Host header"));
+        }
+        headers.seen_host = true;
     }
     Ok(())
 }
@@ -455,6 +461,12 @@ mod tests {
         let mut r3 = BufReader::new(&gzip[..]);
         let err3 = read_http_request(&mut r3).await.err().unwrap();
         assert_eq!(err3.status, 501);
+
+        let dup_host = b"GET /healthz HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n";
+        let mut r4 = BufReader::new(&dup_host[..]);
+        let err4 = read_http_request(&mut r4).await.err().unwrap();
+        assert_eq!(err4.status, 400);
+        assert!(err4.message.contains("duplicate Host"));
     }
 
     #[test]

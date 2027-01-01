@@ -272,3 +272,53 @@ async fn live_http_gateway_rejects_malformed_if_version_and_honors_protojson_str
     gw.shutdown().await;
     node.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn live_http_gateway_get_routing_ignores_host_header_and_rejects_duplicate_host() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = dev_config("gw-host".to_owned(), "local".to_owned(), dir.path(), true);
+    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    let node = RunningNode::start(cfg).await.expect("start node");
+    let gw = node.start_http_gateway("127.0.0.1:0").await.expect("gw");
+    let addr = gw.local_addr();
+    let expected_url = gw.base_url();
+
+    let payload = r#"{"keyspace":{"namespace":"default","keyspace":"default"}}"#;
+    let req = format!(
+        "POST /strata.v1.StrataAdmin/GetRouting HTTP/1.1\r\n\
+         Host: attacker.example:8443\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (st, _, body) = http_call(addr, &req).await;
+    assert_eq!(st, 200);
+    let routing: Value = serde_json::from_str(&body).expect("valid routing json");
+    let parts = routing["partitions"].as_array().expect("partitions array");
+    assert_ne!(parts.len(), 0);
+    for part in parts {
+        let owner = part["owner_addr"].as_str().unwrap_or("");
+        assert_eq!(owner, expected_url, "must never reflect attacker Host");
+        for rep in part["replica_addrs"].as_array().into_iter().flatten() {
+            assert_ne!(rep.as_str().unwrap_or(""), "http://attacker.example:8443");
+        }
+    }
+
+    let dup_req = format!(
+        "POST /strata.v1.StrataAdmin/GetRouting HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Host: attacker.example:8443\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (dup_st, _, _) = http_call(addr, &dup_req).await;
+    assert_eq!(dup_st, 400, "duplicate Host headers must return 400");
+
+    gw.shutdown().await;
+    node.shutdown().await.expect("shutdown");
+}

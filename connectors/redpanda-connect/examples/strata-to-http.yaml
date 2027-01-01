@@ -1,0 +1,16 @@
+input:
+  stratadb:
+    endpoint: "http://127.0.0.1:8080"
+    namespace: "storefront"
+    keyspace: "orders"
+    consumer_group: "orders_webhook"
+    start_from: "snapshot_handoff"
+    emit_envelope: true
+
+output:
+  http_client:
+    url: "https://hooks.example.com/strata-orders"
+    verb: "POST"
+    headers:
+      Content-Type: "application/json"
+      X-Strata-Op: '${! meta("strata_op") }'

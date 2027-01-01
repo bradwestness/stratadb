@@ -1,0 +1,58 @@
+name: Connectors
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'connectors/**'
+      - 'sdks/**'
+      - 'crates/strata-server/src/http_gateway/**'
+      - '.github/workflows/connectors.yml'
+  pull_request:
+    paths:
+      - 'connectors/**'
+      - 'sdks/**'
+      - 'crates/strata-server/src/http_gateway/**'
+      - '.github/workflows/connectors.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connectors-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redpanda-connect:
+    name: Redpanda Connect Plugin (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: connectors/redpanda-connect/go.mod
+          cache: false
+
+      - name: Vet, unit test & build stratadb-connect binary
+        working-directory: connectors/redpanda-connect
+        run: |
+          go vet ./...
+          go test -v ./...
+          go build -o /tmp/stratadb-connect ./cmd/stratadb-connect
+          /tmp/stratadb-connect list inputs outputs | grep -qx '  - stratadb'
+
+      - name: Live integration test against strata-node
+        run: |
+          cargo build --bin strata-node
+          ./target/debug/strata-node dev --in-memory --listen-addr 127.0.0.1:17098 --http-addr 127.0.0.1:18098 &
+          strata_pid=$!
+          trap 'kill -TERM "$strata_pid" 2>/dev/null; wait "$strata_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18098/readyz >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          cd connectors/redpanda-connect
+          STRATA_LIVE_TEST_URL=http://127.0.0.1:18098 go test -v -run TestLiveRedpandaPipelineRoundTrip ./...

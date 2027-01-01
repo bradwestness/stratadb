@@ -303,17 +303,52 @@ func (r *routingState) recordFailure(endpoint string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.failures[endpoint]++
-	if r.failures[endpoint] >= 2 && len(r.seeds) > 1 {
+	if r.failures[endpoint] >= 2 && (len(r.seeds) > 1 || (len(r.seeds) == 1 && endpoint != r.seeds[0])) {
 		r.failures[endpoint] = 0
+		r.evictEndpointLocked(endpoint)
 		return true
 	}
 	return false
 }
 
+func (r *routingState) evictEndpointLocked(endpoint string) {
+	for ksKey, parts := range r.routes {
+		kept := parts[:0]
+		for _, p := range parts {
+			if p.ownerAddr == endpoint {
+				p.ownerAddr = ""
+			}
+			if len(p.replicas) > 0 {
+				keptReps := p.replicas[:0]
+				for _, rep := range p.replicas {
+					if rep.addr != endpoint {
+						keptReps = append(keptReps, rep)
+					}
+				}
+				p.replicas = keptReps
+			}
+			if p.ownerAddr != "" || len(p.replicas) > 0 {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			delete(r.routes, ksKey)
+		} else {
+			r.routes[ksKey] = kept
+		}
+	}
+}
+
 func (r *routingState) nextAlternateSeed(current string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.seeds) <= 1 {
+	if len(r.seeds) == 0 {
+		return current
+	}
+	if len(r.seeds) == 1 {
+		if r.seeds[0] != "" && r.seeds[0] != current {
+			return r.seeds[0]
+		}
 		return current
 	}
 	for i := 0; i < len(r.seeds); i++ {
