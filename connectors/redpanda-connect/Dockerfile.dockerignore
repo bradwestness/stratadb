@@ -1,0 +1,8 @@
+*
+!sdks/go/go.mod
+!sdks/go/*.go
+!connectors/redpanda-connect/go.mod
+!connectors/redpanda-connect/go.sum
+!connectors/redpanda-connect/*.go
+!connectors/redpanda-connect/cmd/**
+**/*_test.go

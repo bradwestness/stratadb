@@ -19,6 +19,20 @@
     </license>
   </licenses>
 
+  <developers>
+    <developer>
+      <id>bradwestness</id>
+      <name>Brad Westness</name>
+      <email>brad@westness.cc</email>
+    </developer>
+  </developers>
+
+  <scm>
+    <url>https://github.com/bradwestness/stratadb</url>
+    <connection>scm:git:https://github.com/bradwestness/stratadb.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/bradwestness/stratadb.git</developerConnection>
+  </scm>
+
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>21</maven.compiler.release>
@@ -77,4 +91,12 @@
       </plugin>
     </plugins>
   </build>
+
+  <distributionManagement>
+    <repository>
+      <id>github</id>
+      <name>GitHub Packages (bradwestness/stratadb)</name>
+      <url>https://maven.pkg.github.com/bradwestness/stratadb</url>
+    </repository>
+  </distributionManagement>
 </project>

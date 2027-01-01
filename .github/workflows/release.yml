@@ -632,23 +632,24 @@ jobs:
           fi
 
   build-binaries:
-    name: Build Release Binaries (${{ matrix.target }})
+    name: Build Release Binaries (${{ matrix.label }})
     runs-on: ${{ matrix.runner }}
     environment: release
-    timeout-minutes: 35
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - label: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - label: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-apple-darwin
+          - label: apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             runner: macos-15
     steps:
       - name: Checkout
@@ -659,11 +660,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-bin-${{ matrix.target }}
+          key: release-bin-${{ matrix.label }}
 
       - name: Resolve version
         id: meta
@@ -683,33 +684,32 @@ jobs:
           fi
           echo "version=${ws_version}" >> "$GITHUB_OUTPUT"
 
-      - name: Build strata-node and strata-cli (all-clouds)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --target "${{ matrix.target }}" -p stratadb-server --bin strata-node --features all-clouds
-          cargo build --release --locked --target "${{ matrix.target }}" -p stratadb-cli --bin strata-cli --features all-clouds
-
-      - name: Package release archive
+      - name: Build and package strata-node and strata-cli (all-clouds)
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          stage="dist/stratadb-${VERSION}-${TARGET}"
-          mkdir -p "$stage"
-          cp "target/${TARGET}/release/strata-node" "$stage/"
-          cp "target/${TARGET}/release/strata-cli" "$stage/"
-          cp LICENSE README.md "$stage/"
-          tar -C dist -czf "dist/stratadb-${VERSION}-${TARGET}.tar.gz" "stratadb-${VERSION}-${TARGET}"
-          rm -rf "$stage"
-          ls -lh "dist/stratadb-${VERSION}-${TARGET}.tar.gz"
+          mkdir -p dist
+          for target in ${TARGETS}; do
+            echo "==> Building ${target}"
+            cargo build --release --locked --target "${target}" -p stratadb-server --bin strata-node --features all-clouds
+            cargo build --release --locked --target "${target}" -p stratadb-cli --bin strata-cli --features all-clouds
+            stage="dist/stratadb-${VERSION}-${target}"
+            mkdir -p "$stage"
+            cp "target/${target}/release/strata-node" "$stage/"
+            cp "target/${target}/release/strata-cli" "$stage/"
+            cp LICENSE README.md "$stage/"
+            tar -C dist -czf "dist/stratadb-${VERSION}-${target}.tar.gz" "stratadb-${VERSION}-${target}"
+            rm -rf "$stage"
+            ls -lh "dist/stratadb-${VERSION}-${target}.tar.gz"
+          done
 
       - name: Upload binary archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-bin-${{ matrix.target }}
+          name: release-bin-${{ matrix.label }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 1
@@ -922,10 +922,489 @@ jobs:
             terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:latest" --plates-dir plates
           fi
 
+  publish-kafka-connect:
+    name: Package & Publish Kafka Connect Plugin (Confluent ZIP + Maven)
+    runs-on: ubuntu-latest
+    needs: [publish-jvm]
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          server-id: github
+          server-username: ${{ github.actor }}
+          server-password: GITHUB_TOKEN
+
+      - name: Verify Kafka Connect version alignment
+        id: meta
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          pom_version="$(sed -n 's|^  <version>\([^<]*\)</version>.*|\1|p' connectors/kafka-connect/pom.xml | head -n1)"
+          manifest_version="$(python3 -c 'import json; print(json.load(open("connectors/kafka-connect/manifest.json"))["version"])')"
+          if [[ "$pom_version" != "$ws_version" || "$manifest_version" != "$ws_version" ]]; then
+            echo "::error::Kafka Connect versions (pom=${pom_version}, manifest=${manifest_version}) must match Cargo.toml (${ws_version})"
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* && "${REF_NAME#v}" != "$ws_version" ]]; then
+            echo "::error::Tag ${REF_NAME} does not match Kafka Connect version ${ws_version}"
+            exit 1
+          fi
+          echo "version=${ws_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test, and package Confluent Hub / Strimzi ZIP archive
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mvn -B -f sdks/jvm/pom.xml install -DskipTests
+          mvn -B -f connectors/kafka-connect/pom.xml package
+          mvn -B -f connectors/kafka-connect/pom.xml dependency:build-classpath -Dmdep.outputFile=/tmp/kc.cp
+          mkdir -p /tmp/strata-kc-test
+          javac --release 21 -Xlint:all,-serial -Werror \
+            -cp "connectors/kafka-connect/target/classes:$(cat /tmp/kc.cp)" \
+            -d /tmp/strata-kc-test \
+            connectors/kafka-connect/src/test/java/io/stratadb/connect/*.java
+          java -cp "/tmp/strata-kc-test:connectors/kafka-connect/target/classes:$(cat /tmp/kc.cp)" \
+            io.stratadb.connect.StrataKafkaConnectTest
+
+          root="bradwestness-stratadb-kafka-connect-${VERSION}"
+          stage="dist/${root}"
+          mkdir -p "${stage}/lib" "${stage}/doc" "${stage}/etc"
+          cp connectors/kafka-connect/manifest.json "${stage}/manifest.json"
+          cp "connectors/kafka-connect/target/stratadb-kafka-connect-${VERSION}.jar" "${stage}/lib/"
+          cp connectors/kafka-connect/target/plugin/*.jar "${stage}/lib/"
+          cp connectors/kafka-connect/README.md LICENSE "${stage}/doc/"
+          cp connectors/kafka-connect/examples/*.json "${stage}/etc/"
+          (cd dist && zip -qr "stratadb-kafka-connect-${VERSION}.zip" "${root}")
+          rm -rf "${stage}"
+          unzip -l "dist/stratadb-kafka-connect-${VERSION}.zip"
+
+      - name: Deploy cc.westness:stratadb-kafka-connect to GitHub Packages
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          status="$(curl -s -o /dev/null -w "%{http_code}" -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+            "https://maven.pkg.github.com/bradwestness/stratadb/cc/westness/stratadb-kafka-connect/${VERSION}/stratadb-kafka-connect-${VERSION}.pom")"
+          if [[ "$status" == "200" ]]; then
+            echo "==> Skipping cc.westness:stratadb-kafka-connect:${VERSION} (already published)"
+            exit 0
+          fi
+          mvn -B -f connectors/kafka-connect/pom.xml deploy -DskipTests
+
+      - name: Upload Kafka Connect plugin archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-connector-kafka-connect
+          path: dist/stratadb-kafka-connect-*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-python-elt:
+    name: Publish Python ELT Connectors (stratadb-elt) to PyPI
+    runs-on: ubuntu-latest
+    needs: [publish-pypi]
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify stratadb-elt version matches Cargo.toml
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          expected_pep440="$(python3 -c 'import re, sys; v = sys.argv[1]; v = re.sub(r"-alpha\.([0-9]+)$", r"a\1", v); v = re.sub(r"-beta\.([0-9]+)$", r"b\1", v); v = re.sub(r"-rc\.([0-9]+)$", r"rc\1", v); print(v)' "$ws_version")"
+          pkg_version="$(python3 -c 'import tomllib; print(tomllib.load(open("connectors/python-elt/pyproject.toml","rb"))["project"]["version"])')"
+          if [[ "$expected_pep440" != "$pkg_version" ]]; then
+            echo "::error::Expected PEP 440 version ${expected_pep440}, found ${pkg_version} in connectors/python-elt/pyproject.toml"
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* && "${REF_NAME#v}" != "$ws_version" ]]; then
+            echo "::error::Tag ${REF_NAME} does not match Cargo.toml workspace version ${ws_version}"
+            exit 1
+          fi
+
+      - name: Run Python ELT unit tests, build distributions & smoke-test
+        run: |
+          set -euo pipefail
+          PYTHONPATH=sdks/python:connectors/python-elt python3 -W error -m unittest discover -s connectors/python-elt/tests -v
+          python3 -m pip install build==1.2.2.post1 twine==6.1.0
+          python3 -m build --wheel sdks/python
+          python3 -m build connectors/python-elt
+          python3 -m twine check --strict connectors/python-elt/dist/*
+          python3 -m venv "$RUNNER_TEMP/elt-smoke"
+          "$RUNNER_TEMP/elt-smoke/bin/python" -m pip --isolated install --no-index \
+            --find-links sdks/python/dist \
+            --find-links connectors/python-elt/dist \
+            stratadb-elt
+          "$RUNNER_TEMP/elt-smoke/bin/stratadb-airbyte" spec | grep -q '"SPEC"'
+
+      - name: Publish stratadb-elt to PyPI
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: connectors/python-elt/dist/
+          skip-existing: true
+
+  publish-airbyte-image-build:
+    name: Build Airbyte Source Container (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          echo "version=${ws_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and smoke-test Airbyte image (dry-run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: connectors/python-elt/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          build-args: STRATA_VERSION=${{ steps.meta.outputs.version }}
+          tags: airbyte-source-stratadb:dry-run-${{ matrix.arch }}
+          cache-from: type=gha,scope=airbyte-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=airbyte-${{ matrix.arch }}
+
+      - name: Smoke-test dry-run Airbyte container
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          docker run --rm "airbyte-source-stratadb:dry-run-${{ matrix.arch }}" spec | grep -q '"SPEC"'
+
+      - name: Build and push Airbyte image by digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: connectors/python-elt/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: STRATA_VERSION=${{ steps.meta.outputs.version }}
+          outputs: type=image,name=ghcr.io/bradwestness/airbyte-source-stratadb,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=airbyte-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=airbyte-${{ matrix.arch }}
+
+      - name: Export digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        run: |
+          mkdir -p /tmp/airbyte-digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/airbyte-digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: airbyte-digest-${{ matrix.arch }}
+          path: /tmp/airbyte-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-airbyte-image:
+    name: Publish Multi-Arch Airbyte Source Image to GHCR
+    runs-on: ubuntu-latest
+    needs: [publish-airbyte-image-build]
+    environment: release
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Skip manifest push on dry-run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: echo "Dry-run completed for amd64 and arm64 Airbyte source image builds."
+
+      - name: Download architecture digests
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/airbyte-digests
+          pattern: airbyte-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          minor_version="${ws_version%.*}"
+          sources=()
+          for file in /tmp/airbyte-digests/*; do
+            sources+=("ghcr.io/bradwestness/airbyte-source-stratadb@sha256:$(basename "$file")")
+          done
+          if [[ "$ws_version" == *-* ]]; then
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/airbyte-source-stratadb:${ws_version}" \
+              "${sources[@]}"
+          else
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/airbyte-source-stratadb:${ws_version}" \
+              -t "ghcr.io/bradwestness/airbyte-source-stratadb:${minor_version}" \
+              -t "ghcr.io/bradwestness/airbyte-source-stratadb:latest" \
+              "${sources[@]}"
+          fi
+
+  publish-redpanda-connect-build:
+    name: Build Redpanda Connect Container (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Redpanda Connect image (dry-run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: connectors/redpanda-connect/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: stratadb-connect:dry-run-${{ matrix.arch }}
+          cache-from: type=gha,scope=redpanda-connect-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=redpanda-connect-${{ matrix.arch }}
+
+      - name: Smoke-test dry-run Redpanda Connect container
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          docker run --rm "stratadb-connect:dry-run-${{ matrix.arch }}" list inputs outputs | grep -qx '  - stratadb'
+
+      - name: Build and push Redpanda Connect image by digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: connectors/redpanda-connect/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/bradwestness/stratadb-connect,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=redpanda-connect-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=redpanda-connect-${{ matrix.arch }}
+
+      - name: Export digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        run: |
+          mkdir -p /tmp/rp-digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/rp-digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rp-digest-${{ matrix.arch }}
+          path: /tmp/rp-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-redpanda-connect:
+    name: Publish Redpanda Connect Multi-Arch Image & Release Binaries
+    runs-on: ubuntu-latest
+    needs: [publish-redpanda-connect-build]
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: connectors/redpanda-connect/go.mod
+          cache: false
+
+      - name: Test & cross-compile stratadb-connect release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          (cd connectors/redpanda-connect && go vet ./... && go test ./...)
+          mkdir -p dist
+          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${pair%/*}"
+            arch="${pair#*/}"
+            stage="dist/stratadb-connect-${ws_version}-${os}-${arch}"
+            mkdir -p "$stage"
+            (cd connectors/redpanda-connect && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "../../${stage}/stratadb-connect" ./cmd/stratadb-connect)
+            cp LICENSE connectors/redpanda-connect/README.md "$stage/"
+            tar -C dist -czf "dist/stratadb-connect-${ws_version}-${os}-${arch}.tar.gz" "stratadb-connect-${ws_version}-${os}-${arch}"
+            rm -rf "$stage"
+          done
+          ls -lh dist/stratadb-connect-*.tar.gz
+
+      - name: Upload stratadb-connect binary archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-connector-redpanda-connect
+          path: dist/stratadb-connect-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Download architecture digests
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/rp-digests
+          pattern: rp-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          minor_version="${ws_version%.*}"
+          sources=()
+          for file in /tmp/rp-digests/*; do
+            sources+=("ghcr.io/bradwestness/stratadb-connect@sha256:$(basename "$file")")
+          done
+          if [[ "$ws_version" == *-* ]]; then
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb-connect:${ws_version}" \
+              "${sources[@]}"
+          else
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb-connect:${ws_version}" \
+              -t "ghcr.io/bradwestness/stratadb-connect:${minor_version}" \
+              -t "ghcr.io/bradwestness/stratadb-connect:latest" \
+              "${sources[@]}"
+          fi
+
   github-release:
     name: Create GitHub Release & Attach Binaries
     runs-on: ubuntu-latest
-    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-terrane, publish-emulator, publish-image, build-binaries]
+    needs: [publish-crates, publish-jsr, publish-pypi, publish-nuget, publish-jvm, publish-go, publish-terrane, publish-emulator, publish-image, build-binaries, publish-kafka-connect, publish-python-elt, publish-airbyte-image, publish-redpanda-connect]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write
@@ -939,11 +1418,17 @@ jobs:
           path: release-assets
           pattern: release-bin-*
           merge-multiple: true
+      - name: Download connector release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-connector-*
+          merge-multiple: true
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release and upload assets
         env:

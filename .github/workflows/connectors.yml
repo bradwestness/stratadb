@@ -57,6 +57,11 @@ jobs:
           cd connectors/redpanda-connect
           STRATA_LIVE_TEST_URL=http://127.0.0.1:18098 go test -v -run TestLiveRedpandaPipelineRoundTrip ./...
 
+      - name: Build & smoke-test stratadb-connect OCI image
+        run: |
+          docker build -f connectors/redpanda-connect/Dockerfile -t stratadb-connect:ci .
+          docker run --rm stratadb-connect:ci list inputs outputs | grep -qx '  - stratadb'
+
   kafka-connect:
     name: Kafka Connect Plugin (JVM)
     runs-on: ubuntu-latest
@@ -94,6 +99,12 @@ jobs:
             java -cp "/tmp/strata-kc-test:connectors/kafka-connect/target/classes:$(cat /tmp/kc.cp)" \
             io.stratadb.connect.StrataKafkaConnectTest
 
+      - name: Verify Confluent Hub manifest & plugin archive layout
+        run: |
+          python3 -c 'import json; m = json.load(open("connectors/kafka-connect/manifest.json")); assert m["name"] == "stratadb-kafka-connect" and m["component_types"] == ["source", "sink"]'
+          test -f connectors/kafka-connect/target/stratadb-kafka-connect-*.jar
+          test -f connectors/kafka-connect/target/plugin/stratadb-client-*.jar
+
   python-elt:
     name: Python ELT Connector (dlt & Airbyte)
     runs-on: ubuntu-latest
@@ -123,3 +134,8 @@ jobs:
           PYTHONPATH=sdks/python:connectors/python-elt \
             STRATA_LIVE_TEST_URL=http://127.0.0.1:18096 \
             python3 -m unittest discover -s connectors/python-elt/tests -v
+
+      - name: Build & smoke-test Airbyte source OCI image
+        run: |
+          docker build -f connectors/python-elt/Dockerfile -t airbyte-source-stratadb:ci .
+          docker run --rm airbyte-source-stratadb:ci spec | grep -q '"SPEC"'
