@@ -28,6 +28,59 @@ export interface TransportConfig {
   readonly routing: RoutingState;
 }
 
+const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+async function readBoundedText(
+  resp: Response,
+  attempts: number,
+): Promise<string> {
+  const clHeader = resp.headers.get("content-length");
+  if (clHeader) {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > MAX_HTTP_RESPONSE_BYTES) {
+      await resp.body?.cancel();
+      throw new StrataError(
+        "LimitExceeded",
+        `HTTP response exceeds ${MAX_HTTP_RESPONSE_BYTES} bytes`,
+        { reason: "RESPONSE_TOO_LARGE", attempts },
+      );
+    }
+  }
+  if (!resp.body) {
+    return "";
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_HTTP_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new StrataError(
+            "LimitExceeded",
+            `HTTP response exceeds ${MAX_HTTP_RESPONSE_BYTES} bytes`,
+            { reason: "RESPONSE_TOO_LARGE", attempts },
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 /** Executes Connect / HTTP-JSON RPCs with spec-compliant auth refresh, redirect, and retry semantics. */
 export class RpcTransport {
   private readonly cfg: TransportConfig;
@@ -115,7 +168,7 @@ export class RpcTransport {
           redirect: "error",
           signal: attemptController.signal,
         });
-        const text = await resp.text();
+        const text = await readBoundedText(resp, attempts);
         const parsed = tryParseJson(text);
 
         if (resp.status === 200) {

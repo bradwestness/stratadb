@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace StrataDb.Client;
 
 /// <summary>
@@ -6,6 +8,42 @@ namespace StrataDb.Client;
 /// </summary>
 internal sealed class EndpointPolicy
 {
+    public const int MaxHttpResponseBytes = 16 * 1024 * 1024;
+
+    public static async Task<string> ReadBoundedResponseAsync(
+        HttpResponseMessage resp,
+        int attempts,
+        CancellationToken ct)
+    {
+        if (resp.Content.Headers.ContentLength is { } declared && declared > MaxHttpResponseBytes)
+        {
+            throw new StrataException(
+                "LimitExceeded",
+                $"HTTP response exceeds {MaxHttpResponseBytes} bytes",
+                "RESPONSE_TOO_LARGE",
+                false,
+                attempts);
+        }
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var ms = new MemoryStream();
+        var buf = new byte[16 * 1024];
+        while (true)
+        {
+            var n = await stream.ReadAsync(buf, ct);
+            if (n == 0) break;
+            if (ms.Length + n > MaxHttpResponseBytes)
+            {
+                throw new StrataException(
+                    "LimitExceeded",
+                    $"HTTP response exceeds {MaxHttpResponseBytes} bytes",
+                    "RESPONSE_TOO_LARGE",
+                    false,
+                    attempts);
+            }
+            ms.Write(buf, 0, n);
+        }
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
     private readonly HashSet<string> _trustedHosts;
     private readonly bool _requireTls;
 

@@ -17,6 +17,11 @@ public interface TokenProvider {
         public static AccessToken of(String token, Instant expiresAt) {
             return new AccessToken(token, expiresAt);
         }
+
+        @Override
+        public String toString() {
+            return "AccessToken[token=<redacted>, expiresAt=" + expiresAt + "]";
+        }
     }
 
     AccessToken getToken(boolean forceRefresh) throws Exception;

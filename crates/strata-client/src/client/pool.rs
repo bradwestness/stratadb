@@ -15,6 +15,9 @@ use tonic::transport::{
 use crate::error::ClientError;
 use crate::routing::ClientTlsConfig;
 
+/// Maximum number of cached endpoint channels retained in a single [`ChannelPool`].
+const MAX_CACHED_CHANNELS: usize = 256;
+
 /// Lazily dialed, normalized-URI keyed gRPC channel pool shared across [`super::StrataClient`] clones.
 pub(crate) struct ChannelPool {
     primary_endpoint: String,
@@ -141,6 +144,17 @@ impl ChannelPool {
             return existing;
         }
         let mut guard = self.channels.write().await;
+        if !guard.contains_key(key) && guard.len() >= MAX_CACHED_CHANNELS {
+            let evict_key = guard
+                .keys()
+                .find(|k| !self.seed_endpoints.iter().any(|s| s == *k))
+                .cloned();
+            if let Some(evict) = evict_key {
+                guard.remove(&evict);
+            } else {
+                return Arc::new(OnceCell::new());
+            }
+        }
         Arc::clone(
             guard
                 .entry(key.to_owned())

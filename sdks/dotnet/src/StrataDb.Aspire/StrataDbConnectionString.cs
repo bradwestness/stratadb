@@ -33,7 +33,7 @@ public sealed record StrataDbConnectionString(
             if (eq <= 0)
             {
                 throw new FormatException(
-                    $"Invalid StrataDB connection string segment '{rawPart}'; expected 'Key=Value' or an http(s) URL.");
+                    "Invalid StrataDB connection string segment; expected 'Key=Value' or an http(s) URL.");
             }
             var key = rawPart[..eq].Trim();
             var value = rawPart[(eq + 1)..].Trim();
@@ -74,6 +74,9 @@ public sealed record StrataDbConnectionString(
 
         return new StrataDbConnectionString(endpoint.TrimEnd('/'), ns, keyspace, bearerToken);
     }
+
+    public override string ToString() =>
+        $"StrataDbConnectionString {{ Endpoint = {Endpoint}, Namespace = {Namespace}, Keyspace = {Keyspace}, BearerToken = {(BearerToken is null ? "null" : "<redacted>")} }}";
 
     private static bool IsHttpScheme(Uri uri) =>
         uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||

@@ -23,6 +23,9 @@ public sealed record StrataClientOptions
     public TimeSpan TokenRefreshAhead { get; init; } = TimeSpan.FromMinutes(5);
     public string FieldNamingPolicy { get; init; } = "camelCase";
     public JsonSerializerOptions? SerializerOptions { get; init; }
+
+    public override string ToString() =>
+        $"StrataClientOptions {{ BaseUrl = {BaseUrl}, DefaultNamespace = {DefaultNamespace}, DefaultKeyspace = {DefaultKeyspace}, BearerToken = {(BearerToken is null ? "null" : "<redacted>")} }}";
 }
 
 /// <summary>Typed hierarchical document key tuple (rejects naive <see cref="DateTime"/> per §3).</summary>

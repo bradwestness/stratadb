@@ -1,6 +1,11 @@
 package io.stratadb.client;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Locale;
@@ -11,7 +16,49 @@ import java.util.Set;
  * no HTTPS-to-HTTP TLS downgrade, and trusted seed-host allowlisting on server-supplied redirects and routes.
  */
 final class EndpointPolicy {
+    static final int MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
+
     record ParsedEndpoint(String normalized, String scheme, String host) {}
+
+    static String readBoundedBody(HttpResponse<InputStream> resp, int attempts) throws IOException {
+        long declared = resp.headers().firstValueAsLong("content-length").orElse(-1L);
+        if (declared > MAX_HTTP_RESPONSE_BYTES) {
+            InputStream body = resp.body();
+            if (body != null) {
+                body.close();
+            }
+            throw new StrataException(
+                    "LimitExceeded",
+                    "HTTP response exceeds " + MAX_HTTP_RESPONSE_BYTES + " bytes",
+                    "RESPONSE_TOO_LARGE",
+                    false,
+                    attempts,
+                    null);
+        }
+        try (InputStream in = resp.body()) {
+            if (in == null) {
+                return "";
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > MAX_HTTP_RESPONSE_BYTES) {
+                    throw new StrataException(
+                            "LimitExceeded",
+                            "HTTP response exceeds " + MAX_HTTP_RESPONSE_BYTES + " bytes",
+                            "RESPONSE_TOO_LARGE",
+                            false,
+                            attempts,
+                            null);
+                }
+                out.write(buf, 0, n);
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        }
+    }
 
     private final Set<String> trustedHosts;
     private final boolean requireTls;

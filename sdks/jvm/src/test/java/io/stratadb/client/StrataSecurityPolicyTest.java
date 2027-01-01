@@ -82,6 +82,20 @@ final class StrataSecurityPolicyTest {
         }
         final List<Object> nestedToSerialize = deepList;
         expectInvalid(() -> MiniJson.stringify(nestedToSerialize), "deep JSON stringify");
+
+        // Verify AccessToken and ClientOptions toString() redact bearer tokens.
+        String secret = "jvm-super-secret-jwt-999";
+        TokenProvider.AccessToken at = TokenProvider.AccessToken.of(secret);
+        if (at.toString().contains(secret)) {
+            throw new AssertionError("AccessToken.toString leaked bearer token");
+        }
+        StrataClient.ClientOptions opts = new StrataClient.ClientOptions(
+                "https://db.internal:8080", List.of(), null, "default", "default", 0,
+                java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(5),
+                java.time.Duration.ofSeconds(5), false, List.of(), secret, null, java.time.Duration.ofMinutes(5));
+        if (opts.toString().contains(secret)) {
+            throw new AssertionError("ClientOptions.toString leaked bearer token");
+        }
     }
 
     private static void expectInvalid(Runnable fn, String label) {
