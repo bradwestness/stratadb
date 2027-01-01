@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2027-01-01
+
 ### Added
 - **Zero-Egress Lakehouse CLI, Live E2E & Docs (`strata-cli export`, `docs/lakehouse-export.md`, `.github/workflows/release.yml`):**
   - Wired `strata-cli export` supporting one-shot catch-up syncs and `--continuous` SIGINT/SIGTERM streaming to `file://`, `s3://`, `s3c://`, `gs://`, `az://`, and `memory://` targets with repeatable `--column <name>:<type>:<path>` projections, `--format iceberg|parquet`, automatic Iceberg base URI derivation, JSON status output, live `RunningNode` E2E test (`crates/strata-cli/tests/lakehouse_e2e.rs`), DuckDB/Spark/PyIceberg user guide (`docs/lakehouse-export.md`), and `stratadb-lakehouse` crates.io release ordering.
@@ -66,9 +68,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Rewrote local-owner `owner_addr` / `replica_addrs` in Connect/HTTP-JSON `StrataAdmin/GetRouting` responses to the server-controlled HTTP gateway URL (derived from server scheme, advertised host, and bound local HTTP port, rejecting duplicate `Host` headers with `400 Bad Request`) instead of the internal gRPC listen address, so HTTP-JSON SDKs and connectors seamlessly follow partition routes on live nodes.
   - Fixed Go SDK `routingState.nextAlternateSeed` and `recordFailure` to evict failing cached route endpoints and fall back cleanly to the configured seed URL even in single-seed configurations.
 
-## [1.0.0-rc.1] - 2026-12-31
-
 ### Changed
+- **Opt-In Storage Layers & Consumer Framing (`site/`, `README.md`, `docs/`):**
+  - Reframed the landing page, README, and architecture docs around StrataDB's progressive opt-in storage layers (`object` → `memory-object` → `full` + optional DR) with a custom dark/light inline SVG strata diagram and updated Mermaid diagrams, simplified consumer docs around default `CompetingFeedConsumer` (`KEY_STICKY`), and synced `site/.trn/main.trn` `API_PAGES_NL` for clean link checking.
 - **Release Pipeline, Documentation & `1.0.0-rc.1` Readiness (`.github/workflows/release.yml`, `site/`, `docs/`, `README.md`, `specs/conformance.md`):**
   - Added `stratadb-kms` to `release.yml` crates.io publish order (before `stratadb-server`), excluded `strata-bench` from dry-run `cargo package`, added `all-clouds` unit tests, enabled PEP 440 prerelease version matching for PyPI (`1.0.0-rc.1` ↔ `1.0.0rc1`), added JVM `StrataCompetingTest` execution in release verification, prevented prerelease tags from overwriting floating `:latest` / minor OCI tags, and wired curated `CHANGELOG.md` release notes extraction + automatic `--prerelease` flag on GitHub Releases.
   - Fixed `cargo run -p stratadb-server` / `stratadb-cli` package commands across `site/` and `docs/`, updated `docs/deployment.md` for optional client-cert peer mTLS + OIDC, replaced draft builder examples in `docs/querying.md` with compiling `stratadb-client` API snippets, fixed the relative Wiki link in `docs/operations.md`, added `testing-and-benchmarking.md` to `docs/Home.md` and `docs/_Sidebar.md`, and expanded `site/views/api_redirect.trn.html`, `site/views/partials/pillars.trn.html`, `site/views/videos.trn.html`, `README.md`, and `specs/conformance.md`.
