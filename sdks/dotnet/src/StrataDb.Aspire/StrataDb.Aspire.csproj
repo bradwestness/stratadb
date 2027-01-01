@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>StrataDb.Aspire</PackageId>
-    <Version>0.4.0</Version>
+    <Version>1.0.0-rc.1</Version>
     <Authors>Brad Westness</Authors>
     <Description>.NET Aspire client integration for StrataDB: registers StrataClient in DI from Aspire connection strings with built-in health checks and keyed service support.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

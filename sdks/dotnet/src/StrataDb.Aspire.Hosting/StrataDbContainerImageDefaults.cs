@@ -5,5 +5,5 @@ public static class StrataDbContainerImageDefaults
 {
     public const string Registry = "ghcr.io";
     public const string Image = "bradwestness/stratadb-emulator";
-    public const string Tag = "0.4.0";
+    public const string Tag = "1.0.0-rc.1";
 }

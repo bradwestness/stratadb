@@ -117,10 +117,10 @@ redundancy = "single-zone"
 
 ```bash
 # Certify local filesystem adapter
-cargo run -p strata-cli -- check-substrate --adapter filesystem --path /tmp/strata-test
+cargo run -p stratadb-cli -- check-substrate --adapter filesystem --path /tmp/strata-test
 
 # Certify an S3-compatible endpoint (e.g. VersityGW, MinIO, or Cloudflare R2)
-cargo run -p strata-cli --features s3-compatible -- check-substrate \
+cargo run -p stratadb-cli --features s3-compatible -- check-substrate \
   --adapter s3-compatible \
   --bucket strata-test \
   --endpoint http://127.0.0.1:9000 \
@@ -129,7 +129,7 @@ cargo run -p strata-cli --features s3-compatible -- check-substrate \
   --full-size
 
 # Certify a live Google Cloud Storage bucket (full 64 MiB OS1-OS11)
-cargo run -p strata-cli --features gcs -- check-substrate \
+cargo run -p stratadb-cli --features gcs -- check-substrate \
   --store gs://my-strata-test-bucket \
   --full-size
 ```

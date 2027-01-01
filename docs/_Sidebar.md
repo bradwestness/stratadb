@@ -8,6 +8,7 @@
 - [[Pluggable Substrates|substrates]]
 - [[Operations Guide|operations]]
 - [[Deterministic Simulation|simulation]]
+- [[Testing & Benchmarking|testing-and-benchmarking]]
 - [[Glossary & Naming|glossary]]
 
 ---

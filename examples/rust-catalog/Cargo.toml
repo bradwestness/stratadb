@@ -2,7 +2,7 @@
 
 [package]
 name = "strata-rust-catalog"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 publish = false
 license = "MIT"

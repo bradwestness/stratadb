@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>StrataDb.Client</PackageId>
-    <Version>0.4.0</Version>
+    <Version>1.0.0-rc.1</Version>
     <Authors>Brad Westness</Authors>
     <Description>Zero-dependency .NET client SDK for StrataDB (Connect/HTTP-JSON client, canonical order-preserving key codec with RFC 9562 big-endian Guid, AES-256-GCM field encryptor, and change-feed processor).</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

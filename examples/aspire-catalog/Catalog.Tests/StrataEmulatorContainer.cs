@@ -9,7 +9,7 @@ namespace Catalog.Tests;
 /// </summary>
 public sealed class StrataEmulatorContainer : IAsyncDisposable
 {
-    public const string DefaultImage = "ghcr.io/bradwestness/stratadb-emulator:0.4.0";
+    public const string DefaultImage = "ghcr.io/bradwestness/stratadb-emulator:1.0.0-rc.1";
     public const ushort HttpPort = 8080;
     public const ushort GrpcPort = 7000;
 

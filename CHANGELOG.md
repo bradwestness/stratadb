@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-31
+
+### Changed
+- **Release Pipeline, Documentation & `1.0.0-rc.1` Readiness (`.github/workflows/release.yml`, `site/`, `docs/`, `README.md`, `specs/conformance.md`):**
+  - Added `stratadb-kms` to `release.yml` crates.io publish order (before `stratadb-server`), excluded `strata-bench` from dry-run `cargo package`, added `all-clouds` unit tests, enabled PEP 440 prerelease version matching for PyPI (`1.0.0-rc.1` ↔ `1.0.0rc1`), added JVM `StrataCompetingTest` execution in release verification, prevented prerelease tags from overwriting floating `:latest` / minor OCI tags, and wired curated `CHANGELOG.md` release notes extraction + automatic `--prerelease` flag on GitHub Releases.
+  - Fixed `cargo run -p stratadb-server` / `stratadb-cli` package commands across `site/` and `docs/`, updated `docs/deployment.md` for optional client-cert peer mTLS + OIDC, replaced draft builder examples in `docs/querying.md` with compiling `stratadb-client` API snippets, fixed the relative Wiki link in `docs/operations.md`, added `testing-and-benchmarking.md` to `docs/Home.md` and `docs/_Sidebar.md`, and expanded `site/views/api_redirect.trn.html`, `site/views/partials/pillars.trn.html`, `site/views/videos.trn.html`, `README.md`, and `specs/conformance.md`.
+  - Bumped all workspace crates, 7 SDKs (Rust, TypeScript/JSR, Python/PyPI PEP 440, Go, .NET/Aspire NuGet, JVM/Maven, Terrane), Helm chart, and examples in lockstep to `1.0.0-rc.1`.
+
 - **v1.0 Protobuf Wire Freeze, Rust `stratadb-client` API Freeze & 7-SDK Parity Fixes (`proto/strata/v1/`, `stratadb-server`, `stratadb-client`, `sdks/*`):**
   - Froze `strata.v1` wire contracts: removed unused `ChangeReason` and `RoutingRedirect` from `types.proto`, moved `DeleteReason` into `types.proto` and upgraded `HistoryEntry.delete_reason` from `uint32` to typed `DeleteReason`, added `DeleteRangeRequest.start_key_encoded` (rejecting mutual exclusion with `start_key`) and `DeleteRangeResponse.next_start_key_tuple`, added `schema_version` to `CreateKeyspaceResponse` and `DescribeKeyspaceResponse` (enabling `ApplySchemaRequest.expected_schema_versions` bootstrapping), and normalized microsecond timestamp fields to `int64 *_micros` (`RestoreToPointRequest.target_timestamp_micros`, `SetUpgradeGateResponse.updated_at_micros`, `GetUpgradeGateResponse.updated_at_micros`, `FreezeRegionResponse.frozen_at_micros`).
   - Standardized HTTP-JSON gateway envelopes: PascalCase `code` across all gateway error responses, structured `unavailable` and `retry_after` detail objects, `spec` + `schema_version` on `CreateKeyspace`/`DescribeKeyspace`, `key_levels` on `GetIndexAdvice`, and `encoded_key` consistency on `ConsumePull`.

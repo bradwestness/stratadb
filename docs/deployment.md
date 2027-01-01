@@ -8,10 +8,10 @@ Start a local node in seconds with zero configuration files, zero Docker contain
 
 ```bash
 # Persists data to .strata-local/store using the local filesystem adapter
-cargo run -p strata-server -- dev
+cargo run -p stratadb-server -- dev
 
 # Ephemeral in-memory instance (disappears on exit)
-cargo run -p strata-server -- dev --in-memory
+cargo run -p stratadb-server -- dev --in-memory
 ```
 
 ### Lightweight Emulator Container (Testcontainers & .NET Aspire)
@@ -33,7 +33,7 @@ docker run --rm -p 8080:8080 -p 7000:7000 \
 
 ```csharp
 await using var emulator = new ContainerBuilder()
-    .WithImage("ghcr.io/bradwestness/stratadb-emulator:0.4.0")
+    .WithImage("ghcr.io/bradwestness/stratadb-emulator:1.0.0-rc.1")
     .WithPortBinding(8080, assignRandomHostPort: true)
     .WithPortBinding(7000, assignRandomHostPort: true)
     .WithWaitStrategy(Wait.ForUnixContainer()
@@ -85,12 +85,12 @@ Before trusting a new bucket or directory, run `strata-cli init`. It certifies t
 
 ```bash
 # Local directory
-cargo run -p strata-cli -- init \
+cargo run -p stratadb-cli -- init \
   --store file:///tmp/my-strata-store \
   --output /tmp/strata.toml
 
 # S3 / Cloudflare R2 / MinIO (build with `--features all-clouds` or `--features s3-compatible`)
-cargo run -p strata-cli --features all-clouds -- init \
+cargo run -p stratadb-cli --features all-clouds -- init \
   --store "s3://my-bucket?region=us-west-2" \
   --profile full \
   --multi-zone \
@@ -100,12 +100,12 @@ cargo run -p strata-cli --features all-clouds -- init \
 Then boot a node from that config:
 
 ```bash
-cargo run -p strata-server -- start --config /tmp/strata.toml
+cargo run -p stratadb-server -- start --config /tmp/strata.toml
 ```
 
 ## 4. Zero-Seed Peer Discovery (VMs, Tailscale, Containers, Kubernetes)
 
-The current gRPC listener serves both data and peer replication traffic and assumes a trusted cluster network. Keep the listener within that network while peer mTLS is under development.
+The gRPC listener supports optional TLS client-certificate authentication (`[network.security.peer_tls]`, `require_client_cert = true`) alongside `[network.security.auth]` (`mode = "oidc"` or `"mtls"`). External OIDC clients connect over standard TLS with Bearer JWTs, while every inter-node `PeerReplication` RPC enforces peer CA mTLS.
 
 Every StrataDB node publishes its reachable `advertise_addr` and `zone` inside its object-store liveness record (`cluster/nodes/{node_id}`). Nodes discover peers directly from object storage — no static seed lists and no Kubernetes-specific headless DNS required.
 
