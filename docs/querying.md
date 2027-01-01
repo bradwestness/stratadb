@@ -187,18 +187,15 @@ while res.has_more {
 }
 ```
 
-### Pull Change Feed (`Subscribe`) vs. Brokerless Competing Consumers (`Consume`)
+### Change-Feed Workers (`CompetingFeedConsumer`)
 
-- Use **`CompetingFeedConsumer` (`StrataFeed::Consume`)** when you want **KEDA-friendly horizontal worker scaling beyond physical partition count (`N >> P`)** with zero external broker:
-  - **`ConsumeMode::KeySticky` (default):** Strict per-key ordering while fanning out distinct keys across all workers.
-  - **`ConsumeMode::Unordered`:** Maximum concurrency even on a single hot key for idempotent handlers.
-  - Graceful `drain()` on `SIGTERM` immediately releases in-flight leases and refunds delivery attempts so scale-in never triggers false poison DLQ entries.
-- Use **`Subscribe` + `LiveFeedProcessor`** when you need strict cross-key per-partition commit ordering (`<= P` workers via `{ks}.leases.{consumer}`).
+For event-driven workers, webhooks, and projections, use **`CompetingFeedConsumer` (`StrataFeed::Consume`)** with its default settings. Out of the box, it preserves **strict per-key FIFO ordering** (`KEY_STICKY`) while fanning out distinct keys across an arbitrary number of workers (`N >> P`) with zero external broker, zero rebalance storms, automatic visibility leases (`30 s`), poison-record DLQ isolation (`5` attempts), and graceful `drain()` on `SIGTERM` (releasing in-flight leases with delivery-attempt refund):
 
 ```rust
-// Brokerless competing consumer: 50 KEDA pods can process a 1-partition keyspace concurrently
+// Default competing consumer: 50 KEDA pods can process a 1-partition keyspace concurrently
+// while preserving strict per-key FIFO ordering (30s lease, 5 max attempts).
 let cfg = CompetingConsumerConfig::new("fulfillment-workers", "pod-fulfillment-7f9b")
-    .with_max_in_flight(16); // defaults: ConsumeMode::KeySticky, 30s lease, 5 max attempts
+    .with_max_in_flight(16);
 let mut consumer = CompetingFeedConsumer::new(client.clone(), orders_ks.clone(), cfg);
 
 if let Some(batch) = consumer.next_batch().await? {
@@ -214,8 +211,15 @@ if let Some(batch) = consumer.next_batch().await? {
 consumer.drain().await;
 ```
 
+#### Advanced Escape Hatches (`Subscribe` & `UNORDERED`)
+
+You rarely need to leave default `CompetingFeedConsumer`, except in two specific cases:
+
+- **Single hot-key bottleneck with a strictly idempotent handler:** Pass `.with_mode(ConsumeMode::Unordered)` on `CompetingConsumerConfig` to allow concurrent processing of repeated writes to the same key.
+- **Cross-key commit order or external offset management:** Use the low-level **`Subscribe`** stream (or `LiveFeedProcessor`, capped at `<= P` workers via `{ks}.leases.{consumer}`) for ordered ledgers, log replay, continuous exports, and CDC connectors that manage their own cursors:
+
 ```rust
-// Strict per-partition ordered pull stream (Subscribe)
+// Low-level per-partition ordered pull stream (Subscribe)
 let mut stream = client
     .subscribe(
         &products_ks,
