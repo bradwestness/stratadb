@@ -1,0 +1,18 @@
+{
+  "name": "stratadb-orders-source",
+  "config": {
+    "connector.class": "io.stratadb.connect.StrataSourceConnector",
+    "tasks.max": "4",
+    "strata.endpoint": "http://127.0.0.1:8080",
+    "strata.namespace": "storefront",
+    "strata.keyspace": "orders",
+    "strata.consumer.group": "kafka_connect_orders",
+    "strata.topic.prefix": "strata.",
+    "strata.start.mode": "snapshot_handoff",
+    "strata.emit.envelope": "true",
+    "strata.batch.size": "250",
+    "strata.poll.interval.ms": "200",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter"
+  }
+}

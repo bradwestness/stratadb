@@ -1,0 +1,16 @@
+{
+  "name": "stratadb-orders-sink",
+  "config": {
+    "connector.class": "io.stratadb.connect.StrataSinkConnector",
+    "tasks.max": "4",
+    "topics": "orders.events",
+    "strata.endpoint": "http://127.0.0.1:8080",
+    "strata.namespace": "storefront",
+    "strata.keyspace": "orders",
+    "strata.key.fields": "tenant,order_id",
+    "strata.delete.on.null": "true",
+    "strata.ttl.seconds": "2592000",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter"
+  }
+}
