@@ -26,6 +26,7 @@ internal sealed class StrataRoutingState
     public static readonly TimeSpan IndexSchemaCacheTtl = TimeSpan.FromSeconds(10);
 
     private readonly IReadOnlyList<string> _seeds;
+    private readonly EndpointPolicy _policy;
     private readonly string? _zone;
     private readonly ConcurrentDictionary<string, IReadOnlyList<PartitionRoute>> _routes = new();
     private readonly ConcurrentDictionary<string, int> _nodeFailures = new();
@@ -34,16 +35,18 @@ internal sealed class StrataRoutingState
 
     public StrataRoutingState(string primaryUrl, IReadOnlyList<string> additional, string? zone = null)
     {
-        var list = new List<string> { NormalizeUrl(primaryUrl) };
+        var list = new List<string> { EndpointPolicy.NormalizeSeedUrl(primaryUrl) };
         foreach (var ep in additional)
         {
-            var norm = NormalizeUrl(ep);
-            if (!string.IsNullOrEmpty(norm) && !list.Contains(norm, StringComparer.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(ep)) continue;
+            var norm = EndpointPolicy.NormalizeSeedUrl(ep);
+            if (!list.Contains(norm, StringComparer.OrdinalIgnoreCase))
             {
                 list.Add(norm);
             }
         }
         _seeds = list;
+        _policy = new EndpointPolicy(_seeds);
         _zone = string.IsNullOrWhiteSpace(zone) ? null : zone.Trim();
     }
 
@@ -105,13 +108,13 @@ internal sealed class StrataRoutingState
             var replicaZones = new List<string>();
             for (var i = 0; i < rawReplicas.Count; i++)
             {
-                if (!string.IsNullOrWhiteSpace(rawReplicas[i]) && IsHttpEndpoint(rawReplicas[i]))
+                if (_policy.ValidateRouteEndpoint(rawReplicas[i]) is { } validReplica)
                 {
-                    replicas.Add(NormalizeUrl(rawReplicas[i]));
+                    replicas.Add(validReplica);
                     replicaZones.Add(i < rawZones.Count ? rawZones[i] : "");
                 }
             }
-            var ownerAddr = IsHttpEndpoint(owner) ? NormalizeUrl(owner) : "";
+            var ownerAddr = _policy.ValidateRouteEndpoint(owner) ?? "";
             if (!string.IsNullOrEmpty(ownerAddr) || replicas.Count > 0)
             {
                 parsed.Add(new PartitionRoute(pid, startHex, endHex, ownerAddr, replicas, ownerZone, replicaZones));
@@ -189,39 +192,36 @@ internal sealed class StrataRoutingState
             {
                 UpdateRoutes(ksKey, moved);
             }
-            if (!string.IsNullOrEmpty(fallback) && IsHttpEndpoint(fallback))
+            if (_policy.ValidateRouteEndpoint(fallback) is { } validFb)
             {
-                return NormalizeUrl(fallback);
+                return validFb;
             }
             if (root.TryGetProperty("not_owner", out var no) && no.ValueKind == JsonValueKind.Object)
             {
                 if (no.TryGetProperty("owner_node", out var on) && on.ValueKind == JsonValueKind.String
-                    && on.GetString() is { } ownerStr && IsHttpEndpoint(ownerStr))
+                    && _policy.ValidateRouteEndpoint(on.GetString()) is { } validOwner)
                 {
-                    return NormalizeUrl(ownerStr);
+                    return validOwner;
                 }
                 if (no.TryGetProperty("replica_hints", out var hints) && hints.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var h in hints.EnumerateArray())
                     {
-                        if (h.ValueKind == JsonValueKind.String && h.GetString() is { } hs && IsHttpEndpoint(hs))
+                        if (h.ValueKind == JsonValueKind.String
+                            && _policy.ValidateRouteEndpoint(h.GetString()) is { } validHint)
                         {
-                            return NormalizeUrl(hs);
+                            return validHint;
                         }
                     }
                 }
             }
         }
-        else if (!string.IsNullOrEmpty(fallback) && IsHttpEndpoint(fallback))
+        else if (_policy.ValidateRouteEndpoint(fallback) is { } validFb2)
         {
-            return NormalizeUrl(fallback);
+            return validFb2;
         }
         return SelectEndpoint(ksKey, null, partitionId);
     }
-
-    private static bool IsHttpEndpoint(string url) =>
-        url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-        || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
     public bool RecordNodeFailure(string endpoint)
     {

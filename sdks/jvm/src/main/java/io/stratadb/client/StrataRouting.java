@@ -31,6 +31,7 @@ public final class StrataRouting {
             String partitionId, String ownerAddr, String ownerZone, List<ReplicaEndpoint> replicas) {}
 
     private final List<String> seeds;
+    private final EndpointPolicy policy;
     private final String zone;
     private final Map<String, Integer> failures = new HashMap<>();
     private final Map<String, List<PartitionRouteEntry>> routes = new HashMap<>();
@@ -43,27 +44,27 @@ public final class StrataRouting {
 
     public StrataRouting(String primaryUrl, List<String> additionalEndpoints, String zone) {
         List<String> all = new ArrayList<>();
-        all.add(normalizeUrl(primaryUrl));
+        all.add(EndpointPolicy.normalizeSeedUrl(primaryUrl));
         if (additionalEndpoints != null) {
             for (String ep : additionalEndpoints) {
-                String norm = normalizeUrl(ep);
-                if (!norm.isEmpty() && !all.contains(norm)) {
+                if (ep == null || ep.isBlank()) continue;
+                String norm = EndpointPolicy.normalizeSeedUrl(ep);
+                if (!all.contains(norm)) {
                     all.add(norm);
                 }
             }
         }
         this.seeds = List.copyOf(all);
+        this.policy = new EndpointPolicy(this.seeds);
         this.zone = zone != null && !zone.isBlank() ? zone.trim() : null;
     }
 
     public static String normalizeUrl(String raw) {
-        return raw == null ? "" : raw.trim().replaceAll("/+$", "");
+        return EndpointPolicy.normalizeSeedUrl(raw);
     }
 
     public static boolean isHttpEndpoint(String raw) {
-        if (raw == null) return false;
-        String lower = raw.trim().toLowerCase();
-        return lower.startsWith("http://") || lower.startsWith("https://");
+        return EndpointPolicy.parseEndpoint(raw) != null;
     }
 
     /** Validates TTL is whole seconds >= 1 ({@code TT-05}). */
@@ -238,15 +239,19 @@ public final class StrataRouting {
             if (Boolean.TRUE.equals(m.get("sealed"))) continue;
             String pid = m.get("partition_id") instanceof String s ? s : "";
             String ownerRaw = m.get("owner_addr") instanceof String s ? s : "";
-            String ownerAddr = isHttpEndpoint(ownerRaw) ? normalizeUrl(ownerRaw) : "";
+            String validOwner = policy.validateRouteEndpoint(ownerRaw);
+            String ownerAddr = validOwner != null ? validOwner : "";
             String ownerZone = m.get("owner_zone") instanceof String s ? s : "";
             List<?> repAddrs = m.get("replica_addrs") instanceof List<?> l ? l : List.of();
             List<?> repZones = m.get("replica_zones") instanceof List<?> l ? l : List.of();
             List<ReplicaEndpoint> replicas = new ArrayList<>();
             for (int i = 0; i < repAddrs.size(); i++) {
-                if (repAddrs.get(i) instanceof String ra && isHttpEndpoint(ra)) {
-                    String rz = i < repZones.size() && repZones.get(i) instanceof String s ? s : "";
-                    replicas.add(new ReplicaEndpoint(normalizeUrl(ra), rz));
+                if (repAddrs.get(i) instanceof String ra) {
+                    String validRep = policy.validateRouteEndpoint(ra);
+                    if (validRep != null) {
+                        String rz = i < repZones.size() && repZones.get(i) instanceof String s ? s : "";
+                        replicas.add(new ReplicaEndpoint(validRep, rz));
+                    }
                 }
             }
             if (!ownerAddr.isEmpty() || !replicas.isEmpty()) {
@@ -264,17 +269,24 @@ public final class StrataRouting {
         if (parsed != null && parsed.get("moved") instanceof Map<?, ?> moved) {
             updateRoutes(ksKey, (Map<String, Object>) moved);
         }
-        if (isHttpEndpoint(fallback)) {
-            return normalizeUrl(fallback);
+        String validFb = policy.validateRouteEndpoint(fallback);
+        if (validFb != null) {
+            return validFb;
         }
         if (parsed != null && parsed.get("not_owner") instanceof Map<?, ?> no) {
-            if (no.get("owner_node") instanceof String on && isHttpEndpoint(on)) {
-                return normalizeUrl(on);
+            if (no.get("owner_node") instanceof String on) {
+                String validOwner = policy.validateRouteEndpoint(on);
+                if (validOwner != null) {
+                    return validOwner;
+                }
             }
             if (no.get("replica_hints") instanceof List<?> hints) {
                 for (Object h : hints) {
-                    if (h instanceof String hs && isHttpEndpoint(hs)) {
-                        return normalizeUrl(hs);
+                    if (h instanceof String hs) {
+                        String validHint = policy.validateRouteEndpoint(hs);
+                        if (validHint != null) {
+                            return validHint;
+                        }
                     }
                 }
             }

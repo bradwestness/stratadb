@@ -7,6 +7,8 @@ import math
 import random
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -14,6 +16,7 @@ from .errors import StrataError
 
 MAX_IMMEDIATE_REDIRECTS = 3
 SCHEMA_CACHE_TTL_SECONDS = 10.0
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_I64 = (1 << 63) - 1
 
 
@@ -82,13 +85,56 @@ def normalize_key_components(key: Sequence[Any]) -> list[Any]:
     return out
 
 
+def parse_validated_endpoint(url: str) -> tuple[str, str, str] | None:
+    """Parses an HTTP/HTTPS origin URL without userinfo, path, query, fragment, or control chars."""
+    if not isinstance(url, str):
+        return None
+    trimmed = url.strip()
+    if not trimmed or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        return None
+    parsed = urllib.parse.urlsplit(trimmed)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_netloc = f"[{host}]" if ":" in host else host
+    netloc = f"{host_netloc}:{port}" if port is not None else host_netloc
+    return (f"{scheme}://{netloc}", scheme, host)
+
+
 def normalize_endpoint_url(url: str) -> str:
-    return url.strip().rstrip("/")
+    parsed = parse_validated_endpoint(url)
+    if parsed is None:
+        raise StrataError(
+            "InvalidArgument",
+            f"invalid StrataDB endpoint URL: {url!r}",
+            reason="INVALID_ENDPOINT",
+        )
+    return parsed[0]
 
 
 def is_http_endpoint(url: str) -> bool:
-    lower = url.strip().lower()
-    return lower.startswith("http://") or lower.startswith("https://")
+    return parse_validated_endpoint(url) is not None
+
+
+def build_no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Returns a urllib opener allowing ONLY http/https with automatic 3xx redirects disabled."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
 
 
 def compute_backoff_seconds(attempt: int, retry_after_ms: int | None = None) -> float:
@@ -150,16 +196,41 @@ class RoutingState:
     ) -> None:
         seeds = [normalize_endpoint_url(primary_url)]
         for ep in additional_endpoints or ():
+            if not isinstance(ep, str) or not ep.strip():
+                continue
             norm = normalize_endpoint_url(ep)
-            if norm and norm not in seeds:
+            if norm not in seeds:
                 seeds.append(norm)
         self._seeds = seeds
+        self._require_tls = any(s.startswith("https://") for s in seeds)
+        trusted: set[str] = set()
+        for seed in seeds:
+            parsed = parse_validated_endpoint(seed)
+            if parsed is not None:
+                host = parsed[2]
+                trusted.add(host)
+                if host in ("localhost", "127.0.0.1", "::1"):
+                    trusted.update(("localhost", "127.0.0.1", "::1"))
+        self._trusted_hosts = frozenset(trusted)
         self._zone = zone.strip() if isinstance(zone, str) and zone.strip() else None
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._routes: dict[str, list[PartitionRouteEntry]] = {}
         self._schemas: dict[str, tuple[dict[str, Any], float]] = {}
         self._cursor = 0
+
+    def validate_route_endpoint(self, raw: str | None) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        parsed = parse_validated_endpoint(raw)
+        if parsed is None:
+            return None
+        normalized, scheme, host = parsed
+        if self._require_tls and scheme != "https":
+            return None
+        if host not in self._trusted_hosts:
+            return None
+        return normalized
 
     def select_endpoint(
         self,
@@ -211,15 +282,16 @@ class RoutingState:
                 continue
             pid = part.get("partition_id") if isinstance(part.get("partition_id"), str) else ""
             owner_raw = part.get("owner_addr") if isinstance(part.get("owner_addr"), str) else ""
-            owner_addr = normalize_endpoint_url(owner_raw) if is_http_endpoint(owner_raw) else ""
+            owner_addr = self.validate_route_endpoint(owner_raw) or ""
             owner_zone = part.get("owner_zone") if isinstance(part.get("owner_zone"), str) else ""
             rep_addrs = part.get("replica_addrs") if isinstance(part.get("replica_addrs"), list) else []
             rep_zones = part.get("replica_zones") if isinstance(part.get("replica_zones"), list) else []
             replicas: list[tuple[str, str]] = []
             for idx, raw_addr in enumerate(rep_addrs):
-                if isinstance(raw_addr, str) and is_http_endpoint(raw_addr):
+                valid_addr = self.validate_route_endpoint(raw_addr) if isinstance(raw_addr, str) else None
+                if valid_addr:
                     rzone = rep_zones[idx] if idx < len(rep_zones) and isinstance(rep_zones[idx], str) else ""
-                    replicas.append((normalize_endpoint_url(raw_addr), rzone))
+                    replicas.append((valid_addr, rzone))
             if owner_addr or replicas:
                 parsed.append(PartitionRouteEntry(pid, owner_addr, owner_zone, tuple(replicas)))
         if parsed:
@@ -259,16 +331,18 @@ class RoutingState:
     ) -> str | None:
         if isinstance(parsed, dict) and isinstance(parsed.get("moved"), dict):
             self.update_routes(ks_key, parsed["moved"])
-        if fallback and is_http_endpoint(fallback):
-            return normalize_endpoint_url(fallback)
+        valid_fb = self.validate_route_endpoint(fallback)
+        if valid_fb:
+            return valid_fb
         not_owner = parsed.get("not_owner") if isinstance(parsed, dict) else None
         if isinstance(not_owner, dict):
-            owner_node = not_owner.get("owner_node")
-            if isinstance(owner_node, str) and is_http_endpoint(owner_node):
-                return normalize_endpoint_url(owner_node)
+            valid_owner = self.validate_route_endpoint(not_owner.get("owner_node"))
+            if valid_owner:
+                return valid_owner
             for h in not_owner.get("replica_hints") or []:
-                if isinstance(h, str) and is_http_endpoint(h):
-                    return normalize_endpoint_url(h)
+                valid_hint = self.validate_route_endpoint(h)
+                if valid_hint:
+                    return valid_hint
         return self.select_endpoint(ks_key, partition_id)
 
     def get_cached_schema(self, ks_key: str) -> dict[str, Any] | None:

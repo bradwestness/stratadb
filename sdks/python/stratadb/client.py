@@ -14,8 +14,10 @@ from .errors import StrataError, map_http_status_to_error, verify_achieved_durab
 from .query import StrataQueryClient
 from .keys import generate_uuidv7
 from .routing import (
+    MAX_HTTP_RESPONSE_BYTES,
     MAX_IMMEDIATE_REDIRECTS,
     RoutingState,
+    build_no_redirect_opener,
     compute_backoff_seconds,
     normalize_endpoint_url,
     validate_index_spec,
@@ -73,6 +75,7 @@ class StrataClient:
             refresh_ahead_seconds=token_refresh_ahead_seconds,
         )
         self._routing = RoutingState(self.base_url, additional_endpoints, zone=self.zone)
+        self._opener = build_no_redirect_opener()
         self._closed = False
         self.query = StrataQueryClient(self)
 
@@ -379,8 +382,11 @@ class StrataClient:
                 headers["Authorization"] = f"Bearer {used_token}"
             req = urllib.request.Request(f"{endpoint}{path}", data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.attempt_timeout_seconds) as resp:
-                    raw = resp.read().decode("utf-8")
+                with self._opener.open(req, timeout=self.attempt_timeout_seconds) as resp:
+                    raw_bytes = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_HTTP_RESPONSE_BYTES:
+                    raise StrataError("LimitExceeded", "HTTP response exceeds 16 MiB limit", reason="RESPONSE_TOO_LARGE", attempts=attempts)
+                raw = raw_bytes.decode("utf-8")
                 self._routing.record_success(endpoint)
                 parsed = _safe_json(raw) if raw.strip() else {}
                 if parsed is None:
@@ -402,7 +408,7 @@ class StrataClient:
                 return CallResult(value=parsed, attempts=attempts)
             except urllib.error.HTTPError as exc:
                 try:
-                    raw = exc.read().decode("utf-8", errors="replace")
+                    raw = exc.read(MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
                 finally:
                     exc.close()
                 parsed = _safe_json(raw)

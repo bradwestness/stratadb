@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -114,13 +115,44 @@ func computeBackoff(attempt int, retryAfterMs int) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+func parseValidatedEndpoint(raw string) (string, string, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return "", "", "", false
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", "", false
+	}
+	return scheme + "://" + u.Host, scheme, host, true
+}
+
 func normalizeEndpointURL(raw string) string {
+	if norm, _, _, ok := parseValidatedEndpoint(raw); ok {
+		return norm
+	}
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 func isHTTPEndpoint(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	_, _, _, ok := parseValidatedEndpoint(raw)
+	return ok
 }
 
 type cachedSchema struct {
@@ -141,13 +173,15 @@ type partitionRouteEntry struct {
 }
 
 type routingState struct {
-	mu       sync.Mutex
-	seeds    []string
-	zone     string
-	failures map[string]int
-	routes   map[string][]partitionRouteEntry
-	schemas  map[string]cachedSchema
-	cursor   int
+	mu           sync.Mutex
+	seeds        []string
+	trustedHosts map[string]bool
+	requireTLS   bool
+	zone         string
+	failures     map[string]int
+	routes       map[string][]partitionRouteEntry
+	schemas      map[string]cachedSchema
+	cursor       int
 }
 
 func newRoutingState(primary string, additional []string, zone string) *routingState {
@@ -160,13 +194,44 @@ func newRoutingState(primary string, additional []string, zone string) *routingS
 			seen[norm] = true
 		}
 	}
-	return &routingState{
-		seeds:    seeds,
-		zone:     strings.TrimSpace(zone),
-		failures: map[string]int{},
-		routes:   map[string][]partitionRouteEntry{},
-		schemas:  map[string]cachedSchema{},
+	trusted := map[string]bool{}
+	requireTLS := false
+	for _, s := range seeds {
+		if _, scheme, host, ok := parseValidatedEndpoint(s); ok {
+			if scheme == "https" {
+				requireTLS = true
+			}
+			trusted[host] = true
+			if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+				trusted["localhost"] = true
+				trusted["127.0.0.1"] = true
+				trusted["::1"] = true
+			}
+		}
 	}
+	return &routingState{
+		seeds:        seeds,
+		trustedHosts: trusted,
+		requireTLS:   requireTLS,
+		zone:         strings.TrimSpace(zone),
+		failures:     map[string]int{},
+		routes:       map[string][]partitionRouteEntry{},
+		schemas:      map[string]cachedSchema{},
+	}
+}
+
+func (r *routingState) validateRouteEndpoint(raw string) (string, bool) {
+	norm, scheme, host, ok := parseValidatedEndpoint(raw)
+	if !ok {
+		return "", false
+	}
+	if r.requireTLS && scheme != "https" {
+		return "", false
+	}
+	if !r.trustedHosts[host] {
+		return "", false
+	}
+	return norm, true
 }
 
 func (r *routingState) selectEndpoint(ksKey, partitionID string, eventual bool) string {
@@ -239,20 +304,22 @@ func (r *routingState) updateRoutes(ksKey string, resp map[string]any) {
 		pid, _ := m["partition_id"].(string)
 		ownerRaw, _ := m["owner_addr"].(string)
 		ownerAddr := ""
-		if isHTTPEndpoint(ownerRaw) {
-			ownerAddr = normalizeEndpointURL(ownerRaw)
+		if valid, ok := r.validateRouteEndpoint(ownerRaw); ok {
+			ownerAddr = valid
 		}
 		ownerZone, _ := m["owner_zone"].(string)
 		repAddrs, _ := m["replica_addrs"].([]any)
 		repZones, _ := m["replica_zones"].([]any)
 		var replicas []replicaEndpoint
 		for i, ra := range repAddrs {
-			if s, ok := ra.(string); ok && isHTTPEndpoint(s) {
-				rz := ""
-				if i < len(repZones) {
-					rz, _ = repZones[i].(string)
+			if s, ok := ra.(string); ok {
+				if valid, vok := r.validateRouteEndpoint(s); vok {
+					rz := ""
+					if i < len(repZones) {
+						rz, _ = repZones[i].(string)
+					}
+					replicas = append(replicas, replicaEndpoint{addr: valid, zone: rz})
 				}
-				replicas = append(replicas, replicaEndpoint{addr: normalizeEndpointURL(s), zone: rz})
 			}
 		}
 		if ownerAddr != "" || len(replicas) > 0 {
@@ -275,17 +342,21 @@ func (r *routingState) resolveRedirect(ksKey, partitionID string, parsed map[str
 	if moved, ok := parsed["moved"].(map[string]any); ok {
 		r.updateRoutes(ksKey, moved)
 	}
-	if isHTTPEndpoint(fallback) {
-		return normalizeEndpointURL(fallback)
+	if valid, ok := r.validateRouteEndpoint(fallback); ok {
+		return valid
 	}
 	if no, ok := parsed["not_owner"].(map[string]any); ok {
-		if owner, ok := no["owner_node"].(string); ok && isHTTPEndpoint(owner) {
-			return normalizeEndpointURL(owner)
+		if owner, ok := no["owner_node"].(string); ok {
+			if valid, vok := r.validateRouteEndpoint(owner); vok {
+				return valid
+			}
 		}
 		if hints, ok := no["replica_hints"].([]any); ok {
 			for _, h := range hints {
-				if hs, ok := h.(string); ok && isHTTPEndpoint(hs) {
-					return normalizeEndpointURL(hs)
+				if hs, ok := h.(string); ok {
+					if valid, vok := r.validateRouteEndpoint(hs); vok {
+						return valid
+					}
 				}
 			}
 		}

@@ -214,18 +214,6 @@
         (then (set_field c token_idx (add idx 1))))
       (ret unit)))
 
-  (fn is_safe_redirect
-    (params (ref base_url bytes) (ref target bytes))
-    (eff)
-    (ret bool)
-    (body
-      (let target_https (call cur::slices_eq target 0 8 "https://" 0 8))
-      (let target_http (call cur::slices_eq target 0 7 "http://" 0 7))
-      (if (not (or target_https target_http)) (then (ret false)))
-      (let base_https (call cur::slices_eq base_url 0 8 "https://" 0 8))
-      (if (and base_https (not target_https)) (then (ret false)))
-      (ret true)))
-
   (fn compute_backoff_ms
     (params (val attempt i64) (val retry_after_ms i64))
     (eff)
@@ -407,6 +395,8 @@
         (set attempts (add attempts 1))
         (set force_next false)
         (let tok (call current_bearer_token c))
+        (if (and (gt (len tok) 0) (not (call errs::is_valid_bearer_token tok)))
+          (then (ret (call r_err "InvalidArgument" "INVALID_TOKEN" "bearer token contains disallowed characters" false attempts))))
         (let res (call send_once endpoint (get c ca_pem) (get c timeout_ms) tok path payload_json))
         (if (get res ok)
           (then
@@ -423,7 +413,7 @@
                 (if is_redir
                   (then
                     (set last_msg (call clone_bytes (get e message)))
-                    (if (and (gt (len (get e redirect_endpoint)) 0) (call is_safe_redirect (get c base_url) (get e redirect_endpoint)))
+                    (if (and (gt (len (get e redirect_endpoint)) 0) (call errs::is_safe_redirect (get c base_url) (get e redirect_endpoint)))
                       (then (set endpoint (call trim_trailing_slash (get e redirect_endpoint)))))
                     (if (lt redirects MAX_IMMEDIATE_REDIRECTS)
                       (then (set redirects (add redirects 1)))
