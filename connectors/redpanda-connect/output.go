@@ -180,16 +180,23 @@ func (s *strataOutput) writeSingle(
 	return err
 }
 
+const (
+	maxBatchPayloadBytes = 1_800_000
+	maxBatchOps          = 256
+)
+
 func (s *strataOutput) writeMultiBatch(
 	ctx context.Context,
 	client *stratadb.Client,
 	ksRef map[string]string,
 	batch service.MessageBatch,
 ) error {
-	ops := make([]map[string]any, 0, len(batch))
-	hasher := sha256.New()
-	allExplicit := true
-
+	type preparedOp struct {
+		entry    map[string]any
+		rawBytes []byte
+		idem     string
+	}
+	prepared := make([]preparedOp, 0, len(batch))
 	for i := range batch {
 		op, key, doc, idem, err := s.extractOp(batch, i)
 		if err != nil {
@@ -202,30 +209,63 @@ func (s *strataOutput) writeMultiBatch(
 				entry["ttl_seconds"] = s.ttlSeconds
 			}
 		}
-		ops = append(ops, entry)
-		if idem == "" {
-			allExplicit = false
-		} else if allExplicit {
-			_, _ = hasher.Write([]byte(strconv.Itoa(len(idem))))
-			_, _ = hasher.Write([]byte(":"))
-			_, _ = hasher.Write([]byte(idem))
-			rawEntry, _ := json.Marshal(entry)
-			_, _ = hasher.Write([]byte(":"))
-			_, _ = hasher.Write([]byte(strconv.Itoa(len(rawEntry))))
-			_, _ = hasher.Write([]byte(":"))
-			_, _ = hasher.Write(rawEntry)
+		rawEntry, err := json.Marshal(entry)
+		if err != nil {
+			return fmt.Errorf("encode batch op %d: %w", i, err)
 		}
+		prepared = append(prepared, preparedOp{entry: entry, rawBytes: rawEntry, idem: idem})
 	}
 
-	req := map[string]any{
-		"keyspace": ksRef,
-		"ops":      ops,
+	start := 0
+	for start < len(prepared) {
+		end := start
+		chunkBytes := 0
+		for end < len(prepared) && (end-start) < maxBatchOps {
+			opBytes := len(prepared[end].rawBytes) + 64
+			if end > start && chunkBytes+opBytes > maxBatchPayloadBytes {
+				break
+			}
+			chunkBytes += opBytes
+			end++
+		}
+		chunk := prepared[start:end]
+		if len(chunk) == 1 {
+			if err := s.writeSingle(ctx, client, ksRef, batch[start:end]); err != nil {
+				return err
+			}
+			start = end
+			continue
+		}
+		ops := make([]map[string]any, 0, len(chunk))
+		hasher := sha256.New()
+		allExplicit := true
+		for _, item := range chunk {
+			ops = append(ops, item.entry)
+			if item.idem == "" {
+				allExplicit = false
+			} else if allExplicit {
+				_, _ = hasher.Write([]byte(strconv.Itoa(len(item.idem))))
+				_, _ = hasher.Write([]byte(":"))
+				_, _ = hasher.Write([]byte(item.idem))
+				_, _ = hasher.Write([]byte(":"))
+				_, _ = hasher.Write([]byte(strconv.Itoa(len(item.rawBytes))))
+				_, _ = hasher.Write([]byte(":"))
+				_, _ = hasher.Write(item.rawBytes)
+			}
+		}
+		req := map[string]any{
+			"keyspace": ksRef,
+			"ops":      ops,
+		}
+		if allExplicit {
+			req["idempotency_key"] = "rpc-" + hex.EncodeToString(hasher.Sum(nil)[:16])
+		}
+		if _, err := client.Batch(ctx, req); err != nil {
+			return err
+		}
+		start = end
 	}
-	if allExplicit {
-		req["idempotency_key"] = "rpc-" + hex.EncodeToString(hasher.Sum(nil)[:16])
-	}
-	_, err := client.Batch(ctx, req)
-	return err
+	return nil
 }
 
 func (s *strataOutput) extractOp(

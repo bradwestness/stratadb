@@ -77,6 +77,11 @@ type strataInput struct {
 	latestAnchored   map[string]bool
 }
 
+const (
+	maxInputBatchSize = 1000
+	minPollInterval   = 10 * time.Millisecond
+)
+
 func newStrataInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
 	base, err := parseBaseClientConfig(conf)
 	if err != nil {
@@ -102,12 +107,15 @@ func newStrataInput(conf *service.ParsedConfig, mgr *service.Resources) (service
 	if err != nil {
 		return nil, err
 	}
-	if batchSize < 1 {
-		batchSize = 100
+	if batchSize < 1 || batchSize > maxInputBatchSize {
+		return nil, fmt.Errorf("batch_size must be between 1 and %d (got %d)", maxInputBatchSize, batchSize)
 	}
 	pollInterval, err := conf.FieldDuration("poll_interval")
 	if err != nil {
 		return nil, err
+	}
+	if pollInterval < minPollInterval {
+		return nil, fmt.Errorf("poll_interval must be >= %s (got %s)", minPollInterval, pollInterval)
 	}
 	emitEnvelope, err := conf.FieldBool("emit_envelope")
 	if err != nil {

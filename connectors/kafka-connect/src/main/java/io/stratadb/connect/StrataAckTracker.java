@@ -13,6 +13,9 @@ import org.apache.kafka.connect.source.SourceRecord;
  * across multiple topic partitions or consecutive poll batches.
  */
 final class StrataAckTracker {
+    /** Maximum unacknowledged records tracked in memory before {@link StrataSourceTask#poll()} pauses. */
+    static final int MAX_IN_FLIGHT_RECORDS = 10_000;
+
     private static final class PendingRecord {
         final String partitionId;
         CursorPos commitCursor;
@@ -119,6 +122,14 @@ final class StrataAckTracker {
             committedCheckpoints.merge(
                     e.getKey(), e.getValue(), (prev, next) -> next.isAfter(prev) ? next : prev);
         }
+    }
+
+    synchronized int inFlightCount() {
+        return byRecord.size();
+    }
+
+    synchronized boolean isBackpressured() {
+        return byRecord.size() >= MAX_IN_FLIGHT_RECORDS;
     }
 
     synchronized void clear() {
