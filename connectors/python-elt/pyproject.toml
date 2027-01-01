@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stratadb-elt"
+version = "1.0.0rc1"
+description = "StrataDB Python ELT connectors: dlt incremental source and Airbyte Protocol stdio source built on stratadb-client."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "stratadb-client>=1.0.0rc1",
+]
+
+[project.optional-dependencies]
+dlt = ["dlt>=1.4.0"]
+
+[project.scripts]
+stratadb-airbyte = "stratadb_elt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stratadb_elt*"]

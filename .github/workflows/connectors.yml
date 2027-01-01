@@ -93,3 +93,33 @@ jobs:
           STRATA_LIVE_TEST_URL=http://127.0.0.1:18097 \
             java -cp "/tmp/strata-kc-test:connectors/kafka-connect/target/classes:$(cat /tmp/kc.cp)" \
             io.stratadb.connect.StrataKafkaConnectTest
+
+  python-elt:
+    name: Python ELT Connector (dlt & Airbyte)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run offline unit tests & CLI smoke check
+        run: |
+          PYTHONPATH=sdks/python:connectors/python-elt python3 -W error -m unittest discover -s connectors/python-elt/tests -v
+          PYTHONPATH=sdks/python:connectors/python-elt python3 -W error -m stratadb_elt.cli spec | grep -q '"SPEC"'
+
+      - name: Live integration test against strata-node
+        run: |
+          cargo build --bin strata-node
+          ./target/debug/strata-node dev --in-memory --listen-addr 127.0.0.1:17096 --http-addr 127.0.0.1:18096 &
+          strata_pid=$!
+          trap 'kill -TERM "$strata_pid" 2>/dev/null; wait "$strata_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18096/readyz >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          PYTHONPATH=sdks/python:connectors/python-elt \
+            STRATA_LIVE_TEST_URL=http://127.0.0.1:18096 \
+            python3 -m unittest discover -s connectors/python-elt/tests -v
