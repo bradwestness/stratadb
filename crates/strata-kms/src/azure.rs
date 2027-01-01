@@ -1,5 +1,6 @@
 //! Azure Key Vault REST API (`wrapkey` / `unwrapkey`, `api-version=7.4`) adapter.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,8 +9,8 @@ use strata_node::security::{DEK_LEN, KeyManagementService, SecurityError, Wrappe
 
 use crate::codec::{base64url_decode, base64url_encode, decode_exact_dek};
 use crate::http::{
-    DEFAULT_KMS_TIMEOUT, KmsHttpClient, provider_http_error, validate_key_resource_path,
-    validate_kms_endpoint,
+    DEFAULT_KMS_TIMEOUT, KmsHttpClient, check_allowed_decrypt_key_id, provider_http_error,
+    validate_azure_key_id, validate_kms_endpoint,
 };
 use crate::{KmsError, KmsSecret, TokenProvider};
 
@@ -49,6 +50,8 @@ pub struct AzureKeyVaultConfig {
     pub access_token: Option<KmsSecret>,
     /// Optional dynamic token provider for Managed Identity token rotation.
     pub token_provider: Option<TokenProvider>,
+    /// Optional trusted `key_id` allowlist enforced on `unwrap_dek` (empty allows any `key_id`).
+    pub allowed_decrypt_key_ids: BTreeSet<String>,
     /// Outbound HTTP timeout (defaults to 10 seconds).
     pub timeout: Duration,
     /// Allow plain `http://` endpoints (strictly for local emulators/tests).
@@ -64,6 +67,7 @@ impl AzureKeyVaultConfig {
             algorithm: AzureWrapAlgorithm::default(),
             access_token: None,
             token_provider: None,
+            allowed_decrypt_key_ids: BTreeSet::new(),
             timeout: DEFAULT_KMS_TIMEOUT,
             allow_http: false,
         }
@@ -78,6 +82,7 @@ pub struct AzureKeyVaultKms {
     algorithm: AzureWrapAlgorithm,
     access_token: Option<KmsSecret>,
     token_provider: Option<TokenProvider>,
+    allowed_decrypt_key_ids: BTreeSet<String>,
     http: KmsHttpClient,
 }
 
@@ -92,6 +97,7 @@ impl AzureKeyVaultKms {
             algorithm: cfg.algorithm,
             access_token: cfg.access_token,
             token_provider: cfg.token_provider,
+            allowed_decrypt_key_ids: cfg.allowed_decrypt_key_ids,
             http,
         })
     }
@@ -119,11 +125,10 @@ impl AzureKeyVaultKms {
     }
 
     fn post_key_op(&self, key_id: &str, op: &str, value_b64url: &str) -> Result<Vec<u8>, KmsError> {
-        let normalized = key_id.trim_start_matches('/');
-        validate_key_resource_path(normalized, "Azure Key Vault key_id")?;
+        validate_azure_key_id(key_id)?;
         let token = self.bearer_token()?;
         let url = format!(
-            "{}/keys/{normalized}/{op}?api-version={AZURE_API_VERSION}",
+            "{}/keys/{key_id}/{op}?api-version={AZURE_API_VERSION}",
             self.vault_url
         );
         let body = serde_json::to_vec(&json!({
@@ -168,6 +173,11 @@ impl KeyManagementService for AzureKeyVaultKms {
         if wrapped.wrapped_key.is_empty() {
             return Err(KmsError::Config("wrapped DEK must be non-empty".to_owned()).into());
         }
+        check_allowed_decrypt_key_id(
+            &self.allowed_decrypt_key_ids,
+            &wrapped.key_id,
+            "Azure Key Vault",
+        )?;
         let plain = self.post_key_op(
             &wrapped.key_id,
             "unwrapkey",

@@ -28,6 +28,7 @@ pub(super) struct HttpRequest {
     pub(super) path: String,
     pub(super) auth_header: Option<String>,
     pub(super) accept_header: Option<String>,
+    pub(super) content_type_header: Option<String>,
     pub(super) origin_header: Option<String>,
     pub(super) body: Vec<u8>,
 }
@@ -37,6 +38,18 @@ impl HttpRequest {
         self.accept_header
             .as_deref()
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+    }
+
+    /// Returns `true` when `Content-Type` is `application/json` or `application/connect+json`
+    /// (ignoring optional parameters such as `; charset=utf-8`), blocking CORS-safelisted
+    /// media types (`text/plain`, `application/x-www-form-urlencoded`, `multipart/form-data`).
+    pub(super) fn has_json_content_type(&self) -> bool {
+        let Some(raw) = self.content_type_header.as_deref() else {
+            return false;
+        };
+        let media_type = raw.split(';').next().unwrap_or("").trim();
+        media_type.eq_ignore_ascii_case("application/json")
+            || media_type.eq_ignore_ascii_case("application/connect+json")
     }
 }
 
@@ -83,6 +96,7 @@ struct ParsedHeaders {
     transfer_encoding: Option<String>,
     auth_header: Option<String>,
     accept_header: Option<String>,
+    content_type_header: Option<String>,
     origin_header: Option<String>,
     seen_host: bool,
 }
@@ -119,42 +133,70 @@ fn apply_header_line(
     if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(HttpReadError::bad_request("invalid HTTP header name"));
     }
-    let key = k;
-    let val = v.trim();
-    if key.eq_ignore_ascii_case("content-length") {
-        if headers.content_length.is_some() {
-            return Err(HttpReadError::bad_request(
-                "duplicate Content-Length header",
-            ));
+    apply_parsed_header(k, v.trim(), headers)
+}
+
+fn apply_parsed_header(
+    key: &str,
+    val: &str,
+    headers: &mut ParsedHeaders,
+) -> std::result::Result<(), HttpReadError> {
+    match key.to_ascii_lowercase().as_str() {
+        "content-length" => apply_content_length(val, headers),
+        "transfer-encoding" => {
+            if let Some(existing) = headers.transfer_encoding.as_mut() {
+                existing.push(',');
+                existing.push_str(val);
+            } else {
+                headers.transfer_encoding = Some(val.to_owned());
+            }
+            Ok(())
         }
-        let parsed = val
-            .parse::<usize>()
-            .map_err(|_| HttpReadError::bad_request("invalid Content-Length header"))?;
-        headers.content_length = Some(parsed);
-    } else if key.eq_ignore_ascii_case("transfer-encoding") {
-        if let Some(existing) = headers.transfer_encoding.as_mut() {
-            existing.push(',');
-            existing.push_str(val);
-        } else {
-            headers.transfer_encoding = Some(val.to_owned());
+        "authorization" => {
+            if headers.auth_header.is_some() {
+                return Err(HttpReadError::bad_request(
+                    "multiple Authorization headers are not permitted",
+                ));
+            }
+            headers.auth_header = Some(val.to_owned());
+            Ok(())
         }
-    } else if key.eq_ignore_ascii_case("authorization") {
-        if headers.auth_header.is_some() {
-            return Err(HttpReadError::bad_request(
-                "multiple Authorization headers are not permitted",
-            ));
+        "accept" => {
+            headers.accept_header = Some(val.to_owned());
+            Ok(())
         }
-        headers.auth_header = Some(val.to_owned());
-    } else if key.eq_ignore_ascii_case("accept") {
-        headers.accept_header = Some(val.to_owned());
-    } else if key.eq_ignore_ascii_case("origin") {
-        headers.origin_header = Some(val.to_owned());
-    } else if key.eq_ignore_ascii_case("host") {
-        if headers.seen_host {
-            return Err(HttpReadError::bad_request("duplicate Host header"));
+        "content-type" => {
+            headers.content_type_header = Some(val.to_owned());
+            Ok(())
         }
-        headers.seen_host = true;
+        "origin" => {
+            headers.origin_header = Some(val.to_owned());
+            Ok(())
+        }
+        "host" => {
+            if headers.seen_host {
+                return Err(HttpReadError::bad_request("duplicate Host header"));
+            }
+            headers.seen_host = true;
+            Ok(())
+        }
+        _ => Ok(()),
     }
+}
+
+fn apply_content_length(
+    val: &str,
+    headers: &mut ParsedHeaders,
+) -> std::result::Result<(), HttpReadError> {
+    if headers.content_length.is_some() {
+        return Err(HttpReadError::bad_request(
+            "duplicate Content-Length header",
+        ));
+    }
+    let parsed = val
+        .parse::<usize>()
+        .map_err(|_| HttpReadError::bad_request("invalid Content-Length header"))?;
+    headers.content_length = Some(parsed);
     Ok(())
 }
 
@@ -190,6 +232,7 @@ pub(super) async fn read_http_request<S: AsyncRead + Unpin>(
         path,
         auth_header: headers.auth_header,
         accept_header: headers.accept_header,
+        content_type_header: headers.content_type_header,
         origin_header: headers.origin_header,
         body,
     }))
@@ -310,13 +353,17 @@ async fn read_body_incremental<S: AsyncRead + Unpin>(
 
 /// Resolves the `Access-Control-Allow-Origin` header value against `allowed_origins`.
 ///
-/// An empty allowlist preserves the backwards-compatible wildcard (`*`). When an explicit
-/// allowlist is configured, only matching origins (or `*` if explicitly listed) are emitted.
+/// An empty allowlist defaults to same-origin (no `Access-Control-Allow-Origin` header emitted).
+/// When an explicit allowlist is configured, only matching origins (or `*` if explicitly listed)
+/// are emitted.
 pub(super) fn resolve_cors_origin<'a>(
     allowed_origins: &[String],
     request_origin: Option<&'a str>,
 ) -> Option<&'a str> {
-    if allowed_origins.is_empty() || allowed_origins.iter().any(|o| o == "*") {
+    if allowed_origins.is_empty() {
+        return None;
+    }
+    if allowed_origins.iter().any(|o| o == "*") {
         return Some("*");
     }
     let origin = request_origin.map(str::trim).filter(|s| !s.is_empty())?;
@@ -419,71 +466,5 @@ pub(super) async fn write_http_response<S: AsyncWrite + Unpin>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn run_timed_write_returns_err_on_timeout_and_shutdown() {
-        let (_tx, mut rx) = watch::channel(false);
-        let err = run_timed_write_with_timeout(&mut rx, Duration::from_millis(10), async {
-            std::future::pending::<std::io::Result<()>>().await
-        })
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("timed out"));
-
-        let (tx2, mut rx2) = watch::channel(true);
-        let err2 = run_timed_write_with_timeout(&mut rx2, Duration::from_secs(1), async {
-            std::future::pending::<std::io::Result<()>>().await
-        })
-        .await
-        .unwrap_err();
-        drop(tx2);
-        assert!(err2.to_string().contains("shutting down"));
-    }
-
-    #[tokio::test]
-    async fn chunked_request_decodes_and_rejects_smuggling_and_unknown_te() {
-        let raw = b"POST /test HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let mut reader = BufReader::new(&raw[..]);
-        let req = read_http_request(&mut reader)
-            .await
-            .unwrap()
-            .expect("request");
-        assert_eq!(req.body, b"hello world");
-
-        let both = b"POST /test HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        let mut r2 = BufReader::new(&both[..]);
-        let err2 = read_http_request(&mut r2).await.err().unwrap();
-        assert_eq!(err2.status, 400);
-
-        let gzip = b"POST /test HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
-        let mut r3 = BufReader::new(&gzip[..]);
-        let err3 = read_http_request(&mut r3).await.err().unwrap();
-        assert_eq!(err3.status, 501);
-
-        let dup_host = b"GET /healthz HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n";
-        let mut r4 = BufReader::new(&dup_host[..]);
-        let err4 = read_http_request(&mut r4).await.err().unwrap();
-        assert_eq!(err4.status, 400);
-        assert!(err4.message.contains("duplicate Host"));
-    }
-
-    #[test]
-    fn resolve_cors_origin_enforces_allowlist_and_defaults_to_wildcard() {
-        assert_eq!(
-            resolve_cors_origin(&[], Some("https://a.example")),
-            Some("*")
-        );
-        let allow = vec!["https://app.example".to_owned()];
-        assert_eq!(
-            resolve_cors_origin(&allow, Some("https://app.example")),
-            Some("https://app.example")
-        );
-        assert_eq!(
-            resolve_cors_origin(&allow, Some("https://evil.example")),
-            None
-        );
-        assert_eq!(resolve_cors_origin(&allow, None), None);
-    }
-}
+#[path = "wire_tests.rs"]
+mod tests;

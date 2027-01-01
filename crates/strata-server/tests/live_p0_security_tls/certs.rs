@@ -143,12 +143,47 @@ RbXCIR7g4/XEiMLIxUUYxA1PDumhRANCAATUVy2Ratq6XP4cR4TawFkbBlORbz8D
 uvJjBAR5sgZUMq8/y76ogpW2D48qXkxXzSnFTwsT/KVMPMylINmvlsxx
 -----END PRIVATE KEY-----";
 
+pub(crate) const TEST_PEER_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBbzCCARWgAwIBAgIBATAKBggqhkjOPQQDAjAeMRwwGgYDVQQDDBNzdHJhdGEt
+dGVzdC1wZWVyLWNhMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTUwNjEwMDAwMDAwWjAe
+MRwwGgYDVQQDDBNzdHJhdGEtdGVzdC1wZWVyLWNhMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAEfhsyQxUmfU1CJDwZtnjVX3GB7umFWQm4/Ox8Wn9k+gAY30cLZ22E
+pdujLtgH+zikn+19ccubOmaSiLL1PvqjO6NCMEAwHQYDVR0OBBYEFHrVtAMVdeot
+X9LysVZPra+QFvYcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoG
+CCqGSM49BAMCA0gAMEUCIQC+iU19ofVVPcZTtLeby7w8Rqxrt2Qty2hv/b+Pjyty
+iwIgTAQHt1sCYSk9xPTrh2/PjVrSO+PEoqR+F3Bib+egAuA=
+-----END CERTIFICATE-----";
+
+pub(crate) const TEST_PEER_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIBAjAKBggqhkjOPQQDAjAeMRwwGgYDVQQDDBNzdHJhdGEt
+dGVzdC1wZWVyLWNhMCAXDTIwMDEwMTAwMDAwMFoYDzIwOTUwNjEwMDAwMDAwWjAb
+MRkwFwYDVQQDDBBzdHJhdGEtdGVzdC1wZWVyMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEfniua6xue6ULGrgsDlaAje5gYz3mFszPNLQe9dT/VSyGwb94TSlsH66m
+9sdWA+U+DxzpSs2m0bB8ngAvPcS3BqNVMFMwGgYDVR0RBBMwEYIJbG9jYWxob3N0
+hwR/AAABMAkGA1UdEwQCMAAwCwYDVR0PBAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUF
+BwMBBggrBgEFBQcDAjAKBggqhkjOPQQDAgNIADBFAiAWkODSAjaWhZ4zNR+ZVtZR
+83yZbRjakv5IasZwAXhYXwIhAJNzZKens6lj9SA7953ejn16hNL4rMlBEIbjY52J
+6r9D
+-----END CERTIFICATE-----";
+
+pub(crate) const TEST_PEER_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxBHMFjFQypmMwyHQ
++vFLa4j2UoMdsAJrNn+ril/CiyuhRANCAAR+eK5rrG57pQsauCwOVoCN7mBjPeYW
+zM80tB711P9VLIbBv3hNKWwfrqb2x1YD5T4PHOlKzabRsHyeAC89xLcG
+-----END PRIVATE KEY-----";
+
 pub(crate) struct TlsPaths {
     pub(crate) ca: PathBuf,
     pub(crate) srv_crt: PathBuf,
     pub(crate) srv_key: PathBuf,
     pub(crate) cli_crt: PathBuf,
     pub(crate) cli_key: PathBuf,
+    pub(crate) peer_ca: PathBuf,
+    pub(crate) peer_crt: PathBuf,
+    pub(crate) peer_key: PathBuf,
 }
 
 pub(crate) fn write_tls_fixtures(dir: &Path) -> TlsPaths {
@@ -158,11 +193,17 @@ pub(crate) fn write_tls_fixtures(dir: &Path) -> TlsPaths {
         srv_key: dir.join("server.key"),
         cli_crt: dir.join("client.crt"),
         cli_key: dir.join("client.key"),
+        peer_ca: dir.join("peer-ca.crt"),
+        peer_crt: dir.join("peer.crt"),
+        peer_key: dir.join("peer.key"),
     };
     std::fs::write(&paths.ca, TEST_CA_PEM).expect("ca");
     std::fs::write(&paths.srv_crt, TEST_SERVER_CERT_PEM).expect("srv crt");
     std::fs::write(&paths.srv_key, TEST_SERVER_KEY_PEM).expect("srv key");
     std::fs::write(&paths.cli_crt, TEST_CLIENT_CERT_PEM).expect("cli crt");
     std::fs::write(&paths.cli_key, TEST_CLIENT_KEY_PEM).expect("cli key");
+    std::fs::write(&paths.peer_ca, TEST_PEER_CA_PEM).expect("peer ca");
+    std::fs::write(&paths.peer_crt, TEST_PEER_CERT_PEM).expect("peer crt");
+    std::fs::write(&paths.peer_key, TEST_PEER_KEY_PEM).expect("peer key");
     paths
 }

@@ -238,8 +238,18 @@ pub fn build_peer_client_tls(
         .as_ref()
         .or(effective.cert_path.as_ref())
         .context("peer TLS requires client_ca_path or cert_path")?;
-    let ca_pem = std::fs::read(ca_path)
+    let mut ca_pem = std::fs::read(ca_path)
         .with_context(|| format!("read peer CA cert {}", ca_path.display()))?;
+    if let Some(srv_ca) = server_tls.client_ca_path.as_ref()
+        && srv_ca != ca_path
+    {
+        let extra = std::fs::read(srv_ca)
+            .with_context(|| format!("read server CA cert {}", srv_ca.display()))?;
+        if !ca_pem.ends_with(b"\n") {
+            ca_pem.push(b'\n');
+        }
+        ca_pem.extend_from_slice(&extra);
+    }
     let (client_cert_pem, client_key_pem) = match (&effective.cert_path, &effective.key_path) {
         (Some(c), Some(k)) => (
             Some(std::fs::read(c).with_context(|| format!("read peer cert {}", c.display()))?),

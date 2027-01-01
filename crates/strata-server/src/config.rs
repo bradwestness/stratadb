@@ -181,7 +181,8 @@ pub struct NetworkConfig {
     /// Built-in Web Console mode served at `GET /` (`observability`, `full`, or `disabled`).
     #[serde(default)]
     pub web_ui: WebUiMode,
-    /// Optional CORS `Access-Control-Allow-Origin` allowlist (empty defaults to `*`).
+    /// Optional CORS `Access-Control-Allow-Origin` allowlist (empty defaults to same-origin;
+    /// set `["*"]` explicitly to permit any browser origin).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cors_allowed_origins: Vec<String>,
 }

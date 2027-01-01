@@ -18,30 +18,33 @@ use super::DrError;
 /// Maximum pending items buffered in one [`DualUploadMirror`] queue.
 pub const MAX_MIRROR_QUEUE: usize = 10_000;
 
+const MIRRORED_PATH_MARKERS: &[&str] = &[
+    "/segments/",
+    "/history/",
+    "/sst/",
+    "/manifests/m-",
+    "/manifests/cuts/",
+    "/journal-cuts/",
+    "/catalogs/",
+    "/keyspace_ids/",
+    "/routing/v-",
+    "/pitr/",
+    "/audit/",
+    "/degraded/",
+    "/head/v-",
+    "/schema/v-",
+    "/access/v-",
+];
+
 /// Returns `true` when `path` belongs to the DR-mirrored subset defined by `specs/formats.md` §5.4.
 ///
 /// Mirrors immutable data/metadata artifacts (`segments/`, `history/`, `sst/`, `manifests/m-`,
-/// `routing/v-`, `pitr/`, `audit/`, `degraded/`) and explicitly excludes ephemeral cluster state
-/// (`cluster/nodes/`, `leases/`, `consumers/`, `fences/`, `advice/`, mutable `head`/`schema` keys).
+/// `routing/v-`, `pitr/`, `audit/`, `degraded/`, `head/v-`, `schema/v-`, `access/v-`) and
+/// explicitly excludes ephemeral cluster state (`cluster/nodes/`, `leases/`, `consumers/`,
+/// `fences/`, `advice/`, mutable `head`/`schema`/`_access` keys).
 #[must_use]
 pub fn should_mirror_path(path: &str) -> bool {
-    if is_excluded_volatile_path(path) {
-        return false;
-    }
-    path.contains("/segments/")
-        || path.contains("/history/")
-        || path.contains("/sst/")
-        || path.contains("/manifests/m-")
-        || path.contains("/manifests/cuts/")
-        || path.contains("/journal-cuts/")
-        || path.contains("/catalogs/")
-        || path.contains("/keyspace_ids/")
-        || path.contains("/routing/v-")
-        || path.contains("/pitr/")
-        || path.contains("/audit/")
-        || path.contains("/degraded/")
-        || path.contains("/head/v-")
-        || path.contains("/schema/v-")
+    !is_excluded_volatile_path(path) && MIRRORED_PATH_MARKERS.iter().any(|m| path.contains(m))
 }
 
 fn is_excluded_volatile_path(path: &str) -> bool {
@@ -53,6 +56,7 @@ fn is_excluded_volatile_path(path: &str) -> bool {
         || path.contains("/advice/")
         || path.ends_with("/head")
         || path.ends_with("/schema.json")
+        || path.ends_with("/_access.json")
         || path.ends_with("/routing/current")
         || path.ends_with("/manifests/current")
 }
@@ -91,6 +95,28 @@ pub fn versioned_schema_mirror_path(
     validate_segment_id(keyspace)?;
     ObjectPath::parse(format!(
         "gen-{generation}/keyspaces/{namespace}/{keyspace}/schema/v-{schema_version:020}-{state_version:020}.json"
+    ))
+    .map_err(|e| DrError::InvalidPath(e.to_string()))
+}
+
+/// Builds the immutable versioned snapshot path for a namespace RBAC access policy
+/// (`gen-{g}/catalog/{ns}/access/v-{version:020}.json`).
+pub fn versioned_access_mirror_path(
+    generation: u64,
+    namespace: &str,
+    version: u64,
+) -> Result<ObjectPath, DrError> {
+    if generation == 0 {
+        return Err(DrError::InvalidPath("generation must be >= 1".to_owned()));
+    }
+    if version == 0 {
+        return Err(DrError::InvalidPath(
+            "access version must be >= 1".to_owned(),
+        ));
+    }
+    validate_segment_id(namespace)?;
+    ObjectPath::parse(format!(
+        "gen-{generation}/catalog/{namespace}/access/v-{version:020}.json"
     ))
     .map_err(|e| DrError::InvalidPath(e.to_string()))
 }
@@ -191,6 +217,25 @@ impl DualUploadMirror {
             schema_version,
             state_version,
         )?;
+        let key = mirror_path.as_str().to_owned();
+        self.insert_item(
+            key,
+            MirrorItem::Snapshot {
+                mirror_path,
+                payload: json_payload,
+            },
+        )
+    }
+
+    /// Enqueues a versioned immutable snapshot of a namespace RBAC policy.
+    pub fn enqueue_access_snapshot(
+        &mut self,
+        generation: u64,
+        namespace: &str,
+        version: u64,
+        json_payload: Bytes,
+    ) -> Result<bool, DrError> {
+        let mirror_path = versioned_access_mirror_path(generation, namespace, version)?;
         let key = mirror_path.as_str().to_owned();
         self.insert_item(
             key,

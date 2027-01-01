@@ -328,3 +328,69 @@ async fn partial_startup_failure_does_not_leak_grpc_port_or_journal_lock() {
     node.shutdown().await.expect("shutdown");
     drop(occupied_http);
 }
+
+#[tokio::test]
+async fn external_client_mtls_cert_cannot_invoke_peer_replication_with_or_without_peer_tls() {
+    // 1. With separate client CA and peer CA, a client cert signed by client CA MUST be rejected
+    // by PeerReplication with UNAUTHENTICATED (no cross-CA bypass).
+    let (_dir, n1, n2) = start_mtls_two_node_cluster().await;
+    let ch = Channel::from_shared(n1.endpoint_uri())
+        .expect("uri")
+        .tls_config(mtls_client_tls())
+        .expect("tls")
+        .connect()
+        .await
+        .expect("connect");
+    let mut peer = PeerReplicationClient::new(ch);
+    let err = peer
+        .probe(peer_v1::ProbeRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 99,
+            ..peer_v1::ProbeRequest::default()
+        })
+        .await
+        .expect_err("external client mTLS cert must not authorize PeerReplication");
+    assert_eq!(err.code(), Code::Unauthenticated);
+    n1.shutdown().await.expect("shutdown n1");
+    n2.shutdown().await.expect("shutdown n2");
+
+    // 2. With client mTLS enabled and peer_tls disabled, a non-admin client mTLS cert MUST NOT
+    // bypass RBAC via client_ca fallback; PeerReplication must require cluster admin.
+    let dir2 = TempDir::new().expect("tempdir");
+    let paths = write_tls_fixtures(dir2.path());
+    let mut cfg = dev_config("mtls-nopeer".into(), "local".into(), dir2.path(), true);
+    "127.0.0.1:0".clone_into(&mut cfg.network.listen_addr);
+    cfg.network.security = Some(Box::new(SecurityConfig {
+        tls: TlsConfig {
+            cert_path: Some(paths.srv_crt),
+            key_path: Some(paths.srv_key),
+            client_ca_path: Some(paths.ca),
+            require_client_cert: true,
+            server_name: Some("localhost".to_owned()),
+        },
+        auth: AuthConfig {
+            mode: AuthMode::Mtls,
+            ..AuthConfig::default()
+        },
+        ..SecurityConfig::default()
+    }));
+    let single = RunningNode::start(cfg).await.expect("start single mtls");
+    let ch2 = Channel::from_shared(single.endpoint_uri())
+        .expect("uri2")
+        .tls_config(mtls_client_tls())
+        .expect("tls2")
+        .connect()
+        .await
+        .expect("connect2");
+    let mut peer2 = PeerReplicationClient::new(ch2);
+    let err2 = peer2
+        .probe(peer_v1::ProbeRequest {
+            partition_id: "p0".to_owned(),
+            epoch: 99,
+            ..peer_v1::ProbeRequest::default()
+        })
+        .await
+        .expect_err("non-admin client mTLS cert must not bypass PeerReplication RBAC");
+    assert_eq!(err2.code(), Code::PermissionDenied);
+    single.shutdown().await.expect("shutdown single");
+}

@@ -350,3 +350,85 @@ async fn standby_read_replica_skips_stfn_fences_in_segments_prefix() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn dr_mirror_and_promote_region_preserve_latest_rbac_access_revocations() {
+    let region_a = MemoryObjectStore::new(Redundancy::MultiZone);
+    let region_b = MemoryObjectStore::new(Redundancy::MultiZone);
+    let pid = "0000000000000001";
+    let clock = TestClock(10_000_000);
+    seed_region_a_stateless(&region_a, pid, 9_000_000).await;
+
+    // Seed v1 (grant) and v2 (revocation) immutable RBAC snapshots on Region A.
+    let v1_policy = crate::security::NamespaceAccess {
+        read: BTreeSet::from(["old.reader".to_owned(), "kept.reader".to_owned()]),
+        write: BTreeSet::new(),
+        admin: BTreeSet::from(["ns.admin".to_owned()]),
+    };
+    let v2_policy = crate::security::NamespaceAccess {
+        read: BTreeSet::from(["kept.reader".to_owned()]),
+        write: BTreeSet::new(),
+        admin: BTreeSet::from(["ns.admin".to_owned()]),
+    };
+    let v1_path = super::versioned_access_mirror_path(1, "default", 1).unwrap();
+    let v2_path = super::versioned_access_mirror_path(1, "default", 2).unwrap();
+    assert!(super::should_mirror_path(v1_path.as_str()));
+    assert!(!super::should_mirror_path(
+        "gen-1/catalog/default/_access.json"
+    ));
+
+    region_a
+        .put(
+            &v1_path,
+            Bytes::from(serde_json::to_vec(&v1_policy).unwrap()),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+    region_a
+        .put(
+            &v2_path,
+            Bytes::from(serde_json::to_vec(&v2_policy).unwrap()),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+
+    let mut mirror = DualUploadMirror::default();
+    super::drain_primary_to_standby(&region_a, &region_b, &mut mirror)
+        .await
+        .expect("drain");
+
+    let report = promote_region(
+        &region_b,
+        &PromoteRegionRequest {
+            region_id: "region-b".to_owned(),
+            current_generation: NonZeroU64::MIN,
+            target_owner_node_id: "node-b1".to_owned(),
+            new_replicas: BTreeSet::from(["node-b1".to_owned()]),
+            active_region_endpoint: None,
+            reason: "dr rbac promotion test".to_owned(),
+            dry_run: false,
+        },
+        &clock,
+        AuditActor::local_operator(),
+    )
+    .await
+    .expect("promote");
+    assert_eq!(report.new_generation, 2);
+
+    // Promoted gen-2 live _access.json and immutable access/v-1 MUST reflect v2 revocation!
+    let live_gen2 =
+        strata_substrate::ObjectPath::parse("gen-2/catalog/default/_access.json").unwrap();
+    let promoted_raw = region_b
+        .get(&live_gen2, None)
+        .await
+        .expect("gen-2 _access.json");
+    let promoted: crate::security::NamespaceAccess =
+        serde_json::from_slice(&promoted_raw.bytes).expect("decode promoted policy");
+    assert_eq!(promoted, v2_policy);
+    assert!(!promoted.read.contains("old.reader"));
+
+    let snap_gen2 = super::versioned_access_mirror_path(2, "default", 1).unwrap();
+    assert!(region_b.head(&snap_gen2).await.is_ok());
+}

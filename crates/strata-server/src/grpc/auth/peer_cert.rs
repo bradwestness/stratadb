@@ -88,13 +88,12 @@ pub(super) fn load_cert_verifiers(
     } else {
         None
     };
-    let peer = if sec.peer_tls.require_client_cert || sec.tls.require_client_cert {
+    let peer = if sec.peer_tls.require_client_cert {
         let ca = sec
             .peer_tls
             .client_ca_path
             .as_ref()
-            .or(sec.tls.client_ca_path.as_ref())
-            .context("missing peer client_ca_path")?;
+            .context("missing peer_tls.client_ca_path")?;
         Some(CertChainVerifier(build_client_cert_verifier(ca)?))
     } else {
         None

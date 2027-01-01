@@ -72,7 +72,7 @@ require_client_cert = true
 [network.security.peer_tls]
 cert_path = "/etc/strata/peer.crt"
 key_path = "/etc/strata/peer.key"
-client_ca_path = "/etc/strata/ca.crt"
+client_ca_path = "/etc/strata/peer-ca.crt"
 require_client_cert = true
 
 [network.security.auth]
@@ -131,4 +131,10 @@ fn security_config_rejects_incomplete_tls_mtls_and_oidc_configs() {
     peer_mtls_with_server_tls.peer_tls.client_ca_path = Some(PathBuf::from("/tmp/ca.crt"));
     peer_mtls_with_server_tls.peer_tls.require_client_cert = true;
     assert!(peer_mtls_with_server_tls.validate().is_ok());
+
+    // Sharing the exact same client_ca_path between client mTLS and peer mTLS must be rejected.
+    let mut shared_ca_mtls = peer_mtls_with_server_tls;
+    shared_ca_mtls.tls.require_client_cert = true;
+    shared_ca_mtls.tls.client_ca_path = Some(PathBuf::from("/tmp/ca.crt"));
+    assert!(shared_ca_mtls.validate().is_err());
 }

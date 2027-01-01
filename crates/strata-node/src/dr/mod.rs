@@ -34,7 +34,8 @@ use crate::sst::manifest::ManifestError;
 
 pub use mirror::{
     DualUploadMirror, MAX_MIRROR_QUEUE, MirrorFlushReport, MirrorItem, MirrorStats,
-    should_mirror_path, versioned_head_mirror_path, versioned_schema_mirror_path,
+    should_mirror_path, versioned_access_mirror_path, versioned_head_mirror_path,
+    versioned_schema_mirror_path,
 };
 pub use orchestrator::{
     FreezeRegionReport, PromoteRegionReport, PromoteRegionRequest, SwitchoverReport,

@@ -10,16 +10,22 @@ use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError};
 use crate::catalog::KeyspaceSchema;
 use crate::coord::PartitionHead;
 use crate::ops::{AuditAction, AuditActor, AuditRecord, write_audit_record};
+use crate::security::NamespaceAccess;
 
 use super::DrError;
-use super::mirror::{DualUploadMirror, should_mirror_path, versioned_schema_mirror_path};
+use super::mirror::{
+    DualUploadMirror, should_mirror_path, versioned_access_mirror_path,
+    versioned_schema_mirror_path,
+};
 
 pub(super) type SchemaTargets = BTreeMap<(String, String), ((u64, u64), ObjectPath)>;
+pub(super) type AccessTargets = BTreeMap<String, (u64, ObjectPath)>;
 
 #[derive(Default)]
 pub(super) struct PromotionTargets {
     pub(super) heads: BTreeMap<String, (u64, ObjectPath)>,
     pub(super) schemas: SchemaTargets,
+    pub(super) access: AccessTargets,
 }
 
 /// Drains all eligible immutable objects, latest partition heads, and latest schemas from
@@ -51,31 +57,68 @@ async fn enqueue_primary_path_for_drain<P: ObjectStore>(
 ) -> Result<(), DrError> {
     let raw = path.as_str();
     if let Some(pid) = parse_live_head_path(raw) {
-        let obj = primary.get(&path, None).await?;
-        let head: PartitionHead = serde_json::from_slice(&obj.bytes)
-            .map_err(|e| DrError::InvalidPath(format!("decode head {raw}: {e}")))?;
-        if head.revision > 0 {
-            let _ = mirror.enqueue_head_snapshot(pid, head.revision, obj.bytes)?;
-        }
-        return Ok(());
+        return enqueue_live_head_for_drain(primary, mirror, &path, pid).await;
     }
     if let Some((gen_num, ns, ks)) = parse_live_schema_path(raw) {
-        let obj = primary.get(&path, None).await?;
-        let schema: KeyspaceSchema = serde_json::from_slice(&obj.bytes)
-            .map_err(|e| DrError::InvalidPath(format!("decode schema {raw}: {e}")))?;
-        let _ = mirror.enqueue_schema_snapshot(
-            gen_num,
-            ns,
-            ks,
-            schema.schema_version.get(),
-            schema.state_version.get(),
-            obj.bytes,
-        )?;
-        return Ok(());
+        return enqueue_live_schema_for_drain(primary, mirror, &path, gen_num, ns, ks).await;
+    }
+    if let Some((gen_num, ns)) = parse_live_access_path(raw) {
+        return enqueue_live_access_for_drain(primary, mirror, &path, gen_num, ns).await;
     }
     if should_mirror_path(raw) {
         let _ = mirror.enqueue_immutable(path)?;
     }
+    Ok(())
+}
+
+async fn enqueue_live_head_for_drain<P: ObjectStore>(
+    primary: &P,
+    mirror: &mut DualUploadMirror,
+    path: &ObjectPath,
+    pid: &str,
+) -> Result<(), DrError> {
+    let obj = primary.get(path, None).await?;
+    let head: PartitionHead = serde_json::from_slice(&obj.bytes)
+        .map_err(|e| DrError::InvalidPath(format!("decode head {}: {e}", path.as_str())))?;
+    if head.revision > 0 {
+        let _ = mirror.enqueue_head_snapshot(pid, head.revision, obj.bytes)?;
+    }
+    Ok(())
+}
+
+async fn enqueue_live_schema_for_drain<P: ObjectStore>(
+    primary: &P,
+    mirror: &mut DualUploadMirror,
+    path: &ObjectPath,
+    gen_num: u64,
+    ns: &str,
+    ks: &str,
+) -> Result<(), DrError> {
+    let obj = primary.get(path, None).await?;
+    let schema: KeyspaceSchema = serde_json::from_slice(&obj.bytes)
+        .map_err(|e| DrError::InvalidPath(format!("decode schema {}: {e}", path.as_str())))?;
+    let _ = mirror.enqueue_schema_snapshot(
+        gen_num,
+        ns,
+        ks,
+        schema.schema_version.get(),
+        schema.state_version.get(),
+        obj.bytes,
+    )?;
+    Ok(())
+}
+
+async fn enqueue_live_access_for_drain<P: ObjectStore>(
+    primary: &P,
+    mirror: &mut DualUploadMirror,
+    path: &ObjectPath,
+    gen_num: u64,
+    ns: &str,
+) -> Result<(), DrError> {
+    let obj = primary.get(path, None).await?;
+    let _access: NamespaceAccess = serde_json::from_slice(&obj.bytes)
+        .map_err(|e| DrError::InvalidPath(format!("decode access {}: {e}", path.as_str())))?;
+    let _ = mirror.enqueue_access_snapshot(gen_num, ns, 1, obj.bytes)?;
     Ok(())
 }
 
@@ -85,6 +128,7 @@ pub(super) async fn discover_promotion_targets<S: ObjectStore>(
 ) -> Result<PromotionTargets, DrError> {
     let paths = list_all_paths(store).await?;
     let gen_prefix = format!("gen-{prev_gen}/keyspaces/");
+    let access_prefix = format!("gen-{prev_gen}/catalog/");
     let mut out = PromotionTargets::default();
     for path in paths {
         let s = path.as_str();
@@ -99,9 +143,38 @@ pub(super) async fn discover_promotion_targets<S: ObjectStore>(
             if replace {
                 out.schemas.insert(scope, (ver, path));
             }
+        } else if let Some((ns, ver)) = parse_access_target_any(s, &access_prefix) {
+            let replace = out.access.get(&ns).is_none_or(|(cur, _)| ver > *cur);
+            if replace {
+                out.access.insert(ns, (ver, path));
+            }
         }
     }
     Ok(out)
+}
+
+pub(super) async fn promote_access_policies<S: ObjectStore>(
+    store: &S,
+    access_targets: &AccessTargets,
+    new_gen: NonZeroU64,
+) -> Result<(), DrError> {
+    for (ns, (_, src_path)) in access_targets {
+        let obj = store.get(src_path, None).await?;
+        let policy: NamespaceAccess = serde_json::from_slice(&obj.bytes).map_err(|e| {
+            DrError::InvalidPath(format!("decode access {}: {e}", src_path.as_str()))
+        })?;
+        let encoded = Bytes::from(
+            serde_json::to_vec(&policy)
+                .map_err(|e| DrError::InvalidOrchestration(format!("encode access: {e}")))?,
+        );
+        let live_path =
+            ObjectPath::parse(format!("gen-{}/catalog/{ns}/_access.json", new_gen.get()))
+                .map_err(|e| DrError::InvalidPath(e.to_string()))?;
+        put_create_idempotent(store, &live_path, encoded.clone()).await?;
+        let ver_path = versioned_access_mirror_path(new_gen.get(), ns, 1)?;
+        put_create_idempotent(store, &ver_path, encoded).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn promote_schemas<S: ObjectStore>(
@@ -220,6 +293,26 @@ fn parse_live_schema_path(path: &str) -> Option<(u64, &str, &str)> {
         .or_else(|| tail.strip_prefix("keyspaces/"))?;
     let (ns, ks) = ks_tail.strip_suffix("/schema.json")?.split_once('/')?;
     (!ns.is_empty() && !ks.is_empty() && !ks.contains('/')).then_some((gen_num, ns, ks))
+}
+
+fn parse_live_access_path(path: &str) -> Option<(u64, &str)> {
+    let rest = path.strip_prefix("gen-")?;
+    let (gen_s, tail) = rest.split_once('/')?;
+    let gen_num = gen_s.parse::<u64>().ok().filter(|&g| g >= 1)?;
+    let ns = tail
+        .strip_prefix("catalog/")?
+        .strip_suffix("/_access.json")?;
+    (!ns.is_empty() && !ns.contains('/')).then_some((gen_num, ns))
+}
+
+fn parse_access_target_any(path: &str, access_prefix: &str) -> Option<(String, u64)> {
+    let rest = path.strip_prefix(access_prefix)?;
+    if let Some(ns) = rest.strip_suffix("/_access.json") {
+        return (!ns.is_empty() && !ns.contains('/')).then_some((ns.to_owned(), 0));
+    }
+    let (ns, tail) = rest.split_once("/access/v-")?;
+    let ver = tail.strip_suffix(".json")?.parse::<u64>().ok()?;
+    (!ns.is_empty() && !ns.contains('/') && ver >= 1).then_some((ns.to_owned(), ver))
 }
 
 fn parse_versioned_head_any(path: &str) -> Option<(String, u64)> {

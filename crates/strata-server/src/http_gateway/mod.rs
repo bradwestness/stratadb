@@ -367,6 +367,25 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await;
     }
+    if req.method == "POST" && !req.has_json_content_type() {
+        let resp = HttpResponse::json(
+            415,
+            "Unsupported Media Type",
+            &serde_json::json!({
+                "code": "InvalidArgument",
+                "reason": "UNSUPPORTED_MEDIA_TYPE",
+                "message": "POST RPCs require Content-Type: application/json",
+            }),
+        );
+        return write_http_response(
+            &mut stream,
+            &resp,
+            &ctx.cors_allowed_origins,
+            req_origin,
+            &mut shutdown_rx,
+        )
+        .await;
+    }
     if let Some(res) =
         try_serve_sse_route(&mut stream, &ctx, &req, auth, &sse_limit, &mut shutdown_rx).await
     {

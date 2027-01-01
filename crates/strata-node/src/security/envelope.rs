@@ -1,5 +1,6 @@
 //! Standard chunked `AES-256-GCM` envelope framing (`STEN` v1, `specs/formats.md` §3.5).
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -180,13 +181,25 @@ impl EnvelopeHeader {
 /// Standard chunked `AES-256-GCM` envelope cipher backed by any [`KeyManagementService`].
 pub struct EnvelopeCipher<K: KeyManagementService> {
     kms: K,
+    allowed_decrypt_key_ids: Option<BTreeSet<String>>,
 }
 
 impl<K: KeyManagementService> EnvelopeCipher<K> {
     /// Creates an [`EnvelopeCipher`] wrapping `kms`.
     #[must_use]
     pub const fn new(kms: K) -> Self {
-        Self { kms }
+        Self {
+            kms,
+            allowed_decrypt_key_ids: None,
+        }
+    }
+
+    /// Restricts decryption to envelope headers whose `key_id` appears in `allowed`,
+    /// failing closed before invoking [`KeyManagementService::unwrap_dek`].
+    #[must_use]
+    pub fn with_allowed_decrypt_key_ids(mut self, allowed: BTreeSet<String>) -> Self {
+        self.allowed_decrypt_key_ids = Some(allowed);
+        self
     }
 
     /// Returns a reference to the underlying KMS implementation.
@@ -291,6 +304,14 @@ impl<K: KeyManagementService> EnvelopeCipher<K> {
             return Err(SecurityError::Crypto(
                 "chunk range exceeds envelope".to_owned(),
             ));
+        }
+        if let Some(allowed) = &self.allowed_decrypt_key_ids
+            && !allowed.contains(&header.key_id)
+        {
+            return Err(SecurityError::Crypto(format!(
+                "untrusted envelope key_id {:?}",
+                header.key_id
+            )));
         }
         let mut dek = self.kms.unwrap_dek(&WrappedDek {
             key_id: header.key_id.clone(),

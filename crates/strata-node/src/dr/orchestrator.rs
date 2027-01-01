@@ -16,8 +16,8 @@ use super::DrError;
 use super::materialize::{MaterializeParams, materialize_promoted_partition};
 use super::mirror::DualUploadMirror;
 use super::orchestrator_io::{
-    DrAuditEvent, discover_promotion_targets, drain_primary_to_standby, promote_schemas,
-    record_dr_audit, validate_non_empty,
+    DrAuditEvent, discover_promotion_targets, drain_primary_to_standby, promote_access_policies,
+    promote_schemas, record_dr_audit, validate_non_empty,
 };
 use super::replica::{StandbyReadReplica, StandbyReplicaConfig};
 use super::state::{
@@ -195,6 +195,7 @@ pub async fn promote_region<S: ObjectStore, C: Clock>(
 
     if !req.dry_run {
         promote_schemas(standby_store, &discovered.schemas, new_gen).await?;
+        promote_access_policies(standby_store, &discovered.access, new_gen).await?;
         advance_cluster_generation(standby_store, new_gen.get(), &req.region_id, now_us).await?;
         let next_state = RegionDrState {
             region_id: req.region_id.clone(),

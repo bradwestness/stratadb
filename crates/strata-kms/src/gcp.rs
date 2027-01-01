@@ -1,5 +1,6 @@
 //! Google Cloud KMS REST v1 adapter (`:encrypt` / `:decrypt`).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -8,8 +9,8 @@ use strata_node::security::{DEK_LEN, KeyManagementService, SecurityError, Wrappe
 
 use crate::codec::{base64_decode, base64_encode, decode_exact_dek};
 use crate::http::{
-    DEFAULT_KMS_TIMEOUT, KmsHttpClient, provider_http_error, validate_key_resource_path,
-    validate_kms_endpoint,
+    DEFAULT_KMS_TIMEOUT, KmsHttpClient, check_allowed_decrypt_key_id, provider_http_error,
+    validate_gcp_key_resource, validate_kms_endpoint,
 };
 use crate::{KmsError, KmsSecret, TokenProvider};
 
@@ -24,6 +25,8 @@ pub struct GcpKmsConfig {
     pub access_token: Option<KmsSecret>,
     /// Optional dynamic token provider (e.g., GCE metadata / workload identity refresher).
     pub token_provider: Option<TokenProvider>,
+    /// Optional trusted `key_id` allowlist enforced on `unwrap_dek` (empty allows any `key_id`).
+    pub allowed_decrypt_key_ids: BTreeSet<String>,
     /// Outbound HTTP timeout (defaults to 10 seconds).
     pub timeout: Duration,
     /// Allow plain `http://` endpoints (strictly for local emulators/tests).
@@ -36,6 +39,7 @@ impl Default for GcpKmsConfig {
             endpoint: None,
             access_token: None,
             token_provider: None,
+            allowed_decrypt_key_ids: BTreeSet::new(),
             timeout: DEFAULT_KMS_TIMEOUT,
             allow_http: false,
         }
@@ -50,6 +54,7 @@ pub struct GcpKms {
     base_url: String,
     access_token: Option<KmsSecret>,
     token_provider: Option<TokenProvider>,
+    allowed_decrypt_key_ids: BTreeSet<String>,
     http: KmsHttpClient,
 }
 
@@ -66,6 +71,7 @@ impl GcpKms {
             base_url,
             access_token: cfg.access_token,
             token_provider: cfg.token_provider,
+            allowed_decrypt_key_ids: cfg.allowed_decrypt_key_ids,
             http,
         })
     }
@@ -95,10 +101,9 @@ impl GcpKms {
     }
 
     fn post_action(&self, key_id: &str, action: &str, body: Vec<u8>) -> Result<Vec<u8>, KmsError> {
-        let normalized = key_id.trim_start_matches('/');
-        validate_key_resource_path(normalized, "GCP KMS key_id")?;
+        validate_gcp_key_resource(key_id)?;
         let token = self.bearer_token()?;
-        let url = format!("{}/v1/{normalized}:{action}", self.base_url);
+        let url = format!("{}/v1/{key_id}:{action}", self.base_url);
         let headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             ("authorization".to_owned(), format!("Bearer {token}")),
@@ -138,6 +143,7 @@ impl KeyManagementService for GcpKms {
         if wrapped.wrapped_key.is_empty() {
             return Err(KmsError::Config("wrapped DEK must be non-empty".to_owned()).into());
         }
+        check_allowed_decrypt_key_id(&self.allowed_decrypt_key_ids, &wrapped.key_id, "GCP KMS")?;
         let body = serde_json::to_vec(&json!({
             "ciphertext": base64_encode(&wrapped.wrapped_key),
         }))

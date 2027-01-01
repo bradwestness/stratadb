@@ -1,5 +1,6 @@
 //! `HashiCorp` Vault Transit Secrets Engine adapter (`/v1/{mount}/encrypt/{key}` & `decrypt`).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -8,8 +9,8 @@ use strata_node::security::{DEK_LEN, KeyManagementService, SecurityError, Wrappe
 
 use crate::codec::{base64_decode, base64_encode, decode_exact_dek};
 use crate::http::{
-    DEFAULT_KMS_TIMEOUT, KmsHttpClient, provider_http_error, validate_key_resource_path,
-    validate_kms_endpoint,
+    DEFAULT_KMS_TIMEOUT, KmsHttpClient, check_allowed_decrypt_key_id, provider_http_error,
+    validate_kms_endpoint, validate_vault_key_id, validate_vault_mount,
 };
 use crate::{KmsError, KmsSecret, TokenProvider};
 
@@ -28,6 +29,8 @@ pub struct HashiCorpVaultConfig {
     pub token: Option<KmsSecret>,
     /// Optional dynamic token provider (e.g., Vault `AppRole` / Kubernetes auth refresher).
     pub token_provider: Option<TokenProvider>,
+    /// Optional trusted `key_id` allowlist enforced on `unwrap_dek` (empty allows any `key_id`).
+    pub allowed_decrypt_key_ids: BTreeSet<String>,
     /// Outbound HTTP timeout (defaults to 10 seconds).
     pub timeout: Duration,
     /// Allow plain `http://` endpoints (strictly for local dev/emulators).
@@ -44,6 +47,7 @@ impl HashiCorpVaultConfig {
             namespace: None,
             token: None,
             token_provider: None,
+            allowed_decrypt_key_ids: BTreeSet::new(),
             timeout: DEFAULT_KMS_TIMEOUT,
             allow_http: false,
         }
@@ -57,6 +61,7 @@ pub struct HashiCorpVaultKms {
     namespace: Option<String>,
     token: Option<KmsSecret>,
     token_provider: Option<TokenProvider>,
+    allowed_decrypt_key_ids: BTreeSet<String>,
     http: KmsHttpClient,
 }
 
@@ -66,7 +71,7 @@ impl HashiCorpVaultKms {
         let url = validate_kms_endpoint(&cfg.address, cfg.allow_http)?;
         let base_url = url.as_str().trim_end_matches('/').to_owned();
         let mount = cfg.mount.trim_matches('/').to_owned();
-        validate_key_resource_path(&mount, "Vault transit mount")?;
+        validate_vault_mount(&mount)?;
         let http = KmsHttpClient::new(cfg.timeout)?;
         Ok(Self {
             base_url,
@@ -74,6 +79,7 @@ impl HashiCorpVaultKms {
             namespace: cfg.namespace,
             token: cfg.token,
             token_provider: cfg.token_provider,
+            allowed_decrypt_key_ids: cfg.allowed_decrypt_key_ids,
             http,
         })
     }
@@ -101,15 +107,9 @@ impl HashiCorpVaultKms {
     }
 
     fn post_transit(&self, op: &str, key_id: &str, body: Vec<u8>) -> Result<Vec<u8>, KmsError> {
-        let normalized_key = key_id.trim_matches('/');
-        validate_key_resource_path(normalized_key, "Vault transit key_id")?;
-        if normalized_key.contains('/') {
-            return Err(KmsError::Config(
-                "Vault transit key_id must be a single key name without '/'".to_owned(),
-            ));
-        }
+        validate_vault_key_id(key_id)?;
         let token = self.vault_token()?;
-        let url = format!("{}/v1/{}/{op}/{normalized_key}", self.base_url, self.mount);
+        let url = format!("{}/v1/{}/{op}/{key_id}", self.base_url, self.mount);
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             ("x-vault-token".to_owned(), token),
@@ -153,6 +153,11 @@ impl KeyManagementService for HashiCorpVaultKms {
     }
 
     fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<[u8; DEK_LEN], SecurityError> {
+        check_allowed_decrypt_key_id(
+            &self.allowed_decrypt_key_ids,
+            &wrapped.key_id,
+            "HashiCorp Vault",
+        )?;
         let ciphertext = std::str::from_utf8(&wrapped.wrapped_key)
             .map_err(|_| KmsError::Config("Vault wrapped DEK must be valid UTF-8".to_owned()))?;
         if ciphertext.trim().is_empty() {
