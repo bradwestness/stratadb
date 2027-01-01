@@ -2032,7 +2032,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata-rust-catalog"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-client"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-cloud"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-host"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "rustix",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-keys"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "serde",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-kms"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "reqwest",
  "rustls",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-node"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-proto"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "prost",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-server"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-substrate"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "rand",

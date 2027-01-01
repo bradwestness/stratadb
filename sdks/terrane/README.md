@@ -25,7 +25,7 @@ confinement (`Only: alloc, clock, fs, net, rng` — zero console `io` in the lib
 
 ```bash
 # Pull the BLAKE3-verified Plate into your local Terrane OCI cache
-terrane plate pull ghcr.io/bradwestness/stratadb-terrane:0.4.0
+terrane plate pull ghcr.io/bradwestness/stratadb-terrane:1.0.0-rc.1
 ```
 
 Declare it in your Plate's `_plate.trn.v.md`:

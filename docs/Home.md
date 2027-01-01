@@ -22,4 +22,5 @@ StrataDB is a cloud-agnostic Rust database engineered around a simple thesis: yo
 - **[[Pluggable Substrates|substrates]]** — AWS S3, Azure Blob, GCS, Cloudflare R2, MinIO, local filesystem, and the `OS1`–`OS12` capability contract.
 - **[[Operations Guide|operations]]** — Failure modes (RPO/RTO), graduated backpressure, rolling upgrades, live tier-profile migrations, PITR, cross-cloud DR, and observability.
 - **[[Deterministic Simulation|simulation]]** — Virtual seams, seeded fault injection, and named safety/liveness invariants.
+- **[[Testing & Benchmarking|testing-and-benchmarking]]** — Load/soak benchmarking (`strata-bench`), 3-node RF=3 + S3 chaos verification, and emulator certification.
 - **[[Glossary & Naming|glossary]]** — Canonical StrataDB vocabulary, naming conventions, and terms we avoid.

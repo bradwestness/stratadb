@@ -65,6 +65,7 @@ jobs:
           cargo clippy -p stratadb-cloud -p stratadb-cli --features all-clouds --all-targets -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --lib
           cargo test --workspace
+          cargo test -p stratadb-cloud -p stratadb-cli --features all-clouds
 
       - name: Dry-run crate packaging check
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -73,6 +74,7 @@ jobs:
             --exclude strata-sim \
             --exclude strata-conformance \
             --exclude strata-code-quality \
+            --exclude strata-bench \
             --locked
 
       - name: Authenticate with crates.io (Trusted Publishing)
@@ -92,6 +94,7 @@ jobs:
             stratadb-substrate
             stratadb-proto
             stratadb-node
+            stratadb-kms
             stratadb-host
             stratadb-cloud
             stratadb-server
@@ -221,8 +224,9 @@ jobs:
           echo "PyPI package version: ${pkg_version}"
           if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
             tag_version="${REF_NAME#v}"
-            if [[ "$tag_version" != "$pkg_version" ]]; then
-              echo "::error::Tag ${REF_NAME} does not match sdks/python/pyproject.toml version ${pkg_version}"
+            expected_pep440="$(python3 -c 'import re, sys; v = sys.argv[1]; v = re.sub(r"-alpha\.([0-9]+)$", r"a\1", v); v = re.sub(r"-beta\.([0-9]+)$", r"b\1", v); v = re.sub(r"-rc\.([0-9]+)$", r"rc\1", v); print(v)' "$tag_version")"
+            if [[ "$expected_pep440" != "$pkg_version" ]]; then
+              echo "::error::Tag ${REF_NAME} (PEP 440: ${expected_pep440}) does not match sdks/python/pyproject.toml version ${pkg_version}"
               exit 1
             fi
           fi
@@ -372,6 +376,7 @@ jobs:
           mkdir -p /tmp/strata-jvm-test
           javac -d /tmp/strata-jvm-test sdks/jvm/src/main/java/io/stratadb/client/*.java sdks/jvm/src/test/java/io/stratadb/client/*.java
           java -cp /tmp/strata-jvm-test io.stratadb.client.StrataSdkTest
+          java -cp /tmp/strata-jvm-test io.stratadb.client.StrataCompetingTest
           mvn -B -f sdks/jvm/pom.xml package
 
       - name: Deploy cc.westness:stratadb-client to GitHub Packages
@@ -401,6 +406,22 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Verify release version matches Cargo.toml
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            tag_version="${REF_NAME#v}"
+            if [[ "$tag_version" != "$ws_version" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match Cargo.toml workspace version ${ws_version}"
+              exit 1
+            fi
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -595,11 +616,17 @@ jobs:
           for file in /tmp/digests/*; do
             sources+=("ghcr.io/bradwestness/stratadb-emulator@sha256:$(basename "$file")")
           done
-          docker buildx imagetools create \
-            -t "ghcr.io/bradwestness/stratadb-emulator:${ws_version}" \
-            -t "ghcr.io/bradwestness/stratadb-emulator:${minor_version}" \
-            -t "ghcr.io/bradwestness/stratadb-emulator:latest" \
-            "${sources[@]}"
+          if [[ "$ws_version" == *-* ]]; then
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb-emulator:${ws_version}" \
+              "${sources[@]}"
+          else
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb-emulator:${ws_version}" \
+              -t "ghcr.io/bradwestness/stratadb-emulator:${minor_version}" \
+              -t "ghcr.io/bradwestness/stratadb-emulator:latest" \
+              "${sources[@]}"
+          fi
 
   build-binaries:
     name: Build Release Binaries (${{ matrix.target }})
@@ -708,6 +735,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify release version matches Cargo.toml
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n1)"
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == v* ]]; then
+            tag_version="${REF_NAME#v}"
+            if [[ "$tag_version" != "$ws_version" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match Cargo.toml workspace version ${ws_version}"
+              exit 1
+            fi
+          fi
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -809,11 +852,17 @@ jobs:
           for file in /tmp/prod-digests/*; do
             sources+=("ghcr.io/bradwestness/stratadb@sha256:$(basename "$file")")
           done
-          docker buildx imagetools create \
-            -t "ghcr.io/bradwestness/stratadb:${ws_version}" \
-            -t "ghcr.io/bradwestness/stratadb:${minor_version}" \
-            -t "ghcr.io/bradwestness/stratadb:latest" \
-            "${sources[@]}"
+          if [[ "$ws_version" == *-* ]]; then
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb:${ws_version}" \
+              "${sources[@]}"
+          else
+            docker buildx imagetools create \
+              -t "ghcr.io/bradwestness/stratadb:${ws_version}" \
+              -t "ghcr.io/bradwestness/stratadb:${minor_version}" \
+              -t "ghcr.io/bradwestness/stratadb:latest" \
+              "${sources[@]}"
+          fi
 
   publish-terrane:
     name: Verify & Publish Terrane SDK Plate to GHCR
@@ -856,7 +905,9 @@ jobs:
           set -euo pipefail
           ws_version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' ../../Cargo.toml | head -n1)"
           terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:${ws_version}" --plates-dir plates
-          terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:latest" --plates-dir plates
+          if [[ "$ws_version" != *-* ]]; then
+            terrane plate push stratadb "ghcr.io/bradwestness/stratadb-terrane:latest" --plates-dir plates
+          fi
 
   github-release:
     name: Create GitHub Release & Attach Binaries
@@ -885,9 +936,22 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          version="${TAG#v}"
+          notes_file="$(mktemp)"
+          awk -v ver="## [${version}]" '
+            index($0, ver) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$notes_file"
+          prerelease_args=()
+          if [[ "$version" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "GitHub Release ${TAG} already exists; uploading missing/updated assets."
             gh release upload "$TAG" release-assets/* --clobber
+          elif [[ -s "$notes_file" ]]; then
+            gh release create "$TAG" release-assets/* --title "StrataDB ${TAG}" --notes-file "$notes_file" "${prerelease_args[@]}"
           else
-            gh release create "$TAG" release-assets/* --title "StrataDB ${TAG}" --generate-notes
+            gh release create "$TAG" release-assets/* --title "StrataDB ${TAG}" --generate-notes "${prerelease_args[@]}"
           fi

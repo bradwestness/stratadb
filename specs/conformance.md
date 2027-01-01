@@ -1,6 +1,6 @@
 # StrataDB Cross-Language Conformance Suite
 
-Authoritative design and scenario catalogue for the cross-language SDK conformance harness verifying that every StrataDB SDK (Rust, TypeScript, Go, Python, C#/.NET, Java/Kotlin) satisfies [client-behavior.md](client-behavior.md), [proto.md](proto.md), and [formats.md](formats.md) identically.
+Authoritative design and scenario catalogue for the cross-language SDK conformance harness verifying that every StrataDB SDK (Rust, TypeScript, Go, Python, C#/.NET, Java/Kotlin, Terrane) satisfies [client-behavior.md](client-behavior.md), [proto.md](proto.md), and [formats.md](formats.md) identically.
 
 ## 1. Harness Architecture
 
@@ -60,6 +60,7 @@ Each language runner implements a thin stateless loop reading commands on `stdin
 | **Conditional writes** | `CW` | `CW-01`..`CW-04` | `if_version` match/mismatch (`VersionConflict` details), `if_not_exists` (`if_version = 0`), CEL patch `condition` (`ConditionFailed`), atomic `Batch` rollback on partial condition failure. |
 | **CEL filtering** | `CEL` | `CEL-01`..`CEL-04` | `doc.*` and `key[i]` predicates, cross-type numeric comparisons (`int`/`decimal`/`float`), missing-field runtime error counting (`filter_errors` + single client warning), server-side reduction of returned bytes vs `DocumentBatch.examined`. |
 | **Consumer groups & leases** | `LS` | `LS-00`..`LS-07` | Single-instance & multi-instance floor/ceil lease balancing, 30 s (compressed) clock-free lease expiry on crash, atomic `Batch` lease lineage handoff on split, graceful release on stop, `ListConsumers` lag & `drop_pending` warning, automatic `run_consumer_cleanup` idle drop & `recreated = true` on restart (`LS-07`). |
+| **Competing consumers** | `CC` | `CC-01`..`CC-04` | Brokerless `StrataFeed::Consume` (`KEY_STICKY` / `UNORDERED`) scaling `N >> partitions` across KEDA workers, crash lease redelivery, graceful `Drain` attempt refund, poison dead-lettering, and KEDA Prometheus lag/in-flight gauges. |
 | **Field naming & numbers** | `FN` | `FN-01`..`FN-07` | `camelCase`, `snake_case`, `PascalCase`, and `exact` round-trips across every language pair; decimal precision & exponent parsing; UTF-8 preservation; duplicate-key rejection. |
 | **Position expiry** | `PE` | `PE-01`..`PE-06` | `expire_before` hook triggers `PositionExpired` stopping feed by default (`Stop`); opt-in `restart_from_earliest` and `restart_from_now` log warning, increment metric, record `{from, to}` in lease `gaps`, and resume cleanly (including across split descendants). |
 | **Error mapping & fail-closed** | `EX` | `EX-01`..`EX-06` | Missing keyspace (`1` attempt), client-side `2 MiB` document pre-check (`LimitExceeded`), all final & retryable status codes mapped without leaking gRPC types, `validate_on_start` true vs false (`EX-06`), proxy `rewrite_stream`/`rewrite_response` injecting `0` (`UNSPECIFIED`) enums proving fail-closed behavior (`EX-05`). |

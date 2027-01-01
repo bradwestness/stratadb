@@ -28,15 +28,15 @@
         </button>
       </div>
       <pre class="code-block"><code id="quickstart-code"><span class="tok-cm"># 1. Start a zero-config local dev node (persists to .strata-local/store)</span>
-cargo run -p strata-server -- dev
+cargo run -p stratadb-server -- dev
 
 <span class="tok-cm"># 2. Certify any directory or cloud bucket against OS1–OS11 and generate strata.toml</span>
-cargo run -p strata-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
-cargo run -p strata-server -- start --config /tmp/strata.toml
+cargo run -p stratadb-cli -- init --store file:///tmp/strata-demo --output /tmp/strata.toml
+cargo run -p stratadb-server -- start --config /tmp/strata.toml
 
 <span class="tok-cm"># 3. Or boot directly against S3, Cloudflare R2, GCS, or Azure Blob via STRATA_STORE_URL</span>
 <span class="tok-ty">STRATA_STORE_URL</span>=<span class="tok-str">"s3://my-bucket?region=us-west-2"</span> \
-  cargo run -p strata-server --features all-clouds -- start</code></pre>
+  cargo run -p stratadb-server --features all-clouds -- start</code></pre>
     </div>
   </div>
 </section>

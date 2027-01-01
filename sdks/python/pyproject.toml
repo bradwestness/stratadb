@@ -1,6 +1,6 @@
 [project]
 name = "stratadb-client"
-version = "0.4.0"
+version = "1.0.0rc1"
 description = "Zero-dependency Python SDK for StrataDB (Connect/HTTP-JSON client, canonical key tuple codec, field encryptor, and change-feed processor)"
 readme = "README.md"
 license = { text = "MIT" }

@@ -2011,7 +2011,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata-bench"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "strata-code-quality"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "strata-conformance"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "strata-sim"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "rand 0.9.5",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-cli"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-client"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-cloud"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-host"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-keys"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "serde",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-kms"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "reqwest",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-node"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-proto"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-server"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "stratadb-substrate"
-version = "0.4.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "rand 0.9.5",

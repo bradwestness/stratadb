@@ -38,9 +38,10 @@
           <span>Commit Log = Change Feed</span>
         </h3>
         <p>
-          Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead.
-          Partition splits remain transparent via log lineage, and every delete emits a tombstone with the
-          previous document.
+          Unlimited pull consumers track their own cursors with zero server-side replication-slot overhead,
+          or scale out <code>N &gt;&gt; partitions</code> with brokerless competing consumers (<code>Consume</code>)
+          and KEDA. Partition splits remain transparent via log lineage, and every delete emits a tombstone
+          with the previous document.
         </p>
       </article>
 

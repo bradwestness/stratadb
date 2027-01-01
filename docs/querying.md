@@ -81,29 +81,57 @@ And with `orders` keyed by `(region, customer_id, order_id, line_id)`:
 - `("us-west", "cust-42", order_id, *)` fetches an entire order and all of its line items in a single partition scan (one transaction group).
 - `("us-west", "cust-42", *, *)` fetches a customer's complete order history in one contiguous range.
 
-## Rust Client Examples (Target Phase 7 Ergonomics)
+## Rust Client Examples (`stratadb-client`)
 
 ### Concurrent Guarded JSON Patch (No Read-Modify-Write Loops)
 
 Different services can patch independent fields of the same product document concurrently without overwriting each other:
 
 ```rust
-let product_key = Key::tuple(["electronics", "audio", "acoustix", "pro-5", "sku-4821"]);
+let ks = KeyspaceRef::new("default", "products");
+let product_key = [
+    KeyElement::str("electronics"),
+    KeyElement::str("audio"),
+    KeyElement::str("acoustix"),
+    KeyElement::str("pro-5"),
+    KeyElement::str("sku-4821"),
+];
 
 // Warehouse service reserves stock atomically with a CEL precondition
-products
-    .patch(&product_key)
-    .increment("/inventory/us_west", -2)
-    .when("doc.inventory.us_west >= 2 && doc.status == 'active'")
-    .send()
+client
+    .patch(
+        &ks,
+        &product_key,
+        &[PatchOp::IncrementInt {
+            path: "/inventory/us_west".to_owned(),
+            delta: -2,
+        }],
+        PatchOptions {
+            precondition_cel: Some(
+                "doc.inventory.us_west >= 2 && doc.status == 'active'".to_owned(),
+            ),
+            ..PatchOptions::default()
+        },
+    )
     .await?;
 
 // Pricing service updates price independently without contending with inventory updates
-products
-    .patch(&product_key)
-    .set("/price_cents", 29900)
-    .set("/promo_badge", "spring-sale")
-    .send()
+client
+    .patch(
+        &ks,
+        &product_key,
+        &[
+            PatchOp::Set {
+                path: "/price_cents".to_owned(),
+                json_value: Bytes::from_static(b"29900"),
+            },
+            PatchOp::Set {
+                path: "/promo_badge".to_owned(),
+                json_value: Bytes::from_static(br#""spring-sale""#),
+            },
+        ],
+        PatchOptions::default(),
+    )
     .await?;
 ```
 
@@ -112,25 +140,32 @@ products
 ```rust
 // Find all in-stock Acoustix electronics under $350 across every category
 let pattern = KeyPattern::new()
-    .eq("electronics")
+    .eq(KeyElement::str("electronics"))
     .any()            // skip-scan over categories
-    .eq("acoustix")
+    .eq(KeyElement::str("acoustix"))
     .any()
     .any();
 
-let page = products
-    .scan(pattern)
-    .filter("doc.price_cents < 35000 && doc.inventory.us_west > 0")
-    .with_metrics(true)
-    .limit(100)
-    .send()
+let page = client
+    .scan_all_partitions_with_metrics(
+        &ks,
+        &pattern,
+        ScanOptions {
+            filter_cel: Some(
+                "doc.price_cents < 35000 && doc.inventory.us_west > 0".to_owned(),
+            ),
+            populate_metrics: true,
+            limit: 100,
+            ..ScanOptions::default()
+        },
+    )
     .await?;
 
 // Inspect selectivity / index advice when tuning queries
 if let Some(metrics) = &page.metrics {
     println!(
         "examined={}, returned={}, seeks={}",
-        metrics.keys_examined, metrics.docs_returned, metrics.seeks
+        metrics.keys_examined, metrics.documents_returned, metrics.skip_seeks
     );
 }
 ```
@@ -140,16 +175,15 @@ if let Some(metrics) = &page.metrics {
 Delete up to `max_deletes` (default `256`, max `4,096`) live documents in a half-open key range `[start_key, end_key)` while atomically removing their local secondary index entries:
 
 ```rust
-let mut start = Some(vec![KeyElement::str("electronics"), KeyElement::str("legacy")]);
-let end = Some(vec![KeyElement::str("electronics"), KeyElement::str("legacy~")]);
-loop {
-    let res = client
-        .delete_range(&products_ks, start.as_deref(), end.as_deref(), 500, None)
+let start = [KeyElement::str("electronics"), KeyElement::str("legacy")];
+let end = [KeyElement::str("electronics"), KeyElement::str("legacy~")];
+let mut res = client
+    .delete_range(&products_ks, Some(&start), Some(&end), 500, None)
+    .await?;
+while res.has_more {
+    res = client
+        .delete_range_from_cursor(&products_ks, res.next_start_key, Some(&end), 500, None)
         .await?;
-    if !res.has_more {
-        break;
-    }
-    start = res.next_start_key_tuple;
 }
 ```
 
@@ -163,23 +197,21 @@ loop {
 
 ```rust
 // Brokerless competing consumer: 50 KEDA pods can process a 1-partition keyspace concurrently
-let mut consumer = CompetingFeedConsumer::new(
-    client.clone(),
-    orders_ks.clone(),
-    "fulfillment-workers",
-    "pod-fulfillment-7f9b",
-    CompetingConsumerConfig::default(), // ConsumeMode::KeySticky, 30s lease, 5 max attempts
-);
+let cfg = CompetingConsumerConfig::new("fulfillment-workers", "pod-fulfillment-7f9b")
+    .with_max_in_flight(16); // defaults: ConsumeMode::KeySticky, 30s lease, 5 max attempts
+let mut consumer = CompetingFeedConsumer::new(client.clone(), orders_ks.clone(), cfg);
 
-let outcome = consumer
-    .poll_and_process(16, |ev| async move {
-        // Process ev.change; returning Ok(()) acks, Err(msg) nacks/requeues (DLQ after max attempts)
-        handle_order_event(&ev.change).await
-    })
-    .await?;
+if let Some(batch) = consumer.next_batch().await? {
+    for ev in &batch {
+        match handle_order_event(&ev.change).await {
+            Ok(()) => consumer.ack(&ev.partition_id, vec![ev.delivery_id]).await?,
+            Err(msg) => consumer.nack(&ev.partition_id, ev.delivery_id, msg, false).await?,
+        }
+    }
+}
 
 // On Kubernetes SIGTERM / preStop: release in-flight leases with attempt refund
-consumer.drain().await?;
+consumer.drain().await;
 ```
 
 ```rust
