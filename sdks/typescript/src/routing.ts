@@ -36,15 +36,66 @@ export function validateTtlSeconds(ttlSeconds: number | undefined): void {
   }
 }
 
-/** Normalizes an endpoint URL by trimming trailing slashes. */
-export function normalizeEndpointUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+interface ParsedEndpoint {
+  readonly normalized: string;
+  readonly protocol: "http:" | "https:";
+  readonly host: string;
 }
 
-/** Returns true if `url` is a valid HTTP or HTTPS URL. */
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseValidatedEndpoint(raw: string): ParsedEndpoint | null {
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlOrSpace(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (
+    !parsed.hostname || parsed.username || parsed.password ||
+    parsed.search || parsed.hash ||
+    (parsed.pathname !== "" && parsed.pathname !== "/")
+  ) {
+    return null;
+  }
+  return {
+    normalized: parsed.origin,
+    protocol: parsed.protocol,
+    host: parsed.hostname.toLowerCase(),
+  };
+}
+
+/** Normalizes and validates an HTTP/HTTPS endpoint URL by trimming trailing slashes. */
+export function normalizeEndpointUrl(url: string): string {
+  const parsed = parseValidatedEndpoint(url);
+  if (!parsed) {
+    throw new StrataError(
+      "InvalidArgument",
+      `invalid StrataDB endpoint URL: ${url}`,
+      { reason: "INVALID_ENDPOINT" },
+    );
+  }
+  return parsed.normalized;
+}
+
+/** Returns true if `url` is a valid HTTP or HTTPS origin URL without userinfo/path/query/fragment. */
 export function isHttpEndpoint(url: string): boolean {
-  const lower = url.trim().toLowerCase();
-  return lower.startsWith("http://") || lower.startsWith("https://");
+  return parseValidatedEndpoint(url) !== null;
 }
 
 /** Computes full-jitter retry backoff (`50..2000 ms`, or `retryAfterMs * [1.0, 1.2]`). */
@@ -108,6 +159,8 @@ interface PartitionRouteCacheEntry {
 /** Tracks seed endpoints, per-node failure counts (2-failure failover), zone-aware routes, and 10 s index schema cache. */
 export class RoutingState {
   private readonly seeds: readonly string[];
+  private readonly trustedHosts: ReadonlySet<string>;
+  private readonly requireTls: boolean;
   private readonly clientZone?: string;
   private readonly failures = new Map<string, number>();
   private readonly routes = new Map<
@@ -124,13 +177,42 @@ export class RoutingState {
   ) {
     const all: string[] = [normalizeEndpointUrl(primaryUrl)];
     for (const ep of additionalEndpoints ?? []) {
-      const norm = normalizeEndpointUrl(ep);
-      if (norm.length > 0 && !all.includes(norm)) {
+      const trimmed = ep.trim();
+      if (trimmed.length === 0) continue;
+      const norm = normalizeEndpointUrl(trimmed);
+      if (!all.includes(norm)) {
         all.push(norm);
       }
     }
     this.seeds = all;
+    this.requireTls = all.some((s) => s.startsWith("https://"));
+    const hosts = new Set<string>();
+    for (const seed of all) {
+      const parsed = parseValidatedEndpoint(seed);
+      if (parsed) {
+        hosts.add(parsed.host);
+        if (
+          parsed.host === "localhost" || parsed.host === "127.0.0.1" ||
+          parsed.host === "[::1]"
+        ) {
+          hosts.add("localhost");
+          hosts.add("127.0.0.1");
+          hosts.add("[::1]");
+        }
+      }
+    }
+    this.trustedHosts = hosts;
     this.clientZone = zone && zone.trim().length > 0 ? zone.trim() : undefined;
+  }
+
+  /** Validates a server-supplied route/redirect endpoint against scheme, TLS non-downgrade, and trusted seed hosts. */
+  validateRouteEndpoint(raw: string | undefined): string | undefined {
+    if (!raw) return undefined;
+    const parsed = parseValidatedEndpoint(raw);
+    if (!parsed) return undefined;
+    if (this.requireTls && parsed.protocol !== "https:") return undefined;
+    if (!this.trustedHosts.has(parsed.host)) return undefined;
+    return parsed.normalized;
   }
 
   selectEndpoint(
@@ -196,9 +278,7 @@ export class RoutingState {
       if (rec.sealed === true) continue;
       const pid = typeof rec.partition_id === "string" ? rec.partition_id : "";
       const ownerRaw = typeof rec.owner_addr === "string" ? rec.owner_addr : "";
-      const ownerAddr = isHttpEndpoint(ownerRaw)
-        ? normalizeEndpointUrl(ownerRaw)
-        : "";
+      const ownerAddr = this.validateRouteEndpoint(ownerRaw) ?? "";
       const ownerZone = typeof rec.owner_zone === "string"
         ? rec.owner_zone
         : "";
@@ -211,11 +291,14 @@ export class RoutingState {
       const replicas: ReplicaEndpoint[] = [];
       for (let i = 0; i < repAddrs.length; i++) {
         const a = repAddrs[i];
-        if (typeof a === "string" && isHttpEndpoint(a)) {
+        const validAddr = typeof a === "string"
+          ? this.validateRouteEndpoint(a)
+          : undefined;
+        if (validAddr) {
           const z = typeof repZones[i] === "string"
             ? (repZones[i] as string)
             : "";
-          replicas.push({ addr: normalizeEndpointUrl(a), zone: z });
+          replicas.push({ addr: validAddr, zone: z });
         }
       }
       if (ownerAddr.length > 0 || replicas.length > 0) {

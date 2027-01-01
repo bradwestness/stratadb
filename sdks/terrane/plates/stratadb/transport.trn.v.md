@@ -64,9 +64,10 @@ JSON object payload while preserving all caller-supplied fields verbatim.
 - Unchecked: `payload normalization helper verified by unit and live conformance suites`
 
 ### `strata_post_rpc(c: StrataClient, path: bytes, payload_json: bytes, is_write: bool) -> StrataResult`
-Executes `POST <path>` against StrataDB with automatic 401 token refresh, redirect following,
-retry/backoff on transient 429/503/connection errors, fail-closed `UNSPECIFIED` enum detection,
-and strict `achieved_durability` verification when `is_write` requests `ARCHIVED` durability.
+Executes `POST <path>` against StrataDB with bearer token CRLF/control-character validation,
+automatic 401 token refresh, same-host/no-TLS-downgrade redirect following, retry/backoff on
+transient 429/503/connection errors, fail-closed `UNSPECIFIED` enum detection, and strict
+`achieved_durability` verification when `is_write` requests `ARCHIVED` durability.
 - When `c.closed`, returns `not result.ok`
 - Unchecked: `performs live HTTP/HTTPS RPC over net effect; verified by 7-language conformance suites`
 

@@ -162,6 +162,7 @@ public final class StrataSdkTest {
         StrataParityTest.runAll();
         StrataAdminTest.runAll();
         StrataQueryExtTest.runAll();
+        StrataSecurityPolicyTest.runAll();
 
         System.out.println("StrataSdkTest (JVM): ALL PASSED");
     }

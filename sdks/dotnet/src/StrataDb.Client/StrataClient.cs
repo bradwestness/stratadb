@@ -50,7 +50,10 @@ public sealed class StrataClient : IDisposable
         _tokens = new TokenCache(options.BearerToken, options.TokenProvider, options.TokenRefreshAhead);
         _routing = new StrataRoutingState(options.BaseUrl, options.AdditionalEndpoints, options.Zone);
         SerializerOptions = options.SerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web);
-        _http = new HttpClient { Timeout = options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(30) };
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(30),
+        };
     }
 
     public StrataClient(

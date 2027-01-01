@@ -4,9 +4,7 @@ import type { TokenCache } from "./auth.ts";
 import { mapHttpStatusToError, StrataError } from "./errors.ts";
 import {
   computeBackoffMs,
-  isHttpEndpoint,
   MAX_IMMEDIATE_REDIRECTS,
-  normalizeEndpointUrl,
   type RoutingState,
 } from "./routing.ts";
 
@@ -114,6 +112,7 @@ export class RpcTransport {
           method: "POST",
           headers,
           body: bodyText,
+          redirect: "error",
           signal: attemptController.signal,
         });
         const text = await resp.text();
@@ -166,6 +165,7 @@ export class RpcTransport {
             );
           }
           const redirected = extractRedirectEndpoint(
+            this.cfg.routing,
             parsed,
             err.redirectEndpoint,
           );
@@ -278,6 +278,7 @@ export class RpcTransport {
         method: "POST",
         headers,
         body: JSON.stringify({ keyspace: ksRef }),
+        redirect: "error",
         signal,
       });
       if (r.status === 200) {
@@ -291,24 +292,25 @@ export class RpcTransport {
 }
 
 function extractRedirectEndpoint(
+  routing: RoutingState,
   parsed: Record<string, unknown> | null,
   fallback?: string,
 ): string | undefined {
-  if (fallback && isHttpEndpoint(fallback)) {
-    return normalizeEndpointUrl(fallback);
+  const validFallback = routing.validateRouteEndpoint(fallback);
+  if (validFallback) {
+    return validFallback;
   }
   const notOwner = parsed?.not_owner as Record<string, unknown> | undefined;
   if (notOwner) {
-    if (
-      typeof notOwner.owner_node === "string" &&
-      isHttpEndpoint(notOwner.owner_node)
-    ) {
-      return normalizeEndpointUrl(notOwner.owner_node);
+    if (typeof notOwner.owner_node === "string") {
+      const validOwner = routing.validateRouteEndpoint(notOwner.owner_node);
+      if (validOwner) return validOwner;
     }
     if (Array.isArray(notOwner.replica_hints)) {
       for (const h of notOwner.replica_hints) {
-        if (typeof h === "string" && isHttpEndpoint(h)) {
-          return normalizeEndpointUrl(h);
+        if (typeof h === "string") {
+          const validHint = routing.validateRouteEndpoint(h);
+          if (validHint) return validHint;
         }
       }
     }

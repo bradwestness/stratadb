@@ -12,7 +12,7 @@ import (
 
 func TestSingleSeedFallbackNextAlternateSeedAndEviction(t *testing.T) {
 	const seed = "http://gateway:8080"
-	const deadOwner = "http://dead-node:8080"
+	const deadOwner = "http://gateway:8081"
 
 	r := newRoutingState(seed, nil, "")
 	r.updateRoutes("default/default", map[string]any{

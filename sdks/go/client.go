@@ -100,8 +100,12 @@ func NewClient(cfg ClientConfig) *Client {
 		validateOnStart:        cfg.ValidateOnStart,
 		preRegisteredKeyspaces: append([]string(nil), cfg.PreRegisteredKeyspaces...),
 		tokens:                 newTokenCache(cfg.BearerToken, cfg.TokenProvider, cfg.TokenRefreshAhead),
-		routing:                newRoutingState(baseURL, cfg.AdditionalEndpoints, cfg.Zone),
-		httpClient:             &http.Client{},
+		routing: newRoutingState(baseURL, cfg.AdditionalEndpoints, cfg.Zone),
+		httpClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -382,9 +386,12 @@ func (c *Client) postRPCWithMode(ctx context.Context, path string, payload map[s
 			}
 			return CallResult{}, &StrataError{Kind: "Timeout", Reason: "TIMEOUT", Message: lastErr, OutcomeUnknown: ambiguousWrite, Attempts: attempts}
 		}
-		raw, _ := io.ReadAll(resp.Body)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024+1))
 		_ = resp.Body.Close()
 		cancel()
+		if len(raw) > 16*1024*1024 {
+			return CallResult{}, &StrataError{Kind: "LimitExceeded", Reason: "RESPONSE_TOO_LARGE", Message: "HTTP response exceeds 16 MiB limit", Attempts: attempts}
+		}
 
 		var parsed map[string]any
 		validJSON := len(bytes.TrimSpace(raw)) == 0
