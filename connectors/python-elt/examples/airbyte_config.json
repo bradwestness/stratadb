@@ -1,0 +1,9 @@
+{
+  "endpoint": "http://127.0.0.1:8080",
+  "namespace": "storefront",
+  "keyspaces": ["orders"],
+  "consumer_group": "airbyte_storefront",
+  "batch_size": 250,
+  "emit_envelope": false,
+  "commit_checkpoints": true
+}

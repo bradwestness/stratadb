@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Python ELT Connectors — `dlt` & Airbyte (`connectors/python-elt/`, `connectors/README.md`, `.github/workflows/connectors.yml`):**
+  - Added the `stratadb-elt` Python package built on `sdks/python` providing a shared gap-free `Snapshot -> Subscribe` `StrataIncrementalReader` (preserving page-1 snapshot cuts across multi-page/resumed runs, honoring explicit `safe_cursors: []`, decoding numeric/string `DeleteReason` enums, and committing durable checkpoints), a `dlt` incremental source/resource (`stratadb_source`, `stratadb_resource` with graceful standalone fallback), a full Airbyte Protocol JSON-lines stdio source (`stratadb-airbyte spec|check|discover|read` supporting `FULL_REFRESH` & `INCREMENTAL` with secret redaction), examples, and CI verification.
 - **Kafka Connect JVM Plugin (`connectors/kafka-connect/`, `.github/workflows/connectors.yml`):**
   - Added `StrataSourceConnector` / `StrataSourceTask` (`GetRouting` partition balancing across `tasks.max`, gap-free `snapshot_handoff` preserving page-1 snapshot cut position, single-anchor `latest` mode, Kafka Connect offset integration + durable StrataDB `Checkpoint` in `commitRecord`/`commit` honoring explicit `safe_cursors`, optional CDC envelope or raw doc + null tombstones) and `StrataSinkConnector` / `StrataSinkTask` (JSON/byte[]/`Map`/`Struct` mapping, dotted `strata.key.fields`, null-tombstone deletes, TTLs, Kafka-offset-scoped idempotency keys, atomic `Batch` writes), plus Maven `plugin.path` packaging, example JSON configs, and CI verification.
 - **Redpanda Connect (Benthos v4) Plugin (`connectors/redpanda-connect/`, `.github/workflows/connectors.yml`):**
