@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Zero-Egress Lakehouse CLI, Live E2E & Docs (`strata-cli export`, `docs/lakehouse-export.md`, `.github/workflows/release.yml`):**
+  - Wired `strata-cli export` supporting one-shot catch-up syncs and `--continuous` SIGINT/SIGTERM streaming to `file://`, `s3://`, `s3c://`, `gs://`, `az://`, and `memory://` targets with repeatable `--column <name>:<type>:<path>` projections, `--format iceberg|parquet`, automatic Iceberg base URI derivation, JSON status output, live `RunningNode` E2E test (`crates/strata-cli/tests/lakehouse_e2e.rs`), DuckDB/Spark/PyIceberg user guide (`docs/lakehouse-export.md`), and `stratadb-lakehouse` crates.io release ordering.
 - **Zero-Egress Lakehouse Exporter Core (`crates/strata-lakehouse`, `stratadb-lakehouse`):**
   - Added pure-Rust `stratadb-lakehouse` crate (100% substrate-isolated over `strata-substrate::ObjectStore`, zero `object_store`/`strata-cloud` dependency) writing ZSTD-compressed Apache Parquet data files (with Iceberg `PARQUET:field_id` metadata, typed JSON-path and `@key.N` column projections, and Appendix D binary min/max column bounds) and atomic CAS Apache Iceberg v2 metadata (`v{N}.metadata.json`, Avro manifests & manifest lists, `O(log N)` `HEAD` + `list()` `version-hint.text` recovery, additive schema evolution validation, and `StoreError::Indeterminate` readback disambiguation), plus plain date-partitioned Parquet mode and gap-free `SnapshotWithHandoff -> Subscribe` streaming via `LakehouseExporter`.
 - **Python ELT Connectors — `dlt` & Airbyte (`connectors/python-elt/`, `connectors/README.md`, `.github/workflows/connectors.yml`):**

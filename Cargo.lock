@@ -2513,14 +2513,18 @@ name = "stratadb-cli"
 version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "bytes",
  "clap",
+ "parquet",
  "serde",
  "serde_json",
+ "sha2",
  "stratadb-client",
  "stratadb-cloud",
  "stratadb-host",
  "stratadb-keys",
+ "stratadb-lakehouse",
  "stratadb-proto",
  "stratadb-server",
  "stratadb-substrate",

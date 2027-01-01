@@ -3,6 +3,8 @@
 mod admin;
 mod admin_catalog;
 mod dr;
+mod export;
+mod export_fs;
 mod inspect;
 mod local;
 mod rpc_client;
@@ -68,6 +70,8 @@ enum Command {
     Keyspace(admin_catalog::KeyspaceArgs),
     /// Consumer-group administration (`consumer list|drop`).
     Consumer(admin_catalog::ConsumerArgs),
+    /// Zero-egress Apache Parquet / Apache Iceberg v2 lakehouse exporter (`export`).
+    Export(export::ExportArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -193,16 +197,24 @@ async fn main() -> Result<()> {
         Command::Local(args) => local::run_local(args),
         Command::Inspect(args) => inspect::run_inspect(args, &auth).await,
         Command::Dr(args) => dr::run_dr(args, &auth).await,
-        Command::Drain(args) => admin::run_drain(args, &auth).await,
-        Command::UpgradeGate(args) => admin::run_upgrade_gate(args, &auth).await,
-        Command::Scrub(args) => admin::run_scrub(args, &auth).await,
-        Command::RestoreToPoint(args) => admin::run_restore_to_point(args, &auth).await,
-        Command::RestoreCluster(args) => admin::run_restore_cluster(args, &auth).await,
-        Command::UnsafeRecover(args) => admin::run_unsafe_recover(args, &auth).await,
-        Command::Split(args) => admin::run_split(args, &auth).await,
-        Command::Schema(args) => admin_catalog::run_schema(args, &auth).await,
-        Command::Keyspace(args) => admin_catalog::run_keyspace(args, &auth).await,
-        Command::Consumer(args) => admin_catalog::run_consumer(args, &auth).await,
+        Command::Export(args) => export::run_export(args, &auth).await,
+        other => dispatch_admin_command(other, &auth).await,
+    }
+}
+
+async fn dispatch_admin_command(cmd: Command, auth: &rpc_client::ConnectionAuthArgs) -> Result<()> {
+    match cmd {
+        Command::Drain(args) => admin::run_drain(args, auth).await,
+        Command::UpgradeGate(args) => admin::run_upgrade_gate(args, auth).await,
+        Command::Scrub(args) => admin::run_scrub(args, auth).await,
+        Command::RestoreToPoint(args) => admin::run_restore_to_point(args, auth).await,
+        Command::RestoreCluster(args) => admin::run_restore_cluster(args, auth).await,
+        Command::UnsafeRecover(args) => admin::run_unsafe_recover(args, auth).await,
+        Command::Split(args) => admin::run_split(args, auth).await,
+        Command::Schema(args) => admin_catalog::run_schema(args, auth).await,
+        Command::Keyspace(args) => admin_catalog::run_keyspace(args, auth).await,
+        Command::Consumer(args) => admin_catalog::run_consumer(args, auth).await,
+        _ => unreachable!("handled in main"),
     }
 }
 
