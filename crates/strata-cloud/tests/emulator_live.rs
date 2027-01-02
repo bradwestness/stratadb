@@ -8,12 +8,16 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "gcs")]
+#[cfg(any(feature = "s3-compatible", feature = "gcs"))]
 use bytes::Bytes;
 use strata_cloud::{CloudObjectStore, CloudStoreConfig};
-use strata_substrate::testkit::{ObjectStoreSuiteConfig, run_object_store_suite};
 #[cfg(feature = "gcs")]
-use strata_substrate::{ObjectPath, ObjectStore, PutMode, StoreError};
+use strata_substrate::StoreError;
+#[cfg(any(feature = "s3-compatible", feature = "gcs"))]
+use strata_substrate::testkit::ConformanceError;
+use strata_substrate::testkit::{ObjectStoreSuiteConfig, run_object_store_suite};
+#[cfg(any(feature = "s3-compatible", feature = "gcs"))]
+use strata_substrate::{ObjectPath, ObjectStore, PutMode};
 
 fn store_from_env(var: &str) -> Arc<CloudObjectStore> {
     let raw = std::env::var(var)
@@ -39,6 +43,87 @@ async fn s3_compatible_live_emulator_passes_full_64mib_os1_through_os11() {
         vec![
             "OS1", "OS2", "OS3", "OS4", "OS5", "OS7", "OS8", "OS6", "OS11"
         ]
+    );
+}
+
+#[cfg(any(feature = "s3-compatible", feature = "gcs"))]
+fn is_os1_precondition_gap(err: &ConformanceError) -> bool {
+    if err.check != "OS1" || !err.message.contains("expected 1 winner") {
+        return false;
+    }
+    let Some(rest) = err.message.split("got winners=").nth(1) else {
+        return false;
+    };
+    let winners = rest
+        .split(',')
+        .next()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    matches!(winners, Some(w) if w > 1)
+}
+
+#[cfg(any(feature = "s3-compatible", feature = "gcs"))]
+#[test]
+fn os1_precondition_gap_detector_rejects_transport_errors() {
+    let transport = ConformanceError {
+        check: "OS1",
+        message: "unexpected error on racing Create: unavailable: connection refused".to_owned(),
+    };
+    assert!(!is_os1_precondition_gap(&transport));
+
+    let zero_winners = ConformanceError {
+        check: "OS1",
+        message: "expected 1 winner and 15 AlreadyExists, got winners=0, already_exists=16"
+            .to_owned(),
+    };
+    assert!(!is_os1_precondition_gap(&zero_winners));
+
+    let wrong_check = ConformanceError {
+        check: "OS2",
+        message: "expected 1 winner and 15 AlreadyExists, got winners=4, already_exists=0"
+            .to_owned(),
+    };
+    assert!(!is_os1_precondition_gap(&wrong_check));
+
+    let multi_winner = ConformanceError {
+        check: "OS1",
+        message: "expected 1 winner and 15 AlreadyExists, got winners=16, already_exists=0"
+            .to_owned(),
+    };
+    assert!(is_os1_precondition_gap(&multi_winner));
+}
+
+/// Verifies that S3-compatible servers lacking conditional create (`If-None-Match: *`, e.g.,
+/// Garage v2.2.0) are deterministically rejected at `OS1` by StrataDB's certification suite.
+#[cfg(feature = "s3-compatible")]
+#[tokio::test]
+#[ignore = "requires live non-compliant S3 emulator (e.g. Garage); run via scripts/certify-emulators.sh"]
+async fn s3_noncompliant_emulator_rejected_at_os1() {
+    let store = store_from_env("STRATA_TEST_S3_NONCOMPLIANT_URL");
+
+    // Prove connectivity, credentials, and basic object I/O work before running the suite so an
+    // OS1 failure genuinely reflects missing `If-None-Match: *` enforcement, not a setup error.
+    let probe = ObjectPath::parse("noncompliant-smoke/probe").expect("probe path");
+    let _ = store.delete(&probe).await;
+    store
+        .put(&probe, Bytes::from_static(b"smoke-probe"), PutMode::Create)
+        .await
+        .expect("smoke put against non-compliant S3 emulator must succeed");
+    let got = store
+        .get(&probe, None)
+        .await
+        .expect("smoke get against non-compliant S3 emulator must succeed");
+    assert_eq!(got.bytes.as_ref(), b"smoke-probe");
+    store
+        .delete(&probe)
+        .await
+        .expect("smoke delete against non-compliant S3 emulator must succeed");
+
+    let err = run_object_store_suite(store, ObjectStoreSuiteConfig::fast())
+        .await
+        .expect_err("S3 endpoint without If-None-Match: * must fail OS1");
+    assert!(
+        is_os1_precondition_gap(&err),
+        "expected fast-fail at OS1 with multiple concurrent Create winners on non-compliant S3 endpoint, got {err}"
     );
 }
 
@@ -74,9 +159,9 @@ async fn gcs_fake_gcs_server_smoke_and_precondition_gap_detection() {
     let cert_err = run_object_store_suite(Arc::clone(&store), ObjectStoreSuiteConfig::fast())
         .await
         .expect_err("fake-gcs-server ignores x-goog-if-generation-match and must fail OS1");
-    assert_eq!(
-        cert_err.check, "OS1",
-        "expected OS1 failure on fake-gcs-server, got {cert_err}"
+    assert!(
+        is_os1_precondition_gap(&cert_err),
+        "expected OS1 precondition-gap failure (multiple concurrent Create winners) on fake-gcs-server, got {cert_err}"
     );
 
     // 2. Verify basic object operations + 64 MiB upload against the real container.
